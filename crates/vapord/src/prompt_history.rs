@@ -16,7 +16,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use vapor_search::{SearchIndex, history};
+use vapor_search::history;
 
 #[path = "automatic_summaries.rs"]
 pub(crate) mod automatic;
@@ -29,8 +29,6 @@ pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .merge(automatic::routes())
         .route("/v1/history/chapters", get(chapters::read))
-        .route("/v1/history/turn", get(chapters::media::turn))
-        .route("/v1/history/attachment", get(chapters::media::attachment))
         .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/forget", post(forget))
 }
@@ -54,11 +52,7 @@ pub(crate) async fn search(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let found = crate::blocking::run(move || {
-        let (mut sessions, mut chapters) = crate::home::sessions::search(&state, &q);
-        if !project.is_empty() {
-            sessions.retain(|s| std::path::Path::new(&s.folder).ends_with(&project));
-            chapters.retain(|c| sessions.iter().any(|s| s.id == c.session));
-        }
+        let (sessions, chapters) = crate::home::sessions::search_project(&state, &q, &project);
         json!({"sessions": sessions, "chapters": chapters})
     })
     .await;
@@ -148,20 +142,9 @@ async fn forget(
     if !history::valid_session(&req.session_id) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let host = state.host_id().0.clone();
-    let result = crate::blocking::run(move || {
-        SearchIndex::open_history(&path, true)?.history_forget(&host, &req.session_id)
-    })
-    .await;
-    match result {
-        Ok(Ok(removed)) => {
-            crate::home::touch(&state);
-            Json(json!({"removed":removed})).into_response()
-        }
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    match crate::home::sessions::withdraw(&state, req.session_id, None).await {
+        Ok(removed) => Json(json!({"removed":removed})).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 #[cfg(test)]
@@ -170,6 +153,7 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
+    use vapor_search::SearchIndex;
 
     #[tokio::test]
     async fn summary_check_is_confined_to_the_calling_live_session() {
@@ -445,18 +429,19 @@ mod tests {
                 .await
                 .unwrap();
             let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
-            assert_eq!(
-                meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),
-                expected
-            );
-            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
-            assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
-            assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
-            assert_eq!(meta.has_feature("history-turn-original-v1"), expected);
-            assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
-            assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
-            assert_eq!(meta.has_feature("routing-review-v1"), expected);
+            for feature in [
+                "history-chapters-v1",
+                "history-session-timeline-v1",
+                "history-turn-completion-v1",
+                "history-session-summaries-v1",
+                "history-session-summaries-v2",
+                "history-reply-excerpt-v1",
+                "history-auto-summaries-v1",
+                "history-auto-summaries-v2",
+            ] {
+                assert_eq!(meta.has_feature(feature), expected, "{feature}");
+            }
+            assert!(!meta.has_feature("history-turn-original-v1"));
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected
@@ -476,11 +461,6 @@ mod tests {
                     feature.name == vapor_proto::session_approval::FEATURE
                         && feature.levels.iter().any(|level| level == "native-hook-v1")
                 }),
-                expected
-            );
-            assert!(!meta.has_feature("rename"));
-            assert_eq!(
-                meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
             );
         }
@@ -515,6 +495,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_running_session_cannot_read_chapters_or_summaries_with_the_persons_token() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_host_id(vapor_proto::HostId("fixture".into()));
+        state.set_local_token("local-test".into());
+        let pid = std::process::id();
+        let session = vapor_proto::SessionId("pane".into());
+        state
+            .register_wrapper(&session, Some(state.host_id()), pid)
+            .await
+            .unwrap();
+        let app = crate::http::router(state);
+        let query = json!({"host_id":"fixture","tasks":[{"task_id":"focus","session_id":"pane"}]});
+        for peer in [Peer::Process(pid), Peer::Unknown] {
+            let chapters =
+                Request::get("/v1/history/chapters?host_id=fixture&task_id=focus&session_id=pane");
+            let summaries = Request::post("/v1/history/session-summaries")
+                .header(header::CONTENT_TYPE, "application/json");
+            for (request, body) in [
+                (chapters, Body::empty()),
+                (summaries, Body::from(query.to_string())),
+            ] {
+                let request = request
+                    .extension(ConnectInfo(peer))
+                    .header(header::AUTHORIZATION, "Bearer local-test")
+                    .body(body)
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn forgetting_restores_the_first_title_and_keeps_a_later_name_after_restart() {
+        use crate::home::sessions;
+        use crate::state::rex_panes::NAMED;
+        use crate::trail::trail_session_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = dir.path().join("pool.json");
+        let daemon = || {
+            DaemonState::new(RoutingPolicy::default(), Some(pool.clone()), None)
+                .with_host_id(vapor_proto::HostId("fixture".into()))
+                .with_home_dir(dir.path().to_owned())
+        };
+        let state = daemon();
+        let native = "11111111-1111-1111-1111-111111111111";
+        let session = trail_session_id("claude", native).unwrap();
+        let host = &state.host_id().0;
+        let path = history::path(&state.database_path().unwrap());
+        let index = SearchIndex::open_history(&path, true).unwrap();
+        for id in ["open", "renamed", "closed", "named"] {
+            let task = serde_json::from_value(json!({
+                "id": id, "title": "Original name", "host_id": host, "prompt": "",
+                "provider": "claude", "cwd": "", "project": "books", "rex_session": "",
+                "state": if id == "closed" { "exited" } else { "working" },
+                "headline": "", "created_at_secs": 1, "updated_at_secs": 2,
+                "facets": {vapor_proto::NATIVE_SESSION_FACET: {"provider": "claude", "id": native}}
+            }))
+            .unwrap();
+            state.hold_tasks().upsert(task);
+        }
+        let exchange = |turn: u64| format!("e_{turn:024x}");
+        for turn in [1, 2] {
+            let source = history::DigestSource {
+                session_id: session.clone(),
+                exchange_id: exchange(turn),
+                source_revision: format!("{turn:064x}"),
+                turn,
+                previous_exchange_id: (turn > 1).then(|| exchange(turn - 1)),
+                member_exchange_ids: vec![exchange(turn)],
+                local_status: None,
+                started_at_secs: turn,
+                project: None,
+            };
+            let history::DigestState::Ready {
+                generation,
+                expected_previous_revision,
+                ..
+            } = index.prepare_digest(host, &source).unwrap()
+            else {
+                panic!()
+            };
+            let text = history::DigestText {
+                short_turn: "Reviewed the page.".into(),
+                chapter: history::ChapterText {
+                    title: format!("Zircon chapter {turn}"),
+                    summary: "Reviewed both editions.".into(),
+                },
+                finalized: None,
+            };
+            index
+                .commit_digest(host, &source, generation, expected_previous_revision, text)
+                .unwrap();
+            for id in ["open", "renamed", "closed"] {
+                sessions::summarized(&state, id).await;
+                assert_eq!(
+                    state.get_task(id).unwrap().title,
+                    format!("Zircon chapter {turn}")
+                );
+            }
+        }
+        assert!(
+            state
+                .retitle("renamed", "Zircon chapter 2", "My name".into())
+                .await
+        );
+        let chapter = crate::state::TitleFrom::Chapter(&session);
+        // A person chose the same words as the chapter while another title was in flight.
+        assert!(
+            state
+                .retitle_from("named", "Original name", "My tab".into(), Some(chapter))
+                .await
+        );
+        state
+            .change_session("named", |task| {
+                task.facets.insert(NAMED.into(), json!(true));
+            })
+            .await;
+        assert!(
+            !state
+                .retitle_from("named", "My tab", "Late title".into(), Some(chapter))
+                .await
+        );
+        // The title came from the earlier conversation, even after a switch.
+        state
+            .change_session("open", |task| {
+                task.facets
+                    .get_mut(vapor_proto::NATIVE_SESSION_FACET)
+                    .unwrap()["id"] = json!("22222222-2222-2222-2222-222222222222");
+            })
+            .await;
+        let state = daemon();
+        state.reload_tasks();
+        assert!(!sessions::search(&state, "zircon").0.is_empty());
+        state.set_local_token("owner-fixture".into());
+        let app = crate::http::router(state.clone());
+        for (sid, status) in [
+            ("bad", StatusCode::BAD_REQUEST),
+            (session.as_str(), StatusCode::OK),
+            (session.as_str(), StatusCode::OK),
+        ] {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/history/forget")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer owner-fixture")
+                .body(Body::from(json!({"session_id":sid}).to_string()))
+                .unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
+        sessions::summarized(&state, "closed").await;
+        let restarted = daemon();
+        restarted.reload_tasks();
+        for reader in [&state, &restarted] {
+            assert!(sessions::search(reader, "zircon").0.is_empty());
+            assert!(sessions::read(reader, &[]).2.is_empty());
+            let named = reader.get_task("named").unwrap();
+            assert_eq!(named.title, "My tab");
+            assert!(named.facets.contains_key(NAMED));
+            assert!(!named.facets.contains_key("vapor.chapter_title"));
+            for id in ["open", "closed", "renamed"] {
+                let task = reader.get_task(id).unwrap();
+                assert_eq!(
+                    task.title,
+                    if id == "renamed" {
+                        "My name"
+                    } else {
+                        "Original name"
+                    }
+                );
+                assert!(!serde_json::to_string(&task).unwrap().contains("Zircon"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_search_finds_a_session_by_its_title_within_its_project() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         let task: vapor_proto::TaskRecord = serde_json::from_value(json!({
@@ -525,9 +682,23 @@ mod tests {
             "facets": {"vapor.native_session": {"provider": "claude", "id": "11111111-1111-1111-1111-111111111111"}},
         }))
         .unwrap();
+        // Enough newer hits in another folder to fill an unfiltered response.
+        for n in 0..vapor_core::find::CLOSED {
+            let mut newer = task.clone();
+            newer.id = format!("newer-{n}");
+            newer.cwd = "/src/manuals".into();
+            newer.project = "manuals".into();
+            newer.updated_at_secs += 1;
+            newer
+                .facets
+                .get_mut(vapor_proto::NATIVE_SESSION_FACET)
+                .unwrap()["id"] = json!(format!("{n:08}-1111-1111-1111-111111111111"));
+            state.hold_tasks().upsert(newer);
+        }
         state.hold_tasks().upsert(task);
         let app = crate::http::router(state);
         for (uri, found) in [
+            ("/v1/search?q=pager", vapor_core::find::CLOSED),
             ("/v1/search?q=pager&project=books", 1),
             ("/v1/search?q=pager&project=other", 0),
             ("/v1/search?q=submarine", 0),

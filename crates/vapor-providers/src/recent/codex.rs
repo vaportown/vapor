@@ -3,7 +3,7 @@
 
 //! Codex writes a row for each item of a conversation when the item is complete.
 
-use super::{Shelf, came_back, edited, printed, unified, whole};
+use super::{Shelf, came_back, edited, printed, unified, unsuccessful, whole};
 use crate::codex::extract_text_content;
 use crate::questions::available;
 use serde_json::Value;
@@ -50,7 +50,25 @@ fn item(shelf: &mut Shelf, item: &Value) {
 }
 
 fn command(shelf: &mut Shelf, item: &Value) {
-    let code = item["exit_code"].as_i64().unwrap_or_default();
+    let words = item["command"].as_array().into_iter().flatten();
+    let words: Vec<_> = words.filter_map(Value::as_str).collect();
+    let script = match words[..] {
+        [_, "-lc" | "-c", script] => script.to_owned(),
+        _ => words.join(" "),
+    };
+    // A declined read also has a parsed command, but it never opened the file.
+    let status = item["status"].as_str();
+    let exit = item["exit_code"].as_i64();
+    let code = match (status, exit) {
+        (Some("completed"), code) => code.unwrap_or_default(),
+        (None, Some(code)) if item["status"].is_null() => code,
+        (Some("failed"), Some(code)) if code != 0 => code,
+        (Some("declined" | "denied" | "rejected" | "canceled" | "cancelled" | "failed"), _) => {
+            let entry = shelf.add("", MomentKind::Ran, &script);
+            return unsuccessful(&mut entry.moment, status != Some("failed"));
+        }
+        _ => return,
+    };
     let output = item["aggregated_output"].as_str().unwrap_or_default();
     // Codex reads files with commands, and says which ones do nothing else.
     let steps = item["parsed_cmd"].as_array().into_iter().flatten();
@@ -63,24 +81,23 @@ fn command(shelf: &mut Shelf, item: &Value) {
         shelf.add("", MomentKind::Read, &files.join(", "));
         return;
     }
-    let words = item["command"].as_array().into_iter().flatten();
-    let words: Vec<_> = words.filter_map(Value::as_str).collect();
-    let script = match words[..] {
-        [_, "-lc" | "-c", script] => script.to_owned(),
-        _ => words.join(" "),
-    };
     let entry = shelf.add("", MomentKind::Ran, &script);
     printed(&mut entry.moment, output, code);
 }
 
 /// One moment for each file. A patch that failed changed none.
 fn files(shelf: &mut Shelf, patch: &Value) {
-    if patch["status"] != "completed" {
+    let status = patch["status"].as_str();
+    if !matches!(status, Some("completed" | "declined" | "failed")) {
         return;
     }
     for (path, change) in patch["changes"].as_object().into_iter().flatten() {
         let path = shelf.file(path);
         let moment = &mut shelf.add("", MomentKind::Edited, &path).moment;
+        if status != Some("completed") {
+            unsuccessful(moment, status == Some("declined"));
+            continue;
+        }
         match change["type"].as_str() {
             Some("add") => edited(moment, whole(LineKind::Added, &change["content"])),
             Some("delete") => edited(moment, whole(LineKind::Removed, &change["content"])),

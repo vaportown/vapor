@@ -25,6 +25,7 @@ pub mod saved;
 
 // The drawing.
 pub mod bar;
+pub mod curve;
 pub mod grid;
 pub mod motion;
 pub mod paint;

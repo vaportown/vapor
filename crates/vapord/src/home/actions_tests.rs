@@ -5,13 +5,16 @@ use super::*;
 use crate::rex_link::tests::{FakeRex, groups, until, willing};
 use std::fs;
 use std::path::PathBuf;
-use vapor_proto::PoolEvent;
 use vapor_proto::home::Rex;
+use vapor_proto::{AccountId, PoolEvent};
 use vapor_providers::claude::conversation_path;
 
 /// A daemon with this Rex, and a login of two clients.
 pub(crate) async fn daemon(fake: &FakeRex) -> DaemonState {
-    let state = fake.daemon();
+    with_logins(fake.daemon()).await
+}
+
+pub(crate) async fn with_logins(state: DaemonState) -> DaemonState {
     for provider in ["claude", "codex"] {
         let folder = state.effective_home_dir().join("logins").join(provider);
         let login = json!({
@@ -83,6 +86,10 @@ async fn a_start_opens_one_pane_however_often_its_key_comes() {
     let command: Vec<_> = open["command"].as_array().unwrap().iter().collect();
     // Every user of this Mac can read the arguments of a process.
     assert!(!open["command"].to_string().contains("build"), "{open}");
+    assert_eq!(
+        command[command.len() - 4].as_str(),
+        state.effective_home_dir().join("vapor").to_str()
+    );
     assert_eq!(command[command.len() - 3..], ["claude", "--task", &*id]);
 }
 
@@ -115,6 +122,27 @@ async fn a_start_that_rex_refused_can_change_before_the_next_try() {
     assert_eq!(task.prompt, "Fix the build");
     assert_eq!(task.provider, ProviderKind::Codex);
     assert_eq!(opens(&rex.lock().unwrap()).len(), 2);
+}
+
+#[tokio::test]
+async fn an_older_wrapper_never_receives_a_choice() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let program = state.effective_home_dir().join("vapor");
+    vapor_test_support::write_executable(&program, "#!/bin/sh\necho vapor 0.0.1\n", 0o755);
+    for help in ["vapor daemon restart", "vapor update"] {
+        let no = begin(&state, session("key", "Fix the build"))
+            .await
+            .unwrap_err();
+        assert!(no.1.contains(help), "{no:?}");
+        assert!(state.get_task("key").is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        if program.exists() {
+            fs::remove_file(&program).unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -168,23 +196,32 @@ async fn a_mission_opens_its_sessions_in_a_group_of_their_own() {
 async fn the_screen_hears_the_new_session() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
-    let _rex = fake.serve(groups(), willing);
+    let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
-    let choice = Choice {
-        target: vapor_proto::home::Target::Model(Family::Fable),
-        effort: None,
-        folder: Some("/".into()),
+    let ask = async |key: &str| {
+        let choice = Choice {
+            target: vapor_proto::home::Target::Model(Family::Fable),
+            effort: None,
+            folder: Some("/".into()),
+        };
+        let prompt = "Look around".into();
+        start(&state, key.into(), prompt, Family::Fable, choice).await
     };
-    let reply = start(
-        &state,
-        "key".into(),
-        "Look around".into(),
-        Family::Fable,
-        choice,
-    )
-    .await;
-    let started = HomeReply::Started { id: "key".into() };
-    assert_eq!(reply.unwrap(), started);
+    let id = "0123456789abcdef0123456789abcdef";
+    let started = HomeReply::Started { id: id.into() };
+    assert_eq!(ask(id).await.unwrap(), started);
+    // Only the sessions of a mission have readable IDs.
+    for key in [
+        "m-12345678-w1",
+        "",
+        &id[1..],
+        &format!("{id}0"),
+        &id.replace('a', "g"),
+    ] {
+        assert_eq!(ask(key).await.unwrap_err().0, Refusal::Failed);
+        assert_eq!(state.get_task(key), None);
+    }
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
 #[tokio::test]
@@ -254,6 +291,30 @@ async fn opening_a_session_jumps_to_its_pane() {
     assert_eq!(asked.len(), 1);
     let no = open(&state, "two".into(), None).await.unwrap_err();
     assert_eq!(no, unknown());
+}
+
+#[tokio::test]
+async fn a_reopen_without_a_seen_pane_never_claims_a_jump() {
+    for replied in [false, true] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.state = TaskState::Exited;
+        state.hold_tasks().upsert(task);
+        let rex = fake.serve(groups(), move |ask| {
+            if ask["run"] == "open" {
+                return replied.then(|| json!({"done": {"group": "s-1", "block": "b-2"}}));
+            }
+            willing(ask)
+        });
+        until(&state, Rex::Connected).await;
+        let no = open(&state, "one".into(), None).await.unwrap_err();
+        assert!(
+            no.1.starts_with(if replied { BACKGROUND } else { UNCLEAR }),
+            "{no:?}"
+        );
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -382,6 +443,29 @@ async fn a_closed_session_comes_back_with_its_conversation() {
 }
 
 #[tokio::test]
+async fn a_client_without_its_conversation_begins_with_the_new_words() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    for (key, words, prompt) in [
+        ("key-2", None, "Fix the build"),
+        ("key-3", Some("Write the docs"), "Write the docs"),
+    ] {
+        let mut task = working(&state);
+        task.state = TaskState::Exited;
+        task.facets.remove(NATIVE_SESSION_FACET);
+        state.hold_tasks().upsert(task);
+        let words = words.map(str::to_owned);
+        reopen(&state, "one", key, words).await.unwrap();
+        let task = state.get_task("one").unwrap();
+        assert_eq!(task.state, TaskState::Launching);
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(task.facets.get(RESUME_FACET), None);
+    }
+}
+
+#[tokio::test]
 async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -400,6 +484,81 @@ async fn a_session_whose_program_still_runs_isnt_opened_twice() {
     assert!(rex.lock().unwrap().is_empty());
 }
 
+/// What a program returns that ended on a hangup.
+#[cfg(unix)]
+const HANGUP: Option<i32> = Some(1);
+
+/// Starts a program that registers as the wrapper of this session. The thread waits for its
+/// end, and returns the signal that ended it.
+#[cfg(unix)]
+async fn wrapper(
+    state: &DaemonState,
+    task: &TaskRecord,
+) -> (u32, std::thread::JoinHandle<Option<i32>>) {
+    use std::os::unix::process::ExitStatusExt;
+    let mut program = std::process::Command::new("sleep");
+    let mut program = vapor_os::process::own_group(program.arg("60"))
+        .spawn()
+        .unwrap();
+    let (pid, id) = (program.id(), task.session_id.clone().unwrap());
+    let host = Some(state.host_id());
+    state.register_wrapper(&id, host, pid).await.unwrap();
+    let end = std::thread::spawn(move || program.wait().unwrap().signal());
+    (pid, end)
+}
+
+#[cfg(unix)]
+fn runs_still(pid: u32) -> bool {
+    vapor_os::process::is_alive(pid) != Some(false)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_closed_session_comes_back_while_rex_still_keeps_its_program() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    let (pid, end) = wrapper(&state, &task).await;
+    let rex = fake.serve(json!([groups()[1]]), move |ask| {
+        assert!(
+            ask["run"] != "open" || !runs_still(pid),
+            "two clients at once"
+        );
+        willing(ask)
+    });
+    until(&state, Rex::Connected).await;
+    // Nobody closed it, so nothing happens to it.
+    reopen(&state, "one", "key-2", None).await.unwrap();
+    assert!(runs_still(pid));
+
+    task.facets.insert(ENDED.into(), json!(Ended::Closed));
+    state.hold_tasks().upsert(task);
+    reopen(&state, "one", "key-2", None).await.unwrap();
+    assert_eq!(end.join().unwrap(), HANGUP);
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn a_session_that_the_person_started_isnt_opened_twice() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    // Its client says goodbye, and its wrapper stays. It never claimed a start.
+    task.state = TaskState::Exited;
+    let (pid, wrapper) = (std::process::id(), task.session_id.clone().unwrap());
+    let host = Some(state.host_id());
+    state.register_wrapper(&wrapper, host, pid).await.unwrap();
+    state.hold_tasks().upsert(task);
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    // Nothing waits for real when the clock stands still.
+    tokio::time::pause();
+    let no = reopen(&state, "one", "key-2", None).await.unwrap_err();
+    assert!(no.1.starts_with("This session is still closing."), "{no:?}");
+    assert_eq!(state.get_task("one").unwrap().session_id, Some(wrapper));
+    assert!(rex.lock().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_that_just_closed_waits_for_its_program_to_end() {
     let home = tempfile::tempdir().unwrap();
@@ -411,9 +570,7 @@ async fn a_session_that_just_closed_waits_for_its_program_to_end() {
     assert_eq!(leaves(&state, "one").await, None);
     task.facets.insert(ENDED.into(), json!(Ended::Closed));
     state.hold_tasks().upsert(task);
-    let (block, shell) = ("b-2".into(), None);
-    let pane = Some(Old { block, shell });
-    assert_eq!(leaves(&state, "one").await, pane);
+    assert_eq!(leaves(&state, "one").await.as_deref(), Some("b-2"));
     assert_eq!(since.elapsed(), Duration::ZERO);
 
     let file = home.path().join(".local/state/vapor/starts/one");
@@ -432,8 +589,8 @@ async fn a_session_that_just_closed_waits_for_its_program_to_end() {
 }
 
 #[tokio::test]
-async fn a_session_takes_its_pane_back_from_an_empty_shell() {
-    for (ours, folder, makes_room) in [
+async fn a_session_asks_only_an_unused_shell_to_leave_its_pane() {
+    for (ours, folder, asks) in [
         (true, "/", true),
         (true, "/tmp", false),
         (false, "/", false),
@@ -457,13 +614,141 @@ async fn a_session_takes_its_pane_back_from_an_empty_shell() {
         until(&state, Rex::Connected).await;
         reopen(&state, "one", "key-2", None).await.unwrap();
         let asked = rex.lock().unwrap().clone();
-        let mut old = json!({"group": "s-1", "block": "b-2"});
-        if makes_room {
-            old["shell"] = u32::MAX.into();
-            old["text"] = "$ ".into();
-        }
+        // Rex puts the new pane there only if the shell has left.
+        let old = json!({"group": "s-1", "block": "b-2"});
         assert_eq!(opens(&asked)[0]["instead"], old);
+        let leaves = asked.iter().filter(|ask| ask["run"] == "leave");
+        assert_eq!(leaves.count(), usize::from(asks), "{ours}, {folder}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_that_rex_brought_back_in_a_shell_closes_before_its_shell() {
+    for (used, expected) in [
+        (
+            false,
+            &["close", "look", "look", "leave", "look", "close"][..],
+        ),
+        (true, &["close", "look", "look", "close"]),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.facets.insert(OPENING.into(), "one".into());
+        let (pid, end) = wrapper(&state, &task).await;
+        state.hold_tasks().upsert(task);
+        let mut shell = true;
+        let rex = fake.serve(groups(), move |ask| {
+            let text = if used { "$ ls\nsrc\n$ " } else { "$ " };
+            let done = match ask["run"].as_str().unwrap() {
+                "close" if shell => json!({"stays": true}),
+                "look" if shell => {
+                    assert!(!runs_still(pid), "the shell waits for the session");
+                    json!({"shell": u32::MAX, "folder": "/", "text": text, "ready": true})
+                }
+                "look" => json!({"ended": true}),
+                "leave" => {
+                    shell = false;
+                    json!({})
+                }
+                _ => json!({}),
+            };
+            Some(json!({ "done": done }))
+        });
+        until(&state, Rex::Connected).await;
+        close(&state, "one").await.unwrap();
+        assert_eq!(end.join().unwrap(), HANGUP);
+        assert_eq!(ended(&state.get_task("one").unwrap()), Some(Ended::Closed));
+        let asked = rex.lock().unwrap().clone();
+        let runs = asked.iter().map(|ask| ask["run"].as_str().unwrap());
+        assert_eq!(runs.collect::<Vec<_>>(), expected);
+    }
+}
+
+#[tokio::test]
+async fn the_pane_of_a_client_that_never_started_isnt_lost() {
+    let mut task = working(&DaemonState::new(Default::default(), None, None));
+    assert_eq!(lost_pane(&task), None, "it works");
+    task.state = TaskState::Failed;
+    assert_eq!(lost_pane(&task), None, "it crashed");
+    // A failed resume keeps this mark too.
+    task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+    assert_eq!(lost_pane(&task), Some("b-2"));
+    task.session_id = None;
+    assert_eq!(lost_pane(&task), None);
+}
+
+#[tokio::test]
+async fn clearing_closes_the_pane_of_a_session_that_ended_by_itself() {
+    let shell = |text: &str| json!({"shell": u32::MAX, "folder": "/", "text": text, "ready": true});
+    let unused = &["look", "look", "leave", "look", "close"][..];
+    for (now, lost, inside, expected) in [
+        (
+            TaskState::Exited,
+            false,
+            json!({"ended": true}),
+            &["look", "close"][..],
+        ),
+        (TaskState::Failed, true, shell("$ "), unused),
+        // Rex doesn't close a shell, and nobody asks one to end that was used.
+        (
+            TaskState::Failed,
+            true,
+            shell("$ ls\nsrc\n$ "),
+            &["look", "look", "close"],
+        ),
+        (TaskState::Working, false, json!({"vapor": true}), &[]),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.state = now;
+        task.facets.insert(OPENING.into(), "one".into());
+        if lost {
+            task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+        }
+        state.hold_tasks().upsert(task);
+        let mut left = false;
+        let rex = fake.serve(groups(), move |ask| {
+            let run = ask["run"].as_str().unwrap();
+            left |= run == "leave";
+            let done = match run {
+                "look" if left => json!({"ended": true}),
+                "look" => inside.clone(),
+                _ => json!({}),
+            };
+            Some(json!({ "done": done }))
+        });
+        until(&state, Rex::Connected).await;
+        clear(&state, "one").await;
+        let asked = rex.lock().unwrap().clone();
+        let runs = asked.iter().map(|ask| ask["run"].as_str().unwrap());
+        assert_eq!(runs.collect::<Vec<_>>(), expected);
+    }
+}
+
+#[tokio::test]
+async fn clearing_never_ends_a_client_that_only_lost_touch_with_vapor() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    task.state = TaskState::Failed;
+    task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+    state.hold_tasks().upsert(task);
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::claim(&home, "one", 1), "it runs");
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    // Nothing waits for real when the clock stands still.
+    tokio::time::pause();
+    clear(&state, "one").await;
+    tokio::time::resume();
+    // Rex answers in order, so it would have heard of the other pane first.
+    rex_link::close(&state, "b-1").await.unwrap();
+    let asked = rex.lock().unwrap().clone();
+    let blocks: Vec<_> = asked.iter().map(|ask| &ask["block"]).collect();
+    assert_eq!(blocks, ["b-1"]);
 }
 
 #[tokio::test]
@@ -520,10 +805,16 @@ async fn an_uncertain_start_is_settled_before_the_next_one() {
         .await
         .unwrap();
     let asked = rex.lock().unwrap().clone();
-    assert_ne!(opens(&asked)[0]["key"], "key");
+    let opening = opens(&asked)[0]["key"].as_str().unwrap();
+    assert_ne!(opening, "key");
     let task = state.get_task("key").unwrap();
     assert_eq!(task.rex_block.as_deref(), Some("b-new"));
-    assert!(mission_receipts::claim(&home, "key", 1));
+    // The pane of the first request comes before the second one, and may not take its place.
+    let command = opens(&asked)[0]["command"].to_string();
+    assert!(command.contains(&format!("\"VAPOR_OPENING={opening}\"")));
+    let claim = |opening| mission_receipts::try_claim(&home, "key", opening, 1).unwrap();
+    assert!(!claim("key"));
+    assert!(claim(opening));
 }
 
 #[tokio::test]
@@ -615,22 +906,26 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
     let _rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let mut events = state.subscribe();
-    begin(&state, session("key", "Fix the build"))
-        .await
-        .unwrap();
-    // Nothing waits for real when the clock stands still.
-    tokio::time::pause();
-    while ended(&state.get_task("key").unwrap()).is_none() {
-        events.recv().await.unwrap();
+    // The manager of a mission looks after its workers, and not after its first chat.
+    let chat = Some(("mission-1".to_owned(), Role::Chat));
+    for (key, mission) in [("key", None), ("mission-1-chat", chat)] {
+        let new = || NewSession {
+            mission: mission.clone(),
+            ..session(key, "Fix the build")
+        };
+        begin(&state, new()).await.unwrap();
+        // Nothing waits for real when the clock stands still.
+        tokio::time::pause();
+        while ended(&state.get_task(key).unwrap()).is_none() {
+            events.recv().await.unwrap();
+        }
+        tokio::time::resume();
+        let task = state.get_task(key).unwrap();
+        assert_eq!(task.headline, "It never started.");
+        // The same request can try again.
+        begin(&state, new()).await.unwrap();
+        assert_eq!(ended(&state.get_task(key).unwrap()), None);
     }
-    tokio::time::resume();
-    let task = state.get_task("key").unwrap();
-    assert_eq!(task.headline, "It never started.");
-    // The same request can try again.
-    begin(&state, session("key", "Fix the build"))
-        .await
-        .unwrap();
-    assert_eq!(ended(&state.get_task("key").unwrap()), None);
 }
 
 #[test]
@@ -726,6 +1021,44 @@ async fn a_conversation_from_outside_becomes_one_session() {
         panic!("{asked:?}")
     };
     assert_eq!(pane["folder"], *folder);
+}
+
+/// Claude Code copies a conversation for another login, and only the copy grows. `/clear` leaves
+/// one behind that is complete.
+#[tokio::test]
+async fn the_old_id_of_a_copy_leads_to_the_session_that_goes_on() {
+    const NOW: &str = "0f8e6c1a-2222-4222-8333-444455556666";
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let (folder, _) = conversation(&state);
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let db = state.vapor_store().unwrap();
+    for id in [CONVERSATION, NOW] {
+        let mut task = working(&state);
+        task.provider = ProviderKind::Claude;
+        task.account_id = Some(AccountId("claude:a".into()));
+        let native = json!({"provider": "claude", "id": id, "account_id": "claude:a"});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        state.hold_tasks().upsert(task.clone());
+        db.upsert_task(&task).unwrap();
+        let sid = trail_session_id("claude", id).unwrap();
+        db.remember_chapter_source(&state.host_id().0, &task, "birth", &sid)
+            .unwrap();
+    }
+    let login = state.effective_home_dir().join("logins/claude");
+    let file = conversation_path(&login, &folder, NOW);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let write = |from: Value| {
+        let own = json!({"type": "session-owner", "sessionId": NOW});
+        let first = json!({"type": "user", "cwd": folder, "sessionId": NOW, "forkedFrom": from});
+        fs::write(&file, format!("{own}\n{first}\n")).unwrap();
+    };
+    write(json!({"sessionId": CONVERSATION}));
+    assert_eq!(resume(&state, CONVERSATION).await, Ok(Some("one".into())));
+    write(Value::Null);
+    let other = resume(&state, CONVERSATION).await.unwrap().unwrap();
+    assert_ne!(other, "one");
 }
 
 #[tokio::test]

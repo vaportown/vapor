@@ -16,10 +16,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
-use vapor_core::ranking::{RESERVE, RESERVE_ENDS_SECS, leaves_reserve};
+use vapor_core::ranking::{
+    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
+};
+use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Choices, Client, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room, Secs,
-    Target, TypedIn,
+    Choice, Choices, Client, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room,
+    Secs, Target, TypedIn,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::{AccountId, AccountRecord};
@@ -45,31 +48,28 @@ pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
     Client::ALL.into_iter().filter_map(row).collect()
 }
 
-/// The logins that can start this model at once, the newest release first. Without one, the
-/// words say why, and nothing else starts in its place.
-pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<Vec<Offer>, No> {
-    let offers = Shelf::read(state).offers(family);
+/// Whether some login can start this model at once. If none can, the words say why, and
+/// nothing else starts in its place.
+pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {
     let name = family.name();
-    match offers.first().map_or(Room::NoLogin, |(room, _)| *room) {
-        Room::Ready => {
-            let ready = offers.into_iter().filter(|(room, _)| *room == Room::Ready);
-            Ok(ready.map(|(_, offer)| offer).collect())
-        }
-        Room::UsedUp { .. } => Err(No::new(
-            Refusal::UsedUp,
-            format!("No login has room for {name}."),
-        )),
-        Room::NoLogin => Err(No::new(
+    let model = Shelf::read(state).model(family);
+    let (why, say) = match model.map_or(Room::NoLogin, |model| model.room) {
+        Room::Ready => return Ok(()),
+        Room::UsedUp { .. } => (Refusal::UsedUp, format!("No login has room for {name}.")),
+        Room::NoLogin => (
             Refusal::SignedOut,
             format!("No signed-in login offers {name}."),
-        )),
-    }
+        ),
+    };
+    Err(No::new(why, say))
 }
 
 /// What this machine's logins offer.
 struct Shelf {
     lists: Lists,
+    /// In the order in which sessions take them.
     logins: Vec<AccountRecord>,
+    choices: Choices,
     opencode: Vec<Family>,
     /// The logins that hold the managers' reserve, while a mission is active.
     reserve: Option<Vec<AccountId>>,
@@ -79,9 +79,11 @@ struct Shelf {
 impl Shelf {
     fn read(state: &DaemonState) -> Self {
         let (home, now) = (state.effective_home_dir(), DaemonState::now_secs());
-        let logins = logins(state, now);
+        let mut logins = logins(state, now);
+        logins.sort_by_cached_key(|login| rank_key(login, now));
         Self {
             lists: Lists::read(&home),
+            choices: saved(state).choices,
             opencode: model_cache::opencode(&home),
             reserve: usage::reserve(state, logins.iter(), now),
             logins,
@@ -102,35 +104,62 @@ impl Shelf {
         room
     }
 
-    /// Every login that offers the family. The first one is the best to start it on.
-    fn offers(&self, family: Family) -> Vec<(Room, Offer)> {
+    /// What a start of the family gets: the newest release that a login with room has, at any
+    /// level that one of them offers for it.
+    fn model(&self, family: Family) -> Option<Model> {
         let mine = |login: &&AccountRecord| model_cache::client(login.provider) == family.client();
+        let logins = self.logins.iter().filter(mine);
         let offer = |login: &AccountRecord| {
             let offer = self.lists.offer(&login.id, family)?;
             Some((self.room(login, family), offer))
         };
-        let logins = self.logins.iter().filter(mine);
-        let mut offers: Vec<_> = logins.filter_map(offer).collect();
+        let mut offers: Vec<_> = logins.clone().filter_map(offer).collect();
         if self.opencode.contains(&family) {
             let offer = self.lists.offer(&AccountId(OPENCODE.into()), family);
             offers.extend(offer.map(|offer| (Room::Ready, offer)));
         }
-        let version = |offer: &Offer| choice::release(&offer.release).map(|(_, version)| version);
         offers.sort_by_key(|(room, offer)| (back(*room), Reverse(version(offer))));
-        offers
-    }
 
-    fn model(&self, family: Family) -> Option<Model> {
-        let (room, offer) = self.offers(family).into_iter().next()?;
+        let (room, first) = offers.first()?;
+        let same = |(r, offer): &&(Room, Offer)| r == room && offer.release == first.release;
+        let same: Vec<_> = offers.iter().filter(same).collect();
+        let offered = |e: &Effort| same.iter().any(|(_, offer)| offer.efforts.contains(e));
+        let signed_in = offers.iter().filter(|(room, _)| *room != Room::NoLogin);
+        let newest = signed_in.map(|(_, o)| o).max_by_key(|o| version(o));
+        let newer = |o: &&Offer| *room == Room::Ready && version(o) > version(first);
+        // Vapor tries a login again before the first reset that a meter names. Then nobody knows
+        // when the first one returns.
+        let sooner = |login: &AccountRecord| {
+            limit_is_a_guess(login, self.now)
+                && offer(login).is_some()
+                && lifts_at(&login.readiness).is_some_and(|at| at < back(*room))
+        };
+        let unsure = logins.clone().any(sooner);
         // Until a login has answered, the name is a guess.
         let known = family.client() == Client::OpenCode || self.lists.newest(family).is_some();
+        let effort = Some(choice::usual(&self.choices, family));
+        let ready = logins.filter(|login| self.room(login, family) == Room::Ready);
+        let order = self
+            .lists
+            .takes(ready, &Started { family, effort }, self.now);
         Some(Model {
             family,
-            release: Some(offer.release).filter(|id| known && !id.is_empty()),
-            efforts: offer.efforts,
-            room,
+            release: Some(first.release.clone()).filter(|id| known && !id.is_empty()),
+            newest: newest.filter(newer).map(|o| o.release.clone()),
+            order: order.into_iter().flatten().map(|login| login.0).collect(),
+            efforts: Effort::ALL.into_iter().filter(offered).collect(),
+            room: match room {
+                Room::UsedUp { .. } if unsure => Room::UsedUp { until: None },
+                room => *room,
+            },
         })
     }
+}
+
+/// Without the date, because a later snapshot isn't a newer release.
+fn version(offer: &Offer) -> Option<Vec<u32>> {
+    let (_, version) = choice::release(&offer.release)?;
+    Some(version.into_iter().take(3).collect())
 }
 
 /// A login is free for all work again some time before its low meters reset.

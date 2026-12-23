@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
-use vapor_proto::{AdoptSessionRequest, AttachTaskRequest, PoolEvent};
+use vapor_proto::{AdoptSessionRequest, PoolEvent, dispatch::Attachment};
 
 use super::InputPoll;
 use crate::client::VaporClient;
@@ -29,7 +29,7 @@ pub(super) enum ToDaemon {
 
 pub(super) enum Registration {
     /// The dispatched task with this id.
-    Attach(String, AttachTaskRequest),
+    Attach(String, Attachment),
     /// A session that a person started by hand.
     Adopt(AdoptSessionRequest),
 }
@@ -49,7 +49,7 @@ async fn register(
     pause: Duration,
 ) -> Option<Missed> {
     let refused = match &registration {
-        Registration::Attach(id, request) => client.attach_task(id, request).await.err(),
+        Registration::Attach(id, request) => client.attach_launch(id, request).await.err(),
         Registration::Adopt(request) => client.adopt_session(request).await.err(),
     }?;
     if refused.later {

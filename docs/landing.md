@@ -1,6 +1,6 @@
 # Watch a GitHub pull request
 
-Run this from the branch with the pull request. Vapor uses the GitHub CLI to find the request and follows its required checks.
+In a Vapor session, run these commands on the branch with the pull request. Vapor uses the GitHub CLI to find the request and watch its required checks.
 
 ```sh
 vapor land --no-merge
@@ -9,10 +9,34 @@ vapor land --list
 
 Pass the pull request number or full GitHub URL to select a different request. Use `vapor land --no-merge --wait` outside a wrapped session to wait for the result in the foreground. A failed check, conflict, blocked merge, or cancellation gives a nonzero exit.
 
+When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one.
+
+For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host.
+
+If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that watch at startup and tells the session why. Check the original host for any queued merge. Vapor can no longer withdraw it.
+
 ## Merge after review
 
-Only request a merge when you have authority to do so. After reviewing the current commit, run `vapor land --merge <url>` with the full HTTPS URL of the pull request. This can upgrade a watch that began with `--no-merge`. The default merge method is squash.
+On a new watch, `vapor land` requests a squash merge by default. Keep `--no-merge` until you have permission to merge and have reviewed the current commit. To upgrade that watch, run `vapor land --merge <url>` with the full HTTPS URL of the pull request.
 
 A draft or a `hold` label prevents a merge. If checks fail, fix the problem on the same branch and review the new commit. Verify the merged commit on GitHub before reporting success.
 
-Use `vapor land --cancel` to stop a watch. Cancelling cannot undo a completed merge. To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
+Vapor waits for approval only when GitHub requires it. If a reviewer requests changes, Vapor won’t request a merge, even when reviews are optional. `vapor land --merge <url> --wait` explains why and exits with status 1. Vapor keeps watching and can request the merge once the reviewer approves or the request is dismissed. `--no-merge --wait` still reports the checks alone.
+
+Vapor asks GitHub for checks by commit ID. If GitHub returns an incomplete list or checks for another commit, Vapor retries before it can request a merge. This requires a GitHub CLI that supports `gh api graphql --paginate --slurp`.
+
+Each session registers for itself. If two sessions request a merge of the same pull request, both get the result. A mission session can request a merge when you or the project ask for one, including in the mission brief. Vapor records the request in the mission log.
+
+Use `vapor land --cancel` to stop watching in this session. Other callers keep their watches and merge requests. A merge already queued on GitHub can still go through. To cancel for everyone, run `vapor land --cancel <url>` from your own shell outside the session. Cancelling cannot undo a completed merge.
+
+When the last caller who requested a merge stops watching, Vapor asks GitHub to withdraw its auto-merge and checks the result. Other sessions can keep watching the checks. Vapor remembers a pending withdrawal across a restart. A registration that was waiting for GitHub when you cancelled cannot restart the watch.
+
+Vapor withdraws auto-merge only if the current commit and the GitHub event that enabled it match the reply Vapor saved. If the reply is missing or the request changed, check the pull request on GitHub. GitHub can still accept a change between the check and the withdrawal.
+
+To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`.
+
+## Check a mission worker’s branch
+
+If a worker watched a pull request, Vapor checks that its branch and worktree still point to the head commit GitHub reported at merge. Older watches that didn’t save the merged head keep both.
+
+For a worker without a watch, Vapor checks whether the branch checked out in the mission folder contains the worker’s exact commit. Matching files alone don’t count. If Vapor can’t verify the merge, it keeps the worktree and branch and records why in the mission log.

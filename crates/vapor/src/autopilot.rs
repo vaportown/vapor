@@ -23,7 +23,6 @@ use crate::approvals::ApprovalNotice;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::swap::health::RecoveryWatch;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_proto::session_input;
 use vapor_proto::{
@@ -33,7 +32,6 @@ use vapor_proto::{
 use vapor_providers::interrupted::{
     CONTINUE_PROMPT, ContinuationDecision, ContinuationPolicy, TOO_MANY, TurnFailure,
 };
-use vapor_store::local_health::{RecoveryKind, RecoveryOutcome};
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
     StatusReport,
@@ -1001,25 +999,47 @@ fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     parts.next().is_none()
 }
 
-pub(crate) fn tool_activity(kind: vapor_core::activity::ToolKind) -> LiveActivity {
-    use vapor_core::activity::ToolKind;
-    match kind {
-        ToolKind::Read => LiveActivity::ReadingFiles,
-        ToolKind::Edit | ToolKind::Move | ToolKind::Delete => LiveActivity::EditingFiles,
-        ToolKind::Execute => LiveActivity::RunningCommands,
-        ToolKind::Search | ToolKind::Fetch => LiveActivity::Searching,
-        _ => LiveActivity::CallingTools,
+/// What a call of one of a client's own tools is, by the name that the client shows.
+fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivity {
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+    match (provider, name) {
+        (Claude, "Read") | (Codex, "read_file" | "view_image") | (Antigravity, "read_file") => {
+            LiveActivity::ReadingFiles
+        }
+        (Claude, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+        | (Codex, "apply_patch")
+        | (Antigravity, "edit_file" | "write_file") => LiveActivity::EditingFiles,
+        (Claude, "Bash" | "Monitor")
+        | (Codex, "exec" | "exec_command" | "shell" | "local_shell")
+        | (Antigravity, "run_command") => LiveActivity::RunningCommands,
+        (Claude, "Glob" | "Grep" | "LS" | "WebSearch" | "ToolSearch" | "WebFetch")
+        | (Codex, "list_dir" | "grep_files" | "web_search")
+        | (Antigravity, "search_web") => LiveActivity::Searching,
+        (
+            Claude,
+            "Agent" | "Task" | "Workflow" | "SendMessage" | "AskUserQuestion" | "TodoWrite"
+            | "ExitPlanMode" | "ScheduleWakeup" | "CronCreate",
+        )
+        | (
+            Codex,
+            "update_plan"
+            | "collaboration.spawn_agent"
+            | "collaboration.send_message"
+            | "collaboration.followup_task"
+            | "send_message_to_user_async"
+            | "request_user_input_async",
+        )
+        | (
+            Antigravity,
+            "update_steps" | "send_message" | "invoke_subagent" | "schedule" | "ask_question",
+        ) => LiveActivity::CallingTools,
+        (_, name) if name.starts_with("mcp__") => LiveActivity::CallingTools,
+        _ => LiveActivity::Working,
     }
 }
 
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
-    use vapor_core::activity::{Client, kind_of};
     use vapor_proto::ProviderKind;
-    let client = match provider {
-        ProviderKind::Claude => Client::ClaudeCode,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    };
     let mut above_queue = false;
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
@@ -1084,11 +1104,7 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
             return LiveActivity::CallingTools;
         }
         if let Some((name, _)) = label.split_once('(') {
-            return match kind_of(client, name.trim_end()) {
-                Some(kind) => tool_activity(kind),
-                None if name.starts_with("mcp__") => LiveActivity::CallingTools,
-                None => LiveActivity::Working,
-            };
+            return tool_activity(provider, name.trim_end());
         }
         // A newer unrecognized activity overrides old tool labels above it.
         return LiveActivity::Working;
@@ -1279,14 +1295,6 @@ impl StatusTracker {
             .is_some_and(|status| status.activity == SessionActivity::Working)
     }
 
-    /// The client can return to the same activity after an automatic
-    /// approval. No public status change is required in that case.
-    pub(crate) fn working_detail(&self) -> Option<LiveActivity> {
-        let status = self.hold.as_ref().or(self.base.as_ref())?;
-        (status.activity == SessionActivity::Working)
-            .then_some(status.detail.unwrap_or(LiveActivity::Working))
-    }
-
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
@@ -1399,7 +1407,8 @@ pub enum ContinueAction {
 /// with a growing wait between attempts and a cap, and never once a person has typed.
 #[derive(Debug)]
 pub struct Continuation {
-    pub(crate) watch: RecoveryWatch,
+    /// After Enter: how long the client has to start, and when the sentence was sent
+    /// (Unix milliseconds).
     submitted: Option<(Instant, u64)>,
     enabled: bool,
     policy: ContinuationPolicy,
@@ -1433,7 +1442,6 @@ impl Continuation {
     pub fn new(enabled: bool, client_started_ms: u64) -> Self {
         Self {
             enabled,
-            watch: RecoveryWatch::default(),
             submitted: None,
             policy: ContinuationPolicy::default(),
             pace: Pace::default(),
@@ -1460,7 +1468,6 @@ impl Continuation {
     /// A new client took over the session (an account switch). Attempts already made still
     /// count toward the cap.
     pub fn client_replaced(&mut self, client_started_ms: u64) {
-        self.watch.note(RecoveryOutcome::Withdrawn, Instant::now());
         self.submitted = None;
         self.client_started_ms = client_started_ms;
         self.idle_since = None;
@@ -1491,7 +1498,6 @@ impl Continuation {
     /// Discard the planned Enter if the text write failed or lost its permission.
     /// A partial write may have reached the editor. Keep the attempt charged.
     pub(crate) fn withheld(&mut self) {
-        self.watch.note(RecoveryOutcome::Withheld, Instant::now());
         self.pending_enter = None;
         self.idle_since = None;
         self.next_read = None;
@@ -1499,7 +1505,6 @@ impl Continuation {
 
     /// Only the wrapper can confirm the write itself succeeded.
     pub(crate) fn submitted(&mut self, seen: Observed) {
-        self.watch.note(RecoveryOutcome::Submitted, seen.now);
         self.submitted = Some((seen.now + self.pace.answer_grace * 2, seen.now_ms));
     }
 
@@ -1543,19 +1548,10 @@ impl Continuation {
             self.turn_seen = true;
         }
         if let Some((until, sent)) = self.submitted {
-            let outcome =
-                if last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= sent) {
-                    RecoveryOutcome::Withdrawn
-                } else if working {
-                    RecoveryOutcome::Started
-                } else if now >= until {
-                    RecoveryOutcome::Unconfirmed
-                } else if !clear_to_submit {
-                    RecoveryOutcome::Withdrawn
-                } else {
-                    return ContinueAction::Nothing;
-                };
-            self.watch.note(outcome, now);
+            let typed = last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= sent);
+            if !typed && !working && now < until && clear_to_submit {
+                return ContinueAction::Nothing;
+            }
             self.submitted = None;
         }
         if let Some((due, typed_ms, expected)) = &self.pending_enter {
@@ -1641,7 +1637,6 @@ impl Continuation {
                     self.next_read = None;
                     return ContinueAction::Nothing;
                 }
-                self.watch.begin(RecoveryKind::Transient, now);
                 match modes.typed_text(self.prompt) {
                     Ok(bytes) => {
                         self.attempts_ms.push(now_ms);
@@ -1651,7 +1646,6 @@ impl Continuation {
                     }
                     Err(refused) => {
                         // The sentence is fixed: a refusal now is a refusal every time.
-                        self.watch.note(RecoveryOutcome::Withheld, now);
                         self.enabled = false;
                         ContinueAction::Refused(refused)
                     }
@@ -1659,8 +1653,6 @@ impl Continuation {
             }
             ContinuationDecision::LeaveToPerson(reason) => {
                 if reason == TOO_MANY && self.gave_up_on.as_deref() != Some(failure.id.as_str()) {
-                    self.watch.begin(RecoveryKind::Transient, now);
-                    self.watch.note(RecoveryOutcome::Capped, now);
                     self.gave_up_on = Some(failure.id);
                     return ContinueAction::GaveUp(failure.summary);
                 }
@@ -2934,7 +2926,7 @@ mod tests {
             tracker.set_base(status.clone());
             assert!(
                 matches!(tracker.poll(start, 100, false), Some(PoolEvent::SessionStatus {
-                detail: Some(label), ..}) if label == expected && LiveActivity::from_label(&label).is_some())
+                detail: Some(label), ..}) if label == expected)
             );
             tracker.set_base(status);
             assert!(tracker.poll(start, 100, false).is_none());
@@ -3274,7 +3266,6 @@ mod tests {
         );
         assert!(tracker.poll(now, 3, false).is_none());
         assert!(!tracker.is_idle() && !tracker.is_working());
-        assert_eq!(tracker.working_detail(), None);
         tracker.set_base(Status::working());
         assert!(matches!(tracker.poll(now,4,false),
             Some(PoolEvent::SessionStatus {activity:SessionActivity::Working,attention:None,detail:Some(detail),..})

@@ -5,11 +5,8 @@
 //! limit lifts.
 
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, BasisPoints, HostId, ModelTier, ProviderKind,
-    QuotaWindow,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, HostId, ProviderKind, QuotaWindow,
 };
-
-use crate::contracts::{LimitDecision, RoutingPolicy};
 
 /// What work leaves for mission managers in the last login with room: a tenth.
 pub const RESERVE: BasisPoints = BasisPoints(1_000);
@@ -30,26 +27,14 @@ pub struct RankKey {
     pub account_id: AccountId,
 }
 
-/// Context for deciding how to respond when an active session hits a provider limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LimitContext {
-    pub current_provider: ProviderKind,
-    pub has_queued_images: bool,
-    pub current_tier: ModelTier,
-    pub earned_reset_tried: bool,
-    pub host_id: HostId,
-    pub now_secs: u64,
-    pub current_account: AccountId,
-    pub exclude_accounts: Vec<AccountId>,
-}
-
-/// Returns `true` if the account's 5-hour usage is at or above 90% (`BasisPoints::NINETY_PERCENT`).
-pub fn is_five_hour_demoted(account: &AccountRecord) -> bool {
-    account
-        .usage
-        .as_ref()
-        .and_then(|u| u.five_hour.as_ref())
-        .is_some_and(|w| w.used >= BasisPoints::NINETY_PERCENT)
+/// Whether at most a tenth of the account's five-hour limit is left. Once its reset has
+/// passed, the limit is empty and what was used of it doesn't matter.
+pub fn is_five_hour_demoted(account: &AccountRecord, now_secs: u64) -> bool {
+    let five_hour = account.usage.as_ref().and_then(|u| u.five_hour.as_ref());
+    five_hour.is_some_and(|w| {
+        w.used >= BasisPoints::NINETY_PERCENT
+            && w.resets_at_secs.is_none_or(|reset| reset > now_secs)
+    })
 }
 
 /// Computes the place of an account in the order at `now_secs`. Its week sets the reset. A
@@ -62,7 +47,7 @@ pub fn rank_key(account: &AccountRecord, now_secs: u64) -> RankKey {
         .and_then(|w| w.resets_at_secs)
         .filter(|reset| *reset > now_secs);
     RankKey {
-        demoted_5h: is_five_hour_demoted(account),
+        demoted_5h: is_five_hour_demoted(account, now_secs),
         unscheduled: resets.is_none(),
         resets_at_secs: resets.unwrap_or(0),
         account_id: account.id.clone(),
@@ -91,7 +76,9 @@ pub fn left_at(account: &AccountRecord, at_secs: u64) -> Option<u16> {
 }
 
 /// The accounts that hold the reserve for a mission manager: signed in, with at least a
-/// tenth left.
+/// tenth left. A parked Antigravity login counts, because Vapor switches to it once the
+/// active one is empty. Without it, work would stop at a tenth of the active one and the
+/// switch would never come.
 pub fn reserve_holders<'a>(
     accounts: impl IntoIterator<Item = &'a AccountRecord>,
     now_secs: u64,
@@ -240,26 +227,39 @@ pub fn lifts_at(readiness: &AccountReadiness) -> Option<u64> {
 /// showed outranks a meter that says there is room without locking a harness out for days
 /// when no meter is full.
 pub fn limit_seen_until(account: &AccountRecord, now_secs: u64) -> u64 {
-    let mut earliest = now_secs.saturating_add(LIMIT_SEEN_SECS);
-    let Some(usage) = &account.usage else {
-        return earliest;
+    last_full(account, now_secs).unwrap_or_else(|| {
+        let hour = now_secs.saturating_add(LIMIT_SEEN_SECS);
+        let resets = resets(account, now_secs).map(|(at, _)| at);
+        resets.fold(hour, u64::min)
+    })
+}
+
+/// Whether a session reached a limit that no meter shows. [`lifts_at`] then says only when
+/// Vapor tries the login again, and nobody knows when it has room.
+pub fn limit_is_a_guess(account: &AccountRecord, now_secs: u64) -> bool {
+    let AccountReadiness::Limited { reason, .. } = &account.readiness else {
+        return false;
     };
-    let grouped = usage
-        .groups
-        .iter()
-        .flat_map(|g| g.five_hour.iter().chain(&g.weekly));
-    let mut latest_full = None;
-    for window in usage.five_hour.iter().chain(&usage.weekly).chain(grouped) {
-        let Some(at) = window.resets_at_secs.filter(|&at| at > now_secs) else {
-            continue;
-        };
-        if window.used >= BasisPoints::FULL {
-            latest_full = latest_full.max(Some(at));
-        } else {
-            earliest = earliest.min(at);
-        }
-    }
-    latest_full.unwrap_or(earliest)
+    reason == LIMIT_SEEN && last_full(account, now_secs).is_none()
+}
+
+/// The latest reset among the full meters of a login, the ones for some models included.
+fn last_full(account: &AccountRecord, now_secs: u64) -> Option<u64> {
+    let full = resets(account, now_secs).filter(|(_, used)| *used >= BasisPoints::FULL);
+    full.map(|(at, _)| at).max()
+}
+
+/// The resets still to come that a login's meters name, each with what is used.
+fn resets(account: &AccountRecord, now_secs: u64) -> impl Iterator<Item = (u64, BasisPoints)> + '_ {
+    account.usage.iter().flat_map(move |usage| {
+        let groups = usage.groups.iter();
+        let groups = groups.flat_map(|g| g.five_hour.iter().chain(&g.weekly));
+        let windows = usage.five_hour.iter().chain(&usage.weekly).chain(groups);
+        windows.filter_map(move |window| {
+            let at = window.resets_at_secs.filter(|&at| at > now_secs)?;
+            Some((at, window.used))
+        })
+    })
 }
 
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
@@ -287,62 +287,6 @@ pub fn is_account_eligible(
         return false;
     }
     !(has_queued_images && !account.supports_images)
-}
-
-/// Decides how to handle a provider limit hit:
-/// 1. Earned reset on the same account (if available and not yet tried).
-/// 2. Another account of the same provider, in pool order.
-/// 3. An account of another provider if `policy.allow_cross_provider`.
-/// 4. Otherwise `LimitDecision::Wait { reason }`.
-///
-/// The session keeps the tier it asked for in every case.
-pub fn decide_on_limit(
-    accounts: &[AccountRecord],
-    ctx: &LimitContext,
-    policy: &RoutingPolicy,
-) -> LimitDecision {
-    if !ctx.earned_reset_tried
-        && let Some(current) = accounts.iter().find(|a| a.id == ctx.current_account)
-        && !operator_hold(&current.readiness)
-        && current.readiness != AccountReadiness::SignedOut
-        && current
-            .usage
-            .as_ref()
-            .is_some_and(|u| u.earned_reset_available)
-    {
-        return LimitDecision::RedeemEarnedReset {
-            account_id: current.id.clone(),
-        };
-    }
-
-    let next = rank_accounts(accounts, ctx.now_secs)
-        .into_iter()
-        .filter(|acc| acc.provider == ctx.current_provider || policy.allow_cross_provider)
-        .filter(|acc| {
-            acc.id != ctx.current_account
-                && is_account_eligible(
-                    acc,
-                    &ctx.host_id,
-                    &ctx.exclude_accounts,
-                    ctx.has_queued_images,
-                    ctx.now_secs,
-                )
-        })
-        // Equal keys keep the pool order.
-        .min_by_key(|acc| acc.provider != ctx.current_provider);
-    match next {
-        Some(acc) => LimitDecision::SwitchAccount {
-            account_id: acc.id.clone(),
-            provider: acc.provider,
-            tier: ctx.current_tier,
-        },
-        None => LimitDecision::Wait {
-            reason: format!(
-                "no eligible ready harness available for provider {}",
-                ctx.current_provider.as_str()
-            ),
-        },
-    }
 }
 
 #[cfg(test)]
@@ -392,8 +336,14 @@ mod tests {
         assert_eq!(limit_seen_until(&account, 100), 80_000);
         assert_eq!(limit_seen_until(&account, 80_000), 83_600);
         account.usage.as_mut().unwrap().five_hour = Some(window(2_000, Some(1_000)));
+        account.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(80_000),
+            reason: LIMIT_SEEN.into(),
+        };
+        assert!(!limit_is_a_guess(&account, 100), "a full meter names it");
         // No meter is full: earliest reset if within an hour, otherwise capped at an hour.
         account.usage.as_mut().unwrap().groups.clear();
+        assert!(limit_is_a_guess(&account, 100));
         assert_eq!(limit_seen_until(&account, 100), 1_000);
         assert_eq!(limit_seen_until(&account, 1_000), 4_600);
         // Only a multi-day weekly meter with headroom: cap cooldown at an hour, not days.
@@ -401,7 +351,9 @@ mod tests {
         assert_eq!(limit_seen_until(&account, 100), 3_700);
         assert!(!account_limit(&account, 100));
         account.usage.as_mut().unwrap().weekly = Some(window(10_000, Some(90_000)));
+        account.readiness = AccountReadiness::Ready;
         assert!(account_limit(&account, 100));
+        assert!(!limit_is_a_guess(&account, 100), "it is in no pause");
         assert!(!account_limit(&account, 90_000));
         assert_eq!(lifts_at(&account.readiness), None);
         assert_eq!(
@@ -574,23 +526,19 @@ mod tests {
     #[test]
     fn a_nearly_full_five_hour_limit_puts_a_login_behind_a_later_reset() {
         let now = 1_000_000;
-        let login = |id: &str, five_hour, secs_left| {
-            with_usage(
-                make_account(id, ProviderKind::Claude),
-                now,
-                Some(five_hour),
-                Some(10),
-                secs_left,
-                false,
-            )
+        let first = |five_hour, resets_at_secs| {
+            let soon = make_account("soon", ProviderKind::Claude);
+            let mut soon = with_usage(soon, now, Some(five_hour), Some(10), Some(60), false);
+            let window = soon.usage.as_mut().unwrap().five_hour.as_mut().unwrap();
+            window.resets_at_secs = resets_at_secs;
+            let accounts = [soon, make_account("unread", ProviderKind::Claude)];
+            rank_accounts(&accounts, now)[0].id.0.clone()
         };
-        for (five_hour, first) in [(89, "soon"), (90, "unread")] {
-            let accounts = [
-                login("soon", five_hour, Some(60)),
-                make_account("unread", ProviderKind::Claude),
-            ];
-            assert_eq!(rank_accounts(&accounts, now)[0].id.0, first);
-        }
+        assert_eq!(first(89, Some(now + 1)), "soon");
+        assert_eq!(first(90, Some(now + 1)), "unread");
+        assert_eq!(first(90, None), "unread");
+        // Its five hours are over, so all of the limit is there again.
+        assert_eq!(first(100, Some(now)), "soon");
     }
 
     #[test]
@@ -707,145 +655,18 @@ mod tests {
     }
 
     #[test]
-    fn a_hold_never_spends_an_earned_reset() {
-        let mut current = make_account("paused", ProviderKind::Claude);
-        current.usage = Some(UsageSnapshot {
-            earned_reset_available: true,
-            ..Default::default()
-        });
-        let alt = make_account("available", current.provider);
-        let ctx = LimitContext {
-            current_account: current.id.clone(),
-            current_provider: current.provider,
-            current_tier: ModelTier::Standard,
-            host_id: HostId("host".into()),
-            exclude_accounts: vec![],
-            earned_reset_tried: false,
-            has_queued_images: false,
-            now_secs: 100,
+    fn a_login_of_another_host_or_without_images_is_not_eligible() {
+        let host = HostId("host-1".into());
+        let fits = |account: &AccountRecord, images| {
+            is_account_eligible(account, &host, &[], images, 1_000_000)
         };
-        let policy = RoutingPolicy::default();
-        for state in [
-            hold_readiness("pause".into(), Some(200)),
-            hold_readiness("pause".into(), None),
-            AccountReadiness::SignedOut,
-        ] {
-            current.readiness = state;
-            assert_eq!(
-                decide_on_limit(&[current.clone(), alt.clone()], &ctx, &policy),
-                LimitDecision::SwitchAccount {
-                    account_id: alt.id.clone(),
-                    provider: alt.provider,
-                    tier: ctx.current_tier,
-                }
-            );
-            assert!(matches!(
-                decide_on_limit(std::slice::from_ref(&current), &ctx, &policy),
-                LimitDecision::Wait { .. }
-            ));
-        }
-    }
-
-    #[test]
-    fn decide_on_limit_tries_the_reset_then_this_provider_then_another() {
-        let now = 1_000_000;
-        let policy = RoutingPolicy::default();
-        let mut current = with_usage(
-            make_account("claude-1", ProviderKind::Claude),
-            now,
-            Some(100),
-            Some(40),
-            Some(WEEK_SECS / 2),
-            true,
-        );
-        current.readiness = AccountReadiness::Limited {
-            resets_at_secs: Some(now + 3600),
-            reason: "5h limit".into(),
-        };
-        // Neither a week that is nearly used up nor two sessions at once lowers the model.
-        let mut alt = with_usage(
-            make_account("claude-2", ProviderKind::Claude),
-            now,
-            Some(10),
-            Some(85),
-            Some(WEEK_SECS / 2),
-            false,
-        );
-        alt.active_frontier_sessions = 2;
-        let mut agy = with_usage(
-            make_account("agy-1", ProviderKind::Antigravity),
-            now,
-            Some(10),
-            Some(85),
-            Some(WEEK_SECS / 3),
-            false,
-        );
-        agy.active_frontier_sessions = 2;
-        let mut ctx = LimitContext {
-            current_account: current.id.clone(),
-            current_provider: ProviderKind::Claude,
-            current_tier: ModelTier::Frontier,
-            host_id: HostId("host-1".into()),
-            exclude_accounts: vec![],
-            earned_reset_tried: false,
-            has_queued_images: false,
-            now_secs: now,
-        };
-        let accounts = [current.clone(), alt.clone(), agy.clone()];
-        assert_eq!(
-            decide_on_limit(&accounts, &ctx, &policy),
-            LimitDecision::RedeemEarnedReset {
-                account_id: current.id.clone()
-            }
-        );
-
-        ctx.earned_reset_tried = true;
-        let switch = |to: &AccountRecord| LimitDecision::SwitchAccount {
-            account_id: to.id.clone(),
-            provider: to.provider,
-            tier: ModelTier::Frontier,
-        };
-        assert_eq!(decide_on_limit(&accounts, &ctx, &policy), switch(&alt));
-        ctx.exclude_accounts.push(alt.id.clone());
-        assert_eq!(decide_on_limit(&accounts, &ctx, &policy), switch(&agy));
-        let stay = RoutingPolicy {
-            allow_cross_provider: false,
-            ..policy
-        };
-        assert!(matches!(
-            decide_on_limit(&accounts, &ctx, &stay),
-            LimitDecision::Wait { .. }
-        ));
-    }
-
-    #[test]
-    fn decide_on_limit_respects_pinned_host_and_images() {
-        let now = 1_000_000;
-        let policy = RoutingPolicy::default();
-        let mut current = make_account("claude-1", ProviderKind::Claude);
-        current.readiness = AccountReadiness::Limited {
-            resets_at_secs: None,
-            reason: "limited".into(),
-        };
-        let mut wrong_host = make_account("claude-2", ProviderKind::Claude);
-        wrong_host.pinned_host = Some(HostId("other-host".into()));
-
-        let mut no_images = make_account("claude-3", ProviderKind::Claude);
-        no_images.supports_images = false;
-
-        let ctx = LimitContext {
-            current_account: AccountId("claude-1".into()),
-            current_provider: ProviderKind::Claude,
-            current_tier: ModelTier::Frontier,
-            host_id: HostId("host-1".into()),
-            exclude_accounts: vec![],
-            earned_reset_tried: true,
-            has_queued_images: true,
-            now_secs: now,
-        };
-
-        let decision = decide_on_limit(&[current, wrong_host, no_images], &ctx, &policy);
-        assert!(matches!(decision, LimitDecision::Wait { .. }));
+        let mut account = make_account("claude-2", ProviderKind::Claude);
+        account.supports_images = false;
+        assert!(fits(&account, false) && !fits(&account, true));
+        account.supports_images = true;
+        assert!(fits(&account, true));
+        account.pinned_host = Some(HostId("other-host".into()));
+        assert!(!fits(&account, false));
     }
 
     fn arb_quota_window() -> impl Strategy<Value = Option<QuotaWindow>> {
@@ -963,7 +784,7 @@ mod tests {
             let ranked = rank_accounts(&accounts, now);
             let mut seen_demoted = false;
             for acc in ranked {
-                let demoted = is_five_hour_demoted(acc);
+                let demoted = is_five_hour_demoted(acc, now);
                 if seen_demoted {
                     prop_assert!(demoted, "non-demoted account appeared after demoted account");
                 }
@@ -984,7 +805,7 @@ mod tests {
                 window.resets_at_secs.filter(|at| *at > now)
             };
             for pair in rank_accounts(&accounts, now).windows(2) {
-                if is_five_hour_demoted(pair[0]) == is_five_hour_demoted(pair[1])
+                if is_five_hour_demoted(pair[0], now) == is_five_hour_demoted(pair[1], now)
                     && let Some(second) = resets(pair[1])
                 {
                     prop_assert!(resets(pair[0]).is_some_and(|first| first <= second));

@@ -111,8 +111,8 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     // Possession of the person's token cannot authorize a wrapped process, or an
     // unidentified peer while a wrapper is running.
     for peer in [inside, Peer::Unknown] {
-        let tasks = json!({"host_id":state.host_id().0,"tasks":[{"task_id":"focus","session_id":"wrapper-1"}]});
-        let (status, _) = post(&state, "/v1/history/session-summaries", peer, tasks).await;
+        let session = json!({"session_id": "claude:000000000000000000000001"});
+        let (status, _) = post(&state, "/v1/history/forget", peer, session).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
     let start = json!({"prompt":"hello","route":{"choice":"auto","ultra":false}});
@@ -491,7 +491,7 @@ async fn a_program_that_a_client_left_behind_still_belongs_to_the_session() {
 
     let own = std::process::id();
     let state = daemon_with_a_session(own).await;
-    let daemon = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let daemon = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = daemon.local_addr().unwrap().port();
     let pty = portable_pty::native_pty_system();
     let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
@@ -505,13 +505,22 @@ async fn a_program_that_a_client_left_behind_still_belongs_to_the_session() {
     said.read_line(&mut left).unwrap();
     let left: u32 = left.trim().parse().unwrap();
     assert_ne!(vapor_os::peer::parent_pid(left), client.process_id());
-    let (connection, address) = daemon.accept().unwrap();
-    let server = connection.local_addr().unwrap();
-
-    let connected = Peer::Tcp {
-        server,
-        client: address,
+    let connection = async {
+        loop {
+            // Any program can knock at a fresh port, and be gone before anyone looks.
+            let (connection, client) = match daemon.accept().await {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                knock => knock.unwrap(),
+            };
+            let server = connection.local_addr().unwrap();
+            if vapor_os::peer::owns_loopback_connection(left, client, server) {
+                break (connection, Peer::Tcp { server, client });
+            }
+        }
     };
+    let limit = std::time::Duration::from_secs(20);
+    let connection = tokio::time::timeout(limit, connection).await;
+    let (_connection, connected) = connection.expect("the program holds a connection");
     for peer in [Peer::Process(left), connected] {
         assert!(not_from_a_session(&state, Some(peer)).is_err());
         assert!(from_session(&state, Some(peer), "wrapper-1").is_ok());

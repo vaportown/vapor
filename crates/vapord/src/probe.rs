@@ -16,11 +16,11 @@
 
 use crate::signins::{Login, Profile};
 use crate::trail::Identity;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -33,15 +33,8 @@ use vapor_proto::{
 use vapor_providers::antigravity::{
     FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
 };
-use vapor_providers::claude_reset::{
-    ClaudeResetCheckOutcome, check_claude_reset_via_browser, resolve_browser_token,
-    resolve_browser_url,
-};
-use vapor_providers::claude_usage::{
-    ClaudeUsageReport, SummaryWindows, holiday_reset_season, is_weekly_reset_candidate,
-    probe_claude_usage_sync,
-};
-use vapor_providers::codex_rpc::{no_reading, probe_codex_usage_sync};
+use vapor_providers::claude_usage::{ClaudeUsageReport, SummaryWindows, probe_claude_usage_sync};
+use vapor_providers::codex_rpc::{SIGNED_OUT, no_reading, probe_codex_usage_sync};
 
 /// A client usually answers in one to three seconds, and in over ten on a Mac that builds and
 /// tests in other windows.
@@ -50,71 +43,6 @@ const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// questions about the sign-in take seven seconds each and the reading eleven.
 const LOGIN_WITHIN: Duration = Duration::from_secs(60);
 const RESET_JITTER_SECS: u64 = 60;
-const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-const CLAUDE_RESET_CACHE_TTL_OFFER_SECS: u64 = 300;
-const CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS: u64 = 900;
-const CLAUDE_RESET_CACHE_TTL_NOT_CONNECTED_SECS: u64 = 60;
-
-#[derive(Debug, Clone)]
-struct CachedClaudeResetCheck {
-    offer_ready: bool,
-    checked_at_secs: u64,
-    ttl_secs: u64,
-}
-
-/// Browser cookies and CLI credentials can change independently of a pool label or ID.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ClaudeResetPayer {
-    pub key: String,
-    pub email: String,
-    pub personal_plan: Option<&'static str>,
-}
-
-pub(crate) fn claude_reset_payer(status: &Value, profile: &Path) -> Option<ClaudeResetPayer> {
-    let identity = crate::trail::claude_identity(status, profile)?;
-    let email = vapor_proto::login_address(status["email"].as_str()?)?;
-    Some(ClaudeResetPayer {
-        key: identity.key,
-        email: email.to_ascii_lowercase(),
-        personal_plan: match status["subscriptionType"].as_str() {
-            Some("pro") => Some("pro"),
-            Some("max") if status["planTier"] == "max_20x" => Some("ultra"),
-            Some("max") => Some("max"),
-            Some("ultra") => Some("ultra"),
-            _ => None,
-        },
-    })
-}
-
-struct ClaudeResetSlot {
-    payer_key: String,
-    resets_at_secs: Option<u64>,
-    reading: OnceLock<CachedClaudeResetCheck>,
-}
-
-type ResetCache = HashMap<String, Arc<ClaudeResetSlot>>;
-
-fn claude_reset_cache() -> &'static Mutex<ResetCache> {
-    static CACHE: OnceLock<Mutex<ResetCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Clears any cached `vapor-browser` reset-offer verification for `account_id`
-/// (e.g. immediately after a claim attempt, browser sign-in, or account removal).
-pub fn invalidate_claude_reset_cache(account_id: &str) {
-    if let Ok(mut guard) = claude_reset_cache().lock() {
-        guard.remove(account_id);
-    }
-}
-
-/// Clears cached negative (`offer_ready == false`) verification results so an explicit
-/// user-initiated `POST /v1/probe` immediately re-checks `claude.ai/settings/usage`
-/// (for example, right after signing in via `Connect claude.ai…`).
-pub fn invalidate_negative_claude_reset_caches() {
-    if let Ok(mut guard) = claude_reset_cache().lock() {
-        guard.retain(|_, slot| slot.reading.get().is_some_and(|r| r.offer_ready));
-    }
-}
 
 /// Probes local usage for enrolled accounts and returns only the accounts whose usage
 /// snapshot was updated.
@@ -308,8 +236,7 @@ pub(crate) async fn probe_observations(
         rotation,
         payers,
     } = scope;
-    let full = rotation.is_none();
-    let capacity = Arc::new(if full {
+    let capacity = Arc::new(if rotation.is_none() {
         load_vapor_usage_json(home_dir)
     } else {
         None
@@ -362,7 +289,6 @@ pub(crate) async fn probe_observations(
         jobs.spawn(async move {
             let mut account = account;
             let mut readiness_changed = false;
-            let mut reset_payer = None;
             let mut summary_windows = None;
             let mut banked = None;
             let mut login = None;
@@ -439,14 +365,6 @@ pub(crate) async fn probe_observations(
                                 observed == AccountReadiness::SignedOut || payer(a) != payer(b);
                             if let Some(path) = scope
                                 && !discard
-                                && unique_profile
-                            {
-                                reset_payer = claude_reset_payer(a, path).filter(|initial| {
-                                    claude_reset_payer(b, path).as_ref() == Some(initial)
-                                });
-                            }
-                            if let Some(path) = scope
-                                && !discard
                                 && collect_identity
                                 && unique_profile
                             {
@@ -490,43 +408,51 @@ pub(crate) async fn probe_observations(
                     }
                     if discard || (readiness_changed && usage.is_none()) {
                         let had_usage = account.usage.take().is_some();
-                        invalidate_claude_reset_cache(&account.id.0);
                         return (readiness_changed || had_usage)
                             .then_some((idx, Observation::without_meter(account)));
                     }
                     usage.map(|u| (u, identity))
                 }
                 ProviderKind::Codex => {
-                    probe_codex_usage_native(&bin, account.config_dir.as_deref(), now_secs)
-                        .await
-                        .map_err(|why| failed(&why))
-                        .ok()
-                        .map(|r| {
-                            let identity = if collect_identity
-                                && unique_profile
-                                && profile.is_some_and(|p| p.is_absolute() && p.is_dir())
-                            {
-                                crate::trail::codex_identity(&r)
-                            } else {
-                                None
-                            };
-                            if r.verified_chatgpt
-                                && r.ordinary_usage_allowed
-                                && !r.rate_limit_reached
-                                && stale_codex_session_limit(
-                                    &account.readiness,
-                                    account.usage.as_ref(),
-                                    &r.usage,
-                                    now_secs,
-                                )
-                            {
-                                account.readiness = vapor_proto::AccountReadiness::Ready;
-                                readiness_changed = true;
-                            }
-                            let credits = r.available_credits.iter();
-                            banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
-                            (r.usage, identity)
-                        })
+                    let folder = account.config_dir.as_deref();
+                    let read = probe_codex_usage_native(&bin, folder, now_secs).await;
+                    let signed_out = read.as_ref().is_err_and(|why| why == SIGNED_OUT);
+                    if signed_out
+                        && unique_profile
+                        && *vapor_core::lease::provider_readiness(&account)
+                            == vapor_proto::AccountReadiness::Ready
+                    {
+                        failed(SIGNED_OUT);
+                        account.usage = None;
+                        account.readiness = vapor_providers::onboarding::signed_out_of_codex();
+                        return Some((idx, Observation::without_meter(account)));
+                    }
+                    read.map_err(|why| failed(&why)).ok().map(|r| {
+                        let identity = if collect_identity
+                            && unique_profile
+                            && profile.is_some_and(|p| p.is_absolute() && p.is_dir())
+                        {
+                            crate::trail::codex_identity(&r)
+                        } else {
+                            None
+                        };
+                        if r.verified_chatgpt
+                            && r.ordinary_usage_allowed
+                            && !r.rate_limit_reached
+                            && stale_codex_session_limit(
+                                &account.readiness,
+                                account.usage.as_ref(),
+                                &r.usage,
+                                now_secs,
+                            )
+                        {
+                            account.readiness = vapor_proto::AccountReadiness::Ready;
+                            readiness_changed = true;
+                        }
+                        let credits = r.available_credits.iter();
+                        banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
+                        (r.usage, identity)
+                    })
                 }
                 ProviderKind::Antigravity => probe_antigravity_usage(&bin, now_secs)
                     .await
@@ -577,16 +503,6 @@ pub(crate) async fn probe_observations(
                 });
             if carried {
                 summary_windows = None;
-                usage.earned_reset_available = false;
-            } else if full && account.provider == ProviderKind::Claude {
-                let offer = verify_claude_reset_offer(
-                    &account,
-                    &usage,
-                    now_secs,
-                    &bin,
-                    reset_payer.as_ref(),
-                );
-                usage.earned_reset_available = timeout_at(end, offer).await.unwrap_or(false);
             }
             account.usage = Some(usage);
             Some((
@@ -950,121 +866,6 @@ pub(crate) async fn probe_claude_usage_native(
     })
     .await
     .map_err(|_| UNREADABLE.to_owned())?
-}
-
-/// Each request owns one slot. Invalidation or replacement prevents a late result
-/// from reintroducing an old credit after a new browser login or payer switch.
-fn reset_slot(id: &str, key: &str, reset: Option<u64>, now: u64) -> Option<Arc<ClaudeResetSlot>> {
-    let mut cache = claude_reset_cache().lock().ok()?;
-    if let Some(slot) = cache.get(id)
-        && slot.payer_key == key
-        && slot.resets_at_secs == reset
-        && slot.reading.get().is_some_and(|r| {
-            now.checked_sub(r.checked_at_secs)
-                .is_some_and(|age| age < r.ttl_secs)
-        })
-    {
-        return Some(Arc::clone(slot));
-    }
-    let slot = Arc::new(ClaudeResetSlot {
-        payer_key: key.to_owned(),
-        resets_at_secs: reset,
-        reading: OnceLock::new(),
-    });
-    cache.insert(id.to_owned(), Arc::clone(&slot));
-    Some(slot)
-}
-
-fn finish_reset_check(
-    id: &str,
-    slot: &Arc<ClaudeResetSlot>,
-    reading: CachedClaudeResetCheck,
-) -> bool {
-    let Ok(cache) = claude_reset_cache().lock() else {
-        return false;
-    };
-    let current = cache
-        .get(id)
-        .is_some_and(|active| Arc::ptr_eq(active, slot));
-    let offered = reading.offer_ready;
-    current && slot.reading.set(reading).is_ok() && offered
-}
-
-async fn verify_claude_reset_offer(
-    account: &AccountRecord,
-    snapshot: &UsageSnapshot,
-    now_secs: u64,
-    bin: &str,
-    payer: Option<&ClaudeResetPayer>,
-) -> bool {
-    let weekly_candidate = is_weekly_reset_candidate(snapshot, now_secs);
-    let Some((payer, path)) = payer
-        .zip(account.config_dir.as_deref().map(Path::new))
-        .filter(|_| weekly_candidate || holiday_reset_season(now_secs))
-    else {
-        invalidate_claude_reset_cache(&account.id.0);
-        return false;
-    };
-    let reset = snapshot.weekly.as_ref().and_then(|w| w.resets_at_secs);
-    let Some(slot) = reset_slot(&account.id.0, &payer.key, reset, now_secs) else {
-        return false;
-    };
-    if let Some(reading) = slot.reading.get() {
-        return reading.offer_ready;
-    }
-    let browser_url = resolve_browser_url();
-    let browser_token = resolve_browser_token();
-    let profile = account.id.0.clone();
-    let expected_email = payer.email.clone();
-
-    let outcome = crate::blocking::run(move || {
-        check_claude_reset_via_browser(
-            &browser_url,
-            browser_token.as_deref(),
-            &profile,
-            Some(&expected_email),
-            CLAUDE_BROWSER_CHECK_TIMEOUT,
-        )
-    })
-    .await
-    .unwrap_or_else(|_| ClaudeResetCheckOutcome::Unavailable {
-        reason: "claude reset verification task panicked".to_string(),
-    });
-
-    let (offer_ready, ttl_secs) = match outcome {
-        ClaudeResetCheckOutcome::HolidayOfferReady => (true, CLAUDE_RESET_CACHE_TTL_OFFER_SECS),
-        ClaudeResetCheckOutcome::OfferReady { .. } if weekly_candidate => {
-            (true, CLAUDE_RESET_CACHE_TTL_OFFER_SECS)
-        }
-        ClaudeResetCheckOutcome::OfferReady { .. } => (false, CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS),
-        ClaudeResetCheckOutcome::NotOffered { .. }
-        | ClaudeResetCheckOutcome::NeedsSignIn { .. } => {
-            (false, CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS)
-        }
-        ClaudeResetCheckOutcome::NotConnected => (false, CLAUDE_RESET_CACHE_TTL_NOT_CONNECTED_SECS),
-        ClaudeResetCheckOutcome::Unavailable { .. } => {
-            return false;
-        }
-    };
-
-    // The browser check may have taken several seconds. Recheck the native payer
-    // before returning the result or retaining it for subsequent probes.
-    let current = crate::trail::claude_status(bin, path)
-        .await
-        .as_ref()
-        .and_then(|v| claude_reset_payer(v, path));
-    if current.as_ref() != Some(payer) {
-        return false;
-    }
-    finish_reset_check(
-        &account.id.0,
-        &slot,
-        CachedClaudeResetCheck {
-            offer_ready,
-            checked_at_secs: now_secs,
-            ttl_secs,
-        },
-    )
 }
 
 async fn probe_codex_usage_native(
@@ -1579,61 +1380,6 @@ mod tests {
             config_dir: Some(home.join(".codex").to_string_lossy().into_owned()),
             ..sample_account(&format!("codex:{name}"), name, ProviderKind::Codex)
         }
-    }
-
-    #[tokio::test]
-    async fn cached_reset_offer_requires_current_native_payer() {
-        let account = sample_account("claude:reset-payer-test", "Old label", ProviderKind::Claude);
-        let snapshot = UsageSnapshot {
-            observed_at_secs: 100,
-            five_hour: None,
-            weekly: Some(QuotaWindow {
-                used: BasisPoints(10_000),
-                resets_at_secs: Some(100_000),
-                window_secs: WEEKLY_WINDOW_SECS,
-            }),
-            groups: vec![],
-            earned_reset_available: false,
-        };
-        let first = serde_json::json!({"loggedIn":true,"authMethod":"claude.ai","orgId":"org-a","accountId":"seat","email":"A@example.org"});
-        let mut second = first.clone();
-        second["orgId"] = "org-b".into();
-        let a = claude_reset_payer(&first, Path::new("/profile")).unwrap();
-        let b = claude_reset_payer(&second, Path::new("/profile")).unwrap();
-        assert_ne!(a.key, b.key);
-        assert_eq!(a.email, "a@example.org");
-        let mut unknown = first.clone();
-        unknown["email"] = Value::Null;
-        assert!(claude_reset_payer(&unknown, Path::new("/profile")).is_none());
-
-        let id = &account.id.0;
-        let slot_a = reset_slot(id, &a.key, Some(100_000), 100).unwrap();
-        let credit = || CachedClaudeResetCheck {
-            offer_ready: true,
-            checked_at_secs: 100,
-            ttl_secs: 300,
-        };
-        assert!(finish_reset_check(id, &slot_a, credit()));
-        assert!(
-            reset_slot(id, &a.key, Some(100_000), 101)
-                .unwrap()
-                .reading
-                .get()
-                .unwrap()
-                .offer_ready
-        );
-        let slot_b = reset_slot(id, &b.key, Some(100_000), 101).unwrap();
-        assert!(slot_b.reading.get().is_none());
-        assert!(!finish_reset_check(id, &slot_a, credit()));
-        assert!(!verify_claude_reset_offer(&account, &snapshot, 101, "/no-provider", None).await);
-        assert!(!finish_reset_check(id, &slot_b, credit()));
-
-        let in_flight = reset_slot(id, &a.key, Some(100_000), 102).unwrap();
-        let current = reset_slot(id, &b.key, Some(100_000), 102).unwrap();
-        assert!(!finish_reset_check(id, &in_flight, credit()));
-        assert!(current.reading.get().is_none());
-        assert!(finish_reset_check(id, &current, credit()));
-        invalidate_claude_reset_cache(id);
     }
 
     #[tokio::test]
@@ -3686,6 +3432,9 @@ exit 3
     async fn a_login_that_never_answers_cannot_hold_the_pass() {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("claude");
+        let asked = home.path().join("asked");
+        // It gives up after a while. The end of the test takes the folder away, and with that
+        // it stops at once.
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
@@ -3693,10 +3442,11 @@ exit 3
 cd "$CLAUDE_CONFIG_DIR" || exit 2
 : > asked
 tries=0
-while [ ! -f over ] && [ "$tries" -lt 500 ]; do
+while [ -f asked ] && [ "$tries" -lt 500 ]; do
     tries=$((tries + 1))
     sleep 0.01
 done
+rm -f asked
 exit 3
 "#,
             0o700,
@@ -3719,12 +3469,12 @@ exit 3
             ProbeScope::default(),
         );
         let time_passes = async {
-            until_exists(&home.path().join("asked")).await;
+            until_exists(&asked).await;
             tokio::time::pause();
             tokio::time::advance(LOGIN_WITHIN).await;
         };
         let (pass, ()) = tokio::join!(pass, time_passes);
-        fs::write(home.path().join("over"), "").unwrap();
+        assert!(asked.exists(), "the pass waited until the client gave up");
         let read: Vec<_> = pass.observations.iter().map(|o| &o.account.id).collect();
         assert_eq!(read, [&accounts[1].id]);
         assert_eq!(pass.trouble[&accounts[0].id], TOO_LONG);

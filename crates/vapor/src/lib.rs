@@ -13,7 +13,6 @@ const _: () = assert!(vapor_os::secrets::TEST_BUILD);
 
 pub mod approvals;
 pub mod approve_hook;
-pub mod attention_cli;
 pub mod autopilot;
 pub mod client;
 pub mod completions;
@@ -22,7 +21,6 @@ pub mod doctor;
 mod embedded_text;
 pub mod event_cli;
 mod followup;
-mod health;
 mod history_cli;
 mod home_link;
 mod host_facts;

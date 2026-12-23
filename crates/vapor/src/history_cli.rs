@@ -1,9 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use crate::client::{DEFAULT_DAEMON_URL, VaporClient, encode_path_segment};
+use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use std::io::Read;
-use vapor_proto::chapters::{AttachmentQuery, TurnQuery};
+use vapor_proto::chapters::ChapterQuery;
 use vapor_search::history;
 
 fn input(cap: u64) -> Result<Vec<u8>, String> {
@@ -19,81 +19,32 @@ fn input(cap: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-pub(crate) async fn read(
-    client: &VaporClient,
-    home: &std::path::Path,
-    mode: &str,
-    request: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let mut original = None;
-    let mut media = None;
-    if mode == "turn" {
-        original = Some(
-            serde_json::from_value::<TurnQuery>(request.clone())
-                .ok()
-                .filter(TurnQuery::valid)
-                .ok_or("Invalid original reply query")?,
-        );
-    } else if mode == "attachment" {
-        media = Some(
-            serde_json::from_value::<AttachmentQuery>(request.clone())
-                .ok()
-                .filter(AttachmentQuery::valid)
-                .ok_or("Invalid attachment query")?,
-        );
-    } else if mode == "chapters" {
-        let query: vapor_proto::chapters::ChapterQuery =
-            serde_json::from_value(request.clone()).map_err(|_| "Invalid chapter query")?;
-        if !query.valid() {
-            return Err("Invalid chapter query".into());
+fn chapter_path(bytes: &[u8]) -> Result<String, &'static str> {
+    const INVALID: &str = "Invalid chapter query";
+    let query: ChapterQuery = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    if !query.valid() {
+        return Err(INVALID);
+    }
+    let mut pairs = form_urlencoded::Serializer::new(String::new());
+    pairs
+        .append_pair("host_id", &query.host_id)
+        .append_pair("task_id", &query.task_id);
+    for (key, value) in [
+        ("session_id", query.session_id),
+        ("timeline", query.timeline),
+        ("earlier", query.earlier),
+    ] {
+        if let Some(value) = value {
+            pairs.append_pair(key, &value);
         }
-    } else {
-        return Err("Invalid history query".into());
     }
-    let mut pairs = Vec::new();
-    for (k, v) in request.as_object().ok_or("Invalid history query")? {
-        if v.is_null() {
-            continue;
-        }
-        let value = v
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| v.as_u64().map(|n| n.to_string()))
-            .or_else(|| v.as_bool().map(|b| b.to_string()))
-            .ok_or("Invalid history query")?;
-        pairs.push(format!("{k}={}", encode_path_segment(&value)));
+    if let Some(first) = query.expand {
+        pairs.append_pair("expand", &first.to_string());
     }
-    let answer = client
-        .actor_request(
-            "GET",
-            &format!("/v1/history/{mode}?{}", pairs.join("&")),
-            None,
-            None,
-            None,
-            || crate::shared::write_token(None, None, Some(home)),
-        )
-        .await?;
-    if original.is_none() && media.is_none() {
-        return Ok(answer);
+    if query.completion_only {
+        pairs.append_pair("completion_only", "true");
     }
-    if answer["state"] == "unavailable" {
-        // A refusal cannot carry cached bytes or stale text.
-        let reason = answer["reason"]
-            .as_str()
-            .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-            .unwrap_or("withheld");
-        return Ok(serde_json::json!({"state":"unavailable","reason":reason}));
-    }
-    let valid = if let Some(q) = original {
-        serde::Deserialize::deserialize(&answer).is_ok_and(|row| q.accepts(&row))
-    } else {
-        media.is_some_and(|q| {
-            serde::Deserialize::deserialize(&answer).is_ok_and(|row| q.accepts(&row))
-        })
-    };
-    valid
-        .then_some(answer)
-        .ok_or_else(|| "The reply does not match this turn.".into())
+    Ok(format!("/v1/history/chapters?{}", pairs.finish()))
 }
 
 // The order is part of the person’s choice. Never guess an intended
@@ -267,9 +218,10 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
                 .map_err(|_| "Invalid session summaries")?
         }
         ["chapters", "--query-stdin"] => {
-            let request: serde_json::Value =
-                serde_json::from_slice(&input(8192)?).map_err(|_| "Invalid history query")?;
-            read(&client, &home, "chapters", request).await?
+            let path = chapter_path(&input(8192)?)?;
+            client
+                .actor_request("GET", &path, None, None, None, person)
+                .await?
         }
         ["forget", session] if history::valid_session(session) => {
             let body = serde_json::to_vec(&serde_json::json!({"session_id":session}))
@@ -297,6 +249,24 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unambiguous_chapter_query_can_choose_the_request_path() {
+        let path =
+            chapter_path(br#"{"host_id":"h","task_id":"t","session_id":"s","expand":2}"#).unwrap();
+        assert_eq!(
+            path,
+            "/v1/history/chapters?host_id=h&task_id=t&session_id=s&expand=2"
+        );
+        for bad in [
+            r#"{"host_id":"h","task_id":"t","task_id":"other"}"#,
+            r#"{"host_id":"h","task_id":"t","turn":1}"#,
+            r#"{"host_id":"h","task_id":"t","attachment_id":"photo"}"#,
+            r#"{"host_id":"h","task_id":"t","expand":0}"#,
+        ] {
+            assert!(chapter_path(bad.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn a_session_check_can_only_print_the_two_known_labels() {

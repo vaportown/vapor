@@ -4,7 +4,6 @@
 //! Provider adapters for Claude Code, Codex, and Antigravity (`agy`).
 
 pub mod agy_login;
-pub mod agy_update;
 pub mod antigravity;
 pub mod approval_hook;
 pub mod browser;
@@ -12,10 +11,12 @@ pub mod claude;
 pub mod claude_auth;
 pub mod claude_login;
 pub mod claude_reset;
+pub mod claude_running;
 pub mod claude_usage;
+pub mod client_update;
 pub mod codex;
 pub mod codex_rpc;
-pub mod codex_timing;
+pub mod codex_running;
 pub mod completed_turn;
 pub mod conversation;
 pub mod digest;
@@ -23,8 +24,6 @@ pub mod host_identity;
 pub mod import;
 pub mod interrupted;
 pub mod judge;
-pub mod reset_eligibility;
-pub use judge::agent;
 pub mod links;
 pub mod manager_turn;
 pub mod mission_receipts;
@@ -37,6 +36,7 @@ pub mod opencode;
 pub mod primer;
 mod questions;
 pub mod recent;
+pub mod reset_eligibility;
 pub mod rex_recovery;
 pub mod stage;
 pub mod trail;

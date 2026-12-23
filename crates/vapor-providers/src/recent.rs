@@ -14,11 +14,14 @@ mod tail;
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use tail::{Tail, Take};
+use std::time::SystemTime;
+use tail::{LINE, Tail, Take};
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
+use vapor_os::private_file::open_regular;
 use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
 use vapor_proto::{AccountRecord, ProviderKind};
 
@@ -39,6 +42,11 @@ pub struct Record {
     tail: Tail,
     take: Take,
     shelf: Shelf,
+    rollouts: Option<SystemTime>,
+}
+
+fn folder_changed(path: &Path) -> Option<SystemTime> {
+    path.parent()?.metadata().ok()?.modified().ok()
 }
 
 impl Record {
@@ -59,8 +67,33 @@ impl Record {
             home: home.into(),
             ..Shelf::default()
         };
+        let rollouts = (login.provider == ProviderKind::Codex)
+            .then(|| folder_changed(&path))
+            .flatten();
         let tail = Tail::new(path);
-        Some(Self { tail, take, shelf })
+        Some(Self {
+            tail,
+            take,
+            shelf,
+            rollouts,
+        })
+    }
+
+    /// Codex can start another file for the same ID. Look up the newest rollout only
+    /// when the directory changes, so an ordinary append needs no directory scan.
+    pub fn follow_rollout(&mut self, find: impl FnOnce() -> Option<Self>) {
+        if let Some(before) = self.rollouts
+            && let Some(now) = folder_changed(&self.tail.path)
+            && before != now
+            && let Some(mut latest) = find()
+        {
+            if latest.tail.path != self.tail.path {
+                latest.shelf.changed = true;
+                *self = latest;
+            } else {
+                self.rollouts = Some(now);
+            }
+        }
     }
 
     /// Reads what is new, or older moments while there are few, and says whether one came or
@@ -69,6 +102,27 @@ impl Record {
         let read = self.tail.read(&mut self.shelf, self.take);
         self.shelf.trim();
         read.map(|()| std::mem::take(&mut self.shelf.changed))
+    }
+
+    /// What the person asked first. A copy begins with what they asked in another conversation,
+    /// and they may have made Vapor forget that one.
+    pub fn first_request(&self) -> Option<String> {
+        let mut shelf = Shelf::default();
+        let start = open_regular(&self.tail.path).ok()?.take(LINE);
+        for line in BufReader::new(start).split(b'\n') {
+            let Ok(row) = serde_json::from_slice::<Value>(&line.ok()?) else {
+                continue;
+            };
+            if row["forkedFrom"].is_object() || row["payload"]["forked_from_id"].is_string() {
+                return None;
+            }
+            (self.take)(&mut shelf, &row);
+            let mut said = shelf.entries.drain(..).map(|entry| entry.moment);
+            if let Some(asked) = said.find(|moment| moment.kind == MomentKind::Asked) {
+                return Some(asked.text);
+            }
+        }
+        None
     }
 
     /// Whether the next look goes further back. What it finds stands before these moments.
@@ -102,12 +156,39 @@ struct Entry {
     moment: Moment,
 }
 
+/// Keep the brief or task from a mission opening, before a long log can crowd it out.
+/// An ordinary request can have the same headings, so check how Vapor addresses the agent.
+pub fn mission_request(text: &str) -> Cow<'_, str> {
+    const CHAT: &str = "You are the chat of a Vapor mission. The person talks to you here.";
+    const RESTART: &str = "\n\nYou began this before, and Vapor can't bring that conversation \
+                           back. This came after it:\n\n";
+    let prompt = text.trim_start();
+    if prompt.starts_with(CHAT) {
+        let brief = prompt.split_once("\n\nThe brief:\n\n");
+        return Cow::Borrowed(brief.map_or("", |(_, brief)| brief));
+    }
+    let first = prompt.lines().next().unwrap_or_default();
+    if first.starts_with("You are ")
+        && first.contains(", a worker of the Vapor mission \"")
+        && first.contains("\". Do the work below and nothing else.")
+    {
+        let work = prompt.split_once("\n\nYour work:\n\n");
+        let task = work.map_or("", |(_, task)| task);
+        if let Some((task, next)) = task.split_once(RESTART) {
+            return Cow::Owned(format!("{task}\n\n{next}"));
+        }
+        return Cow::Borrowed(task);
+    }
+    Cow::Borrowed(text)
+}
+
 impl Shelf {
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
         self.entries.push_back(Entry {
             call: call.to_owned(),
-            open: false,
+            // A command or edit can still be refused until its result arrives.
+            open: matches!(kind, MomentKind::Ran | MomentKind::Edited) && !call.is_empty(),
             moment: Moment {
                 at: self.now,
                 kind,
@@ -122,18 +203,28 @@ impl Shelf {
     }
 
     /// The moment whose result came.
-    fn result(&mut self, call: &str) -> Option<&mut Moment> {
+    fn result(&mut self, call: &str, finished: bool) -> Option<&mut Moment> {
         let its = |entry: &&mut Entry| !call.is_empty() && entry.call == call;
         let entry = self.entries.iter_mut().rev().find(its)?;
+        if entry.open && !finished {
+            return None;
+        }
         (self.changed, entry.open) = (true, false);
         Some(&mut entry.moment)
     }
 
     /// What the person or the agent wrote. Vapor types into sessions, too, and that is neither.
     fn words(&mut self, kind: MomentKind, text: &str) {
-        let vapor = is_vapor_automated_prompt(text) || is_question_reply(text);
-        if !text.trim().is_empty() && (kind != MomentKind::Asked || !vapor) {
-            self.add("", kind, text);
+        let text = if kind == MomentKind::Asked {
+            if is_vapor_automated_prompt(text) || is_question_reply(text) {
+                return;
+            }
+            mission_request(text)
+        } else {
+            Cow::Borrowed(text)
+        };
+        if !text.trim().is_empty() {
+            self.add("", kind, &text);
         }
     }
 
@@ -191,6 +282,21 @@ fn printed(moment: &mut Moment, text: &str, code: i64) {
     if moment.lines.is_empty() {
         came_back(moment, &format!("Exit code {code}"), LineKind::Failed);
     }
+}
+
+/// Keep the proposal and its outcome. The client's instructions to the model
+/// and the lines of a proposed edit don't belong in the preview.
+fn unsuccessful(moment: &mut Moment, refused: bool) {
+    let tool = match moment.kind {
+        MomentKind::Ran => "Command ",
+        MomentKind::Edited => "Edit ",
+        _ => "",
+    };
+    moment.kind = MomentKind::Used;
+    moment.text.insert_str(0, tool);
+    (moment.added, moment.removed) = (None, None);
+    let outcome = if refused { "refused" } else { "failed" };
+    came_back(moment, outcome, LineKind::Failed);
 }
 
 /// Counts the lines that an edit changed, and puts the first ones under a moment.

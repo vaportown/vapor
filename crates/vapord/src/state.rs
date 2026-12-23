@@ -7,7 +7,6 @@ pub(crate) mod archive;
 mod browser_needs;
 #[cfg(test)]
 mod codex_reset_tests;
-mod health;
 mod lease_origins;
 pub(crate) use lease_origins::LocalLeases;
 mod reset_checks;
@@ -222,7 +221,6 @@ struct RuntimeNotes {
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
     usage: crate::home::usage::Notes,
-    health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
@@ -234,6 +232,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    resets: crate::resets::Notes,
     trouble: crate::probe::Trouble,
     usage_payers: crate::probe::Payers,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
@@ -251,7 +250,6 @@ struct RuntimeNotes {
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
-    browser_reset_lock: Mutex<()>,
     event_log: crate::events_v2::EventLogNotes,
     tokens: crate::tokens::TokenNotes,
     wrappers: crate::connections::Wrappers,
@@ -290,10 +288,10 @@ impl Default for RuntimeNotes {
             home: crate::home::Signal::default(),
             home_kept: crate::home::sessions::Kept::default(),
             usage: crate::home::usage::Notes::default(),
-            health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            resets: crate::resets::Notes::default(),
             trouble: crate::probe::Trouble::default(),
             usage_payers: crate::probe::Payers::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
@@ -319,7 +317,6 @@ impl Default for RuntimeNotes {
             .into(),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
-            browser_reset_lock: Mutex::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
             tokens: crate::tokens::TokenNotes::default(),
             wrappers: crate::connections::Wrappers::default(),
@@ -351,10 +348,27 @@ pub(crate) fn base_title(task: &TaskRecord) -> String {
     title.unwrap_or_else(|| task.cwd.clone())
 }
 
+/// The words that a title was made from, and the conversation they are in.
+#[derive(Clone, Copy)]
+pub(crate) enum TitleFrom<'a> {
+    Chapter(&'a str),
+    /// The first request of a session that a person started.
+    Request(&'a str),
+}
+
+/// The conversation whose first request gave the session the title that it has.
+fn named_by_request(task: &TaskRecord) -> Option<&str> {
+    let saved = task.facets.get(DaemonState::CHAPTER_TITLE)?;
+    let source = saved["source"].as_str();
+    source.filter(|_| saved["request"] == task.title.as_str())
+}
+
 /// A better name for a session that still has its first title: what its client wrote on the
-/// terminal, or the start of its prompt. A session that has a name keeps it.
+/// terminal, or the start of its prompt. A session that has a name keeps it, unless that is the
+/// start of its first request. The client's title says more.
 fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String> {
-    if !task.title.trim().is_empty() && task.title != base_title(task) {
+    let named = !task.title.trim().is_empty() && task.title != base_title(task);
+    if named && named_by_request(task).is_none() {
         return None;
     }
     builtin_session_name(&NameSignals {
@@ -812,6 +826,19 @@ impl DaemonState {
         &self.inner.runtime.claude_logins
     }
 
+    pub(crate) fn resets(&self) -> &crate::resets::Notes {
+        &self.inner.runtime.resets
+    }
+
+    /// Where the daemon keeps its private files.
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        let dir = self.inner.state_path.as_deref().and_then(Path::parent);
+        dir.filter(|dir| !dir.as_os_str().is_empty()).map_or_else(
+            || default_home_dir().join(".config/vapor"),
+            Path::to_path_buf,
+        )
+    }
+
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     pub(crate) fn slot_switches(&self) -> &crate::slot_switch::SlotSwitchNotes {
         &self.inner.runtime.slot_switches
@@ -1232,12 +1259,31 @@ impl DaemonState {
         }
         if let Some(title) = first_name(task, terminal_title) {
             let (state, id, old) = (self.clone(), task.id.clone(), task.title.clone());
-            spawn_background(async move { state.retitle(&id, &old, title).await });
+            // Forgetting the first request takes back a title that came after it, too.
+            let source = named_by_request(task).map(str::to_owned);
+            spawn_background(async move {
+                let from = source.as_deref().map(TitleFrom::Chapter);
+                state.retitle_from(&id, &old, title, from).await
+            });
+        } else if terminal_title.is_none() {
+            crate::home::sessions::name(self, task);
         }
     }
 
     /// Gives a session a new title, unless its title changed after `old` was read.
     pub(crate) async fn retitle(&self, id: &str, old: &str, title: String) -> bool {
+        self.retitle_from(id, old, title, None).await
+    }
+
+    const CHAPTER_TITLE: &str = "vapor.chapter_title";
+
+    pub(crate) async fn retitle_from(
+        &self,
+        id: &str,
+        old: &str,
+        title: String,
+        from: Option<TitleFrom<'_>>,
+    ) -> bool {
         let task = {
             let Ok(mut tasks) = self.inner.tasks.write() else {
                 return false;
@@ -1245,6 +1291,28 @@ impl DaemonState {
             let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
                 return false;
             };
+            if let Some(from) = from {
+                // Rex can record a person's choice without changing the title text.
+                if task.facets.contains_key(rex_panes::NAMED) {
+                    return false;
+                }
+                // A later turn can revise the same chapter many times. Save the
+                // name before the first revision, never another generated title.
+                let previous = match task.facets.get(Self::CHAPTER_TITLE) {
+                    Some(saved) if saved["generated"] != old => return false,
+                    Some(saved) => saved["previous"].as_str().unwrap_or(old),
+                    None => old,
+                };
+                let (source, request) = match from {
+                    TitleFrom::Chapter(source) => (source, None),
+                    TitleFrom::Request(source) => (source, Some(&title)),
+                };
+                let saved = serde_json::json!({
+                    "source": source, "previous": previous, "generated": title,
+                    "request": request,
+                });
+                task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
+            }
             task.title = title;
             tasks.upsert(task.clone());
             task
@@ -1255,6 +1323,48 @@ impl DaemonState {
             eprintln!("vapord: could not save a session's new title: {err}");
         }
         true
+    }
+
+    pub(crate) async fn restore_titles(&self, source: &str) -> io::Result<()> {
+        let changed = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store poisoned"))?;
+            let mut changed = Vec::new();
+            for task in tasks.records() {
+                let Some(saved) = task.facets.get(Self::CHAPTER_TITLE) else {
+                    continue;
+                };
+                if saved["source"] != source
+                    || task.host_id.as_ref().is_some_and(|id| id != self.host_id())
+                {
+                    continue;
+                }
+                let mut task = task.clone();
+                task.facets.remove(Self::CHAPTER_TITLE);
+                if !task.facets.contains_key(rex_panes::NAMED)
+                    && saved["generated"] == task.title
+                    && let Some(previous) = saved["previous"].as_str()
+                {
+                    task.title = previous.to_owned();
+                }
+                changed.push(task);
+            }
+            for task in &changed {
+                tasks.upsert(task.clone());
+            }
+            changed
+        };
+        if !changed.is_empty() {
+            self.wake_titles();
+            for task in changed {
+                self.publish_if_present(task);
+            }
+        }
+        // A retry may have nothing left to change in memory after a failed flush.
+        self.persist_tasks().await
     }
 
     /// Lists known local git repositories under `~/src`, those where a session runs first.
@@ -1410,6 +1520,15 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
+        self.attach_launch(id, req, None).await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: AttachTaskRequest,
+        launch: Option<vapor_proto::dispatch::Launched>,
+    ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
             .registration_route(&req.session_id, &req.account_id, now)
@@ -1448,7 +1567,14 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let attached = store.attach_registered(&id, &req, Some(state.host_id()), route, now);
+            let attached = store.attach_registered(
+                &id,
+                &req,
+                Some(state.host_id()),
+                route,
+                now,
+                launch.as_ref(),
+            );
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1917,23 +2043,6 @@ impl DaemonState {
             &*runtime.local_logins.read().await,
             &runtime.native_codex_displays.read().await,
         );
-        let bindings = self.inner.runtime.trail_bindings.read().await;
-        for account in &mut snapshot.accounts {
-            account.facets.remove("vapor-trail-runway");
-            if let Some(row) = bindings
-                .get(&account.id)
-                .filter(|b| revisions.get(&account.id) == Some(&b.revision))
-                .and_then(|b| b.current(account, snapshot.generated_at_secs))
-                .and_then(|b| b.runway.as_ref())
-                && row["resets_at"]
-                    .as_u64()
-                    .is_some_and(|reset| reset > snapshot.generated_at_secs)
-            {
-                account
-                    .facets
-                    .insert("vapor-trail-runway".into(), row.clone());
-            }
-        }
         snapshot
     }
 
@@ -2155,9 +2264,6 @@ impl DaemonState {
             self.persist().await?;
             self.mission_accounts_changed();
             for acc in &applied.changed {
-                if acc.provider == ProviderKind::Claude && acc.usage.is_none() {
-                    crate::probe::invalidate_claude_reset_cache(&acc.id.0);
-                }
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
         }
@@ -2236,6 +2342,7 @@ impl DaemonState {
                 .store(true, Ordering::Release);
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored));
+            self.reset_at_limit(account_id);
         }
     }
 
@@ -2367,9 +2474,6 @@ impl DaemonState {
             if ledger.account_revision(account_id) != revision {
                 return Ok(ledger.get_account(account_id).cloned());
             }
-            if native.is_some() {
-                crate::probe::invalidate_claude_reset_cache(&account_id.0);
-            }
             claude_auth::finish_unhold(&mut ledger, account_id, revision, native, Self::now_secs())
         };
         if let Some(ref stored) = updated {
@@ -2397,7 +2501,7 @@ impl DaemonState {
                 .map_err(RemoveAccountStateError::Ledger)?
         };
 
-        crate::probe::invalidate_claude_reset_cache(&account_id.0);
+        self.forget_resets(account_id);
         self.forget_claude_login(account_id);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
         crate::events_v2::record_harness_removed(self, account_id);
@@ -2573,6 +2677,11 @@ impl DaemonState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_read_logins(&self) -> bool {
+        self.inner.runtime.usage_pass.has_begun()
+    }
+
     async fn meter_current(
         &self,
         id: &AccountId,
@@ -2624,9 +2733,6 @@ impl DaemonState {
                 provider: stored.provider,
                 usage: usage.clone(),
             });
-            if source == MeterUpdate::Reset {
-                self.usage_notes().spend(&stored.id);
-            }
             crate::home::usage::keep_reading(self, &stored.id, &usage).await;
         }
         if matches!(source, MeterUpdate::Probe | MeterUpdate::Enrollment)
@@ -2778,6 +2884,14 @@ impl DaemonState {
                         continue;
                     };
                     let previous_usage = current.usage.clone();
+                    // A claim can read a login after this pass did. A clock that was ahead must
+                    // not keep every later reading out.
+                    if let (Some(last), Some(read)) = (&previous_usage, &account.usage)
+                        && last.observed_at_secs > read.observed_at_secs
+                        && last.observed_at_secs <= Self::now_secs()
+                    {
+                        continue;
+                    }
                     let before = accounts
                         .iter()
                         .find(|r| r.id == account.id)
@@ -2827,11 +2941,31 @@ impl DaemonState {
                         && account.usage.as_ref().is_some_and(|usage| {
                             crate::probe::antigravity_windows_renewed(current, usage, now)
                         });
+                    let codex_out = vapor_providers::onboarding::signed_out_of_codex();
+                    let left = account.provider == ProviderKind::Codex
+                        && account.readiness == codex_out
+                        && current.readiness == before.readiness;
+                    let came_back =
+                        native && *vapor_core::lease::provider_readiness(current) == codex_out;
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
-                    let mut updated = update_claude_readiness
+                    if left {
+                        // Nobody gets the login back by waiting for its limit to end.
+                        ledger.confirm_account_quota_reset(&account.id);
+                    }
+                    let mut updated = (update_claude_readiness || left)
                         .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
                         .flatten();
+                    let several = ledger
+                        .accounts()
+                        .any(|a| a.provider == ProviderKind::Codex && a.id != account.id);
+                    if came_back && several {
+                        // Someone may have signed in to the login of another profile.
+                        needs_seat_comparison = true;
+                    } else if came_back {
+                        let ready = AccountReadiness::Ready;
+                        updated = ledger.observe_account_readiness(&account.id, ready);
+                    }
                     if clear_claude_model_limit || clear_agy_third_party_limit || renewed_agy {
                         updated = ledger.confirm_account_quota_reset(&account.id);
                     }
@@ -2839,19 +2973,19 @@ impl DaemonState {
                         updated = ledger.confirm_account_quota_reset(&account.id).or_else(|| {
                             ledger.set_account_readiness(&account.id, AccountReadiness::Ready)
                         });
-                        if updated.is_some()
-                            && ledger
-                                .accounts()
-                                .any(|a| a.provider == ProviderKind::Codex && a.id != account.id)
-                        {
-                            needs_seat_comparison = true;
-                        }
+                        needs_seat_comparison |= updated.is_some() && several;
                     }
-                    if let Some(banked) = banked {
+                    if let Some(ends) = banked {
+                        let by_vapor = true;
+                        let banked = crate::home::usage::Banked { ends, by_vapor };
                         self.usage_notes().bank(&account.id, banked);
                     }
                     let fresh = account.usage.is_some();
-                    if let Some(usage) = account.usage {
+                    if let Some(mut usage) = account.usage {
+                        if account.provider == ProviderKind::Claude {
+                            let offer = self.usage_notes().offer(&account.id, now);
+                            usage.earned_reset_available = offer.is_some();
+                        }
                         // A cached reading can predate the stored one, so a fall in use
                         // between them is no reset. Time a reset by this probe: a
                         // reading can carry an older clock forward.
@@ -2869,6 +3003,7 @@ impl DaemonState {
                         // A limit that a session reached belongs to the account it ran on.
                         if self.inner.runtime.usage_payers.note(&account.id, payer) {
                             updated = ledger.confirm_account_quota_reset(&account.id).or(updated);
+                            self.forget_offers(&account.id);
                         }
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
@@ -2965,50 +3100,11 @@ impl DaemonState {
             drop(current);
             return Ok(self.snapshot().await);
         }
-        // The ledger orders the accounts. Follow it, independent of the
-        // order in which the probes completed or the meter index was built.
-        let pending: Vec<_> = accounts
-            .iter()
-            .filter_map(|account| {
-                let b = bindings.get(&account.id)?;
-                Some((account.id.clone(), b.key.clone(), b.at))
-            })
-            .collect();
         *self.inner.runtime.trail_bindings.write().await = bindings;
-        if let Some(path) = trail
-            && !pending.is_empty()
-        {
-            use futures_util::{StreamExt, stream};
-            let state = self.clone();
-            spawn_background(async move {
-                stream::iter(pending)
-                    .for_each_concurrent(2, |(id, key, at)| {
-                        let state = &state;
-                        let path = &path;
-                        async move {
-                            let summary = crate::trail::forecast(path, &key, None, None)
-                                .await
-                                .as_ref()
-                                .and_then(crate::trail::runway);
-                            if let Some(current) = state
-                                .inner
-                                .runtime
-                                .trail_bindings
-                                .write()
-                                .await
-                                .get_mut(&id)
-                                && current.at == at
-                                && current.key == key
-                            {
-                                current.runway = summary;
-                            }
-                        }
-                    })
-                    .await;
-            });
-        }
         self.auto_claim_resets(&native_codex, codex_bin).await;
         self.note_claude_logins(logins).await;
+        self.look_after_resets(claude_bin);
+        crate::home::usage::items::refresh(self);
         Ok(self.snapshot().await)
     }
 
@@ -3132,6 +3228,26 @@ impl DaemonState {
         use_capacity(capacity)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn summary_meter_for_test(
+        &self,
+        account: &AccountRecord,
+    ) -> crate::trail::Capacity {
+        let mut ledger = self.inner.ledger.write().await;
+        ledger.upsert_account(account.clone());
+        let revision = ledger.account_revision(&account.id).unwrap();
+        let binding =
+            crate::trail::Binding::from_meter(account, "fixture".into(), revision).unwrap();
+        let meter = binding.capacity();
+        self.inner
+            .runtime
+            .trail_bindings
+            .write()
+            .await
+            .insert(account.id.clone(), binding);
+        meter
+    }
+
     pub(crate) async fn prepare_automatic_summary<T: Send + 'static, C: Send + 'static>(
         &self,
         id: &AccountId,
@@ -3158,9 +3274,19 @@ impl DaemonState {
                 if latest != meter {
                     return None;
                 }
-                state
-                    .approval_controls()
-                    .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
+                state.approval_controls().while_idle(&latest.idle, || {
+                    // The meter can stay the same while a mission resumes
+                    // or another login runs out of room.
+                    let now = Self::now_secs();
+                    let login = ledger.get_account(&id)?;
+                    let holders = crate::home::usage::reserve(&state, ledger.accounts(), now);
+                    if let Some(holders) = holders
+                        && !vapor_core::ranking::leaves_reserve(login, &holders, now)
+                    {
+                        return None;
+                    }
+                    Some(reserve(confirmed, now))
+                })?
             })
         };
         Ok(Box::new(move || {
@@ -3316,15 +3442,7 @@ impl DaemonState {
         }
         let codex_bin = codex_bin.to_owned();
         let config_dir = account.config_dir.as_deref().map(PathBuf::from);
-        let state_dir = self
-            .inner
-            .state_path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
-        let journal_path = state_dir.join("codex-resets.json");
+        let journal_path = self.state_dir().join("codex-resets.json");
         let account_id_str = account.id.0.clone();
 
         let outcome = crate::blocking::run(move || {
@@ -3367,70 +3485,13 @@ impl DaemonState {
                         claim_url: None,
                         source: "native:codex".into(),
                     };
-                    let (committed, recheck, claimed) = {
-                        let mut ledger = self.inner.ledger.write().await;
-                        if ledger.account_revision(&account.id) != Some(revision) {
-                            return Ok(changed());
-                        }
-                        let mut updated = ledger
-                            .get_account(&account.id)
-                            .cloned()
-                            .expect("enrolled harness");
-                        let now = Self::now_secs();
-                        let previous_limit =
-                            vapor_core::lease::account_quota_deadline(&updated, now);
-                        let mut claimed = Vec::new();
-                        if let Some(usage) = claim.updated_usage {
-                            claimed = vapor_core::quota_history::detect_resets(
-                                &updated.id,
-                                updated.provider,
-                                updated.usage.as_ref(),
-                                &usage,
-                                now,
-                                vapor_proto::QuotaResetCause::Claimed,
-                            );
-                            updated.usage = Some(usage);
-                        }
-                        // A reset only clears the quota. Let the ledger recover the
-                        // login or hold that was in effect beneath it.
-                        ledger.upsert_account(updated);
-                        ledger.confirm_account_quota_reset(&account.id);
-                        let recheck = vapor_providers::onboarding::defer_early_recovery(
-                            &mut ledger,
-                            &account.id,
-                            previous_limit,
-                            now,
-                        );
-                        (
-                            ledger
-                                .account_revision(&account.id)
-                                .expect("enrolled harness"),
-                            recheck,
-                            claimed,
-                        )
-                    };
-
-                    self.record_quota_marks(&claimed);
-                    self.persist().await?;
-                    self.publish_meter(&account, committed, MeterUpdate::Reset, |event| {
-                        self.emit_event(event);
-                    })
-                    .await;
-                    if self.inner.ledger.read().await.account_revision(&account.id)
-                        != Some(committed)
+                    if !self
+                        .finish_reset(&account, revision, claim.updated_usage)
+                        .await?
                     {
                         return Ok(changed());
                     }
-                    if recheck {
-                        // The provider has already committed this reset. A failed
-                        // comparison must not turn success into a second claim.
-                        let _ = self
-                            .reconcile_local_accounts(
-                                &self.effective_home_dir(),
-                                vapor_providers::onboarding::Reconcile::Enrolled,
-                            )
-                            .await;
-                    }
+                    self.usage_notes().spend(&account.id);
                 }
 
                 Ok(ClaimResetResponse {
@@ -3455,63 +3516,71 @@ impl DaemonState {
         }
     }
 
-    async fn claude_reset_reading(
+    /// Records a reset that the provider has confirmed, with the reading that shows it. Returns
+    /// `false` when the login has changed since `revision`, so that another one never gets it.
+    pub(crate) async fn finish_reset(
         &self,
         account: &AccountRecord,
-    ) -> Option<(crate::probe::ClaudeResetPayer, vapor_proto::UsageSnapshot)> {
-        let home = self.effective_home_dir();
-        let profile = match account.config_dir.as_deref() {
-            Some(profile) => PathBuf::from(profile),
-            None if vapor_providers::claude_auth::enrolled_default(account, &home) => {
-                vapor_providers::claude_auth::inherited_profile()
-                    .unwrap_or_else(|| home.join(".claude"))
+        revision: u64,
+        usage: Option<vapor_proto::UsageSnapshot>,
+    ) -> io::Result<bool> {
+        let (committed, recheck, claimed) = {
+            let mut ledger = self.inner.ledger.write().await;
+            if ledger.account_revision(&account.id) != Some(revision) {
+                return Ok(false);
             }
-            None => return None,
+            let mut updated = ledger
+                .get_account(&account.id)
+                .cloned()
+                .expect("enrolled harness");
+            let now = Self::now_secs();
+            let previous_limit = vapor_core::lease::account_quota_deadline(&updated, now);
+            let mut claimed = Vec::new();
+            if let Some(usage) = usage {
+                claimed = vapor_core::quota_history::detect_resets(
+                    &updated.id,
+                    updated.provider,
+                    updated.usage.as_ref(),
+                    &usage,
+                    now,
+                    vapor_proto::QuotaResetCause::Claimed,
+                );
+                updated.usage = Some(usage);
+            }
+            // A reset only clears the quota. Let the ledger recover the
+            // login or hold that was in effect beneath it.
+            ledger.upsert_account(updated);
+            ledger.confirm_account_quota_reset(&account.id);
+            let recheck = vapor_providers::onboarding::defer_early_recovery(
+                &mut ledger,
+                &account.id,
+                previous_limit,
+                now,
+            );
+            let committed = ledger.account_revision(&account.id);
+            (committed.expect("enrolled harness"), recheck, claimed)
         };
-        if !profile.is_absolute()
-            || !profile.is_dir()
-            || !crate::trail::local_enrollment(account, self.host_id())
-        {
-            return None;
+
+        self.record_quota_marks(&claimed);
+        self.persist().await?;
+        self.publish_meter(account, committed, MeterUpdate::Reset, |event| {
+            self.emit_event(event);
+        })
+        .await;
+        if self.inner.ledger.read().await.account_revision(&account.id) != Some(committed) {
+            return Ok(false);
         }
-        let unique_local = self
-            .inner
-            .ledger
-            .read()
-            .await
-            .accounts()
-            .filter(|other| {
-                other.provider == ProviderKind::Claude
-                    && other.config_dir == account.config_dir
-                    && crate::trail::local_enrollment(other, self.host_id())
-            })
-            .count()
-            == 1;
-        if !unique_local {
-            return None;
+        if recheck {
+            // The provider has already committed this reset. A failed
+            // comparison must not turn success into a second claim.
+            let _ = self
+                .reconcile_local_accounts(
+                    &self.effective_home_dir(),
+                    vapor_providers::onboarding::Reconcile::Enrolled,
+                )
+                .await;
         }
-        let bin = vapor_providers::claude_auth::bin();
-        let payer = |status: serde_json::Value| crate::probe::claude_reset_payer(&status, &profile);
-        let answers = async {
-            let before = crate::trail::claude_status(&bin, &profile)
-                .await
-                .and_then(payer)?;
-            let reading = crate::probe::probe_claude_usage_native(
-                &bin,
-                account.config_dir.as_deref(),
-                Self::now_secs(),
-            )
-            .await
-            .ok()?;
-            let after = crate::trail::claude_status(&bin, &profile)
-                .await
-                .and_then(payer)?;
-            (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
-        };
-        // The person's command waits a minute for a claim, and the browser may need half of it.
-        tokio::time::timeout(Duration::from_secs(25), answers)
-            .await
-            .ok()?
+        Ok(true)
     }
 
     /// Claims an earned reset for `account_id`: over Codex's own interface, or on Claude's
@@ -3555,111 +3624,10 @@ impl DaemonState {
                 .await;
         }
 
-        let Ok(_claim) = self.inner.runtime.browser_reset_lock.try_lock() else {
-            return Ok(ClaimResetResponse {
-                account_id: account.id,
-                provider: account.provider,
-                status: ClaimResetStatus::NotClaimed,
-                reason: Some(
-                    "Another reset check is in progress. Refresh usage before asking again.".into(),
-                ),
-                reason_code: None,
-                claim_url: None,
-                source: "pool".into(),
-            });
-        };
         if account.provider == ProviderKind::Claude {
-            let browser_url = vapor_providers::claude_reset::resolve_browser_url();
-            let browser_token = vapor_providers::claude_reset::resolve_browser_token();
-            let state_dir = self
-                .inner
-                .state_path
-                .as_deref()
-                .and_then(Path::parent)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
-            let journal_path = state_dir.join("claude-resets.json");
-            let account_id_str = account.id.0.clone();
-            let Some((payer, usage)) = self.claude_reset_reading(&account).await else {
-                return Ok(ClaimResetResponse {
-                    account_id: account.id,
-                    provider: account.provider,
-                    status: ClaimResetStatus::Unavailable,
-                    reason: Some(
-                        "Verify this profile’s Claude sign-in and usage before claiming its reset."
-                            .into(),
-                    ),
-                    reason_code: None,
-                    claim_url: None,
-                    source: "native:claude-browser".into(),
-                });
-            };
-            let Some(personal_plan) = payer.personal_plan else {
-                return Ok(ClaimResetResponse {
-                    account_id: account.id,
-                    provider: account.provider,
-                    status: ClaimResetStatus::Unavailable,
-                    reason: Some("Vapor Browser must verify the same personal Claude plan to redeem a reset.".into()),
-                    reason_code: None,
-                    claim_url: None,
-                    source: "native:claude-browser".into(),
-                });
-            };
-            if self.inner.ledger.read().await.account_revision(account_id) != Some(revision) {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Account changed during reset verification",
-                ));
-            }
-            let window_key = usage
-                .weekly
-                .as_ref()
-                .and_then(|window| window.resets_at_secs)
-                .map_or_else(String::new, |at| at.to_string());
-            let outcome = crate::blocking::run(move || {
-                let now = Self::now_secs();
-                let eligibility =
-                    vapor_providers::reset_eligibility::ResetEligibility::from_native(&usage, now);
-                vapor_providers::claude_reset::claim_claude_reset_via_browser(
-                    &browser_url,
-                    browser_token.as_deref(),
-                    &account_id_str,
-                    Some(&payer.email),
-                    &window_key,
-                    &journal_path,
-                    now,
-                    Duration::from_secs(30),
-                    requester,
-                    eligibility,
-                    personal_plan,
-                )
-            })
-            .await
-            .map_err(io::Error::other)?;
-
-            crate::probe::invalidate_claude_reset_cache(&account.id.0);
-            if outcome.status == ClaimResetStatus::Submitted {
-                let state = self.clone();
-                spawn_background(async move {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Err(err) = state.probe_local_usage().await {
-                        eprintln!(
-                            "vapord: follow-up probe after claude browser claim_reset failed: {err}"
-                        );
-                    }
-                });
-            }
-
-            return Ok(ClaimResetResponse {
-                account_id: account.id,
-                provider: account.provider,
-                status: outcome.status,
-                reason: outcome.reason,
-                reason_code: None,
-                claim_url: outcome.claim_url,
-                source: "native:claude-browser".to_string(),
-            });
+            let turn_within = crate::resets::TURN_WITHIN;
+            let answer = self.claim_claude_reset(account, requester, turn_within);
+            return Ok(answer.await);
         }
 
         if account.provider == ProviderKind::Antigravity {
@@ -4108,8 +4076,9 @@ impl DaemonState {
                 }
                 // Slow or unavailable Rex must never hold up lease expiry.
                 if recovering.as_ref().is_none_or(|job| job.is_finished()) {
-                    recovering = state.recover_lost_tabs();
+                    recovering = state.recover_lost_sessions();
                 }
+                crate::home::needs::lost::look(&state).await;
             }
         })
     }
@@ -4684,71 +4653,6 @@ mod tests {
             ledger.set_account_readiness(&other.id, AccountReadiness::Ready);
         }
         assert_eq!(state.spare_capacity(&target.id, None).await, None);
-    }
-
-    #[tokio::test]
-    async fn measured_runway_is_visible_only_in_direct_local_snapshots() {
-        use axum::{
-            body::{Body, to_bytes},
-            http::Request,
-        };
-        use tower::ServiceExt;
-        let state = DaemonState::new(Default::default(), None, None);
-        let now = DaemonState::now_secs();
-        let account: AccountRecord = serde_json::from_value(serde_json::json!({
-            "id":"fixture", "provider":"codex", "label":"Test", "readiness":"ready",
-            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
-            "usage":{"observed_at_secs":now,"groups":[],"earned_reset_available":false}
-        }))
-        .unwrap();
-        state.upsert_account(account.clone()).await.unwrap();
-        let measured = serde_json::json!({"bucket":"primary","resets_at":now+3600,"samples":4,"status":"reset_first"});
-        let revision = state
-            .inner
-            .ledger
-            .read()
-            .await
-            .account_revision(&account.id)
-            .unwrap();
-        // Serialized profiles can report different sample times within one pass.
-        for sample in [now - 5, now] {
-            let mut captured = account.clone();
-            captured.usage.as_mut().unwrap().observed_at_secs = sample;
-            let binding =
-                crate::trail::Binding::from_meter(&captured, "fixture".into(), revision).unwrap();
-            assert_eq!(binding.current(&captured, now).unwrap().at, sample);
-        }
-        let mut binding =
-            crate::trail::Binding::from_meter(&account, "fixture".into(), revision).unwrap();
-        binding.runway = Some(measured.clone());
-        state
-            .inner
-            .runtime
-            .trail_bindings
-            .write()
-            .await
-            .insert(account.id.clone(), binding);
-        for path in ["/v1/snapshot", "/v1/pool/snapshot"] {
-            let response = crate::http::router(state.clone())
-                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), 200);
-            let snapshot: PoolSnapshot =
-                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
-                    .unwrap();
-            let shown = snapshot.accounts[0].facets.get("vapor-trail-runway");
-            assert_eq!(shown, Some(&measured));
-        }
-        // What another host reads.
-        assert!(state.snapshot().await.accounts[0].facets.is_empty());
-        state.remove_account(&account.id, false).await.unwrap();
-        state.upsert_account(account).await.unwrap();
-        assert!(
-            !state.local_snapshot().await.accounts[0]
-                .facets
-                .contains_key("vapor-trail-runway")
-        );
     }
 
     #[test]

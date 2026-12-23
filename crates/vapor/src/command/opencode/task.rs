@@ -33,7 +33,8 @@ async fn claim(
     id: &str,
     report_failure: impl Future<Output = Result<(), String>>,
 ) -> Result<bool, String> {
-    match mission_receipts::try_claim(home, id, std::process::id()) {
+    let opening = mission_receipts::opening(id);
+    match mission_receipts::try_claim(home, id, &opening, std::process::id()) {
         Ok(claimed) => Ok(claimed),
         Err(error) => {
             if let Err(why) = report_failure.await {
@@ -58,7 +59,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let task = own_record(&client, id).await?;
     let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
     let now = now.unwrap_or_default().as_secs();
-    let session = SessionId(format!("vapor-{pid}-{now}"));
+    let session = SessionId::new(pid, now);
     let request = AttachTaskRequest {
         pid,
         host_id: host_identity::load_host_id(&home),
@@ -87,7 +88,28 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
     let say = async |activity| {
         let _ = client.emit_event(&status(activity, None)).await;
     };
-    let result = run_client(start(&home, &task).await, say).await;
+    let started = start(&home, &task).await;
+    let result = if let Ok(Some(running)) = &started {
+        let launch = vapor_proto::dispatch::Launched {
+            client: Client::OpenCode,
+            model: running.model().to_owned(),
+            effort: None,
+            changed: false,
+        };
+        let attachment = vapor_proto::dispatch::Attachment {
+            request,
+            launch: Some(launch),
+        };
+        // The broker must serve the client even if the daemon stops answering.
+        let work = run_client(started, say);
+        tokio::pin!(work);
+        tokio::select! {
+            result = &mut work => result,
+            _ = client.attach_launch(id, &attachment) => work.await,
+        }
+    } else {
+        run_client(started, say).await
+    };
     let ended = PoolEvent::SessionEnded {
         session_id: session.clone(),
         account_id: login(),

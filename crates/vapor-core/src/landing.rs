@@ -22,8 +22,8 @@
 //! 6. No check at all [`NO_CHECKS_SECS`] after the head commit was first seen
 //!    abandons the landing and says so once.
 //! 7. The merge is queued once every member of the required set passed, and never
-//!    for a draft, a pull request labelled [`HOLD_LABEL`], or a landing registered
-//!    to watch only.
+//!    for a draft, a blocking review, a pull request labelled [`HOLD_LABEL`],
+//!    or a landing registered to watch only.
 //!
 //! A cancelled landing whose own queued merge the forge took returns
 //! [`Effect::RecallMerge`] and stays open until the daemon reports what became
@@ -117,6 +117,47 @@ pub struct Check {
     pub link: String,
 }
 
+/// The commit and its checks, including which ones GitHub requires for this pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitChecks {
+    pub sha: String,
+    pub checks: Vec<Check>,
+    pub required: Vec<String>,
+}
+
+impl CommitChecks {
+    /// Seeing the same head twice doesn't rule out an intervening push.
+    #[must_use]
+    pub fn into_poll(self, pr: PrView) -> Observation {
+        if self.sha.is_empty() || self.sha != pr.head_sha {
+            return Observation::ForgeError;
+        }
+        Observation::Poll {
+            pr,
+            checks: self.checks,
+            required: self.required,
+        }
+    }
+}
+
+/// Why an open pull request still needs a reviewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewBlock {
+    ChangesRequested,
+    Required,
+}
+
+impl ReviewBlock {
+    #[must_use]
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::ChangesRequested => "a reviewer requested changes",
+            Self::Required => "GitHub requires an approving review",
+        }
+    }
+}
+
 /// Whether a pull request is open, closed without merging, or merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +182,23 @@ pub struct PrView {
     /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
     #[serde(default)]
     pub conflicting: bool,
+    /// A review decision that prevents a new merge request.
+    #[serde(default)]
+    pub review: Option<ReviewBlock>,
+}
+
+impl PrView {
+    /// A push or a missing request ends our claim on the queued merge.
+    #[must_use]
+    pub fn still_queued(&self, sha: &str) -> bool {
+        self.state == PrState::Open && self.auto_merge && !sha.is_empty() && self.head_sha == sha
+    }
+
+    /// A person can replace the request even without pushing a new commit.
+    #[must_use]
+    pub fn can_recall(&self, sha: &str, saved: Option<&str>, current: Option<&str>) -> bool {
+        self.still_queued(sha) && saved.is_some_and(|id| !id.is_empty()) && saved == current
+    }
 }
 
 /// What the daemon learned since the last step.
@@ -162,6 +220,8 @@ pub enum Observation {
     Cancelled,
     /// What became of the merge an [`Effect::RecallMerge`] asked to withdraw.
     Recall(MergeRecall),
+    /// GitHub reported a merge before cancellation took effect.
+    RecallMerged { head_sha: String },
 }
 
 /// The kind of message a landing sends to its session.
@@ -475,6 +535,10 @@ pub struct LandingState {
     /// The head commit the rest describes, empty before the first poll.
     #[serde(default)]
     pub head_sha: String,
+    /// The head on the first observation of a merge. Older cancellations
+    /// could leave the queued commit in `head_sha`, so never infer this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_head: Option<String>,
     /// When `head_sha` was first seen.
     #[serde(default)]
     pub sha_since: u64,
@@ -537,6 +601,7 @@ impl LandingState {
             phase: LandingPhase::Checking,
             created: now,
             head_sha: String::new(),
+            merged_head: None,
             sha_since: now,
             checks_passed: 0,
             checks_total: 0,
@@ -622,11 +687,26 @@ impl LandingState {
 
     /// Ends a cancelled landing once its merge was recalled, or was not. A pull
     /// request that merged first is merged, and says so as any merge does.
-    fn recalled(&mut self, outcome: MergeRecall, now: u64, out: &mut Vec<Effect>) {
+    fn recalled(
+        &mut self,
+        outcome: MergeRecall,
+        head: Option<String>,
+        now: u64,
+        out: &mut Vec<Effect>,
+    ) {
         self.recalling = false;
         self.recall = Some(outcome);
         match outcome {
             MergeRecall::Merged => {
+                let sha = head.unwrap_or_default();
+                if sha != self.head_sha {
+                    self.new_head(sha, now);
+                    self.checks_total = 0;
+                    self.checks_passed = 0;
+                }
+                if !self.head_sha.is_empty() {
+                    self.merged_head = Some(self.head_sha.clone());
+                }
                 self.merged_at.get_or_insert(now);
                 self.notify(MERGED_KEY.to_owned(), NotifyKind::Merged, out);
                 let detail = "cancelled; the pull request merged first";
@@ -798,23 +878,20 @@ impl LandingState {
             self.notify(NO_CHECKS_KEY.to_owned(), NotifyKind::NoChecks, out);
             return self.finish(LandingPhase::Abandoned, "no checks ran", out);
         }
-        if self.phase == LandingPhase::Merging {
-            self.required_ready = self.ready(checks);
-            return;
-        }
-        if pr.auto_merge {
-            self.required_ready = self.ready(checks);
-            self.phase = LandingPhase::Merging;
-            self.detail.clear();
-            return;
-        }
         let ready = self.ready(checks);
         self.required_ready = ready;
+        if self.phase == LandingPhase::Merging || pr.auto_merge {
+            self.phase = LandingPhase::Merging;
+            self.detail = pr.review.map_or("", ReviewBlock::detail).to_owned();
+            return;
+        }
         let hold = pr
             .labels
             .iter()
             .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
-        let wait = if !ready {
+        let wait = if let Some(reason) = pr.review {
+            reason.detail()
+        } else if !ready {
             ""
         } else if !self.merge {
             "checks passed"
@@ -889,6 +966,7 @@ impl LandingState {
             Some(at) => at,
             None => {
                 self.merged_at = Some(now);
+                self.merged_head = Some(self.head_sha.clone());
                 self.notify(MERGED_KEY.to_owned(), NotifyKind::Merged, out);
                 now
             }
@@ -972,7 +1050,10 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
     }
     if state.recalling {
         match seen {
-            Observation::Recall(outcome) => state.recalled(outcome, now, &mut out),
+            Observation::Recall(outcome) => state.recalled(outcome, None, now, &mut out),
+            Observation::RecallMerged { head_sha } => {
+                state.recalled(MergeRecall::Merged, Some(head_sha), now, &mut out);
+            }
             // The answer never came: ask again, and act on nothing else.
             _ => out.push(Effect::RecallMerge),
         }
@@ -990,7 +1071,7 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
         }
         Observation::Cancelled => state.finish(LandingPhase::Abandoned, "cancelled", &mut out),
         // No recall is under way.
-        Observation::Recall(_) => {}
+        Observation::Recall(_) | Observation::RecallMerged { .. } => {}
         Observation::Poll {
             pr,
             checks,
@@ -1169,6 +1250,9 @@ pub fn verify_step(
                 if failing {
                     return Err("a merge was queued with a failed check on the head".into());
                 }
+                if pr.review.is_some() {
+                    return Err("a merge was queued while a review blocked it".into());
+                }
                 if !before.merge || !after.merge {
                     return Err("a merge was queued for a landing that only watches".into());
                 }
@@ -1216,7 +1300,11 @@ pub fn verify_step(
                     NotifyKind::Merged => {
                         matches!(after.phase, Merged | Advisory)
                             && (poll.is_some_and(|(pr, _)| pr.state == PrState::Merged)
-                                || matches!(seen, Observation::Recall(MergeRecall::Merged)))
+                                || matches!(
+                                    seen,
+                                    Observation::Recall(MergeRecall::Merged)
+                                        | Observation::RecallMerged { .. }
+                                ))
                     }
                     NotifyKind::NoChecks => {
                         after.phase == LandingPhase::Abandoned
@@ -1249,6 +1337,7 @@ pub fn verify_step(
     // already merged, and asks again until it hears what became of it.
     let answer = match seen {
         Observation::Recall(outcome) => Some(*outcome),
+        Observation::RecallMerged { .. } => Some(MergeRecall::Merged),
         _ => None,
     };
     let owed = if before.recalling {
@@ -1295,6 +1384,16 @@ pub fn verify_step(
     }
     if matches!(after.phase, Merged | Advisory) && !after.notified.contains(MERGED_KEY) {
         return Err("a merged landing sent no merged message".into());
+    }
+    if after.merged_head != before.merged_head {
+        let observed = match seen {
+            Observation::Poll { pr, .. } if pr.state == PrState::Merged => &pr.head_sha,
+            Observation::RecallMerged { head_sha } => head_sha,
+            _ => return Err("the merged head changed without a merge observation".into()),
+        };
+        if before.merged_head.is_some() || after.merged_head.as_ref() != Some(observed) {
+            return Err("the landing recorded the wrong merged head".into());
+        }
     }
     if before.phase == Failed
         && matches!(after.phase, Checking | Merging)
@@ -1352,6 +1451,7 @@ mod tests {
             labels: Vec::new(),
             auto_merge: false,
             conflicting: false,
+            review: None,
         }
     }
 
@@ -1762,6 +1862,36 @@ mod tests {
     }
 
     #[test]
+    fn passing_checks_cannot_override_a_blocking_review() {
+        let passing = [check("build", Bucket::Pass)];
+        for reason in [ReviewBlock::ChangesRequested, ReviewBlock::Required] {
+            let mut s = new();
+            let blocked = poll(
+                PrView {
+                    review: Some(reason),
+                    ..open(A)
+                },
+                &passing,
+                &["build"],
+            );
+            let before = s.clone();
+            assert!(go(&mut s, blocked.clone(), 1_010).is_empty());
+            assert_eq!((s.phase, s.detail.as_str()), (Checking, reason.detail()));
+            assert!(s.required_ready);
+            let mut wrong = s.clone();
+            wrong.phase = Merging;
+            assert!(verify_step(&before, &blocked, &wrong, &[queue(A)]).is_err());
+
+            // The reviewer can approve the same commit.
+            assert_eq!(
+                go(&mut s, poll(open(A), &passing, &["build"]), 1_030),
+                [queue(A)]
+            );
+            assert!(s.detail.is_empty());
+        }
+    }
+
+    #[test]
     fn nothing_is_queued_for_a_watch_only_landing_a_draft_or_a_held_pull_request() {
         let passing = [check("build", Bucket::Pass)];
         let mut s = LandingState::new("o/r", 84, "u", false, 1_000);
@@ -1931,6 +2061,7 @@ mod tests {
         };
         assert!(go(&mut s, poll(closed, &done, &["build"]), 1_250).is_empty());
         assert_eq!(s.phase, Advisory);
+        assert_eq!(s.merged_head.as_deref(), Some(A));
     }
 
     #[test]
@@ -2060,6 +2191,18 @@ mod tests {
                 Some(MergeRecall::Merged)
             )
         );
+        assert!(s.head_sha.is_empty() && s.merged_head.is_none());
+
+        let mut s = waiting.clone();
+        let merged = Observation::RecallMerged { head_sha: B.into() };
+        assert_eq!(
+            go(&mut s, merged, 1_021),
+            [notify("merged", NotifyKind::Merged), Effect::Stop]
+        );
+        assert_eq!(s.head_sha, B);
+        assert_eq!(s.merged_head.as_deref(), Some(B));
+        assert_eq!((s.checks_passed, s.checks_total), (0, 0));
+        assert!(!s.required_ready);
 
         // A new commit, or a check that failed after, leaves the merge on the forge.
         for (pr, checks, phase) in [(open(B), &pending, Checking), (open(A), &failing, Failed)] {

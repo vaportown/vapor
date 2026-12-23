@@ -8,12 +8,13 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The daemon's unit tests that wait on script runtimes, timeouts, polls on processes, or a
 # second run of their own binary. The guard in crates/vapord/src/long_run.rs checks that
-# this list is exactly the ignored unit tests (but one needing a Rex install).
+# this list is exactly the ignored unit tests (but two that are run by hand).
 VAPORD_LONG_RUN=(
   approvals::tests::a_trail_without_record_approvals_is_detected
   auto_claim::tests::login_display_keeps_distinct_unix_profile_names_separate
   auto_claim::tests::login_display_uses_the_effective_store_and_onboarding_comparison
   auto_claim::tests::managed_login_is_local_and_follows_the_profile_that_was_probed
+  auto_claim::tests::nothing_uses_a_codex_login_while_nobody_is_signed_in_to_it
   auto_claim::tests::probe_claims_once_for_an_exhausted_native_account
   auto_claim::tests::probe_keeps_the_credit_when_a_condition_is_missing
   auto_claim::tests::probe_refreshes_the_native_login_display
@@ -38,7 +39,6 @@ VAPORD_LONG_RUN=(
   probe::tests::probes_native_claude_and_codex_with_json_fallback
   probe::tests::refresh_reads_the_sign_in_of_a_claude_harness_with_no_profile_directory
   probe::tests::refresh_respects_native_claude_signout_and_profile_scope
-  rex_client::tests::a_recovery_tab_is_asked_for_again_only_after_a_lost_answer
   rex_client::tests::a_rex_query_that_never_answers_is_stopped_at_the_deadline
   rex_client::tests::focus_is_one_rex_call
   rex_client::tests::focus_reports_an_app_that_did_not_switch_and_a_closed_session
@@ -49,32 +49,36 @@ VAPORD_LONG_RUN=(
 )
 
 if [[ "$#" -eq 0 ]]; then set -- pty daemon_api vapord_lib; fi
-for step in "$@"; do
-  case "$step" in
-    pty)
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test e2e_pty_rotation --quiet -- --ignored
-      ;;
-    daemon_api)
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
-      ;;
-    vapord_lib)
-      # On larger Macs, launching 16 process fixtures together can exhaust
-      # the native status deadline. Keep that deadline and the caller's choice.
-      if [[ "$OSTYPE" == darwin* && -z "${RUST_TEST_THREADS+x}" ]] &&
-          [ "$(getconf _NPROCESSORS_ONLN)" -gt 8 ]; then
-        export RUST_TEST_THREADS=8
-      fi
-      # Without names, --ignored would run every ignored unit test in the workspace,
-      # including ones that write tracked files or need the network.
-      if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 ]]; then
-        echo "VAPORD_LONG_RUN is empty" >&2
-        exit 1
-      fi
-      cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
-      ;;
-    *)
-      echo "Unknown step $step. Choose pty, daemon_api, or vapord_lib." >&2
-      exit 2
-      ;;
-  esac
-done
+if [[ "$#" -gt 1 ]]; then
+  # A failure in one part doesn't hide those of the next.
+  failed=0
+  for part in "$@"; do bash "$0" "$part" || failed=1; done
+  exit "$failed"
+fi
+case "$1" in
+  pty)
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test e2e_pty_rotation --quiet -- --ignored
+    ;;
+  daemon_api)
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
+    ;;
+  vapord_lib)
+    # On larger Macs, launching 16 process fixtures together can exhaust
+    # the native status deadline. Keep that deadline and the caller's choice.
+    if [[ "$OSTYPE" == darwin* && -z "${RUST_TEST_THREADS+x}" ]] &&
+        [ "$(getconf _NPROCESSORS_ONLN)" -gt 8 ]; then
+      export RUST_TEST_THREADS=8
+    fi
+    # Without names, --ignored would run every ignored unit test in the workspace,
+    # including ones that write tracked files or need the network.
+    if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 ]]; then
+      echo "VAPORD_LONG_RUN is empty" >&2
+      exit 1
+    fi
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
+    ;;
+  *)
+    echo "Unknown part $1. Choose pty, daemon_api, or vapord_lib." >&2
+    exit 2
+    ;;
+esac

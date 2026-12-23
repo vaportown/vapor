@@ -5,9 +5,8 @@
 
 use super::{
     AntigravityState, CodexState, LivePty, POLL_INTERVAL, PROMPT_DRAWN_STEPS, Pace, ProgramStatus,
-    PromptDelivery, ProviderKind, PtyEvent, RecoveryOutcome, ScreenClassification, SessionActivity,
-    at_work, classify, health, is_admitted_state, osc_status_for_screen, shows_draft,
-    to_vt_provider, typed_input,
+    PromptDelivery, ProviderKind, PtyEvent, ScreenClassification, SessionActivity, at_work,
+    classify, is_admitted_state, osc_status_for_screen, shows_draft, to_vt_provider, typed_input,
 };
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -49,14 +48,32 @@ impl LivePty {
         host_out: &mut W,
         pace: &Pace,
         answer_query: bool,
-        watch: &mut health::RecoveryWatch,
+        person_typed: impl Fn() -> bool,
+    ) -> Result<PromptDelivery, String> {
+        let step = pace.enter_delay.max(Duration::from_millis(1));
+        self.deliver_prompt_with_timing(
+            line,
+            host_out,
+            step,
+            step * PROMPT_DRAWN_STEPS,
+            answer_query,
+            person_typed,
+        )
+    }
+
+    pub(super) fn deliver_prompt_with_timing<W: Write>(
+        &mut self,
+        line: &str,
+        host_out: &mut W,
+        step: Duration,
+        echo_wait: Duration,
+        answer_query: bool,
         person_typed: impl Fn() -> bool,
     ) -> Result<PromptDelivery, String> {
         let collapsed = match typed_input::typed_line(line, self.modes.bracketed_paste) {
             Ok(checked) => checked,
             Err(refused) => return Ok(PromptDelivery::Refused(refused)),
         };
-        let step = pace.enter_delay.max(Duration::from_millis(1));
         let provider = to_vt_provider(self.provider);
         // A client can open a dialog just after its first empty prompt. Let it settle, so
         // the text goes to the editor and not to a menu drawn a moment later. Codex can
@@ -111,7 +128,6 @@ impl LivePty {
             // The first welcome redraw can outlast the ordinary draw window.
             // No bytes have been written. Allow one longer wait, yielding
             // immediately to input. There is never a second paste.
-            watch.note(RecoveryOutcome::Retrying, Instant::now());
             settled = self.pump_while(
                 host_out,
                 answer_query,
@@ -198,38 +214,45 @@ impl LivePty {
                         )))
         };
         // Wait for the text to be drawn: some output since typing, then a quiet moment.
-        let drawn = self.pump_while(
-            host_out,
-            answer_query,
-            step * PROMPT_DRAWN_STEPS,
-            |pty| {
-                if person_typed() || !drawing(pty) {
-                    return true;
-                }
-                let edit = last_edit(pty);
-                let now = Instant::now();
-                let quiet = now.duration_since(edit) >= step;
-                if !quiet
-                    || !pty.output_current()
-                    || !pty.screen.frame_complete()
-                    || !pty.screen.drawn_since_resize()
-                    || now.duration_since(typed_at) < step
-                {
-                    return false;
-                }
-                if unchanged(pty) {
-                    return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
-                }
-                // Both clients can redraw their welcome banner after taking
-                // the paste. Wait for the draft within the same deadline,
-                // without pasting twice or submitting a blank editor.
-                !matches!(
-                    pty.provider,
-                    ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Antigravity
-                ) || echo_current(pty, true)
-            },
-            drawing,
-        )?;
+        let ready_to_enter = |pty: &Self| {
+            if person_typed() || !drawing(pty) {
+                return true;
+            }
+            let edit = last_edit(pty);
+            let now = Instant::now();
+            let quiet = now.duration_since(edit) >= step;
+            if !quiet
+                || !pty.output_current()
+                || !pty.screen.frame_complete()
+                || !pty.screen.drawn_since_resize()
+                || now.duration_since(typed_at) < step
+            {
+                return false;
+            }
+            if unchanged(pty) {
+                return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
+            }
+            // Both clients can redraw their welcome banner after taking
+            // the paste. Wait for the draft within the same deadline,
+            // without pasting twice or submitting a blank editor.
+            !matches!(
+                pty.provider,
+                ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Antigravity
+            ) || echo_current(pty, true)
+        };
+        let mut drawn =
+            self.pump_while(host_out, answer_query, echo_wait, ready_to_enter, drawing)?;
+        // The reader may have queued the echo while this thread was paused.
+        // Only a recognized echo gets time to settle. A conflicting frame
+        // still vetoes Enter even if a later frame restores the draft.
+        if drawn == PromptWait::Incomplete
+            && !person_typed()
+            && self.drain_while(host_out, answer_query, drawing)?
+            && self.output_current()
+            && echo_current(self, true)
+        {
+            drawn = self.pump_while(host_out, answer_query, step, ready_to_enter, drawing)?;
+        }
 
         let mut status_at_enter = self.report_epoch;
         for attempt in 1..=PROMPT_ENTER_ATTEMPTS {

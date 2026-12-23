@@ -7,8 +7,6 @@
 mod completion;
 #[path = "chapter_excerpt.rs"]
 mod excerpt;
-#[path = "chapter_media.rs"]
-pub(super) mod media;
 #[path = "chapter_timeline.rs"]
 mod timeline;
 
@@ -1329,42 +1327,6 @@ mod tests {
                 body,
                 json!({"state":"unavailable","reason":"scope_changed"})
             );
-        }
-        for endpoint in ["turn", "attachment"] {
-            let extra = if endpoint == "attachment" {
-                format!(
-                    "&expected_revision={}&attachment_id={}",
-                    "a".repeat(64),
-                    "f".repeat(64)
-                )
-            } else {
-                String::new()
-            };
-            let original = |token: &str, wrapper: &str| {
-                let uri = format!(
-                    "/v1/history/{endpoint}?host_id={host}&task_id=focus&session_id={wrapper}&trail_session_id={sid}&turn=1&exchange_id=e_22635b11502532f4bbc60355{extra}"
-                );
-                app.clone().oneshot(
-                    Request::builder()
-                        .uri(uri)
-                        .header("authorization", format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-            };
-            assert_eq!(
-                original(&session_token, "pane").await.unwrap().status(),
-                StatusCode::FORBIDDEN
-            );
-            for (wrapper, reason) in [("old", "scope_changed"), ("pane", "withheld")] {
-                let res = original("fixture-person", wrapper).await.unwrap();
-                assert_eq!(res.status(), StatusCode::OK);
-                assert_eq!(res.headers()["cache-control"], "no-store");
-                let body: serde_json::Value =
-                    serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap())
-                        .unwrap();
-                assert_eq!(body, json!({"state":"unavailable","reason":reason}));
-            }
         }
         let batch = |token: &str, rows: Vec<serde_json::Value>| {
             app.clone().oneshot(

@@ -6,13 +6,13 @@
 
 use crate::cursor::{Field, Typed};
 use crate::names::{Word, last, words};
-use crate::view::{CHOICE, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::view::{CHOICE, CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
-use unicode_width::UnicodeWidthStr;
 use vapor_core::choice;
-use vapor_core::usage_outlook::{client_left, when};
+use vapor_core::usage_outlook::{back, client_left, when};
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
+    Choice, Client, Effort, Family, Home, Login, Model, ModelRow, Room, Target, Window,
 };
 
 /// From this width on, the board has a column for usage and names the exact release.
@@ -182,6 +182,43 @@ impl Pick {
 
 // ---- Words ----
 
+/// The number of a release as people say it, such as `5.6` or `7`.
+fn number(id: &str) -> Option<String> {
+    let (_, mut version) = choice::release(id)?;
+    // The last part is the date of a snapshot.
+    version.truncate(3);
+    while version.len() > 1 && version.last() == Some(&0) {
+        version.pop();
+    }
+    let parts: Vec<_> = version.iter().map(u32::to_string).collect();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// `Opus`, or `Opus 5.5` while no login with a newer one has room.
+pub(crate) fn name(family: Family, home: &Home) -> String {
+    let older = find(home, family).filter(|m| m.newest.is_some());
+    match older.and_then(|m| number(m.release.as_deref()?)) {
+        Some(number) => format!("{} {number}", family.name()),
+        None => family.name().into(),
+    }
+}
+
+/// Why a start gets less than usual: an older release, or a lower level than the one that
+/// the person made its default.
+pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
+    let choice = pick.choice(home);
+    let Target::Model(family) = choice.target else {
+        return None;
+    };
+    let model = find(home, family).filter(|m| m.room == Room::Ready)?;
+    if let Some(newest) = model.newest.as_deref().and_then(number) {
+        return Some(format!("No login with {newest} has room."));
+    }
+    let usual = choice::usual(&home.choices, family);
+    let lower = pick.effort.is_none() && choice.effort.is_some_and(|level| level < usual);
+    lower.then(|| format!("No login with room offers {}.", usual.name()))
+}
+
 /// OpenCode's models cost money for each start, except the one on this computer.
 fn pays(family: Family) -> bool {
     family.client() == Client::OpenCode && family != Family::Local
@@ -198,11 +235,29 @@ pub(crate) fn short(path: &str, me: Option<&str>) -> String {
 
 /// The end of a path in at most `width` cells, because its last folder says the most.
 fn tail(path: &str, width: usize) -> String {
-    if path.width() <= width {
-        return path.into();
+    tail_by(path, width, CellWidth::width)
+}
+
+fn tail_by(path: &str, width: usize, mut cells: impl FnMut(&str) -> usize) -> String {
+    let mut end = path.len();
+    let mut room = width;
+    let mut suffix = None;
+    // Count each folder with its slash. Only the whole path can use the ellipsis cell.
+    let starts = path.rmatch_indices('/').map(|(at, _)| at);
+    for at in starts.chain([0]) {
+        let Some(left) = room.checked_sub(cells(&path[at..end])) else {
+            break;
+        };
+        if at == 0 {
+            return path.into();
+        }
+        if left > 0 && at + 1 < path.len() {
+            suffix = Some(&path[at..]);
+        }
+        room = left;
+        end = at;
     }
-    let mut ends = path.match_indices('/').map(|(i, _)| &path[i..]);
-    match ends.find(|end| end.width() < width && end.len() > 1) {
+    match suffix {
         Some(end) => format!("…{end}"),
         None => cut(last(path), width),
     }
@@ -212,9 +267,7 @@ fn tail(path: &str, width: usize) -> String {
 fn away(room: Room, cx: &Cx) -> Option<String> {
     match room {
         Room::Ready => None,
-        Room::UsedUp { until: Some(at) } => {
-            Some(format!("back {}", when(at, cx.now, cx.utc_offset)))
-        }
+        Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
         Room::UsedUp { until: None } => Some("no room".into()),
         Room::NoLogin => Some("signed out".into()),
     }
@@ -229,8 +282,8 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
         Room::NoLogin => format!("No signed-in login offers {name}."),
         Room::UsedUp { until: None } => format!("No login has room for {name}."),
         Room::UsedUp { until: Some(at) } => {
-            let back = when(at, cx.now, cx.utc_offset);
-            format!("No login has room for {name}. It's back {back}.")
+            let back = back(at, cx.now, cx.utc_offset);
+            format!("No login has room for {name}. It's {back}.")
         }
     })
 }
@@ -275,13 +328,12 @@ pub(crate) fn choice_line(
             let same = matches!(usual.target, Target::Model(f) if f.client() == client);
             left.push(Piece::new(tone(same), client.name()));
             left.extend(space(2));
-            left.push(Piece::new(
-                tone(usual.target == choice.target),
-                family.name(),
-            ));
+            let name = name(family, home);
+            let same = usual.target == choice.target && name == family.name();
+            left.push(Piece::new(tone(same), name));
             if let Some(effort) = choice.effort {
                 left.extend(space(2));
-                let same = usual.effort == choice.effort;
+                let same = home.choices.default.effort == choice.effort;
                 left.push(Piece::tap(tone(same), effort.name(), Hit::Raise.tap()));
             }
             let release = find(home, family).and_then(|m| m.release.as_deref());
@@ -587,8 +639,9 @@ pub(crate) fn board(pick: &Pick, home: &Home, cx: &Cx, text: bool, me: Option<&s
     lines
 }
 
-/// What the chosen model has left, for the column beside the board: the logins that can start
-/// it, in the order in which Vapor uses them.
+/// What the chosen model has left, for the column beside the board: the logins that can run
+/// it, in the order in which Vapor takes them, each with the curve of its week. With few rows,
+/// the curves go first.
 pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let choice = pick.choice(home);
     let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
@@ -602,13 +655,16 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         ));
         return lines;
     };
-    let release = find(home, family).and_then(|m| m.release.as_deref());
+    let model = find(home, family);
+    let release = model.and_then(|m| m.release.as_deref());
     let release = release.map(|id| Piece::new(Tone::Dim, id));
     lines[0].right.extend(release);
 
-    let logins = home.usage.logins.iter();
-    let logins: Vec<_> = logins.filter(|login| can_start(login, family)).collect();
-    let names: Vec<_> = logins.iter().map(|login| &*login.name).collect();
+    let all = &home.usage.logins;
+    let order = model.iter().flat_map(|m| &m.order);
+    let login = |id: &String| all.iter().find(|login| login.id == *id);
+    let logins: Vec<_> = order.filter_map(login).collect();
+    let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
     let who = match (refusal(pick, home, cx), &names[..]) {
         (Some(why), _) => why,
         (None, []) if pays(family) => "You pay for each use, so it has no limit.".into(),
@@ -618,9 +674,26 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         (None, [first, then @ ..]) => format!("Uses {first} first, then {}.", then.join(", then ")),
     };
     lines.extend(about(&who));
-    for login in logins {
+    lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
+
+    let named = logins.iter().zip(&names);
+    let rows = named.map(|(login, name)| login_rows(login, name, family, cx));
+    let rows: Vec<_> = rows.collect();
+    let used = lines.len() + rows.iter().map(|rows| rows.len() + 1).sum::<usize>();
+    let free = usize::from(cx.rows).saturating_sub(used) / rows.len().max(1);
+    // The days stand below a curve, and a blank row on each side of the login's other limits.
+    let high = free.saturating_sub(3).min(8) as u16;
+    for (login, mut rows) in logins.into_iter().zip(rows) {
         lines.push(Line::blank());
-        lines.extend(login_rows(login, family, cx));
+        if high >= 3 {
+            let mut week = curve::week(login, high, cx);
+            if rows.len() > 1 {
+                week.push(Line::blank());
+            }
+            rows.splice(1..1, week);
+            rows.push(Line::blank());
+        }
+        lines.extend(rows);
     }
     lines
 }
@@ -631,13 +704,8 @@ fn limits(login: &Login, family: Family) -> impl Iterator<Item = &Window> {
     login.windows.iter().filter(counts)
 }
 
-fn can_start(login: &Login, family: Family) -> bool {
-    let open = matches!(login.state, LoginState::Ready | LoginState::Unknown);
-    open && login.client == family.client() && limits(login, family).all(|limit| limit.left > 0)
-}
-
 /// A row for each limit. The login's name takes the place of the first one's.
-fn login_rows(login: &Login, family: Family, cx: &Cx) -> Vec<Line> {
+fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
     let dim = |text: String| Piece::new(Tone::Dim, text);
     let row = |limit: &Window| {
         let back = limit.resets.map(|at| when(at, cx.now, cx.utc_offset));
@@ -650,7 +718,7 @@ fn login_rows(login: &Login, family: Family, cx: &Cx) -> Vec<Line> {
         rows.push(Line::default().right(vec![dim("not read yet".into())]));
     }
     let head = &mut rows[0];
-    head.left = vec![Piece::new(Tone::Text, &*login.name)];
+    head.left = vec![Piece::new(Tone::Text, name)];
     let many = if login.sessions == 1 { "" } else { "s" };
     let sessions = dim(format!("   {} session{many}", login.sessions));
     let all = width(&head.left) + sessions.width() + 2 + width(&head.right);
@@ -865,6 +933,15 @@ pub(crate) mod tests {
         beside: None,
     };
 
+    #[test]
+    fn a_release_has_the_number_that_people_say() {
+        let said = |id| number(id).unwrap_or_default();
+        assert_eq!(said("claude-opus-5-6"), "5.6");
+        assert_eq!(said("claude-opus-6-20261224"), "6");
+        assert_eq!(said("gpt-6.3.1-astra"), "6.3.1");
+        assert_eq!(said("gemini-helium"), "");
+    }
+
     /// The day of the drawings, with room for every model.
     pub(crate) fn sample() -> Home {
         let mut home = crate::sample::quiet();
@@ -955,11 +1032,11 @@ pub(crate) mod tests {
         assert_eq!(note(&home, sol), left, "Opus and Sonnet have room");
         assert_eq!(
             note(&home, Target::Model(Family::Fable)),
-            Some(("back 8:20pm".into(), Tone::Low))
+            Some(("back at 8:20pm".into(), Tone::Low))
         );
         home.models[0].models[1].room = until(3);
         home.models[0].models[2].room = Room::NoLogin;
-        assert_eq!(note(&home, sol), Some(("back 6:20pm".into(), Tone::Dim)));
+        assert_eq!(note(&home, sol), Some(("back at 6:20pm".into(), Tone::Dim)));
         home.models[0].models[0].room = Room::UsedUp { until: None };
         home.models[0].models[1].room = Room::NoLogin;
         assert_eq!(note(&home, sol), Some(("no room".into(), Tone::Dim)));
@@ -979,6 +1056,32 @@ pub(crate) mod tests {
         assert_eq!(tail("~/src/vapor/lanes/prompt", 15), "…/lanes/prompt");
         assert_eq!(tail("~/src/vapor/lanes/prompt", 5), "prom…");
         assert_eq!(tail("~/src/api", 0), "");
+        assert_eq!(tail("/src/鍵/e\u{301}", 6), "…/鍵/e\u{301}");
+        assert_eq!(tail("/src/api/", 3), "api");
+    }
+
+    #[test]
+    fn a_long_path_measures_each_folder_at_most_once() {
+        let path = "/a".repeat(50_000);
+        let mut scanned = 0;
+        let shown = tail_by(&path, 75, |part| {
+            scanned += part.len();
+            // One more folder than the 37 that fit is enough to stop.
+            assert!(scanned <= 76);
+            part.width()
+        });
+        assert_eq!(shown, format!("…{}", "/a".repeat(37)));
+
+        let mut folders = Folders::open();
+        folders.paste(&path);
+        let home = sample();
+        for width in [40, 60, 80] {
+            let lines = folders.lines(&home, &Cx { width, ..CX }, None);
+            let row = lines.iter().find(|line| line.key == "folder 0").unwrap();
+            let end = "/a".repeat(usize::from(width / 2 - 1));
+            assert_eq!(row.text().trim(), format!("…{end}"));
+        }
+        assert_eq!(folders.chosen(&home, None).as_deref(), Some(path.as_str()));
     }
 
     /// Local makes a fourth model in OpenCode's row, and every width has a place for it.

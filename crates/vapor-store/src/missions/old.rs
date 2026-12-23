@@ -3,11 +3,12 @@
 
 //! Brings each Mission from before 0.8 into the new tables, once.
 //!
-//! It only reads the old tables, so the version before can still open the database and use
-//! them. This file goes together with those tables.
+//! Keep the old tables for rollback, with the missions we took over paused there.
+//! This file goes together with those tables.
 
 use super::*;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use vapor_os::private_file;
@@ -16,12 +17,11 @@ use vapor_proto::home::Family;
 const DAY: u64 = 86_400;
 /// The manager may rest this long. It takes a later check for the mistake of a wrong clock.
 const LATEST: u64 = 7 * DAY;
-const NO_DATE: &str =
-    "It had no next date, so it waits for you. Resume it, and it goes on: vapor mission resume";
-const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat, \
-                     then resume it: vapor mission resume";
-const DISPUTED: &str = "Your devices have different answers to its question. Answer it again, \
-                        then resume it: vapor mission resume";
+const NO_DATE: &str = "It had no next date, so it is paused until you resume it.";
+const FORUM: &str = "Its brief names Vapor Forum, which is gone. Change the brief in its chat. \
+                     It is paused until you resume it.";
+const DISPUTED: &str = "Your devices have different answers to its question. Answer it again. \
+                        It is paused until you resume it.";
 
 #[derive(Deserialize)]
 struct Ledger {
@@ -97,29 +97,28 @@ struct Asked {
     at: Secs,
 }
 
-/// A new database doesn't have them.
-fn has_old_tables(conn: &SqliteConn) -> Result<bool, String> {
-    let old = "SELECT 1 FROM sqlite_schema WHERE name='mission_records'";
-    Ok(!conn.query_cached(old, &[])?.is_empty())
+fn has_table(conn: &SqliteConn, name: &str) -> Result<bool, String> {
+    let sql = "SELECT 1 FROM sqlite_schema WHERE name=?1";
+    Ok(!conn.query_cached(sql, &[name.into()])?.is_empty())
 }
 
 /// Whether this is a Mission from before 0.8 that couldn't be moved. The next start tries again.
 pub(super) fn left_behind(conn: &SqliteConn, id: &str) -> Result<bool, String> {
     let old = "SELECT 1 FROM mission_records WHERE id=?1";
-    Ok(has_old_tables(conn)? && !conn.query_cached(old, &[id.into()])?.is_empty())
+    Ok(has_table(conn, "mission_records")? && !conn.query_cached(old, &[id.into()])?.is_empty())
 }
 
 impl VaporStore {
     /// Brings over every old Mission and every open question to the person that isn't here yet.
-    /// `folder` gets what a mission wrote in Forum. Doing it again changes nothing. Returns a
-    /// line for each Mission that couldn't be read. That one stays where it was.
+    /// `folder` gets what a mission wrote in Forum. Each start also pauses old schedules
+    /// resumed since the last update. An unreadable Mission stays behind with a warning.
     pub fn move_old_missions(
         &self,
         host: &str,
         folder: Option<&Path>,
         now: Secs,
     ) -> Result<Vec<String>, String> {
-        if !self.read_missions(has_old_tables)? {
+        if !self.read_missions(|conn| has_table(conn, "mission_records"))? {
             return Ok(Vec::new());
         }
         // Files take a while, and nobody else can write to the database during a transaction.
@@ -147,9 +146,102 @@ impl VaporStore {
             if !waiting.is_empty() {
                 list_waiting(conn, host, &waiting, now)?;
             }
+            pause_old(conn, host)?;
             Ok(unread)
         })
     }
+}
+
+/// A rollback may have resumed an old mission since the first move. On every
+/// start clear both the dates 0.7 reads and the status it uses to rebuild them.
+fn pause_old(conn: &SqliteConn, host: &str) -> Result<(), String> {
+    let paused = conn.query(
+        "UPDATE mission_records SET data=json_set(data,'$.mission.status','paused'),
+             due=NULL,affordable_at=NULL,waiting_question=NULL
+         WHERE host=?1 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.mission.status') END='active'
+           AND EXISTS(SELECT 1 FROM missions m WHERE m.id=mission_records.id)
+         RETURNING id,json_extract(data,'$.mission.active_run_id')",
+        &[host.into()],
+    )?;
+    for row in paused {
+        if let Some(run) = row.get_opt_string(1) {
+            release_unclaimed(conn, host, row.text(0), &run)?;
+        }
+    }
+    Ok(())
+}
+
+/// 0.7 also launches reserved passes from its recovery queue, without checking
+/// the mission's status. Follow its pause rule for a pass no wrapper claimed.
+fn release_unclaimed(conn: &SqliteConn, host: &str, id: &str, run: &str) -> Result<(), String> {
+    let Some(pass) = conn
+        .query(
+            "UPDATE mission_runs SET actual=0,settled=1,retry_at=0,retry_count=0
+         WHERE host=?1 AND mission_id=?2 AND id=?3 AND launch_claimed=0 AND settled=0
+         RETURNING reserve,brief_generation,admission",
+            &[host.into(), id.into(), run.into()],
+        )?
+        .pop()
+    else {
+        return Ok(());
+    };
+    let row = conn
+        .query("SELECT data FROM mission_records WHERE id=?1", &[id.into()])?
+        .pop()
+        .ok_or("The old mission is missing.")?;
+    let mut ledger: Value = row.json(0).map_err(|e| e.to_string())?;
+    let reserve = pass.get_i64(0);
+    let refund = ledger["refundable_balance"].take();
+    if let (Some(balance), Some(remainder)) = (refund[0].as_i64(), refund[1].as_i64()) {
+        ledger["mission"]["balance_microfuel"] = balance.into();
+        ledger["remainder"] = remainder.into();
+    } else {
+        // Older reservations predate the saved balance.
+        let balance = ledger["mission"]["balance_microfuel"]
+            .as_i64()
+            .ok_or("The old mission has no balance.")?;
+        ledger["mission"]["balance_microfuel"] = balance
+            .checked_add(reserve)
+            .ok_or("Mission balance overflow")?
+            .into();
+    }
+    ledger["mission"]["active_run_id"] = Value::Null;
+    ledger["mission"]["pending_wake"] = true.into();
+    if ledger["brief_generation"] == pass.get_u64(1)
+        && let Ok(admission) = pass.json::<Value>(2)
+        && let Some(wake) = admission["brief"].get("wake")
+    {
+        if let Some(question) = wake["question_id"].as_str() {
+            conn.execute(
+                "DELETE FROM mission_question_receipts WHERE mission_id=?1 AND question=?2",
+                &[id.into(), question.into()],
+            )?;
+        }
+        ledger["mission"]["brief"]["wake"] = wake.clone();
+        ledger["mission"]["next_work_class"] = admission["next_work_class"].clone();
+        if ledger["mission"]["pending_event"].is_null() {
+            ledger["mission"]["pending_event"] = admission["pending_event"].clone();
+        }
+    }
+    // The old version can replay the balance when a final price arrives later.
+    if has_table(conn, "mission_fuel_anchors")? {
+        conn.execute(
+            "INSERT INTO mission_fuel_entries(mission,at_secs,event,run_id)
+             SELECT mission,?2,json_object('Finish',?3),?4 FROM mission_fuel_anchors WHERE mission=?1",
+            &[id.into(), ledger["accrued_at"].as_u64().unwrap_or_default().into(), reserve.into(), run.into()],
+        )?;
+    }
+    if has_table(conn, "mission_capacity_holds")? {
+        conn.execute(
+            "DELETE FROM mission_capacity_holds WHERE run_id=?1",
+            &[run.into()],
+        )?;
+    }
+    conn.execute(
+        "UPDATE mission_records SET data=?2 WHERE id=?1",
+        &[id.into(), ledger.to_string().into()],
+    )?;
+    Ok(())
 }
 
 /// Returns the name of a Mission that was active and comes over paused.
@@ -509,8 +601,7 @@ fn list_waiting(
     }
     body.push_str("\n\nResume or archive each one in the list of missions.");
     let content = Content {
-        kind: Kind::NeedsYou,
-        need: Some(Need::Review),
+        need: Need::Review,
         origin: Origin {
             how: How::Declared,
             signal: "upgrade".into(),
@@ -527,8 +618,6 @@ fn list_waiting(
                 surfaces: Vec::new(),
             }],
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,

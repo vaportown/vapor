@@ -3,8 +3,8 @@
 
 //! Notification records over the daemon's own HTTP: an agent asks with its session
 //! token and cannot answer; the person answers once and a second answer is refused
-//! with the first; an answer from a page, through a name that resolved to loopback,
-//! or through Cloud Relay changes nothing; and the count is one query.
+//! with the first; an answer from a page or through a name that resolved to loopback
+//! changes nothing; and the count is one query.
 //!
 //! These run inside the `daemon_api` test binary, as the trigger tests do.
 
@@ -304,19 +304,22 @@ async fn pages_and_rebound_names_cannot_answer() {
     );
 }
 
-// A report and a follow-up are listed and never counted; a question with no request
-// is answered with text; the session's detected pause and the agent's question are
-// one list and one count.
+// A follow-up is listed and never counted; a question with no request is answered with
+// text; the session's detected pause and the agent's question are one list and one count.
 #[tokio::test]
-async fn reports_are_listed_and_never_counted() {
+async fn a_followup_is_listed_and_never_counted() {
     let state = crate::refusing_state();
     let addr = serve(state.clone()).await;
     let agent = Agent::start(&state, "s1").await;
     let open = |body: Value| agent.post("/v2/notifications", body);
-    let (status, report) =
-        open(json!({"request_id": "r1", "kind": "report", "title": "Tests pass"})).await;
-    assert_eq!(status, 200, "{report}");
-    assert_eq!(report["notification"]["urgency"], "passive");
+    // As the `vapor report` of 0.7.84 sends it, which ends the sentence itself.
+    for kind in ["report", "problem"] {
+        let sent = json!({"request_id": kind, "kind": kind, "title": "Tests pass"});
+        let (status, refused) = open(sent).await;
+        assert_eq!(status, 400, "{refused}");
+        let words = refused["error"].as_str().unwrap();
+        assert_eq!(format!("{words}."), vapor_notify::REPORT_GONE);
+    }
     let (_, followup) = open(
         json!({"request_id": "r2", "need": "followup", "title": "Look at the flaky test later"}),
     )
@@ -343,10 +346,10 @@ async fn reports_are_listed_and_never_counted() {
         detail: None,
     });
     let listed = get(addr, "/v2/notifications").await;
-    assert_eq!(listed["notifications"].as_array().unwrap().len(), 4);
+    assert_eq!(listed["notifications"].as_array().unwrap().len(), 3);
     assert_eq!(
         listed["needs_you"], 2,
-        "the question and the pause; not the report or follow-up"
+        "the question and the pause; not the follow-up"
     );
     let id = question["notification"]["id"].as_str().unwrap();
     let (status, answered) = post_as(
@@ -514,15 +517,15 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     let selection = json!({"action": "archive", "host_id": task.host_id, "session_id": task.session_id, "pid":task.pid,
         "created_at_secs": task.created_at_secs, "updated_at_secs":task.updated_at_secs,
         "rex_session":task.rex_session, "rex_window":task.rex_window, "rex_block":task.rex_block});
-    let ask = |key: &str, kind: &str| {
+    let ask = |key: &str| {
         post_as(
             addr,
             TOKEN,
             "/v2/notifications",
-            json!({"request_id":key, "session":task.id, "title":"fixture", "kind":kind}),
+            json!({"request_id":key, "session":task.id, "title":"fixture", "kind":"needs_you"}),
         )
     };
-    let (status, question) = ask("before", "needs_you").await;
+    let (status, question) = ask("before").await;
     assert_eq!(status, 200, "{question}");
     assert_eq!(post_as(addr, TOKEN, &path, selection.clone()).await.0, 409);
     let record = question["notification"]["id"].as_str().unwrap();
@@ -534,7 +537,6 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     )
     .await;
     assert_eq!(status, 200, "{resolved}");
-    assert_eq!(ask("report", "report").await.0, 200);
 
     let (started, begun) = tokio::sync::oneshot::channel();
     let (release, finish) = std::sync::mpsc::channel();
@@ -546,7 +548,7 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     }
     let receipt = question_during_archive(
         post_as(addr, TOKEN, &path, selection.clone()),
-        ask("during", "needs_you"),
+        ask("during"),
         begun,
         release,
     )
@@ -562,7 +564,7 @@ async fn archive_and_actionable_question_admission_have_one_order() {
     historical["updated_at_secs"] = state.get_task(&task.id).unwrap().updated_at_secs.into();
     question_during_archive(
         post_as(addr, TOKEN, &path, historical),
-        ask("during-history", "needs_you"),
+        ask("during-history"),
         begun,
         release,
     )

@@ -16,19 +16,15 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
-    "MPL-2.0",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
 ]
 # Only workspace crates use Vapor's license.
 exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor" },
-    { allow = ["FSL-1.1-MIT"], crate = "vapor-app-core" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-core" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-events" },
-    { allow = ["FSL-1.1-MIT"], crate = "vapor-files" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-home" },
-    { allow = ["FSL-1.1-MIT"], crate = "vapor-library" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-notify" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-os" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-proto" },
@@ -40,7 +36,6 @@ exceptions = [
     { allow = ["FSL-1.1-MIT"], crate = "vapor-telemetry" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-test-support" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-tls" },
-    { allow = ["FSL-1.1-MIT"], crate = "vapor-tui" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-update" },
     { allow = ["FSL-1.1-MIT"], crate = "vapor-vt" },
     { allow = ["FSL-1.1-MIT"], crate = "vapord" },

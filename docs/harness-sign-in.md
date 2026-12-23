@@ -12,9 +12,9 @@ Look for a note like `sign-in expires in 2d` next to the harness you intend to u
 
 Claude Code can give a range of dates. Its [CLI reference](https://code.claude.com/docs/en/cli-reference) describes `loginExpiresAt` as the **latest** expected end date for a stored login. Vapor uses that value when it is available. A missing date gives you no assurance about how long a sign-in will last.
 
-Before leaving a session unattended, run `claude auth status --text` in the same Claude Code profile. If you see a range, [Anthropic recommends renewing before the earlier date](https://code.claude.com/docs/en/authentication#check-when-a-stored-login-ends). For example, if the login may end between Friday and Monday, renew before Friday for a weekend run.
+Before leaving a session unattended, check the sign-in in the same Claude Code profile. If Claude Code gives a range, [Anthropic recommends renewing before the earlier date](https://code.claude.com/docs/en/authentication#check-when-a-stored-login-ends). For example, if the login may end between Friday and Monday, renew before Friday for a weekend run.
 
-On each usage pass, Vapor asks Claude Code for the sign-in status of local profiles associated with a single harness. It keeps the expiry and observation times. The [expiry reader](../crates/vapor-providers/src/claude_login.rs) uses the status response. It doesn’t need the contents of credential files.
+For a local profile used by just one harness, Vapor checks `claude auth status --json` when it reads usage. The [expiry reader](../crates/vapor-providers/src/claude_login.rs) takes the date from that response.
 
 | Time to the reported end date | What Vapor does |
 | --- | --- |
@@ -36,7 +36,7 @@ Replace `claude:work` with your ID. To sign in yourself, on macOS or Linux, run 
 vapor harness login claude:work
 ```
 
-Vapor confirms the sign-in after Claude Code names the account. A hold you set stays in place, even if you mentioned sign-in in the reason. To end it, run `vapor harness unhold claude:work` with your harness ID.
+Signing in keeps any hold you set. To end it, run `vapor harness unhold claude:work` with your harness ID.
 
 `vapor harness renew` works in these steps:
 
@@ -46,7 +46,7 @@ Vapor confirms the sign-in after Claude Code names the account. A hold you set s
 4. On the authorization page, Vapor checks the displayed email. When it matches, Vapor brings the window forward, clicks **Authorize** once, and hides the window. It leaves the controls for declining, switching logins, and billing alone.
 5. Vapor reads Claude Code’s status again. The email and organization must match. The expiry must be more than three days away and later than the previous expiry if one was available.
 
-An organization change deserves attention even when the email matches. Claude chooses the organization on this page. If the notification reports a different organization, run `vapor harness login` for that login and choose the intended organization before resuming work.
+If the notification reports a different organization, run `vapor harness login` for that login and choose the intended organization before resuming work.
 
 The sign-in address contains a one-time code. Keep it private. Vapor stores it in a restricted temporary directory and removes that directory when renewal ends. It omits the address and browser error text that could include it from notifications and command output. If the daemon shuts down during renewal, it closes the tab and hides the window.
 

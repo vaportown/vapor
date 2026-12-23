@@ -29,43 +29,24 @@ pub(crate) enum Outcome {
 /// One CLI run's telemetry.
 pub(crate) struct Run {
     started: Instant,
-    prior_user: Option<String>,
     command: &'static str,
-    signed_in_before: bool,
 }
 
-// These commands run without opening the telemetry or account state.
+// These commands run without opening the telemetry state.
 const TRAIL_WAIT_REPORT: &str = "trail session-waits";
-const OPENCODE_BENCHMARKS: &str = "opencode benchmarks";
 const CODEX_DOCTOR: &str = "doctor codex";
 
 fn passive(command: &str) -> bool {
-    matches!(
-        command,
-        "telemetry"
-            | "agent"
-            | "backup"
-            | "sync"
-            | "workflow"
-            | "facts"
-            | "describe"
-            | "health"
-            | "host health"
-            | TRAIL_WAIT_REPORT
-            | OPENCODE_BENCHMARKS
-            | CODEX_DOCTOR
-    )
+    matches!(command, "telemetry" | TRAIL_WAIT_REPORT | CODEX_DOCTOR)
 }
 
 /// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
 /// panic hook, which restores the terminal before it records anything.
 pub(crate) fn begin(args: &[String]) -> Run {
     let command = command_name(args);
-    let mut run = Run {
+    let run = Run {
         command,
         started: Instant::now(),
-        signed_in_before: false,
-        prior_user: None,
     };
     if passive(command) {
         return run;
@@ -75,9 +56,6 @@ pub(crate) fn begin(args: &[String]) -> Run {
     };
     telemetry::install_panic_hook(crate::host_tty::restore_terminal);
     recorder.set_command(command);
-    run.signed_in_before = recorder.paths().cloud.exists();
-    // A user whose device vapor.town rejected is not named again, even on sign-out.
-    run.prior_user = telemetry::current_user(recorder.paths());
     run
 }
 
@@ -91,8 +69,8 @@ impl Run {
         self.command == TRAIL_WAIT_REPORT
     }
 
-    /// Records the run: the first-run notice when due, `command_run`,
-    /// `app_daily_active`, and sign-in or sign-out. Writes local files only.
+    /// Records the run: the first-run notice when due, `command_run`, and
+    /// `app_daily_active`. Writes local files only.
     pub(crate) fn finish(self, outcome: Outcome) {
         if passive(self.command) {
             return;
@@ -121,24 +99,12 @@ impl Run {
             });
         }
         recorder.daily_active();
-        if exit_class != ExitClass::Ok {
-            return;
-        }
-        let signed_in_now = recorder.paths().cloud.exists();
-        match self.command {
-            "login" | "cloud link" if signed_in_now => recorder.signed_in(),
-            "logout" | "cloud unlink" if self.signed_in_before && !signed_in_now => {
-                recorder.signed_out(self.prior_user.as_deref())
-            }
-            _ => {}
-        }
     }
 }
 
 /// Subcommands that agent sessions run on their own; `command_run` leaves them out.
 const AGENT_COMMANDS: &[&str] = &[
     "event",
-    "report",
     "notification",
     "presence",
     "attention",
@@ -166,24 +132,7 @@ const DAEMON: &[(&str, &str)] = &[
     ("uninstall", "daemon uninstall"),
     ("status", "daemon status"),
 ];
-const PLUGIN: &[(&str, &str)] = &[
-    ("ls", "plugin ls"),
-    ("list", "plugin ls"),
-    ("install", "plugin install"),
-    ("inspect", "plugin inspect"),
-    ("registry", "plugin registry"),
-    ("reload", "plugin reload"),
-    ("eject", "plugin eject"),
-    ("new", "plugin new"),
-    ("test", "plugin test"),
-    ("bundle", "plugin bundle"),
-];
 const SESSIONS: &[(&str, &str)] = &[("resume", "sessions resume")];
-const CLOUD: &[(&str, &str)] = &[
-    ("status", "cloud status"),
-    ("link", "cloud link"),
-    ("unlink", "cloud unlink"),
-];
 
 fn sub(second: Option<&str>, table: &[(&str, &'static str)], group: &'static str) -> &'static str {
     second
@@ -201,43 +150,26 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "-h" | "--help" | "help" => "help",
         "-V" | "--version" | "version" => "version",
         "tui" => "tui",
-        "agent" => "agent",
-        "backup" => "backup",
-        "workflow" => "workflow",
-        "describe" => "describe",
-        "facts" => "facts",
-        "health" => "health",
-        "host" if second == Some("health") => "host health",
         "trail" if crate::trail::is_wait_report(&args[1..]) => TRAIL_WAIT_REPORT,
         "trail" => "trail",
         "event" | "events" => "event",
-        "trigger" | "triggers" => "trigger",
         "notification" | "notifications" => "notification",
         "presence" => "presence",
         "attention" => "attention",
         "ask" => "ask",
-        "report" => "report",
         "land" => "land",
-        "routing" => "routing",
-        "opencode" if second == Some("benchmarks") => OPENCODE_BENCHMARKS,
         "mission" | "missions" => "mission",
         "claude" => "claude",
         "codex" => "codex",
         "agy" | "antigravity" => "agy",
         "harness" | "harnesses" => sub(second, HARNESS, "harness"),
         "daemon" => sub(second, DAEMON, "daemon"),
-        "plugin" | "plugins" => sub(second, PLUGIN, "plugin"),
         "rex" => "rex",
         "dispatch" => "dispatch",
         "sessions" | "session" => sub(second, SESSIONS, "sessions"),
         "search" => "search",
-        "index-media" => "index-media",
         "doctor" if second == Some("codex") => CODEX_DOCTOR,
         "doctor" => "doctor",
-        "login" => "login",
-        "logout" => "logout",
-        "cloud" => sub(second, CLOUD, "cloud"),
-        "sync" => "sync",
         "update" => "update",
         "telemetry" => "telemetry",
         _ => "unknown",
@@ -378,11 +310,6 @@ mod tests {
     fn command_names_are_enumerated_and_never_carry_argument_values() {
         assert!(passive(name(&["doctor", "codex", "--invalid"])));
         assert_eq!(name(&["doctor", "--json"]), "doctor");
-        for command in ["sync", "backup", "agent"] {
-            let action = name(&[command, "export", "private filename"]);
-            assert_eq!(action, command);
-            assert!(passive(action));
-        }
         assert_eq!(name(&[]), "tui");
         assert_eq!(name(&["harness", "ls"]), "harness ls");
         assert_eq!(name(&["harness", "rm", "claude:work"]), "harness rm");
@@ -390,9 +317,6 @@ mod tests {
         assert_eq!(name(&["daemon", "restart"]), "daemon restart");
         assert_eq!(name(&["search", "my private query"]), "search");
         assert_eq!(name(&["presence", "wait", "--until", "idle"]), "presence");
-        let benchmarks = name(&["opencode", "benchmarks", "--json"]);
-        assert_eq!(benchmarks, OPENCODE_BENCHMARKS);
-        assert!(passive(benchmarks));
         assert_eq!(
             name(&["trail", "--d", "ledger", "session-waits"]),
             TRAIL_WAIT_REPORT
@@ -402,14 +326,7 @@ mod tests {
             "trail"
         );
         assert_eq!(name(&["claude", "--resume", "abc"]), "claude");
-        assert_eq!(name(&["cloud", "link", "--json-stdin"]), "cloud link");
         assert_eq!(name(&["/Users/me/some/path"]), "unknown");
         assert_eq!(name(&["--version"]), "version");
     }
-}
-
-#[test]
-fn local_health_does_not_start_analytics_even_with_unknown_arguments() {
-    let args = ["health".to_owned(), "--invalid".to_owned()];
-    assert!(passive(command_name(&args)));
 }

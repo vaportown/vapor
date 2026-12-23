@@ -9,11 +9,15 @@
 use serde_json::{Value, json};
 use vapor_events::{Append, Draft, Origin, Subject, Timestamp, Trust};
 use vapor_notify::machine::{self, Command, Effect, Lifecycle, Refusal};
-use vapor_notify::{Content, Given, How, Kind, Need, Reason, Refs, State, Urgency};
+use vapor_notify::{Content, Given, How, Need, Reason, Refs, State, Urgency};
 
 use super::VaporStore;
 use crate::events::insert;
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
+
+/// The one kind of record. 0.7.84 also kept reports and problems in this table. Their rows stay,
+/// because the person may go back to it, and every query leaves them out.
+const NEEDS_YOU: &str = "needs_you";
 
 // The same active/snoozed person requests counted by every surface, scoped by session for Archive.
 const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgency <> 'passive'";
@@ -21,8 +25,7 @@ const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgen
 /// Leaves out requests that nobody can answer and that lead nowhere. The removed Files feature
 /// left them, one for each file that it held back. They stay open in the table, because 0.7.84
 /// gives such a file to sessions once its record is resolved, and it may hold a secret.
-const LEADS_SOMEWHERE: &str = "(kind <> 'needs_you' \
-    OR coalesce(request, session, mission, harness) IS NOT NULL)";
+const LEADS_SOMEWHERE: &str = "coalesce(request, session, mission, harness) IS NOT NULL";
 
 const COLUMNS: &str = "id, key, kind, need, origin, signal, urgency, session, mission, harness, \
     title, body, detail, request, refs, grp, state, snoozed_until, resolution, count, \
@@ -46,8 +49,9 @@ pub struct NotificationRow {
 pub struct RecordView<'a> {
     id: &'a str,
     key: &'a str,
-    kind: Kind,
-    need: Option<Need>,
+    /// The commands of 0.7.84 don't read a record without it.
+    kind: &'static str,
+    need: Need,
     origin: &'a vapor_notify::Origin,
     urgency: Urgency,
     passive: bool,
@@ -73,11 +77,11 @@ impl NotificationRow {
         RecordView {
             id: &self.id,
             key: &self.key,
-            kind: c.kind,
+            kind: NEEDS_YOU,
             need: c.need,
             origin: &c.origin,
             urgency: c.urgency,
-            passive: !c.counts() && c.kind == Kind::NeedsYou,
+            passive: !c.counts(),
             refs: &c.refs,
             group: c.group.as_deref(),
             title: &c.title,
@@ -134,11 +138,7 @@ fn decode(row: &SqlRow) -> Result<NotificationRow, String> {
     };
     let refs: Refs = row.json(14).map_err(|_| bad("refs"))?;
     let content = Content {
-        kind: Kind::parse(&row.get_string(2)).ok_or_else(|| bad("kind"))?,
-        need: row
-            .get_opt_string(3)
-            .map(|need| Need::parse(&need).ok_or_else(|| bad("need")))
-            .transpose()?,
+        need: Need::parse(&row.get_string(3)).ok_or_else(|| bad("need"))?,
         origin: vapor_notify::Origin {
             how: How::parse(&row.get_string(4)).ok_or_else(|| bad("origin"))?,
             signal: row.get_string(5),
@@ -169,7 +169,7 @@ fn decode(row: &SqlRow) -> Result<NotificationRow, String> {
 
 fn by(conn: &SqliteConn, clause: &str, value: &str) -> Result<Option<NotificationRow>, String> {
     conn.query(
-        &format!("SELECT {COLUMNS} FROM notifications WHERE {clause}"),
+        &format!("SELECT {COLUMNS} FROM notifications WHERE kind = 'needs_you' AND {clause}"),
         &[value.into()],
     )?
     .first()
@@ -192,8 +192,8 @@ fn write(
     let values = vec![
         row.id.as_str().into(),
         row.key.as_str().into(),
-        c.kind.as_str().into(),
-        text(c.need.map(|n| n.as_str())),
+        NEEDS_YOU.into(),
+        c.need.as_str().into(),
         c.origin.how.as_str().into(),
         c.origin.signal.as_str().into(),
         c.urgency.as_str().into(),
@@ -234,19 +234,18 @@ fn write(
     Ok(())
 }
 
-/// The data of a `notification.*` event: ids, kinds, states, and counts. Never the
+/// The data of a `notification.*` event: ids, needs, states, and counts. Never the
 /// key, a title, a body, an answer's text, or anything else an agent or a person
 /// wrote; the record's id names it.
 #[derive(serde::Serialize)]
 struct EventData<'a> {
-    kind: Kind,
+    kind: &'static str,
+    need: Need,
     origin: How,
     signal: &'a str,
     urgency: Urgency,
     state: State,
     count: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    need: Option<Need>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -269,13 +268,13 @@ fn record(
     let l = &row.life;
     let resolution = l.resolution.as_ref();
     let data = serde_json::to_value(EventData {
-        kind: c.kind,
+        kind: NEEDS_YOU,
+        need: c.need,
         origin: c.origin.how,
         signal: &c.origin.signal,
         urgency: c.urgency,
         state: l.state,
         count: l.count,
-        need: c.need,
         session: c.refs.session.as_deref(),
         mission: c.refs.mission.as_deref(),
         reason: resolution.map(|r| r.reason),
@@ -467,8 +466,6 @@ pub struct ListQuery {
     /// Resolved records too, newest first.
     pub all: bool,
     pub session: Option<String>,
-    /// Only what counts as needing the person, so that reports never push it off the list.
-    pub needs_person: bool,
     pub limit: usize,
 }
 
@@ -714,6 +711,12 @@ impl VaporStore {
         unresolved(&guard.conn, key)
     }
 
+    /// The newest record with `key`, resolved or not.
+    pub fn newest_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        by(&guard.conn, "key = ?1 ORDER BY opened DESC LIMIT 1", key)
+    }
+
     /// One record.
     pub fn notification(&self, id: &str) -> Result<Option<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,11 +726,9 @@ impl VaporStore {
     /// Records, unresolved first by when they opened; with `all`, resolved ones too.
     pub fn notifications(&self, query: &ListQuery) -> Result<Vec<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut clauses = vec![LEADS_SOMEWHERE.to_owned()];
+        let mut clauses = vec!["kind = 'needs_you'".to_owned(), LEADS_SOMEWHERE.to_owned()];
         let mut params = Vec::new();
-        if query.needs_person {
-            clauses.push(NEEDS_PERSON.to_owned());
-        } else if !query.all {
+        if !query.all {
             clauses.push("state <> 'resolved'".to_owned());
         }
         if let Some(session) = &query.session {
@@ -751,20 +752,40 @@ impl VaporStore {
             .collect()
     }
 
-    /// The needs-you count every surface shows: unresolved needs-you records that are
-    /// not passive, snoozed or not. The one query for it.
-    pub fn needs_you_count(&self) -> Result<u64, String> {
+    // The queue, its count, and the last postponed request all cover the same records.
+    fn needs_you_rows(&self, columns: &str) -> Result<Vec<SqlRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                &format!(
-                    "SELECT COUNT(*) FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
-                ),
-                &[],
-            )?
+        guard.conn.query(
+            &format!(
+                "SELECT {columns} FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
+            ),
+            &[],
+        )
+    }
+
+    /// Read the whole queue in one snapshot. A limit before the screen orders it
+    /// would hide the requests that have waited longest.
+    pub fn needs_you(&self) -> Result<Vec<NotificationRow>, String> {
+        self.needs_you_rows(COLUMNS)?
+            .into_iter()
+            .map(|row| decode(&row))
+            .collect()
+    }
+
+    /// Count open requests, including those the person postponed.
+    pub fn needs_you_count(&self) -> Result<u64, String> {
+        Ok(self
+            .needs_you_rows("COUNT(*)")?
             .first()
             .map_or(0, |row| row.get_u64(0)))
+    }
+
+    /// The latest time a person put off a request until.
+    pub fn last_snooze(&self) -> Result<Option<Timestamp>, String> {
+        Ok(self
+            .needs_you_rows("MAX(snoozed_until)")?
+            .first()
+            .and_then(|row| opt_ms(row, 0)))
     }
 
     /// Whether this session still has an unresolved request for the person.
@@ -784,7 +805,7 @@ impl VaporStore {
             .conn
             .query(
                 "SELECT DISTINCT session FROM notifications \
-                 WHERE state <> 'resolved' AND session IS NOT NULL",
+                 WHERE kind = 'needs_you' AND state <> 'resolved' AND session IS NOT NULL",
                 &[],
             )?
             .iter()
@@ -798,7 +819,8 @@ impl VaporStore {
         Ok(guard
             .conn
             .query(
-                "SELECT id FROM notifications WHERE due IS NOT NULL AND due <= ?1 \
+                "SELECT id FROM notifications \
+                 WHERE kind = 'needs_you' AND due IS NOT NULL AND due <= ?1 \
                  ORDER BY due LIMIT ?2",
                 &[int(now.millis()), int(limit as u64)],
             )?
@@ -827,7 +849,7 @@ impl VaporStore {
                 .query(
                     &format!(
                         "SELECT {COLUMNS} FROM notifications \
-                         WHERE session = ?1 AND state <> 'resolved'"
+                         WHERE kind = 'needs_you' AND session = ?1 AND state <> 'resolved'"
                     ),
                     &[session.into()],
                 )?
@@ -930,8 +952,7 @@ mod tests {
 
     pub(crate) fn asked(session: &str) -> Content {
         Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
@@ -951,8 +972,6 @@ mod tests {
                     })
                     .collect(),
                 answer_path: AnswerPath::Mailbox,
-                answer_action: None,
-                purpose: None,
                 expires: None,
             }),
             group: None,
@@ -1277,16 +1296,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut followup = asked("s1");
-        followup.need = Some(Need::Followup);
+        followup.need = Need::Followup;
         followup.urgency = Urgency::Passive;
         db.open_notification(w(t(0), None), "ntf_2", "k/2", followup)
-            .unwrap()
-            .unwrap();
-        let mut report = asked("s1");
-        report.kind = Kind::Report;
-        report.need = None;
-        report.request = None;
-        db.open_notification(w(t(0), None), "ntf_3", "k/3", report)
             .unwrap()
             .unwrap();
         db.open_notification(w(t(0), None), "ntf_4", "k/4", asked("s2"))
@@ -1311,27 +1323,23 @@ mod tests {
                 ..ListQuery::default()
             })
             .unwrap();
-        assert_eq!(listed.len(), 4);
-        // Reports never push a question off the person's list, however short it is.
-        let mut later = asked("s1");
-        (later.kind, later.need, later.request) = (Kind::Report, None, None);
-        db.open_notification(w(t(2), None), "ntf_5", "k/5", later)
+        assert_eq!(listed.len(), 3);
+        let mut ids: Vec<_> = db
+            .needs_you()
             .unwrap()
-            .unwrap();
-        let needs = db.notifications(&ListQuery {
-            needs_person: true,
-            limit: 2,
-            ..ListQuery::default()
-        });
-        let ids: Vec<_> = needs.unwrap().into_iter().map(|row| row.id).collect();
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
         assert_eq!(ids, ["ntf_1", "ntf_4"]);
+        assert_eq!(db.last_snooze().unwrap(), Some(t(100)));
         db.notification_step(w(t(3), None), "ntf_1", &Step::Resolve(Reason::Cleared))
             .unwrap()
             .unwrap();
         assert_eq!(db.needs_you_count().unwrap(), 1);
         assert!(
             !db.session_needs_you("s1").unwrap(),
-            "the report and passive follow-up remain"
+            "the passive follow-up remains"
         );
         assert!(db.session_needs_you("s2").unwrap());
         let only_s1 = db
@@ -1341,7 +1349,7 @@ mod tests {
                 ..ListQuery::default()
             })
             .unwrap();
-        assert_eq!(only_s1.len(), 3);
+        assert_eq!(only_s1.len(), 1);
     }
 
     #[test]
@@ -1349,7 +1357,7 @@ mod tests {
         let db = store();
         let detected = |need: Need| {
             let mut content = asked("s1");
-            content.need = Some(need);
+            content.need = need;
             content.origin = Origin {
                 how: How::Detected,
                 signal: "terminal".into(),
@@ -1438,7 +1446,7 @@ mod tests {
         let db = store();
         // As 0.7.84 wrote it for a file that it held back.
         let mut held = asked("s1");
-        held.need = Some(Need::Review);
+        held.need = Need::Review;
         held.origin = Origin {
             how: How::Detected,
             signal: "files.screen".into(),
@@ -1451,9 +1459,8 @@ mod tests {
         };
         // In the count, the person's list, the list of what is open, and the list of everything.
         let seen = || {
-            let listed = |needs_person, all| {
+            let listed = |all| {
                 let query = ListQuery {
-                    needs_person,
                     all,
                     limit: 50,
                     ..ListQuery::default()
@@ -1461,8 +1468,12 @@ mod tests {
                 db.notifications(&query).unwrap().len()
             };
             let count = db.needs_you_count().unwrap() as usize;
-            let open = listed(false, false);
-            [count, listed(true, false), open, listed(false, true)]
+            [
+                count,
+                db.needs_you().unwrap().len(),
+                listed(false),
+                listed(true),
+            ]
         };
         open("ntf_file", "files.screen/f1", &held);
         assert_eq!(seen(), [0; 4]);
@@ -1478,6 +1489,48 @@ mod tests {
             open(&format!("ntf_{n}"), &format!("k/{n}"), content);
             assert_eq!(seen(), [n; 4]);
         }
+    }
+
+    #[test]
+    fn a_report_that_an_older_vapor_kept_stays_in_the_table_and_nothing_reads_it() {
+        let db = store();
+        db.open_notification(w(t(0), None), "ntf_1", "k/1", asked("s1"))
+            .unwrap()
+            .unwrap();
+        let seen = || {
+            let all = ListQuery {
+                all: true,
+                limit: 50,
+                ..ListQuery::default()
+            };
+            [
+                db.notifications(&all).unwrap().len(),
+                db.needs_you().unwrap().len(),
+                db.sessions_with_open_notifications().unwrap().len(),
+                db.notifications_due(t(9), 10).unwrap().len(),
+                usize::from(db.notification("ntf_1").unwrap().is_some()),
+                usize::from(db.unresolved_notification("k/1").unwrap().is_some()),
+            ]
+        };
+        let sql = "UPDATE notifications SET due = ?1";
+        let at = int(t(5).millis());
+        db.inner.lock().unwrap().conn.execute(sql, &[at]).unwrap();
+        assert_eq!(seen(), [1; 6]);
+
+        let sql = "UPDATE notifications SET kind = 'report', need = NULL, request = NULL";
+        db.inner.lock().unwrap().conn.execute(sql, &[]).unwrap();
+        assert_eq!(seen(), [0; 6]);
+        let done = Step::Resolve(Reason::Cleared);
+        assert!(matches!(
+            db.notification_step(w(t(9), None), "ntf_1", &done),
+            Ok(Ok(None))
+        ));
+        // The end of its session doesn't touch it.
+        let ended = db.sync_session_needs(w(t(9), None), "s1", None, true);
+        assert_eq!(ended.unwrap(), 0);
+        let sql = "SELECT 1 FROM notifications WHERE kind = 'report' AND state = 'open'";
+        let left = db.inner.lock().unwrap().conn.query(sql, &[]).unwrap();
+        assert_eq!(left.len(), 1);
     }
 
     #[test]

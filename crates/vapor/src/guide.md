@@ -1,14 +1,16 @@
 # Working in a Vapor session
 
-Vapor started this session. It wraps the client you run in, moves the session to another harness at a usage limit, and gives you the commands below. A harness is one AI subscription set up on this machine.
+The person runs `vapor` in a Rex pane to open the Vapor screen in its own group. They can start sessions, answer requests, and check usage there.
+
+Vapor started this session. At a usage limit, it looks for another eligible harness. A harness is one AI subscription set up on this machine.
 
 ## Ask the person
 
 - `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Add `--key <key>` so that asking again finds the open question, or `--no-wait` to return at once.
-- `vapor report "<title>" --body "<text>"` leaves something to read later and never interrupts. Add `--problem` when something went wrong. Write a long report as a Markdown file in the project, and name the file.
-- The person answers on the screen that `vapor` opens, under Needs you. `vapor notification ls` lists what waits there.
+- Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
+- The person answers under **Needs you**. `vapor notification ls` lists what waits there.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
@@ -41,7 +43,7 @@ In a spawned subagent or outside a wrapped session, run `vapor land --no-merge -
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
 
 - `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out.
-- In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file and name the file in the entry. `vapor mission log "<text>"` adds a note.
+- In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file, name the file in the entry, and say there what matters in it, because not every manager can open files. `vapor mission log "<text>"` adds a note.
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
 - Workers only write to the log. A mission's chat changes the mission when the person asks: `vapor mission edit`, `worker start|tell|stop`, and `pause|resume|archive|reopen`. `vapor mission --help` gives the forms. To start a mission, the person runs `vapor` and chooses Mission beside the prompt.
 
@@ -58,6 +60,8 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.
 
+Only the person can run `vapor history chapters --query-stdin` and `vapor history session-summaries --query-stdin` outside a session on this host. Inside a session, `vapor history auto-summaries check` reports whether Vapor can summarize that session.
+
 ## Text Vapor types into this session
 
 Vapor types only at an empty prompt, never while the person is typing. Each of these comes from Vapor, not from the person:
@@ -72,7 +76,7 @@ Vapor also answers the client's question about trusting the launch folder. With 
 ## This session
 
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
-- `vapor doctor` checks the daemon, Rex, the logins, the last update of Antigravity, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
+- `vapor doctor` checks the daemon, Rex, the logins, the last updates of Antigravity and Codex, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - `vapor sessions resume` lists sessions lost to a crash or reboot, and `vapor sessions resume <id>` reopens one. Run it only when the person asks.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge.
 
@@ -86,7 +90,7 @@ Vapor Browser is an optional tool that gives agents signed-in, isolated browser 
 
 ## OpenCode
 
-`vapor opencode status --json` reports the OpenCode setup. These sessions run outside the subscription harnesses, and OpenRouter bills each request. Leave sign-in, payment, and session starts to the person. `vapor opencode setup` asks for a terminal where they can do that. Never ask for a password or key.
+`vapor opencode status --json` checks setup offline. OpenCode runs outside the subscription pool. Use `vapor opencode setup local` to request a separate terminal for Ollama. For paid OpenRouter requests, `vapor opencode setup` installs OpenCode and offers sign-in if needed. Leave model selection, sign-in, payment, and session starts to the person. Never ask for a password or key.
 
 ## Projects that use vapor-spec
 

@@ -144,30 +144,23 @@ fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {
             pty.draw(idle.as_bytes());
             let queued = Cell::new(false);
             let outcome = pty
-                .deliver_prompt(
-                    prompt,
-                    &mut Vec::new(),
-                    &pace,
-                    false,
-                    &mut health::RecoveryWatch::default(),
-                    || {
-                        if !written.text().is_empty() && !queued.replace(true) {
-                            let frames = [&prefix, &conflict, &full];
-                            if separate_reads {
-                                for frame in frames {
-                                    tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
-                                        .unwrap();
-                                }
-                            } else {
-                                tx.send(PtyEvent::Output(
-                                    format!("{prefix}{conflict}{full}").into_bytes(),
-                                ))
-                                .unwrap();
+                .deliver_prompt(prompt, &mut Vec::new(), &pace, false, || {
+                    if !written.text().is_empty() && !queued.replace(true) {
+                        let frames = [&prefix, &conflict, &full];
+                        if separate_reads {
+                            for frame in frames {
+                                tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                                    .unwrap();
                             }
+                        } else {
+                            tx.send(PtyEvent::Output(
+                                format!("{prefix}{conflict}{full}").into_bytes(),
+                            ))
+                            .unwrap();
                         }
-                        false
-                    },
-                )
+                    }
+                    false
+                })
                 .unwrap();
             assert!(queued.get(), "{outcome:?}");
             assert_eq!(written.text(), prompt, "{outcome:?} {conflict:?}");
@@ -573,7 +566,6 @@ fn a_person_who_types_before_the_writer_lock_cancels_the_handoff_enter() {
             &mut Vec::new(),
             &pace,
             false,
-            &mut health::RecoveryWatch::default(),
             || {
                 // Simulate a person getting their text to the PTY just before Vapor
                 // takes the writer lock. An input check outside that lock misses it.
@@ -655,14 +647,9 @@ fn a_welcome_redraw_can_enable_or_disable_bracketed_paste_before_the_handoff() {
         tx.send(PtyEvent::Output(format!("{mode}{idle}").into_bytes()))
             .unwrap();
         let delivery = pty
-            .deliver_prompt(
-                "Check the build",
-                &mut Vec::new(),
-                &pace,
-                false,
-                &mut health::RecoveryWatch::default(),
-                || !written.text().is_empty(),
-            )
+            .deliver_prompt("Check the build", &mut Vec::new(), &pace, false, || {
+                !written.text().is_empty()
+            })
             .unwrap();
         assert_eq!(delivery, PromptDelivery::PersonTook { typed: true });
         let expected = if enabled {
@@ -687,7 +674,6 @@ fn a_question_cannot_reopen_the_editor_for_a_stale_handoff() {
             &mut Vec::new(),
             &pace,
             false,
-            &mut health::RecoveryWatch::default(),
             || {
                 // The client clears the question between the final observation
                 // and the queue drain. The rejected frame still owns the turn.
@@ -712,7 +698,7 @@ fn a_dialog_above_the_echo_never_receives_a_handoff_enter() {
     pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
     let sent = std::cell::Cell::new(false);
     let outcome = pty
-        .deliver_prompt("Resume the guide check", &mut Vec::new(), &pace, false, &mut health::RecoveryWatch::default(), || {
+        .deliver_prompt("Resume the guide check", &mut Vec::new(), &pace, false, || {
             if !written.text().is_empty() && !sent.replace(true) {
                 tx.send(PtyEvent::Output(
                     "\x1b[2J\x1b[HApprove command?\r\n› 1. Yes\r\n  2. No\r\n› Resume the guide check\r\n\r\n  GPT-6.2-Astra ultra · ~/src/demo\r\n".as_bytes().to_vec()
@@ -923,29 +909,68 @@ fn only_a_delayed_first_echo_can_retry_enter() {
             entered: Arc::clone(&entered),
         })));
         let outcome = pty
-            .deliver_prompt(
-                line,
-                &mut Vec::new(),
-                &pace,
-                false,
-                &mut health::RecoveryWatch::default(),
-                || {
-                    if let Some(frame) = before_retry
-                        && entered.swap(false, Ordering::AcqRel)
-                    {
-                        for text in [frame, echo] {
-                            tx.send(PtyEvent::Output(text.as_bytes().to_vec())).unwrap();
-                        }
+            .deliver_prompt(line, &mut Vec::new(), &pace, false, || {
+                if let Some(frame) = before_retry
+                    && entered.swap(false, Ordering::AcqRel)
+                {
+                    for text in [frame, echo] {
+                        tx.send(PtyEvent::Output(text.as_bytes().to_vec())).unwrap();
                     }
-                    false
-                },
-            )
+                }
+                false
+            })
             .unwrap();
         assert_eq!(
             pty.enters_written.get(),
             expected,
             "case {index}: {outcome:?}"
         );
+    }
+}
+
+#[test]
+fn a_handoff_echo_queued_at_the_deadline_still_needs_a_matching_editor() {
+    let line = "Resume the guide check";
+    let idle = vapor_vt::samples::CODEX_IDLE;
+    let echo = idle.replace("Ask Codex to do anything", line);
+    let partial = idle.replace("Ask Codex to do anything", "Resume the");
+    let question = vapor_vt::samples::CODEX_FOLDER_QUESTION;
+    for (frames, enters) in [
+        (echo.as_str(), 1),
+        (partial.as_str(), 0),
+        ("\x1b[?2026h", 0),
+        (
+            &format!("{echo}\x1b]7501;state=blocked:kind=question\x07"),
+            0,
+        ),
+        (&format!("{question}{echo}"), 0),
+        (&format!("{echo}{question}"), 0),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.draw(idle.as_bytes());
+        let queued = Cell::new(false);
+        // The wrapper resumes after the draw window with the client's read
+        // already queued. No sleep or scheduling race is needed.
+        let outcome = pty
+            .deliver_prompt_with_timing(
+                line,
+                &mut Vec::new(),
+                pace.enter_delay,
+                Duration::ZERO,
+                false,
+                || {
+                    if !written.text().is_empty() && !queued.replace(true) {
+                        tx.send(PtyEvent::Output(frames.as_bytes().to_vec()))
+                            .unwrap();
+                    }
+                    false
+                },
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), enters, "{outcome:?} {frames:?}");
+        let end = if enters == 1 { "\r" } else { "" };
+        assert_eq!(written.text(), format!("{line}{end}"));
     }
 }
 
@@ -999,7 +1024,6 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
                 &mut Vec::new(),
                 &pace,
                 false,
-                &mut health::RecoveryWatch::default(),
                 || false,
             )
             .unwrap();
@@ -1036,16 +1060,7 @@ fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
         )
         .unwrap();
         bundle.continuation_prompt = "Read the saved answer.".into();
-        let health = health::Health::default();
-        let mut timing = health.switching(0, false);
-        let check = DeliveryCheck::after(
-            health.watch(),
-            &mut timing,
-            PromptDelivery::Sent { enters: 1 },
-            &pty,
-            pace,
-            true,
-        );
+        let check = DeliveryCheck::after(PromptDelivery::Sent { enters: 1 }, &pty, pace, true);
         assert!(check.is_some());
         let mut pending = PendingHandoff {
             bundle: Box::new(bundle),
@@ -1534,41 +1549,33 @@ fn a_title_at_the_writer_lock_does_not_strand_the_handoff() {
             let injected = Cell::new(0);
             let line = "Resume the guide check";
             let outcome = pty
-                .deliver_prompt(
-                    line,
-                    &mut Vec::new(),
-                    &pace,
-                    false,
-                    &mut health::RecoveryWatch::default(),
-                    || {
-                        if case == "person" && injected.get() > 0 {
-                            return true;
-                        }
-                        if written.text().is_empty() != typed
-                            && target.try_lock().is_err()
-                            && injected.get() < if case == "burst" { 3 } else { 1 }
-                        {
-                            injected.set(injected.get() + 1);
-                            let send = |bytes: &[u8]| {
-                                reader.send(PtyEvent::Output(bytes.to_vec())).unwrap()
-                            };
-                            // A title arrives after the last drain but before
-                            // the writer commits to a paste or an Enter.
-                            send(b"\x1b]0;waiting ");
-                            send(b"1\x07");
-                            match case {
-                                "editor" => send(b"\x1b[4;3Hnew text"),
-                                "dialog" => {
-                                    send(vapor_vt::samples::CLAUDE_FOLDER_QUESTION.as_bytes());
-                                    send(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
-                                }
-                                "mode" => send(b"\x1b[?2004h"),
-                                _ => {}
+                .deliver_prompt(line, &mut Vec::new(), &pace, false, || {
+                    if case == "person" && injected.get() > 0 {
+                        return true;
+                    }
+                    if written.text().is_empty() != typed
+                        && target.try_lock().is_err()
+                        && injected.get() < if case == "burst" { 3 } else { 1 }
+                    {
+                        injected.set(injected.get() + 1);
+                        let send =
+                            |bytes: &[u8]| reader.send(PtyEvent::Output(bytes.to_vec())).unwrap();
+                        // A title arrives after the last drain but before
+                        // the writer commits to a paste or an Enter.
+                        send(b"\x1b]0;waiting ");
+                        send(b"1\x07");
+                        match case {
+                            "editor" => send(b"\x1b[4;3Hnew text"),
+                            "dialog" => {
+                                send(vapor_vt::samples::CLAUDE_FOLDER_QUESTION.as_bytes());
+                                send(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
                             }
+                            "mode" => send(b"\x1b[?2004h"),
+                            _ => {}
                         }
-                        false
-                    },
-                )
+                    }
+                    false
+                })
                 .unwrap();
             assert!(injected.get() > 0, "{typed} {case}");
             let sent = matches!(case, "title" | "burst");
@@ -1939,7 +1946,6 @@ fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
                     &mut Vec::new(),
                     &pace,
                     false,
-                    &mut health::RecoveryWatch::default(),
                     || {
                         if written.text().is_empty() != after_paste && !sent.replace(true) {
                             tx.send(PtyEvent::Output(data.as_bytes().to_vec())).unwrap();
@@ -2239,7 +2245,6 @@ fn a_completed_read_before_enqueue_withholds_a_paste_or_enter() {
                 &mut Vec::new(),
                 &pace,
                 false,
-                &mut health::RecoveryWatch::default(),
                 || {
                     // The writer has the lock and the reader just returned a
                     // new frame. It has not sent that frame to the channel.
@@ -2274,7 +2279,6 @@ fn native_work_or_a_question_before_the_handoff_gets_no_keys() {
                 &mut Vec::new(),
                 &pace,
                 false,
-                &mut health::RecoveryWatch::default(),
                 || false,
             )
             .unwrap();
@@ -2290,23 +2294,16 @@ fn a_queued_paid_menu_cancels_the_handoff_before_the_first_enter() {
     let (mut pty, tx, written, pace) = idle_handoff_client();
     let mut host = Vec::new();
     let outcome = pty
-        .deliver_prompt(
-            "Resume the guide check",
-            &mut host,
-            &pace,
-            false,
-            &mut health::RecoveryWatch::default(),
-            || {
-                if !written.text().is_empty() {
-                    tx.send(PtyEvent::Wake).unwrap();
-                    tx.send(PtyEvent::Output(
-                        vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes().to_vec(),
-                    ))
-                    .unwrap();
-                }
-                false
-            },
-        )
+        .deliver_prompt("Resume the guide check", &mut host, &pace, false, || {
+            if !written.text().is_empty() {
+                tx.send(PtyEvent::Wake).unwrap();
+                tx.send(PtyEvent::Output(
+                    vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes().to_vec(),
+                ))
+                .unwrap();
+            }
+            false
+        })
         .unwrap();
     assert_eq!(
         pty.enters_written.get(),

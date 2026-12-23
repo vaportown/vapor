@@ -231,13 +231,8 @@ async fn history_op<T: Send + 'static>(
         .ok_or("withheld")
 }
 
-async fn source(
-    path: &Path,
-    history: &Path,
-    host: &str,
-    grant: &Request,
-    metadata_only: bool,
-) -> Result<Selected, &'static str> {
+async fn source(job: &Job<'_>, metadata_only: bool) -> Result<Selected, &'static str> {
+    let (path, grant) = (&job.path, &job.grant);
     let selection = json!({
         "session_id": grant.session_id,
         "exchange_id": grant.exchange_id,
@@ -263,11 +258,13 @@ async fn source(
         v["action"] == "suppress"
     };
     if withdrawn {
-        let (host, grant) = (host.to_owned(), grant.clone());
-        history_op(history, move |db| {
-            db.history_withhold(&host, &grant.session_id, &grant.exchange_id)
-        })
-        .await?;
+        crate::home::sessions::withdraw(
+            job.state,
+            grant.session_id.clone(),
+            Some(grant.exchange_id.clone()),
+        )
+        .await
+        .map_err(|_| "withheld")?;
         return Err("withheld");
     }
     if v["action"] != "ready" {
@@ -285,8 +282,8 @@ async fn source(
         // Metadata alone invalidates summaries that included the old source. Sending
         // replacement prose to a provider needs a new revision-bound grant.
         let record = ready.record(None);
-        let host = host.to_owned();
-        history_op(history, move |db| db.prepare_digest(&host, &record)).await?;
+        let host = job.host.clone();
+        history_op(&job.history, move |db| db.prepare_digest(&host, &record)).await?;
         return Err("source");
     }
     Ok(ready)
@@ -936,7 +933,7 @@ impl Job<'_> {
         if !automatic::current(self.state, &self.approval).await {
             return Err("withdrawn");
         }
-        let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+        let meta = source(self, true).await?;
         if meta.started_at_secs <= self.approval.job.policy.since
             || meta.started_at_secs > DaemonState::now_secs()
         {
@@ -973,7 +970,7 @@ impl Job<'_> {
         {
             return Err("capacity");
         }
-        let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
+        let selected = source(self, false).await?;
         let (prompt, answer, labels) = self.selection(selected).await?;
         let (model_request, model_answer) =
             model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
@@ -1019,10 +1016,8 @@ impl Job<'_> {
             }
             other => other?,
         };
-        let observations = self.state.begin_observation().await;
         let fallback::Receipt {
             mut attempt,
-            harness,
             model,
             provider,
         } = self
@@ -1041,48 +1036,13 @@ impl Job<'_> {
         let db = self.db.clone();
         let grant = self.grant.clone();
         let host = self.host.clone();
-        let measurements = observations.map(|permit| (permit, self.grant.session_id.clone()));
         let charged = crate::blocking::run(move || {
             let cost = Measured {
                 microfuel: amount,
                 basis: &basis,
             };
             let at = DaemonState::now_secs();
-            let charged = db.charge_summary(&host, &grant, (generation, prev), cost, at)?;
-            let operation = format!("summary/{}/{}", grant.exchange_id, grant.source_revision);
-            if charged && let Some((permit, session)) = measurements {
-                use vapor_store::local_health::{Purpose, Sample, Scope};
-                let scope = Scope {
-                    session: Some(&session),
-                    mission: None,
-                    harness: harness.as_deref(),
-                    model: Some(&model),
-                    client: None,
-                };
-
-                permit.record(
-                    scope,
-                    Sample::Fuel {
-                        purpose: Purpose::System,
-                        microfuel: amount,
-                    },
-                    Some(&operation),
-                );
-                if let Some(api_ms) = attempt.api_ms {
-                    permit.record(
-                        scope,
-                        Sample::ClientTurn {
-                            codex_review: false,
-                            first_token_at_ms: None,
-                            api_ms: Some(api_ms),
-                            output_tokens: Some(usage.output_tokens),
-                            first_token_ms: None,
-                        },
-                        Some(&operation),
-                    );
-                }
-            }
-            Ok::<_, String>(charged)
+            db.charge_summary(&host, &grant, (generation, prev), cost, at)
         })
         .await
         .ok()
@@ -1096,13 +1056,13 @@ impl Job<'_> {
         }
         if let Some(summary) = attempt.turn_only {
             // Preserve the last verified revision just as for local excerpts.
-            source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+            source(self, true).await?;
             let summary = cleaned(self.state, &summary).await?;
             return self.publish_local(record, generation, prev, summary).await;
         }
         let digest = attempt.digest.ok_or("unqualified")?;
         // This lookup also withdraws indexed prose if privacy was revoked during the call.
-        source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+        source(self, true).await?;
         self.verify_context(&record, generation, prev).await?;
         let text = DigestText {
             short_turn: cleaned(self.state, &digest.turn_summary).await?,
@@ -1159,7 +1119,7 @@ impl Job<'_> {
         if !automatic::current(self.state, &self.approval).await {
             return Err("withdrawn");
         }
-        let meta = source(&self.path, &self.history, &self.host, &self.grant, true).await?;
+        let meta = source(self, true).await?;
         let record = meta.record(None);
         let host = self.host.clone();
         let key = record.clone();
@@ -1182,7 +1142,7 @@ impl Job<'_> {
         ) {
             return Err("unqualified");
         }
-        let selected = source(&self.path, &self.history, &self.host, &self.grant, false).await?;
+        let selected = source(self, false).await?;
         let (_, answer, captions) = self.selection(selected).await?;
         let line = vapor_core::activity::shorten_message(
             if crate::trail::prefer_attachment_caption(
@@ -1560,6 +1520,74 @@ fn only_a_login_or_quota_gap_defers_admission() {
     ]));
 }
 
+// [missions.reserve]
+#[tokio::test]
+async fn a_mission_resuming_before_reservation_keeps_the_last_tenth() {
+    use vapor_proto::{BasisPoints, ModelTier, QuotaWindow, UsageSnapshot};
+
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let now = DaemonState::now_secs();
+    let mut login = account(AccountReadiness::Ready);
+    login.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints::NINETY_PERCENT,
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    });
+    let meter = state.summary_meter_for_test(&login).await;
+    let lease = state
+        .acquire_lease(AcquireLeaseRequest {
+            session_id: SessionId("summary".into()),
+            host_id: state.host_id().clone(),
+            provider: login.provider,
+            tier: ModelTier::Standard,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 120,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let prepare = |may_spend: bool| {
+        let ledger = state.ledger().clone();
+        state.prepare_automatic_summary(
+            &login.id,
+            lease.token,
+            meter.clone(),
+            std::future::ready(Ok(())),
+            move |(), _| {
+                assert!(may_spend, "spent the managers' reserve");
+                assert!(ledger.try_write().is_err());
+                Ok(())
+            },
+        )
+    };
+
+    // The helper is ready. Only its final request for input remains.
+    let commit = prepare(false).await.unwrap();
+    state.mission_memory().note(true, 0);
+    assert_eq!(commit(), Err("capacity"));
+
+    let commit = prepare(true).await.unwrap();
+    state.mission_memory().note(false, 0);
+    assert_eq!(commit(), Ok(()));
+
+    // The same meter and lease are usable once another login holds the reserve.
+    state.mission_memory().note(true, 0);
+    let commit = prepare(true).await.unwrap();
+    let mut other = login.clone();
+    other.id.0 = "claude:other".into();
+    state.ledger().write().await.upsert_account(other);
+    assert_eq!(commit(), Ok(()));
+}
+
 #[tokio::test]
 async fn admission_rechecks_login_after_reading_the_turn() {
     let home = tempfile::tempdir().unwrap();
@@ -1656,6 +1684,7 @@ async fn local_status_members_fit_the_metadata_pipe_without_widening_selection()
     assert!(read().await.is_none());
 }
 
+// [sessions.chapters]
 /// What the database and the index do for one summary: a finished turn is queued, paid for,
 /// and given a chapter.
 #[test]

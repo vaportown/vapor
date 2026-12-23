@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
-use vapor_proto::home::Family;
-use vapor_proto::missions::{Act, Author, MissionRecord};
+use vapor_proto::home::{Family, Secs};
+use vapor_proto::missions::{Act, Author, MissionRecord, Status};
+use vapor_store::missions::Managed;
 
 /// The clock is compared this often, not counted down. So a computer that slept notices what
 /// it missed.
@@ -60,6 +61,35 @@ pub(crate) fn hold(state: &DaemonState, yes: bool) {
     }
 }
 
+/// Both direct commands and the scheduler must stop before making a step
+/// from an unreadable manager. Leave the worker sessions alone.
+pub(super) fn manager(state: &DaemonState, found: &Managed, now: Secs) -> Result<Manager, String> {
+    let why = match Manager::decode(&found.manager) {
+        Ok(mut manager) => {
+            // If a settled archive needs attention again, the person reopened and
+            // archived it between looks. The old close no longer covers its chat.
+            if found.busy && !manager.busy(found.mission.status) {
+                manager.archived = false;
+            }
+            return Ok(manager);
+        }
+        Err(why) => why,
+    };
+    let mission = &found.mission;
+    if mission.status == Status::Active
+        || (mission.status == Status::Paused && mission.status_line != why)
+    {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        let paused = crate::home::usage::change_activity(state, &db, false, || {
+            db.pause_unreadable_manager(found, why, now)
+        })?;
+        if paused {
+            crate::home::touch(state);
+        }
+    }
+    Err(why.into())
+}
+
 /// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the
 /// name of a worker that starts. It blocks.
 pub(crate) fn act(
@@ -84,7 +114,7 @@ pub(crate) fn act(
         let found = found.ok_or_else(|| format!("There is no mission {mission}."))?;
         let view = View {
             mission: &found.mission,
-            manager: &Manager::read(&found.manager, 100).0,
+            manager: &manager(state, &found, now)?,
             unread: &found.unread,
             seen: &seen,
             now,
@@ -199,14 +229,110 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
          left into the mission's log. The manager reads it and decides what happens next:\n\n\
          \x20   vapor mission log --result \"TEXT\"\n\
          \x20   vapor mission log --problem \"TEXT\"\n\n\
-         Put a long report into a file, and name the file in the log. `vapor mission show` has \
-         the brief of the whole mission and its log. Nobody watches this session, so don't wait \
-         here for an answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on \
-         with what doesn't depend on it. Vapor Forum and checkpoints are gone. If the work \
-         below names them, use the log.\n\n\
+         Put a long report into a file, name the file in the log, and say there what matters in \
+         it, because not every manager can open files. `vapor mission show` has the brief of the \
+         whole mission and its log. Nobody watches this session, so don't wait here for an \
+         answer. Ask the person with `vapor ask --no-wait \"QUESTION\"`, and go on with what \
+         doesn't depend on it. Vapor Forum and checkpoints are gone. If the work below names \
+         them, use the log.\n\n\
          Your work:\n\n{brief}",
         name = worker.name,
         title = mission.title,
         brief = worker.brief,
     )
+}
+
+// [missions.turn]
+#[test]
+fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
+    use vapor_core::missions::{Login, Outcome};
+    use vapor_proto::AccountId;
+    use vapor_proto::home::Client;
+    use vapor_proto::missions::{EntryKind, ManagerAnswer};
+    use vapor_store::VaporStore;
+    use vapor_store::missions::{NewEntry, NewMission};
+
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let new = NewMission {
+        key: "docs".into(),
+        title: "Docs".into(),
+        brief: "Check the examples.".into(),
+        folder: "/work".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&new, 0).unwrap();
+    let now = mission.check_at.unwrap();
+    let read = || db.managed_mission(&mission.id).unwrap().unwrap();
+    let write = |at, author, kind, text: &str| {
+        let line = NewEntry {
+            author,
+            kind,
+            text: text.into(),
+            session: None,
+            key: None,
+        };
+        db.add_to_mission(&mission.id, &line, at).unwrap()
+    };
+    for _ in 0..200 {
+        write(0, Author::Worker, EntryKind::Note, "Working.");
+    }
+    let first = write(0, Author::Person, EntryKind::Answer, "Go ahead.");
+    let decide = |turn| {
+        let found = read();
+        let seen = Seen {
+            sessions: Default::default(),
+            turn,
+            room: Room::Free(Login {
+                id: AccountId("a".into()),
+                client: Client::Claude,
+            }),
+            rex: true,
+            folder: Folder::Own,
+            usual: Family::Opus,
+        };
+        let view = View {
+            mission: &found.mission,
+            manager: &Manager::read(&found.manager, 0).0,
+            unread: &found.unread,
+            seen: &seen,
+            now,
+        };
+        let answer = ManagerAnswer {
+            status: "Finished.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        let step = match turn {
+            None => view.look(),
+            Some(id) => view.ended(id, Outcome::Answer(answer, now + 600)),
+        }
+        .unwrap();
+        stored(&found.mission, step)
+    };
+    let start = decide(None);
+    assert!(db.step_mission("host", &start, now).unwrap());
+    let turn = Manager::read(&read().manager, 0).0.turn.unwrap();
+    let log = db.mission_turn_log(&read(), turn.read, 40).unwrap();
+    assert_eq!(log.last().unwrap().seq, first);
+    let stale = decide(Some(turn.id));
+    assert!(stale.done);
+    assert_eq!(stale.read_to, 200);
+    let late = write(now, Author::Person, EntryKind::Answer, "Wait.");
+    assert!(!db.step_mission("host", &stale, now).unwrap());
+
+    // The daemon retries the same result against the new revision.
+    let retry = decide(Some(turn.id));
+    assert!(db.step_mission("host", &retry, now).unwrap());
+    let after = read();
+    assert!(!after.mission.done);
+    assert_eq!(after.mission.read_to, 0);
+    assert!(
+        Manager::decode(&after.manager)
+            .unwrap()
+            .read_ahead
+            .is_empty()
+    );
+    assert_eq!(after.mission.last_line, late);
+    assert_eq!(after.unread.last().unwrap().seq, late);
 }

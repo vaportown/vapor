@@ -46,7 +46,6 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor ask <question...>                 From a session: ask the person and wait for the answer
-  vapor report <title...> [--problem]     From a session: leave the person a report
   vapor notification --help               Read and answer what needs you on this host
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
@@ -77,7 +76,7 @@ USAGE:
   vapor harness import
   vapor harness status
   vapor harness health [--provider <claude|codex|agy>] [--json]
-      Compare per-harness reliability, latency, 7-day fuel yield, and the active pool fuel horizon.
+      Compare per-harness reliability, latency, and 7-day fuel yield.
   vapor harness resets [--harness <harness-id>] [--since <days>] [--json]
       List usage window resets and reached limits per harness for the last 30 days (up to 400),
       with how early each reset came and the average use before it.

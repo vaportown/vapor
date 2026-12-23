@@ -5,6 +5,7 @@
 //! tap always lands on the word that was drawn there.
 
 use crate::columns::Wall;
+use crate::curve::Slice;
 use crate::grid::Safe;
 use crate::view::{Ground, Line, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
@@ -99,6 +100,7 @@ pub struct Spot {
 pub enum What {
     Words(Safe, Tone),
     Bar { left: u8, pace: Option<u8> },
+    Curve(Slice),
     Mark(Client),
 }
 
@@ -135,6 +137,17 @@ pub struct Cut {
     /// Rows above are hidden. Scrolled to this row, the list shows the whole item.
     pub above: Option<usize>,
     pub below: bool,
+    /// How many of its rows are hidden above, also when the item has no room.
+    pub before: usize,
+    /// Some words that an answer is about lie beyond an edge.
+    pub missing: bool,
+}
+
+impl Cut {
+    /// The list could show more of the item than it does.
+    pub const fn hides(&self) -> bool {
+        self.above.is_some() || self.below
+    }
 }
 
 impl Row {
@@ -301,6 +314,8 @@ impl Frame {
             let cut = Cut {
                 above: (fits && place.top < start).then(|| place.top.saturating_sub(1)),
                 below: fits && last > end,
+                before: start.saturating_sub(place.top),
+                missing: false,
             };
             let mut lines = match &place.name {
                 Some(name) => vec![name.clone()],
@@ -345,11 +360,13 @@ impl Frame {
             .or_else(|| self.rows.iter().position(|r| r.marked))
     }
 
-    /// The row that Enter is about. A search field and what it found can both have the
-    /// highlight, and Enter then means what it found.
+    /// Enter acts on a search result. The cursor stays in the search field even
+    /// when the selected tile is out of view and Enter has no target.
     pub fn target(&self) -> Option<usize> {
-        let on = |r: &Row| r.marked || r.cursor.is_some();
-        self.rows.iter().rposition(on)
+        self.rows.iter().rposition(|row| match row.region {
+            Region::Tiles => row.y >= HEAD && row.marked,
+            _ => row.marked || row.cursor.is_some(),
+        })
     }
 }
 
@@ -391,6 +408,10 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                 Piece::Bar { left, cells, pace } => {
                     (What::Bar { left, pace }, usize::from(cells), None)
                 }
+                Piece::Curve(slice) => {
+                    let width = usize::from(slice.cells);
+                    (What::Curve(slice), width, None)
+                }
                 Piece::Mark(client) => (What::Mark(client), crate::view::MARK, None),
             };
             Spot {
@@ -423,7 +444,7 @@ fn shorten(spots: &mut Vec<Spot>, room: usize) {
         }
         let (text, tone) = match &spot.what {
             What::Words(text, tone) => (text.as_str(), *tone),
-            What::Bar { .. } | What::Mark(_) => ("", Tone::Dim),
+            What::Bar { .. } | What::Curve(_) | What::Mark(_) => ("", Tone::Dim),
         };
         let text = Safe::new(&format!("{text}…")).cut(room - used);
         spot.width = u16::try_from(text.width()).unwrap_or(0);
@@ -444,9 +465,12 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
     let start = usize::from(margins.left) + indent - usize::from(padded(left.first()));
     // The first words of the left side matter more than the last ones of the right.
     let least = width(&left).min(8);
+    let end = edge + usize::from(padded(right.last()));
+    let mut remaining = width(&right);
+    let mut skip = 0;
     let right_at = loop {
-        let end = edge + usize::from(padded(right.last().or(left.last())));
-        let Some(first) = right.first() else {
+        let Some(first) = right.get(skip) else {
+            let end = edge + usize::from(padded(left.last()));
             shorten(&mut left, end.saturating_sub(start));
             break end;
         };
@@ -456,13 +480,15 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
             2 - usize::from(padded(Some(first)))
         };
         let blank = matches!(&first.what, What::Words(t, _) if t.as_str().trim().is_empty());
-        let at = end.saturating_sub(width(&right));
+        let at = end.saturating_sub(remaining);
         if at >= start + least + gap && !(blank && first.tap.is_none()) {
             shorten(&mut left, at - gap - start);
             break at;
         }
-        right.remove(0);
+        remaining -= usize::from(first.width);
+        skip += 1;
     };
+    right.drain(..skip);
     for (side, at) in [(&mut left, start), (&mut right, right_at)] {
         let mut x = at;
         for spot in side {
@@ -580,7 +606,17 @@ impl Stack {
         let low = self.parts.len().saturating_sub(self.low);
         let mut low_from = None;
         for (nth, (which, lines)) in self.parts.into_iter().enumerate() {
-            let lines = trim(lines);
+            let mut lines = trim(lines);
+            // Space for a thumb between two rows of a question belongs to the same
+            // item. Otherwise the edge can hide the price without hiding a button.
+            if which == Which::Setup {
+                for i in 1..lines.len().saturating_sub(1) {
+                    let before = &lines[i - 1];
+                    if before.asks && before.key == lines[i + 1].key && is_blank(&lines[i]) {
+                        lines[i].key = before.key.clone();
+                    }
+                }
+            }
             if !lines.is_empty() {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));
@@ -700,9 +736,13 @@ fn view(
         // The name of its group takes the row above it.
         let from = first.saturating_sub(usize::from(named.is_some_and(|name| name < first)));
         let fits = last < from + room;
+        let asks = |(_, line): &Placed| line.asks;
         Cut {
             above: (fits && first < start).then_some(from),
             below: fits && last >= end,
+            before: start.saturating_sub(first),
+            missing: first < start && list[first..start].iter().any(asks)
+                || last >= end && list[end..=last].iter().any(asks),
         }
     };
     let cuts: Vec<_> = (at..end.min(list.len())).map(cut).collect();
@@ -831,6 +871,16 @@ mod tests {
             "|  ● Rotate the…  4m |"
         );
         assert_eq!(drawn(line("Rotate"), 20), "|  ● Rotate       4m |");
+    }
+
+    #[test]
+    fn a_long_right_side_keeps_the_last_pieces_in_place() {
+        let line = |count| {
+            let mut right = vec![words("x"); count];
+            right.extend([words("  "), words("4m")]);
+            Line::new("", vec![words("Task")]).right(right)
+        };
+        assert_eq!(drawn(line(4096), 40), drawn(line(27), 40));
     }
 
     #[test]

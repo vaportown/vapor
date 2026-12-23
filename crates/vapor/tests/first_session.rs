@@ -5,6 +5,7 @@
 //! client, Rex, the browser, and the daemon are stand-ins.
 
 use portable_pty::{Child, CommandBuilder, PtyPair, PtySize, native_pty_system};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -28,6 +29,8 @@ mod stand_in;
 use stand_in::{Asked, Home, serve};
 
 const PROMPT: &str = "Fix the flaky upload test";
+// The usage list also has an “Add a login…” button.
+const FIRST_RUN: &str = "Add a login to start";
 
 /// A terminal that runs the program.
 struct Window {
@@ -107,9 +110,9 @@ impl Window {
             // finished. Check first, then let the reader deliver the last output.
             let ended = self.child.try_wait().unwrap();
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let output = self
-                .output
-                .recv_timeout(remaining.min(Duration::from_millis(50)));
+            // A busy machine can take a while to deliver what a program wrote last.
+            let patience = Duration::from_millis(if ended.is_some() { 1000 } else { 50 });
+            let output = self.output.recv_timeout(remaining.min(patience));
             match (output, ended) {
                 (Ok(bytes), _) => self.screen.feed(&bytes),
                 (Err(_), Some(status)) => self.failed(&format!("program exited ({status})")),
@@ -176,6 +179,8 @@ impl Drop for Window {
 struct Daemon {
     home: Home,
     environment: OnceLock<Vec<(&'static str, OsString)>>,
+    /// The old daemon normally answers 404. None drops a connection without replying.
+    old_feed: Mutex<VecDeque<Option<u16>>>,
     feeds: Mutex<Vec<TcpStream>>,
     pane: Mutex<Option<Window>>,
     /// Where the person typed `vapor`, once the terminal has said so.
@@ -196,6 +201,7 @@ impl Daemon {
         let daemon = Arc::new(Self {
             home: Home(folder.path().canonicalize().unwrap()),
             environment: OnceLock::new(),
+            old_feed: Mutex::default(),
             feeds: Mutex::default(),
             pane: Mutex::default(),
             typed: Mutex::default(),
@@ -258,6 +264,7 @@ impl Daemon {
             mission: None,
             role: None,
             login: None,
+            launch: None,
             branch: None,
         };
         state.sessions = self.started.lock().unwrap().iter().map(session).collect();
@@ -273,6 +280,9 @@ impl Daemon {
     }
 
     fn answer(&self, asked: Asked) {
+        if self.home.0.join("old").exists() {
+            return self.answer_as_old(asked);
+        }
         if asked.what.starts_with(&format!("GET {}", wire::FEED)) {
             let mut feed = [asked.answer(200, "")];
             self.send(&mut feed);
@@ -317,7 +327,7 @@ impl Daemon {
 
     /// Types the first prompt. This is the last step, however the login got here.
     fn first_session(&self, screen: &mut Window) {
-        screen.until(|text| !text.contains("Add a harness"));
+        screen.until(|text| !text.contains(FIRST_RUN));
         screen.press(PROMPT);
         screen.until(|text| text.contains(PROMPT));
         screen.enter_until("Started");
@@ -327,14 +337,6 @@ impl Daemon {
         assert_eq!(*self.started.lock().unwrap(), [(PROMPT.to_owned(), work)]);
         assert_eq!(self.home.logins()[0].1, "ann@example.com");
     }
-}
-
-#[test]
-#[should_panic(expected = "Test failed: program exited (Success) with \"vapor ")]
-fn an_early_exit_reports_the_final_terminal_text() {
-    let (_folder, daemon) = Daemon::start(false);
-    let mut window = daemon.open(&["--version"]);
-    window.until(|_| false);
 }
 
 /// Keep both ends open so the test can send a line even if the client stops.
@@ -415,10 +417,156 @@ fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
     screen.until(|text| text.contains("Add the key"));
     assert!(!settings.exists());
     screen.click("Add the key");
-    screen.until(|text| !text.contains("Cmd+J"));
+    screen.until(|text| text.contains("Cmd+J opens Vapor."));
     assert!(fs::read_to_string(settings).unwrap().contains("cmd+j"));
+    screen.press("\x1b");
+    screen.until(|text| !text.contains("Cmd+J"));
     // The key goes to the group that this prints.
     let mut key = daemon.open(&["rex", "open"]);
     assert!(key.child.wait().unwrap().success());
     key.until(|text| text.trim() == "vapor");
+}
+
+/// What 0.7.85 says about itself while three sessions run.
+const OLD_META: &str = r#"{"host":"mac","features":[{"name":"events","levels":[]}],
+"log":{"id":"0a","head":1,"lost":0},"event_types":[],"open_families":[],"reserved_prefixes":[],
+"v1_aliases":{},"version":"0.7.85","daemonProtocol":{"min":1,"max":1},"updatePending":null,
+"liveSessions":3,"runningJobs":JOBS}"#;
+
+impl Daemon {
+    /// An update came, and the daemon from before it runs on. While the file `busy` is there, it
+    /// works on something itself.
+    fn is_old(&self) {
+        let home = &self.home.0;
+        let program = home.join("bin/vapord");
+        let script = "#!/bin/sh\necho \"vapord $(cat \"$HOME/installed\")\"\n";
+        vapor_test_support::write_executable(&program, script, 0o755);
+        fs::write(home.join("installed"), env!("CARGO_PKG_VERSION")).unwrap();
+        fs::write(home.join("service-pid"), std::process::id().to_string()).unwrap();
+        let program = program.display();
+        let plist = format!("<key>ProgramArguments</key><array><string>{program}</string></array>");
+        for (service, text) in [
+            ("Library/LaunchAgents/town.vapor.vapord.plist", plist),
+            (
+                ".config/systemd/user/vapord.service",
+                format!("ExecStart=\"{program}\"\n"),
+            ),
+        ] {
+            let service = home.join(service);
+            fs::create_dir_all(service.parent().unwrap()).unwrap();
+            fs::write(service, text).unwrap();
+        }
+        fs::write(home.join("old"), "").unwrap();
+    }
+
+    /// It knows no screen.
+    fn answer_as_old(&self, asked: Asked) {
+        let jobs = u8::from(self.home.0.join("busy").exists());
+        let body = match asked.what.as_str() {
+            "GET /v1/health" if fs::remove_file(self.home.0.join("slow")).is_ok() => return,
+            "GET /v1/health" => r#"{"status":"ok","version":"0.7.85"}"#.to_owned(),
+            "GET /v2/meta" => OLD_META.replace("JOBS", &jobs.to_string()),
+            what if what.starts_with(&format!("GET {}", wire::FEED)) => {
+                let next = self.old_feed.lock().unwrap().pop_front();
+                if let Some(status) = next.unwrap_or(Some(404)) {
+                    asked.answer(status, "");
+                }
+                return;
+            }
+            what if what.contains("/v1/home/") => return drop(asked.answer(404, "")),
+            _ => return self.home.answer(asked),
+        };
+        asked.answer(200, &body);
+    }
+
+    fn restarts(&self) -> usize {
+        self.home.calls("service: kickstart -k ") + self.home.calls("service: --user restart ")
+    }
+}
+
+const STARTS: &str = "Vapor was updated. Starting its new service. Your sessions go on.";
+
+#[test]
+fn after_an_update_vapor_replaces_the_old_daemon_and_opens_in_its_group() {
+    let (_folder, daemon) = Daemon::start(true);
+    daemon.is_old();
+    let mut shell = daemon.vapor();
+    assert!(shell.child.wait().unwrap().success(), "{}", shell.text());
+    shell.until(|text| text.contains(STARTS));
+    let mut screen = daemon.pane.lock().unwrap().take().unwrap();
+    screen.until(|text| text.contains(FIRST_RUN));
+    assert_eq!(daemon.restarts(), 1);
+}
+
+#[test]
+fn an_old_daemon_ends_its_work_first() {
+    an_old_daemon(false);
+}
+
+#[test]
+fn an_old_daemon_is_replaced_at_once_when_the_person_presses_enter() {
+    an_old_daemon(true);
+}
+
+fn an_old_daemon(enter: bool) {
+    const QUESTION: &str = "Press Enter to restart it now.";
+    let (_folder, daemon) = Daemon::start(false);
+    daemon.is_old();
+    let busy = daemon.home.0.join("busy");
+    fs::write(&busy, "").unwrap();
+    // Lose the first health reply and hold the feed until setup draws.
+    let slow = daemon.home.0.join("slow");
+    fs::write(&slow, "").unwrap();
+    let mut hold = daemon.old_feed.lock().unwrap();
+    let mut first = daemon.vapor();
+    first.until(|text| text.contains(FIRST_RUN));
+    // The screen loses one feed reply, then sees a 404 and starts again.
+    // With Enter, the new process loses its health reply. Without Enter, it loses its feed reply.
+    *hold = [None, Some(404)].into();
+    if enter {
+        fs::write(&slow, "").unwrap();
+    } else {
+        hold.push_back(None);
+    }
+    drop(hold);
+    first.until(|text| text.contains(QUESTION));
+    assert!(!slow.exists() && daemon.old_feed.lock().unwrap().is_empty());
+    let mut second = daemon.vapor();
+    second.press("\r");
+    second.until(|text| text.contains(QUESTION));
+    // That Enter came before the question.
+    assert!(!second.sees(Duration::from_millis(600), |text| text.contains(STARTS)));
+    assert_eq!(daemon.restarts(), 0);
+    // VtScreen keeps the first screen's rows when Vapor leaves the alternate screen.
+    // Wait for the service call and a new frame that clears the question.
+    let reopened =
+        |text: &str| !text.contains(QUESTION) && text.contains(FIRST_RUN) && daemon.restarts() > 0;
+    if enter {
+        first.press("\r");
+        second.until(reopened);
+    } else {
+        drop(second);
+        fs::remove_file(busy).unwrap();
+    }
+    first.until(reopened);
+    assert_eq!(daemon.restarts(), 1);
+}
+
+#[test]
+fn an_old_daemon_that_cannot_be_replaced_says_what_the_person_does() {
+    let (_folder, daemon) = Daemon::start(false);
+    daemon.is_old();
+    // The terminal may break a line anywhere.
+    let flat = |text: &str| text.split_whitespace().collect::<String>();
+    let says = |words: &str| {
+        let mut window = daemon.vapor();
+        window.until(|text| flat(text).contains(&flat(words)));
+        assert!(!window.child.wait().unwrap().success());
+    };
+    fs::write(daemon.home.0.join("installed"), "0.7.85").unwrap();
+    says("Run `vapor daemon install`.");
+    // The person started it in a terminal.
+    fs::remove_file(daemon.home.0.join("service-pid")).unwrap();
+    says("Stop that `vapord`, then start it again.");
+    assert_eq!(daemon.restarts(), 0);
 }

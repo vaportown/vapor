@@ -24,7 +24,7 @@ const CLIENTS: [(Client, ProviderKind); 3] = [
     (Client::Antigravity, ProviderKind::Antigravity),
 ];
 const REX_PAGE: &str = "https://www.superlogical.com/rex";
-const SILENT: &str =
+pub(crate) const SILENT: &str =
     "The service started, but Vapor's daemon doesn't answer. Run `vapor doctor` to see why.";
 const FOREGROUND: &str =
     r#"Run `vapord --state "$HOME/.config/vapor/pool.json"` in another pane and leave it running."#;
@@ -255,10 +255,6 @@ impl Computer for ThisComputer {
             match serde_json::from_slice(&reply) {
                 Ok(HomeReply::Refused { say, .. }) => Err(say),
                 Ok(_) => Ok(()),
-                Err(_) if status == 404 => Err(
-                    "The running daemon is older than this screen. Run `vapor daemon restart`."
-                        .into(),
-                ),
                 Err(_) => Err(format!("The daemon refused this with error {status}.")),
             }
         })

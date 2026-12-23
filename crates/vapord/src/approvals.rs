@@ -30,8 +30,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use vapor_core::approval::{
     ApprovalContext, FloorFacts, MAX_REQUEST_CHARS, OversightLevel, Verdict,
-    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt, oversight_for_model,
-    redact_secrets,
+    fast_allow_for_oversight, hard_floor_with, has_hidden_text, judge_prompt_with_branch,
+    oversight_for_model, redact_secrets,
 };
 use vapor_events::Trust;
 use vapor_proto::{
@@ -493,6 +493,17 @@ pub(crate) fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
     (!branch.is_empty()).then(|| branch.to_owned())
 }
 
+// A hook may run in another checkout, even inside the session workspace.
+fn hook_branches(task_cwd: &str, effective_cwd: &str) -> (Option<String>, Option<String>) {
+    let effective = checked_out_branch(std::path::Path::new(effective_cwd));
+    let task = if task_cwd == effective_cwd {
+        effective.clone()
+    } else {
+        checked_out_branch(std::path::Path::new(task_cwd))
+    };
+    (task, effective)
+}
+
 fn ask_response(
     rationale: impl Into<String>,
     judge: Option<vapor_proto::ApprovalJudge>,
@@ -545,64 +556,9 @@ fn hook_is_current(
         }) == Some(true)
 }
 
-struct HookMeasurement {
-    permit: vapor_store::local_health::Permit,
-    harness: Option<AccountId>,
-    model: Option<String>,
-    judge: Option<Duration>,
-    startup: Option<vapor_proto::session_approval::ReviewerStartup>,
-}
-
-impl HookMeasurement {
-    fn record(
-        self,
-        writes: &crate::blocking::HealthWrites,
-        approval: &ApprovalRecord,
-        elapsed: Duration,
-    ) {
-        use vapor_store::local_health::{
-            ReviewDetails, ReviewMode, ReviewOutcome, ReviewSource, ReviewTiming, Sample, Scope,
-        };
-
-        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        let sample = Sample::Approval {
-            mode: ReviewMode::Auto,
-            outcome: ReviewOutcome::Approved,
-            reached_person: false,
-            cause: None,
-            review_ms: Some(ms(elapsed)),
-            person_ms: None,
-            timing: Some(ReviewTiming {
-                details: ReviewDetails {
-                    source: ReviewSource::NativeHook,
-                    startup: self.startup,
-                },
-                judge_ms: self.judge.map(ms),
-                ..ReviewTiming::default()
-            }),
-        };
-        let id = approval.approval_id.clone();
-        let session = approval.session_id.0.clone();
-        // Only typed measurements and scope keys go to the worker. The
-        // interactive wrapper owns the outcome when the hook returns ask.
-        writes.submit(move || {
-            self.permit.record(
-                Scope {
-                    session: Some(&session),
-                    harness: self.harness.as_ref().map(|id| id.0.as_str()),
-                    model: self.model.as_deref(),
-                    ..Scope::default()
-                },
-                sample,
-                Some(&id),
-            );
-        });
-    }
-}
-
 enum HookDecision {
     Ask(ApproveHookResponse),
-    Approve(Box<ApprovalRecord>, Option<HookMeasurement>),
+    Approve(Box<ApprovalRecord>),
 }
 
 type HookReply = Result<HookDecision, (StatusCode, String)>;
@@ -662,15 +618,11 @@ pub(crate) async fn evaluate_hook(
     Path(session_id): Path<String>,
     Json(req): Json<ApproveHookRequest>,
 ) -> Result<Json<ApproveHookResponse>, (StatusCode, String)> {
-    let arrival = Instant::now();
     let decision =
         HookReview::run(|review| review_hook(&state, writer, session_id, req, review)).await?;
     Ok(Json(match decision {
         HookDecision::Ask(reply) => reply,
-        HookDecision::Approve(record, measurement) => {
-            if let Some(measurement) = measurement {
-                measurement.record(state.health_writes(), &record, arrival.elapsed());
-            }
+        HookDecision::Approve(record) => {
             let reply = ApproveHookResponse {
                 decision: "allow".into(),
                 rationale: record.rationale.clone().unwrap_or_default(),
@@ -829,7 +781,7 @@ async fn review_hook(
         .saturating_mul(1_000_000)
         .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
     let approval_id = format!("{wrapper_session}/{seq}");
-    let effective_branch = checked_out_branch(std::path::Path::new(&effective_cwd));
+    let (task_branch, effective_branch) = hook_branches(task_cwd, &effective_cwd);
     let disk = vapor_providers::links::Disk::default();
     let effective_facts = FloorFacts {
         cwd: &effective_cwd,
@@ -837,16 +789,10 @@ async fn review_hook(
         branch: effective_branch.as_deref(),
         links: Some(&disk),
     };
-    let task_branch = if effective_cwd == task_cwd {
-        effective_branch.clone()
-    } else {
-        checked_out_branch(std::path::Path::new(task_cwd))
-    };
     let task_facts = FloorFacts {
         cwd: task_cwd,
-        home: home_str,
         branch: task_branch.as_deref(),
-        links: Some(&disk),
+        ..effective_facts
     };
 
     // 1. Hard safety floor against both the authorized session workspace (`task_cwd`,
@@ -860,42 +806,29 @@ async fn review_hook(
         return Ok(ask_response(reason, None));
     }
 
-    let permit = state.begin_observation().await;
-    let clock = permit
-        .as_ref()
-        .map(|_| vapor_providers::judge::ReviewClock::default());
-    let approve = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String, elapsed| {
+    let approve = |judge: Option<vapor_proto::ApprovalJudge>, rationale: String| {
         if !hook_is_current(state, &task, &subject, &policy, &settings) {
             return ask_response(
                 "The session or its approval settings changed. Decide in the terminal.",
                 judge,
             );
         }
-        HookDecision::Approve(
-            Box::new(ApprovalRecord {
-                approval_id: approval_id.clone(),
-                session_id: SessionId(wrapper_session.clone()),
-                provider: req.provider,
-                account_id: session_account.clone(),
-                kind,
-                summary: redact_secrets(&effective_request),
-                client_reason: req.reason.as_deref().map(redact_secrets),
-                cwd: task_cwd.to_owned(),
-                state: ApprovalState::Approved,
-                judge,
-                rationale: Some(rationale),
-                withdrawn_on: None,
-                requested_at_secs: requested_at,
-                decided_at_secs: Some(crate::state::DaemonState::now_secs()),
-            }),
-            permit.map(|permit| HookMeasurement {
-                permit,
-                harness: task.account_id.clone(),
-                model: task.model.clone(),
-                judge: elapsed,
-                startup: clock.as_ref().and_then(|c| c.snapshot()),
-            }),
-        )
+        HookDecision::Approve(Box::new(ApprovalRecord {
+            approval_id: approval_id.clone(),
+            session_id: SessionId(wrapper_session.clone()),
+            provider: req.provider,
+            account_id: session_account.clone(),
+            kind,
+            summary: redact_secrets(&effective_request),
+            client_reason: req.reason.as_deref().map(redact_secrets),
+            cwd: task_cwd.to_owned(),
+            state: ApprovalState::Approved,
+            judge,
+            rationale: Some(rationale),
+            withdrawn_on: None,
+            requested_at_secs: requested_at,
+            decided_at_secs: Some(crate::state::DaemonState::now_secs()),
+        }))
     };
 
     // 2. Deterministic fast-allow only within the authorized session workspace.
@@ -903,7 +836,7 @@ async fn review_hook(
         && within_task_workspace
         && let Some(reason) = fast_allow_for_oversight(kind, &summary, &effective_facts, oversight)
     {
-        return Ok(approve(None, reason.into(), None));
+        return Ok(approve(None, reason.into()));
     }
 
     // 3. Mid-tier remote judge (`opus` / `gemini-4-neon-low` / `gpt-6.2-sol`) via warm standby.
@@ -921,15 +854,18 @@ async fn review_hook(
         (None, Some(input)) => Some(input.to_owned()),
         (None, None) => None,
     };
-    let prompt = judge_prompt(&ApprovalContext {
-        client: req.provider.as_str(),
-        kind,
-        request: &effective_request,
-        client_reason: req.reason.as_deref(),
-        cwd: task_cwd,
-        task: task_desc.as_deref(),
-        screen_tail: "",
-    });
+    let prompt = judge_prompt_with_branch(
+        &ApprovalContext {
+            client: req.provider.as_str(),
+            kind,
+            request: &effective_request,
+            client_reason: req.reason.as_deref(),
+            cwd: task_cwd,
+            task: task_desc.as_deref(),
+            screen_tail: "",
+        },
+        effective_facts.branch,
+    );
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
     let ticket = {
@@ -937,6 +873,13 @@ async fn review_hook(
             .hook_judge_standby()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Handle::current();
+        standby.set_expiry_timer(move |at, expire| {
+            runtime.spawn(async move {
+                tokio::time::sleep_until(at.into()).await;
+                let _ = crate::blocking::run(expire).await;
+            });
+        });
         let accounts_for_prewarm = accounts.clone();
         standby.ensure_activated(
             config.clone(),
@@ -944,34 +887,27 @@ async fn review_hook(
             || true,
             move || Some(accounts_for_prewarm),
         );
-        standby
-            .ticket()
-            .with_deadline(review.deadline.into_std())
-            .with_clock(clock.clone())
+        standby.ticket().with_deadline(review.deadline.into_std())
     };
     let session_for_judge = session_account.clone();
     let reviewed = subject.clone();
     let review_outcome = crate::blocking::run(move || {
-        let started = Instant::now();
-        let result = ticket.review_while(
+        ticket.review_while(
             &config,
             &accounts,
             Some(&session_for_judge),
             &prompt,
             || review.active() && db.session_approval(&reviewed).ok() == Some((revision, true)),
-        );
-        (result, started.elapsed())
+        )
     })
     .await;
 
     match review_outcome {
-        Ok((Ok((Verdict::Approve { rationale }, judge)), elapsed)) => {
-            Ok(approve(Some(judge), rationale, Some(elapsed)))
-        }
-        Ok((Ok((Verdict::Escalate { rationale }, judge)), _)) => {
+        Ok(Ok((Verdict::Approve { rationale }, judge))) => Ok(approve(Some(judge), rationale)),
+        Ok(Ok((Verdict::Escalate { rationale }, judge))) => {
             Ok(ask_response(rationale, Some(judge)))
         }
-        Ok((Err(err), _)) => Ok(ask_response(
+        Ok(Err(err)) => Ok(ask_response(
             format!("No judge could decide: {}", err.into_message()),
             None,
         )),
@@ -1001,6 +937,32 @@ mod tests {
             requested_at_secs: n,
             decided_at_secs: None,
         }
+    }
+
+    #[test]
+    fn an_implicit_push_uses_the_checkout_where_the_hook_runs() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("nested");
+        for (dir, branch) in [(workspace.path(), "main"), (nested.as_path(), "topic")] {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            std::fs::write(dir.join(".git/HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        }
+        let context = ApprovalContext {
+            client: "antigravity",
+            kind: ApprovalActionKind::Command,
+            request: "git push",
+            client_reason: None,
+            cwd: workspace.path().to_str().unwrap(),
+            task: None,
+            screen_tail: "",
+        };
+        let (task, effective) = hook_branches(context.cwd, nested.to_str().unwrap());
+        assert_eq!(task.as_deref(), Some("main"));
+        let prompt = judge_prompt_with_branch(&context, effective.as_deref());
+        let data: serde_json::Value =
+            serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
+        assert_eq!(data["checked_out_branch"], "topic");
+        assert_eq!(data["cwd"], context.cwd);
     }
 
     #[test]
@@ -1311,93 +1273,20 @@ mod tests {
         let reply = HookReview::run(|review| async move {
             tokio::time::advance(Duration::from_secs(55)).await;
             assert!(!review.active());
-            Ok(HookDecision::Approve(
-                Box::new(record("late", 1, ApprovalState::Approved)),
-                None,
-            ))
+            Ok(HookDecision::Approve(Box::new(record(
+                "late",
+                1,
+                ApprovalState::Approved,
+            ))))
         })
         .await
         .unwrap();
         assert!(matches!(reply, HookDecision::Ask(r) if r.decision == "ask"));
     }
 
-    #[test]
-    fn a_native_review_cannot_cross_a_change_in_health_consent() {
-        use vapor_store::local_health::{Development, Scope};
-
+    #[tokio::test]
+    async fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
         let dir = tempfile::tempdir().unwrap();
-        let local = Development::in_state(dir.path());
-        let measure = || HookMeasurement {
-            permit: local.permit().unwrap(),
-            harness: None,
-            model: None,
-            judge: Some(Duration::from_millis(17)),
-            startup: Some(vapor_proto::session_approval::ReviewerStartup::Standby),
-        };
-        local.configure(true).unwrap();
-        let old = measure();
-        local.configure(false).unwrap();
-        assert!(local.permit().is_none());
-        local.configure(true).unwrap();
-        let current = measure();
-        let approved = |id| record("hook", id, ApprovalState::Approved);
-        let writes = crate::blocking::HealthWrites::default();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .max_blocking_threads(1)
-            .build()
-            .unwrap()
-            .block_on(async {
-                old.record(&writes, &approved(1), Duration::from_secs(30));
-                current.record(&writes, &approved(2), Duration::from_millis(21));
-                assert!(writes.drain().await);
-            });
-
-        let a = local.report(Scope::default()).unwrap().current.approvals;
-        assert_eq!(a.approved, 1);
-        assert_eq!(a.judge_ms.p95, Some(17));
-        assert_eq!(a.review_ms.p95, Some(21));
-        assert_eq!(a.reviewer_starts.standby, 1);
-        assert_eq!(
-            serde_json::to_value(a).unwrap()["sources"]["native_hook"],
-            1
-        );
-    }
-
-    #[test]
-    fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
-        use vapor_store::local_health::{Development, Scope};
-
-        let dir = tempfile::tempdir().unwrap();
-        let local = Development::in_state(dir.path());
-        local.configure(true).unwrap();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(exercise_hooks(&dir, local.clone()));
-
-        let report = |scope| local.report(scope).unwrap().current.approvals;
-        let all = report(Scope::default());
-        assert_eq!((all.auto, all.approved, all.reached_person), (1, 1, 0));
-        assert_eq!(all.auto_review_ms.count, 1);
-        assert_eq!(all.judge_ms.count, 0);
-        assert_eq!(all.request_to_write_ms.count, 0);
-        assert_eq!(all.acceptance_ms.count, 0);
-        let session = |name| {
-            report(Scope {
-                session: Some(name),
-                ..Scope::default()
-            })
-        };
-        assert_eq!(session("wrapper-hook-1").approved, 1);
-        assert_eq!(session("other").approved, 0);
-    }
-
-    async fn exercise_hooks(
-        dir: &tempfile::TempDir,
-        local: vapor_store::local_health::Development,
-    ) {
         use axum::body::Body;
         use axum::http::Request;
         use http_body_util::BodyExt as _;
@@ -1410,7 +1299,6 @@ mod tests {
             None,
         )
         .with_home_dir(dir.path().to_path_buf());
-        state.local_health(Some(local));
         let task = state
             .adopt_session(AdoptSessionRequest {
                 native_session_id: None,
@@ -1732,6 +1620,5 @@ mod tests {
         let history = state.session_approvals(&task.id).unwrap();
         assert_eq!(history.len(), 1, "{history:?}");
         assert_eq!(history[0].state, ApprovalState::Approved);
-        assert!(state.health_writes().drain().await);
     }
 }

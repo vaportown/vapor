@@ -19,6 +19,7 @@ fn link(at: SocketAddr) -> Daemon {
         line_limit: 4096,
         tries: u8::MAX,
         feed_limit: FeedLimit::default(),
+        looks: Mutex::default(),
     }
 }
 
@@ -150,7 +151,8 @@ fn is_all(message: FromDaemon) -> bool {
 fn the_feed_carries_the_person_token_and_each_event() {
     let (listener, at) = listener();
     let (into, from) = channel();
-    link(at).listen(into);
+    let daemon = link(at);
+    daemon.listen(into);
     let (mut socket, head, _) = accept(&listener);
     assert!(
         head.starts_with("GET /v1/home/feed?format=1 HTTP/1.0\r\n"),
@@ -169,7 +171,8 @@ fn the_feed_carries_the_person_token_and_each_event() {
 fn a_terminal_that_stops_reading_closes_the_busy_feed() {
     let (listener, at) = listener();
     let (into, from) = channel();
-    link(at).listen(into);
+    let daemon = link(at);
+    daemon.listen(into);
     let (mut socket, ..) = accept(&listener);
     let body = all() + &change().repeat(100);
     answer(&mut socket, 200, &body);
@@ -190,7 +193,8 @@ fn a_terminal_that_stops_reading_closes_the_busy_feed() {
 fn a_dropped_cut_bad_or_long_line_says_offline_once_and_reads_again() {
     let (listener, at) = listener();
     let (into, from) = channel();
-    link(at).listen(into);
+    let daemon = link(at);
+    daemon.listen(into);
     let (mut socket, ..) = accept(&listener);
     answer(&mut socket, 200, &all());
     assert!(is_all(next(&from)));
@@ -264,13 +268,86 @@ fn a_daemon_that_stays_away_needs_the_person() {
 }
 
 #[test]
-fn another_format_restarts_the_screen_but_not_forever() {
+fn only_an_older_daemon_that_cannot_serve_this_screen_makes_way() {
+    let this = env!("CARGO_PKG_VERSION");
+    for (version, feed, makes_way) in [
+        ("0.7.85", 404, true),
+        ("0.7.85", 426, true),
+        // A later release may change nothing for this screen, or the daemon is only busy.
+        ("0.7.85", 200, false),
+        ("0.7.85", 503, false),
+        // The program has to change here, or nothing does.
+        ("99.0.0", 426, false),
+        ("99.0.0", 404, false),
+        (this, 404, false),
+    ] {
+        let (listener, at) = listener();
+        std::thread::spawn(move || {
+            loop {
+                let (mut socket, head, _) = accept(&listener);
+                is_from_this_screen(&head);
+                if head.starts_with("GET /v1/health ") {
+                    let health = format!(r#"{{"status":"ok","version":"{version}"}}"#);
+                    answer(&mut socket, 200, &health);
+                } else {
+                    assert!(head.starts_with("GET /v1/home/feed?"), "{head}");
+                    answer(&mut socket, feed, "");
+                }
+            }
+        });
+        let older = runtime().unwrap().block_on(link(at).older());
+        let old = Version::parse(version).filter(|_| makes_way);
+        assert_eq!(older, old, "{version} answers {feed}");
+    }
+    // Nothing runs there.
+    let (gone, at) = listener();
+    drop(gone);
+    assert_eq!(runtime().unwrap().block_on(link(at).older()), None);
+}
+
+#[tokio::test]
+async fn a_silent_health_request_leaves_time_for_the_restarted_screen_to_try_again() {
     let (listener, at) = listener();
-    let (into, from) = channel();
-    link(at).listen(into);
-    let (mut socket, ..) = accept(&listener);
-    answer(&mut socket, 426, "");
-    assert_eq!(next(&from), FromDaemon::Restart);
+    let mut daemon = link(at);
+    daemon.restarted = true;
+    let (received, first) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let (_silent, head, _) = accept(&listener);
+        assert!(head.starts_with("GET /v1/health "));
+        received.send(()).unwrap();
+        let (mut health, head, _) = accept(&listener);
+        assert!(head.starts_with("GET /v1/health "));
+        answer(&mut health, 200, r#"{"status":"ok","version":"0.7.85"}"#);
+        drop(health);
+        let (mut feed, head, _) = accept(&listener);
+        assert!(head.starts_with("GET /v1/home/feed?"));
+        answer(&mut feed, 404, "");
+    });
+    let expire = async {
+        first.await.unwrap();
+        // Keep the connection open while the first probe times out.
+        tokio::time::pause();
+        tokio::time::advance(SOON + FIRST_WAIT).await;
+        tokio::time::resume();
+    };
+    let (old, ()) = tokio::time::timeout(PATIENCE, async { tokio::join!(daemon.older(), expire) })
+        .await
+        .unwrap();
+    assert_eq!(old, Version::parse("0.7.85"));
+    server.join().unwrap();
+}
+
+#[test]
+fn a_daemon_without_a_feed_for_it_restarts_the_screen_but_not_forever() {
+    let (listener, at) = listener();
+    for status in [404, 426] {
+        let (into, from) = channel();
+        let daemon = link(at);
+        daemon.listen(into);
+        let (mut socket, ..) = accept(&listener);
+        answer(&mut socket, status, "");
+        assert_eq!(next(&from), FromDaemon::Restart, "{status}");
+    }
 
     // The copy that restarted meets the same daemon.
     let (into, from) = channel();
@@ -303,6 +380,168 @@ fn refusal(message: FromDaemon) -> String {
     }
 }
 
+#[tokio::test]
+async fn a_look_from_before_the_first_snapshot_stays_off_the_new_feed() {
+    let mut daemon = link("127.0.0.1:1".parse().unwrap());
+    let (attempt, attempts) = channel();
+    daemon.token = Arc::new(move || {
+        attempt.send(()).unwrap();
+        Err("Stop before connecting".into())
+    });
+    let (into, from) = channel();
+    let mut updates = Updates {
+        reader: daemon.feed_limit.reader(),
+        into: into.clone(),
+    };
+    let (send, mut looks) = watch::channel(None);
+    let look = |number| {
+        Some(Look {
+            number,
+            request: HomeRequest::Look {
+                sessions: vec!["a".into()],
+            },
+            into: into.clone(),
+        })
+    };
+    let (mut writer, source) = tokio::io::duplex(4096);
+    let body = tokio::io::BufReader::new(source);
+    let mut read = false;
+    let feed = daemon.stream(&mut updates, &mut read, &mut looks, body, Some(1));
+    tokio::pin!(feed);
+
+    // The headers arrived, but the screen still shows the previous connection.
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    assert!(send.send(look(1)).is_ok());
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    assert!(attempts.try_recv().is_err());
+
+    writer.write_all(all().as_bytes()).await.unwrap();
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    assert!(is_all(from.try_recv().unwrap()));
+    assert!(attempts.try_recv().is_err());
+    assert!(send.send(look(2)).is_ok());
+    assert!(futures_util::poll!(&mut feed).is_pending());
+    attempts.try_recv().unwrap();
+    drop(send);
+    assert!(matches!(feed.await, Ended::Closed));
+}
+
+#[test]
+fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
+    let (listener, at) = listener();
+    let daemon = link(at);
+    let (into, from) = channel();
+    daemon.listen(into.clone());
+    let (mut feed, ..) = accept(&listener);
+    let id = "000000000000000000000000000000ab";
+    write!(
+        feed,
+        "HTTP/1.0 200 OK\r\nx-vapor-feed: {id}\r\n\r\n{}",
+        all()
+    )
+    .unwrap();
+    assert!(is_all(next(&from)));
+
+    let look = HomeRequest::Look {
+        sessions: vec!["a".into()],
+    };
+    daemon.ask(7, look.clone(), into.clone());
+    let (lost, head, body) = accept(&listener);
+    assert!(head.contains(&format!("\r\nx-vapor-look: {id}.7\r\n")));
+    assert_eq!(serde_json::from_slice::<HomeRequest>(&body).unwrap(), look);
+    drop(lost);
+    let (waiting, retry, again) = accept(&listener);
+    assert_eq!((retry, again), (head, body));
+
+    let empty = HomeRequest::Look {
+        sessions: Vec::new(),
+    };
+    daemon.ask(8, empty.clone(), into);
+    let (mut reply, head, body) = accept(&listener);
+    assert!(head.contains(&format!("\r\nx-vapor-look: {id}.8\r\n")));
+    assert_eq!(serde_json::from_slice::<HomeRequest>(&body).unwrap(), empty);
+    answer(&mut reply, 200, r#"{"result":"done"}"#);
+    drop((reply, waiting));
+    assert_eq!(next(&from), FromDaemon::Reply(8, HomeReply::Done));
+    drop(daemon);
+    feed.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert_eq!(feed.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_failed_look_is_retried_but_a_denied_look_stops() {
+    let (listener, at) = listener();
+    let daemon = link(at);
+    let (into, from) = channel();
+    daemon.listen(into.clone());
+    let (mut feed, ..) = accept(&listener);
+    answer(&mut feed, 200, &all());
+    assert!(is_all(next(&from)));
+
+    let look = HomeRequest::Look {
+        sessions: Vec::new(),
+    };
+    daemon.ask(7, look, into);
+    let server = std::thread::spawn(move || {
+        let (mut first, _, body) = accept(&listener);
+        answer(
+            &mut first,
+            200,
+            r#"{"result":"refused","why":"failed","say":"Try again"}"#,
+        );
+        drop(first);
+        let (mut retry, _, again) = accept(&listener);
+        assert_eq!(again, body);
+        answer(&mut retry, 403, "");
+    });
+    assert!(refusal(next(&from)).contains("403"));
+    server.join().unwrap();
+}
+
+#[test]
+fn an_earlier_daemon_gets_only_the_latest_look_after_a_failure() {
+    let (listener, at) = listener();
+    let daemon = link(at);
+    let (into, from) = channel();
+    daemon.listen(into.clone());
+    let (mut feed, ..) = accept(&listener);
+    answer(&mut feed, 200, &all());
+    assert!(is_all(next(&from)));
+    let look = |id: &str| HomeRequest::Look {
+        sessions: vec![id.to_owned()],
+    };
+    daemon.ask(1, look("a"), into.clone());
+    let (mut first, head, _) = accept(&listener);
+    assert!(!head.contains("x-vapor-look"));
+    daemon.ask(2, look("b"), into.clone());
+    daemon.ask(3, look("c"), into);
+    answer(&mut first, 503, "");
+    drop(first);
+    let (mut last, _, body) = accept(&listener);
+    assert_eq!(
+        serde_json::from_slice::<HomeRequest>(&body).unwrap(),
+        look("c")
+    );
+    answer(&mut last, 200, r#"{"result":"done"}"#);
+    drop(last);
+    assert_eq!(next(&from), FromDaemon::Reply(3, HomeReply::Done));
+}
+
+#[test]
+fn reopening_closes_the_previous_quiet_feed() {
+    let (listener, at) = listener();
+    let daemon = link(at);
+    let (into, from) = channel();
+    daemon.listen(into);
+    let (mut first, ..) = accept(&listener);
+    answer(&mut first, 200, &all());
+    assert!(is_all(next(&from)));
+    let (into, _from) = channel();
+    daemon.listen(into);
+    first.set_read_timeout(Some(PATIENCE)).unwrap();
+    assert_eq!(first.read(&mut [0]).unwrap(), 0);
+}
+
 #[test]
 fn a_request_travels_once_and_brings_its_reply() {
     let (listener, at) = listener();
@@ -318,6 +557,66 @@ fn a_request_travels_once_and_brings_its_reply() {
     answer(&mut socket, 200, r#"{"result":"done"}"#);
     drop(socket);
     assert_eq!(next(&from), FromDaemon::Reply(7, HomeReply::Done));
+}
+
+#[test]
+fn the_feed_and_a_key_read_the_new_token_before_reporting_a_restart_refusal() {
+    for feed in [true, false] {
+        let (listener, at) = listener();
+        let mut daemon = link(at);
+        let token = Arc::new(std::sync::Mutex::new("before-restart"));
+        let source = token.clone();
+        daemon.token = Arc::new(move || Ok(source.lock().unwrap().to_string()));
+        let (into, from) = channel();
+        if feed {
+            daemon.listen(into);
+        } else {
+            daemon.ask(7, later(), into);
+        }
+        let (mut first, head, body) = accept(&listener);
+        assert!(head.contains("\r\nAuthorization: Bearer before-restart\r\n"));
+        // The new daemon already owns the socket when it replaces the token.
+        *token.lock().unwrap() = "person-token";
+        answer(&mut first, 401, "");
+        drop(first);
+        let retry = std::thread::spawn(move || {
+            let (mut socket, again, bytes) = accept(&listener);
+            is_from_this_screen(&again);
+            assert_eq!(again.lines().next(), head.lines().next());
+            assert_eq!(bytes, body);
+            if feed {
+                answer(&mut socket, 200, &all());
+            } else {
+                answer(&mut socket, 200, r#"{"result":"done"}"#);
+            }
+        });
+        if feed {
+            assert!(is_all(next(&from)));
+        } else {
+            assert_eq!(next(&from), FromDaemon::Reply(7, HomeReply::Done));
+        }
+        retry.join().unwrap();
+    }
+}
+
+#[test]
+fn a_second_401_or_a_first_403_ends_the_request() {
+    for (status, expected) in [(401, 2), (403, 1)] {
+        let (listener, at) = listener();
+        let (seen, requests) = channel();
+        let server = std::thread::spawn(move || {
+            for _ in 0..expected {
+                let (mut socket, ..) = accept(&listener);
+                seen.send(()).unwrap();
+                answer(&mut socket, status, "");
+            }
+        });
+        let (into, from) = channel();
+        link(at).ask(7, later(), into);
+        assert!(refusal(next(&from)).contains(&status.to_string()));
+        assert_eq!(requests.try_iter().count(), expected);
+        server.join().unwrap();
+    }
 }
 
 #[test]
@@ -356,10 +655,14 @@ fn a_reply_that_never_comes_becomes_a_refusal_and_nothing_is_sent_again() {
     let silent = accept(&listener);
     assert!(refusal(next(&from)).contains("may still have happened"));
 
-    // A connection that drops after the request is no reason to send it again.
-    link(at).ask(7, later(), into);
-    drop(accept(&listener));
-    assert!(refusal(next(&from)).contains("may still have happened"));
+    // Neither a lost response nor a broken one proves the action was refused.
+    for partial in ["", "HTTP/1.0 401 Unauthorized\r\n", "bad 401 reply\r\n\r\n"] {
+        link(at).ask(7, later(), into.clone());
+        let (mut socket, ..) = accept(&listener);
+        socket.write_all(partial.as_bytes()).unwrap();
+        drop(socket);
+        assert!(refusal(next(&from)).contains("may still have happened"));
+    }
     listener.set_nonblocking(true).unwrap();
     assert!(listener.accept().is_err(), "a request was sent twice");
     drop(silent);

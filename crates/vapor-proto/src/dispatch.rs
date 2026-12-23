@@ -32,7 +32,7 @@ impl TryFrom<String> for DispatchRequestId {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err("Use 32 lowercase hexadecimal digits for the dispatch request ID.");
+            return Err("Use 32 lowercase hexadecimal digits for the key of a start.");
         }
         Ok(Self(value))
     }
@@ -213,6 +213,46 @@ impl Started {
     pub fn of(task: &crate::TaskRecord) -> Option<Self> {
         serde_json::from_value(task.facets.get(Self::FACET)?.clone()).ok()
     }
+}
+
+/// What the wrapper actually started. The request stays in [`Started`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launched {
+    pub client: crate::home::Client,
+    pub model: String,
+    pub effort: Option<Effort>,
+    pub changed: bool,
+}
+
+impl Launched {
+    pub const FACET: &str = "vapor.launched";
+
+    pub fn line(&self) -> String {
+        let mut words = if self.changed {
+            "Using ".to_owned()
+        } else {
+            String::new()
+        };
+        words.push_str(self.client.name());
+        if !self.model.is_empty() {
+            words.push(' ');
+            words.push_str(&self.model);
+        }
+        if let Some(level) = self.effort {
+            words.push(' ');
+            words.push_str(level.name());
+        }
+        words
+    }
+}
+
+/// The first successful spawn can follow the wrapper's initial registration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attachment {
+    #[serde(flatten)]
+    pub request: crate::AttachTaskRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launched>,
 }
 
 impl crate::TaskRecord {

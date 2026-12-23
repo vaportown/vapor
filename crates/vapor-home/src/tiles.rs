@@ -12,12 +12,14 @@
 //! its summary.
 
 use crate::picker::short;
-use crate::view::{Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
+use crate::view::{CellWidth, Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
+use std::borrow::Cow;
 use std::path::Path;
-use unicode_width::UnicodeWidthStr;
+use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Home, LineKind, Moment, MomentKind, Recent, Secs, Session, SessionState,
+    Chapter, Family, Home, LineKind, Moment, MomentKind, Need, NeedKind, Recent, Secs, Session,
+    SessionState,
 };
 
 /// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
@@ -30,25 +32,73 @@ const VERB: usize = 8;
 /// The times of chapters do the same in a preview with this many columns.
 const TIME: usize = 9;
 const WIDE: u16 = 60;
-/// Cells for the age of a session or the day it was closed, with a space before it.
+/// Cells for the age of a session, or for the time or the day it was closed, with a space before.
 const AGE: usize = 8;
 /// Rows of a command, or of what the person asked. The session itself has the rest.
 const LONG: usize = 6;
 
+/// Puts a text into pieces, such as with the letters that a search found.
+pub(crate) type Mark<'a> = dyn Fn(&str, Text, Tone) -> Vec<Piece> + 'a;
+
 /// A session among the others, in at most `cx.rows` rows.
 pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) -> Vec<Line> {
     let height = usize::from(cx.rows);
-    let mut rows = vec![title(session, &session.title, cx)];
+    // The closed ones stand in a list, and none of them waits for anyone.
+    let tone = match session.state {
+        SessionState::Closed if height < 2 => Tone::Dim,
+        _ => Tone::Title,
+    };
     let room = height.saturating_sub(1).min(2);
-    let summary = start(&doing(session, home, cx), under(cx), room);
-    rows.extend(summary.into_iter().map(|row| words(Tone::Dim, row)));
-    if height >= LOWEST {
-        rows.resize(HEAD, Line::blank());
-        rows.extend(body(session, past(session, recent), cx, height - HEAD));
-    } else if height > 2 {
-        rows.resize(height, Line::blank());
-        rows = on(ground(session), 0, rows);
+    let mut name = session.title.clone();
+    let mut about = subtitle(session, home, cx, room, Tone::Dim);
+    if room > 0
+        && let Some(words) = launch_line(session, home)
+    {
+        let at = about.len().min(room - 1);
+        about.truncate(at);
+        about.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
     }
+    // A new session has no summary yet, so a long title can go on there.
+    if about.is_empty() && room > 0 {
+        let width = under(cx).saturating_sub(AGE);
+        let mut rows = start(&name, width, room + 1).into_iter();
+        name = rows.next().unwrap_or_default();
+        about = rows.map(|row| vec![Piece::new(tone, row)]).collect();
+    }
+    let name = vec![Piece::new(tone, name)];
+    if height < LOWEST {
+        return low(session, name, about, cx);
+    }
+    let mut rows = head(session, name, about, cx);
+    rows.resize(HEAD, Line::blank());
+    rows.extend(body(session, past(session, recent), cx, height - HEAD));
+    whole(session, rows, height)
+}
+
+fn head(session: &Session, name: Vec<Piece>, about: Vec<Vec<Piece>>, cx: &Cx) -> Vec<Line> {
+    let mut rows = vec![title(session, name, cx)];
+    rows.extend(about.into_iter().map(row));
+    rows
+}
+
+/// A tile that has room for its title and what stands under it, and for nothing else.
+pub(crate) fn low(
+    session: &Session,
+    name: Vec<Piece>,
+    about: Vec<Vec<Piece>>,
+    cx: &Cx,
+) -> Vec<Line> {
+    let height = usize::from(cx.rows);
+    let mut rows = head(session, name, about, cx);
+    if height > 2 {
+        rows.resize(height, Line::blank());
+        rows = on(ground(session), 0, under(cx), rows);
+    }
+    whole(session, rows, height)
+}
+
+/// Every row of a tile is one thing to point at and to open.
+fn whole(session: &Session, mut rows: Vec<Line>, height: usize) -> Vec<Line> {
     rows.truncate(height);
     for row in &mut rows {
         row.key.clone_from(&session.id);
@@ -70,7 +120,8 @@ fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Li
     // One cell stays free at the right end of the ground.
     let width = under(cx).saturating_sub(1);
     let ground = ground(session);
-    if ground == Ground::None {
+    // Red says that a session needs someone, so it is there without any words, too.
+    if ground == Ground::None || moments.is_empty() && ground == Ground::Soft {
         return gist(moments, width, 6, height, Tone::Dim);
     }
     // While it works, what it does matters more than what it said.
@@ -78,7 +129,7 @@ fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Li
     let mut rows = vec![Line::blank()];
     rows.extend(gist(moments, width, said, height - 2, Tone::Quiet));
     rows.resize(height, Line::blank());
-    on(ground, 1, rows)
+    on(ground, 1, width, rows)
 }
 
 /// More about a session: where it runs, its chapters, and what it did last. `chapters` has the
@@ -90,19 +141,34 @@ pub fn preview(
     home: &Home,
     cx: &Cx,
 ) -> Vec<Line> {
+    let plain = |text: &str, _: Text, tone: Tone| vec![Piece::new(tone, text)];
+    found(session, recent, (chapters, 0), home, cx, &plain)
+}
+
+/// The same for a session that a search found. `mark` puts the letters that matched into pieces
+/// of their own, and the chapter with this number in the list is in view.
+pub(crate) fn found(
+    session: &Session,
+    recent: Option<&Recent>,
+    (chapters, at): (&[&Chapter], usize),
+    home: &Home,
+    cx: &Cx,
+    mark: &Mark<'_>,
+) -> Vec<Line> {
     let all = usize::from(cx.rows);
     // In the list a long title is cut, so here is the place to read it.
-    let mut name = start(&session.title, under(cx).saturating_sub(AGE), 3).into_iter();
-    let mut title = title(session, &name.next().unwrap_or_default(), cx);
+    let name = start(&session.title, under(cx).saturating_sub(AGE), 3);
+    let mut name = name.iter().map(|row| mark(row, Text::Title, Tone::Title));
+    let mut title = title(session, name.next().unwrap_or_default(), cx);
     title.tap = Some(open(session));
     let mut rows = vec![title];
-    rows.extend(name.map(|row| words(Tone::Title, row)));
+    rows.extend(name.map(row));
     rows.extend(facts(session, home, under(cx)));
     let about = if chapters.is_empty() {
-        let doing = start(&doing(session, home, cx), under(cx), 3).into_iter();
-        doing.map(|row| words(Tone::Text, row)).collect()
+        let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
+        subtitle.map(row).collect()
     } else {
-        contents(chapters, cx)
+        contents(chapters, at, cx, mark)
     };
     let mut add = |part: Vec<Line>| {
         if !part.is_empty() {
@@ -112,7 +178,8 @@ pub fn preview(
         all.saturating_sub(rows.len() + 1)
     };
     let left = add(about);
-    add(record(past(session, recent), cx.width, left));
+    let more = recent.is_some_and(|recent| recent.more);
+    add(record(past(session, recent), cx.width, left, more));
     rows.truncate(all);
     for row in &mut rows {
         row.key.clone_from(&session.id);
@@ -120,28 +187,35 @@ pub fn preview(
     rows
 }
 
-/// What a session did, on its ground, in at most `rows` rows of a preview. The newest moments
-/// are there in full, and the ones before them have a row each.
-pub fn record(moments: &[Moment], width: u16, rows: usize) -> Vec<Line> {
+/// What a session did, on its ground, in at most `most` rows of a preview. The newest moments
+/// are there in full, and the ones before them have a row each. When some have no room, or
+/// `more` are on their way, the newest stand at the end, so that older ones move nothing.
+pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Line> {
     let width = usize::from(width).saturating_sub(4);
-    let mut free = rows.saturating_sub(2);
+    let mut free = most.saturating_sub(2);
     let mut parts: Vec<Vec<Line>> = Vec::new();
     let mut first = moments.len();
     while let Some(at) = first.checked_sub(1) {
-        let mut part = told(&moments[at], width);
+        let (mut part, mut rest) = told(&moments[at], width);
         // Words have a blank row around them. Steps stand together.
         let next = moments.get(first);
-        if next.is_some_and(|next| is_words(next) || is_words(&moments[at])) {
-            part.push(Line::blank());
-        }
-        if part.len() > free {
+        let apart = next.is_some_and(|next| is_words(next) || is_words(&moments[at]));
+        if part.len() + usize::from(rest > 0) + usize::from(apart) > free {
             if !parts.is_empty() || free < 2 {
                 break;
             }
             // Even the last one is too long. An agent says first what matters most.
-            let more = part.len() - (free - 1);
+            rest += part.len() - (free - 1);
             part.truncate(free - 1);
-            part.push(words(Tone::Dim, format!("{more} more lines")));
+        }
+        if rest > 0 {
+            part.push(match moments[at].kind {
+                MomentKind::Said => words(Tone::Dim, missing(rest)),
+                _ => step("", Tone::Dim, missing(rest)),
+            });
+        }
+        if apart {
+            part.push(Line::blank());
         }
         free -= part.len();
         parts.push(part);
@@ -156,19 +230,22 @@ pub fn record(moments: &[Moment], width: u16, rows: usize) -> Vec<Line> {
         part.push(Line::blank());
         parts.push(part);
     }
-    parts.push(vec![Line::blank()]);
     let mut rows: Vec<_> = parts.into_iter().rev().flatten().collect();
+    let edge = if more || before.len() < first {
+        most.saturating_sub(rows.len() + 1)
+    } else {
+        1
+    };
+    rows.splice(0..0, std::iter::repeat_n(Line::blank(), edge));
     rows.push(Line::blank());
-    on(Ground::Soft, 2, rows)
+    on(Ground::Soft, 2, width, rows)
 }
 
 /// What a session does: its request, why it waits, or its newest summary.
 pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     match session.state {
         SessionState::NeedsYou => {
-            let mut needs = home.needs.iter();
-            let need = needs.find(|need| need.session.as_ref() == Some(&session.id));
-            let text = need.map_or(&*session.summary, |need| &need.text);
+            let text = need(session, home).map_or(&*session.summary, |need| &need.text);
             text.split_whitespace().collect::<Vec<_>>().join(" ")
         }
         SessionState::WaitingForUsage { until } => match until.filter(|at| *at > cx.now) {
@@ -198,15 +275,20 @@ pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Mo
 }
 
 /// What the agent said last, in at most `most` rows, and the moments for the record below it.
-pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, &[Moment]) {
+/// Words that stand here in full aren't in the record a second time.
+pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, Cow<'_, [Moment]>) {
     let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Said) else {
-        return (Vec::new(), moments);
+        return (Vec::new(), moments.into());
+    };
+    // All of it counts here, also what comes after a long link.
+    let whole = start(&plain(&moments[at].text), width, most + 1).len() <= most;
+    let rest = match (whole, &moments[..at], &moments[at + 1..]) {
+        (false, ..) => moments.into(),
+        (true, before, []) => before.into(),
+        (true, before, since) => [before, since].concat().into(),
     };
     let rows = said(&moments[at], width, most).into_iter();
-    let rows = rows.map(|row| words(Tone::Text, row)).collect();
-    // The record has them a second time when something happened since, or that would be lost.
-    let newest = at + 1 == moments.len();
-    (rows, if newest { &moments[..at] } else { moments })
+    (rows.map(|row| words(Tone::Text, row)).collect(), rest)
 }
 
 // ---- Rows ----
@@ -215,16 +297,13 @@ fn open(session: &Session) -> Tap {
     Tap(format!("open {}", session.id))
 }
 
-fn title(session: &Session, name: &str, cx: &Cx) -> Line {
+fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
     let updated = match session.state {
-        SessionState::Closed => day(session.updated, cx.utc_offset),
+        SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
-    let left = vec![
-        Piece::state(session.state),
-        Piece::new(Tone::Text, " "),
-        Piece::new(Tone::Title, name),
-    ];
+    let mut left = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
+    left.extend(name);
     Line::new("", left).right(vec![Piece::new(Tone::Dim, updated)])
 }
 
@@ -234,11 +313,15 @@ fn under(cx: &Cx) -> usize {
 }
 
 /// A row under the title. It starts where the title does.
-fn words(tone: Tone, text: impl Into<String>) -> Line {
+fn row(pieces: Vec<Piece>) -> Line {
     Line {
         indent: 2,
-        ..Line::new("", vec![Piece::new(tone, text)])
+        ..Line::new("", pieces)
     }
+}
+
+fn words(tone: Tone, text: impl Into<String>) -> Line {
+    row(vec![Piece::new(tone, text)])
 }
 
 /// A row with something in the column of the verbs.
@@ -249,24 +332,61 @@ fn step(verb: &str, tone: Tone, text: impl Into<String>) -> Line {
     row
 }
 
-/// Puts rows on a ground. What stands at the right keeps `edge` cells free.
-fn on(ground: Ground, edge: usize, mut rows: Vec<Line>) -> Vec<Line> {
+/// Puts rows on a ground. Its last `edge` cells stay free, and the words have `room`.
+fn on(ground: Ground, edge: usize, room: usize, mut rows: Vec<Line>) -> Vec<Line> {
     for row in &mut rows {
         row.ground = ground;
         if !row.right.is_empty() {
             row.right.push(Piece::new(Tone::Dim, " ".repeat(edge)));
+            continue;
+        }
+        let used: usize = row.left.iter().rev().skip(1).map(Piece::width).sum();
+        if let Some(Piece::Text { text, .. }) = row.left.last_mut() {
+            *text = cut(text, room.saturating_sub(used));
         }
     }
     rows
 }
 
+/// The rows under a title. A command keeps its lines, and one that is too long goes on further
+/// in, as in the queue.
+pub(crate) fn subtitle(
+    session: &Session,
+    home: &Home,
+    cx: &Cx,
+    most: usize,
+    tone: Tone,
+) -> Vec<Vec<Piece>> {
+    let need = need(session, home).filter(|need| need.kind == NeedKind::Permission);
+    let rows = match need {
+        Some(need) if session.state == SessionState::NeedsYou => {
+            begin(&need.text, under(cx), most, 4)
+        }
+        _ => start(&doing(session, home, cx), under(cx), most),
+    };
+    let rows = rows.into_iter();
+    rows.map(|row| vec![Piece::new(tone, row)]).collect()
+}
+
+/// What a session waits for.
+fn need<'a>(session: &Session, home: &'a Home) -> Option<&'a Need> {
+    let mut needs = home.needs.iter();
+    needs.find(|need| need.session.as_ref() == Some(&session.id))
+}
+
 /// The first rows of a text, without the blank ones. The last ends in `…` when more follows.
 pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
+    begin(text, width, most, 0)
+}
+
+/// The same, where a row that continues the one above starts with `hang` spaces.
+fn begin(text: &str, width: usize, most: usize, hang: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for paragraph in text.lines().filter(|line| !line.trim().is_empty()) {
-        // An agent can write a page without a break, and nobody sees more of it than this.
-        let near: String = paragraph.chars().take(width * (most + 1)).collect();
-        for row in wrap(&near, width, 0) {
+        // An agent can write a page without a break, and nobody sees more of it than this. A
+        // letter with marks takes one cell and has up to four characters.
+        let near: String = paragraph.chars().take(4 * width * (most + 1)).collect();
+        for row in wrap(&near, width, hang) {
             if rows.len() == most {
                 if let Some(last) = rows.last_mut() {
                     *last = cut(&format!("{last}…"), width);
@@ -280,8 +400,8 @@ pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
 }
 
 /// An agent writes Markdown. This leaves out the signs around bold words and code, before a
-/// heading, and at the ends of a block of code, the address of a link, and lines that only
-/// draw a line.
+/// heading, around the cells of a table, and at the ends of a block of code, the address of a
+/// link, and lines that only draw a line.
 pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut block = false;
@@ -299,12 +419,23 @@ pub(crate) fn plain(text: &str) -> String {
         } else {
             let heading = line.trim_start_matches('#').strip_prefix(' ');
             let heading = heading.filter(|_| line.starts_with('#'));
-            unmark(heading.unwrap_or(line), &mut out);
+            unmark(&cells(heading.unwrap_or(line)), &mut out);
         }
         out.push('\n');
     }
     out.truncate(out.trim_end().len());
     out
+}
+
+/// The words in a row of a table, or the line as it is.
+fn cells(line: &str) -> Cow<'_, str> {
+    let row = line.trim().strip_prefix('|');
+    let Some(row) = row.and_then(|row| row.strip_suffix('|')) else {
+        return line.into();
+    };
+    let cells = row.split('|').map(str::trim);
+    let cells: Vec<_> = cells.filter(|cell| !cell.is_empty()).collect();
+    cells.join("   ").into()
 }
 
 /// The words of the link that `text` starts with, and what follows it.
@@ -362,8 +493,13 @@ const fn verb(kind: MomentKind) -> &'static str {
     }
 }
 
-/// How many lines an edit changed, such as `+10  -2`.
-fn changed(moment: &Moment) -> Vec<Piece> {
+/// What stands at the right of a step: that it failed, or how many lines an edit changed, such
+/// as `+10  -2`. No client says which line of an output names the reason, so none of them has
+/// a color of its own.
+fn outcome(moment: &Moment, failed: Tone) -> Vec<Piece> {
+    if moment.lines.iter().any(|l| l.kind == LineKind::Failed) {
+        return vec![Piece::new(failed, "failed")];
+    }
     let counts = [('+', moment.added), ('-', moment.removed)].into_iter();
     let counts = counts.filter_map(|(sign, lines)| Some((sign, lines.filter(|n| *n > 0)?)));
     let counts: Vec<_> = counts.map(|(sign, n)| format!("{sign}{n}")).collect();
@@ -373,8 +509,68 @@ fn changed(moment: &Moment) -> Vec<Piece> {
     vec![Piece::new(Tone::Dim, counts.join("  "))]
 }
 
+/// A refused tool carries its target and one word for the outcome.
+/// Older daemons put the failure under an Edited row.
+fn failed_tool(moment: &Moment) -> Option<(&str, &str, &str)> {
+    if moment.kind == MomentKind::Edited {
+        let failed = moment
+            .lines
+            .iter()
+            .any(|line| line.kind == LineKind::Failed);
+        return failed.then_some(("Edit", "failed", moment.text.as_str()));
+    }
+    let [line] = moment.lines.as_slice() else {
+        return None;
+    };
+    let outcome = line.text.as_str();
+    if moment.kind == MomentKind::Used
+        && line.kind == LineKind::Failed
+        && matches!(outcome, "refused" | "failed")
+    {
+        let (tool, target) = moment.text.split_once(' ')?;
+        return matches!(tool, "Edit" | "Command").then_some((tool, outcome, target));
+    }
+    None
+}
+
+#[test]
+fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
+    use MomentKind::{Edited, Used};
+    for (kind, text, reason, expected) in [
+        (Used, "Edit notes", "refused", "Edit refused notes"),
+        (Used, "Edit notes", "failed", "Edit failed notes"),
+        (Edited, "notes", "Read only", "Edit failed notes"),
+        (Used, "Command make", "refused", "Command refused make"),
+        (Used, "Command make", "failed", "Command failed make"),
+    ] {
+        let moments = [Moment {
+            at: 0,
+            kind,
+            text: text.into(),
+            lines: vec![vapor_proto::home::MomentLine {
+                kind: LineKind::Failed,
+                text: reason.into(),
+            }],
+            added: None,
+            removed: None,
+        }];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            assert_eq!(tile.len(), 1);
+            assert_eq!(tile[0].text(), expected);
+            assert_eq!(preview.len(), 3);
+            assert_eq!(preview[1].text(), expected);
+        }
+    }
+}
+
 /// A moment in one row.
 fn one_row(moment: &Moment, ink: Tone) -> Line {
+    if let Some((tool, result, target)) = failed_tool(moment) {
+        let target = target.lines().next().unwrap_or_default();
+        return words(ink, format!("{tool} {result} {target}"));
+    }
     let mut lines = moment.text.lines();
     let mut text = lines.next().unwrap_or_default().to_owned();
     if lines.next().is_some() {
@@ -383,7 +579,8 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
     if moment.kind == MomentKind::Said {
         return words(ink, plain(&text));
     }
-    step(verb(moment.kind), ink, text).right(changed(moment))
+    // Among many tiles, red is for the ones that need someone.
+    step(verb(moment.kind), ink, text).right(outcome(moment, Tone::Dim))
 }
 
 /// The first rows of what an agent said.
@@ -405,7 +602,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     let free = height.saturating_sub(rows.len() + gap);
     let newest = since
         .last()
-        .filter(|m| free > 1 && m.kind != MomentKind::Edited);
+        .filter(|m| free > 1 && m.kind != MomentKind::Edited && failed_tool(m).is_none());
     let newest = newest.and_then(|m| m.lines.last());
     let steps = since.len().min(free - usize::from(newest.is_some()));
     if steps > 0 {
@@ -417,23 +614,33 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     rows
 }
 
-/// A moment with everything that came back.
-fn told(moment: &Moment, width: usize) -> Vec<Line> {
+/// A moment with everything that came back, and how many lines of an edit didn't come.
+fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
+    if let Some((tool, result, target)) = failed_tool(moment) {
+        let rows = start(&format!("{tool} {result} {target}"), width, LONG);
+        return (
+            rows.into_iter().map(|row| words(Tone::Text, row)).collect(),
+            0,
+        );
+    }
     if moment.kind == MomentKind::Said {
         let rows = wrap(&plain(&moment.text), width, 0).into_iter();
-        return rows.map(|row| words(Tone::Text, row)).collect();
+        return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
     }
     let hang = if moment.kind == MomentKind::Ran { 4 } else { 0 };
-    let text = wrap(&moment.text, width.saturating_sub(VERB), hang);
+    let outcome = outcome(moment, Tone::Removed);
+    let beside: usize = outcome.iter().map(|piece| piece.width() + 2).sum();
+    let room = width.saturating_sub(VERB);
+    let text = wrap(&moment.text, room - beside.min(room / 2), hang);
     let more = text.len().saturating_sub(LONG);
     let mut verb = verb(moment.kind);
     let mut rows = Vec::new();
     for row in text.into_iter().take(LONG) {
         rows.push(step(std::mem::take(&mut verb), Tone::Text, row));
     }
-    rows[0].right = changed(moment);
+    rows[0].right = outcome;
     if more > 0 {
-        rows.push(step("", Tone::Dim, format!("{more} more lines")));
+        rows.push(step("", Tone::Dim, missing(more)));
     }
     let edit = moment.kind == MomentKind::Edited;
     let lines = moment.lines.iter();
@@ -450,14 +657,27 @@ fn told(moment: &Moment, width: usize) -> Vec<Line> {
         let (sign, tone) = match kind {
             LineKind::Added => ("+ ", Tone::Added),
             LineKind::Removed => ("- ", Tone::Removed),
-            LineKind::Failed => ("", Tone::Removed),
             LineKind::Plain if edit => ("  ", Tone::Dim),
-            LineKind::Plain => ("", Tone::Dim),
+            LineKind::Plain | LineKind::Failed => ("", Tone::Dim),
         };
         let text = text.get(deep..).unwrap_or_default();
         rows.push(step("", tone, format!("{sign}{text}")));
     }
-    rows
+    if !edit {
+        return (rows, 0);
+    }
+    // The daemon sends the first lines of a long edit, and the counts of all of them.
+    let all = moment.added.unwrap_or(0) as usize + moment.removed.unwrap_or(0) as usize;
+    let came = lines.iter().filter(|(kind, _)| *kind != LineKind::Plain);
+    (rows, all.saturating_sub(came.count()))
+}
+
+/// What stands under the first rows of something long.
+fn missing(rows: usize) -> String {
+    match rows {
+        1 => "1 more line".into(),
+        _ => format!("{rows} more lines"),
+    }
 }
 
 /// Somebody wrote it. Everything else is a step.
@@ -467,7 +687,22 @@ fn is_words(moment: &Moment) -> bool {
 
 // ---- Above the record, in the preview ----
 
-fn model(session: &Session) -> String {
+pub(crate) fn launch_line(session: &Session, home: &Home) -> Option<String> {
+    let ran = session.launch.as_ref()?;
+    let mut words = ran.line();
+    if let Some(id) = session
+        .login
+        .as_deref()
+        .filter(|_| ran.client != vapor_proto::home::Client::OpenCode)
+    {
+        let login = home.usage.logins.iter().find(|l| l.id == id);
+        words.push_str(" on ");
+        words.push_str(login.map_or(id, |l| l.name.as_str()));
+    }
+    Some(words)
+}
+
+pub(crate) fn model(session: &Session) -> String {
     match (session.family, session.effort) {
         (Some(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
         (Some(family), None) => family.name().into(),
@@ -481,10 +716,25 @@ pub(crate) fn folder(path: &str) -> String {
     short(path, home.as_deref().and_then(Path::to_str))
 }
 
-/// What runs the session, and where. `home` will name its login, as soon as a session says
-/// which one it has.
-pub(crate) fn facts(session: &Session, _home: &Home, width: usize) -> Vec<Line> {
-    in_rows([model(session), folder(&session.folder)], width)
+/// What runs the session, on which login and how much that has left, and where.
+pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
+    let mut logins = home.usage.logins.iter();
+    let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
+    // Of the limits that every model shares, the one with the least left stops it first.
+    let limit = |only: Option<Family>| {
+        let limits = login?.windows.iter().filter(|limit| limit.only == only);
+        limits.min_by_key(|limit| limit.left)
+    };
+    let name = login.map(|login| match limit(None) {
+        Some(limit) => format!("{} {}% left", login.name, limit.left),
+        None => login.name.clone(),
+    });
+    // A model can have a week of its own, and that can end before the login's does.
+    let own = session.family.and_then(|family| limit(Some(family)));
+    let own = own.map(|limit| format!("{} {}% left", limit.name, limit.left));
+    let place = [Some(folder(&session.folder)), session.branch.clone()];
+    let facts = [Some(model(session)), name, own].into_iter().chain(place);
+    in_rows(facts.flatten(), width)
 }
 
 /// Short facts, three cells apart, in as few rows as fit. None of them breaks in two.
@@ -502,12 +752,17 @@ pub(crate) fn in_rows(facts: impl IntoIterator<Item = String>, width: usize) -> 
     rows.into_iter().map(|row| words(Tone::Dim, row)).collect()
 }
 
-/// When something happened: `3:09pm` today, and `22 Dec` before.
+/// When something happened: `3:09pm` today, `Tue` in the six days before, and `3 Dec` earlier.
 pub(crate) fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
     const DAY: i64 = 86_400;
+    // The first day of the clock was a Thursday.
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
     let wall = |at: Secs| at.cast_signed().saturating_add(i64::from(utc_offset));
-    if wall(at).div_euclid(DAY) != wall(now).div_euclid(DAY) {
-        return day(at, utc_offset);
+    let date = wall(at).div_euclid(DAY);
+    match wall(now).div_euclid(DAY) - date {
+        0 => {}
+        1..=6 => return DAYS[date.rem_euclid(7) as usize].into(),
+        _ => return day(at, utc_offset),
     }
     let minutes = wall(at).rem_euclid(DAY) / 60;
     let half = if minutes < 720 { "am" } else { "pm" };
@@ -515,19 +770,33 @@ pub(crate) fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
     format!("{hour}:{:02}{half}", minutes % 60)
 }
 
-/// The chapters, in about a third of the preview. The record needs the rest.
-fn contents(chapters: &[&Chapter], cx: &Cx) -> Vec<Line> {
+/// The chapters, in about a third of the preview. The record needs the rest. When this one has
+/// no room among the newest, the list starts with it.
+fn contents(chapters: &[&Chapter], at: usize, cx: &Cx, mark: &Mark<'_>) -> Vec<Line> {
+    let (rows, shown) = newest(chapters, cx, mark);
+    if at < shown || at >= chapters.len() {
+        return rows;
+    }
+    let (mut rows, _) = newest(&chapters[at..], cx, mark);
+    rows.insert(0, words(Tone::Dim, format!("{at} later")));
+    rows
+}
+
+/// As many chapters as there is room for, and how many those are.
+fn newest(chapters: &[&Chapter], cx: &Cx, mark: &Mark<'_>) -> (Vec<Line>, usize) {
     let most = usize::from(cx.rows / 3);
     let column = if cx.width >= WIDE { TIME } else { 0 };
     let mut rows = Vec::new();
     for (i, chapter) in chapters.iter().enumerate() {
         let time = time(chapter.at, cx.now, cx.utc_offset);
-        let mut title = words(Tone::Text, &*chapter.title);
+        let mut title = row(mark(&chapter.title, Text::Title, Tone::Text));
         if column == 0 {
             title.right = vec![Piece::new(Tone::Dim, time)];
         } else {
-            let time = Piece::new(Tone::Dim, format!("{time:>7}  "));
-            title.left.insert(0, time);
+            // Two pieces, because the layout moves a row that begins with a space on both
+            // sides of its first words.
+            let time = Piece::new(Tone::Dim, format!("{time:>7}"));
+            title.left.splice(0..0, [time, Piece::new(Tone::Dim, "  ")]);
         }
         // The first one is what the session works on.
         let tone = if i == 0 { Tone::Text } else { Tone::Dim };
@@ -535,15 +804,15 @@ fn contents(chapters: &[&Chapter], cx: &Cx) -> Vec<Line> {
         if i > 0 && rows.len() + 1 + summary.len() > most {
             let earlier = chapters.len() - i;
             rows.push(words(Tone::Dim, format!("{earlier} earlier")));
-            break;
+            return (rows, i);
         }
         rows.push(title);
-        rows.extend(summary.into_iter().map(|row| Line {
+        rows.extend(summary.iter().map(|text| Line {
             indent: 2 + column as u16,
-            ..words(tone, row)
+            ..row(mark(text, Text::Summary, tone))
         }));
     }
-    rows
+    (rows, chapters.len())
 }
 
 #[cfg(test)]

@@ -16,12 +16,14 @@ A heuristic over the text. It fails:
   expression (a nested call included), which is assumed executable; or `set_permissions`
   with permissions taken from another file's metadata;
 - in test code only, `fs::copy`, which writes the destination in the test process and
-  keeps the source's mode (tests use `vapor_test_support::copy_executable`), and `chmod`
+  keeps the source's mode (tests use `vapor_test_support::copy_executable` for a program,
+  and `fs::write` with what `fs::read` returns for data), and `chmod`
   run as a command. Test code is a file under a `tests/` or `benches/` folder (a test
-  module's own folder included), a file named `tests.rs`, the test support crate, and
-  the lines of any other file from the first `#[cfg(test)]` or `#[cfg(all(test` that
-  opens a module (`mod name {`), where Rust code keeps its test module. A `#[cfg(test)]`
-  on anything else, such as a test-only function or field, does not start test code.
+  module's own folder included), a file named `tests.rs` or `..._tests.rs`, the test
+  support crate, and the lines of any other file from the first `#[cfg(test)]` or
+  `#[cfg(all(test` that opens a module (`mod name {`), where Rust code keeps its test
+  module. A `#[cfg(test)]` on anything else, such as a test-only function or field, does
+  not start test code.
 Read-only opens and lines that make folders are skipped.
 
 Known limits of a text heuristic, none of which the tree holds: a mode set more than 40
@@ -46,7 +48,7 @@ CHMOD = re.compile(r'"chmod"')
 WINDOW = 40
 CONSTANT = re.compile(r"\bconst\s+(\w+)\s*:\s*\w+\s*=\s*((?:0o|0x|0b)?[0-9a-fA-F_]+)\s*;")
 FOLDER = re.compile(r"\bDirBuilder\b|\bcreate_dir")
-TEST_FILE = re.compile(r"(^|/)(tests|benches)/|(^|/)tests\.rs$|^crates/vapor-test-support/")
+TEST_FILE = re.compile(r"(^|/)(tests|benches)/|(^|[/_])tests\.rs$|^crates/vapor-test-support/")
 TEST_START = re.compile(r"^\s*#\[cfg\((test|all\(test)\b")
 ATTRIBUTE_OR_COMMENT = re.compile(r"^\s*(#\[|//|$)")
 OPENS_MODULE = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?mod\s+\w+\s*\{")
@@ -93,8 +95,9 @@ def problems(root, files):
             if i < tests_from:
                 continue
             if COPY.search(line):
-                yield (f"{path}:{i + 1}: copies a file, keeping its mode; "
-                       "tests use vapor_test_support::copy_executable")
+                yield (f"{path}:{i + 1}: copies a file, keeping its mode; tests use "
+                       "vapor_test_support::copy_executable for a program, and "
+                       "fs::write(to, fs::read(from)) for data")
             if CHMOD.search(line):
                 yield (f"{path}:{i + 1}: runs chmod; "
                        "tests use vapor_test_support::write_executable")

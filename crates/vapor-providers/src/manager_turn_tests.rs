@@ -5,8 +5,10 @@
 
 use super::*;
 use crate::claude_usage::test_dir;
-use std::collections::BTreeMap;
-use vapor_core::missions::{Doing, Folder, Manager, Question, Room, Seen, SeenSession, Worker};
+use std::{collections::BTreeMap, time::SystemTime};
+use vapor_core::missions::{
+    Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
+};
 use vapor_proto::home::{Client, Family, Login, LoginState, Mission, MissionState, ModelRow};
 use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
@@ -80,6 +82,7 @@ impl Bench {
             model: Family::Opus,
             reserve: false,
             read: 3,
+            shown: vec![3],
             brief: 1,
             why: "A worker finished.".into(),
             repair: false,
@@ -132,6 +135,8 @@ impl Bench {
         let model = |family, room| Model {
             family,
             release: None,
+            newest: None,
+            order: Vec::new(),
             efforts: Vec::new(),
             room,
         };
@@ -174,6 +179,7 @@ impl Bench {
             next_check: None,
             chat: None,
             workers: Vec::new(),
+            waiting: Vec::new(),
             log: Vec::new(),
             updated: 0,
         };
@@ -197,6 +203,7 @@ impl Bench {
             mission: None,
             role: None,
             login: None,
+            launch: None,
             branch: None,
         }];
         let logins = [Login {
@@ -278,6 +285,35 @@ fn the_prompt_holds_what_the_next_decision_needs() {
 }
 
 #[test]
+fn the_manager_reads_why_a_worker_isnt_open() {
+    let says = |stage: &Stage, silent, no_usage, retry_at| {
+        let mut bench = Bench::new();
+        let w2 = &mut bench.manager.workers[1];
+        (w2.stage, w2.silent) = (stage.clone(), silent);
+        (w2.no_usage, w2.retry_at) = (no_usage, retry_at);
+        let prompt = bench.prompt();
+        let head = "## w2, Sol at high effort: ";
+        let words = prompt.lines().find_map(|line| line.strip_prefix(head));
+        words.expect("w2").to_owned()
+    };
+    let queued = Stage::Queued;
+    let opens = Stage::Opening {
+        since: NOW,
+        asked: false,
+    };
+    assert_eq!(says(&queued, false, false, 0), "waits for a place");
+    assert_eq!(
+        says(&queued, false, false, NOW + 30),
+        "waits for its next try"
+    );
+    let held_up = "can't start yet, and the log says why";
+    assert_eq!(says(&queued, true, false, NOW + 60), held_up);
+    assert_eq!(says(&opens, true, false, 0), held_up);
+    let no_usage = "can't start before a login has room for its model";
+    assert_eq!(says(&opens, true, true, 0), no_usage);
+}
+
+#[test]
 fn a_refused_answer_and_a_schedule_change_the_prompt() {
     let mut bench = Bench::new();
     bench.manager.trouble.failed = 1;
@@ -296,16 +332,130 @@ fn a_refused_answer_and_a_schedule_change_the_prompt() {
     }
 }
 
+/// Claude Code can open a file that is cut off in its prompt. The others can't open any.
 #[test]
-fn a_long_file_is_whole_in_the_folder_and_cut_in_the_prompt() {
+fn a_client_without_tools_gets_everything_in_its_prompt() {
     let mut bench = Bench::new();
     bench.mission.brief = format!("Start {} the end", "ä ".repeat(20_000));
+    let report = |n: u64| Entry {
+        seq: 10 + n,
+        text: format!("Report {n} {}End {n}.", "ä ".repeat(1_500)),
+        ..bench.log[2].clone()
+    };
+    bench.log = (0..6).map(report).collect();
+    let dir = test_dir();
+    let mut prompt = |model| {
+        bench.manager.turn.as_mut().unwrap().model = model;
+        let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+        assert!(prompt.contains("the end"));
+        for n in 0..6 {
+            assert!(prompt.contains(&format!("Report {n}")));
+        }
+        assert!(prompt.find("Report 0").unwrap() < prompt.find("Report 5").unwrap());
+        prompt
+    };
+    let claude = prompt(Family::Opus);
+    assert!(claude.contains("You can read files") && claude.contains("shortened 6"));
+    assert!(claude.contains(&*dir.to_string_lossy()) && !claude.contains("End 0."));
+    let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+    assert!(log.contains("End 0.") && log.contains("End 5."));
+    for model in [Family::Sol, Family::Neon] {
+        let prompt = prompt(model);
+        assert!(prompt.contains("You have no tools") && prompt.contains("End 5."));
+        assert!(!prompt.contains("read files") && !prompt.contains(&*dir.to_string_lossy()));
+    }
+}
+
+#[test]
+fn an_answer_read_ahead_of_a_worker_report_is_only_context_next_time() {
+    let mut bench = Bench::new();
+    bench.log.push(Entry {
+        seq: 4,
+        at: NOW - 30,
+        author: Author::Person,
+        kind: EntryKind::Answer,
+        text: "Wait.".into(),
+        session: None,
+        key: None,
+    });
+    bench.log.push(Entry {
+        seq: 5,
+        text: "Go on.".into(),
+        ..bench.log[3].clone()
+    });
+    bench.mission.last_line = 5;
+    let turn = bench.manager.turn.as_mut().unwrap();
+    turn.read = 5;
+    turn.shown.push(5);
+    bench.manager.read_ahead.insert(4);
     let dir = test_dir();
     let prompt = bench.with(|facts| facts.write(&dir).unwrap());
-    assert!(!prompt.contains("the end") && prompt.contains("more bytes)"));
-    assert!(prompt.contains(&*dir.to_string_lossy()));
-    let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
-    assert!(brief.ends_with("the end"));
+    let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+    for text in [&prompt, &log] {
+        let (_, rest) = text.split_once("NEW 3,").unwrap();
+        let (_, context) = rest.split_once("NEW 5,").unwrap();
+        assert!(context.contains("\n4, T999970, the person, answer:\nWait."));
+        assert!(!text.contains("NEW 4,"));
+    }
+}
+
+#[test]
+fn every_client_gets_the_persons_unread_words_in_full_and_in_order() {
+    let mut bench = Bench::new();
+    let report = bench.log[2].clone();
+    let note = format!(
+        "Check these pages.\n{}Keep the last one.",
+        "ä ".repeat(18_000)
+    );
+    let answer = format!("{}\nAnswer: Wait.", "Which page? ".repeat(800));
+    bench.log[2].text = "First result.".into();
+    let personal = |seq, kind, text: &str| Entry {
+        seq,
+        at: NOW,
+        author: Author::Person,
+        kind,
+        text: text.into(),
+        session: None,
+        key: None,
+    };
+    bench.log.push(personal(4, EntryKind::Note, &note));
+    for seq in 5..=200 {
+        bench.log.push(Entry {
+            seq,
+            text: format!("Worker {seq} {}Hidden tail.", "ä ".repeat(3_000)),
+            ..report.clone()
+        });
+    }
+    // The store includes later decisions even when the intervening page has to wait.
+    bench.log.push(personal(240, EntryKind::Answer, &answer));
+    bench.log.push(personal(241, EntryKind::Note, "Paused."));
+    bench.log.push(personal(242, EntryKind::Note, "Archived."));
+    bench.mission.last_line = 242;
+    let dir = test_dir();
+    for model in [Family::Opus, Family::Sol, Family::Neon] {
+        let turn = bench.manager.turn.as_mut().unwrap();
+        turn.model = model;
+        turn.read = bench.mission.last_line;
+        let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+        let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+        assert!(prompt.contains("left out 2 earlier log entries"));
+        assert!(log.contains("w1 starts with Sol."));
+        for text in [&prompt, &log] {
+            let mut rest = text.as_str();
+            for words in [
+                "First result.",
+                &note,
+                "Worker 200",
+                &answer,
+                "Paused.",
+                "Archived.",
+            ] {
+                rest = rest.split_once(words).expect("missing or out of order").1;
+            }
+            assert!(!text.contains("Hidden tail."));
+            assert!(text.contains("shortened 196"));
+        }
+    }
 }
 
 /// Every action that the prompt explains is one that Vapor reads, and the shape allows it.
@@ -313,7 +463,8 @@ fn a_long_file_is_whole_in_the_folder_and_cut_in_the_prompt() {
 fn the_prompt_the_shape_and_the_types_agree() {
     let bench = Bench::new();
     let prompt = bench.prompt();
-    let shape = bench.with(|facts| facts.shape());
+    let text = bench.with(|facts| facts.shape());
+    let shape: Value = serde_json::from_str(&text).unwrap();
     let acts = &shape["properties"]["actions"]["items"]["anyOf"];
     let acts = acts.as_array().unwrap();
     let mut told = 0;
@@ -331,17 +482,30 @@ fn the_prompt_the_shape_and_the_types_agree() {
         required.sort_unstable();
         names.sort_unstable();
         assert_eq!(names, required, "{line}");
+        // Codex writes the fields in the order of the shape. With another one before `do`, it
+        // could only stop a worker where it wanted to start one.
+        let kind = format!("[{}]", example["do"]);
+        let mut its = text.split(r#""properties":{"do""#).skip(1);
+        let its = its.find(|its| its[..60].contains(&kind)).unwrap();
+        let mut names: Vec<_> = line.split("\": ").collect();
+        names.pop();
+        let place = |before: &&str| {
+            let name = before.rsplit('"').next().unwrap();
+            its.find(&format!(r#""{name}":{{"#)).unwrap()
+        };
+        assert!(names[1..].iter().map(place).is_sorted(), "{line}");
         told += 1;
     }
     assert_eq!(told, acts.len());
     let example = prompt.lines().find(|l| l.starts_with(r#"{"status""#));
     let example: Value = serde_json::from_str(example.unwrap()).unwrap();
+    assert!(text.starts_with(r#"{"type":"object","properties":{"status":"#));
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());
 
     // A model without a login can't be chosen, and a limit by the person counts.
     let models = |bench: &Bench| {
-        let shape = bench.with(|facts| facts.shape());
+        let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
         shape["properties"]["actions"]["items"]["anyOf"][0]["properties"]["model"]["enum"].clone()
     };
     assert_eq!(models(&bench), json!(["opus", "sol"]));
@@ -367,29 +531,42 @@ fn every_object_of_the_shape_is_closed() {
             _ => {}
         }
     }
-    check(&Bench::new().with(|facts| facts.shape()));
+    let shape = Bench::new().with(|facts| facts.shape());
+    check(&serde_json::from_str(&shape).unwrap());
 }
 
-fn call(provider: ProviderKind, dir: &Path, folder: &Path) -> Call {
+fn call(
+    provider: ProviderKind,
+    program: &Path,
+    dir: &Path,
+    folders: &[&Path],
+    home: &Path,
+) -> Call {
     let model = ["--model".to_owned(), "the-model".to_owned()];
     Job {
         login: &login(provider, None),
         model: &model,
         dir,
-        folder,
+        folders,
         prompt: "Decide.",
-        shape: &json!({"type": "object"}),
-        home: dir,
+        shape: r#"{"type":"object"}"#,
+        home,
     }
-    .call_with(Path::new("/bin/true"), Vec::new())
+    .call_with(
+        program,
+        vec![("HOME".into(), home.to_string_lossy().into_owned())],
+    )
     .unwrap()
 }
 
+/// What a turn reads may ask for anything, so no client gets a tool that could do it.
+// [missions.reads-only]
 #[test]
-fn clients_get_tools_that_read_and_nothing_else() {
-    let (dir, folder) = (test_dir(), test_dir());
+fn only_claude_code_gets_tools_and_they_only_read() {
+    let (dir, folder, copy) = (test_dir(), test_dir(), test_dir());
+    let folders = [&*folder, &*copy, Path::new("/gone/for/good")];
     for provider in CLIENTS {
-        let call = call(provider, &dir, &folder);
+        let call = call(provider, Path::new("/bin/true"), &dir, &folders, &dir);
         let args: Vec<String> = call
             .command
             .get_args()
@@ -402,37 +579,49 @@ fn clients_get_tools_that_read_and_nothing_else() {
         assert!(args.iter().all(|arg| !arg.contains("Decide.")), "{args:?}");
         assert!(args.iter().all(|arg| !arg.contains("danger")), "{args:?}");
         assert!(call.input.contains("Decide."));
-        let reads = folder.to_string_lossy();
+        let given = args.iter().filter(|arg| *arg == "--add-dir").count();
         match provider {
             ProviderKind::Claude => {
                 assert!(has(&["--tools", "Read,Glob,Grep"]) && has(&["--restricted"]));
                 assert!(has(&["--strict-mcp-config"]) && has(&["--permission-prompts", "none"]));
-                assert!(has(&["--no-session-persistence"]) && has(&["--add-dir", &reads]));
+                assert!(has(&["--no-session-persistence"]));
                 assert!(has(&["--json-schema", r#"{"type":"object"}"#]));
+                for there in [&*folder, &*copy] {
+                    assert!(has(&["--add-dir", &there.to_string_lossy()]));
+                }
+                assert_eq!(given, 2);
             }
             ProviderKind::Codex => {
                 assert!(has(&["exec", "--sandbox", "read-only", "--ephemeral"]));
+                assert!(has(&["--disable", "shell_tool"]) && has(&["--disable", "unified_exec"]));
                 assert!(has(&["--disable", "computer_use"]) && has(&["-c", "mcp_servers={}"]));
+                assert!(has(&["-c", r#"approval_policy="never""#]));
                 let shape = dir.join("answer.json");
                 assert!(has(&["--output-schema", &shape.to_string_lossy()]));
                 assert_eq!(args.last().unwrap(), "-");
                 assert_eq!(std::fs::read(shape).unwrap(), br#"{"type":"object"}"#);
+                assert_eq!(given, 0);
             }
             ProviderKind::Antigravity => {
                 let at = args.iter().position(|arg| arg == "--settings").unwrap();
                 let settings: Value = serde_json::from_str(&args[at + 1]).unwrap();
                 assert_eq!(settings["toolPermission"], "strict");
-                assert_eq!(settings["permissions"]["allow"], json!(["read_file(*)"]));
+                assert_eq!(settings["useG1Credits"], false);
+                assert!(settings["permissions"]["allow"].is_null());
                 let denied = settings["permissions"]["deny"].as_array().unwrap();
-                assert!(denied.contains(&json!("command(*)")));
-                assert!(denied.contains(&json!("write_file(*)")));
-                assert!(has(&["--sandbox"]) && has(&["--add-dir", &reads]));
-                assert_eq!(call.input.lines().count(), 1);
+                for kind in ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)"] {
+                    assert!(denied.contains(&json!(kind)), "{kind}");
+                }
+                assert!(has(&["--sandbox"]) && has(&["--agent", "vapor-manager"]));
+                let agent = dir.join(".agents/agents/vapor-manager.md");
+                let agent = std::fs::read_to_string(agent).unwrap();
+                for line in ["name: vapor-manager", "tools: []", "mcpServers: []"] {
+                    assert!(agent.lines().any(|l| l == line), "{line}");
+                }
+                assert_eq!((call.input.lines().count(), given), (1, 0));
             }
         }
     }
-    let gone = call(ProviderKind::Claude, &dir, Path::new("/gone/for/good"));
-    assert!(gone.command.get_args().all(|arg| arg != "--add-dir"));
 }
 
 #[test]
@@ -458,7 +647,7 @@ fn shell(provider: ProviderKind, script: &str, args: Vec<String>) -> Call {
         command,
         input: "Decide.\n".into(),
         provider,
-        brain: None,
+        forget: None,
     }
 }
 
@@ -488,7 +677,7 @@ fn said(provider: ProviderKind, message: &str) -> Vec<String> {
             json!({"type": "turn.completed", "usage": {}}),
         ],
         ProviderKind::Antigravity => vec![
-            json!({"event": "init", "session_id": CONVERSATION}),
+            json!({"event": "init", "conversation_id": CONVERSATION}),
             json!({"event": "step_update", "step_update": {"state": "DONE"}}),
             json!({"event": "result", "result": {"status": "SUCCESS", "response": message}}),
         ],
@@ -627,29 +816,60 @@ fn a_huge_line_is_left_out() {
     lines(&text[..], &send);
     drop(send);
     let heard = heard.iter().map(|heard| match heard {
-        Heard::Line(line) => String::from_utf8(line).unwrap(),
+        Heard::Line(line, first) => {
+            assert!(!first);
+            String::from_utf8(line).unwrap()
+        }
         Heard::Noise(_) => panic!("there is no noise here"),
     });
     assert_eq!(heard.collect::<Vec<_>>(), ["short\n", "last"]);
 }
 
 #[test]
-fn the_conversation_that_antigravity_keeps_goes_with_the_turn() {
-    let brain = test_dir();
-    let own = brain.join(CONVERSATION);
-    let theirs = brain.join("0a1b2c3d-0000-4000-8000-000000000002");
-    std::fs::create_dir(&theirs).unwrap();
-    // The client makes the folder while it runs.
-    let script = r#"mkdir "$1"; shift; cat >/dev/null; printf '%s\n' "$@""#;
-    let mut args = vec![own.to_string_lossy().into_owned()];
-    args.extend(said(ProviderKind::Antigravity, ANSWER));
-    let mut call = shell(ProviderKind::Antigravity, script, args);
-    call.brain = Some(brain.to_path_buf());
+fn a_manager_removes_only_its_verified_first_conversation_after_returning() {
+    let home = test_dir();
+    let dir = test_dir();
+    let work = dir.canonicalize().unwrap();
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let other = "00000000-0000-4000-8000-000000000002";
+    let client = home.join("agy");
+    let init = |id| {
+        json!({"event":"init","conversation_id":id,"init":{
+        "model":"the-model","agent":"vapor-manager","cwd":work,"tools":[],"permission_mode":"strict"}})
+    };
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+test "$HOME/agy" = "$0"
+if [ "$1" = conversations ]; then echo "$@" >> "$HOME/removed"; exit; fi
+mkdir -p "$HOME/.gemini/antigravity-cli/brain/{CONVERSATION}" "$HOME/.gemini/antigravity-cli/brain/{other}"
+cat >/dev/null
+printf '%s\n' '{}' '{}' '{}'
+"#,
+        init(CONVERSATION),
+        init(other),
+        said(ProviderKind::Antigravity, ANSWER).last().unwrap()
+    );
+    vapor_test_support::write_executable(&client, script, 0o700);
+    let call = call(ProviderKind::Antigravity, &client, &work, &[], &home);
+    let mut wrong = init(other);
+    wrong["init"]["agent"] = json!("default");
+    assert!(
+        call.manager_conversation(wrong.to_string().as_bytes())
+            .is_none()
+    );
+    let drain = agy::forget::hold();
     assert!(matches!(run(call), Outcome::Answer(..)));
-    assert!(!own.exists() && theirs.exists());
-    // A folder from before this turn is somebody else's.
-    forget(&theirs, SystemTime::now() + Duration::from_secs(60));
-    assert!(theirs.exists());
+    assert!(brain.join(CONVERSATION).is_dir());
+    assert!(!home.join("removed").exists());
+    drop(dir);
+    drain();
+    assert!(!brain.join(CONVERSATION).exists());
+    assert!(brain.join(other).is_dir());
+    assert_eq!(
+        std::fs::read_to_string(home.join("removed")).unwrap(),
+        format!("conversations clean --yes {CONVERSATION}\n")
+    );
 }
 
 #[test]

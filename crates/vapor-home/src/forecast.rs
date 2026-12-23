@@ -6,7 +6,8 @@
 //! A run-out is an estimate, so it shows the hour. A reset is scheduled, so it keeps its
 //! minutes within a day.
 
-pub use vapor_core::usage_outlook::{about, day, when};
+use crate::view::CellWidth;
+pub use vapor_core::usage_outlook::{about, day, until, when};
 use vapor_proto::home::{Outlook, Secs};
 
 /// The line above the logins. Before the first login there is none: first run takes its place.
@@ -20,7 +21,7 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     };
     Some(match outlook {
         Outlook::NotSetUp => return None,
-        Outlook::NoneUsable => "All harnesses on hold or signed out".into(),
+        Outlook::NoneUsable => "Every login is on hold or signed out".into(),
         Outlook::NotRead => "Reading usage…".into(),
         Outlook::Depleted {
             at,
@@ -49,6 +50,16 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     })
 }
 
+/// The line for a column with this many cells. A phone has room for its main part.
+pub fn within(line: String, cells: usize) -> String {
+    if line.width() <= cells {
+        return line;
+    }
+    let main = line.split_once(", ").map(|(main, _)| main);
+    let main = main.or_else(|| line.strip_prefix("Speed up: "));
+    main.map_or_else(|| line.clone(), str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,6 +74,7 @@ mod tests {
         line(outlook, NOW, 0).unwrap()
     }
 
+    // [usage.line]
     #[test]
     fn each_outlook_has_its_words() {
         let monday = NOW + 3 * DAY + 22 * HOUR;
@@ -110,10 +122,26 @@ mod tests {
         assert_eq!(says(Outlook::TooSoon { left }), "62% left, no forecast yet");
         assert_eq!(
             says(Outlook::NoneUsable),
-            "All harnesses on hold or signed out"
+            "Every login is on hold or signed out"
         );
         assert_eq!(says(Outlook::NotRead), "Reading usage…");
         assert_eq!(line(Outlook::NotSetUp, NOW, 0), None);
+    }
+
+    #[test]
+    fn a_phone_has_the_main_part_of_the_line() {
+        let phone = |line: &str| within(line.into(), 27);
+        assert_eq!(
+            phone("Depleted Sat 10pm, resets Sun 5am"),
+            "Depleted Sat 10pm"
+        );
+        assert_eq!(phone("Empty, resets Mon 1pm"), "Empty, resets Mon 1pm");
+        assert_eq!(
+            phone("Speed up: 80% expires from Mon 1pm"),
+            "80% expires from Mon 1pm"
+        );
+        let held = "Every login is on hold or signed out";
+        assert_eq!(phone(held), held, "it has no shorter form");
     }
 
     fn outlooks() -> impl Strategy<Value = Outlook> {

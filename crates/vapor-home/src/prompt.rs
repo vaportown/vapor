@@ -10,7 +10,7 @@ use crate::cursor::{Field, Typed};
 use crate::names::{self, Word};
 use crate::picker::{self, Board, Folders, Hit, Pick, around};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Key, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
+    CHOICE, CellWidth, Code, Cx, Did, Key, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
-use unicode_width::UnicodeWidthStr;
 use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
 
 const HINT: &str = "Describe the work";
@@ -181,20 +180,27 @@ fn named(choice: &Choice) -> String {
     }
 }
 
-/// Names what a start used when it wasn't the default. That matters most on a phone, where
-/// the choice was typed and not seen.
-fn started(choice: &Choice, home: &Home, me: Option<&str>) -> String {
-    if *choice == Pick::default().choice(home) {
+/// Names what a start used when it wasn't the default, or was less than that. That matters
+/// most on a phone, where the choice was typed and not seen.
+fn started(pick: &Pick, home: &Home, me: Option<&str>) -> String {
+    let (choice, less) = (pick.choice(home), picker::less(pick, home));
+    if less.is_none() && choice == Pick::default().choice(home) {
         return "Started.".into();
     }
-    let what = match choice.target {
+    let mut words = match choice.target {
         Target::Mission => "Started a mission".into(),
-        Target::Model(_) => format!("Started with {}", named(choice)),
+        Target::Model(family) => {
+            let client = family.client().name();
+            format!("Started with {client} {}", picker::name(family, home))
+        }
     };
-    match &choice.folder {
-        Some(folder) => format!("{what} in {}.", names::last(&picker::short(folder, me))),
-        None => format!("{what}."),
+    if let Some(effort) = choice.effort {
+        words += &format!(" {}", effort.name());
     }
+    if let Some(folder) = &choice.folder {
+        words += &format!(" in {}", names::last(&picker::short(folder, me)));
+    }
+    less.map_or_else(|| format!("{words}."), |why| format!("{words}. {why}"))
 }
 
 impl Prompt {
@@ -232,7 +238,7 @@ impl Prompt {
     }
 
     /// What stands in the place of the choice line, if anything does.
-    fn news(&self, cx: &Cx) -> Option<Vec<Line>> {
+    fn news(&self, home: &Home, cx: &Cx) -> Option<Vec<Line>> {
         let width = cx.width.into();
         if let Some(said) = &self.said {
             let mut rows = wrap(&said.words, width, 0);
@@ -258,7 +264,13 @@ impl Prompt {
             return Some(vec![Line::new(CHOICE, vec![mark, words])]);
         }
         // Enter opens it only here. Above an open list, it would read as part of the hint.
-        let (_, words) = self.started.as_ref().filter(|_| cx.focused)?;
+        let (id, words) = self.started.as_ref().filter(|_| cx.focused)?;
+        let actual = home
+            .session(id)
+            .and_then(|s| s.launch.as_ref())
+            .filter(|ran| ran.changed)
+            .map(|ran| format!("{}.", ran.line()));
+        let words = actual.as_deref().unwrap_or(words);
         let opens = format!("{words} Enter opens it.");
         let words = if opens.width() <= width {
             opens
@@ -419,7 +431,7 @@ impl Prompt {
             None => Start {
                 key: new_key(),
                 prompt: prompt.into(),
-                words: started(&choice, home, self.me.as_deref()),
+                words: started(&self.pick, home, self.me.as_deref()),
                 choice,
                 field: self.field.save(),
             },
@@ -618,7 +630,7 @@ impl Part for Prompt {
         let pick = self.shown(home);
         let board = matches!(self.under, Under::Board(_));
         let choice = || vec![picker::choice_line(&pick, home, cx, board, me)];
-        lines.extend(self.news(cx).unwrap_or_else(choice));
+        lines.extend(self.news(home, cx).unwrap_or_else(choice));
         let under = match &self.under {
             Under::Nothing => return lines,
             Under::Board(_) => {
@@ -816,7 +828,7 @@ mod tests {
     use crate::sample::{NOW, first_run};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
-    use vapor_proto::home::{Client, Family, Refusal, Room, Window};
+    use vapor_proto::home::{Client, Effort, Family, Refusal, Room};
 
     const TEXT: &str = "Fix the flaky upload test ";
 
@@ -1042,7 +1054,7 @@ mod tests {
 
  Claude        Fable        Opus         Sonnet                     62% left
  Codex        [Astra]       Sol          Terra                      18% left
- Antigravity   Carbon       Neon         Helium                     back 6pm
+ Antigravity   Carbon       Neon         Helium                  back at 6pm
  OpenCode      Kimi         DeepSeek     Mistral                 pay per use
  Mission       A manager picks the models and keeps the work going
 
@@ -1141,15 +1153,6 @@ mod tests {
     fn beside_the_board_stands_what_the_chosen_model_has_left() {
         let mut t = Try::new();
         t.home.usage.logins = crate::sample::busy().usage.logins;
-        let mut logins = t.home.usage.logins.iter_mut();
-        let claude_b = logins.find(|login| login.name == "Claude B").unwrap();
-        claude_b.windows.push(Window {
-            name: "5 hours".into(),
-            left: 62,
-            // It is 3:20pm.
-            resets: Some(NOW + 6_000),
-            only: None,
-        });
         assert_eq!(t.beside(60), "", "the board is closed");
         t.press("tab");
         let want = "Opus high                                    claude-opus-5-6
@@ -1159,6 +1162,7 @@ Claude B   5 sessions                   resets Mon 1pm   43%
 5 hours                                     resets 5pm   62%
 
 Claude A   1 session                    resets Mon 7pm   71%
+5 hours                                     resets 6pm   88%
 ";
         assert_eq!(t.beside(60), want);
         let narrow = t.beside(40);
@@ -1181,6 +1185,46 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
         assert_eq!(t.beside(60), mission);
+    }
+
+    // [prompt.board]
+    #[test]
+    fn each_login_beside_the_board_has_the_curve_of_its_week_when_there_are_rows() {
+        let mut t = Try::new();
+        t.home.usage.logins = crate::sample::busy().usage.logins;
+        t.press("tab");
+        t.cx.rows = 20;
+        let want = "Opus high                                    claude-opus-5-6
+Uses Claude B first, then Claude A.
+
+Claude B   5 sessions                   resets Mon 1pm   43%
+[~43%]
+
+
+    Sun   Mon    Tue   Wed    Thu   Fri    Sat   Sun   Mon
+
+5 hours                                     resets 5pm   62%
+
+
+Claude A   1 session                    resets Mon 7pm   71%
+[~71%]
+
+
+    Sun   Mon    Tue   Wed    Thu   Fri    Sat   Sun   Mon
+
+5 hours                                     resets 6pm   88%
+
+";
+        assert_eq!(t.beside(60), want);
+
+        let curves = |rows: u16| {
+            t.cx.rows = rows;
+            let lines = t.prompt.preview("prompt", &t.home, &t.cx);
+            assert!(lines.len() <= usize::from(rows), "{rows}");
+            let curve = |line: &&Line| matches!(line.left[..], [Piece::Curve(_)]);
+            lines.iter().filter(curve).count()
+        };
+        assert_eq!([8, 19, 20, 25, 30, 90].map(curves), [0, 0, 6, 10, 16, 16]);
     }
 
     #[test]
@@ -1327,6 +1371,55 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
     }
 
+    // [prompt.newest]
+    #[test]
+    fn the_first_registration_corrects_the_start_line() {
+        let mut t = Try::new();
+        t.press("shift+tab enter");
+        t.reply(HomeReply::Started { id: "s0".into() });
+        assert!(t.line().contains("xhigh"));
+        t.home.sessions = crate::sample::busy().sessions;
+        t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+            client: vapor_proto::home::Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::High),
+            changed: true,
+        });
+        assert_eq!(
+            t.line(),
+            "Using Claude claude-opus-5-6 high. Enter opens it."
+        );
+    }
+
+    // [prompt.newest]
+    #[test]
+    fn a_start_that_gets_less_than_usual_says_what_and_why() {
+        let started = |mut t: Try, keys: &str| {
+            t.press(keys);
+            t.reply(HomeReply::Started { id: "s1".into() });
+            t.line()
+        };
+        let mut t = Try::new();
+        let opus = &mut t.home.models[0].models[1];
+        opus.release = Some("claude-opus-5-5".into());
+        opus.newest = Some("claude-opus-5-6".into());
+        assert!(t.line().starts_with("Claude  Opus 5.5  high "));
+        t.press("tab");
+        let beside = t.beside(60);
+        assert!(beside.contains("\nUses Claude A.\nNo login with 5.6 has room.\n"));
+        let want = "Started with Claude Opus 5.5 high in api. No login with 5.6 has room.";
+        assert_eq!(started(t, "enter"), want);
+
+        // They made ultra the level of Sol, and the logins with room end at max.
+        let mut t = Try::new();
+        t.home.choices.efforts = vec![(Family::Sol, Effort::Ultra)];
+        let want = "Started with Codex Sol max in api. No login with room offers ultra.";
+        assert_eq!(started(t, "@sol space enter"), want);
+        // Nobody knows whether Sol has the level that they typed.
+        let want = "Started with Codex Sol max in api. Enter opens it.";
+        assert_eq!(started(Try::new(), "@sol space @ultra space enter"), want);
+    }
+
     #[test]
     fn what_was_started_makes_way_for_the_choice() {
         let started = || {
@@ -1376,9 +1469,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = drawing();
         t.press("@h");
         assert!(t.line().starts_with("Antigravity  Helium  high"));
-        assert!(t.line().contains("back 6pm"));
+        assert!(t.line().contains("back at 6pm"));
         t.press("enter");
-        assert_eq!(t.line(), "No login has room for Helium. It's back 6pm.");
+        assert_eq!(t.line(), "No login has room for Helium. It's back at 6pm.");
         assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
         // The next key brings the choice line back, and another model starts.
         t.press("tab up");

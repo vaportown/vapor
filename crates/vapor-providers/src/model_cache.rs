@@ -14,14 +14,16 @@ use crate::stage::stage_atomic_with;
 use crate::{antigravity, claude_usage, codex_rpc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use vapor_core::choice::{self, release};
-use vapor_core::ranking::window_limited;
+use vapor_core::ranking::{limit_is_a_guess, window_limited};
 use vapor_os::private_file;
+use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, Room, Secs};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind, QuotaWindow};
 
@@ -105,6 +107,7 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
         AccountReadiness::Ready => {}
         AccountReadiness::SignedOut => return Room::NoLogin,
         AccountReadiness::Held { .. } => ends.push(None),
+        AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => ends.push(None),
         AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
     }
     if ends.is_empty() {
@@ -211,6 +214,37 @@ impl Lists {
             .filter(|o| o.family == family)
             .max_by_key(|o| version(&o.release))
     }
+
+    /// The logins with room for this. Those in the first group have the newest release, at the
+    /// wanted level, and each later group has less. Logins with the same offer stay in the
+    /// order they came in.
+    pub fn takes<'a>(
+        &self,
+        logins: impl Iterator<Item = &'a AccountRecord>,
+        started: &Started,
+        now: Secs,
+    ) -> Vec<Vec<AccountId>> {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for login in logins.filter(|l| room(l, started.family, now) == Room::Ready) {
+            if let Some(offer) = self.offer(&login.id, started.family) {
+                let level = started.effort.and_then(|e| choice::fit(&offer.efforts, e));
+                // A level above the wanted one means that the model has nothing lower.
+                let rank = (version(&offer.release), level <= started.effort, level);
+                groups.entry(Reverse(rank)).or_default().push(offer.login);
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    /// Whether this login said that it has only older releases than this exact model.
+    pub fn lacks(&self, login: &AccountId, model: &str) -> bool {
+        let Some((family, wanted)) = release(model) else {
+            return false;
+        };
+        let answer = self.0.get(login).filter(|a| a.read > 0);
+        let own = answer.and_then(|a| a.offers.iter().find(|o| o.family == family));
+        own.is_some_and(|own| version(&own.release) < Some(wanted))
+    }
 }
 
 fn version(id: &str) -> Option<Vec<u32>> {
@@ -303,10 +337,20 @@ fn refresh_with(home: &Path, logins: &[AccountRecord], now: Secs, find: Find<'_>
             continue;
         }
         let saved = Lists::update(home, |lists| {
+            // The client's other logins may have a new release by now, too.
+            let newer = |new: &Offer| {
+                let known = lists.newest(new.family);
+                known.is_some_and(|known| version(&known.release) < version(&new.release))
+            };
+            if offers.iter().any(newer) {
+                let client = client(job.login.provider);
+                let others = lists.0.iter_mut().filter(|(id, _)| belongs(id, client));
+                others.for_each(|(_, answer)| answer.asked = 0);
+            }
             let answer = lists.0.entry(job.login.id.clone()).or_default();
             let new = answer.offers != offers;
             answer.offers = offers;
-            answer.read = now;
+            (answer.asked, answer.read) = (now, now);
             new
         });
         changed |= saved.unwrap_or(false);
@@ -681,6 +725,82 @@ mod tests {
     }
 
     #[test]
+    fn a_release_that_one_login_gets_makes_the_others_answer_again() {
+        let place = Place::new();
+        let logins = [place.login("one"), place.login("two")];
+        place.offers("one", &[("opus", "claude-opus-5-5")]);
+        assert!(place.refresh(&logins[..1], 100_000));
+
+        // Both have it by now, and only one of them is due.
+        place.offers("one", &[("opus", "claude-opus-5-6")]);
+        place.offers("two", &[("opus", "claude-opus-5-6")]);
+        assert!(place.refresh(&logins, 101_000));
+        assert_eq!((place.asked("one"), place.asked("two")), (1, 1));
+        assert!(place.refresh(&logins, 101_060));
+        assert_eq!(place.opus("one").as_deref(), Some("claude-opus-5-6"));
+        assert!(!place.refresh(&logins, 101_120));
+        assert_eq!((place.asked("one"), place.asked("two")), (2, 1));
+    }
+
+    // [prompt.newest]
+    #[test]
+    fn a_login_with_less_comes_after_the_others() {
+        use Effort::{High, Low, Max};
+        let place = Place::new();
+        let answer = |login: &str, release: &str, efforts: &[Effort]| {
+            let login = id(&format!("claude:{login}"));
+            let offer = Offer {
+                login: login.clone(),
+                family: Family::Opus,
+                release: release.into(),
+                efforts: efforts.into(),
+            };
+            let answer = Answer {
+                read: 1,
+                offers: vec![offer],
+                ..Answer::default()
+            };
+            (login, answer)
+        };
+        let lists = Lists(BTreeMap::from([
+            answer("old", "claude-opus-5-5", &[Low, High, Max]),
+            answer("low", "claude-opus-5-6", &[Low, High]),
+            answer("max", "claude-opus-5-6", &[Low, High, Max]),
+        ]));
+        let mut logins = ["old", "low", "max", "held", "new"].map(|name| place.login(name));
+        logins[3].readiness = AccountReadiness::Held {
+            reason: String::new(),
+        };
+        let takes = |family, effort| {
+            let groups = lists.takes(logins.iter(), &Started { family, effort }, 1);
+            let name = |login: &AccountId| login.0.replace("claude:", "");
+            let words = |group: &Vec<AccountId>| {
+                let names: Vec<_> = group.iter().map(name).collect();
+                names.join(" ")
+            };
+            groups.iter().map(words).collect::<Vec<_>>().join(", ")
+        };
+        // Nobody knows yet that the new one lacks something.
+        assert_eq!(takes(Family::Opus, Some(High)), "low max new, old");
+        assert_eq!(takes(Family::Opus, Some(Max)), "max new, low, old");
+        assert_eq!(takes(Family::Opus, None), "low max new, old");
+        assert_eq!(takes(Family::Fable, Some(High)), "new");
+        assert_eq!(takes(Family::Sol, Some(High)), "", "another client");
+
+        let old = &logins[0].id;
+        assert!(lists.lacks(old, "claude-opus-5-6"));
+        for (login, model) in [
+            (&logins[2].id, "claude-opus-5-6"),
+            (&logins[2].id, "claude-opus-5-5"),
+            (&logins[4].id, "claude-opus-5-6"),
+            (old, "claude-sonnet-5-9"),
+            (old, "opus"),
+        ] {
+            assert!(!lists.lacks(login, model), "{login:?} {model}");
+        }
+    }
+
+    #[test]
     fn a_login_is_asked_again_only_when_its_answer_may_have_changed() {
         let place = Place::new();
         let login = [place.login("one")];
@@ -776,6 +896,16 @@ mod tests {
         login.usage = Some(usage(window(10_000, Some(NOW + 900)), vec![fable]));
         assert_eq!(room(&login, Family::Fable, NOW), until(Some(NOW + 900)));
         assert_eq!(room(&login, Family::Fable, NOW + 901), Room::Ready);
+        // Vapor pauses a login that a session saw at a limit. Until a meter shows that limit,
+        // the end of the pause is only when Vapor tries again.
+        login.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + 3_300),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        let fable = room(&login, Family::Fable, NOW);
+        assert_eq!(fable, until(Some(NOW + 3_300)));
+        login.usage = Some(usage(window(4_000, Some(NOW + 900)), Vec::new()));
+        assert_eq!(room(&login, Family::Fable, NOW), until(None));
         login.readiness = AccountReadiness::Held {
             reason: "Kept for Friday".into(),
         };

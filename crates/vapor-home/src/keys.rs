@@ -45,6 +45,7 @@ pub enum Input {
 const LONGEST_PASTE: usize = 8 * 1024 * 1024;
 /// Longer than any sequence a terminal sends. Beyond this, the end was lost.
 const LONGEST_SEQUENCE: usize = 64 * 1024;
+const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const KITTY_ESC: &[u8] = b"\x1b[27u";
 
@@ -52,9 +53,10 @@ const KITTY_ESC: &[u8] = b"\x1b[27u";
 pub struct Parser {
     /// The start of a sequence that hasn't ended.
     part: Vec<u8>,
+    began: Option<u64>,
     paste: Option<Vec<u8>>,
-    /// A lone Esc ended the paste, but the rest of its end marker may still follow.
-    after_esc: bool,
+    /// A marker and the number of its bytes seen before the timeout.
+    late: Option<(&'static [u8], usize)>,
 }
 
 /// What the start of the bytes turned out to be.
@@ -69,21 +71,28 @@ enum Step {
 
 impl Parser {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
-        let mut bytes = std::mem::take(&mut self.part)
-            .into_iter()
-            .chain(bytes.iter().copied())
-            .collect::<Vec<_>>();
-        if self.after_esc {
-            let rest = &PASTE_END[1..];
-            if bytes.len() < rest.len() && rest.starts_with(&bytes) {
-                self.part = bytes;
-                return;
+        self.feed_at(bytes, out, 0);
+    }
+
+    /// Only the first input can have begun in an earlier read. Return its arrival time.
+    pub(crate) fn feed_at(&mut self, bytes: &[u8], out: &mut Vec<Input>, arrived: u64) -> u64 {
+        let mut first = arrived;
+        let mut began = self.began.take();
+        self.part.extend_from_slice(bytes);
+        if let Some((marker, seen)) = self.late {
+            let rest = &marker[seen..];
+            if self.part.len() < rest.len() && rest.starts_with(&self.part) {
+                return first;
             }
-            self.after_esc = false;
-            if bytes.starts_with(rest) {
-                bytes.drain(..rest.len());
+            self.late = None;
+            if self.part.starts_with(rest) {
+                self.part.drain(..rest.len());
+                if marker == PASTE_START {
+                    self.paste = Some(Vec::new());
+                }
             }
         }
+        let mut bytes = std::mem::take(&mut self.part);
         loop {
             if let Some(paste) = &mut self.paste {
                 // Keep a possible marker apart from the text. Even when the buffer is full,
@@ -100,7 +109,7 @@ impl Parser {
                 paste.extend_from_slice(&bytes[..at.min(LONGEST_PASTE - paste.len())]);
                 if end.is_none() {
                     self.part = bytes.split_off(at);
-                    return;
+                    return first;
                 }
                 bytes = bytes.split_off(at + PASTE_END.len());
                 self.end_paste(out);
@@ -108,20 +117,27 @@ impl Parser {
             let mut at = 0;
             loop {
                 if at == bytes.len() {
-                    return;
+                    return first;
                 }
                 match step(&bytes[at..]) {
                     Step::More => {
                         if bytes.len() - at <= LONGEST_SEQUENCE {
                             self.part = bytes.split_off(at);
+                            self.began = began.or(Some(arrived));
                         }
-                        return;
+                        return first;
                     }
                     Step::Took(n, input) => {
+                        if let Some(start) = began.take()
+                            && input.is_some()
+                        {
+                            first = start;
+                        }
                         at += n;
                         out.extend(input);
                     }
                     Step::Paste(n) => {
+                        began = None;
                         bytes.drain(..at + n);
                         self.paste = Some(Vec::new());
                         break;
@@ -133,7 +149,7 @@ impl Parser {
 
     /// Something began that hasn't ended. Call [`Parser::settle`] when nothing follows.
     pub fn waiting(&self) -> bool {
-        !self.part.is_empty() || self.paste.is_some()
+        !self.part.is_empty() || self.pasting()
     }
 
     /// Pasted text is still arriving, which may take longer than one key.
@@ -144,28 +160,35 @@ impl Parser {
     /// Escape in a block of pasted text belongs to the text. Only a separate key can
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
-        self.after_esc
+        self.late.is_some()
             || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
-            || (self.part.starts_with(b"\x1b[2") && b"\x1b[200~".starts_with(&self.part))
+            || (self.part.len() > 1 && PASTE_START.starts_with(&self.part))
     }
 
-    /// Nothing more came. An Esc on its own was the Esc key, and Esc with one letter was that
-    /// letter with Alt.
+    /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
+        self.began = None;
+        if self.late.take().is_some() {
+            // The next keys looked like the rest of the marker but never finished it.
+            self.feed(&[], out);
+            return;
+        }
+        let marker = if self.pasting() {
+            PASTE_END
+        } else {
+            PASTE_START
+        };
+        if !self.part.is_empty() && marker.starts_with(&self.part) {
+            self.late = Some((marker, self.part.len()));
+        }
         if self.pasting() {
-            self.after_esc = self.part == b"\x1b";
             self.part.clear();
             self.end_paste(out);
             return;
         }
-        if self.after_esc {
-            self.after_esc = false;
-            self.feed(&[], out);
-            return;
-        }
         match std::mem::take(&mut self.part).as_slice() {
             [0x1b] => out.push(Input::Key(Key::plain(Code::Esc))),
-            [0x1b, c @ 0x20..=0x7e] => out.push(Input::Key(Key {
+            [0x1b, c @ 0x20..=0x7e] if *c != b'[' => out.push(Input::Key(Key {
                 alt: true,
                 ..Key::plain(Code::Char(char::from(*c)))
             })),
@@ -491,6 +514,27 @@ mod tests {
         }
     }
 
+    // [screen.guard]
+    #[test]
+    fn a_split_tap_or_enter_arrived_with_its_first_byte() {
+        for bytes in [&b"\x1b[<0;12;3M"[..], b"\x1b[13u", b"\x1bOM"] {
+            for cut in 1..bytes.len() {
+                let mut parser = Parser::default();
+                let mut inputs = Vec::new();
+                parser.feed_at(&bytes[..cut], &mut inputs, 399);
+                assert!(inputs.is_empty());
+                assert_eq!(parser.feed_at(&bytes[cut..], &mut inputs, 401), 399);
+                assert_eq!(inputs, [one(bytes)]);
+            }
+        }
+        // A broken sequence doesn't move the next key back in time.
+        let mut parser = Parser::default();
+        let mut inputs = Vec::new();
+        parser.feed_at(b"\x1b[<0;", &mut inputs, 399);
+        assert_eq!(parser.feed_at(b"\r", &mut inputs, 401), 401);
+        assert_eq!(inputs, [pressed(Code::Enter, 0)]);
+    }
+
     #[test]
     fn a_tap_is_a_plain_press_of_the_left_button() {
         assert_eq!(one(b"\x1b[<0;12;3M"), Input::Tap { col: 11, row: 2 });
@@ -522,6 +566,37 @@ mod tests {
         );
         // The end never came.
         assert_eq!(one(b"\x1b[200~lost"), Input::Paste("lost".into()));
+    }
+
+    #[test]
+    fn a_split_closing_marker_can_follow_a_separate_escape() {
+        let (mut parser, mut out) = (Parser::default(), Vec::new());
+        parser.feed(b"\x1b[200~one\r\ntwo", &mut out);
+        for &byte in PASTE_END {
+            parser.feed(&[byte], &mut out);
+            if parser.waiting() && !parser.wait_for_paste(&[byte]) {
+                parser.settle(&mut out);
+            }
+        }
+        parser.feed(b"z", &mut out);
+        assert_eq!(
+            out,
+            [Input::Paste("one\ntwo".into()), pressed(Code::Char('z'), 0)]
+        );
+    }
+
+    #[test]
+    fn a_cut_marker_never_waits_forever_for_the_terminal() {
+        let (mut parser, mut out) = (Parser::default(), Vec::new());
+        parser.feed(b"\x1b[", &mut out);
+        assert!(parser.wait_for_paste(b"\x1b["));
+        parser.settle(&mut out);
+        assert!(!parser.waiting());
+        assert!(out.is_empty());
+        parser.feed(b"2", &mut out);
+        parser.settle(&mut out);
+        assert_eq!(out, [pressed(Code::Char('2'), 0)]);
+        assert!(!parser.waiting());
     }
 
     #[test]

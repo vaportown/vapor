@@ -10,21 +10,24 @@ use super::actions::{self, Started};
 use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
-use crate::state::DaemonState;
+use crate::state::rex_panes::NAMED;
+use crate::state::{DaemonState, TitleFrom, base_title};
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
     Chapter, Client, Family, Group, HomeReply, LoginState, ModelRow, Need, NeedKind, Place,
-    Refusal, Room, SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
+    Refusal, Role, Room, SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
 };
 use vapor_proto::missions::mission_of;
-use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskRecord, TaskState};
+use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::model_cache;
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
@@ -37,29 +40,38 @@ const WAITS: SessionState = SessionState::WaitingForUsage { until: None };
 /// How long a folder's branch counts as known while no session reports anything there.
 const BRANCH_HOLDS: Duration = Duration::from_secs(60);
 
-/// The open sessions and every chapter they have. `needs` holds what waits for the person.
-pub(crate) fn read(
-    state: &DaemonState,
-    needs: &[Need],
-) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
-    let (groups, mut sessions, chapters) = open(state, rex_link::layout(state).as_deref());
-    wait_for_answers(needs, &mut sessions);
-    (groups, sessions, chapters)
+/// Rex's groups, the open sessions, every chapter they have, and [`Home::closed`].
+///
+/// [`Home::closed`]: vapor_proto::home::Home::closed
+type Open = (Vec<Group>, Vec<Session>, Vec<Chapter>, u64);
+
+/// `needs` holds what waits for the person.
+pub(crate) fn read(state: &DaemonState, needs: &[Need]) -> Open {
+    let mut open = open(state, rex_link::layout(state).as_deref());
+    wait_for_answers(needs, &mut open.1);
+    open
 }
 
-fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Session>, Vec<Chapter>) {
+fn open(state: &DaemonState, layout: Option<&Layout>) -> Open {
     let panes = Panes::of(layout);
+    let kept = state.home_kept();
+    let mut closed = kept.rewritten.load(Ordering::SeqCst);
     let (mut sessions, sources): (Vec<_>, Vec<_>) = state
         .with_tasks(|tasks| {
-            tasks
-                .records()
-                .filter(|task| is_here(state, task) && state_of(task) != SessionState::Closed)
-                .map(|task| (session(task, &panes), Source::of(task)))
+            let here = tasks.records().filter(|task| is_here(state, task));
+            // One pass, so that a session which ends now is either in the list or in the number.
+            let open = here.filter(|task| {
+                let ended = state_of(task) == SessionState::Closed;
+                if ended {
+                    closed = closed.wrapping_add(kept.number(task, &panes));
+                }
+                !ended
+            });
+            open.map(|task| (session(task, &panes), Source::of(task)))
                 .unzip()
         })
         .unwrap_or_default();
 
-    let kept = state.home_kept();
     let stories = kept.stories(state, &sources);
     let mut chapters = Vec::new();
     for (session, story) in sessions.iter_mut().zip(&stories) {
@@ -71,8 +83,7 @@ fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Sessio
     if sessions.iter().any(|session| session.state == WAITS) {
         say_until(&super::models::read(state), &mut sessions);
     }
-    let groups = groups(layout, &sessions);
-    (groups, sessions, chapters)
+    (groups(layout, &sessions), sessions, chapters, closed)
 }
 
 /// Closed sessions that can be reopened: the best matches for these words, or the newest ones
@@ -85,14 +96,32 @@ pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
         .map_err(|_| No::new(Refusal::Failed, "Vapor couldn't read the closed sessions."))
 }
 
-/// The best open and closed sessions for these words. It reads the database.
+#[cfg(test)]
 pub(crate) fn search(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
-    let (mut sessions, chapters) = matching(state, words, true);
+    search_project(state, words, "")
+}
+
+/// The best open and closed sessions in the requested folder, or all folders if empty.
+pub(crate) fn search_project(
+    state: &DaemonState,
+    words: &str,
+    project: &str,
+) -> (Vec<Session>, Vec<Chapter>) {
+    let (mut sessions, chapters) = matching_in(state, words, true, project);
     wait_for_answers(&super::needs::read(state), &mut sessions);
     (sessions, chapters)
 }
 
 fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, Vec<Chapter>) {
+    matching_in(state, words, open_too, "")
+}
+
+fn matching_in(
+    state: &DaemonState,
+    words: &str,
+    open_too: bool,
+    project: &str,
+) -> (Vec<Session>, Vec<Chapter>) {
     let query = Query::new(words);
     let layout = rex_link::layout(state);
     let panes = Panes::of(layout.as_deref());
@@ -101,9 +130,12 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
             let (session, source) = (session(task, &panes), Source::of(task));
-            // Without its conversation it can't be reopened, and a mission lists its closed
-            // sessions itself.
-            let lost = source.conversation.is_none() || session.mission.is_some();
+            let lost = match session.role {
+                // A mission lists its workers itself. Its chat can always be reopened, because
+                // a mission without one gets a new one.
+                Some(role) => role == Role::Worker,
+                None => source.conversation.is_none(),
+            };
             if !(is_closed(&session) && lost) {
                 rows.push((session, source));
             }
@@ -117,7 +149,10 @@ fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, 
         Some(id) => seen.insert(id.clone()),
         None => true,
     });
-    rows.retain(|(session, _)| open_too || is_closed(session));
+    rows.retain(|(session, _)| {
+        (open_too || is_closed(session))
+            && (project.is_empty() || Path::new(&session.folder).ends_with(project))
+    });
 
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.
@@ -159,43 +194,173 @@ pub(crate) fn title(state: &DaemonState, task: &TaskRecord) -> String {
     Panes::of(rex_link::layout(state).as_deref()).title(task)
 }
 
-/// A summary of this session was written. Its first chapter gives the session a better title
-/// than its prompt did.
 pub(crate) async fn summarized(state: &DaemonState, id: &str) {
-    super::touch(state);
-    let (reader, id) = (state.clone(), id.to_owned());
+    let _guard = state.home_kept().titles.lock().await;
+    let ended = |task: TaskRecord| state_of(&task) == SessionState::Closed;
+    if state.get_task(id).is_some_and(ended) {
+        rewritten(state);
+    } else {
+        super::touch(state);
+    }
+    let (reader, record) = (state.clone(), id.to_owned());
     let titles = crate::blocking::run(move || {
         let layout = rex_link::layout(&reader);
-        let (old, new) = better_title(&reader, layout.as_deref(), &id)?;
-        Some((id, old, new))
+        chapter_title(&reader, layout.as_deref(), &record)
     });
-    if let Ok(Some((id, old, new))) = titles.await {
-        state.retitle(&id, &old, new).await;
+    if let Ok(Some((source, old, new))) = titles.await {
+        let from = TitleFrom::Chapter(&source);
+        state.retitle_from(id, &old, new, Some(from)).await;
     }
 }
 
-/// The title a session has, and the one that its first chapter gives it. The title follows the
-/// first chapter until a second one starts. Then it stays, so that people can find it again.
+/// How long a client may take to write down the request that it works on.
+const WRITTEN: Duration = Duration::from_secs(2);
+
+/// Whether a session that a person started is still called like its folder.
+fn is_unnamed(task: &TaskRecord) -> bool {
+    task.origin == TaskOrigin::Terminal
+        && task.title == base_title(task)
+        && !task.facets.contains_key(NAMED)
+        && mission_of(task).is_none()
+}
+
+/// The start of the first request names such a session until it has a chapter. Its client's
+/// record is read when the session begins to work, to wait, or to rest.
+pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
+    let Some(source) = conversation(task).filter(|_| is_unnamed(task)) else {
+        return;
+    };
+    let now = (state_of(task), source);
+    let mut looked = lock(&state.home_kept().looked);
+    if looked.insert(task.id.clone(), now.clone()) == Some(now) {
+        return;
+    }
+    drop(looked);
+    let (state, id) = (state.clone(), task.id.clone());
+    crate::spawn_background(async move {
+        for wait in [Duration::ZERO, WRITTEN] {
+            tokio::time::sleep(wait).await;
+            let _guard = state.home_kept().titles.lock().await;
+            let (reader, record) = (state.clone(), id.clone());
+            let read = crate::blocking::run(move || first_request(&reader, &record)).await;
+            if let Ok(Some((source, old, new))) = read {
+                let from = TitleFrom::Request(&source);
+                state.retitle_from(&id, &old, new, Some(from)).await;
+                return;
+            }
+        }
+    });
+}
+
+fn first_request(state: &DaemonState, id: &str) -> Option<(String, String, String)> {
+    let task = state.get_task(id).filter(is_unnamed)?;
+    let layout = rex_link::layout(state);
+    if Panes::of(layout.as_deref()).named(&task).is_some() {
+        return None;
+    }
+    let source = conversation(&task)?;
+    // What the person made Vapor forget doesn't come back as a title.
+    let path = history::path(&state.database_path()?);
+    if path.exists() {
+        let index = SearchIndex::open_history(&path, false).ok()?;
+        let forgotten = index.history_session_has_exclusions(&state.host_id().0, &source);
+        if forgotten != Ok(false) {
+            return None;
+        }
+    }
+    let words = super::recent::first_request(state, id)?;
+    let words = history::scrub(&words);
+    // `@` names a file here, and not a project.
+    let title = title_from_intent(words.trim_start().trim_start_matches('@'))?;
+    (title != task.title).then_some((source, task.title, title))
+}
+
+/// Restore the records first. If a write fails or the daemon stops between databases,
+/// the history is still there and the person can repeat the request.
+pub(crate) async fn withdraw(
+    state: &DaemonState,
+    session: String,
+    exchange: Option<String>,
+) -> Result<usize, String> {
+    let path = state.database_path().ok_or("Missing history path")?;
+    let guard = state.home_kept().titles.clone().lock_owned().await;
+    state
+        .restore_titles(&session)
+        .await
+        .map_err(|e| e.to_string())?;
+    let state = state.clone();
+    crate::blocking::run(move || {
+        // The write can outlive the request.
+        let _guard = guard;
+        let index = SearchIndex::open_history(&history::path(&path), true)?;
+        let host = &state.host_id().0;
+        let removed = match exchange {
+            Some(id) => {
+                index.history_withhold(host, &session, &id)?;
+                0
+            }
+            None => index.history_forget(host, &session)?,
+        };
+        // A later read error must not bring the cached chapter back.
+        lock(&state.home_kept().shelf).lanes.remove(&session);
+        rewritten(&state);
+        Ok(removed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The feed carries closed sessions only as a number. A screen that shows one of them asks
+/// again when the number changes.
+fn rewritten(state: &DaemonState) {
+    state.home_kept().rewritten.fetch_add(1, Ordering::SeqCst);
+    super::touch(state);
+}
+
+#[cfg(test)]
 fn better_title(
     state: &DaemonState,
     layout: Option<&Layout>,
     id: &str,
 ) -> Option<(String, String)> {
-    let task = state.get_task(id)?;
+    chapter_title(state, layout, id).map(|(_, old, new)| (old, new))
+}
+
+/// The title follows the first written chapter until a second one starts. Keep the
+/// conversation that supplied it, even if the session has already moved on.
+fn chapter_title(
+    state: &DaemonState,
+    layout: Option<&Layout>,
+    id: &str,
+) -> Option<(String, String, String)> {
+    let task = state.get_task(id).filter(|task| is_here(state, task))?;
     // A mission names its own sessions, and a person may name a pane in Rex.
-    if mission_of(&task).is_some() || Panes::of(layout).named(&task).is_some() {
+    let named = task.facets.contains_key(NAMED) || Panes::of(layout).named(&task).is_some();
+    if named || mission_of(&task).is_some() {
         return None;
     }
-    let source = Source::of(&task);
-    let story = state.home_kept().stories(state, [&source]).pop()?;
-    let mut titles = story
-        .chapters()
-        .into_iter()
-        .map(|chapter| &chapter.title)
-        .filter(|title| is_written(title));
-    let first = titles.next()?;
-    let better = titles.next().is_none() && *first != task.title;
-    better.then(|| (task.title, first.clone()))
+    let kept = state.home_kept();
+    let talks = Source::of(&task).talks(state, &mut lock(&kept.past));
+    let mut shelf = lock(&kept.shelf);
+    shelf.check(state);
+    shelf.index.as_ref()?;
+    let mut first = None;
+    for source in talks {
+        let lane = shelf.lane(&state.host_id().0, &source);
+        if shelf.lanes.get(&source)?.checked != shelf.revision {
+            return None;
+        }
+        for chapter in &lane.chapters {
+            if is_written(&chapter.title) {
+                if first.is_some() {
+                    return None;
+                }
+                first = Some((source.clone(), chapter.title.clone()));
+            }
+        }
+    }
+    let (source, new) = first?;
+    (new != task.title).then_some((source, task.title, new))
 }
 
 /// Remembers when a session began to work, to wait, or to rest. It may have changed its
@@ -255,11 +420,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// What the feed would otherwise work out again after every change.
 #[derive(Default)]
 pub(crate) struct Kept {
+    /// A title read just before a withdrawal must not land after it. Only what changes a title
+    /// here and a withdrawal take this lock, never the model call or the feed.
+    titles: Arc<tokio::sync::Mutex<()>>,
     since: Mutex<HashMap<String, (SessionState, Secs)>>,
+    /// What each session did, and in which conversation, when its first request was looked for.
+    looked: Mutex<HashMap<String, (SessionState, String)>>,
     /// The conversations that each session has had, oldest first.
     past: Mutex<HashMap<String, Vec<String>>>,
     shelf: Mutex<Shelf>,
     checkouts: Mutex<HashMap<String, Checkout>>,
+    /// How often something written about a closed session changed.
+    rewritten: AtomicU64,
+    /// Every daemon counts from another number, so a screen that was away asks again.
+    numbers: RandomState,
 }
 
 /// What is known about the branch of a folder.
@@ -283,6 +457,13 @@ impl Kept {
                 at
             }
         }
+    }
+
+    /// What a closed session adds to the number, whichever place it has among them.
+    fn number(&self, task: &TaskRecord, panes: &Panes) -> u64 {
+        let title = panes.named(task).unwrap_or(&task.title);
+        self.numbers
+            .hash_one((&task.id, title, task.updated_at_secs))
     }
 
     /// What was written about each of these sessions.
@@ -545,15 +726,10 @@ impl<'a> Panes<'a> {
             return Place::Elsewhere;
         };
         match self.pane(task) {
-            Some(pane) => match &pane.tab {
-                Some(tab) => Place::Rex {
-                    group: pane.group.clone(),
-                    tab: tab.clone(),
-                    order: pane.order,
-                },
-                None => Place::Detached {
-                    group: pane.group.clone(),
-                },
+            Some(pane) => Place::Rex {
+                group: pane.group.clone(),
+                tab: pane.tab.clone(),
+                order: pane.order,
             },
             None if self.0.is_none() => Place::Rex {
                 group: SOMEWHERE.into(),
@@ -571,7 +747,7 @@ fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
     let used: HashSet<_> = sessions
         .iter()
         .filter_map(|session| match &session.place {
-            Place::Rex { group, .. } | Place::Detached { group } => Some(group.as_str()),
+            Place::Rex { group, .. } => Some(group.as_str()),
             Place::Elsewhere | Place::Nowhere => None,
         })
         .collect();
@@ -602,6 +778,13 @@ fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
             session.updated = session.updated.max(need.since);
         }
     }
+}
+
+/// Whether a session waits until a login has room.
+pub(crate) fn any_waits(state: &DaemonState) -> bool {
+    let waits = |task: &TaskRecord| is_here(state, task) && state_of(task) == WAITS;
+    let found = state.with_tasks(|tasks| tasks.records().any(waits));
+    found.unwrap_or(false)
 }
 
 /// The table may hold records of another machine.
@@ -646,18 +829,29 @@ fn started(task: &TaskRecord) -> Option<Started> {
 }
 
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
+    use vapor_proto::dispatch::Launched;
     let (client, started) = (client(task), started(task));
+    let launch = task
+        .facets
+        .get(Launched::FACET)
+        .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
+        .filter(|ran| ran.client == client);
     let state = state_of(task);
     let (mission, role) = mission_of(task).unzip();
     Session {
         id: task.id.clone(),
         title: panes.title(task),
         client,
-        family: match &started {
-            Some(started) => Some(started.family),
-            None => family(task.model.as_deref().unwrap_or_default(), client),
+        family: launch
+            .as_ref()
+            .and_then(|ran| family(&ran.model, client))
+            .or_else(|| started.as_ref().map(|s| s.family))
+            .or_else(|| family(task.model.as_deref().unwrap_or_default(), client)),
+        effort: match &launch {
+            Some(ran) => ran.effort,
+            None => started.and_then(|started| started.effort),
         },
-        effort: started.and_then(|started| started.effort),
+        launch,
         folder: task.cwd.clone(),
         state,
         place: match state {
@@ -666,11 +860,32 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         },
         started: task.created_at_secs,
         updated: task.updated_at_secs,
-        summary: task.headline.clone(),
+        summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
         login: task.account_id.as_ref().map(|login| login.0.clone()),
         branch: None,
+    }
+}
+
+/// What the wrapper reports about a session, unless the mark before its title and its login say
+/// so already. Then there is room for more of a long title.
+fn said(task: &TaskRecord) -> &str {
+    use vapor_proto::LiveActivity::*;
+    let marks = [
+        Working,
+        Thinking,
+        ReadingFiles,
+        EditingFiles,
+        RunningCommands,
+        Searching,
+        CallingTools,
+    ];
+    match &*task.headline {
+        "Ready" => "",
+        said if said.starts_with("Running on ") => "",
+        said if marks.iter().any(|mark| mark.label() == said) => "",
+        said => said,
     }
 }
 

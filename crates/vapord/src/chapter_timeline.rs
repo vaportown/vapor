@@ -46,13 +46,14 @@ async fn sources(
         wrapper.clone(),
         selected.1.clone(),
     );
-    let list =
+    let mut list =
         crate::blocking::run(move || db.earlier_chapter_sources(&host, &task, &wrapper, &sid))
             .await
             .map_err(|_| "host_unavailable")?
             .map_err(|_| "host_unavailable")?;
-    if list.len() > MAX_EARLIER_SOURCES || query.earlier.as_ref().is_some_and(|s| !list.contains(s))
-    {
+    // Search uses the full history. A timeline and its expansions share only the newest sources.
+    list.drain(..list.len().saturating_sub(MAX_EARLIER_SOURCES));
+    if query.earlier.as_ref().is_some_and(|s| !list.contains(s)) {
         return Err(CHANGED);
     }
     Ok(list)
@@ -141,7 +142,8 @@ async fn collect(
     list: &[String],
     active: &BatchReceipt,
 ) -> Result<Vec<Earlier>, &'static str> {
-    let reads = stream::iter(list.iter().cloned())
+    // Give newer chapters first claim on the byte and chapter limits.
+    let reads = stream::iter(list.iter().rev().cloned())
         .map(|sid| {
             let path = dir.clone();
             async move {
@@ -211,12 +213,69 @@ async fn collect(
     {
         return Err(CHANGED);
     }
+    pages.reverse();
     Ok(pages)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn twenty_conversations_keep_the_newest_sources_on_the_timeline() {
+        use serde_json::json;
+        use vapor_proto::HostId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("fixture".into()))
+            .with_home_dir(dir.path().to_owned());
+        let db = state.vapor_store().unwrap();
+        let host = &state.host_id().0;
+        let mut ids = Vec::new();
+        for n in 1..=20 {
+            let login = format!("claude:{n}");
+            let native = format!("{n:08}-1111-1111-1111-111111111111");
+            let task = serde_json::from_value(json!({
+                "id":"task", "host_id":host, "session_id":"wrapper", "pid":41,
+                "provider":"claude", "account_id":login, "title":"Review", "prompt":"",
+                "cwd":"", "project":"books", "rex_session":"", "state":"working",
+                "headline":"", "created_at_secs":1, "updated_at_secs":2,
+                "facets":{vapor_proto::NATIVE_SESSION_FACET:{
+                    "provider":"claude", "id":native, "account_id":login
+                }}
+            }))
+            .unwrap();
+            db.upsert_task(&task).unwrap();
+            let sid = crate::trail::trail_session_id("claude", &native).unwrap();
+            db.remember_chapter_source(host, &task, "same-process", &sid)
+                .unwrap();
+            ids.push(sid);
+        }
+
+        let mut query = ChapterQuery {
+            host_id: host.clone(),
+            task_id: "task".into(),
+            session_id: Some("wrapper".into()),
+            timeline: ids.pop(),
+            earlier: None,
+            expand: None,
+            completion_only: false,
+        };
+        let selected = binding(&state, &query).await.unwrap().unwrap();
+        let recent = &ids[ids.len() - MAX_EARLIER_SOURCES..];
+        assert_eq!(sources(&state, &query, &selected).await.unwrap(), recent);
+        query.expand = Some(1);
+        query.earlier = recent.first().cloned();
+        assert_eq!(sources(&state, &query, &selected).await.unwrap(), recent);
+        query.earlier = ids.first().cloned();
+        assert_eq!(sources(&state, &query, &selected).await, Err(CHANGED));
+        assert_eq!(
+            db.earlier_chapter_sources(host, "task", "wrapper", &selected.1)
+                .unwrap(),
+            ids
+        );
+    }
 
     #[tokio::test]
     async fn slow_prior_reads_do_not_hold_the_active_chapter_or_retarget_an_expansion() {

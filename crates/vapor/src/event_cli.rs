@@ -152,7 +152,8 @@ fn meta_refusal(status: u16, meta: Option<&Meta>) -> Option<String> {
             "The running daemon does not list the events feature. {RESTART}"
         )),
         (403, _) => Some(
-            "The daemon refused the request. The event log is readable only on its own host, not through Cloud Relay.".into(),
+            "The daemon refused the request. It answers only at its own address on this computer."
+                .into(),
         ),
         (status, _) => Some(format!("The daemon answered {status} for /v2/meta.")),
     }
@@ -419,7 +420,7 @@ mod tests {
                 .unwrap()
                 .contains("events feature")
         );
-        assert!(meta_refusal(403, None).unwrap().contains("Cloud Relay"));
+        assert!(meta_refusal(403, None).unwrap().contains("its own address"));
     }
 
     // A reader whose daemon made its database again starts over: its position in

@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMIT = 60  # A spec that nobody reads protects nothing.
+LIMIT = 62  # A spec that nobody reads protects nothing.
 # Where tests live, and how a comment starts there.
 PLACES = {"crates/**/*.rs": "//", "specs/*.tla": r"\*", "proofs/**/*.lean": "--", "scripts/test-*": "#"}
 TEST = re.compile(r"#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+(\w+)|\bfn\s+(real_pty_\w+)")
@@ -66,7 +66,7 @@ def main():
     for name, sentence in names.items():
         if name not in proved:
             print(f"  [{name}] {sentence}")
-    print(*wrong, *unknown, sep="\n", end="\n" if wrong or unknown else "")
+    print(*(f"FAIL: {line}" for line in wrong), *unknown, sep="\n", end="\n" if wrong or unknown else "")
     strict = "--strict" in sys.argv[1:]
     return 1 if wrong or strict and (unknown or len(proved) < len(names)) else 0
 

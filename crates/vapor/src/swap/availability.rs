@@ -184,7 +184,8 @@ impl Watch {
             // a recovery. Keep the last successful snapshot until the next one.
             return result.is_ok_and(|sample| {
                 self.same_client = sample.same_client;
-                self.update(eligible(runner, current, self.images, &sample))
+                let own = runner.own_login_returned(current, &sample.accounts, sample.at);
+                self.update(eligible(runner, current, self.images, &sample)) || own
             });
         }
         if now >= self.next {
@@ -430,7 +431,6 @@ mod tests {
         ] {
             assert!(!launch.schedule(&mut park, &misses(&ineligible)));
             assert_eq!(park.rewalk_at, normal);
-            assert!(!launch.take());
         }
         let transient = misses(&[Limited, StartupFailed]);
         let now = Instant::now();
@@ -438,8 +438,6 @@ mod tests {
         assert!(park.rewalk_at >= now + Duration::from_secs(3));
         assert!(park.rewalk_at < normal);
         assert!(!launch.schedule(&mut park, &transient));
-        assert!(launch.take());
-        assert!(!launch.take());
         park.rewalk_at = normal;
         assert!(!launch.schedule(&mut park, &transient));
         assert_eq!(park.rewalk_at, normal);

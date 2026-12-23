@@ -3,6 +3,7 @@
 
 //! Takes the terminal for the screen, and puts it back as it was, also after a crash.
 
+use crate::paint::END_FRAME;
 use crate::pictures;
 use crate::run::{Event, Host};
 use std::io::{self, Read, Write};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use vapor_os::private_file;
 use vapor_os::process::raise_priority;
-use vapor_os::terminal::{Ear, Heard, Size, Stop, Terminal};
+use vapor_os::terminal::{Deaf, Ear, Heard, Size, Stop, Terminal};
 
 /// A second screen, no wrapping, clicks and the wheel, a word when the person goes to another
 /// window, pasted text in brackets, a word when the terminal turns light or dark, keys that
@@ -61,11 +62,11 @@ impl Shared {
     /// Does nothing the second time. Errors have no one left to tell.
     fn leave(&self) {
         if self.up.swap(false, SeqCst) {
-            if self.pictures.load(SeqCst) {
-                let _ = self.terminal.write(pictures::CLEAR.as_bytes());
-            }
-            let _ = self.terminal.write(LEAVE.as_bytes());
             let _ = self.terminal.restore();
+            if self.pictures.load(SeqCst) {
+                let _ = self.terminal.write_cleanup(pictures::CLEAR.as_bytes());
+            }
+            let _ = self.terminal.write_cleanup(LEAVE.as_bytes());
         }
     }
 
@@ -111,8 +112,16 @@ impl Tty {
             listener: None,
             into: None,
         };
-        tty.shared.enter()?;
+        if let Err(error) = tty.shared.enter()
+            && tty.signal().is_none()
+        {
+            return Err(error);
+        }
         Ok(tty)
+    }
+
+    pub(crate) fn signal(&self) -> Option<i32> {
+        self.shared.terminal.signal()
     }
 
     fn start(&mut self) {
@@ -124,7 +133,7 @@ impl Tty {
             let mut buffer = vec![0; 64 * 1024];
             loop {
                 let event = match ear.wait(&mut buffer) {
-                    Heard::Bytes(n) => Event::Bytes(buffer[..n].to_vec()),
+                    Heard::Bytes(n) => Event::bytes(&buffer[..n]),
                     Heard::Resized => Event::Resized,
                     Heard::End(signal) => Event::End(Some(signal)),
                     Heard::HungUp => Event::End(None),
@@ -160,19 +169,25 @@ impl Host for Tty {
         if bytes.windows(3).any(|w| w == b"\x1b_G") {
             self.shared.pictures.store(true, SeqCst);
         }
-        self.shared.terminal.write(bytes)
+        let terminal = &self.shared.terminal;
+        let result = terminal.write(bytes);
+        if result.is_err() && bytes.ends_with(END_FRAME.as_bytes()) {
+            // Release synchronized output before any other cleanup reaches the terminal.
+            let _ = terminal.write_cleanup(END_FRAME.as_bytes());
+        }
+        result
     }
 
     fn edit(&mut self, text: &str) -> Result<String, String> {
         self.pause();
-        self.shared.leave();
-        let edited = edit(text);
-        if let Some(ear) = &mut self.ear {
-            ear.forget_interrupt();
-        }
-        let entered = self.shared.enter();
+        // The terminal can send signals from leave until raw mode is back.
+        let edited = Deaf::new().and_then(|_deaf| {
+            self.shared.leave();
+            let edited = edit(text);
+            self.shared.enter()?;
+            edited
+        });
         self.start();
-        entered.map_err(|e| e.to_string())?;
         edited.map_err(|e| e.to_string())
     }
 }
@@ -210,25 +225,25 @@ fn edit(text: &str) -> io::Result<String> {
         .into_iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
         .ok_or_else(|| io::Error::other("Set VISUAL or EDITOR to edit the prompt."))?;
-    // Some editors save copies beside the file, so each edit has a private folder that goes
-    // away with everything in it.
+    // Some editors save copies beside the file, so each edit has a private folder.
     let folder = tempfile::Builder::new()
         .prefix("vapor-edit-")
         .permissions(private_file::directory_permissions()?)
         .tempdir()?;
-    edit_in(folder.path(), &editor, text)
+    edit_in(folder, &editor, text)
 }
 
-fn edit_in(folder: &Path, editor: &str, text: &str) -> io::Result<String> {
+fn edit_in(folder: tempfile::TempDir, editor: &str, text: &str) -> io::Result<String> {
     let words = shell_words::split(editor).map_err(io::Error::other)?;
     let Some((program, args)) = words.split_first() else {
         return Err(io::Error::other("The editor's command is empty."));
     };
-    let path = folder.join("prompt.md");
+    let path = folder.path().join("prompt.md");
     private_file::open(&path, private_file::Create::New)?.write_all(text.as_bytes())?;
-    let status = Command::new(program)
-        .args(args)
-        .arg(&path)
+    let mut command = Command::new(program);
+    command.args(args).arg(&path);
+    Deaf::lend_to(&mut command);
+    let status = command
         .status()
         .map_err(|e| io::Error::other(format!("Vapor couldn't start {program}: {e}")))?;
     if !status.success() {
@@ -236,20 +251,157 @@ fn edit_in(folder: &Path, editor: &str, text: &str) -> io::Result<String> {
             "The editor reported an error, so the prompt is as it was.",
         ));
     }
-    let mut edited = String::new();
-    std::fs::File::open(&path)?
-        .take(LONGEST)
-        .read_to_string(&mut edited)?;
-    // Editors end a file with a new line that nobody typed.
-    if edited.ends_with('\n') && !text.ends_with('\n') {
-        edited.pop();
+    read_edit(&path).map_err(|error| {
+        if !path.is_file() {
+            return error;
+        }
+        let _ = folder.keep();
+        io::Error::new(error.kind(), format!("{error} Open\n{}", path.display()))
+    })
+}
+
+fn read_edit(path: &Path) -> io::Result<String> {
+    // Check bytes first. The limit can fall in the middle of a letter.
+    let mut bytes = Vec::new();
+    private_file::open_regular(path)?
+        .take(LONGEST + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LONGEST {
+        return Err(io::Error::other("The prompt exceeds 1 MiB."));
     }
-    Ok(edited)
+    let text = String::from_utf8(bytes).map_err(|_| io::Error::other("The edit isn't UTF-8."))?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err(io::Error::other(
+            "The prompt can't show a control character.",
+        ));
+    }
+    // The prompt removes the editor's final newline.
+    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::{self, Screen};
+    use crate::view::Which;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_halfway_through_a_frame_ends_it_before_clearing_pictures() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const CHILD: &str = "VAPOR_TEST_HALF_FRAME";
+        const HALF: &str = "\x1b[?2026hhalf";
+        if std::env::var_os(CHILD).is_some() {
+            let mut tty = Tty::open().unwrap();
+            let (into, events) = channel();
+            tty.listen(into);
+            tty.write(pictures::ASK.as_bytes()).unwrap();
+            tty.write(HALF.as_bytes()).unwrap();
+            // Wait for the signal between writes so the cut is always in the same place.
+            let signal = Command::new("kill")
+                .args(["-TERM", &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(signal.success());
+            while !matches!(
+                events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Event::End(Some(_))
+            ) {}
+            assert!(tty.write(b"missing\x1b[?2026l").is_err());
+            return;
+        }
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+        command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);
+        command.env(CHILD, "1");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let mut seen = Vec::new();
+        let mut buffer = [0; 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            seen.extend_from_slice(&buffer[..n]);
+        }
+        assert!(child.wait().unwrap().success());
+        let seen = String::from_utf8_lossy(&seen);
+        let (_, after) = seen.split_once(HALF).unwrap();
+        assert!(
+            after.starts_with(&format!("\x1b[?2026l{}{LEAVE}", pictures::CLEAR)),
+            "{after:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_restores_the_terminal_even_when_nobody_reads_the_frame() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const CHILD: &str = "VAPOR_TEST_BLOCKED_FRAME";
+        if let Some(progress) = std::env::var_os(CHILD) {
+            // The terminal itself can't report which call got stuck.
+            let mut progress = std::fs::File::create_new(progress).unwrap();
+            let mut tty = Tty::open().unwrap();
+            let (into, _events) = channel();
+            tty.listen(into);
+            writeln!(progress, "writing the frame").unwrap();
+            let frame = format!("\x1b[?2026h{}{END_FRAME}", "#".repeat(1024 * 1024));
+            let cancelled = tty.write(frame.as_bytes()).is_err() && tty.signal().is_some();
+            writeln!(progress, "dropping the terminal").unwrap();
+            drop(tty);
+            // The test harness would itself print into the full terminal.
+            writeln!(progress, "exiting the process").unwrap();
+            std::process::exit(if cancelled { 42 } else { 1 });
+        }
+
+        let folder = tempfile::tempdir().unwrap();
+        let progress = folder.path().join("progress");
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let modes = || pair.master.get_termios().unwrap();
+        let before = modes();
+        let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+        command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);
+        command.env(CHILD, &progress);
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        let pid = child.process_id().unwrap().to_string();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (started, frame) = channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buffer) {
+                if buffer[..n].contains(&b'#') {
+                    let _ = started.send(());
+                    break;
+                }
+            }
+        });
+        if frame.recv_timeout(Duration::from_secs(30)).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the frame never started");
+        }
+        assert_ne!(modes(), before);
+        let (done, ended) = channel();
+        thread::spawn(move || drop(done.send(child.wait())));
+        let signal = |name: &str| Command::new("kill").args([name, &pid]).status().unwrap();
+        assert!(signal("-TERM").success());
+        let Ok(status) = ended.recv_timeout(Duration::from_secs(2)) else {
+            let progress = std::fs::read_to_string(progress).unwrap_or_default();
+            signal("-KILL");
+            let stage = progress.lines().last().unwrap_or("starting");
+            panic!("the screen waited for a reader after SIGTERM while {stage}");
+        };
+        assert_eq!(status.unwrap().exit_code(), 42);
+        assert_eq!(modes(), before);
+    }
 
     #[test]
     fn leaving_undoes_every_mode_that_entering_set() {
@@ -271,18 +423,76 @@ mod tests {
         assert_eq!(ENTER.contains("\x1b[>1u"), LEAVE.contains("\x1b[<u"));
     }
 
+    fn rejected_edit(root: &Path, saved: &[u8]) -> (std::path::PathBuf, String) {
+        let folder = tempfile::tempdir_in(root).unwrap();
+        let path = folder.path().join("prompt.md");
+        std::fs::write(folder.path().join("prompt.md.new"), saved).unwrap();
+        let editor = r#"sh -c 'mv "$1.new" "$1"' editor"#;
+        let error = edit_in(folder, editor, "draft").unwrap_err().to_string();
+        assert!(error.contains(path.to_str().unwrap()));
+        assert!(std::fs::read(&path).unwrap() == saved);
+        (path, error)
+    }
+
+    #[test]
+    fn an_oversized_edit_keeps_the_draft_and_shows_where_to_find_every_byte() {
+        use crate::keys::Input;
+        use crate::paint::Canvas;
+        use crate::theme::Theme;
+
+        let root = tempfile::tempdir().unwrap();
+        let (path, error) = rejected_edit(root.path(), &vec![b'x'; (1 << 20) + 1]);
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.input(Input::Paste("draft".into()), 0);
+        screen.edited(Which::Prompt, Err(error));
+        assert_eq!(screen.save(None).parts["prompt"]["field"]["text"], "draft");
+        for cols in [40, 60, 80] {
+            screen.resize(cols, 24);
+            let canvas = Canvas::new(screen.frame(), 24, &Theme::default());
+            let shown: String = canvas.grid.text().lines().map(str::trim).collect();
+            assert!(shown.contains("1 MiB"));
+            assert!(shown.contains(path.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_editor_limit_counts_bytes_before_decoding_text() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir_in(root.path()).unwrap();
+        let path = folder.path().to_owned();
+        let mut text = "x".repeat(1 << 20);
+        assert!(edit_in(folder, "true", &text).unwrap() == text);
+        assert!(!path.exists());
+
+        text.pop();
+        text.push('鍵');
+        let (_, error) = rejected_edit(root.path(), text.as_bytes());
+        assert!(error.contains("1 MiB"));
+    }
+
+    #[test]
+    fn unreadable_edits_stay_in_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        for saved in [b"x\xffy", b"x\0y"] {
+            rejected_edit(root.path(), saved);
+        }
+    }
+
     #[test]
     fn an_editor_may_replace_the_file() {
         let folder = tempfile::tempdir().unwrap();
         let editor = r#"sh -c '
             set -eu
             test "$(cat "$1")" = original
-            printf "edited\n" > "$1.new"
+            printf "edited\n\n" > "$1.new"
             mv "$1.new" "$1"
         ' editor"#;
+        let edited = edit_in(folder, editor, "original").unwrap();
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.edited(Which::Prompt, Ok(edited));
         assert_eq!(
-            edit_in(folder.path(), editor, "original").unwrap(),
-            "edited"
+            screen.save(None).parts["prompt"]["field"]["text"],
+            "edited\n"
         );
     }
 
@@ -294,8 +504,10 @@ mod tests {
             ("'open quote", ""),
         ] {
             let folder = tempfile::tempdir().unwrap();
-            let error = edit_in(folder.path(), editor, "original").unwrap_err();
+            let path = folder.path().to_owned();
+            let error = edit_in(folder, editor, "original").unwrap_err();
             assert!(error.to_string().contains(words), "{error}");
+            assert!(!path.exists());
         }
     }
 }

@@ -14,6 +14,8 @@ use std::{env, fs, thread};
 use vapor_proto::AccountRecord;
 use vapor_proto::home::{self as wire, HomeReply, Refusal};
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Like Claude Code on a Mac, this keeps the login of a named folder apart from the login
 /// of its own folder. Each sign-in takes the next account from the file `next`.
 const CLAUDE: &str = r#"#!/bin/sh
@@ -97,6 +99,23 @@ echo "opened $1" >> "$HOME/calls"
 [ ! -f "$HOME/no-browser" ]
 "#;
 
+/// `launchctl` and `systemctl`. The service is the process in `service-pid`, if there is one. A
+/// restart puts the new daemon in the place of an `old` one.
+const SERVICE: &str = r#"#!/bin/sh
+echo "service: $*" >> "$HOME/calls"
+pid=$(cat "$HOME/service-pid" 2> /dev/null)
+case "$*" in
+"print "*)
+    [ -n "$pid" ] || { echo 'Could not find service "town.vapor.vapord"' >&2; exit 113; }
+    printf 'service = {\n\tstate = running\n\tpid = %s\n}\n' "$pid" ;;
+"--user show "*)
+    if [ -n "$pid" ]; then printf 'LoadState=loaded\nActiveState=active\nMainPID=%s\n' "$pid"
+    else printf 'LoadState=not-found\nActiveState=inactive\nMainPID=0\n'; fi ;;
+"kickstart -k "* | "--user restart "*) rm "$HOME/old" ;;
+*) exit 9 ;;
+esac
+"#;
+
 /// A home folder where only the stand-ins are.
 #[derive(Clone)]
 pub(crate) struct Home(pub(crate) PathBuf);
@@ -115,6 +134,8 @@ impl Home {
             ("rex", REX),
             ("open", BROWSER),
             ("xdg-open", BROWSER),
+            ("launchctl", SERVICE),
+            ("systemctl", SERVICE),
         ] {
             vapor_test_support::write_executable(programs.join(name), script, 0o755);
         }
@@ -197,7 +218,8 @@ impl Home {
         }
         let act = format!("POST {}", wire::ACT);
         let (status, reply) = match asked.what.as_str() {
-            "GET /v1/health" => (200, r#"{"status":"ok","version":"0.0.1"}"#.to_owned()),
+            "GET /v1/health" => (200, format!(r#"{{"status":"ok","version":"{VERSION}"}}"#)),
+            "GET /v2/meta" => (200, format!(r#"{{"version":"{VERSION}","runningJobs":0}}"#)),
             "GET /v1/snapshot" => {
                 let pool = self.store().snapshot().unwrap();
                 (200, serde_json::to_string(&pool).unwrap())

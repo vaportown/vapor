@@ -1,9 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! `vapor notification`, `vapor ask`, and `vapor report`: read and act on this
-//! host's notification records, ask the person a question from a session, and
-//! leave a report.
+//! `vapor notification` and `vapor ask`: read and act on this host's notification
+//! records, and ask the person a question from a session.
 //!
 //! The daemon checks every request and answers in JSON; the CLI builds one request,
 //! prints the answer, and leaves the checking to the daemon.
@@ -14,6 +13,7 @@ use crate::shared::{answer, request_id, terminal_safe};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
+use vapor_events::Timestamp;
 
 const HELP: &str = "Read and act on what needs you on this host.
 
@@ -49,22 +49,15 @@ person answered, 3 when the question expired, 4 when it was withdrawn or replace
 when the person dismissed it, and 2 when the wait ran out first. --no-wait prints the
 record at once. --expires-at takes a UTC time like 2030-03-15T12:00:00.000Z and
 persists after the asking session exits.
-While a question with the same --key is open, asking again finds it instead of opening
-a second one. Once it is answered, the same key asks anew. Keys belong to the session
-that asks.
+Repeating an open question with the same --key shares its answer. Changing the
+question replaces it. The earlier caller exits 4 with resolution.reason set to
+superseded. Once answered, the same key asks anew. Keys belong to the asking session.
 
 Use --permission inside a session outside a mission. Quote one action and its
 target. The person can allow or reject it once. The request expires after 300
 seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
 Reject exits 6. Stop on any other result. Vapor never performs the action or
 changes an approval setting.";
-
-const REPORT_HELP: &str = "Leave the person a report or a problem.
-
-  vapor report <title...> [--body <text>] [--problem]
-
-`vapor notification ls` lists it, and it never interrupts. --problem names something
-that went wrong.";
 
 const USE: &str = "Run `vapor notification --help` for the commands.";
 
@@ -291,7 +284,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
         .collect();
     let many = value(&flags, "--many").is_some();
     let expires = value(&flags, "--expires-at")
-        .map(vapor_events::Timestamp::parse)
+        .map(Timestamp::parse)
         .transpose()?;
     let mut body = json!({"request_id": request_id(), "title": question});
     if !options.is_empty() || many || expires.is_some() {
@@ -345,29 +338,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     Ok(Plan::Ask(body, wait))
 }
 
-fn report(args: &[String]) -> Result<Plan, String> {
-    if args.is_empty() || help_asked(args) {
-        return Ok(Plan::Help(REPORT_HELP));
-    }
-    let (words, flags) = split(args, &["--problem"])?;
-    only(&flags, &["--body", "--problem"], "vapor report")?;
-    let title = words.join(" ");
-    if title.trim().is_empty() {
-        return Err("Write the report's title after `vapor report`.".into());
-    }
-    let kind = if value(&flags, "--problem").is_some() {
-        "problem"
-    } else {
-        "report"
-    };
-    let mut body = json!({"request_id": request_id(), "kind": kind, "title": title});
-    if let Some(text) = value(&flags, "--body") {
-        body["body"] = json!(text);
-    }
-    Ok(Plan::Write("/v2/notifications".into(), body))
-}
-
-/// Names the session an ask or a report comes from when the session has no token of
+/// Names the session a question comes from when the session has no token of
 /// its own: the wrapper's session id, which the daemon resolves on this host.
 fn with_session(mut body: Value) -> Value {
     if crate::client::session_token_from_env().is_none()
@@ -389,7 +360,7 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
         return Ok(());
     }
     Err(match status {
-        403 => "Notifications are reachable only on their own host, not through Cloud Relay."
+        403 => "The daemon refused the request. It answers only at its own address on this computer."
             .into(),
         200..=299 | 404 => "The running daemon predates notification records. Install this version of Vapor and run `vapor daemon restart`.".into(),
         status => format!("The daemon answered {status} for /v2/meta."),
@@ -442,21 +413,45 @@ fn answered_elsewhere(path: &str, reply: &[u8]) -> Option<Value> {
 /// the question stays in its database.
 const AWAY: Duration = Duration::from_secs(120);
 
-/// Waits for the answer to record `id`, up to `limit` seconds or until it resolves for
-/// `None`.
+/// Permission requests verify the full record after the wait, even if the poll failed.
 async fn await_answer(client: &VaporClient, id: &str, limit: Option<u64>) -> Result<Value, String> {
+    wait_for_question(client, id, None, limit).await
+}
+
+fn version(record: &Value) -> Result<Timestamp, String> {
+    record["updated"]
+        .as_str()
+        .and_then(|s| Timestamp::parse(s).ok())
+        .ok_or_else(|| "The daemon gave no valid version for this question.".into())
+}
+
+async fn wait_for_question(
+    client: &VaporClient,
+    id: &str,
+    updated: Option<Timestamp>,
+    limit: Option<u64>,
+) -> Result<Value, String> {
     let read = |wait: u64| async move {
         let path = format!("/v2/notifications/{id}/answer?wait={wait}");
         client.v2_get(&path, Duration::from_secs(wait + 10)).await
     };
-    let settled = settle(limit, read).await;
-    settled.map_err(|err| {
-        format!("{err} To read the answer later, run `vapor notification show {id}`.")
-    })
+    settle(id, updated, limit, read)
+        .await
+        .map_err(|err| match updated {
+            Some(at) => format!(
+                "{err} Run `vapor notification show {id}`. Use the answer only if updated is {at}."
+            ),
+            None => err,
+        })
 }
 
 /// Reads until there is an answer, a minute at a time.
-async fn settle<R>(limit: Option<u64>, read: impl Fn(u64) -> R) -> Result<Value, String>
+async fn settle<R>(
+    id: &str,
+    updated: Option<Timestamp>,
+    limit: Option<u64>,
+    mut read: impl FnMut(u64) -> R,
+) -> Result<Value, String>
 where
     R: Future<Output = Result<(u16, Vec<u8>), String>>,
 {
@@ -479,6 +474,23 @@ where
         };
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| format!("The daemon's answer was not JSON: {e}."))?;
+        // A new question under the same key keeps its ID. Its answer belongs
+        // to callers that opened the new version.
+        if let Some(opened) = updated {
+            if value["id"] != id {
+                return Err("The daemon returned a different question.".into());
+            }
+            let current = version(&value)?;
+            if current < opened {
+                return Err("The daemon returned an older version of the question.".into());
+            }
+            if current != opened {
+                return Ok(json!({
+                    "id": id, "updated": opened, "state": "resolved",
+                    "resolution": {"reason": vapor_notify::Reason::Superseded, "at": current}
+                }));
+            }
+        }
         if value["state"] == "resolved" || left.is_some_and(|l| l <= wait) {
             return Ok(value);
         }
@@ -503,11 +515,6 @@ async fn execute(plan: Plan) -> Result<i32, String> {
             Ok(0)
         }
         Plan::Write(path, body) => {
-            let body = if path == "/v2/notifications" {
-                with_session(body)
-            } else {
-                body
-            };
             println!("{}", pretty(&send(&client, &path, &body).await?));
             Ok(0)
         }
@@ -519,7 +526,7 @@ async fn execute(plan: Plan) -> Result<i32, String> {
                 return Ok(0);
             }
             let id = record["id"].as_str().ok_or("The daemon named no record.")?;
-            let settled = await_answer(&client, id, wait).await?;
+            let settled = wait_for_question(&client, id, Some(version(record)?), wait).await?;
             println!("{}", pretty(&settled));
             Ok(ask_exit(&settled))
         }
@@ -558,11 +565,6 @@ pub async fn run_ask(args: &[String]) -> Result<i32, String> {
         return permission::run(&permission::Ask::parse(args)?).await;
     }
     execute(ask(args)?).await
-}
-
-/// Runs `vapor report ...` and returns the exit code.
-pub async fn run_report(args: &[String]) -> Result<i32, String> {
-    execute(report(args)?).await
 }
 
 #[cfg(test)]
@@ -611,22 +613,83 @@ mod tests {
         assert!(ask(&args("Ready? --expires-at 2026-02-31T00:00:00.000Z")).is_err());
     }
 
+    // [queue.answer-once] Two callers used the same key for different questions.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_caller_that_opened_this_question_gets_its_answer() {
+        let id = "ntf_1";
+        let first = Timestamp::from_millis(100);
+        let second = Timestamp::from_millis(101);
+        let answered = json!({
+            "id": id, "updated": second, "state": "resolved",
+            "resolution": {"reason":"answered", "action":"choose", "value":"yes",
+                           "at": Timestamp::from_millis(102)}
+        });
+        let read = |_| std::future::ready(Ok((200, answered.to_string().into_bytes())));
+        let old = settle(id, Some(first), None, read).await.unwrap();
+        assert_eq!(ask_exit(&old), 4);
+        assert_eq!(old["updated"], json!(first));
+        assert_eq!(
+            old["resolution"],
+            json!({"reason":"superseded", "at":second})
+        );
+        let current = settle(id, Some(second), None, read).await.unwrap();
+        assert_eq!(ask_exit(&current), 0);
+        assert_eq!(current, answered);
+
+        // Even if the new question is still open after a restart, stop waiting.
+        let mut replies = [
+            Err("Disconnected.".to_owned()),
+            Ok((
+                200,
+                json!({"id":id, "updated":second, "state":"open"})
+                    .to_string()
+                    .into_bytes(),
+            )),
+        ]
+        .into_iter();
+        let read = |_| std::future::ready(replies.next().unwrap());
+        assert_eq!(settle(id, Some(first), None, read).await.unwrap(), old);
+
+        for invalid in [
+            json!({"id":"ntf_2", "updated":second}),
+            json!({"id":id}),
+            json!({"id":id, "updated":"unknown"}),
+            json!({"id":id, "updated":Timestamp::from_millis(99)}),
+        ] {
+            let read = |_| std::future::ready(Ok((200, invalid.to_string().into_bytes())));
+            assert!(settle(id, Some(first), Some(0), read).await.is_err());
+        }
+    }
+
     // Regression: an update restarted the daemon, and every question that waited for an
     // answer failed.
     #[tokio::test(start_paused = true)]
     async fn a_question_waits_for_a_daemon_that_restarts() {
-        let state = |state: &str| Ok((200, json!({"state": state}).to_string().into_bytes()));
+        let id = "ntf_1";
+        let updated = Some(Timestamp::from_millis(100));
+        let state = |state: &str| {
+            Ok((
+                200,
+                json!({"id":id, "updated":updated, "state": state})
+                    .to_string()
+                    .into_bytes(),
+            ))
+        };
         let away = || Err("Could not reach vapord.".to_owned());
-        let replies = std::cell::RefCell::new(std::collections::VecDeque::from([
+        let mut replies = [
             state("open"),
             away(),
             Ok((503, b"{}".to_vec())),
             state("open"),
             away(),
             state("resolved"),
-        ]));
-        let read = |_| std::future::ready(replies.borrow_mut().pop_front().unwrap());
-        assert_eq!(settle(None, read).await.unwrap()["state"], "resolved");
+        ]
+        .into_iter();
+        let read = |_| std::future::ready(replies.next().unwrap());
+        assert_eq!(
+            settle(id, updated, None, read).await.unwrap()["state"],
+            "resolved"
+        );
 
         // It gives up on a daemon that stays away, and at the end of its own time.
         let tries = std::cell::Cell::new(0);
@@ -635,15 +698,15 @@ mod tests {
             std::future::ready(away())
         };
         assert_eq!(
-            settle(None, gone).await,
+            settle(id, updated, None, gone).await,
             Err("Could not reach vapord.".into())
         );
         assert_eq!(tries.replace(0), 121);
-        assert!(settle(Some(5), gone).await.is_err());
+        assert!(settle(id, updated, Some(5), gone).await.is_err());
         assert_eq!(tries.get(), 6);
         // A refusal is an answer.
         let refused = |_| std::future::ready(Ok((404, b"{}".to_vec())));
-        assert!(settle(None, refused).await.is_err());
+        assert!(settle(id, updated, None, refused).await.is_err());
     }
 
     #[test]
@@ -782,13 +845,6 @@ mod tests {
         assert_eq!((&body["title"], wait), (&json!("Is it done?"), Some(0)));
         assert!(ask(&args("Pick --choice one")).is_err());
         assert!(ask(&args("Pick --wait 3 --no-wait")).is_err());
-        let (path, body) = write(report(&args("Tests pass --problem --body all")).unwrap());
-        assert_eq!(path, "/v2/notifications");
-        assert_eq!(
-            (body["kind"].as_str(), body["body"].as_str()),
-            (Some("problem"), Some("all"))
-        );
-        assert_eq!(write(report(&args("Done")).unwrap()).1["kind"], "report");
     }
 
     #[test]

@@ -108,9 +108,7 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
         // The host may take 15 seconds each to project and verify a chapter prefix.
-        ("GET", "/v1/history/chapters" | "/v1/history/turn") => Duration::from_secs(40),
-        // Resolve the selected turn, capture one attachment, and check the revision again.
-        ("GET", "/v1/history/attachment") => Duration::from_secs(55),
+        ("GET", "/v1/history/chapters") => Duration::from_secs(40),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // The catalog's four workers share one 20-second discovery deadline.
         ("GET", "/v1/history/auto-summaries/models")
@@ -1120,8 +1118,7 @@ impl VaporClient {
         self.change_login("POST", &path, Some(b"{}"), wait).await
     }
 
-    /// Reads the per-harness health comparison report and live pool fuel horizon
-    /// (`GET /v1/accounts/health`).
+    /// Reads the per-harness health comparison report (`GET /v1/accounts/health`).
     pub async fn health_report(
         &self,
         provider: Option<ProviderKind>,
@@ -1452,7 +1449,6 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or("vapord daemon not configured")?;
-        let submission = crate::health::Submission::begin().await;
         let body = serde_json::to_vec(req).map_err(|e| e.to_string())?;
         let resp = self
             .req_async(ep, "POST", "/v1/dispatch", Some(&body))
@@ -1464,12 +1460,8 @@ impl VaporClient {
                 why => format!("Vapor started no session (HTTP {}): {why}", resp.status),
             });
         }
-        let receipt: DispatchResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))?;
-        if let Some(submission) = submission {
-            submission.confirmed(&receipt.task.id).await;
-        }
-        Ok(receipt)
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))
     }
 
     /// Lists tracked Rex tasks (`GET /v1/tasks`).
@@ -1513,10 +1505,14 @@ impl VaporClient {
             Duration::from_secs(65),
         )
         .await?;
-        if response.status != 200 {
-            return Err(format!("Search returned HTTP {}", response.status));
+        match response.status {
+            200 => serde_json::from_slice(&response.body).map_err(|e| e.to_string()),
+            // Version 0.7.85 and earlier searched at another address.
+            404 => {
+                Err("The daemon runs another version of Vapor. Run `vapor daemon restart`.".into())
+            }
+            status => Err(format!("Search returned HTTP {status}")),
         }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
     /// Reads a `/v2` resource from a daemon on this host and returns its status and
@@ -1778,9 +1774,17 @@ impl VaporClient {
             return Ok(None);
         }
         let body = serde_json::to_vec(claim).map_err(|err| err.to_string())?;
-        let response = self
-            .req_async(ep, "POST", "/v1/sessions/recover-rex", Some(&body))
-            .await?;
+        // Rex starts the panes together, but the daemon checks one claim at a time.
+        let response = http_request_async_with_auth(
+            ep,
+            "POST",
+            "/v1/sessions/recover-rex",
+            Some(&body),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(60),
+        )
+        .await?;
         match response.status {
             200 => serde_json::from_slice::<bool>(&response.body)
                 .map(Some)
@@ -1797,6 +1801,21 @@ impl VaporClient {
         &self,
         id: &str,
         req: &AttachTaskRequest,
+    ) -> Result<TaskRecord, NotRegistered> {
+        self.attach_launch(
+            id,
+            &vapor_proto::dispatch::Attachment {
+                request: req.clone(),
+                launch: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: &vapor_proto::dispatch::Attachment,
     ) -> Result<TaskRecord, NotRegistered> {
         let path = format!("/v1/tasks/{}/attach", encode_path_segment(id));
         self.register(&path, req).await
@@ -2392,15 +2411,6 @@ pub(crate) async fn dispatch_with_route(
     as_json: bool,
     person_prompt: bool,
 ) -> Result<i32, String> {
-    let submission = if request
-        .receipt
-        .as_ref()
-        .is_some_and(|r| r.action == vapor_proto::dispatch::ReceiptAction::Check)
-    {
-        None
-    } else {
-        crate::health::Submission::begin().await
-    };
     let (endpoint, token) = match local_dispatch_endpoint() {
         Ok(local) => local,
         Err(_) if as_json => {
@@ -2460,9 +2470,6 @@ pub(crate) async fn dispatch_with_route(
         ));
     }
     let receipt = decode_dispatch_receipt(request, &response.body)?;
-    if let Some(submission) = submission {
-        submission.confirmed(&receipt.task.id).await;
-    }
     if as_json {
         println!(
             "{}",
@@ -2740,7 +2747,7 @@ async fn plain_stream(
     }
 }
 
-fn unverified_service() -> String {
+pub(crate) fn unverified_service() -> String {
     "could not verify the local endpoint belongs to the managed vapord process".into()
 }
 
@@ -3093,16 +3100,113 @@ exit 1
     }
 
     #[test]
-    fn reading_a_turn_waits_as_long_as_the_host_may_take() {
+    fn history_reads_wait_for_the_host_to_verify_the_requested_chapters() {
         assert!(
             actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
                 >= Duration::from_secs(36)
         );
-        assert!(actor_io_timeout("GET", "/v1/history/turn?turn=1") >= Duration::from_secs(30));
-        assert!(
-            actor_io_timeout("GET", "/v1/history/attachment?turn=1") >= Duration::from_secs(45)
+        assert_eq!(
+            actor_io_timeout("POST", "/v1/history/session-summaries"),
+            Duration::from_secs(10)
         );
-        assert_eq!(actor_io_timeout("POST", "/v1/history/turn"), IO_TIMEOUT);
+        assert_eq!(actor_io_timeout("POST", "/v1/history/chapters"), IO_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rex_restore_waits_one_minute_for_its_pane_and_never_replays_a_claim() {
+        use tokio::net::UnixListener;
+        use tokio::time::{pause, resume, timeout};
+        use vapor_providers::rex_recovery::{Claim, FEATURE};
+
+        async fn receive(listener: &UnixListener, route: &str, body: &[u8]) -> UnixStream {
+            let (mut stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(route.as_bytes()));
+            let mut received = vec![0; body.len()];
+            stream.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, body);
+            stream
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = VaporClient::new(&format!("unix://{}", path.display()), None).unwrap();
+        let host = HostId("local".into());
+        let meta = serde_json::json!({
+            "host": host.0,
+            "features": [{"name": vapor_proto::session_approval::FEATURE}, {"name": FEATURE}]
+        })
+        .to_string();
+        let claim = Claim {
+            reference: "saved".into(),
+            session: SessionId("restored".into()),
+            pid: std::process::id(),
+            block: "original-pane".into(),
+            digest: "fixture".into(),
+        };
+        let body = serde_json::to_vec(&claim).unwrap();
+        let begin = || async {
+            let mut request = Box::pin(client.claim_rex_restore(&claim, &host));
+            let serve = async {
+                let mut socket = receive(&listener, "GET /v2/meta ", &[]).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{meta}",
+                    meta.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                drop(socket);
+                receive(&listener, "POST /v1/sessions/recover-rex ", &body).await
+            };
+            let socket = tokio::select! {
+                socket = serve => socket,
+                result = &mut request => panic!("claim ended before reaching the daemon: {result:?}"),
+            };
+            (request, socket)
+        };
+
+        let (request, mut socket) = begin().await;
+        drop(request);
+        let mut byte = [0];
+        let read = timeout(IO_TIMEOUT, socket.read(&mut byte)).await.unwrap();
+        assert_eq!(
+            read.unwrap(),
+            0,
+            "canceling a claim should close the socket"
+        );
+
+        let (request, socket) = begin().await;
+        drop(socket);
+        tokio::select! {
+            _ = listener.accept() => panic!("replayed a claim after losing its reply"),
+            result = request => assert!(result.is_err()),
+        }
+
+        // Pause only after the client has sent the claim, so the socket setup
+        // and the metadata exchange don't advance the simulated clock.
+        let (mut request, mut socket) = begin().await;
+        pause();
+        let wait = timeout(Duration::from_secs(59), &mut request).await;
+        assert!(wait.is_err(), "claim ended before the reply: {wait:?}");
+        resume();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
+            .await
+            .unwrap();
+        drop(socket);
+        assert_eq!(request.await.unwrap(), Some(true));
+
+        let (request, _silent) = begin().await;
+        pause();
+        let result = timeout(Duration::from_secs(61), request).await.unwrap();
+        assert!(result.unwrap_err().contains("timed out"));
     }
 
     pub(super) async fn accept_tcp_bounded(listener: &TcpListener) -> tokio::net::TcpStream {
@@ -4221,6 +4325,26 @@ exit 1
         assert!(removed.removed);
         assert_eq!(removed.revoked_leases, 1);
 
+        join_bounded(server).await;
+    }
+
+    #[tokio::test]
+    async fn a_search_on_a_daemon_without_the_route_says_what_to_run() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let client = VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let server = tokio::spawn(async move {
+            let mut sock = accept_tcp_bounded(&listener).await;
+            let _ = sock.read(&mut [0; 4096]).await.unwrap();
+            let missing =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(missing.as_bytes()).await.unwrap();
+        });
+        let error = client.unwrap().search("login", None).await.unwrap_err();
+        assert!(error.contains("Run `vapor daemon restart`."), "{error}");
         join_bounded(server).await;
     }
 

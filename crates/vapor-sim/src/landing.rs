@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
-    ADVISORY_SECS, Bucket, Check, Effect, LandingNow, LandingState, Line, LineFate, MAX_AGE_SECS,
-    NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step, verify_step,
+    ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
+    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, ReviewBlock, judge_lines,
+    next_poll_secs, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -36,6 +37,8 @@ pub struct LandingFaults {
     pub person: f64,
     /// The landing is cancelled.
     pub cancel: f64,
+    /// A cancel arrives while the forge is answering the merge request.
+    pub cancel_during_merge: f64,
     /// The forge refuses to withdraw a queued merge.
     pub refuse_recall: f64,
     /// A check of a new head fails or is cancelled, per check.
@@ -54,6 +57,7 @@ impl LandingFaults {
             stall: 0.01,
             person: 0.004,
             cancel: 0.002,
+            cancel_during_merge: 0.35,
             refuse_recall: 0.25,
             check_fails: 0.12,
         }
@@ -70,6 +74,7 @@ impl LandingFaults {
             stall: 0.0,
             person: 0.0,
             cancel: 0.0,
+            cancel_during_merge: 0.0,
             refuse_recall: 0.0,
             check_fails: 0.05,
         }
@@ -87,7 +92,7 @@ pub struct LandingReport {
     pub merges_refused: u32,
     /// Queued merges a cancel recalled.
     pub merges_recalled: u32,
-    /// Recalls that found the pull request merged, and recalls the forge refused.
+    /// Recalls that found the pull request merged, and withdrawals refused by Vapor or the forge.
     pub recalls_merged: u32,
     pub recalls_refused: u32,
     pub forge_merged: bool,
@@ -124,7 +129,8 @@ struct Forge {
     state: PrState,
     draft: bool,
     hold: bool,
-    auto_merge: bool,
+    review: Option<ReviewBlock>,
+    auto_merge: Option<&'static str>,
     pushes: u32,
 }
 
@@ -219,7 +225,8 @@ impl Forge {
         if self.state != PrState::Open {
             return;
         }
-        if self.auto_merge && !self.draft && self.mergeable(now) {
+        if self.auto_merge.is_some() && !self.draft && self.review.is_none() && self.mergeable(now)
+        {
             self.state = PrState::Merged;
         } else if self.hit(self.faults.person) {
             self.state = if self.hit(0.5) {
@@ -230,10 +237,31 @@ impl Forge {
         } else if self.pushes < 6 && self.hit(self.faults.push) {
             self.pushes += 1;
             self.push(now);
-            self.auto_merge = self.auto_merge && self.hit(0.5);
+            if self.auto_merge.is_some() && self.hit(0.5) {
+                self.auto_merge = None;
+            }
         }
         self.draft = self.draft && !self.hit(0.02);
         self.hold = self.hold && !self.hit(0.02);
+        if self.review.is_some() && self.hit(0.02) {
+            self.review = None;
+        }
+    }
+
+    fn view(&self) -> PrView {
+        PrView {
+            state: self.state,
+            draft: self.draft,
+            head_sha: self.sha(),
+            labels: if self.hold {
+                vec!["hold".into()]
+            } else {
+                Vec::new()
+            },
+            auto_merge: self.auto_merge.is_some(),
+            conflicting: false,
+            review: self.review,
+        }
     }
 
     fn observe(&self, now: u64) -> Observation {
@@ -244,22 +272,13 @@ impl Forge {
             .filter(|name| checks.iter().any(|c| c.name == **name))
             .cloned()
             .collect();
-        Observation::Poll {
-            pr: PrView {
-                state: self.state,
-                draft: self.draft,
-                head_sha: self.sha(),
-                labels: if self.hold {
-                    vec!["hold".into()]
-                } else {
-                    Vec::new()
-                },
-                auto_merge: self.auto_merge,
-                conflicting: false,
-            },
+        let pr = self.view();
+        CommitChecks {
+            sha: self.sha(),
             checks,
             required,
         }
+        .into_poll(pr)
     }
 }
 
@@ -299,13 +318,18 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     let mut forge = Forge {
         draft: rng.random_bool(0.1),
         hold: rng.random_bool(0.1),
+        review: match seed % 10 {
+            0 => Some(ReviewBlock::ChangesRequested),
+            1 => Some(ReviewBlock::Required),
+            _ => None,
+        },
         rng,
         faults: faults.clone(),
         head: 0,
         plan: Vec::new(),
         required,
         state: PrState::Open,
-        auto_merge: false,
+        auto_merge: None,
         pushes: 0,
     };
     forge.push(now);
@@ -340,11 +364,11 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     let mut last_complete: Option<(String, BTreeSet<String>)> = None;
     let mut stopped = false;
     // The answer to a recall, handed to the reducer on the next step.
-    let mut recall: Option<MergeRecall> = None;
+    let mut recall: Option<Observation> = None;
     // The store keeps an accepted cancel and the merge the forge took, so a
     // daemon that crashed has both.
     let mut cancel_stored = false;
-    let mut queued_stored = false;
+    let mut queued_stored: Option<String> = None;
 
     while !stopped {
         report.steps += 1;
@@ -352,9 +376,28 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             report.steps < 50_000,
             "seed {seed}: the landing never ended"
         );
-        forge.advance(now);
+        // A cancel in flight can beat the forge, lose to a merge, or
+        // find a new request from the person before the next poll.
+        if cancel_stored
+            && recall.is_none()
+            && forge.state == PrState::Open
+            && forge.auto_merge == Some("ours")
+        {
+            match forge.rng.random_range(0..5) {
+                0 => forge.advance(now),
+                1 => forge.auto_merge = Some("theirs"),
+                2 => {
+                    forge.pushes += 1;
+                    forge.push(now);
+                    forge.auto_merge = Some("theirs");
+                }
+                _ => {}
+            }
+        } else {
+            forge.advance(now);
+        }
         let seen = if let Some(outcome) = recall.take() {
-            Observation::Recall(outcome)
+            outcome
         } else if let Some(sha) = refused.take() {
             Observation::MergeFailed { sha }
         } else if cancel_stored || forge.hit(faults.cancel) {
@@ -367,6 +410,14 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             forge.observe(now)
         };
 
+        if let Observation::Poll { pr, .. } = &seen
+            && queued_stored
+                .as_deref()
+                .is_some_and(|sha| !pr.still_queued(sha))
+        {
+            queued_stored = None;
+            state.merge_queued = false;
+        }
         // The stored state is all a restarted daemon has.
         let stored = serde_json::to_string(&state).expect("state serializes");
         let before: LandingState = serde_json::from_str(&stored).expect("state reloads");
@@ -395,6 +446,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                     assert!(merge, "seed {seed}: merge for a landing that only watches");
                     assert!(!truth_fails, "seed {seed}: merge with a failed check");
                     assert!(
+                        forge.review.is_none(),
+                        "seed {seed}: merge despite a blocking review"
+                    );
+                    assert!(
                         forge.state == PrState::Open && !forge.draft && !forge.hold,
                         "seed {seed}: merge of a draft, held, or closed pull request"
                     );
@@ -422,9 +477,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         refused = Some(sha.clone());
                     } else {
                         report.merges_queued += 1;
-                        forge.auto_merge = true;
+                        forge.auto_merge = Some("ours");
+                        cancel_stored = forge.hit(faults.cancel_during_merge);
                         // The daemon records the merge before it asks the forge.
-                        queued_stored = true;
+                        queued_stored = Some(sha.clone());
                     }
                 }
                 Effect::RecallMerge => {
@@ -432,17 +488,27 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         cancel_stored && before.merge_queued && report.merges_queued > 0,
                         "seed {seed}: recall without a cancel of a queued merge"
                     );
-                    // The daemon reads the pull request after it asked.
+                    // Verify the current head before changing the forge.
+                    let sha = queued_stored.as_deref().expect("stored merge");
+                    let current = forge.view();
                     recall = Some(if forge.state == PrState::Merged {
                         report.recalls_merged += 1;
-                        MergeRecall::Merged
-                    } else if forge.hit(faults.refuse_recall) {
+                        Observation::RecallMerged {
+                            head_sha: forge.sha(),
+                        }
+                    } else if !current.auto_merge {
+                        Observation::Recall(MergeRecall::Recalled)
+                    } else if !current.can_recall(sha, Some("ours"), forge.auto_merge)
+                        || forge.hit(faults.refuse_recall)
+                    {
                         report.recalls_refused += 1;
-                        MergeRecall::Failed
+                        Observation::Recall(MergeRecall::Failed)
                     } else {
                         report.merges_recalled += 1;
-                        forge.auto_merge = false;
-                        MergeRecall::Recalled
+                        assert_eq!(forge.auto_merge, Some("ours"));
+                        assert_eq!(forge.sha(), sha);
+                        forge.auto_merge = None;
+                        Observation::Recall(MergeRecall::Recalled)
                     });
                 }
                 Effect::Notify { key, kind } => {
@@ -484,7 +550,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             // It never heard the answer to a recall it had asked for.
             recall = None;
         }
-        state.merge_queued = queued_stored;
+        state.merge_queued = queued_stored.is_some();
         if asks.random_bool(0.06) {
             ask_for_line(seed, &state, forge.state, &mut queued, &mut report.typed);
         }
@@ -509,6 +575,16 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     match state.phase {
         LandingPhase::Merged => {
             assert_eq!(
+                state.head_sha,
+                forge.sha(),
+                "seed {seed}: stale merged head"
+            );
+            assert_eq!(
+                state.merged_head.as_ref(),
+                Some(&state.head_sha),
+                "seed {seed}"
+            );
+            assert_eq!(
                 forge.state,
                 PrState::Merged,
                 "seed {seed}: merged in name only"
@@ -530,7 +606,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
             // unless it says the recall failed.
             match state.recall {
                 Some(MergeRecall::Recalled) => {
-                    assert!(!forge.auto_merge, "seed {seed}: the merge stayed queued");
+                    assert!(
+                        forge.auto_merge.is_none(),
+                        "seed {seed}: the merge stayed queued"
+                    );
                 }
                 Some(MergeRecall::Failed) => {
                     assert!(report.recalls_refused > 0, "seed {seed}");
@@ -633,4 +712,102 @@ fn ask_for_line(
         "seed {seed}: {picked:?} typed at once"
     );
     queued.retain(|key| !done.contains(key));
+}
+
+// [land.commit] Run the race twice so that even a repository with no
+// required checks would accept the borrowed results without the ID check.
+#[test]
+fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
+    let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
+    let mut head = PrView {
+        state: PrState::Open,
+        draft: false,
+        head_sha: "a".repeat(40),
+        labels: vec![],
+        auto_merge: false,
+        conflicting: false,
+        review: None,
+    };
+    let passing = |pr: &PrView| CommitChecks {
+        sha: pr.head_sha.clone(),
+        checks: vec![Check {
+            name: "build".into(),
+            workflow: "CI".into(),
+            bucket: Bucket::Pass,
+            link: String::new(),
+        }],
+        required: vec![],
+    };
+
+    for now in [20, 40] {
+        let first = head.clone();
+        head.head_sha = "b".repeat(40);
+        let reply = passing(&head);
+        head = first;
+        let seen = reply.into_poll(head.clone());
+        assert!(step(&mut state, seen, now).is_empty());
+        assert!(!state.required_ready);
+    }
+    let poll = passing(&head).into_poll(head.clone());
+    assert!(step(&mut state, poll.clone(), 60).is_empty());
+    assert_eq!(
+        step(&mut state, poll, 80),
+        [Effect::QueueMerge { sha: head.head_sha }]
+    );
+}
+
+#[test]
+fn a_persons_replacement_auto_merge_survives_cancellation() {
+    let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
+    let mut pr = PrView {
+        state: PrState::Open,
+        draft: false,
+        head_sha: "a".repeat(40),
+        labels: vec![],
+        auto_merge: false,
+        conflicting: false,
+        review: None,
+    };
+    let poll = CommitChecks {
+        sha: pr.head_sha.clone(),
+        checks: vec![Check {
+            name: "build".into(),
+            workflow: "CI".into(),
+            bucket: Bucket::Pass,
+            link: String::new(),
+        }],
+        required: vec!["build".into()],
+    }
+    .into_poll(pr.clone());
+    let queued = pr.head_sha.clone();
+    assert_eq!(
+        step(&mut state, poll, 10),
+        [Effect::QueueMerge {
+            sha: queued.clone()
+        }]
+    );
+    state.merge_queued = true;
+    pr.auto_merge = true;
+    let ours = Some("first");
+    assert!(pr.can_recall(&queued, ours, ours));
+    pr.auto_merge = false;
+    assert!(!pr.still_queued(&queued));
+    pr.head_sha = "b".repeat(40);
+    pr.auto_merge = true;
+    assert_eq!(
+        step(&mut state, Observation::Cancelled, 11),
+        [Effect::RecallMerge]
+    );
+    assert!(!pr.can_recall(&queued, ours, ours));
+    let replacement = Some("second");
+    assert!(!pr.can_recall(&queued, ours, replacement));
+    pr.head_sha.clone_from(&queued);
+    assert!(!pr.can_recall(&queued, ours, replacement));
+    assert!(!pr.can_recall(&queued, None, None));
+    assert_eq!(
+        step(&mut state, Observation::Recall(MergeRecall::Failed), 12),
+        [Effect::Stop]
+    );
+    assert_eq!(state.phase, LandingPhase::Abandoned);
+    assert!(pr.auto_merge);
 }

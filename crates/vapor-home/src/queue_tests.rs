@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::keys::Input;
+use crate::keys::{Input, Parser};
 use crate::layout::{Frame, What};
 use crate::link::FromDaemon;
 use crate::sample;
@@ -118,7 +118,7 @@ fn drawn(lines: Vec<Line>) -> String {
                 ..
             } => format!("[{}]", text.trim()),
             Piece::Text { text, .. } => text.clone(),
-            Piece::Bar { .. } | Piece::Mark(_) => String::new(),
+            Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => String::new(),
         });
         words.collect()
     };
@@ -164,6 +164,18 @@ fn press_in(queue: &mut Queue, home: &Home, codes: &[Code], cx: &Cx) -> Did {
         did = queue.key(Key::plain(*code), home, cx);
     }
     did
+}
+
+/// The loop says that everything that belongs to the highlight has been in view.
+fn read(queue: &mut Queue, home: &Home, cx: &Cx) {
+    let lines = queue.lines(home, cx);
+    let at = lines.iter().find(|line| line.marked).unwrap();
+    let rows = lines.iter().filter(|line| line.key == at.key);
+    for (nth, line) in rows.enumerate() {
+        if line.asks {
+            queue.was_in_view(&line.key, nth);
+        }
+    }
 }
 
 /// Taps the first thing on screen that says this.
@@ -241,6 +253,25 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
     assert_eq!(press(&mut queue, &home, &[Code::Esc]), Did::Done);
     assert!(!queue.open());
     assert_eq!(draw(&Queue::default(), &Home::empty(), WIDE), "");
+}
+
+#[test]
+fn many_answers_stand_closer_together_when_that_saves_a_row() {
+    let row = |labels: [(&str, &str); 4], cx: &Cx| {
+        let answers = answers(&labels);
+        let store = need("store", "Limits", "Which one?", Reply::One { answers });
+        let home = home([store]);
+        let row = drawn(entered(&home).lines(&home, cx));
+        row.lines().last().unwrap().to_owned()
+    };
+    let stores = ["Redis", "Postgres", "In memory", "Other…"].map(|label| (label, label));
+    let far = "[Redis]   Postgres    In memory    Other…    Later  | Open";
+    assert!(row(stores, &cx(WIDE)).ends_with(far));
+    let close = "[Redis]  Postgres   In memory   Other…   Later  | Open";
+    assert!(row(stores, &column(40)).ends_with(close));
+    // A thumb needs the space.
+    let short = ["Yes", "No", "Why?", "Ask"].map(|label| (label, label));
+    assert_eq!(row(short, &cx(PHONE)), "  | Open");
 }
 
 #[test]
@@ -432,21 +463,103 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
 
     press(&mut queue, &home, &[Code::Enter]);
     assert!(queue.open());
+    read(&mut queue, &home, &cx(WIDE));
     let allow = answer("keys", Given::One("allow_once".into()));
     let mut pages = 0;
     while press(&mut queue, &home, &[Code::Enter]) != allow {
         assert!(!draw(&queue, &home, WIDE).contains('['), "nothing to press");
         press(&mut queue, &home, &[Code::Down]);
+        read(&mut queue, &home, &cx(WIDE));
         pages += 1;
     }
     assert_eq!(pages, 4, "61 rows, 19 at a time");
 
-    // Other rows than those the person read, so they start again.
+    // Someone who hurries past a page has to go back to it.
+    let first = say("Read these rows first.");
     let mut queue = entered(&home);
     press(&mut queue, &home, &[Code::Enter]);
-    press(&mut queue, &home, &[Code::Down; 4]);
+    read(&mut queue, &home, &cx(WIDE));
+    press(&mut queue, &home, &[Code::Down, Code::Down]);
+    for _ in 0..2 {
+        read(&mut queue, &home, &cx(WIDE));
+        press(&mut queue, &home, &[Code::Down]);
+    }
+    read(&mut queue, &home, &cx(WIDE));
     assert!(draw(&queue, &home, WIDE).contains("[Allow once]"));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), first);
+    assert_eq!(here(&queue, &home, &cx(WIDE)), ">+ line 18");
+    read(&mut queue, &home, &cx(WIDE));
+    press(&mut queue, &home, &[Code::Down; 3]);
+
+    // Other rows than those the person read, so they start again.
     assert!(draw(&queue, &home, PHONE).contains(">Run ./scripts"));
+    let phone = cx(PHONE);
+    press_in(&mut queue, &home, &[Code::Down; 5], &phone);
+    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &phone), first);
+    // At the first width, every row was in view.
+    press(&mut queue, &home, &[Code::Down; 4]);
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), allow);
+}
+
+/// Every key that the parser knows, with every combination of Shift, Alt, and Ctrl, in the
+/// old and in the new form.
+fn every_key() -> HashSet<Key> {
+    let mut sent = Vec::new();
+    for mods in 1..=8 {
+        let codes = (0..128).chain(57_344..57_440);
+        sent.extend(codes.map(|code| format!("\x1b[{code};{mods}u")));
+        sent.extend((1..40).map(|n| format!("\x1b[{n};{mods}~")));
+        sent.extend(('A'..='Z').map(|last| format!("\x1b[1;{mods}{last}")));
+    }
+    let bytes = (0..128_u8).map(char::from);
+    sent.extend(bytes.flat_map(|byte| [byte.to_string(), format!("\x1b{byte}")]));
+    let keys = sent.iter().flat_map(|bytes| {
+        let (mut parser, mut inputs) = (Parser::default(), Vec::new());
+        parser.feed(bytes.as_bytes(), &mut inputs);
+        parser.settle(&mut inputs);
+        inputs
+    });
+    let keys = keys.filter_map(|input| match input {
+        Input::Key(key) => Some(key),
+        _ => None,
+    });
+    let keys: HashSet<_> = keys.collect();
+    let enters = keys.iter().filter(|key| key.code == Code::Enter);
+    assert_eq!((enters.count(), keys.len() > 700), (8, true));
+    keys
+}
+
+// The loop holds back an Enter that comes too early, and no other key.
+// [queue.person-answers]
+#[test]
+fn no_key_but_enter_sends_an_answer() {
+    let long = Need {
+        text: "./step\n".repeat(30),
+        ..keys()
+    };
+    let several = Reply::Several {
+        answers: answers(&[("0", "Docs"), ("1", "Tests")]),
+    };
+    let several = need("many", "Clean up", "What should go?", several);
+    let states = [
+        (keys(), vec![]),
+        (name(), vec![Code::Char('A')]),
+        (several, vec![Code::Enter, Code::Right, Code::Right]),
+        (long, vec![Code::Enter, Code::Down, Code::Down]),
+    ];
+    let states = states.map(|(need, before)| (home([need]), before));
+    for key in every_key() {
+        for (home, before) in &states {
+            let mut queue = entered(home);
+            for code in before {
+                press(&mut queue, home, &[*code]);
+                read(&mut queue, home, &cx(WIDE));
+            }
+            let did = queue.key(key, home, &cx(WIDE));
+            let sends = matches!(did, Did::And(Then::Ask(HomeRequest::Answer { .. })));
+            assert_eq!(sends, key == Key::plain(Code::Enter), "{key:?}: {did:?}");
+        }
+    }
 }
 
 // [queue.first]
@@ -595,6 +708,19 @@ fn script() -> Home {
     home
 }
 
+#[test]
+fn what_led_to_a_request_leaves_room_for_older_moments() {
+    let mut home = script();
+    let name = key(&home.needs[0]);
+    let rows = |home: &Home| {
+        let cx = Cx { rows: 40, ..cx(60) };
+        entered(home).preview(&name, home, &cx).len()
+    };
+    assert!(rows(&home) < 40);
+    home.recent[0].more = true;
+    assert_eq!(rows(&home), 40);
+}
+
 // [queue.show-all]
 #[test]
 fn a_long_request_stands_beside_its_answers() {
@@ -640,6 +766,10 @@ fn a_long_request_stands_beside_its_answers() {
     assert_eq!(blocks.next(), Some(answers));
     let before = blocks.collect::<String>();
     assert!(before.contains("I read how") && before.contains("docs/keys.md"));
+    // The loop has to know whose steps these are, because the daemon sends them only when asked.
+    let session = need.session.clone().unwrap();
+    assert_eq!(queue.looks_at(&key(need), &home), [session]);
+    assert!(queue.looks_at("other 1", &home).is_empty());
 
     // Without room for all of it at once, it is read page by page, and only then answered. The
     // agent's words have no say in that, because they can arrive after the request.
@@ -670,6 +800,37 @@ fn a_long_request_stands_beside_its_answers() {
         assert_eq!(whole.contains(last), fits > 2, "{rows}: {whole}");
     }
     assert!(fits > 2);
+}
+
+#[test]
+fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
+    let mut home = script();
+    home.needs[0].from = "Rotate the signing keys on every host that uses the old ones, \
+        tell the teams that sign with them, and remove the old keys from the vault afterwards, \
+        together with every copy of them"
+        .into();
+    let queue = entered(&home);
+    let cx = column(40);
+    let list = drawn(queue.lines(&home, &cx));
+    assert_eq!(list.lines().nth(1), Some("   set -eu"));
+    let (width, rows) = cx.beside.unwrap();
+    let at = |now| Cx {
+        rows,
+        now,
+        ..self::cx(width)
+    };
+    let name = key(&home.needs[0]);
+    let lines = queue.preview(&name, &home, &at(NOW));
+    let title = " ◆ Rotate the signing keys on every host that uses the |4m
+   old ones, tell the teams that sign with them, and
+   remove the old keys from the vault afterwards,…
+";
+    assert!(drawn(lines.clone()).starts_with(title));
+    // Someone who answers has seen all of it, and a longer wait moves none of it.
+    assert!(lines[..3].iter().all(|line| line.asks));
+    let later = queue.preview(&name, &home, &at(NOW + 40_000_000));
+    let left = lines[..3].iter().map(|line| &line.left);
+    assert!(left.eq(later[..3].iter().map(|line| &line.left)));
 }
 
 #[test]
@@ -843,11 +1004,11 @@ fn only_the_persons_own_words_are_saved() {
 
 /// The place of these words on screen.
 fn place(frame: &Frame, words: &str) -> Option<(u16, u16)> {
-    frame.rows.iter().enumerate().find_map(|(row, line)| {
+    frame.rows.iter().find_map(|line| {
         let spot = line.spots.iter().find(
             |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().trim() == words),
         )?;
-        Some((spot.x + spot.width / 2, row as u16))
+        Some((spot.x + spot.width / 2, line.y))
     })
 }
 
@@ -868,39 +1029,211 @@ fn asked(screen: &mut Screen) -> Vec<HomeRequest> {
     asked.collect()
 }
 
+/// A pane of this size, with the highlight on the first of these items since the second second.
+fn at_the_queue((cols, rows): (u16, u16), first: FromDaemon) -> Screen {
+    let mut screen = Screen::new(screen::parts(), None, None);
+    screen.resize(cols, rows);
+    screen.clock(NOW, 0);
+    screen.daemon(first, 1_000);
+    screen.frame();
+    screen.settle(1_500);
+    screen.input(pressed(Code::Down), 2_000);
+    screen.frame();
+    screen
+}
+
+fn pressed(code: Code) -> Input {
+    Input::Key(Key::plain(code))
+}
+
+/// The items that this answers.
+fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
+    screen.input(input, ms);
+    screen.frame();
+    let asked = asked(screen).into_iter();
+    let answers = asked.filter_map(|request| match request {
+        HomeRequest::Answer { need, .. } => Some(need),
+        _ => None,
+    });
+    answers.collect()
+}
+
+/// Nothing was answered.
+const NONE: [&str; 0] = [];
+
 // [screen.guard]
 #[test]
 fn a_new_item_ignores_enter_and_taps_for_a_moment() {
     for taps in [false, true] {
-        let mut screen = Screen::new(screen::parts(), None, None);
-        screen.resize(80, 30);
-        screen.clock(NOW, 0);
-        screen.daemon(feed([store()]), 1_000);
-        screen.frame();
-        screen.input(Input::Key(Key::plain(Code::Down)), 2_000);
-        screen.frame();
+        let mut screen = at_the_queue((80, 30), feed([store()]));
         // Someone answered the question in its pane, and a command takes its place.
         screen.daemon(feed([keys()]), 3_000);
         let (col, row) = place(screen.frame(), "Allow once").unwrap();
-        let mut answer = |ms| {
-            let input = if taps {
-                Input::Tap { col, row }
-            } else {
-                Input::Key(Key::plain(Code::Enter))
-            };
-            screen.input(input, ms);
-            screen.frame();
-            asked(&mut screen).len()
+        let answer = if taps {
+            Input::Tap { col, row }
+        } else {
+            pressed(Code::Enter)
         };
-        assert_eq!(answer(3_100), 0);
-        assert_eq!(answer(3_399), 0);
-        assert_eq!(answer(3_900), 1);
+        assert_eq!(answered(&mut screen, answer.clone(), 3_100), NONE);
+        assert_eq!(answered(&mut screen, answer.clone(), 3_399), NONE);
+        assert_eq!(answered(&mut screen, answer, 3_900), ["keys"]);
+    }
+}
+
+// Only Enter has to wait, so no other key may do what it does: not in a narrow pane, not beside a
+// preview or the sessions, and not while the preview shows something else.
+// [screen.guard] [queue.person-answers]
+#[test]
+fn no_key_gets_past_the_wait_for_a_new_item() {
+    let panes = [
+        ((80, 30), false),
+        ((156, 82), false),
+        ((156, 82), true),
+        ((315, 87), false),
+        ((315, 87), true),
+    ];
+    let typed = |key: &Key| matches!(key.code, Code::Char(letter) if letter != 'y');
+    for key in every_key().into_iter().filter(|key| !typed(key)) {
+        for (size, points) in panes {
+            let mut screen = at_the_queue(size, feed([store()]));
+            screen.daemon(feed([keys(), name()]), 3_000);
+            if points {
+                let (col, row) = place(screen.frame(), "Name the new page").unwrap();
+                let point = Input::Point { col, row };
+                assert_eq!(answered(&mut screen, point, 3_050), NONE);
+            }
+            let what = format!("{key:?} at {size:?}, {points}");
+            assert_eq!(
+                answered(&mut screen, Input::Key(key), 3_100),
+                NONE,
+                "{what}"
+            );
+            let answers = answered(&mut screen, Input::Key(key), 3_900);
+            let enter = usize::from(key == Key::plain(Code::Enter));
+            assert_eq!(answers, ["keys"][..enter], "{what}");
+        }
+    }
+}
+
+// The loop says which rows were in view, and the queue waits for all of them.
+// [queue.show-all]
+#[test]
+fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
+    let step = |n: usize| format!("./step-{n}");
+    let steps: Vec<_> = (0..80).map(step).collect();
+    let long = Need {
+        text: steps.join("\n"),
+        ..keys()
+    };
+    for taps in [false, true] {
+        let mut screen = at_the_queue((80, 30), feed([long.clone()]));
+        // "Show all"
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        let page = on_screen(screen.frame());
+        assert!(page.contains(&steps[0]) && !page.contains(&steps[79]));
+        // Down to the answers, so fast that nobody sees what goes by.
+        for n in 0..20 {
+            let next = if taps {
+                Input::Wheel { by: 20, col: 5 }
+            } else {
+                pressed(Code::PageDown)
+            };
+            assert_eq!(answered(&mut screen, next, 4_000 + n), NONE);
+        }
+        let (col, row) = place(screen.frame(), "Allow once").unwrap();
+        let answer = if taps {
+            Input::Tap { col, row }
+        } else {
+            pressed(Code::Enter)
+        };
+        assert_eq!(answered(&mut screen, answer, 5_000), NONE);
+        // The first rows that nobody saw come into view.
+        let frame = screen.frame();
+        assert!(place(frame, "Read these rows first.").is_some());
+        let missing = steps.iter().find(|step| !page.contains(*step));
+        assert!(on_screen(frame).contains(missing.unwrap()), "{missing:?}");
+        let mut ms = 5_000;
+        for _ in 0..8 {
+            ms += 500;
+            assert_eq!(answered(&mut screen, pressed(Code::Down), ms), NONE);
+        }
+        ms += 500;
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), ms), ["keys"]);
+    }
+}
+
+// Whoever reads a request page by page gets to its answers, however small the pane is.
+#[test]
+fn a_long_request_can_be_answered_in_every_pane() {
+    // Every third line is blank, and every third one takes several rows.
+    let line = |n: usize| match n % 3 {
+        0 => String::new(),
+        1 => format!("./step-{n}"),
+        _ => format!("./step-{n} && echo {}", "word ".repeat(n)),
+    };
+    let sizes = [
+        (24, 9),
+        (40, 20),
+        (80, 24),
+        (99, 82),
+        (104, 39),
+        (156, 82),
+        (315, 87),
+        (360, 93),
+    ];
+    for (cols, rows) in sizes {
+        let text: Vec<_> = (0..usize::from(rows)).map(line).collect();
+        let long = Need {
+            text: text.join("\n"),
+            detail: Some("What the client says about it.".into()),
+            ..keys()
+        };
+        let mut screen = at_the_queue((cols, rows), feed([long]));
+        let press = |n: u64| {
+            let code = if n % 2 == 1 { Code::Enter } else { Code::Down };
+            let answers = answered(&mut screen, pressed(code), 2_000 + 500 * n);
+            (!answers.is_empty()).then_some((n, answers))
+        };
+        let (presses, answers) = (1..300).find_map(press).unwrap_or_default();
+        assert_eq!(answers, ["keys"], "{cols} by {rows}");
+        assert!(presses > 1, "{cols} by {rows} shows all of it at once");
+    }
+}
+
+// The loop and the queue have to agree on which rows of the preview belong to a request.
+// [queue.show-all]
+#[test]
+fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
+    let mut home = script();
+    home.needs.push(store());
+    home.usage.outlook = Outlook::NotRead;
+    for taps in [false, true] {
+        let all = HomeEvent::All(Box::new(home.clone()));
+        let mut screen = at_the_queue((156, 60), FromDaemon::Event(all));
+        // What led to the request is what its session did.
+        let sessions = vec!["s0".to_owned()];
+        assert!(asked(&mut screen).contains(&HomeRequest::Look { sessions }));
+
+        let (col, row) = place(screen.frame(), "Allow once").unwrap();
+        let answer = if taps {
+            Input::Tap { col, row }
+        } else {
+            pressed(Code::Enter)
+        };
+        let (col, row) = place(screen.frame(), "Add rate limits").unwrap();
+        let mut answered = |input: &Input, ms| answered(&mut screen, input.clone(), ms);
+        // The pointer brings the other request into the preview.
+        assert_eq!(answered(&Input::Point { col, row }, 3_000), NONE);
+        // This one comes back first, and nobody has read it at once.
+        assert_eq!(answered(&answer, 4_000), NONE);
+        assert_eq!(answered(&answer, 4_300), NONE);
+        assert_eq!(answered(&answer, 5_000), ["keys"]);
     }
 }
 
 #[derive(Debug, Clone)]
 enum Act {
-    Key(Code, bool),
+    Key(Key),
     /// On one of the places in the queue that take a tap.
     Tap(usize),
     /// Over the list, or over the preview.
@@ -924,11 +1257,24 @@ fn act() -> impl Strategy<Value = Act> {
             Code::End, Code::Char('a'), Code::Char('y'), Code::Char(' '),
         ]),
     ];
+    let alone = Just((false, false, false));
+    let key = (
+        code,
+        prop_oneof![4 => alone, 1 => any::<(bool, bool, bool)>()],
+    );
+    let key = key.prop_map(|(code, (ctrl, alt, shift))| Key {
+        code,
+        ctrl,
+        alt,
+        shift,
+    });
+    // One turn, or many of them before the next frame.
+    let turns = prop_oneof![-3_i16..4, -200_i16..200];
     let items = proptest::collection::vec((0_usize..5, 0_usize..4), 0..5);
     prop_oneof![
-        8 => (code, any::<bool>()).prop_map(|(code, shift)| Act::Key(code, shift)),
+        8 => key.prop_map(Act::Key),
         4 => (0_usize..40).prop_map(Act::Tap),
-        1 => (-3_i16..4, 0_u16..230).prop_map(|(by, col)| Act::Wheel(by, col)),
+        1 => (turns, 0_u16..230).prop_map(|(by, col)| Act::Wheel(by, col)),
         2 => items.prop_map(Act::Feed),
         1 => (0_usize..40).prop_map(Act::Point),
         1 => (24_u16..230, 9_u16..70).prop_map(|(cols, rows)| Act::Resize(cols, rows)),
@@ -979,38 +1325,31 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     let spots = rows.flat_map(|row| &row.spots);
     let words = spots.filter_map(|spot| match &spot.what {
         What::Words(text, _) => Some(text.as_str().split_whitespace()),
-        What::Bar { .. } | What::Mark(_) => None,
+        What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
     });
     words.flatten().map(str::to_owned).collect()
 }
 
 /// Follows a person through these steps. The error says which rule an answer broke.
-fn follow(acts: &[Act]) -> Result<(), String> {
+fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
     let mut screen = Screen::new(screen::parts(), None, None);
-    screen.resize(80, 24);
+    screen.resize(cols, rows);
     screen.clock(NOW, 0);
     let mut ms = 1_000;
     let mut queue: Vec<Need> = Vec::new();
-    // Every word that was on screen so far, and since when those have been there that are there
-    // right now.
-    let (mut read, mut there) = (HashSet::new(), HashMap::new());
+    // Every word that was on screen for a moment, and since when those have been there that are
+    // there right now.
+    let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
     let start = Act::Feed(vec![(0, 0), (1, 0)]);
     for act in std::iter::once(&start).chain(acts) {
         match act {
-            Act::Key(code, shift) => {
-                let shift = *shift && *code == Code::Tab;
-                let key = Key {
-                    shift,
-                    ..Key::plain(*code)
-                };
-                screen.input(Input::Key(key), ms);
-            }
+            Act::Key(key) => screen.input(Input::Key(*key), ms),
             Act::Tap(n) | Act::Point(n) => {
-                let rows = screen.frame().rows.iter().enumerate();
-                let rows = rows.filter(|(_, row)| row.which == Which::Queue);
-                let spots = rows.flat_map(|(at, row)| {
+                let rows = screen.frame().rows.iter();
+                let rows = rows.filter(|row| row.which == Which::Queue);
+                let spots = rows.flat_map(|row| {
                     let spots = row.spots.iter().filter(|spot| spot.tap.is_some());
-                    spots.map(move |spot| (spot.x + spot.width / 2, at as u16))
+                    spots.map(|spot| (spot.x + spot.width / 2, row.y))
                 });
                 let spots: Vec<_> = spots.collect();
                 if let Some(&(col, row)) = spots.get(n % spots.len().max(1)) {
@@ -1031,6 +1370,8 @@ fn follow(acts: &[Act]) -> Result<(), String> {
             Act::Resize(cols, rows) => screen.resize(*cols, *rows),
             Act::Wait(long) => {
                 ms += long;
+                let seen = there.iter().filter(|(_, since)| ms >= **since + 400);
+                read.extend(seen.map(|(word, _)| word.clone()));
                 screen.settle(ms);
             }
         }
@@ -1038,13 +1379,14 @@ fn follow(acts: &[Act]) -> Result<(), String> {
             let Effect::Ask(number, HomeRequest::Answer { need, seen, given }) = effect else {
                 continue;
             };
-            if !matches!(act, Act::Key(Code::Enter, _) | Act::Tap(_)) {
+            let enter = matches!(act, Act::Key(key) if *key == Key::plain(Code::Enter));
+            if !(enter || matches!(act, Act::Tap(_))) {
                 return Err(format!("{act:?} answered"));
             }
             let id: usize = need[1..].parse().unwrap();
             let asked = unique(id, seen.parse().unwrap());
             if let Some(word) = words(&asked).find(|word| !read.contains(*word)) {
-                return Err(format!("{word} was never on screen"));
+                return Err(format!("nobody can have read {word}"));
             }
             let end = words(&asked).last().and_then(|word| there.get(word));
             if end.is_none_or(|since| ms < since + 400) {
@@ -1078,7 +1420,6 @@ fn follow(acts: &[Act]) -> Result<(), String> {
             }
         }
         let now = on_screen(screen.frame());
-        read.extend(now.iter().cloned());
         let since = |word: String| {
             let at = there.get(&word).copied().unwrap_or(ms);
             (word, at)
@@ -1088,14 +1429,32 @@ fn follow(acts: &[Act]) -> Result<(), String> {
     Ok(())
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+/// Whatever arrives and whatever the person presses, an answer goes out only by Enter or a tap,
+/// for words that were all on screen and stood still, and it says what was on screen.
+// [queue.person-answers] [queue.show-all]
+#[test]
+fn only_what_was_on_screen_is_answered() {
+    walk(64);
+}
 
-    // Whatever arrives and whatever the person presses, an answer goes out only by Enter or a
-    // tap, for words that were all on screen and stood still, and it says what was on screen.
-    // [queue.person-answers] [queue.show-all]
-    #[test]
-    fn only_what_was_on_screen_is_answered(acts in proptest::collection::vec(act(), 1..60)) {
-        prop_assert_eq!(follow(&acts).map_err(|why| format!("{why}, after {acts:?}")), Ok(()));
-    }
+/// So that a rare order of events doesn't wait for somebody else's check.
+#[test]
+#[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+fn only_what_was_on_screen_is_answered_in_thousands_of_walks() {
+    walk(3_000);
+}
+
+fn walk(cases: u32) {
+    let config = ProptestConfig {
+        cases,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(
+        size in proptest::sample::select(vec![(80, 24), (160, 50)]),
+        acts in proptest::collection::vec(act(), 1..60),
+    )| {
+        let followed = follow(size, &acts);
+        prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
+    });
 }

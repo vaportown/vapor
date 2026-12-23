@@ -52,7 +52,7 @@ pub(crate) fn touch(state: &DaemonState) {
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
     let needs = needs::read(state);
-    let (groups, sessions, chapters) = sessions::read(state, &needs);
+    let (groups, sessions, chapters, closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
     let usage = usage::read(state);
     Home {
@@ -61,6 +61,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         groups,
         sessions,
         chapters,
+        closed,
         summaries: sessions::summaries(state, &usage),
         needs,
         missions,
@@ -95,7 +96,10 @@ async fn act(
     if let HomeRequest::Look { sessions } = &request {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
-        state.home_signal().looks.set(screen, sessions.clone());
+        state
+            .home_signal()
+            .looks
+            .update(screen, sessions.clone(), headers.get("x-vapor-look"));
     }
     Json(carry_out(&state, request).await).into_response()
 }
@@ -146,11 +150,6 @@ pub(crate) struct No(pub(crate) Refusal, pub(crate) String);
 impl No {
     pub(crate) fn new(why: Refusal, say: impl Into<String>) -> Self {
         Self(why, say.into())
-    }
-
-    /// For the parts that aren't built. Nothing may call it when `rex-first` merges to main.
-    pub(crate) fn not_built() -> Self {
-        Self::new(Refusal::Failed, "This part isn't built.")
     }
 }
 

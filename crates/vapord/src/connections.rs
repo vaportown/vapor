@@ -152,7 +152,7 @@ pub(crate) fn registering_host(
             Ok(here)
         }
         // A request handed to the router in-process has no connection to look at.
-        None if !matches!(rule, HostRule::Remote | HostRule::Relay) => Ok(named),
+        None if rule != HostRule::Remote => Ok(named),
         _ if named == here => Err(refuse(
             StatusCode::FORBIDDEN,
             "Only the wrapper itself can register its session, on its own host.",

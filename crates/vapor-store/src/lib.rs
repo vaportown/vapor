@@ -6,17 +6,13 @@
 //! computer.
 
 mod chapter_segments;
-pub mod definitions;
 pub mod events;
 pub mod harness_health;
 pub mod harness_quota_history;
 mod history;
 pub mod landings;
-pub mod local_apps;
-pub mod local_health;
 pub mod missions;
 pub mod notifications;
-pub mod portable_app;
 mod schema;
 pub mod scrub;
 pub mod session_approval;

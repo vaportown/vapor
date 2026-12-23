@@ -265,9 +265,5 @@ mod tests {
         assert!(ABOVE_LIMIT.starts_with("Summary unavailable."));
         assert!(vapor_proto::chapters::has_original(ABOVE_LIMIT));
         assert!(!ABOVE_LIMIT.contains("Excerpt"));
-        let result = "original response ".repeat(20);
-        for status in [ABOVE_LIMIT, NO_CHAPTER] {
-            assert!(vapor_proto::missions::usable_summary(status, &result).is_none());
-        }
     }
 }

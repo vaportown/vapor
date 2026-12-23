@@ -2,11 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use vapor_events::{Append, Origin, Timestamp, Trust};
-use vapor_proto::{
-    AccountId, HandoffReceipt, HostId, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent,
-    ProviderKind, SessionId, SwapEpoch,
-};
+use vapor_proto::{AccountId, HostId, ProviderKind, SessionId};
 
 const HOST: &str = "local";
 const WRAPPER: &str = "wrapper";
@@ -32,64 +28,13 @@ fn select(db: &VaporStore, account: &str, provider: ProviderKind, number: &str) 
     t
 }
 
-fn switch(db: &VaporStore, from: &str, to: &str, provider: ProviderKind, trust: Trust) {
-    let event = PoolEvent::HandoffCommitted(HandoffReceipt {
-        session_id: SessionId(WRAPPER.into()),
-        swap_epoch: SwapEpoch(1),
-        from_account: AccountId(from.into()),
-        to_account: AccountId(to.into()),
-        to_provider: provider,
-        committed_at_secs: 30,
-        reason: None,
-    });
-    report(db, &event, trust);
-}
-
 fn native(number: &str) -> String {
     format!("{number:0>8}-0000-0000-0000-000000000000")
-}
-
-/// The client on `account` copied one conversation to another.
-fn copied(db: &VaporStore, wrapper: &str, account: &str, from: &str, to: &str, went_on: bool) {
-    let event = PoolEvent::NativeSessionCopied(NativeSessionCopy {
-        session_id: SessionId(wrapper.into()),
-        account_id: AccountId(account.into()),
-        provider: ProviderKind::Claude,
-        from_id: native(from),
-        to_id: Some(native(to)),
-        copied_at_secs: 30,
-        outcome: if went_on {
-            NativeSessionCopyOutcome::Continued
-        } else {
-            NativeSessionCopyOutcome::Kept
-        },
-    });
-    report(db, &event, Trust::Internal);
-}
-
-fn report(db: &VaporStore, event: &PoolEvent, trust: Trust) {
-    let wrapper = vapor_events::map::wrapper_session(event).unwrap();
-    let draft = vapor_events::map::from_pool_event(event, Some("task"))
-        .pop()
-        .unwrap();
-    let mut record = Append::built_in(
-        draft,
-        HOST,
-        Origin {
-            trust,
-            ..Origin::INTERNAL
-        },
-        Timestamp::from_secs(30),
-    )
-    .unwrap();
-    record.id = Some(format!("report/{wrapper}/{}", db.event_head().unwrap() + 1));
-    db.append_event(&record).unwrap().unwrap();
 }
 
 fn seed(db: &VaporStore) -> TaskRecord {
     let a = select(db, "a", ProviderKind::Claude, "1");
     db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
-    switch(db, "a", "b", ProviderKind::Codex, Trust::Internal);
     let b = select(db, "b", ProviderKind::Codex, "2");
     db.remember_chapter_source(HOST, &b, BIRTH, SECOND).unwrap();
     b
@@ -125,7 +70,6 @@ fn one_wrapper_keeps_prior_sources_across_restart_without_repeating_a_returned_c
                 .unwrap()
                 .is_empty()
         );
-        switch(&db, "b", "a", ProviderKind::Claude, Trust::Internal);
         let a = select(&db, "a", ProviderKind::Claude, "1");
         db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
         assert_eq!(earlier(&db, FIRST), [SECOND]);
@@ -184,7 +128,6 @@ fn a_registered_copy_may_change_its_resume_target_and_headline_without_changing_
     resume(&mut row, "original");
     db.remember_chapter_source(HOST, &row, BIRTH, FIRST)
         .unwrap();
-    switch(&db, "a", "b", ProviderKind::Claude, Trust::Internal);
     let mut copy = select(&db, "b", ProviderKind::Claude, "2");
     resume(&mut copy, "original");
     let captured = copy.clone();
@@ -204,31 +147,32 @@ fn trail(task: &TaskRecord) -> String {
     format!("{}:{}", task.provider.as_str(), &native[..24])
 }
 
+/// The person answers Claude Code's question, or the daemon is away and misses the report. The
+/// registration that follows is all it gets.
 #[test]
-fn a_copy_for_another_login_keeps_the_original() {
-    for (from, to, went_on, kept) in [
-        ("1", "2", true, true),
-        // The wrapper passed over this login, or reported another copy.
-        ("1", "2", false, false),
-        ("3", "2", true, false),
-        ("1", "3", true, false),
-    ] {
-        let db = VaporStore::open_in_memory(HOST).unwrap();
-        let a = select(&db, "a", ProviderKind::Claude, "1");
-        db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
-        switch(&db, "a", "b", ProviderKind::Claude, Trust::Internal);
-        // It goes on with the original on the other login, until it finds the copy.
-        let b = select(&db, "b", ProviderKind::Claude, "1");
-        db.remember_chapter_source(HOST, &b, BIRTH, FIRST).unwrap();
-        assert!(earlier(&db, FIRST).is_empty());
-        copied(&db, WRAPPER, "b", from, to, went_on);
-        let copy = select(&db, "b", ProviderKind::Claude, "2");
-        let sid = trail(&copy);
-        db.remember_chapter_source(HOST, &copy, BIRTH, &sid)
-            .unwrap();
-        let expected: &[&str] = if kept { &[FIRST] } else { &[] };
-        assert_eq!(earlier(&db, &sid), expected, "{from} to {to}, {went_on}");
-    }
+fn a_copy_that_nobody_reported_keeps_the_original() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
+    assert!(
+        db.sessions_past_chapter_source(HOST, FIRST)
+            .unwrap()
+            .is_empty()
+    );
+    let a = select(&db, "a", ProviderKind::Claude, "1");
+    db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
+    // It goes on with the original on the other login, until the client has made the copy.
+    let b = select(&db, "b", ProviderKind::Claude, "1");
+    db.remember_chapter_source(HOST, &b, BIRTH, FIRST).unwrap();
+    assert!(earlier(&db, FIRST).is_empty());
+    let copy = select(&db, "b", ProviderKind::Claude, "2");
+    let sid = trail(&copy);
+    db.remember_chapter_source(HOST, &copy, BIRTH, &sid)
+        .unwrap();
+    assert_eq!(earlier(&db, &sid), [FIRST]);
+
+    let past = |host: &str, sid: &str| db.sessions_past_chapter_source(host, sid).unwrap();
+    assert_eq!(past(HOST, FIRST), ["task"]);
+    assert!(past(HOST, &sid).is_empty(), "it has this one now");
+    assert!(past("away", FIRST).is_empty());
 }
 
 #[test]
@@ -237,7 +181,6 @@ fn a_session_that_opens_again_keeps_its_earlier_conversations() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let a = select(&db, "a", ProviderKind::Codex, "2");
     db.remember_chapter_source(HOST, &a, BIRTH, SECOND).unwrap();
-    switch(&db, "a", "b", ProviderKind::Claude, Trust::Internal);
     let b = select(&db, "b", ProviderKind::Claude, "1");
     db.remember_chapter_source(HOST, &b, BIRTH, FIRST).unwrap();
     assert_eq!(earlier(&db, FIRST), [SECOND]);
@@ -254,7 +197,6 @@ fn a_session_that_opens_again_keeps_its_earlier_conversations() {
             .unwrap()
     };
     assert_eq!(go_on("1"), [SECOND]);
-    copied(&db, LATER, "c", "1", "3", true);
     assert_eq!(go_on("3"), [SECOND, FIRST]);
 }
 
@@ -263,15 +205,6 @@ fn only_the_most_recent_distinct_sources_survive() {
     let db = VaporStore::open_in_memory(HOST).unwrap();
     let mut all = Vec::new();
     for n in 1..=LIMIT + 3 {
-        if n > 1 {
-            switch(
-                &db,
-                &(n - 1).to_string(),
-                &n.to_string(),
-                ProviderKind::Claude,
-                Trust::Internal,
-            );
-        }
         let row = select(&db, &n.to_string(), ProviderKind::Claude, &n.to_string());
         let trail = format!("claude:{}", &identity(HOST, &row).unwrap().1[..24]);
         db.remember_chapter_source(HOST, &row, BIRTH, &trail)
@@ -282,35 +215,15 @@ fn only_the_most_recent_distinct_sources_survive() {
 }
 
 #[test]
-fn unverified_missing_ambiguous_and_recycled_wrapper_switches_are_not_a_chain() {
-    for change in 0..5 {
+fn another_process_cannot_go_on_with_the_conversations_of_a_session() {
+    for (pid, birth) in [(41, "recycled"), (42, BIRTH)] {
         let db = VaporStore::open_in_memory(HOST).unwrap();
         let a = select(&db, "a", ProviderKind::Claude, "1");
         db.remember_chapter_source(HOST, &a, BIRTH, FIRST).unwrap();
-        if change != 0 {
-            switch(
-                &db,
-                if change == 4 { "wrong" } else { "a" },
-                "b",
-                ProviderKind::Codex,
-                if change == 1 {
-                    Trust::Legacy
-                } else {
-                    Trust::Internal
-                },
-            );
-        }
-        if change == 2 {
-            switch(&db, "a", "b", ProviderKind::Codex, Trust::Internal);
-        }
-        let b = select(&db, "b", ProviderKind::Codex, "2");
-        db.remember_chapter_source(
-            HOST,
-            &b,
-            if change == 3 { "recycled" } else { BIRTH },
-            SECOND,
-        )
-        .unwrap();
-        assert!(earlier(&db, SECOND).is_empty(), "{change}");
+        let mut b = select(&db, "b", ProviderKind::Codex, "2");
+        b.pid = Some(pid);
+        db.upsert_task(&b).unwrap();
+        db.remember_chapter_source(HOST, &b, birth, SECOND).unwrap();
+        assert!(earlier(&db, SECOND).is_empty(), "{pid} {birth}");
     }
 }

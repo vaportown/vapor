@@ -7,7 +7,7 @@
       "note": "Warm Linux workspace run, excluding compilation, doc tests, and ignored tests. Only a slow run gets another attempt, up to three runs."
     },
     "home_first_frame_ms_p95": {
-      "max": 50,
+      "max": 20,
       "unit": "ms",
       "note": "From starting Vapor to the first frame with a saved screen over 40 starts."
     },
@@ -21,8 +21,9 @@
       "unit": "ms"
     },
     "approval_fast_allow_ms_p95": {
-      "max": 2,
-      "unit": "ms"
+      "max": 2.75,
+      "unit": "ms",
+      "note": "For 64 readings of one command. Each reading is also compared with the files of Vapor and of its logins."
     },
     "event_append_us_p95": {
       "max": 450,
@@ -38,13 +39,13 @@
       "unit": "MB/s"
     },
     "static_perf_budgets_ms": {
-      "max": 23100,
+      "max": 6000,
       "unit": "ms",
       "runner": "linux-static",
       "note": "Wall time of the x86-64 musl performance test, excluding compilation."
     },
     "static_perf_mmap_calls": {
-      "max": 232000,
+      "max": 75000,
       "unit": "calls",
       "runner": "linux-static",
       "note": "Combined mmap and munmap calls on each musl target. A change of SQLite allocator can raise this count even on a fast CPU."
@@ -52,9 +53,9 @@
   },
   "trailExecutableMiB": 6.25,
   "releaseTargets": {
-    "x86_64-unknown-linux-gnu": {"imageMiB": 23.5, "executablesMiB": 29.5},
-    "aarch64-apple-darwin": {"imageMiB": 17.75, "executablesMiB": 23.25},
-    "x86_64-unknown-linux-musl": {"imageMiB": 24.75, "executablesMiB": 32.0},
-    "aarch64-unknown-linux-musl": {"imageMiB": 20.0, "executablesMiB": 26.25}
+    "x86_64-unknown-linux-gnu": {"imageMiB": 15.75, "executablesMiB": 16},
+    "aarch64-apple-darwin": {"imageMiB": 12.5, "executablesMiB": 12.75},
+    "x86_64-unknown-linux-musl": {"imageMiB": 17, "executablesMiB": 17.5},
+    "aarch64-unknown-linux-musl": {"imageMiB": 14, "executablesMiB": 14.5}
   }
 }

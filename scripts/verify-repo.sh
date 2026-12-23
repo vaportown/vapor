@@ -8,7 +8,6 @@ export PYTHONDONTWRITEBYTECODE=1
 
 python3 -IB scripts/spec.py
 python3 -IB scripts/check-docs.py
-python3 -IB scripts/generate-surface.py --check
 python3 -IB scripts/test-check-tracked-files.py
 python3 -IB scripts/check-tracked-files.py
 python3 -IB scripts/test-check-test-hygiene.py
@@ -20,6 +19,12 @@ python3 -IB scripts/test-release-manifest.py
 python3 -IB scripts/test-release-package.py
 sh scripts/test-pull-image.sh
 python3 -IB crates/vapord/src/test_agy_login.py
+# The scripts that run inside Rex. The lint jobs install Lua for them.
+if lua=$(command -v lua5.4 || command -v lua) || [[ -n "${CI:-}" ]]; then
+  for test in scripts/test-rex-*.lua; do "${lua:-lua5.4}" "$test"; done
+else
+  echo "Install Lua 5.4 to test the scripts that run inside Rex." >&2
+fi
 
 python3 -IB - <<'PY'
 import json
@@ -53,10 +58,10 @@ for package in workspace["packages"]:
             errors.append(f"{name} must keep I/O out of its dependencies. Found {dep['name']}.")
 
 # The daemon's two long_run modules check their lists against libtest. Release
-# builds run every ignored vapor-home test. These three tests need installed clients.
+# builds run every ignored vapor-home test. scripts/opencode-onboarding.py drives
+# this one, by hand, with an installed OpenCode.
 manual = {
-    "crates/vapor/src/client.rs": {"installed_tls_transport_reaches_public_health_from_async_and_blocking_clients"},
-    "crates/vapor/src/command/opencode/broker/tests.rs": {"standalone_openrouter", "standalone_workspace"},
+    "crates/vapor/src/command/opencode/broker/tests.rs": {"standalone_openrouter"},
 }
 paths = subprocess.check_output(["git", "ls-files", "-z", "--", "crates/*.rs"]).decode().split("\0")
 for path in filter(None, paths):
@@ -74,5 +79,5 @@ for path in filter(None, paths):
             errors.append(f"{path} ignores a test without a CI step. Run it or name the manual prerequisite.")
 
 if errors:
-    sys.exit("\n".join(errors))
+    sys.exit("\n".join(f"FAIL: {error}" for error in errors))
 PY

@@ -13,16 +13,27 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-use vapor_files::{
-    FileKind, Way,
-    library::{Admission, Library},
-    manifest,
-};
 use vapor_os::rusqlite::types::Value;
 use vapor_store::sqlite_ffi::open_raw_for_tests;
 
-/// The tables the removed features wrote, as the last version that had them made them.
+/// Tables that the removed features wrote, with a file that waits in the trash since long ago.
 const OLD_TABLES: &str = "
+CREATE TABLE file_manifest(id TEXT PRIMARY KEY NOT NULL,kind TEXT NOT NULL,bytes INTEGER NOT NULL,
+    metadata TEXT NOT NULL,trash_cycle INTEGER,purged_at INTEGER) WITHOUT ROWID;
+CREATE TABLE file_trash(cycle INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id TEXT NOT NULL REFERENCES file_manifest(id),at INTEGER NOT NULL,actor TEXT NOT NULL,
+    host TEXT NOT NULL,rule TEXT,notice_id TEXT,noticed_at INTEGER);
+CREATE TABLE local_file_intent(seq INTEGER PRIMARY KEY AUTOINCREMENT,once_key TEXT UNIQUE,
+    kind TEXT NOT NULL,file_id TEXT NOT NULL,cycle INTEGER,data TEXT NOT NULL DEFAULT '{}',
+    retry_at INTEGER NOT NULL DEFAULT 0,delivered INTEGER NOT NULL DEFAULT 0);
+CREATE TRIGGER local_file_trashed AFTER UPDATE OF trash_cycle ON file_manifest
+WHEN new.trash_cycle IS NOT NULL AND old.trash_cycle IS NOT new.trash_cycle
+BEGIN
+    INSERT INTO local_file_intent(kind,file_id,cycle) VALUES('purge-notice',new.id,new.trash_cycle);
+END;
+INSERT INTO file_manifest VALUES('page','page',12,'{\"name\":\"Saved page\"}',NULL,NULL);
+INSERT INTO file_trash(file_id,at,actor,host) VALUES('page',1,'person','fixture');
+UPDATE file_manifest SET trash_cycle=1;
 CREATE TABLE reading_policy(host TEXT PRIMARY KEY,enabled INTEGER NOT NULL,epoch INTEGER NOT NULL);
 CREATE TABLE reading_items(id TEXT PRIMARY KEY,url TEXT NOT NULL,markdown TEXT NOT NULL);
 CREATE TABLE meeting_notes(host TEXT,session TEXT,id TEXT,data TEXT,PRIMARY KEY(host,session,id));
@@ -154,48 +165,17 @@ fn a_start_and_a_stop_leave_what_removed_features_saved_as_it_was() {
     let database = data.join("vapor.db");
     drop(vapor_store::VaporStore::open(&database, "fixture").unwrap());
 
-    // A library with one file in the trash long enough ago that the old daemon
-    // would have worked on it at its next start.
-    let key = [7; 32];
-    let mut db = open_raw_for_tests(&database).unwrap();
-    let library = Library::open(&data, &mut db, key).unwrap();
-    let (file, _) = library
-        .ingest(
-            &mut db,
-            &b"a saved page"[..],
-            Admission {
-                kind: FileKind::Page,
-                way: Way::Imported,
-                mime: "text/html",
-                name: "page.html",
-                actor: "person",
-                host: "fixture",
-                now: 1,
-                holder: None,
-                signed_in_page: false,
-            },
-            1 << 20,
-        )
+    let object = data.join("files/objects/7a/7a5e");
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(object, "a saved page").unwrap();
+    open_raw_for_tests(&database)
+        .unwrap()
+        .execute_batch(OLD_TABLES)
         .unwrap();
-    db.execute_batch(include_str!("../src/files/journal.sql"))
-        .unwrap();
-    db.execute_batch(OLD_TABLES).unwrap();
-    manifest::trash_with(
-        &mut db,
-        &file.id,
-        manifest::TrashBy::Person {
-            actor: "person",
-            host: "fixture",
-        },
-        1,
-        |_| Ok(()),
-    )
-    .unwrap();
-    drop((library, db));
 
     let files = folder(&data.join("files"));
     let rows = saved(&database);
-    for kept in ["Saved article", "Saved thread", "Saved post"] {
+    for kept in ["Saved page", "Saved article", "Saved thread", "Saved post"] {
         assert!(rows.iter().any(|row| row.contains(kept)), "{kept}");
     }
 
@@ -203,17 +183,5 @@ fn a_start_and_a_stop_leave_what_removed_features_saved_as_it_was() {
 
     assert_eq!(folder(&data.join("files")), files);
     assert_eq!(saved(&database), rows);
-    // The database still opens, and the library still gives the file back.
     drop(vapor_store::VaporStore::open(&database, "fixture").unwrap());
-    let mut db = open_raw_for_tests(&database).unwrap();
-    let library = Library::open(&data, &mut db, key).unwrap();
-    let kept = manifest::get(&db, &file.id).unwrap().unwrap();
-    let mut bytes = Vec::new();
-    library
-        .read(&kept)
-        .unwrap()
-        .0
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert_eq!(bytes, b"a saved page");
 }

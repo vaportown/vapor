@@ -134,27 +134,27 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
     }
 }
 
-/// The options of a launch before any `--`, without the primer's own arguments, so
-/// checks of the launch's shape see what the owner and Vapor's routing chose.
+/// The options of a launch before any `--`, without the primer and without the words that turn
+/// off Codex's question about updates, so checks of the launch's shape see what the owner and
+/// Vapor's routing chose.
 pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let options = &argv[..options_end(argv)];
-    let pair: Option<(&str, String)> = match kind {
-        ProviderKind::Claude => Some((CLAUDE_FLAG, PRIMER.to_owned())),
-        ProviderKind::Codex => Some(("-c", codex_setting())),
-        ProviderKind::Antigravity => None,
+    let [flag, no_question] = crate::codex::NO_UPDATE_QUESTION;
+    let own = match kind {
+        ProviderKind::Claude => vec![(CLAUDE_FLAG, PRIMER.to_owned())],
+        ProviderKind::Codex => vec![(flag, codex_setting()), (flag, no_question.to_owned())],
+        ProviderKind::Antigravity => Vec::new(),
     };
     let mut out = Vec::with_capacity(options.len());
     let mut i = 0;
-    while i < options.len() {
-        if let Some((flag, value)) = &pair
-            && options[i] == *flag
-            && options.get(i + 1).is_some_and(|v| v == value)
-        {
+    while let Some(option) = options.get(i) {
+        let value = options.get(i + 1);
+        if own.iter().any(|(f, v)| option == f && value == Some(v)) {
             i += 2;
-            continue;
+        } else {
+            out.push(option.as_str());
+            i += 1;
         }
-        out.push(options[i].as_str());
-        i += 1;
     }
     out
 }

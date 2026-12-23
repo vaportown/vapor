@@ -53,6 +53,8 @@ struct Mission {
     run: Option<(u64, Secs)>,
     /// When its turns began, and those on the reserve.
     began: Vec<Secs>,
+    /// Log boundary at the previous start, even if the daemon stopped mid-turn.
+    last_start: u64,
     reserve: Option<Secs>,
     /// How long news waited for a turn although a login had room.
     waited: Secs,
@@ -237,6 +239,7 @@ impl Week {
             own,
             run: None,
             began: Vec::new(),
+            last_start: 0,
             reserve: None,
             waited: 0,
         };
@@ -513,7 +516,8 @@ impl Week {
                 let choice = choices.get(pick % choices.len().max(1));
                 let words = choice.map_or("Yes.", String::as_str);
                 let text = format!("{key}? {words}");
-                mission.write(now, Author::Person, EntryKind::Answer, text);
+                let entry = mission.write(now, Author::Person, EntryKind::Answer, text);
+                entry.key = choice.map(|value| serde_json::json!([key, value]).to_string());
             }
         }
     }
@@ -736,10 +740,16 @@ impl Week {
         let Some(turn) = turn else {
             return Ok(());
         };
+        let new = &mission.log[mission.last_start as usize..turn.read as usize];
+        let requested = new.iter().any(|entry| {
+            entry.author == Author::Person
+                && matches!(entry.kind, EntryKind::Answer | EntryKind::Message)
+        });
+        mission.last_start = turn.read;
         mission.began.retain(|at| now < at + HOUR);
         mission.began.push(now);
-        if mission.began.len() > 6 {
-            return Err("it had more than six turns in an hour".into());
+        if mission.began.len() > 6 && !requested {
+            return Err("it exceeded six turns in an hour without a new answer or message".into());
         }
         if turn.reserve {
             let before = mission.reserve.replace(now);
@@ -810,6 +820,11 @@ impl Week {
         let now = self.now;
         if self.rex > now {
             return None;
+        }
+        // The worker's copy comes before Rex, also when Rex has the request already.
+        if self.faults && self.chance(3) {
+            self.happened("failing Git");
+            return Some((key, Pane::Stuck("git worktree: it failed".into())));
         }
         if let Some(id) = self.asked.get(&key) {
             // A daemon that stopped since then asked for it.
@@ -1074,7 +1089,7 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
             std::iter::once(status).chain(workers)
         });
         let all: String = before.chain(left).map(|line| line + "\n").collect();
-        format!("{all}Seed {seed}, {}: {why}", clock(week.now))
+        format!("{all}Test failed: seed {seed}, {}: {why}", clock(week.now))
     };
     week.run(7).map_err(|why| say(&week, why))?;
     week.faults = false;
@@ -1083,6 +1098,89 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
     Ok(week.kinds)
+}
+
+#[test]
+fn a_queued_retry_reaches_the_pane_the_person_reopened() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(2, &start());
+    for _ in 0..2 {
+        week.keeps()?;
+        week.now += 5;
+        week.happens()?;
+        week.keeps()?;
+        let session = week.sessions.get_mut("m-2-w1").unwrap();
+        assert_eq!(session.doing, Doing::Working);
+        session.alive = false;
+        session.does(
+            Doing::Closed(How::Crashed("signal 9".into())),
+            week.now,
+            None,
+        );
+    }
+    week.keeps()?;
+    week.asks(2, &tell("w1"));
+    let session = week.sessions.get_mut("m-2-w1").unwrap();
+    session.alive = true;
+    session.does(Doing::Idle { since: week.now }, week.now, None);
+    week.now += 29;
+    week.keeps()?;
+    assert!(week.typed.is_empty());
+    assert_eq!(week.seen(3).folder, Folder::Shared { taken: false });
+    week.now += 1;
+    week.keeps()?;
+    week.keeps()?;
+    assert_eq!(week.typed.len(), 1);
+    let worker = &week.missions[2].manager.workers[0];
+    assert_eq!(worker.panes, 2);
+    assert!(
+        worker
+            .tell
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("Fix the next page too.")
+    );
+    assert_eq!(week.seen(3).folder, Folder::Shared { taken: true });
+    Ok(())
+}
+
+#[test]
+fn a_jumping_clock_cannot_refill_the_mission_budget() -> Result<(), String> {
+    for (level, limit, window) in [(Level::Free, 6, HOUR), (Level::Low, 1, 6 * HOUR)] {
+        let mut week = Week::new(0, true);
+        for (_, room) in &mut week.logins {
+            *room = level;
+        }
+        let start = T0 + 120;
+        week.missions[0].write(
+            start,
+            Author::Vapor,
+            EntryKind::Problem,
+            "A check failed.".into(),
+        );
+        // Only the manager sees the clock jump. The simulation measures elapsed time.
+        for minute in 0..16 {
+            week.now = start + minute * MINUTE;
+            let wall = if minute % 2 == 0 {
+                week.now
+            } else {
+                week.now - 8 * HOUR
+            };
+            week.look(0, |view| View { now: wall, ..view }.look())?;
+            if let Some((id, _)) = week.missions[0].run {
+                week.look(0, |view| {
+                    View { now: wall, ..view }.ended(id, Outcome::Limit)
+                })?;
+            }
+        }
+        assert_eq!(week.missions[0].manager.turns, limit);
+        week.now = start + window;
+        week.look(0, |view| view.look())?;
+        assert_eq!(week.missions[0].manager.turns, limit + 1);
+    }
+    Ok(())
 }
 
 // [missions.next-check] [missions.start-once]
@@ -1110,6 +1208,7 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
         "crash",
         "daemon stops in a turn",
         "exit",
+        "failing Git",
         "late pane",
         "limit in a turn",
         "pane given up",

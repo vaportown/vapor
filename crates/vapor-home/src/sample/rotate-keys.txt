@@ -1,0 +1,25 @@
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+env=staging
+keys=config/keys/$env
+
+mkdir -p "$keys/old"
+openssl genpkey -algorithm ed25519 -out "$keys/next.pem"
+openssl pkey -in "$keys/next.pem" -pubout -out "$keys/next.pub"
+
+for host in $(cat "config/hosts/$env"); do
+  echo "$host"
+  scp -q "$keys/next.pub" "deploy@$host:/etc/api/keys/next.pub"
+  ssh "deploy@$host" sudo systemctl reload api
+done
+
+echo "Waiting until every machine knows the new key"
+for try in 1 2 3 4 5; do
+  curl -fsS "https://$env.example.com/keys" | grep -q next && break
+  sleep 5
+done
+
+mv "$keys/current.pem" "$keys/old/$(date +%F).pem"
+mv "$keys/next.pem" "$keys/current.pem"
+rm "$keys/next.pub"
+echo "The old key stays valid for 24 hours."

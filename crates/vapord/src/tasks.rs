@@ -8,6 +8,7 @@ use std::io;
 use std::path::Path;
 use vapor_store::VaporStore;
 
+use crate::home::needs::lost::BEGAN;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, HostId, LOST_FACET, ModelTier,
     NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId, TaskOrigin,
@@ -252,7 +253,14 @@ impl TaskStore {
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let provider = self.tasks.get(id)?.provider;
-        self.attach_registered(id, req, host, tier.map(|tier| (provider, tier)), now_secs)
+        self.attach_registered(
+            id,
+            req,
+            host,
+            tier.map(|tier| (provider, tier)),
+            now_secs,
+            None,
+        )
     }
 
     pub(crate) fn attach_registered(
@@ -262,7 +270,9 @@ impl TaskStore {
         host: Option<&HostId>,
         route: Option<(ProviderKind, ModelTier)>,
         now_secs: u64,
+        launch: Option<&vapor_proto::dispatch::Launched>,
     ) -> Option<TaskRecord> {
+        use vapor_proto::dispatch::Launched;
         let task = self.tasks.get_mut(id)?;
         // A native resume registers before starting Claude. The first wrapper
         // owns the intent, and a retired intent must refuse a delayed wrapper.
@@ -279,6 +289,13 @@ impl TaskStore {
         // The same session registering again (after an account switch) changes whose
         // process and account it is, not what the task was last doing.
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
+        let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
+        if let Some(ran) = launch {
+            task.facets
+                .insert(Launched::FACET.into(), serde_json::json!(ran));
+        } else if !same_login {
+            task.facets.remove(Launched::FACET);
+        }
         task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
         task.account_id = Some(req.account_id.clone());
@@ -288,13 +305,16 @@ impl TaskStore {
             task.provider = provider;
             task.tier = Some(tier);
         }
-        let provider = task.provider;
-        note_conversation(
-            task,
-            provider,
-            &req.account_id,
-            req.native_session_id.as_deref(),
-        );
+        // A resume may already have registered its conversation before the child ran.
+        if launch.is_none() || !same_login || req.native_session_id.is_some() {
+            let provider = task.provider;
+            note_conversation(
+                task,
+                provider,
+                &req.account_id,
+                req.native_session_id.as_deref(),
+            );
+        }
         if let Some(block) = req
             .rex_block
             .as_deref()
@@ -438,15 +458,19 @@ impl TaskStore {
         let working = task.state == TaskState::Working && task.attention.is_none();
         if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
             note_conversation(task, task.provider, &account, Some(id));
+            // Its pane went away because its program had ended. The person closed nothing.
+            task.facets.remove(crate::home::actions::ENDED);
         }
         task.state = TaskState::Failed;
         task.attention = None;
-        task.facets.insert(
-            LOST_FACET.to_owned(),
-            serde_json::json!({
-                "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
-            }),
-        );
+        let mut lost = serde_json::json!({
+            "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
+        });
+        // The recovery decides about the others, and compares their whole record.
+        if saved.is_none() {
+            lost[BEGAN] = session_id.began().into();
+        }
+        task.facets.insert(LOST_FACET.to_owned(), lost);
         task.headline = lost_headline(task);
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
@@ -457,9 +481,8 @@ impl TaskStore {
             .rex_block
             .as_deref()
             .is_some_and(|b| !b.trim().is_empty());
-        // Rex recovery also records Codex and Antigravity conversations.
-        // Only Claude accepts the separate manual resume command.
-        let known = saved.is_some() || task.resumable_conversation().is_some();
+        // Vapor's screen opens it again when it knows the conversation.
+        let known = task.facets.contains_key(NATIVE_SESSION_FACET);
         if task.origin == TaskOrigin::Terminal && !(hosted && known) {
             self.tasks.remove(&id);
         }
@@ -1063,7 +1086,7 @@ mod tests {
     #[test]
     fn lost_session_records_whether_it_was_waiting_before_the_sweep() {
         let mut store = TaskStore::new();
-        let request = adopt_request("lost-working", "current");
+        let request = adopt_request("vapor-4321-10", "current");
         let mut task = store.adopt(&request, Some(this_host()), None, 10);
         for before in [
             TaskState::Working,
@@ -1074,10 +1097,10 @@ mod tests {
             task.state = before;
             store.upsert(task.clone());
             let lost = store.session_lost(&request.session_id, 20).unwrap();
-            assert_eq!(
-                lost.facets[LOST_FACET]["working"],
-                before == TaskState::Working
-            );
+            let words = &lost.facets[LOST_FACET];
+            assert_eq!(words["working"], before == TaskState::Working);
+            assert_eq!(words["at"], 20);
+            assert_eq!(words[BEGAN], 10);
         }
     }
 
@@ -1102,11 +1125,12 @@ mod tests {
             assert_eq!(lost.state, TaskState::Failed);
             assert_eq!(lost.resumable_conversation(), None);
             assert_eq!(lost.facets[LOST_FACET]["rex_recovery"], true);
+            assert!(lost.facets[LOST_FACET].get(BEGAN).is_none());
 
-            // Without opt-in the same terminal exit follows its usual lifecycle.
+            // Without opt-in it waits for the person to open it again.
             store.upsert(task.clone());
-            store.session_lost(&request.session_id, 20).unwrap();
-            assert!(store.get(&task.id).is_none());
+            let lost = store.session_lost(&request.session_id, 20);
+            assert_eq!(store.get(&task.id), lost);
         }
     }
 

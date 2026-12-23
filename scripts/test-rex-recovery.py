@@ -11,7 +11,6 @@ while Rex is closed.
 
 import ast
 from contextlib import closing
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -54,11 +53,13 @@ else:
     conversation = str(uuid.uuid4())
 if name == "codex":
     file = Path(os.environ["CODEX_HOME"]) / "sessions/2026" / ("rollout-test-" + conversation + ".jsonl")
-    assert args[args.index("--model" if resume else "-m") + 1] == "fixture"
-    assert "model_reasoning_effort=persistent" in args
+    if not resume or (root / ".local/state/vapor/rex-recovery/enabled").exists():
+        assert args[args.index("--model" if resume else "-m") + 1] == "fixture"
+        assert "model_reasoning_effort=persistent" in args
 elif name == "claude":
     slug = "".join(c if c.isalnum() else "-" for c in os.getcwd())
-    file = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / slug / (conversation + ".jsonl")
+    profile = Path(os.environ.get("CLAUDE_CONFIG_DIR", root / ".claude"))
+    file = profile / "projects" / slug / (conversation + ".jsonl")
 else:
     profile = root / ".gemini/antigravity-cli"
     file = profile / "presence" / (conversation + ".lock")
@@ -110,6 +111,14 @@ def stop(process, crash=False):
             raise
 
 
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def exercise(root):
     home = root / ".config/vapor"
     home.mkdir(mode=0o700, parents=True)
@@ -127,19 +136,12 @@ def exercise(root):
                VAPOR_AGY_BIN=str(tools / "agy"), VAPOR_CLAUDE_BIN=str(tools / "claude"),
                DO_NOT_TRACK="1", VAPOR_DISABLE_UPDATES="1")
     (root / ".zshenv").write_text("export PATH=" + shlex.quote(env["PATH"]) + "\n")
-    # Inspect the private reservation before its single-use file is consumed.
-    # Stop the next launch at the boundary between Vapor and Rex.
     guard = """#!/bin/sh
 case "$*" in
-    *"args.moved"*)
+    *"Inspect one exact pane"*)
         if [ -f "$HOME/drop-view" ] && mkdir "$HOME/view-dropped" 2>/dev/null; then
             echo "$PPID" > "$HOME/view-dropped/observer"
             exit 1
-        fi ;;
-    *idempotency_key*)
-        if [ -f "$HOME/withhold" ]; then touch "$HOME/withheld"; exit 1; fi
-        if [ -d "$HOME/reserved" ]; then
-            cp "$HOME"/.local/state/vapor/rex-recovery/????????-????-????-????-???????????? "$HOME/reserved/"
         fi ;;
 esac
 exec """
@@ -171,6 +173,7 @@ exec """
 
     def start_host(directory=BIN):
         nonlocal host
+        sock.unlink(missing_ok=True)  # A crash leaves it behind.
         host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
                                  "--probe-interval-secs", "0"],
                                 env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -189,6 +192,43 @@ exec """
             return [json.loads(p.read_text()) for p in files]
         except FileNotFoundError:
             return []  # A wrapper consumed a reference during the scan.
+
+    def query(sql):
+        database = root / ".local/share/vapor/vapor.db"
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(sql).fetchall()
+
+    def tasks():
+        saved = query("SELECT record_json, facets_json FROM core_tasks WHERE deleted = 0")
+        return [(json.loads(record), json.loads(facets)) for record, facets in saved]
+
+    def openings():
+        """The key of each session that waits for its pane."""
+        return [facets["vapor.opening"] for record, facets in tasks()
+                if record["state"] == "launching" and not record.get("rex_block")]
+
+    def undecided():
+        """The sessions that ended, and that the service still has to offer or to leave out."""
+        return [facets for _, facets in tasks() if "began" in facets.get("vapor.lost", {})]
+
+    def offers():
+        """The open items about sessions that ended with Rex."""
+        found = json.loads(cli("notification", "ls"))["notifications"]
+        return [item for item in found if item["key"] == "rex/ended-sessions"]
+
+    def answer(action):
+        item, = offers()
+        cli("notification", "answer", item["id"], "--action", action)
+
+    def connection():
+        """The program through which the service talks to Rex."""
+        found = subprocess.check_output(["/usr/bin/pgrep", "-P", str(host.pid), "-f", " do - "], text=True)
+        pid, = map(int, found.split())
+        return pid
+
+    def group(block):
+        meta = rex("block", "inspect", block, "--json")
+        return rex("session", "inspect", meta["session_id"], "--json")
 
     working = {"codex", "agy"}
     earlier_service = PREVIOUS is not None
@@ -227,6 +267,35 @@ exec """
         assert any(r["wrapper"] == pid and r["child"] == visit["pid"] for r in records())
         os.kill(pid, signal.SIGKILL)
 
+    def crash(visited=None):
+        """Everything ends at once, as when the power fails. A wrapper that outlives the service
+        can't confirm the person's settings, and its record claims no work then."""
+        wrappers = [run["wrapper"] for run in visited or records()]
+        for pid in wrappers:
+            os.kill(pid, signal.SIGSTOP)
+        stop(host, True)
+        terminal.kill()
+        for pid in wrappers:
+            os.kill(pid, signal.SIGKILL)
+        terminal.wait(timeout=10)
+
+    def launch(name):
+        args = ["-m", "fixture", "-c", "model_reasoning_effort=persistent", "--", "Original prompt"]
+        rex("new", name, "--json", "--cwd", str(work), "--shell=none", "--keep-open",
+            "--", "/usr/bin/env", "PATH=" + env["PATH"], BIN / "vapor", name,
+            "--approvals", "auto" if PREVIOUS else "off",
+            *(args if name == "codex" else []))
+
+    def running(count):
+        """The last three clients, once the service knows their conversations."""
+        def known():
+            open_now = {facets.get("vapor.native_session", {}).get("id") for record, facets in tasks()
+                        if record["state"] not in ("exited", "failed")}
+            return open_now == {v["id"] for v in visits()[-3:]}
+        wait_for(lambda: len(visits()) >= count and known(), "missing client launch")
+        assert len(visits()) == count, "duplicate launch"
+        return {v["name"]: v for v in visits()[-3:]}
+
     host = terminal = None
     try:
         start_host(PREVIOUS or BIN)
@@ -254,11 +323,7 @@ exec """
             (root / (name + ".state")).write_text("IDLE" if name == "claude" else "WORKING")
             cli("harness", "add", "--id", name + ":fixture", "--provider", name,
                 "--label", name, "--config-dir", profile)
-            args = ["-m", "fixture", "-c", "model_reasoning_effort=persistent", "--", "Original prompt"]
-            rex("new", name, "--json", "--cwd", str(work), "--shell=none", "--keep-open",
-                "--", "/usr/bin/env", "PATH=" + env["PATH"], BIN / "vapor", name,
-                "--approvals", "auto" if PREVIOUS else "off",
-                *(args if name == "codex" else []))
+            launch(name)
 
         first = ready(3)
         if not PREVIOUS:
@@ -298,9 +363,7 @@ exec """
             working = set()
             resumed = ready(9)
             fresh = {resumed[n]["session"] for n in ("agy", "codex")}
-            database = root / ".local/share/vapor/vapor.db"
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-                disabled = {row[0] for row in db.execute("SELECT task FROM _vapor_session_approve WHERE enabled = 0")}
+            disabled = {row[0] for row in query("SELECT task FROM _vapor_session_approve WHERE enabled = 0")}
             assert disabled == {"session-" + session for session in fresh}
             for record in records():
                 if record["session"] in fresh:
@@ -322,8 +385,7 @@ exec """
         working = {"codex", "claude"}
         wait_for(lambda: recorded(current.values()) and "waiting" in cli("sessions"),
                  "missing activity or pending approval")
-        stop(host, True)
-        stop(terminal, True)
+        crash()
         start_rex()
         def restoring():
             return all((rex("block", "call", "-b", v["block"], "process", optional=True) or {})
@@ -336,45 +398,64 @@ exec """
 
         old = current["codex"]
         block = old["block"]
-        reserved = root / "reserved"
-        reserved.mkdir(mode=0o700)
-        meta = rex("block", "inspect", block, "--json")
-        session = meta["session_id"]
+        meta, before = rex("block", "inspect", block, "--json"), group(block)
         shell = process(block)["child"]["pid"]
         assert shell != old["wrapper"]
         interrupt(old)
         wait_for(lambda: process(block).get("foreground", {}).get("pid") == shell, "shell not ready")
         rex("send", "-b", block, "DRAFT TEXT TO KEEP")
-        wait_for(lambda: len(visits()) >= 10, "missing recovery tab")
+        wait_for(lambda: len(visits()) >= 10, "the lost session was not opened again")
         new = visits()[-1]
         assert new["id"] == old["id"] and new["block"] != block and new["resume"]
         assert new["prompts"] == 1 and not new["replayed"]
-        saved = [json.loads(path.read_text()) for path in reserved.iterdir()]
-        previous, = [item["replacement"] for item in saved if item["block"] == block]
-        assert previous["block"] == block and previous["session"] == session
-        assert previous["previous"] == list(hashlib.sha256(meta["block"]["label"].encode()).digest())
-        wait_for(lambda: rex("block", "inspect", block, "--json")["block"]["label"].startswith("Moved to"),
-                 "original pane did not show the move")
         assert "DRAFT TEXT TO KEEP" in rex("capture", "-b", block, "--trim")
-        assert rex("block", "inspect", new["block"], "--json")["session_id"] == session
-        assert rex("session", "inspect", session, "--json")["active_window_id"] == meta["block"]["window_id"]
+        assert rex("block", "inspect", block, "--json")["block"]["label"] == meta["block"]["label"]
+        assert group(block)["active_window_id"] == before["active_window_id"]
+        assert group(new["block"])["label"] == "Sessions"
         assert len(visits()) == 10 and rows() == original
-        print("Recovery verified the label fingerprint and preserved the old shell, draft, focus, and record.")
+        print("A lost session opened in Vapor's group and left the old shell, draft, focus, and label alone.")
 
-        (root / "withhold").touch()
-        interrupt(current["agy"])
-        wait_for(lambda: (root / "withheld").exists(), "service did not reserve a replacement")
+        # Stop the service after it wrote down the opening, and before Rex heard of it.
+        rex_link, lost = connection(), current["agy"]
+        os.kill(rex_link, signal.SIGSTOP)
+        interrupt(lost)
+        wait_for(lambda: openings() and all(r["session"] != lost["session"] for r in records()),
+                 "the service did not write down the opening")
+        crash()
+        os.kill(rex_link, signal.SIGKILL)
         assert len(visits()) == 10
-        stop(host, True)
-        stop(terminal, True)
-        (root / "withhold").unlink()
         # Withhold the disposable server's layout, keeping its machine identity
         # and normal resume support. --restore=false would disable reporting.
         (root / "state/servers").rename(root / "lost-layout")
         start_rex()
         start_host()
         current = verify(13, same=False)
-        print("A fresh layout recovered each conversation once, including an interrupted tab launch.")
+        print("A fresh layout recovered each conversation once, including an interrupted opening.")
+
+        # Rex closes a pane with a hangup. So a pane whose program ended by another signal was
+        # not closed by the person, also when nobody was there to see it. Without the service,
+        # a wrapper can't confirm the person's settings, and its record claims no work.
+        old = current["claude"]
+        marks = root / ".local/state/vapor/rex-recovery"
+        stop(host)
+        wait_for(lambda: any(r["session"] == old["session"] and not r["working"] for r in records()),
+                 "the wrapper kept claiming work without the service")
+        os.kill(old["wrapper"], signal.SIGTERM)
+        wait_for(lambda: any(marks.glob("*.ended")), "the wrapper did not record the signal")
+        wait_for(lambda: gone(old["wrapper"]), "the signal did not end the wrapper")
+        rex("block", "close", old["block"])
+        start_host()
+        wait_for(lambda: len(visits()) >= 14, "the session that a signal ended was not reopened")
+        new = visits()[-1]
+        assert new["name"] == "claude" and new["id"] == old["id"] and new["resume"]
+        assert new["block"] != old["block"] and not new["prompts"] and not new["replayed"]
+        # The session goes on with the settings of that last record.
+        working = {"codex"}
+        wait_for(lambda: recorded([current["codex"], current["agy"], new]) and not any(marks.glob("*.ended")),
+                 "the reopened session did not replace the marked record")
+        assert len(visits()) == 14 and rows() == original
+        current["claude"] = new
+        print("A session whose wrapper a signal ended opened again after its pane was gone.")
 
         rex("block", "close", current["codex"]["block"])
         (root / "agy.state").write_text("exit")
@@ -384,8 +465,42 @@ exec """
         interrupt(current["claude"])
         wait_for(lambda: "working" not in cli("sessions") and "idle " not in cli("sessions"),
                  "service did not observe the last wrapper exit")
-        assert len(visits()) == 13
+        assert len(visits()) == 14
         print("Normal exit, pane close, and opt-out stayed closed.")
+
+        # Nothing opens by itself from here on. One item offers the sessions that end with Rex,
+        # and none of the three above.
+        wait_for(lambda: not undecided(), "the session that ended alone was not settled")
+        for name in CLIENTS:
+            (root / (name + ".state")).write_text("IDLE")
+            launch(name)
+        before = running(17)
+        stop(terminal)
+        start_rex()
+        wait_for(offers, "nothing offered the sessions that ended with Rex")
+        wait_for(lambda: [item["title"] for item in offers()] == ["3 sessions ended with Rex."],
+                 "the item counted the wrong sessions")
+        answer("approve")
+        after = running(20)
+        for name, visit in after.items():
+            assert visit["resume"] and visit["id"] == before[name]["id"]
+            assert visit["block"] != before[name]["block"]
+            assert not visit["prompts"] and not visit["replayed"]
+        assert not offers() and not undecided()
+        # The same after a restart of the machine. The item outlives the service.
+        crash(after.values())
+        start_rex()
+        start_host()
+        wait_for(lambda: [item["title"] for item in offers()] == ["3 sessions ended with Rex."],
+                 "nothing offered the sessions that ended with the machine")
+        shown = offers()
+        stop(host)
+        start_host()
+        assert offers() == shown
+        answer("dismiss")
+        wait_for(lambda: not undecided(), "the dismissed sessions were not settled")
+        assert not offers() and len(visits()) == 20
+        print("Without recovery, one item offered the sessions that ended with Rex and opened each once.")
     finally:
         try:
             stop(terminal)

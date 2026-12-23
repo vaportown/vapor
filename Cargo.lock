@@ -1488,7 +1488,6 @@ dependencies = [
  "vapor-proto",
  "vapor-providers",
  "vapor-search",
- "vapor-store",
  "vapor-telemetry",
  "vapor-test-support",
  "vapor-tls",
@@ -1515,20 +1514,6 @@ dependencies = [
  "serde",
  "serde_json",
  "vapor-proto",
-]
-
-[[package]]
-name = "vapor-files"
-version = "0.8.0"
-dependencies = [
- "ring",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "vapor-os",
- "vapor-store",
- "zeroize",
 ]
 
 [[package]]
@@ -1647,10 +1632,8 @@ dependencies = [
 name = "vapor-store"
 version = "0.8.0"
 dependencies = [
- "http",
  "libmimalloc-sys",
  "proptest",
- "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1701,6 +1684,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "toml_edit",
  "vapor-os",
  "vapor-test-support",
 ]
@@ -1717,7 +1701,6 @@ name = "vapord"
 version = "0.8.0"
 dependencies = [
  "axum",
- "base64",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -1737,7 +1720,6 @@ dependencies = [
  "tower",
  "vapor-core",
  "vapor-events",
- "vapor-files",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",
@@ -1748,7 +1730,6 @@ dependencies = [
  "vapor-test-support",
  "vapor-tls",
  "vapor-update",
- "vapor-vt",
 ]
 
 [[package]]

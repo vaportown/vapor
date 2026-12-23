@@ -228,6 +228,14 @@ fn codex(_: &Path) -> Vec<Value> {
         ),
         item(
             json!({"type": "FileChange", "status": "declined", "changes": {
+            "/work/app/refused.rs": {"type": "add", "content": "hidden\n"}}}),
+        ),
+        item(
+            json!({"type": "FileChange", "status": "failed", "changes": {
+            "/work/app/failed.rs": {"type": "delete", "content": "hidden\n"}}}),
+        ),
+        item(
+            json!({"type": "FileChange", "status": "in_progress", "changes": {
             "/work/app/hidden.rs": {"type": "add", "content": "hidden\n"}}}),
         ),
         item(json!({"type": "ImageView", "path": "file:///work/app/a%20b.png"})),
@@ -310,6 +318,9 @@ fn antigravity(_: &Path) -> Vec<Value> {
         back(13, "DONE", "Two results"),
         // Nobody has allowed this one so far.
         plans(14, "", json!([edit("Target", json!("hidden"))])),
+        back(15, "RUNNING", ""),
+        plans(16, "", json!([write(false)])),
+        back(17, "ERROR", ""),
     ]
 }
 
@@ -342,9 +353,124 @@ fn claude_code_tells_what_it_did() {
         "Used tracker find_issue crash\n None open",
         "Asked And the docs",
         "Asked /review 12",
-        "Ran sleep 9",
     ];
     assert_eq!(told(ProviderKind::Claude), expected);
+}
+
+#[test]
+fn claude_waits_for_permission_and_keeps_refusal_instructions_out_of_the_preview() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Bash", json!({"command": "make report"})),
+        calls("2", "PowerShell", json!({"command": "make index"})),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        back("2", "hidden", json!("User rejected tool use")),
+        back(
+            "1",
+            "The user doesn't want to proceed with this tool use. hidden",
+            Value::Null,
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command make index\n!refused",
+        ]
+    );
+}
+
+#[test]
+fn codex_distinguishes_declined_commands_from_failed_exits() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let command = |status: &str, code: Value| {
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "status": status, "command": ["sh", "-c", "cat notes"],
+            "parsed_cmd": [{"type": "read", "path": "notes"}], "exit_code": code}}})
+    };
+    bench.add(&lines(&[
+        json!({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "status": "declined", "command": ["make", "report"],
+            "aggregated_output": "hidden"}}}),
+        command("declined", Value::Null),
+        command("in_progress", Value::Null),
+        command("unknown", Value::Null),
+        command("failed", Value::Null),
+        command("failed", json!(2)),
+        command("completed", json!(0)),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command cat notes\n!refused",
+            "Used Command cat notes\n!failed",
+            "Ran cat notes\n!Exit code 2",
+            "Read notes",
+        ]
+    );
+}
+
+#[test]
+fn antigravity_hides_proposals_and_reports_denials_without_the_clients_instructions() {
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    let call = |cmd: &str| json!({"name": "run_command", "args": {"CommandLine": cmd}});
+    let result = |step: u64, status: &str, text: &str| json!({"type": "GENERIC", "step_index": step, "status": status, "content": text});
+    bench.add(&lines(&[
+        json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
+            "tool_calls": [call("make report"), call("make index")]}),
+        result(2, "WAITING", ""),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        result(2, "CANCELED", "hidden"),
+        result(
+            3,
+            "ERROR",
+            "Created At: 10:00\nUser denied permission to run command: hidden",
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Command make report\n!refused",
+            "Used Command make index\n!refused",
+        ]
+    );
+}
+
+#[test]
+fn claude_waits_for_the_edit_result_and_distinguishes_refusals_from_errors() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.add(&lines(&[
+        calls("1", "Edit", json!({"file_path": "a.rs"})),
+        calls(
+            "2",
+            "Write",
+            json!({"file_path": "b.rs", "content": "hidden"}),
+        ),
+        calls("3", "NotebookEdit", json!({"notebook_path": "c.ipynb"})),
+    ]));
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[
+        back("2", "", json!("Error: read only")),
+        back("1", "", json!("User rejected tool use")),
+        back(
+            "3",
+            "The user doesn't want to proceed with this tool use. Hidden feedback.",
+            Value::Null,
+        ),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Edit a.rs\n!refused",
+            "Used Edit b.rs\n!failed",
+            "Used Edit c.ipynb\n!refused",
+        ]
+    );
 }
 
 #[test]
@@ -359,6 +485,8 @@ fn codex_tells_what_it_did() {
         "Edited src/a.rs +2 -0\n+a\n+b",
         "Edited src/b.rs +0 -1\n-x",
         "Edited src/c.rs +2 -1\n-old\n+new\n+more",
+        "Used Edit refused.rs\n!refused",
+        "Used Edit failed.rs\n!failed",
         "Read a b.png",
         "Used tracker find_issue crash\n None open",
         "Used tracker close\n!No such issue",
@@ -376,12 +504,93 @@ fn antigravity_tells_what_it_did() {
         "Ran cargo test\n one\n two",
         "Ran false\n!Exit code 3",
         "Edited src/parse.rs +2 -1\n-old\n+new\n+more",
-        "Edited src/parse.rs\n!The person said no",
+        "Used Edit src/parse.rs\n!refused",
         "Edited new.md +2 -0\n+a\n+b",
         "Edited new.md\n+a\n+b",
         "Used search_web parsers\n Two results",
+        "Used Edit new.md\n!failed",
     ];
     assert_eq!(told(ProviderKind::Antigravity), expected);
+}
+
+#[test]
+fn the_first_request_is_the_first_that_the_person_typed() {
+    for client in CLIENTS {
+        let bench = Bench::new(client);
+        assert_eq!(bench.record.first_request(), None);
+        bench.add(&lines(&rows(client, &bench.home)));
+        bench.add(&lines(&rows(client, &bench.home)));
+        let first = bench.record.first_request();
+        assert_eq!(first.as_deref(), Some("Fix the parser"), "{client:?}");
+    }
+    let bench = Bench::new(ProviderKind::Claude);
+    bench.add(b"{half a row\n");
+    bench.add(&lines(&[asks("Vapor: The checks passed."), asks("Go on")]));
+    assert_eq!(bench.record.first_request().as_deref(), Some("Go on"));
+    // Another conversation's words stand at the start of a copy.
+    let copied = with(asks("hidden"), "forkedFrom", json!({"sessionId": "one"}));
+    let copy = json!({"type": "session_meta", "payload": {"id": ID, "forked_from_id": "one"}});
+    for (client, first) in [(ProviderKind::Claude, copied), (ProviderKind::Codex, copy)] {
+        let bench = Bench::new(client);
+        bench.add(&lines(&[first]));
+        bench.add(&lines(&rows(client, &bench.home)));
+        assert_eq!(bench.record.first_request(), None, "{client:?}");
+    }
+}
+
+#[test]
+fn mission_previews_and_first_requests_begin_with_the_brief_or_task() {
+    let chat = "You are the chat of a Vapor mission. The person talks to you here. \
+                Vapor starts workers, reads their results, and checks on the mission.";
+    let worker = "You are w1, a worker of the Vapor mission \"Parser\". Do the work below \
+                  and nothing else. You work in /work/app.\n\n    vapor mission log --result \"TEXT\"";
+    let brief = "Check the parser.\n\nThe brief:\n\nKeep the examples.";
+    let log = "hidden".repeat(TEXT / 5);
+    let restart = "You began this before, and Vapor can't bring that conversation back. \
+                   This came after it:";
+    let ordinary = "Review this heading.\n\nYour work:\n\nKeep it.";
+    for client in CLIENTS {
+        let request = |text: &str| match client {
+            ProviderKind::Claude => asks(text),
+            ProviderKind::Codex => json!({"type":"event_msg","payload":{
+                "type":"item_completed","item":{"type":"UserMessage",
+                "content":[{"type":"text","text":text}]}}}),
+            ProviderKind::Antigravity => json!({"step_index":0,"type":"USER_INPUT","status":"DONE",
+                "content":format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<METADATA>hidden</METADATA>")}),
+        };
+        for (prompt, expected) in [
+            (format!("{chat}\n\nThe brief:\n\n{brief}"), brief),
+            (
+                format!(
+                    "{chat}\n\nThe newest entries of the log:\n\n- w1: {log}\n\nThe brief:\n\n{brief}"
+                ),
+                brief,
+            ),
+            (
+                format!("{worker}\n\nYour work:\n\nAdd tests."),
+                "Add tests.",
+            ),
+            (
+                format!("{worker}\n\nYour work:\n\nAdd tests.\n\n{restart}\n\nRun them."),
+                "Add tests.\n\nRun them.",
+            ),
+            (ordinary.to_owned(), ordinary),
+        ] {
+            let mut bench = Bench::new(client);
+            bench.add(&lines(&[request(&prompt)]));
+            assert_eq!(
+                bench.record.first_request().as_deref(),
+                Some(expected),
+                "{client:?}"
+            );
+            assert_eq!(bench.read(), [format!("Asked {expected}")], "{client:?}");
+        }
+        // An incomplete opening has no words of the person's own.
+        let mut bench = Bench::new(client);
+        bench.add(&lines(&[request(chat), request(worker), request("Go on.")]));
+        assert_eq!(bench.record.first_request().as_deref(), Some("Go on."));
+        assert_eq!(bench.read(), ["Asked Go on."]);
+    }
 }
 
 #[test]
@@ -421,6 +630,22 @@ fn only_the_end_is_read_and_then_only_what_is_new() {
     file.write_all(b"New").unwrap();
     bench.add(&lines(&[asks("More words")]));
     assert_eq!(bench.read(), ["Asked Old words", &last, "Asked More words"]);
+}
+
+#[test]
+fn a_large_append_continues_on_the_next_look_even_if_the_writer_stops() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[asks("One")]));
+    // A long, malformed line ends just before a valid row that crosses the limit.
+    let file = OpenOptions::new().write(true).open(&bench.path).unwrap();
+    file.set_len(tail::LIMIT - 10).unwrap();
+    bench.add(b"\n");
+    bench.add(&lines(&[asks("Two"), asks("Three")]));
+
+    assert_eq!(bench.read(), ["Asked One"]);
+    assert_eq!(bench.read(), ["Asked One", "Asked Two", "Asked Three"]);
+    assert!(!bench.record.read().unwrap());
 }
 
 #[test]
@@ -471,6 +696,20 @@ fn broken_and_huge_lines_are_passed_over() {
     bench.add(rest);
     bench.add(&lines(&[asks("Two")]));
     assert_eq!(bench.read(), ["Asked One", "Asked Two"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_file_with_the_same_last_bytes_drops_its_old_words() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    // The entire boundary mark is identical in the two files.
+    let last = asks(&"x".repeat(300));
+    bench.add(&lines(&[asks("Old"), last.clone()]));
+    assert_eq!(bench.read()[0], "Asked Old");
+    let other = bench.path.with_extension("new");
+    fs::write(&other, lines(&[asks("New"), last, asks("More")])).unwrap();
+    fs::rename(&other, &bench.path).unwrap();
+    assert_eq!(bench.read()[0], "Asked New");
 }
 
 #[test]

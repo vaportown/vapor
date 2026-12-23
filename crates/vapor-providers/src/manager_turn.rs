@@ -3,10 +3,15 @@
 
 //! One turn of a mission's manager.
 //!
-//! A client runs once, without a screen, and ends with one answer in a fixed shape. It gets
-//! tools that read, the turn's own folder, and the mission's folder. Its environment holds no
-//! token of Vapor's, and it keeps no conversation. So a turn that fails, hangs, or answers
-//! nonsense has changed nothing, and the next one can run on any other login.
+//! A client runs once, without a screen, and ends with one answer in a fixed shape. Its
+//! environment holds no token of Vapor's, and it keeps no conversation. So a turn that fails,
+//! hangs, or answers nonsense has changed nothing, and the next one can run on any other login.
+//!
+//! A repository, or what a worker wrote, may hold words that ask for something else. So no
+//! client gets a tool that runs, writes, or fetches. Claude Code can read, because it keeps to
+//! the folders that it gets. Codex reads with a shell, which sees the whole disk, and
+//! Antigravity asks before it reads, which nobody can answer here. Both get no tools, and
+//! everything they need is in the prompt.
 
 mod facts;
 
@@ -15,13 +20,14 @@ pub use facts::Facts;
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use crate::claude::slug_for_cwd;
 use crate::claude_usage::civil_from_days;
+use crate::digest::agy;
 use crate::mission_routing::executable;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use vapor_core::missions::Outcome;
 use vapor_os::process::{kill_group, own_group};
 use vapor_proto::home::Secs;
@@ -103,14 +109,17 @@ const CODEX: &[&str] = &[
     "--skip-git-repo-check",
     "--no-subagents",
     "-c",
+    r#"approval_policy="never""#,
+    "-c",
     r#"web_search="disabled""#,
     "-c",
     "mcp_servers={}",
     "--json",
 ];
 
-/// Its shell stays, because it reads files with that. The sandbox keeps it from writing.
 const CODEX_OFF: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
     "browser_use",
     "computer_use",
     "apps",
@@ -121,17 +130,7 @@ const CODEX_OFF: &[&str] = &[
     "goals",
 ];
 
-const ANTIGRAVITY: &[&str] = &[
-    "--sandbox",
-    "--no-server",
-    "--disable-slash-commands",
-    "--settings",
-    r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#,
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-];
+const MANAGER: &str = "vapor-manager";
 
 /// Whether this client is on this computer.
 pub fn installed(provider: ProviderKind) -> bool {
@@ -150,11 +149,11 @@ pub struct Job<'a> {
     pub model: &'a [String],
     /// Holds what [`Facts::write`] wrote.
     pub dir: &'a Path,
-    /// The mission's folder.
-    pub folder: &'a Path,
+    /// The folders of the mission and of its workers, for a client that can read.
+    pub folders: &'a [&'a Path],
     pub prompt: &'a str,
     /// From [`Facts::shape`].
-    pub shape: &'a Value,
+    pub shape: &'a str,
     /// The person's home folder.
     pub home: &'a Path,
 }
@@ -165,9 +164,8 @@ pub struct Call {
     /// What it reads from its standard input.
     pub input: String,
     pub provider: ProviderKind,
-    /// Where Antigravity keeps conversations. The one of this turn goes when it is over, so
-    /// that the person's own list stays theirs.
-    pub brain: Option<PathBuf>,
+    /// The login's command and conversation directory, for Antigravity only.
+    pub forget: Option<(Command, PathBuf)>,
 }
 
 impl Job<'_> {
@@ -182,23 +180,27 @@ impl Job<'_> {
 
     fn call_with(&self, program: &Path, env: Vec<(String, String)>) -> Result<Call, String> {
         let provider = self.login.provider;
-        let mut command = Command::new(program);
-        clean(command.current_dir(self.dir), env);
+        let new = |env| {
+            let mut command = Command::new(program);
+            clean(command.current_dir(self.dir), env);
+            command
+        };
+        let mut command = new(env.clone());
         let mut input = self.prompt.to_owned();
-        let mut brain = None;
-        // A folder that is gone would stop the client. The manager reads that it is gone.
-        let folder = self.folder.is_dir().then_some(self.folder);
-        let folder = folder.into_iter().flat_map(|f| [Path::new("--add-dir"), f]);
+        let mut forget = None;
         match provider {
             ProviderKind::Claude => {
                 command.args(CLAUDE).args(self.model);
-                command.arg("--json-schema").arg(self.shape.to_string());
-                command.args(folder);
+                command.arg("--json-schema").arg(self.shape);
+                // A folder that is gone would stop the client.
+                for folder in self.folders.iter().filter(|folder| folder.is_dir()) {
+                    command.arg("--add-dir").arg(folder);
+                }
             }
             ProviderKind::Codex => {
                 let shape = self.dir.join("answer.json");
-                std::fs::write(&shape, self.shape.to_string()).map_err(|e| e.to_string())?;
-                command.args(CODEX);
+                std::fs::write(&shape, self.shape).map_err(|e| e.to_string())?;
+                command.args(crate::codex::NO_UPDATE_QUESTION).args(CODEX);
                 command.args(CODEX_OFF.iter().flat_map(|off| ["--disable", *off]));
                 command.arg("--output-schema").arg(shape);
                 command.args(self.model).arg("-");
@@ -206,18 +208,26 @@ impl Job<'_> {
             // Its own way to fix the shape gets in the way of plain JSON, so it only gets the
             // words.
             ProviderKind::Antigravity => {
-                command.args(ANTIGRAVITY).args(self.model).args(folder);
+                agy::agent(
+                    &mut command,
+                    self.dir,
+                    MANAGER,
+                    self.model,
+                    "Decide what a mission does next",
+                    "Return only the requested JSON.",
+                )
+                .map_err(|e| e.to_string())?;
                 command.args(["--print", ""]);
                 let frame = json!({"event": "user", "message": {"content": self.prompt}});
                 input = format!("{frame}\n");
-                brain = Some(own_folder(self.login, self.home).join("brain"));
+                forget = Some((new(env), own_folder(self.login, self.home).join("brain")));
             }
         }
         Ok(Call {
             command,
             input,
             provider,
-            brain,
+            forget,
         })
     }
 }
@@ -255,16 +265,27 @@ impl Drop for Running {
 }
 
 enum Heard {
-    Line(Vec<u8>),
+    Line(Vec<u8>, bool),
     Noise(Vec<u8>),
 }
 
 impl Call {
+    fn manager_conversation(&self, line: &[u8]) -> Option<String> {
+        let work = self.command.get_current_dir()?.canonicalize().ok()?;
+        let mut args = self.command.get_args().skip_while(|arg| *arg != "--model");
+        agy::initialize(line, &work, MANAGER, args.nth(1)?.to_str()?)
+    }
+
     /// Runs the client to the end of its turn, for at most `limit`. `stop` is asked several
     /// times a second, and a turn that it stops has no outcome.
     pub fn run(mut self, limit: Duration, stop: &dyn Fn() -> bool) -> Option<Outcome> {
         let failed = |why: &str| Some(Outcome::Failed(why.into()));
-        let (began, deadline) = (SystemTime::now(), Instant::now() + limit);
+        let deadline = Instant::now() + limit;
+        let started = self
+            .forget
+            .as_ref()
+            .and_then(|_| agy::forget::started(&self.command, MANAGER));
+        let mut conversation = None;
         let command = own_group(&mut self.command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -284,7 +305,8 @@ impl Call {
         // These threads end with the client.
         let (send, heard) = mpsc::channel();
         let noise = send.clone();
-        std::thread::spawn(move || stdin.write_all(self.input.as_bytes()));
+        let input = std::mem::take(&mut self.input);
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
         std::thread::spawn(move || lines(stdout, &send));
         std::thread::spawn(move || {
             let mut some = [0; NOISE];
@@ -304,7 +326,12 @@ impl Call {
             }
             let ended = running.ended();
             match heard.recv_timeout(TICK) {
-                Ok(Heard::Line(line)) => said.line(self.provider, &line),
+                Ok(Heard::Line(line, first)) => {
+                    if first && started.is_some() {
+                        conversation = self.manager_conversation(&line);
+                    }
+                    said.line(self.provider, &line);
+                }
                 Ok(Heard::Noise(more)) => {
                     noise.extend(more);
                     noise.drain(..noise.len().saturating_sub(NOISE));
@@ -316,25 +343,19 @@ impl Call {
             }
         };
         drop(running);
-        if let (Some(brain), Some(id)) = (&self.brain, &said.kept) {
-            forget(&brain.join(id), began);
+        if let (Some((command, brain)), Some(id), Some(started)) =
+            (self.forget, conversation, started)
+        {
+            agy::forget::later(command, brain, id, started);
         }
         outcome
-    }
-}
-
-/// Removes the folder of a conversation that is newer than `began`.
-fn forget(conversation: &Path, began: SystemTime) {
-    let made = std::fs::symlink_metadata(conversation)
-        .and_then(|at| at.created().or_else(|_| at.modified()));
-    if made.is_ok_and(|made| made + Duration::from_secs(2) >= began) {
-        let _ = std::fs::remove_dir_all(conversation);
     }
 }
 
 fn lines(out: impl Read, send: &mpsc::Sender<Heard>) {
     let mut out = BufReader::new(out);
     let mut starts = true;
+    let mut first = true;
     loop {
         let mut line = Vec::new();
         match out.by_ref().take(LINE as u64).read_until(b'\n', &mut line) {
@@ -344,9 +365,10 @@ fn lines(out: impl Read, send: &mpsc::Sender<Heard>) {
         let ends = line.ends_with(b"\n");
         let whole = starts && (ends || line.len() < LINE);
         starts = ends;
-        if whole && send.send(Heard::Line(line)).is_err() {
+        if whole && send.send(Heard::Line(line, first)).is_err() {
             return;
         }
+        first = false;
     }
 }
 
@@ -360,8 +382,6 @@ struct Said {
     trouble: String,
     /// The start of an object that spans several lines.
     part: Vec<u8>,
-    /// The conversation that Antigravity keeps of this turn.
-    kept: Option<String>,
 }
 
 impl Said {
@@ -395,10 +415,6 @@ impl Said {
                 self.message = text(&frame["item"]["text"]);
             }
             (ProviderKind::Codex, Some("turn.completed"), _) => self.done = true,
-            (ProviderKind::Antigravity, _, Some("init")) => {
-                let id = frame["session_id"].as_str();
-                self.kept = id.filter(|id| is_conversation_id(id)).map(str::to_owned);
-            }
             (ProviderKind::Antigravity, _, Some("result")) => {
                 self.done = frame["result"]["status"] == "SUCCESS";
                 self.message = text(&frame["result"]["response"]);

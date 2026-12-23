@@ -417,12 +417,14 @@ pub(crate) fn record_harness_changed(
     record_harness(state, event_type, id, session, data);
     // The login's details show it.
     state.usage_notes().read_changes_again();
+    crate::home::usage::items::refresh(state);
     crate::home::touch(state);
 }
 
 /// Records that a harness was removed from the pool.
 pub(crate) fn record_harness_removed(state: &DaemonState, id: &AccountId) {
     record_harness(state, "harness.removed", id, None, serde_json::json!({}));
+    crate::home::usage::items::refresh(state);
 }
 
 fn record_harness(
@@ -586,8 +588,6 @@ pub(crate) enum HostRule {
     Remote,
     /// A Unix socket: `Host` is absent or names a loopback address.
     Socket,
-    /// Requests the relay agent builds in this process: they carry no `Host`.
-    Relay,
 }
 
 #[derive(Clone)]
@@ -629,8 +629,8 @@ fn split_host(host: &str) -> Option<(&str, Option<u16>)> {
 
 fn host_allowed(rule: HostRule, host: Option<&str>) -> bool {
     match (rule, host) {
-        (HostRule::Remote, _) | (HostRule::Relay, None) | (HostRule::Socket, None) => true,
-        (HostRule::Relay, Some(_)) | (HostRule::Loopback(_), None) => false,
+        (HostRule::Remote, _) | (HostRule::Socket, None) => true,
+        (HostRule::Loopback(_), None) => false,
         (HostRule::Socket, Some(host)) => {
             split_host(host).is_some_and(|(name, _)| loopback_name(name))
         }
@@ -826,13 +826,9 @@ pub(crate) fn routes(
         .merge(crate::notifications_v2::routes())
         .fallback(not_found);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        routes
-            // Presence stays on the host: never through Cloud Relay or another interface.
-            .merge(crate::presence::routes())
-            .merge(crate::attention::routes())
-            .merge(
-                crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
-            )
+        routes.merge(crate::presence::routes()).merge(
+            crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
+        )
     } else {
         routes
     };
@@ -958,10 +954,8 @@ async fn meta(
             vapor_proto::chapters::SUMMARIES_FEATURE,
             vapor_proto::chapters::BOUND_SUMMARIES_FEATURE,
             vapor_proto::chapters::REPLY_EXCERPT_FEATURE,
-            vapor_proto::chapters::ORIGINAL_FEATURE,
             "history-auto-summaries-v1",
             "history-auto-summaries-v2",
-            "routing-review-v1",
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
                 vec![
@@ -1000,13 +994,14 @@ fn filter(query: &PageQuery) -> EventFilter {
     }
 }
 
-/// Removes the events that stay on this host from a page read off it: presence
-/// changes never leave through Cloud Relay or a listener on another interface.
+/// Removes the events that stay on this host from a page read off it. Older versions
+/// recorded whether the person was there, and that never leaves through a listener on
+/// another interface.
 /// `next` still moves past them, so the reader does not scan them again.
 fn withhold_host_only(rule: HostRule, page: &mut Page) {
     if !matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         page.events
-            .retain(|event| event.event_type.as_str() != vapor_events::presence::CHANGED);
+            .retain(|event| event.event_type.as_str() != "machine.presence.changed");
     }
 }
 

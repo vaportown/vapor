@@ -26,7 +26,7 @@ pub struct Input<'a> {
     pub response: &'a str,
 }
 
-use vapor_proto::missions::DigestOutcome as Outcome;
+use vapor_proto::chapters::DigestOutcome as Outcome;
 
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -101,8 +101,6 @@ pub struct CacheCreation {
 pub struct Attempt {
     /// Usage may be present for a call that returned an invalid answer.
     pub usage: Option<Usage>,
-    /// A single matching API request, including server wait and input processing.
-    pub api_ms: Option<u64>,
     pub digest: Option<Digest>,
     /// An independently verified turn with contradictory chapter instructions.
     pub turn_only: Option<String>,
@@ -171,15 +169,10 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
         .filter(|_| observed && envelope["is_error"] == false && envelope["subtype"] == "success")
         .map(|text| parse_answer(text, input))
         .unwrap_or_default();
-    let api_ms = usage
-        .as_ref()
-        .and_then(|_| envelope["duration_api_ms"].as_u64())
-        .filter(|time| *time > 0 && *time <= 86_400_000);
     Attempt {
         usage,
         digest,
         turn_only,
-        api_ms,
     }
 }
 
@@ -235,17 +228,6 @@ pub(crate) fn authorize_input(
     approval.grant(&mut live) && live()
 }
 
-/// The caller must admit a concrete release, the source's vendor, and its cap.
-/// Failure after dispatch leaves the host's reservation open for reconciliation.
-pub fn run(
-    account: &AccountRecord,
-    route: &crate::mission_routing::ModelRoute,
-    reserved_microfuel: u64,
-    input: &Input<'_>,
-) -> Result<Attempt, &'static str> {
-    run_unbound(account, route, reserved_microfuel, input, || true)
-}
-
 fn run_unbound(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
@@ -286,18 +268,6 @@ fn run_unbound(
     )
     .map_err(|_| "The digest harness did not return a result")?;
     Ok(parse(&raw, model, input))
-}
-
-/// A Codex worker must confirm the native payer on the very same
-/// connection that will receive the scrubbed turn.
-pub fn run_bound(
-    account: &AccountRecord,
-    route: &crate::mission_routing::ModelRoute,
-    reserved_microfuel: u64,
-    payer: &str,
-    input: &Input<'_>,
-) -> Result<Attempt, &'static str> {
-    run_authorized(account, route, reserved_microfuel, payer, input, || true)
 }
 
 /// Ask for the final grant once, on the checked process, before sending text.
@@ -486,12 +456,9 @@ mod tests {
             "usage":{"input_tokens":120,"output_tokens":27,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"result":answer.to_string()});
         let read = |v: &Value| parse(&serde_json::to_vec(v).unwrap(), model, &source);
         assert_eq!(read(&envelope).digest.unwrap().outcome, Outcome::Asked);
-        assert!(read(&envelope).api_ms.is_none());
-        envelope["duration_api_ms"] = json!(500);
-        assert_eq!(read(&envelope).api_ms, Some(500));
         envelope["num_turns"] = json!(2);
         let extra_turn = read(&envelope);
-        assert!(extra_turn.api_ms.is_none() && extra_turn.digest.is_none());
+        assert!(extra_turn.digest.is_none());
         envelope["num_turns"] = json!(1);
         for (field, value) in [("asks", json!([])), ("outcome", json!("done"))] {
             let mut inconsistent = answer.clone();
@@ -602,7 +569,7 @@ mod tests {
             request: "Summarize the turn.",
             response: "Completed the task.",
         };
-        let err = run(&account, &route, 2_500_000, &input).unwrap_err();
+        let err = run_authorized(&account, &route, 2_500_000, "", &input, || true).unwrap_err();
         let _ = std::fs::remove_dir_all(&profile);
         assert_eq!(err, "No qualified digest harness");
     }

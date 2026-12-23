@@ -9,7 +9,7 @@ use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Depth, Paper, Rgb, Theme};
-use crate::view::{Ground, Tone};
+use crate::view::{CellWidth, Ground, Tone};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
@@ -33,7 +33,9 @@ impl Canvas {
         };
         for (x, rows) in &frame.thumbs {
             for y in rows.clone() {
-                canvas.grid.put(*x, y, &Safe::new("▕"), theme.edge());
+                canvas
+                    .grid
+                    .put_in(*x..x.saturating_add(1), y, &Safe::new("▕"), theme.edge());
             }
         }
         let papers = Papers::new(theme);
@@ -54,7 +56,8 @@ impl Canvas {
             };
             if let Some((c, look)) = mark {
                 let mark = Safe::new(&c.to_string());
-                canvas.grid.put(row.margins.mark(), y, &mark, look);
+                let x = row.margins.mark();
+                canvas.grid.put_in(x..x + 1, y, &mark, look);
             }
             if let Some(look) = own.fill() {
                 canvas.grid.fill(row.around(), y, look);
@@ -63,30 +66,42 @@ impl Canvas {
                 canvas.grid.fill(row.on_ground(), y, look);
             }
             for spot in &row.spots {
-                canvas.put(spot, y, ground.unwrap_or(own), theme.motion);
+                canvas.put(spot, row, ground.unwrap_or(own), theme.motion);
             }
         }
         canvas
     }
 
-    fn put(&mut self, spot: &Spot, y: u16, paper: &Paper, motion: bool) {
+    fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper, motion: bool) {
+        let y = row.y;
         let art = paper.art();
-        let mut show = |x, picture| self.pictures.push(Shown { x, y, picture });
+        let end = spot.x.saturating_add(spot.width).min(row.margins.end());
+        let mut put = |offset: u16, text: &Safe, look| {
+            self.grid
+                .put_in(spot.x.saturating_add(offset)..end, y, text, look);
+        };
+        // A glow extends one cell on either side of its dot, within the column.
+        let mut show = |x: u16, picture: Picture| {
+            if x >= row.margins.from && picture.cells() <= row.margins.end().saturating_sub(x) {
+                self.pictures.push(Shown { x, y, picture });
+            }
+        };
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                self.grid.put(spot.x, y, text, paper.look(*tone));
+                put(0, text, paper.look(*tone));
                 let Some(colors) = art else { return };
                 if *tone == Tone::On && is_pill(text) && spot.width > 2 {
                     // Round ends take the place of the space on both sides.
-                    for (x, right) in [(spot.x, false), (spot.x + spot.width - 1, true)] {
-                        self.grid.put(x, y, &Safe::new(" "), paper.plain());
+                    for (offset, right) in [(0, false), (spot.width - 1, true)] {
+                        put(offset, &Safe::new(" "), paper.plain());
                         let color = colors.ink;
-                        show(x, Picture::Cap { right, color });
+                        show(spot.x + offset, Picture::Cap { right, color });
                     }
                 }
                 let word = text.as_str().trim_start();
                 if *tone == Tone::Working && word.trim_end() == "●" && motion {
-                    let dot = spot.x + (text.as_str().len() - word.len()) as u16;
+                    let before = &text.as_str()[..text.as_str().len() - word.len()];
+                    let dot = spot.x + before.width() as u16;
                     if let Some(x) = dot.checked_sub(1) {
                         show(x, Picture::Glow { color: colors.ink });
                     }
@@ -97,7 +112,21 @@ impl Canvas {
             }
             (What::Bar { left, pace }, _) => {
                 for (x, text, look) in bar::cells(*left, *pace, spot.width, paper) {
-                    self.grid.put(spot.x + x, y, &text, look);
+                    put(x, &text, look);
+                }
+            }
+            (What::Curve(slice), art) => {
+                if let Some(colors) = art.filter(|_| spot.width > 0) {
+                    let (slice, ink) = (slice.clone(), colors.ink);
+                    show(spot.x, Picture::Curve { slice, ink });
+                } else {
+                    for (x, text, look) in slice.cells(paper) {
+                        put(x, &text, look);
+                    }
+                }
+                if let Some((x, words)) = slice.label() {
+                    let look = paper.look(Tone::Text);
+                    put(x, &Safe::new(&words), look);
                 }
             }
             (What::Mark(client), Some(colors)) => {
@@ -121,6 +150,7 @@ struct Papers {
     shown: Paper,
     soft: Option<Paper>,
     alarm: Option<Paper>,
+    alarm_shown: Paper,
 }
 
 impl Papers {
@@ -130,6 +160,7 @@ impl Papers {
             shown: theme.shown(),
             soft: theme.ground(Ground::Soft),
             alarm: theme.ground(Ground::Alarm),
+            alarm_shown: theme.alarm_shown(),
         }
     }
 
@@ -137,8 +168,9 @@ impl Papers {
     fn of(&self, row: &Row) -> (&Paper, Option<&Paper>) {
         let own = if row.shown { &self.shown } else { &self.own };
         let ground = match row.ground {
-            // The shade behind the item covers a ground that is no smaller.
             Ground::None => None,
+            // The highlight covers a low tile. Keep the red that says it needs you.
+            Ground::Alarm if row.shown && row.wide => Some(&self.alarm_shown),
             _ if row.shown && row.wide => None,
             Ground::Soft => self.soft.as_ref(),
             Ground::Alarm => self.alarm.as_ref(),
@@ -172,15 +204,12 @@ impl Painter {
         }
     }
 
-    /// Learns how large a cell is. Pictures of another size have to be drawn again.
+    /// A brief shrink can erase cells even when the terminal reports its old size again.
     pub fn resize(&mut self, size: Size) {
         let pixels = |all: u16, cells: u16| all.checked_div(cells).filter(|n| *n > 1);
         let cell = pixels(size.width, size.cols).zip(pixels(size.height, size.rows));
-        let cell = cell.unwrap_or(pictures::CELL);
-        if self.cell != cell {
-            self.cell = cell;
-            self.forget();
-        }
+        self.cell = cell.unwrap_or(pictures::CELL);
+        self.forget();
     }
 
     /// Something else drew on the terminal, so the next frame starts from an empty screen.
@@ -297,9 +326,12 @@ const MOVES: &str = "\x1b[?1003h";
 /// so clicks have to be asked for again.
 const CLICKS: &str = "\x1b[?1003l\x1b[?1000h";
 
+/// The guard also has to finish a frame when a signal interrupts its write.
+pub(crate) const END_FRAME: &str = "\x1b[?2026l";
+
 /// The terminal shows everything between these two at once.
 fn together(bytes: &str) -> String {
-    format!("\x1b[?2026h{bytes}\x1b[?2026l")
+    format!("\x1b[?2026h{bytes}{END_FRAME}")
 }
 
 #[cfg(test)]
@@ -340,6 +372,69 @@ mod tests {
     }
 
     #[test]
+    fn a_session_title_and_its_tap_end_in_the_same_column() {
+        use crate::columns::Columns;
+        use crate::targets::hit;
+
+        for cols in [40, 60, 80, 100] {
+            let main = Columns::of(cols).main;
+            for word in [
+                "لا",
+                "א\u{200d}ל",
+                "น้ำ",
+                "नमस्ते",
+                "👍🏽",
+                "👩🏽‍🚀",
+                "🇧🇷",
+                "e\u{301}",
+            ] {
+                // Thirty lam-alef pairs used to spill into the preview at 100 columns.
+                let title = word.repeat(if cols == 100 && word == "لا" {
+                    30
+                } else {
+                    80
+                });
+                // A search match has its own run of cells in the grid.
+                let piece = Piece::tap(Tone::Match, title, "open");
+                let line = Line::new("session", vec![piece]);
+                let mut frame = Stack {
+                    parts: vec![(Which::Sessions, vec![line])],
+                    ..Stack::default()
+                }
+                .place_in(main, 8, &mut Scroll::default());
+                frame.cols = cols;
+                let row = frame.rows.iter().find(|r| r.key == "session").unwrap();
+                let spot = &row.spots[0];
+                let What::Words(text, _) = &spot.what else {
+                    unreachable!()
+                };
+                let canvas = Canvas::new(&frame, 8, &theme());
+                let title = canvas
+                    .grid
+                    .runs()
+                    .into_iter()
+                    .find(|run| run.y == row.y && run.x == spot.x)
+                    .unwrap();
+                assert!(title.text.ends_with('…'), "{cols} {word}");
+                assert_eq!(title.text, text.as_str());
+                assert_eq!(title.width, spot.width);
+                let end = title.x + title.width;
+                assert!(end <= main.left + main.width);
+                assert_eq!(hit(&frame, end - 1, row.y).unwrap().tap.0, "open");
+                assert!(hit(&frame, main.end(), row.y).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_spot_stops_before_a_wide_letter_that_would_cross_its_edge() {
+        let mut frame = frame("ab👍🏽next", false);
+        frame.rows[1].spots[0].width = 3;
+        let canvas = Canvas::new(&frame, 6, &theme());
+        assert_eq!(canvas.grid.text().lines().nth(1), Some("  ab"));
+    }
+
+    #[test]
     fn a_letter_costs_a_few_bytes_and_nothing_costs_none() {
         let mut painter = Painter::new(theme());
         let first = painter.draw(&frame("Fix", true), 6, 0);
@@ -347,6 +442,37 @@ mod tests {
         assert_eq!(painter.draw(&frame("Fix", true), 6, 0), "");
         let next = painter.draw(&frame("Fixe", true), 6, 0);
         assert_eq!(next, "\x1b[?2026h\x1b[2;6He\x1b[2;6H\x1b[?2026l");
+    }
+
+    #[test]
+    fn a_low_tile_that_needs_you_gets_redder_under_the_highlight() {
+        use crate::theme::Paint;
+
+        let red = |ground, shown| {
+            let mut frame = frame("Fix", false);
+            let tile = frame.rows.iter_mut().find(|r| r.key == "s").unwrap();
+            tile.region = Region::Tiles;
+            tile.wide = true;
+            tile.ground = ground;
+            tile.shown = shown;
+            let cells = tile.around();
+            let canvas = Canvas::new(&frame, 6, &theme());
+            let title = canvas
+                .grid
+                .runs()
+                .into_iter()
+                .find(|run| run.text.contains("9 working"))
+                .unwrap();
+            assert_eq!(title.x..title.x + title.width, cells);
+            let Some(Paint::Rgb(Rgb([r, g, _]))) = title.look.paper else {
+                panic!("the tile has no background");
+            };
+            r.saturating_sub(g)
+        };
+        let alarm = red(Ground::Alarm, false);
+        assert!(alarm > 0);
+        assert!(red(Ground::Alarm, true) > alarm);
+        assert_eq!(red(Ground::Soft, true), 0);
     }
 
     #[test]

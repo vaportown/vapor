@@ -17,22 +17,23 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
+use vapor_home::link::FromDaemon;
 use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
-use vapor_home::view::{Code, Key, Which};
-use vapor_proto::home::{Client, Home, Outlook, Rex, Summaries};
+use vapor_home::view::{CellWidth, Code, Key, Which};
+use vapor_proto::home::{Client, Home, LoginState, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|quiet|queue|first-run|sign-in|no-rex|summaries|key]
+     [--state busy|many|rough|morning|quiet|low|queue|offline]
+     [--state first-run|sign-in|no-rex|summaries|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
@@ -118,6 +119,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("key", "key", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("queue-open", "busy", "more need you", "", ""),
+        ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
         ("names", "busy", "", "space @ s", ""),
@@ -125,21 +127,29 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("sessions", "busy", "", "ctrl+f", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("missions", "busy", "missions active", "down right", ""),
+        ("logins", "low", "Add a login", "esc", ""),
+        ("login", "busy", "Claude B", "", ""),
+        ("login-old", "low", "Claude B", "", ""),
+        ("login-remove", "busy", "Claude B", REMOVE, ""),
         ("rough", "rough", "", "", ""),
     ];
     let large = [
         ("busy", "busy", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("many", "many", "", "", ""),
+        ("morning", "morning", "", "", ""),
         ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
-        ("session", "busy", "", "", "Fix the flaky upload"),
+        ("session", "busy", "", "", "Found the race"),
         ("mission", "busy", "", "", "Move billing"),
         ("login", "busy", "", "", "Codex A"),
+        ("login-open", "busy", "Claude B", "", ""),
+        ("login-remove", "busy", "Claude B", REMOVE, ""),
+        ("logins", "low", "", "", "Claude B"),
     ];
     let windows = [
         (99, 82, false),
@@ -156,8 +166,13 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (80, 30, true),
         (80, 12, false),
     ];
+    // For the README: the narrowest window with all columns, so that people can read it there.
+    let readme = [("readme", "busy", "", "", "")];
+    let page_wide = [(150, 50, false), (150, 50, true)];
     let small = small.iter().map(|view| (view, &panes[..]));
-    let views = small.chain(large.iter().map(|view| (view, &windows[..])));
+    let views = small
+        .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
         let _ = writeln!(page, "<h2>{view}</h2>");
@@ -187,11 +202,12 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
-    // The start page of vapor.town shows these two, each as tall as what is in it.
+    // The start page of vapor.town shows these two, each as tall as what is in it. In a higher
+    // pane the lists would stand at the bottom.
     for cols in [80, 40] {
         let mut shot = Shot {
             cols,
-            rows: 99,
+            rows: HIGH - 1,
             plain: true,
             state: "site".into(),
             ..Shot::default()
@@ -205,6 +221,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::write(folder.join("index.html"), page)?;
     Ok(())
 }
+
+/// From the first action of a login to its last one, which asks first.
+const REMOVE: &str = "right right right right enter";
 
 const PAGE: &str = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Vapor</title>\n<style>\
     body { background: #888; font: 14px system-ui; margin: 24px }\
@@ -232,10 +251,12 @@ impl Shot {
 
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
-            "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
+            "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
+            "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
+            "low" => (low(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "summaries" => {
@@ -260,6 +281,10 @@ impl Shot {
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
+        if self.state == "offline" {
+            let words = "The daemon isn't running. Run `vapor daemon start`.".into();
+            screen.daemon(FromDaemon::Offline { words, stuck: true }, 1_000);
+        }
         // Long enough after each other that no key counts as a repeat.
         let mut ms = 10_000;
         let mut give = |screen: &mut Screen, input| {
@@ -334,6 +359,42 @@ fn site() -> Home {
     home
 }
 
+/// A day on which nearly every login has stopped, each for another reason.
+fn low() -> Home {
+    let mut home = sample::busy();
+    let resets = Some(sample::NOW + 62 * 3_600);
+    home.usage.outlook = Outlook::Empty {
+        resets,
+        to_claim: 1,
+    };
+    for login in &mut home.usage.logins {
+        match login.name.as_str() {
+            "Codex A" => {
+                login.state = LoginState::Empty;
+                login.windows[1].left = 0;
+            }
+            "Codex B" => {
+                login.state = LoginState::OnHold {
+                    until: Some(sample::NOW + 18 * 3_600),
+                    reason: "the release tonight".into(),
+                };
+            }
+            "Claude B" => {
+                login.read = Some(sample::NOW - 42 * 60);
+                login.trouble = Some("Claude Code took over 20 seconds".into());
+            }
+            "Claude A" => {
+                login.state = LoginState::Empty;
+                login.windows[0].left = 0;
+                login.to_claim = 1;
+                login.claim_by = Some(sample::NOW + 20 * 3_600);
+            }
+            _ => {}
+        }
+    }
+    home
+}
+
 /// `tab`, `ctrl+f`, or a letter.
 fn key(name: &str) -> Result<Key, String> {
     let mut parts: Vec<&str> = name.split('+').collect();
@@ -396,12 +457,12 @@ fn in_color(canvas: &Canvas) -> String {
 }
 
 /// The picture as a page can hold it. Packing one takes a while, and most frames have the same.
-fn png(picture: Picture) -> String {
+fn png(picture: &Picture) -> String {
     thread_local! {
         static KNOWN: RefCell<HashMap<Picture, String>> = RefCell::default();
     }
     let pack = || STANDARD.encode(picture.draw((34, 72)).png());
-    KNOWN.with_borrow_mut(|known| known.entry(picture).or_insert_with(pack).clone())
+    KNOWN.with_borrow_mut(|known| known.entry(picture.clone()).or_insert_with(pack).clone())
 }
 
 /// A cell, in the units of the drawing. The letters of the font are 0.602 em wide.
@@ -453,7 +514,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
              preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
             f32::from(shown.picture.cells()) * CELL.0,
             CELL.1,
-            png(shown.picture),
+            png(&shown.picture),
         );
     }
     for run in &runs {

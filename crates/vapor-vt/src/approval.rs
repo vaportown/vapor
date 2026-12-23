@@ -12,14 +12,14 @@
 //!
 //! A reading is structural, like [`crate::folder_question`]. The request must be the last
 //! block on the screen, ending in the client's own key row, with its choices numbered from
-//! one, exactly one pointer, a first choice that allows the request once and a last choice
+//! one, exactly one pointer, a first choice that allows the request and a last choice
 //! that refuses it. A request that is only quoted in a conversation has the client's editor
 //! or its scrollback below it, and reads as `None`.
 //!
 //! # Answering
 //!
-//! [`ApprovalRequest::next_step`] names one key toward the choice that allows the request
-//! once, never a choice that allows it again later. The caller sends that one key, waits
+//! Only a request with an [`ApprovalRequest::once_choice`] can be answered outside the
+//! pane. [`ApprovalRequest::next_step`] names one key toward it. The caller sends it, waits
 //! for the screen to change, and reads again: Enter is only ever offered while the pointer
 //! is drawn on that choice. A digit is never offered, since a client may act on a digit
 //! without Enter and a stale reading would then pick the wrong choice.
@@ -54,6 +54,8 @@ pub struct CodexApprovalContext {
     pub environment: Option<String>,
     pub input_question: Option<String>,
     pub open_thread: bool,
+    /// Even the shortest grant lasts for the rest of this turn.
+    pub turn_grant: bool,
 }
 
 // Keep the labels local to the screen comparison.
@@ -79,7 +81,7 @@ pub struct ApprovalRequest {
     pub reason: Option<String>,
     /// Index of the choice the pointer is on.
     pub selected: usize,
-    /// Index of the choice that allows the request this once. Always the first.
+    /// Index of the first approval. Check [`Self::once_choice`] before using it.
     pub approve_once: usize,
     /// How many choices the request offers.
     pub choice_count: usize,
@@ -128,6 +130,13 @@ pub enum DisplayLimit {
 }
 
 impl ApprovalRequest {
+    /// A readable menu can still lack a choice limited to this call.
+    #[must_use]
+    pub fn once_choice(&self) -> Option<usize> {
+        (self.unclear.is_none() && !self.codex_context.as_ref().is_some_and(|c| c.turn_grant))
+            .then_some(self.approve_once)
+    }
+
     /// Only the type of limit can travel in a notification.
     #[must_use]
     pub fn display_limit(&self) -> Option<DisplayLimit> {
@@ -138,8 +147,8 @@ impl ApprovalRequest {
         }
     }
 
-    /// The next key toward allowing the request once. One key at a time: read the redrawn
-    /// screen before asking again.
+    /// The next key toward the first approval. Check [`Self::once_choice`] on every
+    /// redraw before taking a step.
     #[must_use]
     pub fn next_step(&self) -> FolderStep {
         if self.shortcut.is_some() {
@@ -173,6 +182,7 @@ impl ApprovalRequest {
             && self.kind == other.kind
             && self.summary == other.summary
             && self.reason == other.reason
+            && self.approve_once == other.approve_once
             && self.choice_count == other.choice_count
             && self.unclear == other.unclear
             && self.shortcut == other.shortcut
@@ -190,10 +200,35 @@ impl ApprovalRequest {
 /// is still being drawn or the screen has not been redrawn since a resize.
 #[must_use]
 pub fn read_approval_request(provider: ProviderKind, screen: &VtScreen) -> Option<ApprovalRequest> {
+    if !screen.frame_complete()
+        || !screen.drawn_since_resize()
+        || screen.stale_rows == screen.rows()
+    {
+        return None;
+    }
+    read_visible_approval(provider, screen, &screen.visible_lines())
+}
+
+/// Read from the same snapshot as the other screen classifiers. After a resize,
+/// the freshly drawn rows alone must identify the entire menu. Keep the checks
+/// against conflicting questions and clipping marks above those rows too.
+#[must_use]
+pub fn read_visible_approval(
+    provider: ProviderKind,
+    screen: &VtScreen,
+    lines: &[String],
+) -> Option<ApprovalRequest> {
     if !screen.frame_complete() || !screen.drawn_since_resize() {
         return None;
     }
-    read_approval_request_lines(provider, &screen.visible_lines(), screen.cols())
+    let fresh = lines.get(screen.stale_rows..)?;
+    let menu = read_approval_request_lines(provider, fresh, screen.cols())?;
+    if screen.stale_rows != 0
+        && read_approval_request_lines(provider, lines, screen.cols())? != menu
+    {
+        return None;
+    }
+    Some(menu)
 }
 
 /// The approval request that `lines`, the whole of a terminal `cols` wide, are waiting on.
@@ -450,6 +485,11 @@ fn choices(
         });
         match parsed {
             Some((digit, label)) => {
+                // Only the middle choices may wrap. A second line on the first
+                // could extend a grant beyond the call.
+                if digit == 1 && continuation_rows != 0 {
+                    return None;
+                }
                 found.push((digit, pointed, at, label));
                 continuation_rows = 0;
                 if digit == 1 {
@@ -544,11 +584,14 @@ const WRAP_SLACK: usize = 8;
 /// fit after was likely word-wrapped. Each such break may be a space or nothing: the
 /// readings cover every mix of the two. Keep every other break as a newline.
 /// A partial set cannot establish what the command does.
-fn row_readings(
-    rows: &[&str],
-    cols: usize,
-    _provider: ProviderKind,
-) -> Result<Vec<String>, &'static str> {
+fn row_readings(rows: &[&str], cols: usize, drawn: &[&str]) -> Result<Vec<String>, &'static str> {
+    // An earlier row may wrap. Nothing follows the final row to show whether
+    // the client cut it at the edge. Count the prompt and indentation too.
+    if drawn.last().is_some_and(|row| reach(row) >= cols)
+        || drawn.iter().any(|row| cut_short(row, cols))
+    {
+        return Err(SPREAD);
+    }
     let rows: Vec<&str> = rows
         .iter()
         .map(|r| r.trim())
@@ -907,7 +950,7 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         let command: Vec<String> = unframe(drawn);
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
         let reason = (!before_box.is_empty()).then(|| joined(before_box, cols));
-        readings = row_readings(&command, cols, ProviderKind::ClaudeCode).unwrap_or_else(|why| {
+        readings = row_readings(&command, cols, drawn).unwrap_or_else(|why| {
             unclear = unclear.or(Some(why));
             Vec::new()
         });
@@ -1281,7 +1324,7 @@ const HIDDEN_ARGUMENTS: &str = "Codex may have hidden some of the tool's argumen
 
 /// Codex draws a request as a question ("Would you like to …?", or "Do you want to approve
 /// network access to …?"), labelled detail rows (`Reason:`, `Destination:`, `Input:`,
-/// `Permission rule:`, a `$ command`), numbered choices that allow it once first and a
+/// `Permission rule:`, a `$ command`), numbered choices with the shortest grant first and a
 /// refusal last, and a key row that starts "Press enter to confirm or esc to cancel". An
 /// MCP tool call has a layout of its own, read by [`codex_tool`].
 fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalRequest> {
@@ -1300,15 +1343,11 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                 "Yes, grant these permissions for this turn",
             ]
             .iter()
-            .any(|once| starts_with_ci(label, once))
+            .any(|prefix| starts_with_ci(label, prefix))
         },
-        |label| starts_with_ci(label, "No"),
+        |label| eq_norm_words(label, "No") || starts_with_ci(label, "No,"),
     )?;
-    let first_label = rows[first_row]
-        .trim_start()
-        .trim_start_matches('›')
-        .trim_start()
-        .trim_start_matches("1. ");
+    let first_label = choice_label(rows[first_row], '›');
     let is_question = |row: &&str| {
         let row = row.trim();
         (strip_prefix_norm(row, "Would you like to").is_some()
@@ -1429,18 +1468,17 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         unclear = Some(AMBIGUOUS);
     }
     let mut input_question = None;
-    // Each question allows once with a choice of its own.
-    let mut once = "Yes, proceed";
+    let turn_grant = eq_norm_words(question, "Would you like to grant these permissions?");
+    let mut expected = "Yes, proceed";
     let mut readings = Vec::new();
     let (kind, summary, reason) =
         if eq_norm_words(question, "Would you like to run the following command?") {
             match fields.iter().find(|(label, _)| label == "$") {
                 Some(command) => {
-                    readings =
-                        row_readings(&command.1, cols, ProviderKind::Codex).unwrap_or_else(|why| {
-                            unclear = unclear.or(Some(why));
-                            Vec::new()
-                        });
+                    readings = row_readings(&command.1, cols, details).unwrap_or_else(|why| {
+                        unclear = unclear.or(Some(why));
+                        Vec::new()
+                    });
                     let summary = command_lines(&command.1, cols).unwrap_or_else(|| {
                         unclear = Some(CUT_SHORT);
                         joined(&command.1, cols)
@@ -1517,10 +1555,10 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
             strip_prefix_norm(question, "Do you want to approve network access to \"")
                 .and_then(|rest| strip_suffix_norm(rest, "\"?"))
         {
-            once = "Yes, just this once";
+            expected = "Yes, just this once";
             (ApprovalKind::Fetch, host.to_string(), field("Reason"))
-        } else if eq_norm_words(question, "Would you like to grant these permissions?") {
-            once = "Yes, grant these permissions for this turn";
+        } else if turn_grant {
+            expected = "Yes, grant these permissions for this turn";
             // A grant draws no command: a `$` row is a reason drawn to look like one.
             if fields.iter().any(|(label, _)| label == "$") {
                 unclear = Some(AMBIGUOUS);
@@ -1547,7 +1585,10 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
                 .unwrap_or_else(|| question.to_string());
             (ApprovalKind::Tool, detail, field("Reason"))
         };
-    if !starts_with_ci(first_label, once) {
+    if !eq_norm_words(
+        strip_suffix_ci(first_label, " (y)").unwrap_or(first_label),
+        expected,
+    ) {
         unclear = Some(UNKNOWN);
     }
     // A grant of file access, with a command or alone, names paths the floor cannot place
@@ -1555,7 +1596,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     // rule that wrapped, or a second rule, is still a rule.
     // Every row is checked, whatever field it was read into: a rule row swallowed by a
     // command or a reason is still a rule.
-    let grant = eq_norm_words(question, "Would you like to grant these permissions?")
+    let grant = turn_grant
         || details
             .iter()
             .any(|row| contains_ci(row, "Permission rule:"));
@@ -1612,14 +1653,18 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         }
         Some(told_command([rows, command].concat(), about))
     };
-    let codex_context =
-        (thread.is_some() || environment.is_some() || input_question.is_some() || open_thread)
-            .then_some(CodexApprovalContext {
-                thread,
-                environment,
-                input_question,
-                open_thread,
-            });
+    let codex_context = (thread.is_some()
+        || environment.is_some()
+        || input_question.is_some()
+        || open_thread
+        || turn_grant)
+        .then_some(CodexApprovalContext {
+            thread,
+            environment,
+            input_question,
+            open_thread,
+            turn_grant,
+        });
     Some(ApprovalRequest {
         provider: ProviderKind::Codex,
         codex_context,
@@ -1707,8 +1752,8 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         rows,
         above.len(),
         '›',
-        |label| starts_with_ci(label, "Allow ") && ends_with_ci(label, "Run the tool and continue"),
-        |label| starts_with_ci(label, "Cancel ") && ends_with_ci(label, "Cancel this tool call"),
+        |label| eq_norm_words(label, "Allow Run the tool and continue"),
+        |label| eq_norm_words(label, "Cancel Cancel this tool call"),
     )?;
     let field_row = rows[..first_row]
         .iter()
@@ -2183,7 +2228,18 @@ fn antigravity_subagent(lines: &[String], cols: usize) -> Option<ApprovalRequest
         summary
     };
     let mut unclear = None;
-    if near_edge(cue, cols) || !subagent_has_concrete_action(&summary) {
+    let shortcut = cue.rsplit('·').next()?.trim();
+    if ![
+        "ctrl+k approve",
+        "ctrl-k approve",
+        "ctrl+k to approve",
+        "ctrl-k to approve",
+    ]
+    .iter()
+    .any(|hint| shortcut.eq_ignore_ascii_case(hint))
+        || near_edge(cue, cols)
+        || !subagent_has_concrete_action(&summary)
+    {
         unclear = Some(AMBIGUOUS);
     }
     let kind = if contains_ci(&summary, "edit") || contains_ci(&summary, "file") {
@@ -2218,11 +2274,10 @@ fn build_agy_command_section(
     if command.iter().any(|row| row.trim_end().ends_with('…')) {
         unclear = Some(AMBIGUOUS);
     }
-    let mut readings =
-        row_readings(command, cols, ProviderKind::Antigravity).unwrap_or_else(|why| {
-            unclear = unclear.or(Some(why));
-            Vec::new()
-        });
+    let mut readings = row_readings(command, cols, command).unwrap_or_else(|why| {
+        unclear = unclear.or(Some(why));
+        Vec::new()
+    });
     let summary = if command.len() > 1 {
         let non_empty: Vec<&str> = command
             .iter()
@@ -2727,6 +2782,98 @@ mod tests {
 
     fn lines(rows: &[&str]) -> Vec<String> {
         rows.iter().map(|row| (*row).to_string()).collect()
+    }
+
+    // [queue.unsure] Each range is the draw of the permission menu in a recording.
+    // The remainder of the old frame and a status update cannot finish a new one.
+    #[test]
+    fn resize_at_every_byte_of_recorded_menus() {
+        use ProviderKind::{Antigravity, ClaudeCode, Codex};
+        for (provider, bytes, frame) in [
+            (
+                ClaudeCode,
+                &include_bytes!("../tests/fixtures/claude-bash-approval-120x40.raw")[..],
+                4543..6397,
+            ),
+            (
+                Codex,
+                &include_bytes!("../tests/fixtures/codex-command-approval-120x40.raw")[..],
+                21917..23029,
+            ),
+            (
+                Antigravity,
+                &include_bytes!("../tests/fixtures/antigravity-command-approval-120x40.raw")[..],
+                5290..5865,
+            ),
+        ] {
+            let mut original = VtScreen::new(40, 120, 0);
+            original.feed(&bytes[..frame.start]);
+            for split in frame.start..=frame.end {
+                // Keep every byte boundary. Sample narrow and wide panes and
+                // both sides of the recorded width, where rows get cut or padded.
+                for cols in [30, 31, 79, 80, 119, 120, 121, 160, 200] {
+                    let mut screen = original.clone();
+                    // At the original width change only the height.
+                    screen.resize(if cols == 120 { 41 } else { 40 }, cols);
+                    screen.feed(&bytes[split..frame.end]);
+                    screen.feed(b"\x1b[1;1H*");
+                    assert!(
+                        read_approval_request(provider, &screen).is_none(),
+                        "{provider:?} at byte {split}, width {cols}"
+                    );
+                }
+                if split < frame.end {
+                    original.feed_byte(bytes[split]);
+                }
+            }
+            original.feed(&bytes[frame.end..]);
+            let menu = read_approval_request(provider, &original).unwrap();
+            assert!(menu.once_choice().is_some());
+            original.resize(41, 120);
+            assert!(read_approval_request(provider, &original).is_none());
+            original.resize(40, 120);
+            original.feed(b"\x1b[2J\x1b[H");
+            original.feed(bytes);
+            assert_eq!(read_approval_request(provider, &original), Some(menu));
+        }
+    }
+
+    #[test]
+    fn an_erase_must_cover_the_menu_but_can_leave_history_above_it() {
+        let menu = crate::samples::CLAUDE_COMMAND_APPROVAL
+            .strip_prefix("\x1b[2J\x1b[H")
+            .unwrap();
+        let read = |screen: &VtScreen| read_approval_request(ProviderKind::ClaudeCode, screen);
+        let mut screen = VtScreen::new(24, 100, 0);
+        screen.feed(format!("history\r\n{menu}").as_bytes());
+        let whole = read(&screen).unwrap();
+        screen.resize(24, 80);
+        // Keep the header and command, replace everything below the command.
+        let bottom = menu.split("\r\n").skip(5).collect::<Vec<_>>().join("\r\n");
+        screen.feed(format!("\x1b[7;1H\x1b[J{bottom}").as_bytes());
+        assert!(read(&screen).is_none());
+        screen.feed(format!("\x1b[?2026h\x1b[2;1H\x1b[J{menu}").as_bytes());
+        assert!(read(&screen).is_none());
+        screen.feed(b"\x1b[?2026l");
+        assert_eq!(read(&screen), Some(whole));
+    }
+
+    #[test]
+    fn the_last_command_row_needs_room_before_the_edge() {
+        let command = "x".repeat(116);
+        for menu in [
+            codex_command(&[&format!("$ {command}")]),
+            claude_bash("Bash command", &[&"x".repeat(119)]),
+            antigravity_dialog(
+                "Command",
+                &["Requesting permission for:", &format!("    {command}")],
+                "Run this command?",
+                "Yes, run command",
+            ),
+        ] {
+            let request = menu.unwrap();
+            assert!(request.unclear.is_some() && request.shown.is_none());
+        }
     }
 
     const CLAUDE_BASH: [&str; 14] = [
@@ -3699,6 +3846,27 @@ mod tests {
         assert!(
             read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&rows), 120).is_none()
         );
+        let mut wrapped = CLAUDE_BASH.to_vec();
+        wrapped.insert(11, "      and always allow");
+        assert!(
+            read_approval_request_lines(ProviderKind::ClaudeCode, &lines(&wrapped), 120).is_none()
+        );
+
+        let mut tool = CODEX_TOOL;
+        tool[3] = "  › 1. Allow for this session  Run the tool and continue";
+        assert!(codex_rows(&tool).is_none());
+        for suffix in [" for this session", " (y) and always allow"] {
+            let request = codex_rows(&[
+                "  Would you like to run the following command?",
+                "  $ echo hi",
+                &format!("› 1. Yes, proceed{suffix}"),
+                "  2. No, and tell Codex what to do differently (esc)",
+                "  Press enter to confirm or esc to cancel",
+            ])
+            .unwrap();
+            assert!(request.unclear.is_some());
+            assert!(request.shown.is_none());
+        }
     }
 
     #[test]
@@ -3821,6 +3989,7 @@ mod tests {
         assert_eq!(request.summary, "example.com");
         assert_eq!(request.reason.as_deref(), Some("network request blocked"));
         assert_eq!((request.unclear, request.choice_count), (None, 4));
+        assert_eq!(request.once_choice(), Some(0));
     }
 
     #[test]
@@ -3842,6 +4011,7 @@ mod tests {
         assert_eq!(network.kind, ApprovalKind::Tool);
         assert_eq!(network.summary, "Grant permissions: network");
         assert_eq!(network.unclear, None);
+        assert_eq!(network.once_choice(), None);
         let files =
             grant("  Permission rule: network; read `/tmp/readme.txt`; write `/tmp/out.txt`");
         assert_eq!(files.unclear, Some(GRANTS_FILES));
@@ -4217,6 +4387,11 @@ mod tests {
         assert_eq!(req.next_step(), FolderStep::Confirm);
         assert_eq!(req.unclear, None);
         assert!(req.summary.contains("cargo test"), "{}", req.summary);
+
+        let mut lasting = rows.clone();
+        lasting[0].push_str(" for this session");
+        let req = read_approval_request_lines(ProviderKind::Antigravity, &lasting, 120).unwrap();
+        assert!(req.unclear.is_some());
 
         // Bare subagent badge without a concrete action is marked unclear so it
         // escalates instead of blindly pressing Ctrl+K.

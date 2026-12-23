@@ -28,7 +28,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod harness_login;
 mod opencode;
 mod to_daemon;
-use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
+use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
 use to_daemon::{Registration, ToDaemon};
 
 #[derive(Debug)]
@@ -54,7 +54,6 @@ enum Command {
     Presence(Vec<String>),
     Attention(Vec<String>),
     Ask(Vec<String>),
-    Report(Vec<String>),
     Land(Vec<String>),
     Msg(Vec<String>),
     Prs(Vec<String>),
@@ -167,9 +166,9 @@ enum Command {
 }
 
 /// Running sessions and old prompts, also in other projects, still call these names. The sentence
-/// is what an agent acts on, so it says what to run instead. They go after one release.
-const FORUM_GONE: &str = "Forum left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
-const FIELD_GONE: &str = "Field left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+/// is what an agent acts on, so it says what to do instead. They go after one release.
+const FORUM_GONE: &str = "Forum left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
+const FIELD_GONE: &str = "Field left Vapor. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
 const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -207,7 +206,7 @@ where
             }
             Ok(Command::Ask(args))
         }
-        "report" => Ok(Command::Report(iter.collect())),
+        "report" => Err(vapor_notify::REPORT_GONE.into()),
         "land" => Ok(Command::Land(iter.collect())),
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
@@ -215,6 +214,12 @@ where
         "forum" => Err(FORUM_GONE.into()),
         "field" => Err(FIELD_GONE.into()),
         "files" => Err(FILES_GONE.into()),
+        "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
+        gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
+        | "sync" | "backup" | "agent" | "facts" | "describe" | "cloud" | "plugin"
+        | "fuel" | "host" | "connection" | "index-media") => Err(format!(
+            "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
+        )),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -1271,10 +1276,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
-        Command::Presence(args) => crate::presence_cli::run(&args).await,
-        Command::Attention(args) => crate::attention_cli::run(&args).await,
+        Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
+        Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
-        Command::Report(args) => crate::notification_cli::run_report(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
         Command::Prs(args) => crate::prs_cli::run(&args).await,
@@ -1443,26 +1447,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
-            let h = &report.pool_horizon;
-            let pressure_label = match h.pressure {
-                vapor_proto::FuelPressureBand::Abundant => "abundant",
-                vapor_proto::FuelPressureBand::Conserving => "conserving",
-                vapor_proto::FuelPressureBand::ProtectedReserve => "protected reserve",
-            };
-            println!(
-                "Pool fuel horizon: {pressure_label} (ready: {}, parked: {}, last standing: {}, missions admitted: {})",
-                h.active_ready_count,
-                h.parked_available_count,
-                if h.last_standing_harness { "yes" } else { "no" },
-                if h.missions_admitted { "yes" } else { "no" },
-            );
-            println!(
-                "  Remaining: {:.1} fuel · Scheduled Missions: {:.1} fuel · Interactive reserve: {:.1} fuel",
-                h.estimated_pool_remaining_microfuel as f64 / 1e6,
-                h.committed_mission_demand_microfuel as f64 / 1e6,
-                h.interactive_reserve_microfuel as f64 / 1e6,
-            );
-            println!("  {}", h.reason);
             if report.harnesses.is_empty() {
                 println!("No harnesses registered.");
                 return Ok(0);
@@ -1680,7 +1664,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let row = format!(
                     "  {} · {}{note}",
                     account.display_name(),
-                    account_runway(account)
+                    account_room(account, snap.generated_at_secs)
                 );
                 println!("{}", label(&row));
             }
@@ -2009,6 +1993,7 @@ async fn run_provider(
     // A bare client command selects the first provider.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
+    let mut kept = restore.as_ref().map(|item| item.options.clone());
     let mut recoverable = task_id.is_none();
     if let Some(tid) = task_id {
         use vapor_providers::mission_receipts;
@@ -2018,7 +2003,8 @@ async fn run_provider(
         let home = vapor_os::paths::local_client_home()
             .filter(|path| path.is_absolute())
             .ok_or("Set HOME to an absolute path before starting this session.")?;
-        let claimed = mission_receipts::try_claim(&home, tid, std::process::id())
+        let opening = mission_receipts::opening(tid);
+        let claimed = mission_receipts::try_claim(&home, tid, &opening, std::process::id())
             .map_err(|error| mission_receipts::start_error(&error))?;
         if !claimed {
             eprintln!("This session was closed or is already running.");
@@ -2026,13 +2012,11 @@ async fn run_provider(
         }
         let task = own_record(&client, tid).await?;
         recoverable = !task.facets.contains_key("vapor.trigger");
-        config.pin_initial_provider =
-            task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
-        config.native_auto_review =
-            task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
+        follow_record(&mut config, &task);
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
+        kept = crate::rex::recovery::kept_options(&task)?;
         if reopens && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
@@ -2096,7 +2080,7 @@ async fn run_provider(
     config.answer_status_query = !rex_env.is_inside_rex();
     config.auto_approve_folder = autopilot.approve_folder;
     config.auto_continue = autopilot.continue_turns;
-    config.auto_followup = autopilot.followup_turns;
+    config.auto_followup &= autopilot.followup_turns;
     config.primer = autopilot.primer;
     let (mut approvals, problems) = crate::approvals::ApprovalSettings::load();
     for problem in problems.iter().filter(|_| handover.is_none()) {
@@ -2118,8 +2102,10 @@ async fn run_provider(
         approvals.mode,
     );
     config.approvals = approvals;
+    if let Some(options) = &kept {
+        crate::rex::recovery::apply(&mut config, options)?;
+    }
     let resume_work = if let Some(item) = &restore {
-        crate::rex::recovery::apply(&mut config, item)?;
         crate::rex::recovery::claim(&client, &mut config, item).await?
     } else {
         false
@@ -2324,38 +2310,43 @@ async fn run_provider(
         .cloned();
     let outcome = tokio::task::spawn_blocking(move || {
         let register_id = attach_task_id.clone();
-        let register = move |pid,
-                             session_id: &vapor_proto::SessionId,
-                             account_id: &AccountId,
-                             provider: ProviderKind,
-                             native: Option<&str>| {
-            let registration = if let Some(tid) = &register_id {
-                Registration::Attach(
-                    tid.clone(),
-                    AttachTaskRequest {
+        let register =
+            move |pid,
+                  session_id: &vapor_proto::SessionId,
+                  account_id: &AccountId,
+                  provider: ProviderKind,
+                  native: Option<&str>,
+                  launch: Option<vapor_proto::dispatch::Launched>| {
+                let registration = if let Some(tid) = &register_id {
+                    Registration::Attach(
+                        tid.clone(),
+                        vapor_proto::dispatch::Attachment {
+                            launch,
+                            request: AttachTaskRequest {
+                                pid,
+                                host_id: host_id.clone(),
+                                session_id: session_id.clone(),
+                                account_id: account_id.clone(),
+                                rex_block: rex_env.block.clone(),
+                                native_session_id: native.map(str::to_owned),
+                            },
+                        },
+                    )
+                } else {
+                    Registration::Adopt(AdoptSessionRequest {
+                        native_session_id: native.map(str::to_owned),
                         pid,
                         host_id: host_id.clone(),
                         session_id: session_id.clone(),
                         account_id: account_id.clone(),
+                        provider,
+                        cwd: cwd.clone(),
+                        rex_session: rex_env.session.clone(),
                         rex_block: rex_env.block.clone(),
-                        native_session_id: native.map(str::to_owned),
-                    },
-                )
-            } else {
-                Registration::Adopt(AdoptSessionRequest {
-                    native_session_id: native.map(str::to_owned),
-                    pid,
-                    host_id: host_id.clone(),
-                    session_id: session_id.clone(),
-                    account_id: account_id.clone(),
-                    provider,
-                    cwd: cwd.clone(),
-                    rex_session: rex_env.session.clone(),
-                    rex_block: rex_env.block.clone(),
-                })
+                    })
+                };
+                let _ = register_tx.send(ToDaemon::Register(registration));
             };
-            let _ = register_tx.send(ToDaemon::Register(registration));
-        };
         let first = register.clone();
         let reopening = restore.as_ref().map(|item| item.conversation.clone());
         // Only a session a person started here by hand moves to a newer release.
@@ -2366,7 +2357,6 @@ async fn run_provider(
         let mut runner = PtySessionRunner::new(config, client)
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
-            .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
             .with_event_callback(move |event| {
                 // Before the first child starts, allow the host time to enroll
@@ -2390,6 +2380,7 @@ async fn run_provider(
                         account_id,
                         *provider,
                         reopening.as_deref(),
+                        None,
                     );
                 }
                 let wait = match event {
@@ -2451,13 +2442,13 @@ async fn run_provider(
         if moves {
             runner = runner.with_release_handover(Box::new(move || carry_client.report_carry()));
         }
-        runner = runner.with_active_spawn_callback(
-            move |pid, session_id, account_id, provider, native| {
+        runner = runner.with_launch_callback(
+            move |pid, session_id, account_id, provider, native, launch| {
                 // The first registration names the wrapper. A successful Claude
                 // launch also supplies a conversation ID, and every client after
                 // the first runs with another login.
-                if spawned.swap(true, Ordering::Relaxed) || native.is_some() {
-                    register(pid, session_id, account_id, provider, native);
+                if spawned.swap(true, Ordering::Relaxed) || native.is_some() || launch.is_some() {
+                    register(pid, session_id, account_id, provider, native, launch);
                 }
             },
         );
@@ -2501,6 +2492,19 @@ fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::S
     let runs = vapor_providers::model_cache::client(task.provider);
     vapor_proto::dispatch::Started::of(task)
         .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+}
+
+/// What a session's record says about how Vapor runs it.
+fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) {
+    let says = |facet: &str, value: bool| {
+        let said = task.facets.get(facet).and_then(serde_json::Value::as_bool);
+        said == Some(value)
+    };
+    config.pin_initial_provider = says("vapor.initial_provider", true);
+    config.native_auto_review = !says("vapor.native_auto_review", false);
+    // The manager of a mission says what its sessions do next. A follow-up from somebody else
+    // would come between.
+    config.auto_followup = vapor_proto::missions::mission_of(task).is_none();
 }
 
 /// The conversation a session record launched to resume another names, when it is one.
@@ -2807,6 +2811,16 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn a_name_that_left_with_0_8_does_not_read_like_a_typo() {
+        for name in ["links", "panel", "host"] {
+            let said = parse_args(vec_s(&[name])).unwrap_err();
+            assert!(said.contains("left Vapor with 0.8"), "{said}");
+        }
+        let said = parse_args(vec_s(&["login"])).unwrap_err();
+        assert!(said.contains("vapor harness login"), "{said}");
+    }
+
+    #[test]
     fn arguments_that_name_another_session_are_found_in_any_spelling() {
         let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let id = "0f8e6c1a-1111-4222-8333-444455556666";
@@ -2844,6 +2858,28 @@ mod tests {
         };
         assert!(picked_for(&task("claude")).is_some());
         assert!(picked_for(&task("codex")).is_none());
+    }
+
+    #[test]
+    fn only_the_manager_follows_up_on_a_missions_sessions() {
+        use vapor_proto::home::Role;
+        use vapor_proto::missions::{FACET, facet};
+        let mut task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+            "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+            "project": "w", "rex_session": "w", "headline": "",
+            "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+        }))
+        .unwrap();
+        let follows_up = |task: &vapor_proto::TaskRecord| {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, task);
+            config.auto_followup
+        };
+        assert!(follows_up(&task));
+        for role in [Role::Chat, Role::Worker] {
+            task.facets.insert(FACET.into(), facet("m-1", role));
+            assert!(!follows_up(&task));
+        }
     }
 
     #[test]
@@ -3498,6 +3534,8 @@ mod tests {
             (&["forum", "post", "--title", "x"], FORUM_GONE),
             (&["ask", "--forum", "Which one?"], FORUM_GONE),
             (&["field", "select", "x"], FIELD_GONE),
+            (&["report", "Done", "--problem"], vapor_notify::REPORT_GONE),
+            (&["report", "--help"], vapor_notify::REPORT_GONE),
             (&["files", "add", "report.md"], FILES_GONE),
         ] {
             assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");
@@ -3755,7 +3793,8 @@ mod tests {
         let daemon = async {
             // It goes away in the middle of two requests.
             for reply in [None, None, Some("{}".to_owned()), Some(record.to_string())] {
-                let mut stream = listener.accept().await.unwrap().0;
+                let accepted = tokio::time::timeout(Duration::from_secs(20), listener.accept());
+                let mut stream = accepted.await.unwrap().unwrap().0;
                 let mut asked = Vec::new();
                 while !asked.ends_with(b"\r\n\r\n") {
                     asked.push(stream.read_u8().await.unwrap());
@@ -4347,6 +4386,15 @@ mod tests {
             actual, golden,
             "root help differs from tests/golden/help.txt"
         );
+    }
+
+    // [approvals.off]
+    #[test]
+    fn the_approvals_flag_turns_off_review_and_stays_out_of_the_client_arguments() {
+        let mut args = vec_s(&["--approvals", "off", "--resume"]);
+        let flags = extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(flags.approvals, Some(crate::approvals::ApprovalMode::Off));
+        assert_eq!(args, vec_s(&["--resume"]));
     }
 
     #[test]

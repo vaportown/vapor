@@ -375,6 +375,20 @@ impl FoundConversation {
         let cwd = cwd_from_transcript(file.try_clone()?)?;
         Ok((file, cwd))
     }
+
+    /// The conversation that Claude Code copied this one from, for another login or for a
+    /// fork. Each record that it copied names that one. After `/clear` there is none.
+    pub fn copied_from(&self) -> Option<String> {
+        use std::io::{BufRead, Read};
+        /// The first copied record can hold a long request.
+        const MOST: u64 = 4 * 1024 * 1024;
+        let file = open_profile_transcript(&self.profile, &self.path).ok()?;
+        let records = std::io::BufReader::new(file.take(MOST)).split(b'\n');
+        records.map_while(Result::ok).find_map(|record| {
+            let record: Value = serde_json::from_slice(&record).ok()?;
+            Some(record["forkedFrom"]["sessionId"].as_str()?.to_owned())
+        })
+    }
 }
 
 fn open_profile_transcript(profile: &Path, path: &Path) -> std::io::Result<fs::File> {

@@ -11,20 +11,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use vapor_core::PoolLedger;
 use vapor_core::exclusive_slot::{SlotSwitchPlan, plan_slot_switch};
-use vapor_core::fuel_governor::{
-    FuelGovernorConfig, ScheduledMissionDemand, evaluate_pool_horizon,
-};
 use vapor_core::health::{LONG_HEALTH_WINDOW_SECS, summarize_harness_health};
 use vapor_core::ranking::operator_hold;
 use vapor_events::Trust;
 use vapor_notify::{
-    AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
+    AnswerPath, Content, How, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta,
     ExclusiveSlotState, HarnessHealthEvent, HarnessHealthEventKind, HarnessHealthSummary,
-    HealthComparisonReport, PoolEvent, PoolFuelHorizon, ProviderConcurrency, ProviderKind,
-    SwitchSlotResponse,
+    HealthComparisonReport, PoolEvent, ProviderConcurrency, ProviderKind, SwitchSlotResponse,
 };
 use vapor_providers::agy_login::{
     AgySlotAuthDriver, SlotAuthDriver, SlotSwitchTarget, SwitchFailure,
@@ -61,60 +57,6 @@ impl Default for SlotSwitchNotes {
 
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-struct AccountChange<'a> {
-    writes: &'a crate::blocking::HealthWrites,
-    target: &'a str,
-    permit: Option<vapor_store::local_health::Permit>,
-    outcome: vapor_store::local_health::AccountOutcome,
-    start: std::time::Instant,
-    authentication: Option<std::time::Instant>,
-    verification: Option<std::time::Instant>,
-    authenticated_at: Option<std::time::Instant>,
-    observed_at: Option<std::time::Instant>,
-}
-
-impl AccountChange<'_> {
-    fn sample(&self, end: std::time::Instant) -> vapor_store::local_health::Sample {
-        use vapor_store::local_health::Sample;
-        let ms = |a: std::time::Instant, b: std::time::Instant| {
-            u64::try_from(b.saturating_duration_since(a).as_millis()).unwrap_or(u64::MAX)
-        };
-        Sample::AccountChange {
-            outcome: self.outcome,
-            elapsed_ms: ms(self.start, end),
-            check_ms: Some(ms(self.start, self.authentication.unwrap_or(end))),
-            authentication_ms: self
-                .authentication
-                .map(|a| ms(a, self.authenticated_at.unwrap_or(end))),
-            verification_ms: self
-                .verification
-                .map(|a| ms(a, self.observed_at.unwrap_or(end))),
-        }
-    }
-}
-
-impl Drop for AccountChange<'_> {
-    fn drop(&mut self) {
-        use vapor_store::local_health::Scope;
-        let Some(permit) = self.permit.take() else {
-            return;
-        };
-        let end = std::time::Instant::now();
-        let sample = self.sample(end);
-        let target = self.target.to_owned();
-        self.writes.submit(move || {
-            permit.record(
-                Scope {
-                    harness: Some(&target),
-                    ..Scope::default()
-                },
-                sample,
-                None,
-            )
-        });
-    }
 }
 
 struct SlotSwitchGuard {
@@ -210,8 +152,7 @@ fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason
         id.0
     );
     let content = Content {
-        kind: Kind::NeedsYou,
-        need: Some(Need::Auth),
+        need: Need::Auth,
         origin: Origin {
             how: How::Declared,
             signal: "daemon".into(),
@@ -228,8 +169,6 @@ fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason
                 surfaces: Vec::new(),
             }],
             answer_path: AnswerPath::Mailbox,
-            answer_action: None,
-            purpose: None,
             expires: None,
         }),
         group: None,
@@ -272,35 +211,7 @@ fn default_browser_client() -> Box<dyn BrowserTransport> {
     Box::new(HttpBrowserClient::new(&url, token.as_deref()))
 }
 
-fn fuel_governor_config_from_env() -> FuelGovernorConfig {
-    let mut cfg = FuelGovernorConfig::default();
-    if let Ok(raw) = std::env::var("VAPOR_INTERACTIVE_RESERVE_FUEL")
-        && let Ok(fuel) = raw.trim().parse::<i64>()
-        && fuel >= 0
-    {
-        cfg.interactive_reserve_microfuel = fuel.saturating_mul(1_000_000);
-    }
-    cfg
-}
-
 impl DaemonState {
-    /// Computes the live pool fuel horizon across active and parked harnesses and scheduled Missions.
-    pub async fn pool_fuel_horizon(
-        &self,
-        provider_filter: Option<ProviderKind>,
-    ) -> PoolFuelHorizon {
-        let now = Self::now_secs();
-        let accounts = self.snapshot().await.accounts;
-        let demands = self.scheduled_mission_demands();
-        let cfg = fuel_governor_config_from_env();
-        evaluate_pool_horizon(&accounts, provider_filter, &demands, &cfg, now)
-    }
-
-    /// None. A mission's next check says nothing about what it will use.
-    fn scheduled_mission_demands(&self) -> Vec<ScheduledMissionDemand> {
-        Vec::new()
-    }
-
     /// Loads summarized health metrics for every harness in `accounts` from `vapor-store`.
     pub(crate) fn load_health_summaries(
         &self,
@@ -320,7 +231,7 @@ impl DaemonState {
         map
     }
 
-    /// Builds a side-by-side health comparison report across all enrolled harnesses plus the live fuel horizon.
+    /// Builds a side-by-side health comparison report across all enrolled harnesses.
     pub async fn health_comparison_report(
         &self,
         provider_filter: Option<ProviderKind>,
@@ -333,11 +244,9 @@ impl DaemonState {
             .filter(|acc| provider_filter.is_none_or(|p| acc.provider == p))
             .filter_map(|acc| summaries.get(&acc.id).cloned())
             .collect();
-        let pool_horizon = self.pool_fuel_horizon(provider_filter).await;
         HealthComparisonReport {
             generated_at_secs: now,
             harnesses,
-            pool_horizon,
         }
     }
 
@@ -451,18 +360,6 @@ impl DaemonState {
             + Sync
             + 'static,
     {
-        use vapor_store::local_health::AccountOutcome;
-        let mut change = AccountChange {
-            writes: self.health_writes(),
-            target: &target_id.0,
-            permit: self.begin_observation().await,
-            outcome: AccountOutcome::Refused,
-            start: std::time::Instant::now(),
-            authentication: None,
-            verification: None,
-            authenticated_at: None,
-            observed_at: None,
-        };
         // Check holds and live leases under the same lock that marks the slot
         // Switching. The browser runs after we release it.
         let mut ledger = self.ledger().write().await;
@@ -598,7 +495,6 @@ impl DaemonState {
                     )),
                 });
             }
-            change.outcome = AccountOutcome::Failed;
             // An ambiguous owner does not mean the slot is empty. Multiple
             // active registrations and older imports can all name this login.
             let marked: Vec<_> = local()
@@ -646,7 +542,6 @@ impl DaemonState {
 
         let home = self.effective_home_dir();
         let label = target.label.clone();
-        change.authentication = Some(std::time::Instant::now());
         let expected_for_worker = expected_email.clone();
         let profile_for_worker = browser_profile.clone();
         let state_for_cancel = self.clone();
@@ -677,32 +572,22 @@ impl DaemonState {
             .await
             .map_err(|err| format!("slot switch worker failed: {err}"));
 
-        change.authenticated_at = Some(std::time::Instant::now());
         let failure_and_signed_out = match switch_outcome {
-            Ok(Ok(())) => {
-                change.verification = Some(std::time::Instant::now());
-                let observed = (observe_email)().await;
-                change.observed_at = Some(std::time::Instant::now());
-                match observed {
-                    Some(found) if found == expected_email => None,
-                    Some(found) => {
-                        change.outcome = AccountOutcome::WrongAccount;
-                        let reason = format!(
-                            "Antigravity signed in as `{found}` instead of `{expected_email}`."
-                        );
-                        Some((SwitchFailure::new(reason), true))
-                    }
-                    None => {
-                        change.outcome = AccountOutcome::Unconfirmed;
-                        Some((
-                            SwitchFailure::new(
-                                "Antigravity did not report an active sign-in after switching.",
-                            ),
-                            true,
-                        ))
-                    }
+            Ok(Ok(())) => match (observe_email)().await {
+                Some(found) if found == expected_email => None,
+                Some(found) => {
+                    let reason = format!(
+                        "Antigravity signed in as `{found}` instead of `{expected_email}`."
+                    );
+                    Some((SwitchFailure::new(reason), true))
                 }
-            }
+                None => Some((
+                    SwitchFailure::new(
+                        "Antigravity did not report an active sign-in after switching.",
+                    ),
+                    true,
+                )),
+            },
             Ok(Err((failure, signed_out))) => Some((failure, signed_out)),
             Err(worker_err) => Some((SwitchFailure::new(worker_err), true)),
         };
@@ -826,7 +711,6 @@ impl DaemonState {
             self.emit_event(PoolEvent::AccountUpdated(row));
         }
 
-        change.outcome = AccountOutcome::Verified;
         Ok(SwitchSlotResponse {
             account_id: target.id,
             provider: target.provider,
@@ -845,48 +729,6 @@ mod tests {
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, HostId, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
-
-    #[test]
-    fn switching_stages_stop_at_the_driver_and_probe_replies() {
-        use vapor_store::local_health::{AccountOutcome, Sample};
-        let start = std::time::Instant::now();
-        let at = |n| start + std::time::Duration::from_millis(n);
-        let mut attempt = AccountChange {
-            writes: &crate::blocking::HealthWrites::default(),
-            target: "fixture",
-            permit: None,
-            start,
-            outcome: AccountOutcome::Failed,
-            authentication: Some(at(10)),
-            authenticated_at: Some(at(43)),
-            verification: None,
-            observed_at: None,
-        };
-        // Restoring the ledger and notifying the owner are part of the total.
-        assert_eq!(
-            attempt.sample(at(150)),
-            Sample::AccountChange {
-                outcome: AccountOutcome::Failed,
-                elapsed_ms: 150,
-                check_ms: Some(10),
-                authentication_ms: Some(33),
-                verification_ms: None,
-            }
-        );
-        attempt.outcome = AccountOutcome::Verified;
-        attempt.verification = Some(at(45));
-        attempt.observed_at = Some(at(54));
-        assert_eq!(
-            attempt.sample(at(110)),
-            Sample::AccountChange {
-                outcome: AccountOutcome::Verified,
-                elapsed_ms: 110,
-                check_ms: Some(10),
-                authentication_ms: Some(33),
-                verification_ms: Some(9),
-            }
-        );
-    }
 
     #[derive(Default)]
     struct FakeDriver {
@@ -1643,7 +1485,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_report_and_pool_horizon_reflect_recorded_signals() {
+    async fn the_health_report_reflects_recorded_signals() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let state = DaemonState::new(
             vapor_core::RoutingPolicy::default(),
@@ -1669,10 +1511,5 @@ mod tests {
             .await;
         assert_eq!(report.harnesses.len(), 1);
         assert_eq!(report.harnesses[0].ttft_p50_ms, Some(1_500));
-        assert_eq!(
-            report.pool_horizon.pressure,
-            vapor_proto::FuelPressureBand::ProtectedReserve
-        );
-        assert!(!report.pool_horizon.missions_admitted);
     }
 }

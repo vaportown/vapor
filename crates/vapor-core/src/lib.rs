@@ -11,7 +11,6 @@ pub mod exclusive_slot;
 pub mod find;
 pub mod followup;
 pub mod forge;
-pub mod fuel_governor;
 pub mod health;
 pub mod landing;
 pub mod lease;
@@ -27,12 +26,10 @@ pub mod typed_input;
 pub mod usage_outlook;
 
 pub use contracts::*;
-pub use dispatch::{RoutePlacement, RoutePlan, extract_at_project};
+pub use dispatch::extract_at_project;
 pub use lease::{PoolLedger, RemoveAccountError};
 pub use naming::{
     NameSignals, builtin_session_name, clean_terminal_title, strip_status_glyph, tidy_title,
 };
-pub use ranking::{
-    LimitContext, RankKey, decide_on_limit, is_five_hour_demoted, rank_accounts, rank_key,
-};
+pub use ranking::{RankKey, is_five_hour_demoted, rank_accounts, rank_key};
 pub use rotation::InPlaceRotation;

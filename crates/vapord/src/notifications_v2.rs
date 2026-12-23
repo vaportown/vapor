@@ -12,8 +12,8 @@
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //!
-//! Every write is refused unless it was made on this host: through Cloud Relay or a
-//! listener on another interface, nothing here changes. The person's token counts as the
+//! Every write is refused unless it was made on this host: through a listener on
+//! another interface, nothing here changes. The person's token counts as the
 //! person's only from a program outside every session. Inside one, it opens a request in that
 //! session's own name and nothing else, for a session that has no token of its own (for
 //! example, after a late first report). A session's programs run as the same user as the
@@ -34,7 +34,8 @@ use serde_json::{Value, json};
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
-    AnswerPath, Content, Given, How, Kind, Need, Origin, Reason, Refs, Refusal, Request, Urgency,
+    AnswerPath, Content, Given, How, Need, Origin, REPORT_GONE, Reason, Refs, Refusal, Request,
+    Urgency,
 };
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
@@ -79,6 +80,13 @@ pub(crate) struct NotificationNotes {
 }
 
 impl NotificationNotes {
+    /// A session that starts again may ask for the same thing.
+    fn forget(&self, id: &str) {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.remove(id);
+        self.menus.forget(id);
+    }
+
     fn retry_browser(&self, id: &str) {
         self.browser_retries
             .lock()
@@ -131,8 +139,7 @@ fn body_text(message: &str) -> Option<String> {
 /// prompt it saw on a terminal.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
     Content {
-        kind: Kind::NeedsYou,
-        need: Some(need),
+        need,
         origin: Origin {
             how: How::Detected,
             signal: if need == Need::Handoff {
@@ -226,14 +233,12 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     }
     // Cache only committed records. A dismissal after a failed write must
     // still find the Browser notification that is open in the database.
-    let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
     if ended {
-        seen.remove(&task.id);
-        notes.menus.forget(&task.id);
+        notes.forget(&task.id);
     } else {
+        let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.insert(task.id.clone(), current);
     }
-    drop(seen);
     wake_readers(state, &db);
 }
 
@@ -329,6 +334,9 @@ fn take_step(
             && receipt.applied
         {
             crate::claude_login::answered(state, &row.key, &given.action);
+            crate::resets::answered(state, &row.key, &given.action);
+            needs::lost::answered(state, &row.key, &given.action);
+            crate::home::usage::items::answered(state, &row.key, &given.action);
         }
     }
     Ok(done)
@@ -349,7 +357,7 @@ pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
 }
 
 /// One clock tick at `at`: every record whose expiry or snooze end has come takes its
-/// step. Returns how many changed.
+/// step, and what an ended session asked is withdrawn. Returns how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let mut changed = 0;
@@ -363,8 +371,26 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
             changed += 1;
         }
     }
+    changed += withdraw_ended(state, &db)?;
     if changed > 0 {
         wake_readers(state, &db);
+    }
+    Ok(changed)
+}
+
+/// Withdraws what sessions asked that have ended. The wrapper of one that was killed never
+/// reports it.
+fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String> {
+    let mut changed = 0;
+    for session in db.sessions_with_open_notifications()? {
+        // A report from a session that starts again waits until this one is done.
+        let _reports = state.report_lock();
+        let task = state.get_task(&session);
+        if task.is_none_or(|t| matches!(t.state, TaskState::Exited | TaskState::Failed)) {
+            let w = write(state, None, "", Trust::Internal);
+            changed += db.sync_session_needs(w, &session, None, true)?;
+            state.notifications().forget(&session);
+        }
     }
     Ok(changed)
 }
@@ -372,21 +398,11 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
 /// Brings every session's records up to date with the session table at start, and
 /// withdraws records of sessions the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
-    let tasks = state.list_tasks();
-    for task in &tasks {
+    for task in &state.list_tasks() {
         session_changed(state, task);
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
-    for session in db.sessions_with_open_notifications()? {
-        if !tasks.iter().any(|t| t.id == session) {
-            db.sync_session_needs(
-                write(state, None, "", Trust::Internal),
-                &session,
-                None,
-                true,
-            )?;
-        }
-    }
+    withdraw_ended(state, &db)?;
     wake_readers(state, &db);
     Ok(())
 }
@@ -652,7 +668,7 @@ fn body<T: serde::de::DeserializeOwned>(
 fn on_this_host(rule: HostRule) -> Result<(), Refused> {
     match rule {
         HostRule::Loopback(_) | HostRule::Socket => Ok(()),
-        HostRule::Remote | HostRule::Relay => Err(refuse(
+        HostRule::Remote => Err(refuse(
             StatusCode::FORBIDDEN,
             "notifications change only through a request made on this host",
         )),
@@ -673,7 +689,8 @@ fn session_record(state: &DaemonState, named: &str) -> Option<String> {
 struct OpenBody {
     request_id: String,
     key: Option<String>,
-    kind: Option<Kind>,
+    /// Only `needs_you` is left. The `vapor report` of 0.7.84 names another one.
+    kind: Option<String>,
     need: Option<Need>,
     urgency: Option<Urgency>,
     #[serde(default)]
@@ -686,11 +703,11 @@ struct OpenBody {
     session: Option<String>,
 }
 
-/// `POST /v2/notifications`: an agent or the person declares a need, a report, or a
-/// problem. A session token's record names its own session, whatever the body
-/// says, and its key sits under that session. A write with the local token that
-/// names a session is that session's, recorded as declared with the session as its
-/// source, never as the person's. From inside a session, it can name only that one.
+/// `POST /v2/notifications`: an agent or the person declares a need. A session token's
+/// record names its own session, whatever the body says, and its key sits under that
+/// session. A write with the local token that names a session is that session's,
+/// recorded as declared with the session as its source, never as the person's. From
+/// inside a session, it can name only that one.
 async fn open(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
@@ -712,7 +729,7 @@ async fn open(
                 if !own && let Err(denied) = not_from_a_session(state, peer) {
                     return Err(refuse(
                         denied.into_response().status(),
-                        "a session asks and reports only in its own name",
+                        "a session asks only in its own name",
                     ));
                 }
                 named
@@ -730,22 +747,21 @@ async fn open(
                     .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such session on this host"))
             })
             .transpose()?;
-        let kind = b.kind.unwrap_or(Kind::NeedsYou);
-        let need = b.need.or((kind == Kind::NeedsYou).then_some(Need::Question));
+        if b.kind.is_some_and(|kind| kind != "needs_you") {
+            // The command ends the sentence itself.
+            return Err(bad_request(REPORT_GONE.trim_end_matches('.')));
+        }
+        let need = b.need.unwrap_or(Need::Question);
         let urgency = match b.urgency {
             // Time-sensitive is a Mission's choice, not an agent's.
             Some(Urgency::TimeSensitive) if session.is_some() => {
                 return Err(bad_request("a session cannot mark a notification time_sensitive"));
             }
             Some(urgency) => urgency,
-            None if kind == Kind::Report || need == Some(Need::Followup) => Urgency::Passive,
+            None if need == Need::Followup => Urgency::Passive,
             None => Urgency::Active,
         };
-        let request = match b.request {
-            Some(request) => Some(request),
-            None if kind == Kind::NeedsYou => serde_json::from_str(TEXT_REQUEST).ok(),
-            None => None,
-        };
+        let request = b.request.or_else(|| serde_json::from_str(TEXT_REQUEST).ok());
         if request
             .as_ref()
             .is_some_and(|r| !matches!(r.answer_path, AnswerPath::Mailbox | AnswerPath::None))
@@ -767,7 +783,6 @@ async fn open(
             None => (format!("ask/{suffix}"), PERSON.to_owned(), "person"),
         };
         let content = Content {
-            kind,
             need,
             origin: Origin {
                 how: How::Declared,
@@ -1005,6 +1020,46 @@ mod tests {
             .unwrap()
     }
 
+    // [queue.next] A full page of newer questions used to hide the oldest one.
+    #[tokio::test]
+    async fn the_queue_keeps_every_question_in_order_past_a_thousand() {
+        let (state, id) = adopted("s1").await;
+        let task = state.get_task(&id).unwrap();
+        let db = state.vapor_store().unwrap();
+        let question = detected(&task, Need::Question, "Continue?");
+        let question_id = |n: usize| format!("ntf_{}_{n:04}", n % 2);
+        for n in (0..1002).rev() {
+            let id = question_id(n);
+            // Two at the same instant, inserted in reverse ID order.
+            let w = Write {
+                now: Timestamp::from_millis(n as u64 / 2),
+                ..write(&state, None, PERSON, Trust::Internal)
+            };
+            db.open_notification(w, &id, &id, question.clone())
+                .unwrap()
+                .unwrap();
+        }
+        for first in 0..=2 {
+            if first > 0 {
+                let w = write(&state, None, PERSON, Trust::Internal);
+                db.notification_step(
+                    w,
+                    &question_id(first - 1),
+                    &Step::Resolve(Reason::Withdrawn),
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            }
+            let queue = needs::read(&state);
+            assert_eq!(queue.len(), 1002 - first);
+            assert_eq!(queue.len() as u64, db.needs_you_count().unwrap());
+            for (n, need) in queue.iter().enumerate() {
+                assert_eq!(need.id, question_id(first + n));
+            }
+        }
+    }
+
     // The wrapper reports a permission prompt: the record is there when the report
     // call returns, before any later report, and the session's v1 attention is as it
     // always was. The person answers in the terminal: the record resolves as cleared.
@@ -1064,8 +1119,7 @@ mod tests {
 
     fn declared(db: &VaporStore, state: &DaemonState, key: &str, urgency: Urgency) -> String {
         let content = Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),

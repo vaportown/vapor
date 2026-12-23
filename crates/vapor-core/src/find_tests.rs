@@ -22,6 +22,7 @@ const RACE: (&str, &str) = (
     "The retry starts before the lock is released.",
 );
 
+// [sessions.search]
 #[test]
 fn better_matches_come_first() {
     const TEST: (&str, &str) = ("Test it", "");

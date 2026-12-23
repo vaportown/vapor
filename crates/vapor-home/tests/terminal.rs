@@ -26,11 +26,13 @@ const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
 const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
 /// What the session said that asks first. The saved screen has no such words.
 const SAID: &str = "The script writes the new public key";
+/// The request in the queue, also left out of the saved screen.
+const COMMAND: &str = "Run ./scripts/rotate-keys.sh";
 /// Ends each frame, and nothing else.
 const FRAME: &str = "\x1b[?2026l";
 /// Reads a line the way a shell does, and saves other words.
 const EDITOR: &str = r#"sh -c '
-    trap "" INT
+    trap "" INT QUIT
     printf "The editor is open."
     IFS= read -r line
     printf "%s, saved" "$line" > "$1"
@@ -173,7 +175,13 @@ impl Window {
                     self.screen.feed(&bytes);
                     self.seen.extend(bytes);
                 }
-                Err(_) => panic!("{what} never came. {:#?}", self.screen.visible_lines()),
+                // The picture alone can't say that the program is gone, because this terminal
+                // has no second screen to go back from.
+                Err(_) => panic!(
+                    "{what} never came. Ended: {:?}. {:#?}",
+                    self.child.try_wait(),
+                    self.screen.visible_lines()
+                ),
             }
         }
     }
@@ -308,8 +316,8 @@ fn the_editor_has_the_terminal_and_the_keys_until_it_closes() {
     window.until("a frame", |w| w.frames() > 0);
     window.press(b"Before\x07");
     window.until_shown("The editor is open.");
-    // Ctrl+C there is about the editor, and doesn't end the screen.
-    window.press(b"\x03From the editor\n");
+    // Ctrl+C and Ctrl+\ belong to the editor while it has the terminal.
+    window.press(b"\x03\x1cFrom the editor\n");
     window.until_shown("From the editor, saved");
     window.press(b"!");
     window.until_shown("From the editor, saved!");
@@ -370,6 +378,43 @@ fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
     window.end().is_as_before("Ok(Quit)");
 }
 
+/// Leave the same first picture for every start we time.
+fn keep_screen(role: &str, cols: u16, rows: u16, path: &Path) {
+    let mut window = Window::open(role, cols, rows, Some(path));
+    window.until_shown("missions active");
+    window.signal("-TERM");
+    window.end();
+}
+
+// [screen.restart]
+#[test]
+fn the_waiting_command_returns_after_the_terminal_questions_without_a_key() {
+    let folder = tempfile::tempdir().unwrap();
+    let saved = folder.path().join("screen.json");
+    keep_screen("busy", 80, 30, &saved);
+    let mut window = Window::open("busy", 80, 30, Some(&saved));
+    window.until("the second frame", |w| w.frames() >= 2);
+    window.signal("-TERM");
+    let seen = window.end().seen;
+
+    // One read of the terminal may contain both frames. Replay them separately.
+    let mut frames = seen.split_inclusive(FRAME);
+    let first = frames.next().unwrap();
+    let second = frames.next().unwrap();
+    let (questions, _) = second.split_once("\x1b[?2026h").unwrap();
+    assert!(questions.contains("a=q"));
+    let mut screen = VtScreen::new(30, 80, 0);
+    screen.feed(first.as_bytes());
+    let kept = screen.visible_lines().join("\n");
+    assert!(
+        kept.contains("missions active") && !kept.contains(COMMAND),
+        "{kept}"
+    );
+    screen.feed(second.as_bytes());
+    let live = screen.visible_lines().join("\n");
+    assert!(live.contains(COMMAND), "{live}");
+}
+
 // [screen.fast]
 /// Prints the two times that `budgets.json` limits:
 /// `cargo test --release -p vapor-home --test terminal -- --ignored --nocapture`
@@ -395,21 +440,72 @@ fn time_the_first_frame_and_each_key() {
     println!("PERF_METRIC home_key_to_frame_ms_p95={:.2}", worst.1);
 }
 
+/// Replay only on failure. A frame that ended one wait too soon can put the
+/// following keys a frame behind, so show the earlier steps as well.
+fn frame_report(cols: u16, rows: u16, seen: &str, steps: &[Vec<u8>], counts: &[usize]) -> String {
+    use std::fmt::Write as _;
+
+    let mut report = String::new();
+    let mut screen = VtScreen::new(rows.into(), cols.into(), 0);
+    let mut frames = seen.split_inclusive(FRAME);
+    for frame in frames.by_ref().take(counts[0]) {
+        screen.feed(frame.as_bytes());
+    }
+    for (i, (step, pair)) in steps.iter().zip(counts.windows(2)).enumerate() {
+        let count = pair[1] - pair[0];
+        let key = String::from_utf8_lossy(step);
+        let unit = if count == 1 { "frame" } else { "frames" };
+        writeln!(report, "step {} {key:?} saw {count} {unit}", i + 1).unwrap();
+        for number in pair[0] + 1..=pair[1] {
+            let frame = frames.next().unwrap();
+            let before = screen.visible_lines();
+            let cursor = screen.cursor();
+            screen.feed(frame.as_bytes());
+            writeln!(
+                report,
+                "  frame {number} cursor {cursor:?} -> {:?}",
+                screen.cursor()
+            )
+            .unwrap();
+            let lines = before.into_iter().zip(screen.visible_lines()).enumerate();
+            let mut changed = lines.filter(|(_, (a, b))| a != b).peekable();
+            if changed.peek().is_none() {
+                let output: String = frame.chars().take(160).collect();
+                writeln!(report, "    same text, output {output:?}").unwrap();
+            }
+            for (row, (a, b)) in changed {
+                writeln!(report, "    row {} {a:?} -> {b:?}", row + 1).unwrap();
+                if count == 1 {
+                    break;
+                }
+            }
+        }
+    }
+    report
+}
+
+#[test]
+fn an_extra_frame_reports_the_step_and_the_rows_that_changed() {
+    let seen = format!("ready{FRAME}\rF    {FRAME}\rFi{FRAME}\x1b[2;1Hrequest{FRAME}cleanup");
+    let report = frame_report(80, 30, &seen, &[b"F".to_vec(), b"i".to_vec()], &[1, 2, 4]);
+    assert!(report.contains(r#"step 2 "i" saw 2 frames"#), "{report}");
+    assert!(report.contains(r#"row 1 "F" -> "Fi""#), "{report}");
+    assert!(report.contains(r#"row 2 "" -> "request""#), "{report}");
+    assert!(!report.contains("cleanup"), "{report}");
+}
+
 /// How long the start of the program took, the first frame, and each key, in 40 runs.
 fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration>) {
     let folder = tempfile::tempdir().unwrap();
     let [kept, saved] = ["kept.json", "screen.json"].map(|name| folder.path().join(name));
     // A wide pane also shows what 40 sessions did last. The daemon sends that each time.
     let role = if cols < 100 { "busy" } else { "many" };
-    // The first run leaves its screen for the others.
-    let mut window = Window::open(role, cols, rows, Some(&kept));
-    window.until_shown("missions active");
-    window.signal("-TERM");
-    window.end();
+    keep_screen(role, cols, rows, &kept);
+    let kept = std::fs::read(&kept).unwrap();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
-    for _ in 0..40 {
+    for run in 1..=40 {
         // Without what the last one typed.
-        std::fs::copy(&kept, &saved).unwrap();
+        std::fs::write(&saved, &kept).unwrap();
         let start = Instant::now();
         let mut window = Window::open(role, cols, rows, Some(&saved));
         window.until("the program", |w| w.count("running 1 test") == 1);
@@ -423,9 +519,12 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
             window.until_shown(SAID);
             // The preview follows the highlight, and then the pointer.
             steps.extend([b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[A", b"\x1b[A"].map(Vec::from));
-            let [compare, limits, name] = ["Compare the two", "Add rate limits", "Name the new"]
+            let [login, mission, request] = ["Claude B", "Keep the test", "Rotate the signing"]
                 .map(|words| window.pointer_at(words));
-            steps.extend([compare.clone(), limits.clone(), name, compare, limits]);
+            steps.extend([login.clone(), mission.clone(), request, login, mission]);
+            // Back to the text, which goes, and through the sessions, each with its preview.
+            steps.extend(["\x1b[27u", "\x15"].map(Vec::from));
+            steps.extend("CCDBBBAA".chars().map(|c| format!("\x1b[{c}").into_bytes()));
         } else {
             // Ctrl+F shows the sessions, and Esc hides them.
             steps.extend(
@@ -435,9 +534,11 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
                     .map(Vec::from),
             );
         }
-        let before = window.frames();
+        let mut counts = Vec::with_capacity(steps.len() + 1);
         for step in &steps {
-            let (frames, start) = (window.frames(), Instant::now());
+            let frames = window.frames();
+            counts.push(frames);
+            let start = Instant::now();
             window.press(step);
             window.until("a frame", |w| w.frames() > frames);
             keys.push(start.elapsed());
@@ -445,7 +546,15 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
         window.signal("-TERM");
         // A second frame for one key would have ended the wait for the next one too early.
         let seen = window.end().seen;
-        assert_eq!(seen.matches(FRAME).count(), before + steps.len());
+        let before = counts[0];
+        let total = seen.matches(FRAME).count();
+        counts.push(total);
+        assert_eq!(
+            total,
+            before + steps.len(),
+            "{role} {cols} by {rows}, run {run}, {before} frames before the first key\n{}",
+            frame_report(cols, rows, &seen, &steps, &counts)
+        );
     }
     (program, first, keys)
 }

@@ -7,11 +7,12 @@
 //! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
 //! request and the two answers that Vapor can press.
 
+pub(crate) mod lost;
 mod menus;
 
 pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
 
-use super::{No, Reply, sessions, touch};
+use super::{No, Reply, actions, sessions, touch};
 use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::{Delivery, Shown};
@@ -19,14 +20,14 @@ use serde_json::json;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
-    AnswerPath, Content, How, Need as Asks, Reason, Refusal as Refused, Request, Resolution,
+    AnswerPath, Content, How, Need as Asks, Reason, Refs, Refusal as Refused, Request, Resolution,
     pause_key, record,
 };
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{self as wire, Answer, Given, HomeReply, Need, NeedKind, Refusal};
 use vapor_proto::missions::mission_of;
 use vapor_store::VaporStore;
-use vapor_store::notifications::{ListQuery, NotificationRow, Step};
+use vapor_store::notifications::{NotificationRow, Step};
 
 /// The answer that opens a text field. The screen knows this name too.
 const OTHER: &str = "other";
@@ -34,6 +35,7 @@ const ALLOW: &str = "allow_once";
 const REJECT: &str = "reject_once";
 
 const CHANGED: &str = "It changed. Open the session.";
+const CLOSED: &str = "The session is closed.";
 const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
 
 /// In the order to answer them: what stops an agent, then what waited longest. What the person
@@ -42,35 +44,53 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     let Ok(db) = state.vapor_store() else {
         return Vec::new();
     };
-    let mut rows = open(&db);
-    rows.sort_by_key(|row| {
-        let postponed = row.life.snoozed_until;
-        (postponed, !stops_an_agent(&row.content), row.life.opened)
-    });
-    let needs = rows.iter().filter_map(|row| need(state, &db, row));
-    needs.collect()
-}
-
-fn open(db: &VaporStore) -> Vec<NotificationRow> {
-    let query = ListQuery {
-        needs_person: true,
-        limit: 1000,
-        ..ListQuery::default()
+    let mut rows = db.needs_you().unwrap_or_default();
+    // While no login has room, sessions wait and go on by themselves. One item speaks for all of
+    // them when that takes hours.
+    let waits = |row: &NotificationRow| {
+        row.content.need == Asks::Limit && row.content.refs.session.is_some()
     };
-    db.notifications(&query).unwrap_or_default()
+    if rows.iter().any(waits) && super::usage::all_empty(state) {
+        rows.retain(|row| !waits(row));
+    }
+    let priority = |row: &NotificationRow| {
+        (
+            row.life.snoozed_until,
+            !stops_an_agent(&row.content),
+            row.life.opened,
+        )
+    };
+    // Keep ties in the same order across reads, even when the clock stands still.
+    rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
+    rows.into_iter()
+        .filter_map(|row| need(state, &db, &row))
+        .collect()
 }
 
 /// An error stops one too. Work to look at can wait.
 fn stops_an_agent(content: &Content) -> bool {
     (content.refs.session.is_some() || content.refs.mission.is_some())
-        && !matches!(content.need, Some(Asks::Review | Asks::Pending))
+        && !matches!(content.need, Asks::Review | Asks::Pending)
 }
 
-/// `None` for a prompt that Vapor has just answered. The record goes when the session says that
-/// it works again.
+/// Whether the pane of the session that asked is closed. A mission's question outlives the
+/// session. The record stays until the client has ended too, because Rex can bring a pane back.
+fn closed(state: &DaemonState, refs: &Refs) -> bool {
+    let session = refs.session.as_deref().filter(|_| refs.mission.is_none());
+    session.is_some_and(|id| {
+        let task = state.get_task(id);
+        task.is_none_or(|task| actions::ended(&task).is_some())
+    })
+}
+
+/// `None` for an item of a closed session, and for a prompt that Vapor has just answered, whose
+/// record goes when the session says that it works again.
 fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<Need> {
     let content = &row.content;
     let refs = &content.refs;
+    if closed(state, refs) {
+        return None;
+    }
     let task = refs.session.as_deref().and_then(|id| state.get_task(id));
     let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
     let mission = refs.mission.clone().or(member);
@@ -108,12 +128,12 @@ fn prompt(row: &NotificationRow) -> Option<&str> {
     (row.key == pause_key(session, Asks::Permission)).then_some(session)
 }
 
-fn kind(need: Option<Asks>) -> NeedKind {
+fn kind(need: Asks) -> NeedKind {
     match need {
-        Some(Asks::Question) => NeedKind::Question,
-        Some(Asks::Permission) => NeedKind::Permission,
-        Some(Asks::Auth) => NeedKind::SignIn,
-        Some(Asks::Limit) => NeedKind::Usage,
+        Asks::Question => NeedKind::Question,
+        Asks::Permission => NeedKind::Permission,
+        Asks::Auth => NeedKind::SignIn,
+        Asks::Limit => NeedKind::Usage,
         _ => NeedKind::Review,
     }
 }
@@ -252,11 +272,12 @@ pub(crate) async fn answer(
     }
     let row = find(state, need.clone()).await?;
     let Some(session) = prompt(&row) else {
+        lost::check(state, &row.key, &answer).await?;
         let step = move |_: &VaporStore, row: &NotificationRow| {
-            let request = row.content.request.as_ref()?;
-            Some(Step::Answer {
+            let request = row.content.request.as_ref().ok_or_else(changed)?;
+            Ok(Step::Answer {
                 given: given(request, answer),
-                seen: Some(Timestamp::from_millis(seen.parse().ok()?)),
+                seen: Some(Timestamp::from_millis(seen.parse().map_err(|_| changed())?)),
             })
         };
         return take(state, row, step).await;
@@ -290,22 +311,22 @@ pub(crate) async fn answer(
 pub(crate) async fn later(state: &DaemonState, need: String) -> Reply {
     let row = find(state, need).await?;
     let step = |db: &VaporStore, _: &NotificationRow| {
-        let rows = open(db);
-        let last = rows.iter().filter_map(|row| row.life.snoozed_until).max();
+        let last = db.last_snooze().map_err(|_| failed())?;
         let next = last.map_or(0, |last| last.millis() + 1);
         let until = next.max(now().millis() + MAX_SNOOZE_MS / 2);
-        Some(Step::Snooze(Timestamp::from_millis(until)))
+        Ok(Step::Snooze(Timestamp::from_millis(until)))
     };
     take(state, row, step).await
 }
 
 /// The open record with this ID.
 async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> {
-    let state = state.clone();
-    let row = crate::blocking::run(move || state.vapor_store().ok()?.notification(&need).ok());
+    let store = state.clone();
+    let row = crate::blocking::run(move || store.vapor_store().ok()?.notification(&need).ok());
     match row.await {
         Ok(Some(Some(row))) => match &row.life.resolution {
-            Some(resolution) => Err(ended(resolution, &row.content)),
+            Some(resolution) => Err(ended(state, resolution, &row.content)),
+            None if closed(state, &row.content.refs) => Err(No::new(Refusal::Gone, CLOSED)),
             None => Ok(row),
         },
         Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
@@ -316,16 +337,16 @@ async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> 
 async fn take(
     state: &DaemonState,
     row: NotificationRow,
-    step: impl FnOnce(&VaporStore, &NotificationRow) -> Option<Step> + Send + 'static,
+    step: impl FnOnce(&VaporStore, &NotificationRow) -> Result<Step, No> + Send + 'static,
 ) -> Reply {
     let state = state.clone();
     let done = crate::blocking::run(move || {
         let db = state.vapor_store().map_err(|_| failed())?;
-        let step = step(&db, &row).ok_or_else(changed)?;
+        let step = step(&db, &row)?;
         match records::person_step(&state, &db, &row, &step).map_err(|_| failed())? {
             Ok(Some(_)) => Ok(HomeReply::Done),
             Ok(None) => Err(No::new(Refusal::Gone, "It was taken back.")),
-            Err(Refused::Resolved(resolution)) => Err(ended(&resolution, &row.content)),
+            Err(Refused::Resolved(resolution)) => Err(ended(&state, &resolution, &row.content)),
             Err(Refused::Stale | Refused::Invalid(_)) => Err(changed()),
         }
     });
@@ -341,12 +362,13 @@ fn failed() -> No {
 }
 
 /// Why an item has no answer to give any more.
-fn ended(resolution: &Resolution, content: &Content) -> No {
+fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
     let words = match resolution.reason {
         Reason::Answered => "Already answered.",
         Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",
+        Reason::Withdrawn if closed(state, &content.refs) => CLOSED,
         Reason::Withdrawn | Reason::Superseded => "It was taken back.",
     };
     No::new(Refusal::Gone, words)

@@ -4,6 +4,7 @@
 //! What is left on each login, the forecast, and login maintenance.
 
 mod acts;
+pub(crate) mod items;
 mod rows;
 
 pub(crate) use acts::{act, add};
@@ -15,10 +16,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
+    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
-use vapor_proto::home::{Change, Changed, HomeReply, Outlook, Refusal, Secs, Usage};
+use vapor_proto::home::{Change, Changed, Curve, HomeReply, Outlook, Refusal, Secs, Usage};
 use vapor_proto::missions::Status;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
@@ -36,11 +37,19 @@ pub(crate) struct Notes {
     same_client: AtomicBool,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
-    /// When each reset that a Codex login has banked expires.
-    banked: Mutex<BTreeMap<AccountId, Vec<Option<Secs>>>>,
+    banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
+}
+
+/// The free resets that a login can use.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Banked {
+    /// When each expires, where the provider says so. The one that expires first comes first.
+    pub ends: Vec<Option<Secs>>,
+    /// Vapor knows how to claim them without the person.
+    pub by_vapor: bool,
 }
 
 /// What a screen got last, and what it was made of.
@@ -49,6 +58,8 @@ struct Shown {
     facts: Facts,
     minute: Secs,
     usage: Usage,
+    /// When all of its curves were new.
+    drawn: Secs,
 }
 
 fn lock<T>(notes: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,15 +77,31 @@ impl Notes {
         self.same_client.swap(on, Ordering::Relaxed)
     }
 
-    /// Codex names these with each reading, the one that expires first at the start.
-    pub(crate) fn bank(&self, id: &AccountId, resets: Vec<Option<Secs>>) {
+    /// Codex names them with each reading. Claude's come from claude.ai.
+    pub(crate) fn bank(&self, id: &AccountId, resets: Banked) {
         lock(&self.banked).insert(id.clone(), resets);
+    }
+
+    /// The end of the reset that a claim would use, and whether Vapor can claim it.
+    pub(crate) fn offer(&self, id: &AccountId, now: Secs) -> Option<(Option<Secs>, bool)> {
+        let mut all = lock(&self.banked);
+        let banked = all.get_mut(id)?;
+        banked.ends.retain(|by| by.is_none_or(|by| by > now));
+        banked.ends.first().map(|by| (*by, banked.by_vapor))
     }
 
     /// A claim used the first one.
     pub(crate) fn spend(&self, id: &AccountId) {
-        if let Some(resets) = lock(&self.banked).get_mut(id).filter(|all| !all.is_empty()) {
-            resets.remove(0);
+        let mut all = lock(&self.banked);
+        if let Some(banked) = all.get_mut(id).filter(|banked| !banked.ends.is_empty()) {
+            banked.ends.remove(0);
+        }
+    }
+
+    /// Vapor couldn't claim the first one, and leaves it to the person.
+    pub(crate) fn leave(&self, id: &AccountId) {
+        if let Some(banked) = lock(&self.banked).get_mut(id) {
+            banked.by_vapor = false;
         }
     }
 
@@ -149,12 +176,23 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            let before = last.map(|last| last.usage.outlook);
-            usage.outlook = steady(before, usage.outlook, now);
+            let said = last.as_ref().map(|last| last.usage.outlook);
+            usage.outlook = steady(said, usage.outlook, now);
+            // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
+            // one. So the ones before stay that long while only the readings change.
+            let same = |last: &Shown| {
+                now < last.drawn + 600 && last.facts.without_use() == facts.without_use()
+            };
+            let mut drawn = now;
+            if let Some(last) = last.filter(same) {
+                drawn = last.drawn;
+                keep_curves(last.usage, &mut usage);
+            }
             Shown {
                 facts,
                 minute,
                 usage,
+                drawn,
             }
         }
         (Some(last), None) => last,
@@ -169,6 +207,29 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
         }
     };
     shown.insert(last).usage.clone()
+}
+
+/// Whether no login has room, so that everything which waits for usage goes on at one reset.
+pub(crate) fn all_empty(state: &DaemonState) -> bool {
+    matches!(read(state).outlook, Outlook::Empty { .. })
+}
+
+/// Takes each curve from before that ends with the same percentage.
+fn keep_curves(before: Usage, usage: &mut Usage) {
+    let keep = |old: Option<Curve>, new: &mut Option<Curve>| {
+        if let (Some(old), Some(new)) = (old, new)
+            && old.past.last() == new.past.last()
+        {
+            *new = old;
+        }
+    };
+    keep(before.curve, &mut usage.curve);
+    for old in before.logins {
+        if let Some(login) = usage.logins.iter_mut().find(|login| login.id == old.id) {
+            keep(old.week, &mut login.week);
+            keep(old.day, &mut login.day);
+        }
+    }
 }
 
 /// Saves whether a session stays with its client at a limit. It also holds for sessions that
@@ -286,24 +347,29 @@ fn room_for_manager(
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
-        None => ManagerRoom::Empty {
-            until: rows.iter().filter_map(|row| room_again(row, now)).min(),
-        },
+        None => {
+            let first = rows.iter().filter_map(|row| room_again(row, now)).min();
+            let known = first.filter(|(_, is_a_guess)| !is_a_guess);
+            let until = known.map(|(at, _)| at);
+            ManagerRoom::Empty { until }
+        }
     }
 }
 
-/// When a login has room again by itself. `None` when that needs a person.
-fn room_again(row: &AccountRecord, now: u64) -> Option<u64> {
+/// When a login has room again by itself, and whether that is a guess. `None` when that needs
+/// a person.
+fn room_again(row: &AccountRecord, now: u64) -> Option<(u64, bool)> {
     if ExclusiveSlotMeta::from_record(row)
         .is_some_and(|slot| slot.state != ExclusiveSlotState::Active)
     {
         return None;
     }
     let limit = account_limit_until(row, now);
-    match &row.readiness {
+    let at = match &row.readiness {
         AccountReadiness::Ready => limit,
         readiness => lifts_at(readiness).map(|at| limit.map_or(at, |until| until.max(at))),
-    }
+    };
+    Some((at?, limit_is_a_guess(row, now)))
 }
 
 /// Keeps a login that stopped a manager's turn at its limit out of use until it resets.
@@ -324,7 +390,7 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
-    fn login(id: &str, left: u16, resets_in: u64) -> AccountRecord {
+    pub(super) fn login(id: &str, left: u16, resets_in: u64) -> AccountRecord {
         AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
@@ -352,6 +418,39 @@ mod tests {
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
         room_for_manager(rows, &HostId("here".into()), &avoid, NOW)
+    }
+
+    #[tokio::test]
+    async fn a_curve_stays_for_ten_minutes_while_only_the_readings_change() {
+        let dir = crate::TempDir::new("vapord-curves");
+        let state = start(&dir);
+        let before = only(5_000, 14_400);
+        keep_reading(&state, &before.id, before.usage.as_ref().unwrap()).await;
+        let curve = || read(&state).logins.remove(0).week.unwrap();
+        // When a new reading was made, and the one that the curve ends with.
+        let times = async |left, ago| {
+            let row = only(left, ago);
+            let at = row.usage.as_ref().unwrap().observed_at_secs;
+            state.upsert_account(row).await.unwrap();
+            (at, curve().read)
+        };
+        let (first, shown) = times(4_000, 200).await;
+        assert_eq!(shown, first);
+        assert_eq!(times(4_000, 150).await.1, first, "the same is left");
+        let (second, shown) = times(3_900, 100).await;
+        assert_eq!(shown, second, "something was used");
+        let ten_minutes_ago = || lock(&state.usage_notes().shown).as_mut().unwrap().drawn -= 600;
+        ten_minutes_ago();
+        let (third, shown) = times(3_900, 50).await;
+        assert_eq!(shown, third);
+
+        // Nothing runs on a login on hold, whatever the last curve said.
+        assert!(!curve().ahead.is_empty());
+        let id = &before.id;
+        state.hold_account(id, "travel".into()).await.unwrap();
+        assert!(curve().ahead.is_empty());
+        state.unhold_account(id).await.unwrap();
+        assert!(!curve().ahead.is_empty());
     }
 
     #[test]
@@ -399,6 +498,20 @@ mod tests {
         let mut held = first;
         held.readiness = hold_readiness("travel".into(), Some(NOW + 100));
         assert_eq!(room(&[held], &[]), empty(Some(NOW + 500)));
+
+        // Nobody knows when a login returns that reached a limit its meters don't show. That
+        // matters when Vapor tries it again before the first known reset.
+        let mut paused = login("paused", 4_000, 90_000);
+        paused.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + 700),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert_eq!(room(&[second.clone(), paused.clone()], &[]), empty(None));
+        paused.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + 1_000),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert_eq!(room(&[second, paused], &[]), empty(Some(NOW + 900)));
     }
 
     /// A session of Claude Code that may move to another client asks for a login.
@@ -516,14 +629,14 @@ mod tests {
         let dir = crate::TempDir::new("vapord-readings");
         let state = start(&dir);
         assert_eq!(read(&state).outlook, Outlook::NotSetUp);
-        let before = only(5_000, 7_200);
+        let before = only(5_000, 10_800);
         keep_reading(&state, &before.id, before.usage.as_ref().unwrap()).await;
         state.upsert_account(only(4_000, 0)).await.unwrap();
         drop(state);
         let state = start(&dir);
         let row = || read(&state).logins.remove(0);
-        // Ten points in two hours.
-        assert_eq!((row().speed, row().trouble), (Some(50), None));
+        // Ten points in three hours.
+        assert_eq!((row().speed, row().trouble), (Some(33), None));
         let why = "Codex took too long to answer".to_owned();
         let found = BTreeMap::from([(before.id, why.clone())]);
         state.usage_trouble().note(found, None);
