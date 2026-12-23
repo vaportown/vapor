@@ -189,8 +189,13 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
     (word.into(), Tone::Dim)
 }
 
-/// A reset that waits for the person. Its last day has to be in view, also on a phone.
+/// A free reset: one that waits for the person, or the last week of one that Vapor claims. Its
+/// last day has to be in view, also on a phone.
 fn offer(login: &Login, cx: &Cx) -> Option<String> {
+    if login.claims_itself {
+        let ends = login.claim_by.filter(|at| *at < cx.now + WEEK)?;
+        return Some(format!("Free reset {}", until(ends, cx.now, cx.utc_offset)));
+    }
     let by = login.claim_by.map(|at| {
         let when = when(at, cx.now, cx.utc_offset);
         let within = when
@@ -198,7 +203,7 @@ fn offer(login: &Login, cx: &Cx) -> Option<String> {
             .map(|time| format!("within {time}"));
         within.unwrap_or_else(|| format!("by {when}"))
     });
-    (login.to_claim > 0 && !login.claims_itself).then(|| match by {
+    (login.to_claim > 0).then(|| match by {
         Some(by) => {
             let long = format!("Free reset, use it {by}");
             let fits = long.width() + usize::from(INDENT) <= usize::from(cx.width);
@@ -324,14 +329,14 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         facts.push((window.name.as_str(), left + &resets.unwrap_or_default()));
     }
     if let Some(recent) = login.speed {
-        let usual = login.usual_speed.unwrap_or(0);
-        let says = match recent.max(usual) {
-            0 => "none in two days".into(),
-            _ => format!(
-                "{} over 3 hours, {} over two days",
-                rate(recent),
-                rate(usual)
-            ),
+        let says = match (recent, login.usual_speed) {
+            (0, None) => "none in 3 hours".into(),
+            (0, Some(0)) => "none in two days".into(),
+            (_, None) => format!("{} over 3 hours", rate(recent)),
+            (_, Some(usual)) => {
+                let (recent, usual) = (rate(recent), rate(usual));
+                format!("{recent} over 3 hours, {usual} over two days")
+            }
         };
         facts.push(("Speed", says));
     }
