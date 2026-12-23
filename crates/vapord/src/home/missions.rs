@@ -594,8 +594,8 @@ async fn show(state: &DaemonState, id: String, log: usize) -> Result<wire::Reply
 async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec<Shown>, No> {
     let reader = state.clone();
     db(state, move |db, _| {
-        let (_, sessions, _) = super::sessions::read(&reader);
         let needs = super::needs::read(&reader);
+        let (_, sessions, _) = super::sessions::read(&reader, &needs);
         let missions = db
             .list_missions(id.as_deref(), log)?
             .into_iter()
