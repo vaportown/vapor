@@ -65,6 +65,10 @@ pub struct Queue {
     /// What is typed goes to the answer.
     writing: bool,
     written: HashMap<String, Field>,
+    /// Keep the title and the open field when another screen answers first.
+    /// This field no longer belongs to any request, even if its ID returns.
+    from: String,
+    finished: Option<Field>,
     sent: Vec<Sent>,
     /// Items that the person put off here, in this order, and their versions.
     later: Vec<(String, String)>,
@@ -484,6 +488,7 @@ impl Queue {
         self.index = index.min(items.len().saturating_sub(1));
         let item = items.get(self.index);
         self.at = item.map(|need| version(need));
+        self.from = item.map_or_else(String::new, |need| need.from.clone());
         self.writing = item.is_some_and(|need| need.reply == Reply::Text);
         self.open &= item.is_some();
         (self.on, self.page, self.rest) = (None, None, false);
@@ -789,6 +794,31 @@ impl Queue {
 impl Part for Queue {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let cx = &under(cx);
+        if let Some(field) = &self.finished {
+            let name = "finished";
+            let mut lines = vec![Line::new(name, vec![Piece::new(Tone::Title, &self.from)])];
+            let notice = "It no longer waits for an answer. Esc closes this.";
+            for text in wrap(notice, cx.width.into(), 0) {
+                lines.push(Line::new(name, vec![Piece::new(Tone::Dim, text)]));
+            }
+            lines.extend(field.lines(
+                name,
+                HINT,
+                &Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                },
+            ));
+            for line in &mut lines {
+                line.indent = indent(cx);
+            }
+            let waiting = self.items(home, cx).len();
+            if waiting > 0 {
+                let count = Piece::new(Tone::Text, needs_you(waiting, ""));
+                lines.extend([Line::blank(), Line::new("rest", vec![count])]);
+            }
+            return lines;
+        }
         let items = self.items(home, cx);
         let current = self.current(&items);
         let Some(need) = items.get(current) else {
@@ -885,6 +915,21 @@ impl Part for Queue {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         let cx = &under(cx);
+        if let Some(field) = &mut self.finished {
+            if key == Key::plain(Code::Esc) {
+                self.finished = None;
+                self.stand(self.next(cx), home, cx);
+            } else {
+                field.key(
+                    key,
+                    &Cx {
+                        rows: WRITTEN,
+                        ..*cx
+                    },
+                );
+            }
+            return Did::Done;
+        }
         let items = self.items(home, cx);
         let index = self.current(&items);
         let Some(need) = items.get(index).copied() else {
@@ -971,6 +1016,9 @@ impl Part for Queue {
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        if self.finished.is_some() {
+            return Did::Done;
+        }
         let cx = &under(cx);
         self.rest = false;
         let items = self.items(home, cx);
@@ -1016,6 +1064,10 @@ impl Part for Queue {
             rows: WRITTEN,
             ..under(cx)
         };
+        if let Some(field) = &mut self.finished {
+            field.tap(tap, cell, &drawn);
+            return Did::Done;
+        }
         for (index, need) in self.items(home, cx).into_iter().enumerate() {
             let own = format!(" {}", key(need));
             let Some(place) = tap.0.strip_suffix(&own) else {
@@ -1036,6 +1088,10 @@ impl Part for Queue {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        if let Some(field) = &mut self.finished {
+            field.paste(text);
+            return Did::Done;
+        }
         let cx = &under(cx);
         let items = self.items(home, cx);
         let Some(need) = items.get(self.current(&items)) else {
@@ -1053,6 +1109,9 @@ impl Part for Queue {
     }
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
+        if self.finished.is_some() {
+            return;
+        }
         let cx = &under(cx);
         self.stand(0, home, cx);
         if from == From::Below {
@@ -1093,21 +1152,43 @@ impl Part for Queue {
         };
         self.read
             .retain(|rows, _| needs.iter().any(|n| is_of(n, rows)));
-        self.written
-            .retain(|id, _| needs.iter().any(|n| n.id == *id));
         let cx = &under(cx);
         let items = self.items(home, cx);
+        let selected = self
+            .at
+            .as_ref()
+            .and_then(|(id, _)| items.iter().position(|need| need.id == *id));
+        let writing = self.writing && !self.rest && self.finished.is_none();
+        let write = selected.filter(|_| writing).and_then(|index| {
+            choices(items[index], true)
+                .iter()
+                .position(|c| *c == Choice::Write)
+        });
+        if writing
+            && write.is_none()
+            && let Some((id, _)) = &self.at
+        {
+            self.finished = Some(self.written.remove(id).unwrap_or_default());
+        }
+        self.written
+            .retain(|id, _| needs.iter().any(|n| n.id == *id));
+        if self.finished.is_some() {
+            return;
+        }
         self.rest &= self.reach(&items, home, cx).len() < items.len();
-        let Some((id, seen)) = self.at.clone() else {
+        let Some((_, seen)) = &self.at else {
             self.open &= !items.is_empty();
             return;
         };
-        let writing = self.writing;
-        match items.iter().position(|need| need.id == id) {
-            Some(index) if items[index].seen == seen => self.index = index,
+        match selected {
+            Some(index) if items[index].seen == *seen => {
+                self.index = index;
+                self.from.clone_from(&items[index].from);
+            }
             Some(index) => {
                 self.stand(index, home, cx);
                 self.writing = writing;
+                self.on = write;
             }
             None => {
                 self.stand(self.next(cx), home, cx);
