@@ -745,6 +745,15 @@ impl DaemonState {
         self.inner.home_dir.clone().unwrap_or_else(default_home_dir)
     }
 
+    /// Where the clients keep the person's instructions and settings. A test that made up no
+    /// home has none, so it can't touch the files of whoever runs it.
+    pub(crate) fn clients_home(&self) -> Option<PathBuf> {
+        match &self.inner.home_dir {
+            None if cfg!(test) => None,
+            _ => Some(self.effective_home_dir()),
+        }
+    }
+
     /// Current Unix timestamp in seconds.
     pub fn now_secs() -> u64 {
         SystemTime::now()

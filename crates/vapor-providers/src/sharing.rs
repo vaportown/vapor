@@ -122,19 +122,11 @@ impl Own {
 ///
 /// `rows` are the logins on this computer without the one that asks.
 pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Option<PathBuf> {
-    let usual = home.join(match client {
-        ProviderKind::Claude => ".claude",
-        ProviderKind::Codex => ".codex",
-        ProviderKind::Antigravity => return None,
-    });
-    let made_by_vapor = home.join(".config/vapor/profiles");
+    let usual = usual_folder(client, home)?;
     let rows = rows.iter().filter(|row| row.provider == client);
-    let rows = rows.map(|row| {
-        let folder = match row.config_dir.as_deref() {
-            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-            _ => usual.clone(),
-        };
-        (row.sharing(), same_folder(&folder, &usual), folder)
+    let rows = rows.filter_map(|row| {
+        let folder = folder(row, home)?;
+        Some((row.sharing(), same_folder(&folder, &usual), folder))
     });
     let rows: Vec<_> = rows.collect();
     // The person's instructions stay there when they take the first login out of Vapor.
@@ -146,11 +138,36 @@ pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Opti
             Sharing::Separate => None,
             _ if is_usual => Some((0, usual.clone())),
             Sharing::With(from) if Path::new(from).is_dir() => Some((1, from.into())),
-            _ if folder.starts_with(&made_by_vapor) => Some((4, folder)),
+            _ if made_by_vapor(&folder, home) => Some((4, folder)),
             _ => Some((2, folder)),
         });
     let first = together.chain(left).min_by_key(|(rank, _)| *rank);
     first.map(|(_, folder)| folder)
+}
+
+fn usual_folder(client: ProviderKind, home: &Path) -> Option<PathBuf> {
+    match client {
+        ProviderKind::Claude => Some(home.join(".claude")),
+        ProviderKind::Codex => Some(home.join(".codex")),
+        ProviderKind::Antigravity => None,
+    }
+}
+
+/// Where the client of this login keeps its files.
+pub fn folder(login: &AccountRecord, home: &Path) -> Option<PathBuf> {
+    let usual = usual_folder(login.provider, home)?;
+    let own = login.config_dir.as_deref().filter(|dir| !dir.is_empty());
+    Some(own.map_or(usual, PathBuf::from))
+}
+
+/// Whether Vapor made this folder for a login that it added.
+pub fn made_by_vapor(folder: &Path, home: &Path) -> bool {
+    folder.starts_with(home.join(".config/vapor/profiles"))
+}
+
+/// Whether the login in `folder` uses the files of another one.
+pub fn is_shared(folder: &Path) -> bool {
+    is_folder(&folder.join(BEFORE))
 }
 
 /// Makes the login in `folder` use the instructions and tools of the one in `from`. What it has
@@ -180,7 +197,7 @@ pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<(
         return Ok(());
     }
     let _lock = login.lock()?;
-    match login.shares() {
+    match is_shared(login.folder) {
         true => login.link_all(false),
         false => Ok(()),
     }
@@ -251,10 +268,6 @@ impl<'a> Login<'a> {
     /// Whether there is nothing to link.
     fn is_same(&self) -> bool {
         self.client == ProviderKind::Antigravity || same_folder(self.folder, self.from)
-    }
-
-    fn shares(&self) -> bool {
-        is_folder(&self.folder.join(BEFORE))
     }
 
     /// Two programs must not move the same files at once. The lock is on the login's folder, so
@@ -469,7 +482,7 @@ impl<'a> Login<'a> {
         self.unlink_below(Path::new(""))?;
         self.bring_back(Path::new(""))?;
         // The Finder's file can keep the folder there, which says that the login shares.
-        match self.shares() {
+        match is_shared(self.folder) {
             true => self.put_aside(Path::new(BEFORE), WHILE),
             false => Ok(()),
         }
