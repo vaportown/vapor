@@ -2152,6 +2152,50 @@ async fn an_unsupported_watch_ends_on_restart_and_reports_a_queued_merge_once() 
 }
 
 #[tokio::test]
+async fn an_old_cancel_needs_a_url_only_when_two_hosts_match() {
+    let world = World::new("cancel-host").await;
+    let record = world.session("worker").await;
+    let public = world.land("worker").await;
+    let db = world.state.vapor_store().unwrap();
+    // The old CLI compares repository names without regard to case.
+    // SQLite's original unique key treats the two spellings as distinct.
+    let url = "https://git.example/vaportown/vapor/pull/84";
+    let state = LandingState::new(REPO, PR, url, false, world.now);
+    let other = NewLanding {
+        id: "enterprise",
+        host: &world.state.host_id().0,
+        repo: "Vaportown/Vapor",
+        pr: PR,
+        url,
+        merge: false,
+        merge_method: "squash",
+        upgrade_merge: false,
+        preserve_merge: false,
+        phase: "checking",
+        state_json: &serde_json::to_string(&state).unwrap(),
+        session: Some((&record, Some("worker"))),
+    };
+    db.landing_register(&other, world.now).unwrap();
+    let path = format!("/v1/landings/{public}");
+    let original = db.landing(&public).unwrap();
+    for wrong in [path.clone(), format!("{path}?url={url}")] {
+        assert_eq!(world.call("DELETE", &wrong, None).await.0, 409);
+        assert_eq!(db.landing(&public).unwrap(), original);
+    }
+    let exact = format!("{path}?url=https%3A%2F%2Fgithub.com%2Fvaportown%2Fvapor%2Fpull%2F84");
+    assert_eq!(world.call("DELETE", &exact, None).await.0, 200);
+    assert!(db.landing(other.id).unwrap().unwrap().next_poll.is_some());
+    // A finished watch on GitHub.com does not make Enterprise ambiguous.
+    assert_eq!(
+        world
+            .call("DELETE", "/v1/landings/enterprise", None)
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
 async fn neither_registration_route_can_upgrade_a_watch_on_another_host() {
     let mut world = World::new("different-host").await;
     world.session("w1").await;

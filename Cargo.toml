@@ -162,6 +162,26 @@ opt-level = 1
 [profile.test.package.vapor-os]
 opt-level = 1
 
+# The screen properties draw whole frames and measure each grapheme in cells.
+[profile.test.package.vapor-home]
+opt-level = 2
+
+[profile.test.package.unicode-segmentation]
+opt-level = 2
+
+[profile.test.package.unicode-width]
+opt-level = 2
+
+# Each generated picture also goes through the terminal's PNG encoder.
+[profile.test.package.png]
+opt-level = 2
+
+[profile.test.package.fdeflate]
+opt-level = 2
+
+[profile.test.package."miniz_oxide@0.8"]
+opt-level = 2
+
 [profile.release]
 # Keep the I/O code small. Optimize routing and approval checks for speed.
 # Size optimization in the terminal parser keeps the shared image within

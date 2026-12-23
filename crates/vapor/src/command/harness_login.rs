@@ -107,12 +107,15 @@ impl From<String> for Failed {
     }
 }
 
+enum Destination {
+    Own(Place),
+    Private(logins::Made),
+}
+
 /// What earlier attempts of this command did.
 #[derive(Default)]
 struct Progress {
-    place: Option<Place>,
-    /// This command made the folder, so it removes the folder when no login comes of it.
-    made: bool,
+    place: Option<Destination>,
     /// The client finished its sign-in. Only what comes after it is left to do.
     signed_in: bool,
     /// The Antigravity login that this command signed out to make room.
@@ -129,7 +132,7 @@ impl SignIn {
             }
         };
         let mut progress = Progress::default();
-        loop {
+        let stopped = loop {
             let attempt = match (client, &row) {
                 (ProviderKind::Antigravity, row) => {
                     self.antigravity(row.as_ref(), &mut progress).await
@@ -157,22 +160,21 @@ impl SignIn {
                 }
                 Err(Failed::Because(why)) => why,
                 Err(Failed::UnsafeFolder(why)) => return Err(why),
-                Err(Failed::Stopped) => {
-                    self.discard(&progress).await;
-                    return Ok(1);
-                }
+                Err(Failed::Stopped) => break Ok(1),
             };
             if self.person.is_away() {
-                self.discard(&progress).await;
-                return Err(why);
+                break Err(why);
             }
             println!("\n{}", terminal_safe(&why));
             let again = "Press Enter to try again, or Ctrl+C to stop.";
             if self.person.answer(again).await.is_none() {
-                self.discard(&progress).await;
-                return Ok(1);
+                break Ok(1);
             }
+        };
+        if let Some(Destination::Private(made)) = progress.place {
+            self.discard(made).await;
         }
+        stopped
     }
 
     /// The login with this harness ID, on this computer.
@@ -224,9 +226,9 @@ impl SignIn {
     ) -> Result<Ready, Failed> {
         let program = self.program(client)?;
         let rows = self.rows(client).await?;
-        let place = match &progress.place {
-            Some(place) => place.clone(),
-            None => {
+        let destination: &Destination = match &mut progress.place {
+            Some(place) => place,
+            slot @ None => {
                 // The first login goes where the client keeps its own, so the same login and
                 // the same settings also work outside Vapor.
                 let own = Place::own(client, &self.home);
@@ -237,25 +239,24 @@ impl SignIn {
                     true => self.read(&own, &program).await,
                     false => Reading::Unknown,
                 };
-                let place = match found {
-                    Reading::SignedOut => own,
+                slot.insert(match found {
+                    Reading::SignedOut => Destination::Own(own),
                     Reading::SignedIn(account)
                         if self.owner(&rows, &program, &account).await.is_none()
                             && self.wants(client, &account).await? =>
                     {
                         return self.save_new(&own, account).await;
                     }
-                    _ => {
-                        progress.made = true;
-                        Place::make(client, &self.home)?
-                    }
-                };
-                progress.place = Some(place.clone());
-                place
+                    _ => Destination::Private(Place::make(client, &self.home)?),
+                })
             }
         };
+        let place = match destination {
+            Destination::Own(place) => place,
+            Destination::Private(made) => made.place(),
+        };
         let account = self
-            .sign_in(&place, &program, None, &mut progress.signed_in)
+            .sign_in(place, &program, None, &mut progress.signed_in)
             .await?;
         if let Some(owner) = self.owner(&rows, &program, &account).await {
             progress.signed_in = false;
@@ -264,7 +265,7 @@ impl SignIn {
                 account.email, owner.id.0
             )));
         }
-        self.save_new(&place, account).await
+        self.save_new(place, account).await
     }
 
     async fn save_new(&self, place: &Place, account: Account) -> Result<Ready, Failed> {
@@ -640,14 +641,12 @@ impl SignIn {
     }
 
     /// Removes a folder that this command made and that no login uses.
-    async fn discard(&self, progress: &Progress) {
-        let Some(place) = progress.place.as_ref().filter(|_| progress.made) else {
-            return;
-        };
-        let Some(folder) = &place.folder else { return };
+    async fn discard(&self, made: logins::Made) {
+        let place = made.place();
         // On a Mac, Claude Code keeps the login outside the folder.
         if place.client == ProviderKind::Claude
             && let Ok(program) = self.program(place.client)
+            && made.current_folder(&self.home).is_some()
         {
             let mut command = in_place(&program, place);
             command
@@ -657,7 +656,10 @@ impl SignIn {
                 .stderr(Stdio::null());
             let _ = in_this_terminal(command).await;
         }
-        let _ = std::fs::remove_dir_all(folder);
+        // The client ran in between. The name may no longer point to our folder.
+        if let Some(folder) = made.current_folder(&self.home) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
 }
 
@@ -969,6 +971,82 @@ mod tests {
                     ),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn cancelling_after_a_failed_profile_creation_keeps_the_clients_history() {
+        alone(|home| async move {
+            // A file in the way makes creation fail even when the test runs as root.
+            let profiles = home.0.join(".config/vapor/profiles");
+            fs::create_dir_all(profiles.parent().unwrap()).unwrap();
+            fs::write(&profiles, "").unwrap();
+            for (client, bin, login) in [
+                (ProviderKind::Codex, "codex", "codex login in "),
+                (ProviderKind::Claude, "claude", "claude auth login"),
+            ] {
+                let own = home.0.join(format!(".{bin}"));
+                fs::create_dir(&own).unwrap();
+                let history = own.join("history");
+                fs::write(&history, "keep this").unwrap();
+                // Give no answer on the first check. On retry the client reports signed out.
+                let program = home.0.join("bin").join(bin);
+                fs::rename(&program, program.with_extension("real")).unwrap();
+                vapor_test_support::write_executable(
+                    &program,
+                    r#"#!/bin/sh
+if [ ! -f "$0.asked" ]; then
+    touch "$0.asked"
+    exit 1
+fi
+exec "$0.real" "$@"
+"#,
+                    0o755,
+                );
+                home.person_picks(&["give up"]);
+                assert_eq!(home.login(Who::New(client), &[""]).await, Ok(1));
+                assert_eq!(fs::read_to_string(&history).unwrap(), "keep this");
+                assert_eq!(home.calls(login), 1);
+                assert_eq!(home.calls("auth logout"), 0);
+                assert!(home.logins().is_empty());
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_skips_links_replacements_and_profiles_moved_outside_vapor() {
+        alone(|home| async move {
+            let sign_in = SignIn {
+                client: VaporClient::standalone(home.store()),
+                home: home.0.clone(),
+                person: Person::Away,
+            };
+            let make = || Place::make(ProviderKind::Claude, &home.0).unwrap();
+            let made = make();
+            let path = made.place().files(&home.0);
+            let moved = home.0.join("moved");
+            fs::rename(&path, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &path).unwrap();
+            sign_in.discard(made).await;
+            assert!(path.is_symlink());
+
+            let made = make();
+            let path = made.place().files(&home.0);
+            fs::remove_dir(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+            sign_in.discard(made).await;
+            assert!(path.is_dir());
+
+            let made = make();
+            let path = made.place().files(&home.0);
+            let parent = path.parent().unwrap();
+            let outside = home.0.join("outside");
+            fs::rename(parent, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, parent).unwrap();
+            sign_in.discard(made).await;
+            assert!(path.is_dir());
+            assert_eq!(home.calls("auth logout"), 0);
         });
     }
 

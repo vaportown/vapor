@@ -2717,11 +2717,24 @@ impl DaemonState {
         let sha = short(&state.head_sha);
 
         if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
-            let summary = if has_sha {
+            let mut summary = if has_sha {
                 format!("Pull request {repo}#{pr} merged ({sha}).")
             } else {
                 format!("Pull request {repo}#{pr} merged.")
             };
+            // The acknowledgment covers every notice in this poll. Include
+            // a failed check on the merged commit before retiring both lines.
+            if let Some(check) = &state.failed_check
+                && (state.notified(NotifyKind::AdvisoryFailed.as_str())
+                    || state.merged_with_failure())
+            {
+                let check = sanitize_check_name(&check.name);
+                summary.push_str(&format!(" The check {check} failed on the merged commit."));
+                if let Some(path) = self.saved_landing_log_path(id, &state) {
+                    summary.push(' ');
+                    summary.push_str(&Log::of(Some(&path)).phrases(repo, pr)[0]);
+                }
+            }
             return Ok((Some((0, summary)), record));
         }
 
@@ -2841,16 +2854,9 @@ impl DaemonState {
         }
 
         if !want_merge {
-            let checks_ready = state.required_ready
-                || (state.phase == LandingPhase::Checking
-                    && matches!(
-                        core_detail,
-                        "checks passed"
-                            | "draft"
-                            | "held by the hold label"
-                            | "the merge could not be queued"
-                    ));
-            if checks_ready {
+            // Even 0.7.85 stored required_ready. Its detail can describe
+            // a previous poll while a failing status awaits confirmation.
+            if state.required_ready {
                 return Ok((
                     Some((0, format!("Required checks passed on {repo}#{pr} ({sha})."))),
                     record,
@@ -2859,7 +2865,7 @@ impl DaemonState {
             return Ok((None, record));
         }
 
-        if state.phase == LandingPhase::Checking {
+        if state.phase == LandingPhase::Checking && state.required_ready {
             match core_detail {
                 "checks passed" if !row.merge => {
                     return Ok((
@@ -3713,22 +3719,51 @@ struct CancelResponse {
     session_only: bool,
 }
 
+#[derive(serde::Deserialize)]
+struct CancelTarget {
+    url: Option<String>,
+}
+
 async fn cancel(
     State(state): State<DaemonState>,
     axum::Extension(writer): axum::Extension<Writer>,
     UrlPath(id): UrlPath<String>,
+    axum::extract::Query(target): axum::extract::Query<CancelTarget>,
 ) -> Result<(StatusCode, Json<CancelResponse>), Refused> {
     if !valid_id(&id) {
         return Err(refused(LandError::UnknownLanding));
     }
-    if let Some(task) = state.landing_writer(&writer).map_err(refused)? {
-        let db = state.landing_store().map_err(refused)?;
-        let row = db
-            .landing(&id)
+    let task = state.landing_writer(&writer).map_err(refused)?;
+    let db = state.landing_store().map_err(refused)?;
+    let row = db
+        .landing(&id)
+        .map_err(store_error)
+        .map_err(refused)?
+        .filter(|row| row.host == state.host_id().0)
+        .ok_or_else(|| refused(LandError::UnknownLanding))?;
+    if let Some(url) = target.url {
+        if url != row.url {
+            return Err(refused(LandError::DifferentUrl));
+        }
+    } else if row.next_poll.is_some() {
+        // 0.7.85 discarded the host when choosing an id. Check every live
+        // candidate, even those outside the session or the list limit.
+        let urls = db
+            .landing_urls_for_pr(&row.host, &row.repo, row.pr)
             .map_err(store_error)
-            .map_err(refused)?
-            .filter(|row| row.host == state.host_id().0)
-            .ok_or_else(|| refused(LandError::UnknownLanding))?;
+            .map_err(refused)?;
+        let hosts: HashSet<_> = urls
+            .iter()
+            .filter_map(|url| {
+                let uri = url.parse::<axum::http::Uri>().ok()?;
+                Some(uri.host()?.to_ascii_lowercase())
+            })
+            .collect();
+        if hosts.len() > 1 {
+            return Err(refused(LandError::DifferentUrl));
+        }
+    }
+    if let Some(task) = task {
         match db
             .landing_leave(&id, &task.id, DaemonState::now_secs())
             .map_err(store_error)
@@ -5380,6 +5415,101 @@ mod tests {
         assert!(notify(&fresh, key, &newer));
         assert!(notify(&fresh, key, &newer));
         assert_eq!(db.inbox(&last).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiter_ignores_a_stale_pass_saved_before_the_upgrade() {
+        let h = WaitHarness::new().await;
+        h.adopt_session("original").await;
+        let writer = Writer::Session {
+            session: "original".into(),
+        };
+        let start = h
+            .state
+            .register_waiting_landing(&writer, wait_for_original())
+            .await
+            .unwrap();
+        let id = &start.landing.id;
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| {
+            f.checks[0].bucket = Bucket::Fail;
+            f.checks[0].link.clear();
+        });
+        h.state.landing_tick(now + 2).await.unwrap();
+        let db = h.state.landing_store().unwrap();
+        let row = db.landing(id).unwrap().unwrap();
+        let mut state: LandingState = serde_json::from_str(&row.state_json).unwrap();
+        assert!(!state.required_ready);
+        // 0.7.85 left this detail behind on the first failing status.
+        state.detail = "checks passed".into();
+        db.landing_save(
+            &LandingSave {
+                id,
+                phase: &row.phase,
+                head_sha: row.head_sha.as_deref(),
+                merge_sha: None,
+                state_json: &serde_json::to_string(&state).unwrap(),
+                next_poll: Some(now + 3),
+            },
+            now + 2,
+        )
+        .unwrap();
+        let poll = || {
+            h.state.wait_landing(
+                &writer,
+                id,
+                LandingWaitPollRequest {
+                    waiter_id: start.waiter_id.clone(),
+                    timeout_ms: Some(0),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(!poll().await.unwrap().done);
+        h.state.landing_tick(now + 3).await.unwrap();
+        let confirmed = poll().await.unwrap();
+        assert!(confirmed.done && confirmed.exit_code == 1);
+        assert!(confirmed.summary.contains("Required failed"));
+    }
+
+    #[tokio::test]
+    async fn the_waiter_hears_both_the_merge_and_the_failed_check_before_acknowledging() {
+        let h = WaitHarness::new().await;
+        let (record, token) = h.adopt_session("original").await;
+        let request =
+            serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":true,"types_lines":true});
+        let (status, start) = h
+            .http("POST", "/v1/landings/wait", Some(&token), Some(request))
+            .await;
+        assert_eq!(status, 200, "{start}");
+        let path = format!(
+            "/v1/landings/{}/wait",
+            start["landing"]["id"].as_str().unwrap()
+        );
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| {
+            f.pr.state = PrState::Merged;
+            f.checks[0].bucket = Bucket::Fail;
+        });
+        h.state.landing_tick(now + 2).await.unwrap();
+        let db = h.state.landing_store().unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+        let poll = serde_json::json!({"waiter_id":start["waiter_id"], "timeout_ms":0});
+        let (status, answer) = h.http("POST", &path, Some(&token), Some(poll)).await;
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(answer["done"], true);
+        assert_eq!(answer["exit_code"], 0);
+        let summary = answer["summary"].as_str().unwrap();
+        assert!(
+            summary.contains("merged") && summary.contains("Required failed"),
+            "{summary}"
+        );
+        let ack = serde_json::json!({"waiter_id":start["waiter_id"], "ack_seq":answer["ack_seq"]});
+        assert_eq!(h.http("POST", &path, Some(&token), Some(ack)).await.0, 200);
+        h.state
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 5)
+            .unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
     }
 
     #[tokio::test]
