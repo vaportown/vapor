@@ -3,8 +3,8 @@
 
 //! The list of missions. Each has one row: what it is called, the code of its repository, what
 //! it used in the last seven days, and what it does or when Vapor looks at it again. A bar
-//! compares the active ones with each other. In a pane with rows to spare, the manager's last
-//! word stands below.
+//! compares the active ones with each other. Where every mission can have two rows, the title
+//! has the first one almost for itself, and the manager's last word stands in the second.
 //!
 //! The list only looks. Enter opens the mission's chat, which is where the person changes it.
 //! Right shows more in place: the brief, what it used, its workers, the newest lines of its
@@ -35,6 +35,8 @@ const NEWEST: usize = 6;
 
 /// Cells of the bar, and in a narrow row.
 const BAR: [u16; 2] = [12, 6];
+/// Cells that a title leaves for what the mission does, in the first of two rows.
+const DOES: usize = 14;
 /// Cells for what a mission does, enough for `needs you`. The column never gets narrower, so
 /// nothing beside it moves when a mission begins to wait.
 const STATE: usize = 9;
@@ -216,7 +218,7 @@ fn week(mission: &Mission) -> Option<u32> {
 fn close(mission: &Mission) -> Option<u64> {
     let limit = mission.limit.filter(|limit| *limit > 0)?;
     let used = u64::from(week(mission)?) * 100 / u64::from(limit);
-    (used >= CLOSE).then_some(used)
+    (used >= CLOSE).then_some(used.min(999))
 }
 
 /// `118`, `1.2k`, `12k`, `118k`, or `1.2M`, so a column of them takes four cells.
@@ -318,9 +320,49 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
     token.cells(STATE).ends()
 }
 
-/// The row of each of these, with everything in columns. `most` is what the largest bar stands
-/// for.
-fn table(missions: &[&Mission], most: Option<u32>, cx: &Cx) -> Vec<Line> {
+/// What the rows of a list have in common.
+#[derive(Debug, Clone, Copy, Default)]
+struct Scale {
+    /// The most that an active mission used, which fills its bar. One number alone has nothing
+    /// to compare with.
+    most: Option<u32>,
+    /// The digits of the longest number.
+    digits: usize,
+}
+
+impl Scale {
+    fn of(missions: &[&Mission]) -> Self {
+        let known = missions.iter().filter_map(|m| Some((active(m), week(m)?)));
+        let compared = known.clone().filter(|(active, _)| *active).map(|(_, n)| n);
+        Self {
+            most: compared.clone().max().filter(|_| compared.count() > 1),
+            digits: known.map(|(_, n)| few(n).len()).max().unwrap_or(0),
+        }
+    }
+
+    /// How much of the most this one used, in percent. A paused one is compared with nothing.
+    fn part(self, mission: &Mission) -> Option<u8> {
+        let (most, week) = self.most.zip(week(mission)).filter(|_| active(mission))?;
+        let part = u64::from(week) * 100 / u64::from(most.max(1));
+        Some(if week > 0 { part.max(1) as u8 } else { 0 })
+    }
+}
+
+const fn bar(left: u8, cells: u16) -> Piece {
+    Piece::Bar {
+        left,
+        cells,
+        pace: None,
+    }
+}
+
+/// The tone of what a mission used. It warns before the limit.
+fn warns(mission: &Mission) -> Tone {
+    close(mission).map_or(Tone::Dim, |_| Tone::Caution)
+}
+
+/// One row for each of these, with everything in columns.
+fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
     let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
     let width = usize::from(cx.width);
     // The cells that a title needs before the rest may have any. In a narrow row the code and
@@ -331,46 +373,76 @@ fn table(missions: &[&Mission], most: Option<u32>, cx: &Cx) -> Vec<Line> {
     let row = |mission: &&Mission| {
         // These days say little about an archived mission. The foot has what it used in all.
         let week = week(mission).filter(|_| mission.state != MissionState::Archived);
-        let bar = most.zip(week).filter(|_| active(mission));
-        let bar = bar.map(|(most, week)| {
-            let part = u64::from(week) * 100 / u64::from(most.max(1));
-            let left = if week > 0 { part.max(1) as u8 } else { 0 };
-            let bar = |cells| Piece::Bar {
-                left,
-                cells,
-                pace: None,
-            };
-            Token::of(bar(BAR[0])).or_piece(20, bar(BAR[1])).or(35, "")
+        let bars = scale.part(mission).map(|left| {
+            let long = Token::of(bar(left, BAR[0]));
+            long.or_piece(20, bar(left, BAR[1])).or(35, "")
         });
         let fuel = week.map(|week| {
-            let tone = close(mission).map_or(Tone::Dim, |_| Tone::Caution);
             let short = format!("{}f", few(week));
             // Without a bar before it, it stands two cells from the title.
-            let alone = short.width() + usize::from(most.is_some());
-            let words = Token::new(tone, format!("{} fuel", few(week))).or(10, &*short);
-            words.or(35, short).cells(alone).or(40, "").ends()
+            let alone = short.width() + usize::from(scale.most.is_some());
+            let words = Token::new(warns(mission), format!("{} fuel", few(week)));
+            let words = words.or(10, &*short).or(35, short).cells(alone);
+            words.or(40, "").ends()
         });
         let left = vec![
             Token::of(mark(mission.state)),
             Token::title(Tone::Title, one_line(&mission.title), least),
             Token::new(Tone::Dim, &*mission.code).or(30, "").gap("  "),
-            bar.unwrap_or_else(Token::none).gap("  "),
+            bars.unwrap_or_else(Token::none).gap("  "),
             fuel.unwrap_or_else(Token::none)
-                .gap(if most.is_some() { " " } else { "  " }),
+                .gap(scale.most.map_or("  ", |_| " ")),
         ];
         (left, vec![state(mission, cx)])
     };
     fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
 }
 
-/// The most that an active mission used, which fills its bar. One number alone has nothing to
-/// compare with.
-fn most(missions: &[&Mission]) -> Option<u32> {
-    let known = missions
-        .iter()
-        .filter(|m| active(m))
-        .filter_map(|m| week(m));
-    known.clone().max().filter(|_| known.count() > 1)
+/// The first of two rows for each of these: the title, and what the mission does. That has
+/// shorter words before a title is cut.
+fn titles(missions: &[&Mission], cx: &Cx) -> Vec<Line> {
+    let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
+    let least = usize::from(cx.width).saturating_sub(DOES);
+    let least = least.min(longest.unwrap_or(0));
+    let row = |mission: &&Mission| {
+        let title = Token::title(Tone::Title, one_line(&mission.title), least);
+        let left = vec![Token::of(mark(mission.state)), title];
+        (left, vec![state(mission, cx)])
+    };
+    fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
+}
+
+/// The second row: where it works, what it used, and these words, as many as fit.
+fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx) -> Line {
+    // In a narrow pane the words need the cells of the bar. Only the width decides, so nothing
+    // moves when the manager says something else.
+    let (cells, unit) = match cx.width {
+        _ if cx.narrow() => (0, "f"),
+        ..70 => (8, "f"),
+        _ => (BAR[0], " fuel"),
+    };
+    let week = week(mission);
+    let bars = scale.most.filter(|_| cells > 0 && week.is_some()).map(|_| {
+        // The number of a paused one stays below the others.
+        let none = || Piece::new(Tone::Dim, " ".repeat(cells.into()));
+        let bar = scale.part(mission).map(|left| bar(left, cells));
+        Token::of(bar.unwrap_or_else(none))
+    });
+    let fuel = week.map(|week| {
+        let number = format!("{:>1$}{unit}", few(week), scale.digits);
+        Token::new(warns(mission), number)
+    });
+    let row = vec![
+        Token::new(Tone::Dim, &*mission.code),
+        bars.unwrap_or_else(Token::none).gap(" "),
+        fuel.unwrap_or_else(Token::none).gap(" "),
+        Token::title(Tone::Dim, words, 8),
+    ];
+    let width = cx.width.saturating_sub(2).min(LONGEST as u16);
+    Line {
+        indent: 2,
+        ..fit::line(row, Vec::new(), width)
+    }
 }
 
 /// Where it works, how often, and on which models. Then what it used, and what fuel is.
@@ -392,7 +464,7 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
         let words = format!("{used}% of its limit of {} in 7 days", exact(limit));
         lines.extend(words_in(Tone::Caution, wrap(&words, width, 0)));
     }
-    let price = "One fuel is one US cent at the price of the API.";
+    let price = "One fuel is one US cent at API prices.";
     lines.extend(words_in(Tone::Dim, wrap(price, width, 0)));
     lines
 }
@@ -498,12 +570,14 @@ fn open_session(id: &str) -> Did {
 }
 
 impl Missions {
-    /// Which missions have a row, and how many rows each one takes. In a small pane, these are
-    /// the first ones and the highlighted one. That depends on how many there are and never on
-    /// what they say, so nothing moves by itself.
+    /// Which missions show, and how many rows each one takes: two where every mission can have
+    /// two. In a small pane, these are the first ones and the highlighted one. That depends on
+    /// how many there are and never on what they say, so nothing moves by itself.
     fn shown(&self, missions: &[&Mission], cx: &Cx) -> (usize, Vec<usize>) {
         let all = missions.len();
-        let room = usize::from(cx.room.unwrap_or(0));
+        // Without a number, an open list has the rows of all the other parts.
+        let rest = if self.open() { cx.rows } else { 0 };
+        let room = usize::from(cx.room.unwrap_or(rest));
         let each = if 2 * all <= room { 2 } else { 1 };
         if self.open() || all <= room {
             return (each, (0..all).collect());
@@ -620,16 +694,35 @@ impl Missions {
         self.find(home, cx);
     }
 
-    /// All rows of a mission, from its row in the table.
-    fn item(&self, mission: &Mission, row: Line, each: usize, home: &Home, cx: &Cx) -> Vec<Line> {
+    /// With two rows, a title has nearly the whole width, and nobody needs to read it twice.
+    fn is_whole(&self, title: &str, home: &Home, cx: &Cx) -> bool {
+        let missions = in_order(home, false);
+        let title = Piece::new(Tone::Title, title);
+        let has = |row: &Line| row.left.contains(&title);
+        self.shown(&missions, cx).0 == 2 && titles(&missions, cx).iter().any(has)
+    }
+
+    /// All rows of a mission. `scale` is there when each one takes two.
+    fn item(
+        &self,
+        mission: &Mission,
+        first: Line,
+        scale: Option<Scale>,
+        home: &Home,
+        cx: &Cx,
+    ) -> Vec<Line> {
         let id = mission.id.as_str();
-        let mut lines = vec![row];
+        let more = self.shows_more(mission);
+        let mut lines = vec![first];
         lines[0].marked = cx.focused && self.at == Row::Mission(id.into());
-        if self.shows_more(mission) {
+        if let Some(scale) = scale {
+            // The details begin with the same words, and there they are whole.
+            let words = if more { String::new() } else { status(mission) };
+            let below = below(mission, scale, &words, cx);
+            lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
+        }
+        if more {
             lines.extend(self.details(mission, home, cx));
-        } else if each > 1 {
-            let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
-            lines.extend(words_in(Tone::Dim, vec![cut(&status(mission), width)]));
         }
         for line in &mut lines {
             line.key = id.into();
@@ -762,11 +855,15 @@ impl Part for Missions {
         let missions = in_order(home, false);
         let (each, shown) = self.shown(&missions, cx);
         // All of them make the columns, so nothing moves when the list opens.
-        let mut rows = table(&missions, most(&missions), cx);
+        let scale = Scale::of(&missions);
+        let (mut rows, two) = match each {
+            2 => (titles(&missions, cx), Some(scale)),
+            _ => (table(&missions, scale, cx), None),
+        };
         let mut lines = Vec::new();
         for nth in &shown {
             let row = std::mem::take(&mut rows[*nth]);
-            lines.extend(self.item(missions[*nth], row, each, home, cx));
+            lines.extend(self.item(missions[*nth], row, two, home, cx));
         }
         if !shown.is_empty() && shown.len() < missions.len() {
             let words = format!("↓ {} more", missions.len() - shown.len());
@@ -786,8 +883,9 @@ impl Part for Missions {
         line.tap = Some(Tap("fold".into()));
         lines.push(line);
         if self.archived {
-            for (mission, row) in archived.iter().zip(table(&archived, None, cx)) {
-                lines.extend(self.item(mission, row, 1, home, cx));
+            // One row says enough about each of these.
+            for (mission, row) in archived.iter().zip(table(&archived, Scale::default(), cx)) {
+                lines.extend(self.item(mission, row, None, home, cx));
             }
         }
         lines
@@ -810,23 +908,29 @@ impl Part for Missions {
                 right: does,
             };
         };
-        let mut left = vec![Token::title(Tone::Text, one_line(&mission.title), 12)];
+        let does = match (&self.at, self.action) {
+            (Row::Worker(..), _) => does("open session"),
+            (_, action) => does(&action.word().trim().to_lowercase()),
+        };
+        let mut left = Vec::new();
+        let title = one_line(&mission.title);
+        if !self.is_whole(&title, home, cx) {
+            // Everything else gives way before a cell of it does.
+            let least = title.width().min(usize::from(cx.width).saturating_sub(16));
+            left.push(Token::title(Tone::Text, title, least));
+        }
         left.push(Token::new(Tone::Dim, tiles::folder(&mission.folder)).or(50, ""));
         let [every, next] = often(mission, cx);
         left.extend(
             every
                 .or(next)
-                .map(|words| Token::new(Tone::Dim, words).or(30, "")),
+                .map(|words| Token::new(Tone::Dim, words).or(40, "")),
         );
         left.push(Token::new(Tone::Dim, models(mission)).or(10, ""));
         left.extend(used(mission, cx).map(|(week, all)| {
             let words = Token::new(Tone::Dim, format!("{week}, {all}"));
-            words.or(20, week).or(40, "")
+            words.or(20, week).or(30, "")
         }));
-        let does = match (&self.at, self.action) {
-            (Row::Worker(..), _) => does("open session"),
-            (_, action) => does(&action.word().trim().to_lowercase()),
-        };
         Foot { left, right: does }
     }
 
@@ -837,7 +941,8 @@ impl Part for Missions {
         // The pane may have another size since the last key.
         self.find(home, cx);
         let last = self.rows(home, cx).len() - 1;
-        let page = usize::from(cx.rows).max(1);
+        let (each, _) = self.shown(&in_order(home, false), cx);
+        let page = (usize::from(cx.rows) / each).max(1);
         match (key.code, self.at.clone()) {
             (Code::Up, _) if self.index == 0 => return Did::Pass,
             (Code::Down, _) if self.index == last => return Did::Pass,

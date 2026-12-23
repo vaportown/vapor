@@ -11,20 +11,25 @@ Replace `Tutorial` with the title or ID from the list. Add `--json` to either co
 
 ## Compare your missions
 
-The Vapor screen lists every mission in one row. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.
+The Vapor screen lists your missions. First comes what needs you, then what works, then the rest in the order of their next check, and paused missions at the end.
 
 ```text
 ❖ MISSIONS · 3 active                        8 archived
-  ● Tutorial             gde  ━━━━━━ 118f     working
-  ○ New issues each day  api  ━━     46f       Thu 9a
-  ○ Package updates      api  ━━━━   92f   92% limit
+  ● Tutorial                                    working
+    gde ━━━━━━━━ 118f · The first example runs again.
+  ○ New issues each day                          Thu 9a
+    api ━━━─────  46f · Six answered today, none left.
+  ○ Package updates                           92% limit
+    api ━━━━━━──  92f · Eleven updates merged.
 ```
+
+Beside the title stands what the mission does, or when Vapor checks it next. The row below ends with what the manager said last. In a low pane, each mission takes one row, without the manager’s words.
 
 The three letters name the repository. The bar compares what your active missions used in the last seven days, and the one that used the most fills it. A single active mission has nothing to compare with, so its row shows the number alone.
 
-`118f` stands for 118 fuel. One fuel is one US cent at the price of the API. A mission has no number until Vapor has counted its sessions. From 80% of its limit on, the row shows how much of the limit the mission has used.
+`118f` stands for 118 fuel. One fuel is one US cent at API prices. A mission has no number until Vapor has counted its sessions. From 80% of its limit on, the row shows how much of the limit the mission has used.
 
-Press ↓ until the row has the highlight. The line at the bottom shows the mission’s folder, its schedule, its models, and its fuel. Press Enter to open the chat. Press → to see the brief, the workers, and the newest lines of the log, with **Pause**, **Check now**, and **Archive** below them. Press ← to go back to the row.
+Press ↓ until the row has the highlight. The line at the bottom shows the mission’s folder, its schedule, its models, and its fuel, as far as they fit. Press Enter to open the chat. Press → to see the brief, the workers, and the newest lines of the log, with **Pause**, **Check now**, and **Archive** below them. Press ← to go back to the row.
 
 ## Change the brief or stop work
 
