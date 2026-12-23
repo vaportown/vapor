@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Observe the native CLI's view of a local Claude profile. Its credential store
-//! may include environment tokens or the OS keychain.
+//! may be the OS keychain. A key or token in the environment is no login, and no
+//! session runs on one ([`crate::claude_payer`]).
 use serde_json::Value;
 use std::{
     ffi::OsStr,
