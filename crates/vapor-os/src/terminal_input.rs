@@ -150,8 +150,9 @@ mod tests {
         assert_eq!(tty.read(&mut buf).unwrap(), 0);
         drop(writer);
         drop(pair.master);
+        // A program that another test starts at this moment has a copy of it for an instant.
         assert_eq!(
-            input.wait(Duration::ZERO).unwrap_err().kind(),
+            input.wait(Duration::from_secs(10)).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
     }
