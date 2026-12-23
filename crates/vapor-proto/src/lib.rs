@@ -691,6 +691,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    Compacting,
 }
 
 impl LiveActivity {
@@ -703,6 +704,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::Compacting => "Compacting the conversation",
         }
     }
 }

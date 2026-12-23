@@ -5,10 +5,10 @@
 
 use vapor_core::codes::codes;
 use vapor_proto::home::{
-    Answer, Change, Changed, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family, Group,
-    Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
-    NeedKind, Outlook, Place, Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target,
-    Window,
+    Answer, Change, Changed, Changing, Chapter, Choice, Client, Cost, Curve, Effort, FIVE_HOURS,
+    Family, Group, Home, Live, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model,
+    ModelRow, Need, NeedKind, Now, Outlook, Place, PullState, Recent, Reply, Rex, Role, Room, Secs,
+    Session, SessionState, Target, Window,
 };
 use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
@@ -49,8 +49,73 @@ pub fn busy() -> Home {
         needs: needs(),
         missions,
         recent: recent(),
+        live: live(),
+        recently_closed: 12,
         ..quiet()
     }
+}
+
+/// What goes on in the sessions of the busy day while someone looks at them.
+fn live() -> Vec<Now> {
+    let steps = |name: &str, done, of| Live::Steps {
+        name: name.into(),
+        done,
+        of,
+    };
+    let pull = |number, state, passed, checks| Live::Pull {
+        number,
+        state,
+        passed,
+        checks,
+    };
+    let doing = |words: &str| Live::Doing(words.into());
+    [
+        (
+            "s0",
+            vec![
+                steps("flaky-upload", 4, 8),
+                doing("Editing upload_test.rs"),
+                Live::Beside(3),
+            ],
+        ),
+        (
+            "s2",
+            vec![
+                pull(418, PullState::Checking, 2, 7),
+                doing("Running cargo test -p api"),
+                Live::Beside(12),
+            ],
+        ),
+        ("s3", vec![doing("Reading three pages of the docs")]),
+        (
+            "s4",
+            vec![doing("Comparing how both draw a route"), Live::Beside(2)],
+        ),
+        ("s5", vec![pull(402, PullState::Merged, 7, 7)]),
+        (
+            "s7",
+            vec![
+                steps("split-billing", 11, 40),
+                steps("review", 1, 3),
+                Live::Beside(4),
+            ],
+        ),
+        ("s8", vec![Live::Changing(Changing::Compacting)]),
+        (
+            "s10",
+            vec![
+                pull(421, PullState::Ready, 7, 7),
+                doing("Measuring a cold start"),
+            ],
+        ),
+        ("s11", vec![doing("Editing pricing.css")]),
+    ]
+    .into_iter()
+    .map(|(id, live)| Now {
+        id: id.into(),
+        live,
+    })
+    .collect()
 }
 
 /// The busy day with this many sessions in Rex, each with what it did last.
@@ -68,6 +133,11 @@ pub fn many(count: usize) -> Home {
                 ..recent
             });
         }
+        let live = home.live(&from.id).to_vec();
+        home.live.push(Now {
+            id: id.clone(),
+            live,
+        });
         let state = match from.state {
             SessionState::NeedsYou => SessionState::Working,
             state => state,
@@ -108,6 +178,9 @@ pub fn rough() -> Home {
     let mut home = busy();
     let records = serde_json::from_str(include_str!("sample/rough.json"));
     home.recent = records.expect("the file has this shape");
+    if let Some(quality) = &mut home.settings.quality {
+        quality.saved = Some("Opus high".into());
+    }
     let changes = [
         (
             "s0",
@@ -881,6 +954,29 @@ fn all_of(logins: &[Login]) -> Curve {
         step: HOUR,
         ahead: ahead.collect(),
         past,
+    }
+}
+
+/// OpenCode with the names that it has for its models, and one that runs on this computer.
+pub fn name_models(home: &mut Home) {
+    let row = home
+        .models
+        .iter_mut()
+        .find(|r| r.client == Client::OpenCode);
+    let Some(ModelRow { models, .. }) = row else {
+        return;
+    };
+    let mut local = models[0].clone();
+    (local.family, local.cost) = (Family::Local, Some(Cost::Local));
+    models.push(local);
+    for model in models {
+        let name = match model.family {
+            Family::Kimi => "Kimi K2.5",
+            Family::DeepSeek => "DeepSeek V3.2",
+            Family::Mistral => "Mistral Large 3",
+            _ => "Qwen3 Coder",
+        };
+        model.name = Some(name.into());
     }
 }
 

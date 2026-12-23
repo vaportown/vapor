@@ -403,3 +403,224 @@ fn a_mode_typed_beside_a_session_that_opens_again_replaces_the_saved_one() {
         words("--effort high --model opus --permission-mode plan")
     );
 }
+
+fn words(line: &str) -> Vec<String> {
+    line.split(' ').map(str::to_owned).collect()
+}
+
+/// The model, the level, and Ultra that a client was started with.
+fn given(kind: ProviderKind, argv: &[String]) -> String {
+    let runs = super::running::Kept::of(kind, argv);
+    let ultra = match argv.concat() {
+        args if args.contains(r#""ultracode":true"#) => " with ultracode",
+        args if args.contains(r#""ultracode":false"#) => " without",
+        _ => "",
+    };
+    let word = |word: Option<&str>| word.unwrap_or("?").to_owned();
+    format!("{} {}{ultra}", word(runs.model()), word(runs.effort()))
+}
+
+/// A login of each client, `claude:one` and so on.
+fn login(dir: &Path, kind: ProviderKind, name: &str) -> AccountRecord {
+    let client = format!("{kind:?}").to_lowercase();
+    let id = format!("{client}:{name}");
+    let mut login = codex_account(&id, name, &dir.join(id.replace(':', "-")), false);
+    login.provider = kind;
+    login
+}
+
+/// The person's model, level, and Ultra go along to every client, and the way back leads to
+/// the same ones. It makes no difference whether they were typed or picked in the client.
+#[test]
+fn a_session_is_the_same_in_another_client_and_back_home() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let dir = tempfile::tempdir().unwrap();
+    let astra =
+        |level: &str| format!("--model gpt-6.3-astra -c model_reasoning_effort=\"{level}\"");
+    let ultracode = r#"--model claude-opus-5-6 --effort max --settings {"ultracode":true}"#;
+    let without = r#"--model claude-opus-5-6 --effort max --settings {"ultracode":false}"#;
+    for (home, chose, runs) in [
+        (
+            Claude,
+            ultracode.to_owned(),
+            [
+                "claude-opus-5-6 max with ultracode",
+                "gpt-6.3-astra ultra",
+                "gemini-4-neon-xhigh xhigh",
+            ],
+        ),
+        (
+            Claude,
+            without.to_owned(),
+            [
+                "claude-opus-5-6 max without",
+                "gpt-6.3-astra max",
+                "gemini-4-neon-xhigh xhigh",
+            ],
+        ),
+        (
+            Claude,
+            "--model claude-haiku-5-5 --effort low".into(),
+            [
+                "claude-haiku-5-5 low",
+                "gpt-6.3-astra medium",
+                "gemini-4-neon-medium medium",
+            ],
+        ),
+        (
+            Codex,
+            astra("ultra"),
+            [
+                "opus max with ultracode",
+                "gpt-6.3-astra ultra",
+                "gemini-4-neon-xhigh xhigh",
+            ],
+        ),
+        // Codex names no switch beside a level, so the session is without it elsewhere.
+        (
+            Codex,
+            astra("high"),
+            [
+                "opus high without",
+                "gpt-6.3-astra high",
+                "gemini-4-neon-high high",
+            ],
+        ),
+    ] {
+        for picked in [false, true] {
+            let mut config = RunnerConfig::new(home, dir.path().to_string_lossy());
+            config.primer = false;
+            if !picked {
+                config.extra_args = words(&chose);
+            }
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            if picked {
+                let kept = super::running::Kept::of(home, &words(&chose));
+                runner.kept.borrow_mut().insert(home, kept);
+            }
+            for kind in [Codex, Antigravity, Claude, Codex, Claude, Antigravity, home] {
+                let argv = runner.build_spawn_spec(&login(dir.path(), kind, "one"), false);
+                let at = [Claude, Codex, Antigravity].iter().position(|k| *k == kind);
+                assert_eq!(
+                    given(kind, &argv.unwrap().argv),
+                    runs[at.unwrap()],
+                    "{home:?} with {chose}, picked: {picked}, in {kind:?}"
+                );
+            }
+        }
+    }
+    // Nobody said what this session runs, so each client starts as its login has it.
+    let mut config = RunnerConfig::new(Claude, dir.path().to_string_lossy());
+    config.primer = false;
+    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    let argv = runner.build_spawn_spec(&login(dir.path(), Codex, "one"), false);
+    assert_eq!(given(Codex, &argv.unwrap().argv), "? ?");
+}
+
+/// A login on the way has less than the session needs. It runs the strongest that it has, the
+/// pane says which, and the next login gets the session as it was.
+#[test]
+fn a_weaker_login_in_another_client_changes_nothing_for_the_next_one() {
+    use ProviderKind::{Claude, Codex};
+    use vapor_proto::{dispatch::Started, home::Effort, home::Family};
+    let dir = tempfile::tempdir().unwrap();
+    let all = &["low", "high", "max", "ultra"];
+    offers(
+        dir.path(),
+        &[
+            ("codex:less", "sol", "gpt-6.2-sol", &["low", "high"]),
+            ("codex:all", "astra", "gpt-6.3-astra", all),
+        ],
+    );
+    let mut config = RunnerConfig::new(Claude, dir.path().to_string_lossy());
+    config.primer = false;
+    config.started = Some((
+        dir.path().to_owned(),
+        Started {
+            ultra: Some(true),
+            ..Started::new(Family::Opus, Some(Effort::Max))
+        },
+    ));
+    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    let start = |kind, name: &str| {
+        let argv = runner.build_spawn_spec(&login(dir.path(), kind, name), false);
+        given(kind, &argv.unwrap().argv)
+    };
+    let says = |model: &str, effort: &str| {
+        let ran = vapor_providers::claude_running::Running {
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+            ..Default::default()
+        };
+        let mut kept = runner.kept.borrow_mut();
+        let kept = kept.entry(Codex).or_default();
+        kept.fill(&ran);
+        kept.take_in(&ran);
+    };
+    assert_eq!(start(Codex, "less"), "gpt-6.2-sol high");
+    let line = runner.continued_on(Claude, &login(dir.path(), Codex, "less"));
+    assert!(line.contains("gpt-6.2-sol at high"), "{line}");
+    says("gpt-6.2-sol", "high");
+    assert_eq!(start(Codex, "all"), "gpt-6.3-astra ultra");
+    says("gpt-6.3-astra", "ultra");
+    assert_eq!(start(Claude, "one"), "opus max with ultracode");
+    // What the person picks in Codex goes on there.
+    assert_eq!(start(Codex, "all"), "gpt-6.3-astra ultra");
+    says("gpt-6.3-astra", "low");
+    assert_eq!(start(Codex, "all"), "gpt-6.3-astra low");
+}
+
+/// An update takes a running session over from the release before, whose message doesn't say
+/// what the client runs with. The client's own record does.
+#[test]
+fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() {
+    use ProviderKind::{Claude, Codex};
+    let dir = unique_temp_dir("taken-over");
+    let cwd = dir.to_string_lossy().into_owned();
+    let claude = [
+        serde_json::json!({"type":"user","permissionMode":"auto",
+            "message":{"role":"user","content":"Change it."}}),
+        serde_json::json!({"type":"attachment",
+            "attachment":{"type":"ultra_effort_enter","reminderType":"full"}}),
+        serde_json::json!({"type":"assistant","effort":"max",
+            "message":{"role":"assistant","model":"claude-opus-5-6"}}),
+    ];
+    let codex = [serde_json::json!({"type":"turn_context",
+        "payload":{"cwd":cwd,"model":"gpt-6.3-astra","effort":"max"}})];
+    for (home, rows, typed, runs) in [
+        (
+            Claude,
+            &claude[..],
+            "--model sonnet --effort high",
+            ["claude-opus-5-6 max with ultracode", "gpt-6.3-astra ultra"],
+        ),
+        (
+            Codex,
+            &codex[..],
+            "--model gpt-6.2-sol",
+            ["opus max without", "gpt-6.3-astra max"],
+        ),
+    ] {
+        let running = login(&dir, home, "one");
+        let profile = PathBuf::from(running.config_dir.as_deref().unwrap());
+        let record = match home {
+            Claude => vapor_providers::claude::conversation_path(&profile, &cwd, CONVERSATION),
+            _ => profile.join(format!(
+                "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
+            )),
+        };
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&record, rows).unwrap();
+        let mut config = RunnerConfig::new(home, cwd.as_str());
+        config.primer = false;
+        config.extra_args = words(typed);
+        // The message had no more than this about what runs.
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        runner.follow(&running, CONVERSATION, super::running::STEP);
+        for (kind, runs) in [Claude, Codex].into_iter().zip(runs) {
+            let argv = runner.build_spawn_spec(&login(&dir, kind, "two"), false);
+            assert_eq!(given(kind, &argv.unwrap().argv), runs, "{home:?}, {kind:?}");
+        }
+    }
+}

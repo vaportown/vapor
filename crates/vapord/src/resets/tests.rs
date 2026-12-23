@@ -33,6 +33,8 @@ struct Account {
     resets: u64,
     /// When set, use Vapor Browser's HTTP client to find the profile.
     browser: Option<std::net::SocketAddr>,
+    /// The only profile in Vapor Browser that is signed in.
+    profile: &'static str,
     /// The rows of the list that have a button.
     offers: Vec<String>,
     /// A press is lost.
@@ -60,12 +62,12 @@ impl BrowserTransport for Browser {
     }
 
     fn list_connected_profiles(&self, until: Instant) -> Result<Vec<String>, String> {
-        let browser = {
+        let (browser, profile) = {
             let account = lock(&self.account);
             if account.offline {
                 return Err("Browser disconnected".into());
             }
-            account.browser
+            (account.browser, account.profile)
         };
         if let Some(address) = browser {
             let client = vapor_providers::browser::HttpBrowserClient::new(
@@ -74,7 +76,7 @@ impl BrowserTransport for Browser {
             );
             return client.list_connected_profiles(until);
         }
-        Ok(vec!["claude:work".into()])
+        Ok(vec![profile.into()])
     }
 
     fn open_tab(&self, url: &str, _: &str, _: Instant) -> Result<String, String> {
@@ -156,6 +158,7 @@ impl Scene {
             used: BasisPoints(used),
             resets: ends + 2 * DAY,
             browser: None,
+            profile: "claude:work",
             offers: vec![row(ends)],
             ignores: false,
             confirms: false,
@@ -829,6 +832,23 @@ async fn a_login_that_vapor_cant_look_at_is_said_at_the_limit() {
     let items = scene.items();
     assert_eq!(items.len(), 1, "{items:?}");
     assert!(items[0].0.contains("claude.ai"), "{items:?}");
+}
+
+// Each member of an organization has limits and resets of their own.
+#[tokio::test(start_paused = true)]
+async fn the_profile_of_another_login_never_claims_for_this_one() {
+    let scene = Scene::new(9_900).await;
+    let mut colleague = scene.state.account(&scene.id).await.unwrap();
+    colleague.id = AccountId("claude:colleague".into());
+    let mut ledger = scene.state.ledger().write().await;
+    ledger.upsert_account(colleague);
+    drop(ledger);
+    scene.change(|account| account.profile = "claude:colleague");
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 0);
+    let words = &scene.items()[0].0;
+    assert!(words.contains("isn't signed in to this login"), "{words}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -16,7 +16,9 @@ use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
+mod branches;
 mod inbox;
+pub use branches::{GoesOn, goes_on};
 pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
 
@@ -425,22 +427,10 @@ impl FoundConversation {
     /// Read the working directory and keep that same descriptor available for adoption.
     pub fn open_with_cwd(&self) -> std::io::Result<(fs::File, Option<String>)> {
         let file = open_profile_transcript(&self.profile, &self.path)?;
-        let cwd = cwd_from_transcript(file.try_clone()?)?;
+        let project = self.path.parent().and_then(Path::file_name);
+        let project = project.and_then(|name| name.to_str()).unwrap_or_default();
+        let cwd = cwd_from_transcript(&file, project)?;
         Ok((file, cwd))
-    }
-
-    /// The conversation that Claude Code copied this one from, for another login or for a
-    /// fork. Each record that it copied names that one. After `/clear` there is none.
-    pub fn copied_from(&self) -> Option<String> {
-        use std::io::{BufRead, Read};
-        /// The first copied record can hold a long request.
-        const MOST: u64 = 4 * 1024 * 1024;
-        let file = open_profile_transcript(&self.profile, &self.path).ok()?;
-        let records = std::io::BufReader::new(file.take(MOST)).split(b'\n');
-        records.map_while(Result::ok).find_map(|record| {
-            let record: Value = serde_json::from_slice(&record).ok()?;
-            Some(record["forkedFrom"]["sessionId"].as_str()?.to_owned())
-        })
     }
 }
 
@@ -485,18 +475,39 @@ pub fn find_conversation_anywhere(profiles: &[PathBuf], id: &str) -> Option<Foun
     best
 }
 
-/// The folder a Claude transcript says its session last ran in: the `cwd` of the last
-/// record that has one. Reads only the end of the file (a transcript can run to hundreds
-/// of megabytes) and only each record's `cwd` field. `None` when no record near the end
-/// names an absolute folder.
-fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    /// The tail read first, then a longer one when a long record fills the first.
-    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
+/// The folder that Claude Code files a session under: the last one named by a record, or a
+/// folder above it, that belongs to `project`. A client can work further down. When no record
+/// near the end names such a folder, the last absolute one.
+fn cwd_from_transcript(file: &fs::File, project: &str) -> std::io::Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Record {
         cwd: Option<String>,
     }
+    let folder = |line: &[u8]| {
+        let cwd = serde_json::from_slice::<Record>(line).ok()?.cwd?;
+        Path::new(&cwd).is_absolute().then_some(cwd)
+    };
+    let filed = last_in_transcript(file.try_clone()?, |line| {
+        let cwd = folder(line)?;
+        let above = Path::new(&cwd).ancestors().filter_map(Path::to_str);
+        let mut above = above.filter(|above| slug_for_cwd(above) == project);
+        above.next().map(str::to_owned)
+    })?;
+    match filed {
+        Some(cwd) => Ok(Some(cwd)),
+        None => last_in_transcript(file.try_clone()?, folder),
+    }
+}
+
+/// What `read` finds in the last record that it finds something in. Reads only the end of the
+/// file, since a transcript can run to hundreds of megabytes.
+fn last_in_transcript<T>(
+    mut file: fs::File,
+    read: impl Fn(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// The tail read first, then a longer one when a long record fills the first.
+    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
     let len = file.metadata()?.len();
     for tail in TAILS {
         let start = len.saturating_sub(tail);
@@ -512,12 +523,7 @@ fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
         } else {
             &bytes[..]
         };
-        let found = whole.split(|&b| b == b'\n').rev().find_map(|line| {
-            serde_json::from_slice::<Record>(line)
-                .ok()?
-                .cwd
-                .filter(|cwd| Path::new(cwd).is_absolute())
-        });
+        let found = whole.split(|&b| b == b'\n').rev().find_map(&read);
         if found.is_some() || start == 0 {
             return Ok(found);
         }
@@ -1944,7 +1950,7 @@ mod tests {
     }
 
     fn recorded_cwd(path: &Path) -> std::io::Result<Option<String>> {
-        cwd_from_transcript(fs::File::open(path)?)
+        cwd_from_transcript(&fs::File::open(path)?, "")
     }
 
     #[test]

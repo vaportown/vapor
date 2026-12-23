@@ -22,6 +22,7 @@ use crate::claude::slug_for_cwd;
 use crate::claude_usage::civil_from_days;
 use crate::digest::agy;
 use crate::mission_routing::executable;
+use crate::used::{self, Tokens};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -243,6 +244,15 @@ fn clean(command: &mut Command, own: Vec<(String, String)>) {
     command.env_clear().envs(kept).envs(own);
 }
 
+/// What became of a turn.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ran {
+    /// `None` when it was stopped.
+    pub outcome: Option<Outcome>,
+    /// The tokens of each model. `None` when nobody knows.
+    pub used: Option<Vec<(String, Tokens)>>,
+}
+
 /// A client that runs. It ends with everything that it started.
 struct Running {
     child: Child,
@@ -284,7 +294,29 @@ impl Call {
 
     /// Runs the client to the end of its turn, for at most `limit`. `stop` is asked several
     /// times a second, and a turn that it stops has no outcome.
-    pub fn run(mut self, limit: Duration, stop: &dyn Fn() -> bool) -> Option<Outcome> {
+    pub fn run(self, limit: Duration, stop: &dyn Fn() -> bool) -> Ran {
+        let mut args = self.command.get_args().skip_while(|arg| *arg != "--model");
+        let model = args.nth(1).unwrap_or_default().to_string_lossy();
+        let mut said = Said {
+            model: model.into_owned(),
+            used: Some(Vec::new()),
+            ..Said::default()
+        };
+        let outcome = self.hear(&mut said, limit, stop);
+        // A login at its limit answers nothing.
+        let used = match outcome {
+            Some(Outcome::Limit) => said.used.or_else(|| Some(Vec::new())),
+            _ => said.used,
+        };
+        Ran { outcome, used }
+    }
+
+    fn hear(
+        mut self,
+        said: &mut Said,
+        limit: Duration,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<Outcome> {
         let failed = |why: &str| Some(Outcome::Failed(why.into()));
         let deadline = Instant::now() + limit;
         let started = self
@@ -305,6 +337,7 @@ impl Call {
             child,
             ended: false,
         };
+        said.used = None;
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) = pipes else {
             return failed("The client didn't start");
         };
@@ -322,7 +355,7 @@ impl Call {
                 }
             }
         });
-        let (mut said, mut noise) = (Said::default(), Vec::new());
+        let mut noise = Vec::new();
         let outcome = loop {
             if stop() {
                 break None;
@@ -388,6 +421,10 @@ struct Said {
     trouble: String,
     /// The start of an object that spans several lines.
     part: Vec<u8>,
+    /// The model that was asked for.
+    model: String,
+    /// What each model used, once the client says so.
+    used: Option<Vec<(String, Tokens)>>,
 }
 
 impl Said {
@@ -409,6 +446,7 @@ impl Said {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
         match (provider, frame["type"].as_str(), frame["event"].as_str()) {
             (ProviderKind::Claude, Some("result"), _) => {
+                self.used = used::of_run(provider, &self.model, frame);
                 self.done = frame["subtype"] == "success" && frame["is_error"] != true;
                 self.message = match &frame["structured_output"] {
                     shaped @ Value::Object(_) => shaped.to_string(),
@@ -420,8 +458,12 @@ impl Said {
             {
                 self.message = text(&frame["item"]["text"]);
             }
-            (ProviderKind::Codex, Some("turn.completed"), _) => self.done = true,
+            (ProviderKind::Codex, Some("turn.completed"), _) => {
+                self.used = used::of_run(provider, &self.model, frame);
+                self.done = true;
+            }
             (ProviderKind::Antigravity, _, Some("result")) => {
+                self.used = used::of_run(provider, &self.model, frame);
                 self.done = frame["result"]["status"] == "SUCCESS";
                 self.message = text(&frame["result"]["response"]);
             }

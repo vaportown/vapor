@@ -165,7 +165,11 @@ fn matching_in(
     let mut rows = Vec::new();
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
-            let (session, source) = (session(task, &panes), Source::of(task));
+            let (mut session, source) = (session(task, &panes), Source::of(task));
+            if open_too {
+                // It can repeat a client's question, and every program can read what this finds.
+                session.summary = vapor_core::activity::shorten_message(&session.summary);
+            }
             // Older records can name a conversation to search without its login to reopen it.
             let history = open_too && session.role.is_none() && source.conversation.is_some();
             if !is_closed(&session) || history || can_reopen(task) {
@@ -988,6 +992,7 @@ fn said(task: &TaskRecord) -> &str {
         RunningCommands,
         Searching,
         CallingTools,
+        Compacting,
     ];
     match &*task.headline {
         "Ready" => "",
