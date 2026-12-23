@@ -945,7 +945,7 @@ fn beside(width: u16, rows: u16) -> Cx {
 }
 
 /// The heading above the preview of this mission.
-fn heading(id: &str, home: &Home, width: u16) -> String {
+fn above(id: &str, home: &Home, width: u16) -> String {
     let head = Missions::default().preview_head(id, home, &beside(width, 60));
     text(&head.unwrap().rows(width, false, false))
 }
@@ -958,7 +958,7 @@ fn the_preview_tells_the_whole_story() {
     let lines = part.preview("ship", &home, &beside(72, 60));
     let shown = text(&lines);
     let rows: Vec<_> = shown.lines().collect();
-    assert_eq!(heading("ship", &home, 72), " ● Ship 0.8  working");
+    assert_eq!(above("ship", &home, 72), " ● Ship 0.8  working");
     assert_eq!(
         rows[..10],
         [
@@ -1103,7 +1103,7 @@ fn a_long_title_is_whole_in_the_preview() {
     let shown = text(&Missions::default().preview("ship", &home, &beside(48, 60)));
     let rows: Vec<_> = shown.lines().take(3).collect();
     assert_eq!(
-        heading("ship", &home, 48),
+        above("ship", &home, 48),
         " ● Move billing to its own service w…  working"
     );
     assert_eq!(
