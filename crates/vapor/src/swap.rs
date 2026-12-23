@@ -9300,7 +9300,7 @@ impl BeforeSwap {
         };
         // The choice can change while the hidden client starts. Read it after
         // its last exchange, before checking the original and locking input.
-        let switching = active.allowed_during_switch(host_out, false, |s| s.switch_logins)?;
+        let switching = active.switching_allowed(host_out)?;
 
         // A rollout can reopen while the replacement starts. A
         // handoff prepared without it has no watermark. Withdraw
@@ -13659,6 +13659,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn what_a_client_draws_while_its_settings_are_read_is_not_the_persons_no() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut pty, output, ..) = idle_handoff_client();
+        let config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        let permissions = settings::Permissions::default();
+        let folder = Some(home.path().to_owned());
+        let reader = settings::Reader::start(&config, permissions, false, folder, |_| None);
+        pty.settings = Some(reader.unwrap());
+        for row in 1..20 {
+            let line = format!("\x1b[{row};1HA helper ended\x1b[K");
+            output.send(PtyEvent::Output(line.into_bytes())).unwrap();
+            // The answer can come before the line is read.
+            let handoff = pty.handoff_allowed(&mut io::sink(), false).unwrap();
+            assert_ne!(handoff, Some(false), "{row}");
+            output.send(PtyEvent::Output(b"\x1b[J".to_vec())).unwrap();
+            assert!(pty.switching_allowed(&mut io::sink()).unwrap(), "{row}");
+        }
+        pty.skip_handoff = true;
+        let handoff = pty.handoff_allowed(&mut io::sink(), false).unwrap();
+        assert_eq!(handoff, Some(false));
+    }
+
     fn sample_step(
         approver: &mut Approver,
         pty: &LivePty,
@@ -15335,20 +15358,20 @@ mod tests {
             let mut config = RunnerConfig::new(active.provider, dir.path().to_str().unwrap());
             config.handoff_dir = dir.path().join("handoffs");
             config.pace = pace;
-            if progress == "switching off" {
-                fs::create_dir_all(dir.path().join(".config/vapor")).unwrap();
-                let reader = settings::Reader::start(
-                    &config,
-                    Permissions::default(),
-                    false,
-                    Some(dir.path().to_owned()),
-                    |_| None,
-                )
-                .unwrap();
-                let initial = reader.request().blocking_recv().unwrap().0;
-                active.settings = Some(reader.clone());
-                config.use_settings(reader, initial);
-            }
+            // Every session reads its settings again at the last moment, and the client can
+            // draw or end meanwhile.
+            fs::create_dir_all(dir.path().join(".config/vapor")).unwrap();
+            let reader = settings::Reader::start(
+                &config,
+                Permissions::default(),
+                false,
+                Some(dir.path().to_owned()),
+                |_| None,
+            )
+            .unwrap();
+            let initial = reader.request().blocking_recv().unwrap().0;
+            active.settings = Some(reader.clone());
+            config.use_settings(reader, initial);
             let store = LocalPoolStore::in_memory();
             let lease = |account: &AccountRecord, exclude_accounts| {
                 store.upsert_account(account.clone()).unwrap();

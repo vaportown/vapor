@@ -166,8 +166,10 @@ impl LivePty {
                 && pty.report_epoch == status_before
                 && pty.modes.bracketed_paste == paste_before
         };
-        if !self.handoff_allowed(host_out, answer_query)? {
-            return Ok(PromptDelivery::Paused { typed: false });
+        match self.handoff_allowed(host_out, answer_query)? {
+            Some(true) => {}
+            Some(false) => return Ok(PromptDelivery::Paused { typed: false }),
+            None => return Ok(PromptDelivery::Withheld { typed: false }),
         }
         if !self.write_handoff_part(&typed, host_out, answer_query, step * 3, |_| {
             !person_typed()
@@ -278,8 +280,10 @@ impl LivePty {
         if !unchanged_editor && !self.shows_prompt(&collapsed) {
             return Ok(PromptDelivery::EditorChanged { typed: true });
         }
-        if !self.handoff_allowed(host_out, answer_query)? {
-            return Ok(PromptDelivery::Paused { typed: true });
+        match self.handoff_allowed(host_out, answer_query)? {
+            Some(true) => {}
+            Some(false) => return Ok(PromptDelivery::Paused { typed: true }),
+            None => return Ok(PromptDelivery::Withheld { typed: true }),
         }
         if !self.write_handoff_part(b"\r", host_out, answer_query, step * 3, |pty| {
             (!unchanged_editor || unchanged(pty)) && !person_typed()

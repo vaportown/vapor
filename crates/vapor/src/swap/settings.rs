@@ -317,45 +317,59 @@ impl LivePty {
         }
     }
 
-    /// During a switch, keep forwarding redraws while the settings worker answers.
+    /// Whether Vapor may type a handoff into the frame that stands now. Nothing when the client
+    /// drew another one first: that is no answer, and never the person's no.
     pub(super) fn handoff_allowed(
         &mut self,
         host: &mut impl std::io::Write,
         answer_query: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         if self.skip_handoff {
-            return Ok(false);
+            return Ok(Some(false));
         }
-        self.allowed_during_switch(host, answer_query, |s| s.handoff)
+        let frame = self.handoff_frame();
+        let same = |pty: &Self| pty.handoff_frame() == frame;
+        self.ask_settings(host, answer_query, |s| s.handoff, same)
     }
 
-    pub(super) fn allowed_during_switch(
+    /// Whether the person leaves switching on. The move began with it on, so only their choice
+    /// takes that back, not what the full client draws or that it ends meanwhile.
+    pub(super) fn switching_allowed(
+        &mut self,
+        host: &mut impl std::io::Write,
+    ) -> Result<bool, String> {
+        let allowed = self.ask_settings(host, false, |s| s.switch_logins, |_| true)?;
+        Ok(allowed != Some(false))
+    }
+
+    /// Keeps forwarding redraws while the settings worker answers.
+    fn ask_settings(
         &mut self,
         host: &mut impl std::io::Write,
         answer_query: bool,
         permits: impl Fn(&SessionSettings) -> bool,
-    ) -> Result<bool, String> {
+        accept: impl Fn(&Self) -> bool,
+    ) -> Result<Option<bool>, String> {
         let Some(reader) = &self.settings else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         let mut answer = reader.read(Some(self.wake_tx.clone()));
-        let frame = self.handoff_frame();
-        let mut allowed = false;
+        let mut allowed = None;
         let wait = self.pump_while(
             host,
             answer_query,
             Duration::from_secs(1),
             |_| {
                 match answer.try_recv() {
-                    Ok((settings, _)) => allowed = permits(&settings),
+                    Ok((settings, _)) => allowed = Some(permits(&settings)),
                     Err(oneshot::error::TryRecvError::Closed) => {}
                     Err(oneshot::error::TryRecvError::Empty) => return false,
                 }
                 true
             },
-            |pty| pty.handoff_frame() == frame,
+            accept,
         )?;
-        Ok(wait == super::prompt::PromptWait::Ready && allowed)
+        Ok(allowed.filter(|_| wait == super::prompt::PromptWait::Ready))
     }
 }
 
