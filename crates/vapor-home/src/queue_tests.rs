@@ -2701,6 +2701,9 @@ fn what_follows_enter_is_no_part_of_a_spoken_answer() {
     press(&mut queue, &home, &[Code::Enter]);
     assert_eq!(press(&mut queue, &home, &[Code::Char('x')]), Did::Pass);
     assert_eq!(queue.paste("more", &home, &cx(WIDE)), Did::Pass);
+    // Nothing changes an answer that is on its way.
+    let changes = [Code::Backspace, Code::Left, Code::Delete, Code::Tab];
+    assert_eq!(press(&mut queue, &home, &changes), Did::Done);
     let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
     assert_eq!(sent, Some(said(first, "Settings and themes.")));
     // Esc is in time as long as the last words are missing.
@@ -2784,9 +2787,29 @@ fn an_enter_that_meets_a_failure_sends_no_guess() {
         rows.iter().any(|row| row.text().ends_with('.')),
         "it says why"
     );
+    assert!(
+        queue.misheard(),
+        "the screen holds back what comes too early"
+    );
+    assert!(!queue.misheard(), "it says so once");
     // The next one is for what stands there.
     let guess = Did::And(Then::Ask(said(&home.needs[0], "settings")));
     assert_eq!(press(&mut queue, &home, &[Code::Enter]), guess);
+}
+
+/// macOS can ask about the microphone, and the highlight goes on before the answer.
+#[test]
+fn nobody_speaks_into_a_queue_without_the_highlight() {
+    let home = home([name(), store()]);
+    let (mut queue, voice) = speaking(&home);
+    let away = Cx {
+        focused: false,
+        ..cx(WIDE)
+    };
+    queue.changed(&home, &away);
+    assert_eq!(voice.now().state, State::Finishing);
+    assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
+    assert_eq!(answer_to(&queue, &home.needs[0]), "Settings and themes.");
 }
 
 /// In a low pane the heading is out of view, and the last row says that somebody listens.
@@ -3080,13 +3103,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         }
         let now = on_screen(screen.frame());
         let mut spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
-        let sign = |what: &What| matches!(what, What::Words(text, _) if text.split_whitespace().any(|w| w == "Voice"));
-        if open(voice.now().state) && !spots.any(|spot| sign(&spot.what)) {
-            return Err(format!("nobody sees that it listens after {act:?}"));
-        }
-        let since = |word: String| {
-            let at = there.get(&word).copied().unwrap_or(ms);
-            (word, at)
+        let sign = |what: &What| match what {
+            What::Words(text, _) => text.as_str().split_whitespace().any(|w| w == "Voice"),
+            What::Bar { .. } | What::Curve(_) | What::Mark(_) => false,
         };
         there = now.into_iter().map(since).collect();
     }
