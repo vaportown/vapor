@@ -1485,6 +1485,55 @@ async fn two_sessions_from_one_conversation_stay_two() {
     }
 }
 
+/// The person has an old ID in their notes. The session that ran under it is closed, and its
+/// conversation went on in a copy, which another session may have open.
+#[tokio::test]
+async fn second_look_an_old_id_of_a_closed_session_leads_to_the_newest_part() {
+    for running in [true, false] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        second_login(&state).await;
+        for login in ["a", "b"] {
+            written(&state, (login, CONVERSATION, "a", None, 0, &[8]));
+        }
+        let copy = ("b", SECOND, "b", Some(CONVERSATION), 1, &[8, 10][..]);
+        written(&state, copy);
+        let ended = TaskState::Exited;
+        recorded(&state, "old", CONVERSATION, "claude:a", ended);
+        if running {
+            recorded(&state, "now", SECOND, "claude:b", TaskState::Working);
+        }
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let opened = resume(&state, CONVERSATION).await.unwrap().unwrap();
+        let task = state.get_task(&opened).unwrap();
+        assert_eq!(task.facets[NATIVE_SESSION_FACET]["id"], SECOND, "{running}");
+        assert_eq!(opened == "now", running);
+    }
+}
+
+/// A session of 0.7.85 still runs while the daemon is new. It has the copy open, and its record
+/// has the first ID, as the record of a closed session on the same login does.
+#[tokio::test]
+async fn second_look_a_closed_session_leaves_what_a_running_one_has_open() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    second_login(&state).await;
+    for login in ["a", "b"] {
+        written(&state, (login, CONVERSATION, "a", None, 0, &[8]));
+    }
+    let copy = ("b", SECOND, "b", Some(CONVERSATION), 1, &[8, 10][..]);
+    written(&state, copy);
+    let ended = TaskState::Exited;
+    recorded(&state, "closed", CONVERSATION, "claude:b", ended);
+    recorded(&state, "runs", CONVERSATION, "claude:b", TaskState::Working);
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let opened = reopen(&state, "closed", "again", None).await;
+    assert_eq!(opened, Ok("runs".to_owned()));
+    assert!(opens(&rex.lock().unwrap().clone()).is_empty());
+}
+
 /// A move to another client leaves the first conversation behind in the middle of its work. Its
 /// ID is the one that somebody has in their notes, days later.
 #[tokio::test]
