@@ -162,6 +162,7 @@ fn second_look_a_summary_can_reach_a_login_in_the_keychain_of_a_mac() {
     }
     let dir = PrivateTempDir::create().unwrap();
     let (account, route, _) = fixture(dir.path());
+    fs::remove_file(dir.path().join("auth.json")).unwrap();
     fs::write(dir.path().join("mode"), "keyring").unwrap();
     let bin = dir.path().join("codex");
     let asks = "/usr/bin/security default-keychain -d user >/dev/null 2>&1 || exit 85\n";
