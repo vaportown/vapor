@@ -23,7 +23,7 @@ use vapor_core::missions::{
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
-use vapor_proto::missions::{Act, Author, EntryKind, MissionRecord, Status};
+use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
 use vapor_proto::{AccountId, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
@@ -883,11 +883,21 @@ impl Desk {
                 turn,
                 outcome,
             } => {
-                if let Some(outcome) = outcome.map(checked) {
+                if let Some(outcome) = outcome {
                     if outcome == Outcome::Limit {
                         self.limit(&mission, turn);
                     }
-                    self.changes(&mission, clock, |view| view.ended(turn, outcome.clone()));
+                    let saved =
+                        self.changes(&mission, clock, |view| checked(view, turn, outcome.clone()));
+                    if !saved {
+                        // A rejected step rolls back every action. Count the
+                        // attempt without reusing anything from that answer.
+                        // ended checks that this is still the same turn.
+                        self.changes(&mission, clock, |view| {
+                            let why = "Vapor couldn't save the manager's turn.";
+                            view.ended(turn, Outcome::Failed(why.into()))
+                        });
+                    }
                 }
                 // If the record still has it, the next look takes it out and starts another.
                 lock(&self.turns).retain(|r| r.mission != mission || r.turn != turn);
@@ -1025,30 +1035,17 @@ fn new_question(question: Question) -> NewQuestion {
     }
 }
 
-/// An answer with a question that can't be asked doesn't count, or the store would refuse all
-/// of it.
-fn checked(outcome: Outcome) -> Outcome {
-    let Outcome::Answer(answer, _) = &outcome else {
-        return outcome;
-    };
-    for act in &answer.actions {
-        if let Act::Ask {
-            key,
-            question,
-            choices,
-        } = act
-        {
-            let question = NewQuestion {
-                key: key.clone(),
-                question: question.clone(),
-                choices: choices.clone(),
-            };
-            if let Err(why) = question.check() {
-                return Outcome::Failed(format!("The question {key} can't be asked: {why}"));
-            }
+/// Check the questions that will actually reach the store, after withdrawals
+/// and cleanup. Give the manager a reason it can fix on its next turn.
+fn checked(view: View<'_>, turn: u64, outcome: Outcome) -> Option<Step> {
+    let step = view.ended(turn, outcome)?;
+    for question in &step.asks {
+        if let Err(why) = new_question(question.clone()).check() {
+            let why = format!("The question {} can't be asked: {why}", question.key);
+            return view.ended(turn, Outcome::Failed(why));
         }
     }
-    outcome
+    Some(step)
 }
 
 /// Rex reopens a session in its saved directory. A fresh checkout can
