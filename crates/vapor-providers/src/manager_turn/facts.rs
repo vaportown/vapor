@@ -332,10 +332,15 @@ Your answer is one JSON object and nothing else:
         let session = worker.session.as_ref();
         let seen = session.and_then(|id| self.seen.sessions.get(id));
         let words = match &worker.stage {
-            Stage::Queued => "waits for a place",
-            Stage::Opening { asked: false, .. } if worker.silent => {
+            Stage::Opening { asked: false, .. } if worker.no_usage => {
                 "can't start before a login has room for its model"
             }
+            // This computer is in its way.
+            Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
+                "can't start yet, and the log says why"
+            }
+            Stage::Queued if worker.retry_at > self.now => "waits for its next try",
+            Stage::Queued => "waits for a place",
             Stage::Opening { .. } => "starts",
             Stage::Open => match seen.map(|s| (&s.doing, s.silent)) {
                 Some((Doing::Working, silent)) if silent >= 300 => {

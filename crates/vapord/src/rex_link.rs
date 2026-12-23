@@ -382,7 +382,7 @@ fn missing(why: &str) -> bool {
 
 /// Whether nobody chose this label for its pane or tab. Rex gives most of these. Vapor's screen
 /// calls its own pane `Vapor`, and Vapor marks what it brings back after a crash of Rex.
-pub(crate) fn is_default(label: &str) -> bool {
+fn is_default(label: &str) -> bool {
     let id = label.strip_prefix("Window ");
     let id = id.or_else(|| label.strip_prefix("Block "));
     let numbered = id.is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()));

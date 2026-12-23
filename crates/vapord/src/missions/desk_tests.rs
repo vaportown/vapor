@@ -5,6 +5,7 @@
 //! daemon's records, and the programs that the clients are, are real. The clock moves by hand.
 
 use super::*;
+use crate::home::actions::lost_pane;
 use crate::missions::bench::task;
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -13,11 +14,11 @@ use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Client, Family, MissionAct};
+use vapor_proto::home::{Client, Family, MissionAct, MissionState};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, BasisPoints, NATIVE_SESSION_FACET, ProviderKind,
-    QuotaWindow, SessionId, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, LOST_FACET, NATIVE_SESSION_FACET,
+    ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
 use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
@@ -43,6 +44,8 @@ struct World {
     logins: Vec<(&'static str, Option<Secs>)>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    /// The sessions whose pane Vapor cleared.
+    cleared: Vec<String>,
     /// The folders that the newest turn may read.
     open: Vec<PathBuf>,
     /// A real login, whose own client takes every turn that comes.
@@ -231,6 +234,15 @@ impl Hands for Stand {
         self.world().running.remove(session);
         self.change(session, closed);
         Ok(())
+    }
+
+    fn left(&self, session: &str) -> Option<String> {
+        let task = self.state.get_task(session)?;
+        lost_pane(&task).map(str::to_owned)
+    }
+
+    fn clear(&self, session: &str) {
+        self.world().cleared.push(session.into());
     }
 
     fn say(&self, session: &str, _: &str, text: &str) -> Result<(), String> {
@@ -526,6 +538,17 @@ impl Bed {
         });
         let rows = before.iter().chain([&last]);
         std::fs::write(at, rows.map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+    }
+
+    /// Rex goes away with a session that ran. After that it shows a shell in the session's pane.
+    fn lose(&self, session: &str) {
+        self.stand.world().running.remove(session);
+        self.stand.change(session, |task| {
+            task.session_id = Some(SessionId(session.into()));
+            task.rex_block = Some(format!("the pane of {session}"));
+            task.state = TaskState::Failed;
+            task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+        });
     }
 
     /// The person closes a pane.
@@ -1122,6 +1145,52 @@ fn a_mission_goes_on_through_all_of_it_and_ends_once_with_its_chat() {
     assert!(bed.db().managed_missions().unwrap().is_empty());
 }
 
+// ---- What a mission leaves in Rex ----
+
+#[test]
+fn after_a_restart_of_rex_only_the_tab_of_a_finished_worker_closes() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let first = bed.worker(&id).session.unwrap();
+    bed.clients([says("w2 has the rest.", bed.now() + DAY, hire())]);
+    bed.finish(&first, "Half of it is done.");
+    bed.wait(60);
+    bed.wait(60);
+    let second = bed.worker(&id).session.unwrap();
+    assert_ne!(first, second);
+    let chat = bed.mission(&id).0.chat.unwrap();
+    for session in [&chat, &first, &second] {
+        bed.lose(session);
+    }
+    bed.run();
+    // It is in use if it is still there, and Vapor doesn't ask twice.
+    bed.wait(60);
+    assert_eq!(bed.stand.world().cleared, [first]);
+    assert_eq!(bed.stand.world().running, HashSet::from([chat, second]));
+}
+
+#[test]
+fn an_archived_mission_clears_the_tabs_of_all_its_sessions() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    // It fails until Vapor leaves it closed, and its pane shows why.
+    for _ in 0..2 {
+        bed.crash(&worker);
+        bed.run();
+    }
+    assert!(matches!(bed.worker(&id).stage, Stage::Ended { .. }));
+    bed.wait(60);
+    assert!(bed.stand.world().cleared.is_empty());
+    let (host, act) = (&bed.desk.state.host_id().0, MissionAct::Archive);
+    bed.db().set_mission(host, &id, act, bed.now()).unwrap();
+    bed.run();
+    bed.wait(60);
+    // The chat still ran, so its pane closes with it.
+    assert_eq!(bed.stand.world().running, HashSet::new());
+    assert_eq!(bed.stand.world().cleared, [worker]);
+}
+
 // ---- The rest ----
 
 /// After it restarts, Rex can bring back a session by itself. Those of a mission come back
@@ -1215,14 +1284,14 @@ fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     let reason = mission_receipts::start_error(&error);
     for _ in 0..2 {
         let news = bed.desk.carry_out(&start, bed.clock());
-        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if why == &reason));
+        assert!(matches!(&news, News::Pane { pane: Pane::Stuck(why), .. } if why == &reason));
         bed.desk.hear(news, bed.clock());
     }
     assert!(bed.panes().is_empty());
     assert_eq!(bed.worker(&id).failed, 0);
     assert_eq!(bed.log(&id, EntryKind::Problem).len(), 1);
     std::fs::remove_dir(receipt).unwrap();
-    bed.wait(30);
+    bed.wait(60);
     assert_eq!(bed.panes(), [start.key()]);
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
@@ -1389,13 +1458,22 @@ fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
     let saved = app.join(".git/saved");
     std::fs::rename(&head, &saved).unwrap();
     let news = bed.desk.carry_out(&start, bed.clock());
-    assert!(news.is_later());
+    assert!(
+        matches!(
+            &news,
+            News::Pane {
+                pane: Pane::Stuck(_),
+                ..
+            }
+        ),
+        "{news:?}"
+    );
     bed.desk.hear(news, bed.clock());
     assert!(bed.panes().is_empty());
 
     // Even without the first probe in memory, an unreadable repository must wait.
     bed.restart();
-    bed.wait(30);
+    bed.wait(60);
     assert!(bed.panes().is_empty());
     std::fs::rename(saved, head).unwrap();
     bed.wait(60);
@@ -1422,9 +1500,13 @@ fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
     let words = "w1 can't start yet: git rev-parse: fatal: not a git repository";
     assert!(said.len() == 1 && said[0].starts_with(words), "{said:?}");
     assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
+    // The mission doesn't lack usage.
+    let (mission, manager) = bed.mission(&id);
+    let shown = vapor_core::missions::shown(&mission, &manager, false, |_| None);
+    assert_eq!(shown, MissionState::Resting);
 
     std::fs::rename(saved, head).unwrap();
-    bed.wait(30);
+    bed.wait(60);
     let session = bed.worker(&id).session.unwrap();
     let copy = PathBuf::from(bed.stand.state.get_task(&session).unwrap().cwd);
     assert!(copy != app && copy.join(".git").is_file());

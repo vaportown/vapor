@@ -17,7 +17,6 @@
 
 use crate::curve::Slice;
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
 
 /// What a piece of text means.
@@ -504,25 +503,46 @@ pub fn age(now: Secs, since: Secs) -> String {
     }
 }
 
+/// The grid places one grapheme at a time. A font may join two of them,
+/// as in Arabic lam and alef, but each still has its own cells.
+pub(crate) fn letters(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    text.graphemes(true)
+        .map(|g| (g, unicode_width::UnicodeWidthStr::width(g)))
+}
+
+/// The number of cells that the grid uses for this text.
+pub trait CellWidth {
+    fn width(&self) -> usize;
+}
+
+impl CellWidth for str {
+    fn width(&self) -> usize {
+        if self.is_ascii() {
+            return unicode_width::UnicodeWidthStr::width(self);
+        }
+        letters(self).map(|(_, cells)| cells).sum()
+    }
+}
+
 /// The text in at most `width` cells, with an ellipsis when some of it is missing.
 pub fn cut(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.into();
+    if width == 0 {
+        return String::new();
     }
-    let mut out = String::new();
+    // Remember the last break that leaves a cell for the ellipsis. A word
+    // that fits exactly gets to use that cell too.
+    let mut end = 0;
     let mut used = 0;
-    for g in text.graphemes(true) {
-        if used + g.width() + 1 > width {
-            break;
+    for (g, cells) in letters(text) {
+        used += cells;
+        if used > width {
+            return format!("{}…", text[..end].trim_end());
         }
-        used += g.width();
-        out.push_str(g);
+        if used < width {
+            end += g.len();
+        }
     }
-    if width > 0 {
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-    out
+    text.into()
 }
 
 /// The whole text in rows of at most `width` cells. It breaks at spaces, and inside a word
@@ -548,19 +568,19 @@ pub fn wrap(text: &str, width: usize, hang: usize) -> Vec<String> {
                 gap = run;
                 continue;
             }
-            let fits_a_row = run.width() <= width - hang;
-            if words && fits_a_row && used + gap.width() + run.width() > width {
+            let cells = run.width();
+            if words && cells <= width - hang && used + gap.width() + cells > width {
                 rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
                 used = hang;
                 gap = "";
             }
-            for g in gap.graphemes(true).chain(run.graphemes(true)) {
-                if used + g.width() > width && used > hang {
+            for (g, cells) in letters(gap).chain(letters(run)) {
+                if used + cells > width && used > hang {
                     rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
                     used = hang;
                 }
                 row.push_str(g);
-                used += g.width();
+                used += cells;
             }
             words = true;
             gap = "";
@@ -587,6 +607,16 @@ mod tests {
         assert_eq!(wrap("a\n\n  b", 9, 0), ["a", "", "  b"]);
         assert_eq!(wrap("say abcdefghij", 6, 0), ["say ab", "cdefgh", "ij"]);
         assert_eq!(wrap("", 9, 0), [""]);
+    }
+
+    #[test]
+    fn a_ligature_across_two_letters_still_needs_both_cells() {
+        for pair in ["لا", "א\u{200d}ל"] {
+            let text = pair.repeat(30);
+            assert_eq!(Piece::new(Tone::Title, &text).width(), 60);
+            assert_eq!(cut(&text, 5), format!("{pair}{pair}…"));
+            assert_eq!(wrap(&format!("ab {pair}"), 4, 0), ["ab", pair]);
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ use vapor_proto::{
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
+use vapor_providers::rex_recovery::Checkpoint;
 use vapor_search::history::scrub;
 
 /// A session to start in the background.
@@ -102,6 +103,13 @@ pub(crate) fn ended(task: &TaskRecord) -> Option<Ended> {
     } else {
         Ended::Exited
     })
+}
+
+/// The pane of a session that went away with Rex. After its restart, Rex shows a shell there.
+/// The pane of a client that never started says why, so it isn't one of these.
+pub(crate) fn lost_pane(task: &TaskRecord) -> Option<&str> {
+    let lost = task.session_id.is_some() && ended(task) == Some(Ended::Lost);
+    task.rex_block.as_deref().filter(|_| lost)
 }
 
 /// Whether this daemon opened the session's pane. The wrapper in it runs on this machine then.
@@ -599,8 +607,13 @@ pub(crate) async fn reopen(
         }
         rex_link::ready(&state).await?;
         allow(&state, &id, &key).await?;
-        let change = |task: &mut TaskRecord| open_again(task, &key, prompt);
+        let run = state.saved_run(&task).await;
+        let change = |task: &mut TaskRecord| open_again(task, &key, prompt, run.as_ref());
         state.change_session(&id, change).await;
+        if let Some(run) = run {
+            // From here on the session's own record says how it goes on.
+            state.spend_run(run).await;
+        }
         let task = state.get_task(&id).ok_or_else(unknown)?;
         launch(&state, &task, old).await?;
         Ok(id)
@@ -692,15 +705,26 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
     Ok(Some(task.id))
 }
 
-fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
+/// `run` is what the last wrapper of a lost session saved.
+fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Option<&Checkpoint>) {
     // A person reopening a session uses a random key and sends no prompt.
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
+    // An opening whose wrapper saved nothing leaves its options to the next one.
+    let unsaved = task.session_id.is_none() || task.facets.contains_key(LOST_FACET);
+    let last = task.facets.get(RESUME_FACET).filter(|_| unsaved);
+    let options = match run {
+        Some(run) => Some(json!(run.options)),
+        None => last.and_then(|resume| resume.get("options")).cloned(),
+    };
     let conversation = task.facets.get(NATIVE_SESSION_FACET);
     let resume = conversation.and_then(|known| {
         let (id, account) = (known["id"].as_str()?, known["account_id"].as_str()?);
         let mut resume = json!({"id": id, "account_id": account});
         if let Some(prompt) = prompt {
             resume["prompt"] = prompt.into();
+        }
+        if let Some(options) = options {
+            resume["options"] = options;
         }
         Some(resume)
     });
@@ -770,6 +794,27 @@ pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> 
     };
     state.change_session(session, closed).await;
     Ok(())
+}
+
+/// Closes the pane of a session that ended by itself or went away with Rex. The pane stays while
+/// somebody uses a shell in it.
+pub(crate) async fn clear(state: &DaemonState, session: &str) {
+    let left = || {
+        let task = state.get_task(session)?;
+        let alone = matches!(ended(&task), Some(Ended::Exited | Ended::Lost));
+        task.rex_block.filter(|_| alone)
+    };
+    if left().is_none() {
+        return;
+    }
+    leaves(state, session).await;
+    let _turn = state.session_turn().lock().await;
+    // The person may have opened it again. A client that still runs only lost touch with Vapor.
+    if let Some(block) = left()
+        && !runs(state, session).await
+    {
+        let _ = rex_link::close(state, &block).await;
+    }
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What a new session's first prompt may hold, and where a session that Rex lost opens again.
+//! What a new session's first prompt may hold.
 
 /// The editor and writing body limit, measured after UTF-8 decoding.
 pub const MAX_WRITING_BYTES: usize = 1 << 20;
@@ -39,24 +39,6 @@ pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {
     }
     let remainder = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ':');
     (Some(candidate), remainder)
-}
-
-/// Where a session that Rex lost opens again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RoutePlacement {
-    NewSession,
-    NewWindow { session_id: String },
-}
-
-/// The tab that a session gets back after Rex lost it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoutePlan {
-    pub project: String,
-    pub cwd: String,
-    pub session_label: String,
-    pub window_label: String,
-    pub pane_label: String,
-    pub placement: RoutePlacement,
 }
 
 /// What the old screen asks before it jumps to a pane. It goes with that screen.

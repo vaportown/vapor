@@ -5,6 +5,7 @@
 //! client, Rex, the browser, and the daemon are stand-ins.
 
 use portable_pty::{Child, CommandBuilder, PtyPair, PtySize, native_pty_system};
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -176,6 +177,8 @@ impl Drop for Window {
 struct Daemon {
     home: Home,
     environment: OnceLock<Vec<(&'static str, OsString)>>,
+    /// The old daemon normally answers 404. None drops a connection without replying.
+    old_feed: Mutex<VecDeque<Option<u16>>>,
     feeds: Mutex<Vec<TcpStream>>,
     pane: Mutex<Option<Window>>,
     /// Where the person typed `vapor`, once the terminal has said so.
@@ -196,6 +199,7 @@ impl Daemon {
         let daemon = Arc::new(Self {
             home: Home(folder.path().canonicalize().unwrap()),
             environment: OnceLock::new(),
+            old_feed: Mutex::default(),
             feeds: Mutex::default(),
             pane: Mutex::default(),
             typed: Mutex::default(),
@@ -457,6 +461,13 @@ impl Daemon {
             "GET /v1/health" if fs::remove_file(self.home.0.join("slow")).is_ok() => return,
             "GET /v1/health" => r#"{"status":"ok","version":"0.7.85"}"#.to_owned(),
             "GET /v2/meta" => OLD_META.replace("JOBS", &jobs.to_string()),
+            what if what.starts_with(&format!("GET {}", wire::FEED)) => {
+                let next = self.old_feed.lock().unwrap().pop_front();
+                if let Some(status) = next.unwrap_or(Some(404)) {
+                    asked.answer(status, "");
+                }
+                return;
+            }
             what if what.contains("/v1/home/") => return drop(asked.answer(404, "")),
             _ => return self.home.answer(asked),
         };
@@ -484,32 +495,48 @@ fn after_an_update_vapor_replaces_the_old_daemon_and_opens_in_its_group() {
 
 #[test]
 fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
+    const QUESTION: &str = "Press Enter to restart it now.";
     for enter in [false, true] {
         let (_folder, daemon) = Daemon::start(false);
         daemon.is_old();
         let busy = daemon.home.0.join("busy");
         fs::write(&busy, "").unwrap();
-        // It answers the first question too late, so this window meets it a second time.
-        fs::write(daemon.home.0.join("slow"), "").unwrap();
+        // Lose the first health reply and hold the feed until setup draws.
+        let slow = daemon.home.0.join("slow");
+        fs::write(&slow, "").unwrap();
+        let mut hold = daemon.old_feed.lock().unwrap();
         let mut first = daemon.vapor();
-        first.until(|text| text.contains("A mission or a pull request is being worked on."));
+        first.until(|text| text.contains("Add a harness"));
+        // The screen loses one feed reply, then sees a 404 and starts again.
+        // Lose the new process's health reply in one round and its feed reply in the other.
+        *hold = [None, Some(404)].into();
+        if enter {
+            fs::write(&slow, "").unwrap();
+        } else {
+            hold.push_back(None);
+        }
+        drop(hold);
+        first.until(|text| text.contains(QUESTION));
+        assert!(!slow.exists() && daemon.old_feed.lock().unwrap().is_empty());
         let mut second = daemon.vapor();
         second.press("\r");
-        second.until(|text| text.contains("Press Enter to restart it now."));
+        second.until(|text| text.contains(QUESTION));
         // That Enter came before the question.
         assert!(!second.sees(Duration::from_millis(600), |text| text.contains(STARTS)));
         assert_eq!(daemon.restarts(), 0);
+        // VtScreen keeps the first screen's rows when Vapor leaves the alternate screen.
+        // Wait for the service call and a new frame that clears the question.
+        let reopened = |text: &str| {
+            !text.contains(QUESTION) && text.contains("Add a harness") && daemon.restarts() > 0
+        };
         if enter {
             first.press("\r");
-            second.until(|text| text.contains("Add a harness"));
+            second.until(reopened);
         } else {
             drop(second);
             fs::remove_file(busy).unwrap();
         }
-        // Its first screen may have left these words behind. The new one also clears the question.
-        first.until(|text| {
-            text.contains("Add a harness") && !text.contains("A mission or a pull request")
-        });
+        first.until(reopened);
         assert_eq!(daemon.restarts(), 1);
     }
 }
