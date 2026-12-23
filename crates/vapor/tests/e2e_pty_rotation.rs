@@ -7069,7 +7069,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     /// the next switch resumes the copy rather than the original. The conversation's
     /// background agents and kept tool outputs follow it to each harness and to the copy.
     fn real_pty_rotation_copies_a_conversation_another_account_started() {
-        copies_a_conversation("account-copy", samples::CLAUDE_LIMIT_HISTORY, 200);
+        copies_a_conversation(
+            "account-copy",
+            &CopyScreens::drawn(samples::CLAUDE_LIMIT_HISTORY, 200),
+        );
     }
 
     /// Claude Code puts the first hundred letters of the first message and " (Branch)"
@@ -7084,10 +7087,84 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
              ❯ \r\n{}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)",
             "─".repeat(120)
         );
-        copies_a_conversation("titled-copy", &frame, 120);
+        copies_a_conversation("titled-copy", &CopyScreens::drawn(&frame, 120));
     }
 
-    fn copies_a_conversation(name: &str, idle: &str, cols: u16) {
+    /// The bytes that Claude Code drew on the way to the copy, in the renderer it also turns
+    /// to by itself. It leaves the session's title under each menu there.
+    fn real_pty_rotation_copies_a_titled_conversation_in_the_classic_renderer() {
+        copies_a_conversation(
+            "classic-copy",
+            &CopyScreens::recorded(
+                include_str!("../../vapor-vt/tests/fixtures/claude-copy-classic-156x60.raw"),
+                [3_668, 3_740, 3_836, 4_612, 4_674],
+            ),
+        );
+    }
+
+    fn real_pty_rotation_copies_a_titled_conversation_in_the_fullscreen_renderer() {
+        copies_a_conversation(
+            "fullscreen-copy",
+            &CopyScreens::recorded(
+                include_str!("../../vapor-vt/tests/fixtures/claude-copy-fullscreen-156x82.raw"),
+                [3_323, 3_408, 3_527, 4_327, 4_402],
+            ),
+        );
+    }
+
+    /// What the client shows on the way from the question about a conversation that another
+    /// account started to the prompt of its copy.
+    struct CopyScreens<'a> {
+        /// The menu that stops the conversation, and later its copy.
+        limit: String,
+        /// The first question with the pointer on each choice, then the second one with the
+        /// pointer on both of its own.
+        questions: [String; 5],
+        copied: &'a str,
+        /// The copy as the next harness opens it.
+        resumed: String,
+        login: &'static str,
+        cols: u16,
+    }
+
+    impl<'a> CopyScreens<'a> {
+        fn drawn(copied: &'a str, cols: u16) -> Self {
+            Self {
+                limit: samples::CLAUDE_LIMIT_MENU.into(),
+                questions: [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+                    .map(|(confirm, pointer)| account_copy_frame(confirm, pointer)),
+                copied,
+                resumed: copied.into(),
+                login: "user@example.com",
+                cols,
+            }
+        }
+
+        /// A recording, with the places where a key went in. The limit menu and the screen of
+        /// the copy as it opens again come from the classic renderer's other recordings.
+        fn recorded(recording: &'a str, keys: [usize; 5]) -> Self {
+            let classic = include_str!("../../vapor-vt/tests/fixtures/classic/short-156.txt");
+            let screen = |shows: &str| {
+                let rows = classic
+                    .split("=== ")
+                    .find_map(|screen| screen.strip_prefix(shows)?.strip_prefix('\n'))
+                    .unwrap();
+                format!("\x1b[2J\x1b[H{}", rows.trim_end().replace('\n', "\r\n"))
+            };
+            let mut from = 0;
+            Self {
+                limit: screen("limit-menu"),
+                questions: keys
+                    .map(|key| recording[std::mem::replace(&mut from, key)..key].to_string()),
+                copied: &recording[keys[4]..],
+                resumed: screen("copied"),
+                login: "robin2@example.test",
+                cols: 156,
+            }
+        }
+    }
+
+    fn copies_a_conversation(name: &str, screens: &CopyScreens) {
         let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
@@ -7113,19 +7190,16 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         fs::write(beside_a.join("tool-results/toolu_1.txt"), "output\n").unwrap();
         let agent = "subagents/agent-a1.jsonl";
 
-        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", idle);
+        let limit = frame_file(&dir, "limit", &screens.limit);
+        let copied = frame_file(&dir, "copied", screens.copied);
+        let resumed = frame_file(&dir, "resumed", &screens.resumed);
+        let login = screens.login;
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
-        let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+        let frames: Vec<String> = screens
+            .questions
             .iter()
             .enumerate()
-            .map(|(i, (confirm, pointer))| {
-                frame_file(
-                    &dir,
-                    &format!("copy-{i}"),
-                    &account_copy_frame(*confirm, *pointer),
-                )
-            })
+            .map(|(i, frame)| frame_file(&dir, &format!("copy-{i}"), frame))
             .collect();
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
@@ -7154,7 +7228,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &script_b,
             &format!(
                 "#!/bin/sh\n\
-                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"{login}\"}}\\n'; exit 0; }}\n\
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
@@ -7165,7 +7239,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
                  stty icanon\n\
-                 cat '{idle}'\n\
+                 cat '{copied}'\n\
                  IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  printf '\\033[2J\\033[HKEYS=%s\\r\\n' \"$keys\"\n\
@@ -7192,7 +7266,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" || exit 8\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'C_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
-                 cat '{idle}'\n\
+                 cat '{resumed}'\n\
                  IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'C_RESUMED_COPY\\r\\n'\n\
@@ -7214,7 +7288,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.session_id = SessionId("e2e-account-copy".to_string());
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
-        config.cols = cols;
+        config.cols = screens.cols;
+        config.rows = 82;
         config.pace = fast_pace();
         config.extra_args = vec!["--resume".into(), original.into()];
 
@@ -13052,6 +13127,8 @@ exit 8
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
+        real_pty_rotation_copies_a_titled_conversation_in_the_classic_renderer,
+        real_pty_rotation_copies_a_titled_conversation_in_the_fullscreen_renderer,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
