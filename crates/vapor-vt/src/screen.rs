@@ -145,6 +145,8 @@ pub struct VtScreen {
     scrollback: VecDeque<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
+    /// Controls that move the cursor or the rows and that this model doesn't know.
+    unread_moves: u64,
     wrap_pending: bool,
     saved: SavedCursor,
     /// The first and the last row that scrolling moves (`CSI top ; bottom r`).
@@ -193,6 +195,7 @@ impl VtScreen {
             scrollback: VecDeque::with_capacity(max_scrollback.min(64)),
             cursor_row: 0,
             cursor_col: 0,
+            unread_moves: 0,
             wrap_pending: false,
             saved: SavedCursor::default(),
             margins: (0, rows - 1),
@@ -282,6 +285,13 @@ impl VtScreen {
         if undrawn {
             self.resize_epoch = Some(self.screen_epoch);
         }
+    }
+
+    /// How many controls came that move or erase something and that this model doesn't know.
+    /// From the first one on, the grid can be wrong.
+    #[must_use]
+    pub const fn unread_moves(&self) -> u64 {
+        self.unread_moves
     }
 
     /// Whether the child has changed the visible screen since the terminal's width last
@@ -734,9 +744,15 @@ impl VtScreen {
                 }
             }
             (Some(b'!'), b'p') => self.soft_reset(),
-            // The others ask something, or set what the text looks like or how keys arrive.
-            _ => {}
+            _ => self.note_unread(final_byte),
         }
+    }
+
+    /// Most controls that this model doesn't know ask something, or set what the text looks
+    /// like or how keys arrive. The others can move or erase something.
+    fn note_unread(&mut self, final_byte: u8) {
+        let quiet = matches!(final_byte, b'W' | b'c' | b'g'..=b'i' | b'l'..=b'n' | b'p'..=b'u');
+        self.unread_moves += u64::from(!quiet);
     }
 
     fn set_private_mode(&mut self, mode: u16, on: bool) {
@@ -868,7 +884,7 @@ impl VtScreen {
                     }
                 }
             }
-            _ => {}
+            _ => self.note_unread(final_byte),
         }
     }
 
@@ -1559,6 +1575,28 @@ mod tests {
         assert_eq!(stale(&s), [true, false, false]);
         s.feed(b"\x1b[S");
         assert_eq!(s.stale_rows(), 0);
+    }
+
+    #[test]
+    fn a_control_that_moves_something_and_isnt_known_is_counted() {
+        for (bytes, unread) in [
+            // Back by columns and rows, and parts of the screen erased.
+            ("\x1b[3j\x1b[2k", 2),
+            ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3),
+            // These are known, or belong to the keyboard, colours, and modes.
+            (
+                "\x1b[2;3r\x1b7one\x1b8\x1bD\x1bE\x1b[3a\x1b[s\x1b[u\x1b[2L\x1b[2M",
+                0,
+            ),
+            (
+                "\x1b[>1u\x1b[<u\x1b[?u\x1b[1m\x1b[?25l\x1b[6n\x1b[2 q\x1b[22;0t\x1b[?5W",
+                0,
+            ),
+        ] {
+            let mut s = VtScreen::new(3, 10, 0);
+            s.feed(bytes.as_bytes());
+            assert_eq!(s.unread_moves(), unread, "{bytes:?}");
+        }
     }
 
     #[test]

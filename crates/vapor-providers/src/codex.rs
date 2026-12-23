@@ -6,7 +6,8 @@
 mod rollout;
 mod turn_status;
 pub use rollout::{
-    conversation_of, named_conversation, only_opens, place_conversation, saved_rollout, takes_value,
+    conversation_of, last_written, named_conversation, on_the_screen, only_opens,
+    place_conversation, saved_rollout, takes_value,
 };
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
@@ -28,6 +29,29 @@ const MAX_RECENT_TURNS: usize = 20;
 /// past that, so Vapor turns the question off and keeps Codex up to date itself. Of two values
 /// Codex takes the later one, so these words go first, and the person's own win.
 pub const NO_UPDATE_QUESTION: [&str; 2] = ["-c", "check_for_update_on_startup=false"];
+
+/// Codex asks in which folder a conversation goes on when it was last in another one than this
+/// client. Vapor opens it for the person, so it goes on in its own.
+pub const STAYS_IN_ITS_FOLDER: [&str; 2] = ["-c", "tui.resume_cwd=\"session\""];
+
+/// The setting in which Codex keeps the newer models that the person declined.
+pub(crate) const DECLINED_MODELS: &str = "notice.model_migrations=";
+
+/// Codex asks at its start whether to leave a model that has a newer one, in each login anew.
+/// A client that starts out of sight can't ask, and the session keeps its model. The login's
+/// own list names the newer ones.
+#[must_use]
+pub fn declines_newer_models(profile: &Path) -> Option<[String; 2]> {
+    let list = fs::read(profile.join("models_cache.json")).ok()?;
+    let list: serde_json::Value = serde_json::from_slice(&list).ok()?;
+    let newer = list["models"].as_array()?.iter().filter_map(|model| {
+        // TOML quotes a name as JSON does.
+        let (old, new) = (&model["slug"], &model["upgrade"]["model"]);
+        (old.is_string() && new.is_string()).then(|| format!("{old}={new}"))
+    });
+    let newer = newer.collect::<Vec<_>>().join(",");
+    (!newer.is_empty()).then(|| ["-c".into(), format!("{DECLINED_MODELS}{{{newer}}}")])
+}
 
 /// Keep the current model when Codex approaches its usage limit.
 pub const NO_MODEL_NUDGE: [&str; 2] = ["-c", "notice.hide_rate_limit_model_nudge=true"];
@@ -1040,7 +1064,7 @@ pub fn build_session_handoff(
 
     if let Some(path) = source.path {
         // Another conversation never stands in for this one.
-        let found = crate::conversation::is_root_codex_rollout_for_cwd(path, cwd)
+        let found = crate::conversation::is_primary_codex_rollout(path)
             .then(|| Some((capture_watermark(path).ok()?, read_public_turns(path).ok()?)))
             .flatten();
         if let Some((mark, turns)) = found {
@@ -2387,20 +2411,25 @@ mod tests {
         assert!(missing.recent_turns.is_empty());
         assert!(missing.staged_transcript_path.is_none());
 
-        for bad in [&side_chat, &subagent, &other] {
-            let bundle = build_handoff_with_rollout(
+        let explicit = |file: &PathBuf| {
+            build_handoff_with_rollout(
                 &SessionId("explicit".into()),
                 "/work/demo",
                 &src,
                 &dst,
                 "limit",
                 &handoff_dir,
-                Some(bad),
+                Some(file),
             )
-            .unwrap();
+            .unwrap()
+        };
+        for bad in [&side_chat, &subagent] {
+            let bundle = explicit(bad);
             assert!(bundle.recent_turns.is_empty() && bundle.active_prompt.is_none());
             assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
         }
+        // The client had this one open, and works in another folder than Vapor started it in.
+        assert_eq!(explicit(&other).recent_turns[0].text, "unrelated repo work");
         let second = fs::read_to_string(&primary)
             .unwrap()
             .replace("primary release verification", "a second root");
