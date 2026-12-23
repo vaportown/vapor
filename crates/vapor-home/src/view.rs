@@ -412,9 +412,8 @@ pub trait Part {
     /// The highlight left.
     fn leave(&mut self) {}
 
-    /// The part is open and wants the whole screen under the prompt. The loop hides the other
-    /// parts. The board that belongs to the prompt doesn't count as open: it is more rows of
-    /// the prompt, and the parts below move down.
+    /// An open list takes the column under the prompt only when the other parts no longer
+    /// fit with it. The board belongs to the prompt and adds rows of its own.
     fn open(&self) -> bool {
         false
     }

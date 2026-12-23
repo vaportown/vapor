@@ -558,6 +558,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
     fn local_cleanup_requires_the_workers_commit_on_the_mission_branch() {
         let (_dir, app, state) = bench();
         let worker = copy(&state, &app, "m-1", "w1").unwrap();
@@ -593,6 +594,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
     fn a_copy_stays_until_its_work_is_merged() {
         let (_dir, app, state) = bench_ignoring("target/\n");
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
@@ -677,6 +679,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
     fn an_ignored_report_keeps_the_copy_but_build_caches_can_go() {
         let caches = ["target", "node_modules", ".venv", "__pycache__", "scratch"];
         let (_dir, app, state) = bench_ignoring(&format!("reports/\n{}", caches.join("\n")));
@@ -830,6 +833,7 @@ mod tests {
 
     // [missions.reads-only]
     #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
     fn a_manager_gets_only_names_and_counts_outside_its_folder() {
         let (_dir, app, state) = bench();
         let web = app.join("web");

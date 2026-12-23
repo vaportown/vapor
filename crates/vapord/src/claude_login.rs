@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -56,6 +57,7 @@ pub(crate) struct Reading {
 pub(crate) type BrowserFactory = Arc<dyn Fn() -> Box<dyn BrowserTransport> + Send + Sync>;
 
 /// In memory only: after a restart, the first probe pass reads every expiry again.
+#[derive(Default)]
 pub(crate) struct LoginNotes {
     readings: StdMutex<BTreeMap<AccountId, Reading>>,
     renewing: StdMutex<BTreeSet<AccountId>>,
@@ -68,26 +70,9 @@ pub(crate) struct LoginNotes {
     dismissed: StdMutex<BTreeMap<AccountId, u64>>,
     /// The logins whose folder Vapor found out, with that folder and the name that proves it.
     found: StdMutex<BTreeMap<AccountId, (String, String)>>,
+    // Tests start a renewal only when they ask for one.
+    #[cfg(test)]
     auto: AtomicBool,
-}
-
-impl Default for LoginNotes {
-    fn default() -> Self {
-        // Unit tests never start a renewal unless they ask for one.
-        let auto = !cfg!(test)
-            && crate::auto_claim::enabled(
-                std::env::var("VAPOR_AUTO_RENEW_SIGN_IN").ok().as_deref(),
-            );
-        Self {
-            readings: StdMutex::default(),
-            renewing: StdMutex::default(),
-            profiles: StdMutex::default(),
-            failed: StdMutex::default(),
-            dismissed: StdMutex::default(),
-            found: StdMutex::default(),
-            auto: AtomicBool::new(auto),
-        }
-    }
 }
 
 fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -400,11 +385,14 @@ impl DaemonState {
         let notes = self.claude_logins();
         let reading = notes.reading(id);
         let failed = lock(&notes.failed).get(id).cloned();
+        let auto = crate::settings::is_on(self, vapor_proto::settings::Setting::RenewSignIns);
+        #[cfg(test)]
+        let auto = auto && notes.auto.load(Ordering::Relaxed);
         let decision = plan(
             reading.map(|r| r.expires_at_secs),
             now,
             lock(&notes.renewing).contains(id),
-            notes.auto.load(Ordering::Relaxed),
+            auto,
             failed.as_ref().map(|(at, _)| *at),
             lock(&notes.dismissed).get(id).copied(),
         );
