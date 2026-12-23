@@ -144,7 +144,7 @@ fn rows_to_spare_go_to_the_five_hours_and_then_to_the_curves() {
  Codex B       [39%]  39%  Sun 10am     1%/h
  5 hours                   92%  7:10pm
 
-> Add a login…"
+> Add a login…    Settings"
         );
     }
     // Then a curve of all logins has room, and in a wider column a small one for each.
@@ -429,7 +429,7 @@ fn an_open_login_says_everything_about_it() {
    ● Fix the flaky upload test  Opus high       2m
    ◆ Add rate limits to the public API  Opus high       3m
 
-  Add a login…"
+  Add a login…    Settings"
     );
     // Beside a preview, that says the rest, and the pane has room for what can be done.
     let beside = tall(48, 40);

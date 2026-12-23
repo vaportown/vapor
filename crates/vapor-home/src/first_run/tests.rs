@@ -160,7 +160,8 @@ fn on_a_phone_everything_to_press_has_space_under_it() {
             .collect::<Vec<_>>()
     };
     for (home, things) in [
-        (sample::first_run(), 4),
+        // The button adds Claude Code, and so does the first row.
+        (sample::first_run(), 3),
         // The quality, five switches, and the button.
         (sample::defaults(), 7),
         (sample::quiet(), 2),
@@ -833,18 +834,24 @@ fn the_list_takes_the_rows_it_has_and_scrolls_in_fewer() {
             rows,
             ..WIDE
         };
-        part.lines(&home, &cx).len()
+        part.lines(&home, &cx)
     };
     // The screen leaves this much in a terminal of 80 by 24.
-    assert!(shown(75, 20) <= 20);
+    assert!(shown(75, 20).len() <= 20);
     for width in [48, 55, 75, 100] {
-        let scrolls = shown(width, 1);
+        let scrolls = shown(width, 1).len();
         let whole = shown(width, 200);
-        assert!(whole > scrolls);
+        let spaces = |lines: &[Line]| lines.iter().filter(|line| is_blank(line)).count();
+        assert!(whole.len() > scrolls);
         for rows in 1..=60 {
-            let now = shown(width, rows);
+            let lines = shown(width, rows);
+            let now = lines.len();
             let fits = now <= usize::from(rows);
             assert!(fits || now == scrolls, "{now} in {rows} at {width}");
+            // Space between the switches goes before a heading.
+            let titled = lines[0].text() == "Vapor defaults";
+            let spaced = spaces(&lines) == spaces(&whole);
+            assert!(!fits || !titled || spaced, "{now} in {rows} at {width}");
         }
     }
 }

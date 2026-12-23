@@ -654,8 +654,9 @@ impl Page<'_> {
             Some(Value::Quality(_)) => (1, items.len().saturating_sub(2)),
             _ => (0, items.len().saturating_sub(1)),
         };
-        // The words above the switches, the button, and the space over it are always there. A
-        // pane that can't show the whole list scrolls, and shows it as it is in a larger one.
+        // The words above the switches, the button, and the space over it are always there. The
+        // rest goes by how much it helps to tell one thing from the next. A pane that can't show
+        // the whole list scrolls, and shows it as it is in a larger one.
         let used = rows.iter().map(Vec::len).sum::<usize>() + 3;
         let mut left = usize::from(self.cx.rows).checked_sub(used);
         let scrolls = self.cx.narrow() || left.is_none();
@@ -665,8 +666,9 @@ impl Page<'_> {
             rest.is_some()
         };
         let apart = fits(first) || scrolls;
-        let title = fits(2) || scrolls;
         let airy = fits(between) || self.cx.narrow();
+        let under = fits(1) || scrolls;
+        let title = fits(2) || scrolls;
 
         if title {
             self.words(Tone::Title, "Vapor defaults");
@@ -679,6 +681,9 @@ impl Page<'_> {
                     self.gap();
                 }
                 self.words(Tone::Text, "Vapor does these by itself.");
+                if under {
+                    self.gap();
+                }
             } else if airy {
                 self.gap();
             }
