@@ -555,6 +555,8 @@ pub struct Stack {
     pub roomy: bool,
     /// This many parts at the end stand at the bottom, as long as there is room above them.
     pub low: usize,
+    /// While a list is open, leave this much space above the lower parts.
+    pub space: Option<usize>,
 }
 
 type Placed = (Which, Line);
@@ -589,6 +591,26 @@ pub fn is_blank(line: &Line) -> bool {
 }
 
 impl Stack {
+    /// Count the rows as they will stand, including the gaps but excluding the spare rows
+    /// above the lower parts. Keep the open list at its old height when there is room.
+    pub fn measure(&mut self, list: Which, at: Option<usize>) -> usize {
+        let board = self.board.iter().rposition(|l| !is_blank(l));
+        let mut rows = 1 + self.head.len() + board.map_or(0, |i| i + 1);
+        let low = self.parts.len().saturating_sub(self.low);
+        for (i, (which, lines)) in self.parts.iter_mut().enumerate() {
+            *lines = trim(std::mem::take(lines));
+            if lines.is_empty() {
+                continue;
+            }
+            rows += gap(*which, lines.len(), self.roomy);
+            if i >= low && *which == list {
+                self.space = at.map(|at| at.saturating_sub(rows));
+            }
+            rows += lines.len();
+        }
+        rows
+    }
+
     /// Lays it out in a pane with a single column.
     pub fn place(self, cols: u16, rows: u16, scroll: &mut Scroll) -> Frame {
         self.place_in(Margins::of(cols), rows, scroll)
@@ -628,7 +650,9 @@ impl Stack {
         let mut free = 0;
         if let Some((from, which)) = low_from {
             free = rows.saturating_sub(top.len() + list.len() + 1);
-            if let Some((what, key, y)) = &scroll.tapped
+            if let Some(space) = self.space {
+                free = space.min(rows.saturating_sub(top.len() + list.len()));
+            } else if let Some((what, key, y)) = &scroll.tapped
                 && let Some(first) = list.iter().position(|(w, l)| (w, &l.key) == (what, key))
                 && first >= from
                 && let Some(kept) = y.checked_sub(top.len() + first)
@@ -1349,7 +1373,7 @@ mod tests {
             tapped in proptest::option::of(("[ab]", 0_usize..30)),
         ) {
             let parts = vec![(Which::Queue, part.clone()), (Which::Usage, part)];
-            let stack = Stack { head, board, parts, open, roomy, low };
+            let stack = Stack { head, board, parts, open, roomy, low, space: None };
             let tapped = tapped.map(|(key, y)| (Which::Usage, key, y));
             let mut scroll = Scroll { offset, free, tapped };
             let frame = stack.clone().place(cols, rows, &mut scroll);
