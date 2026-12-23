@@ -165,3 +165,11 @@ A 503 can happen at two points. If the store can't tell whether it already holds
 ## Report ownership
 
 A wrapper may report only for its own session. A session cannot submit lifecycle events. Use [the notification commands](notifications.md) to ask or answer a question. Never include credentials in an event, test fixture, or report.
+
+## What the tokens protect
+
+The daemon keeps one token for you in `~/.local/share/vapor/local-token`. It also gives each session two tokens: the wrapper sends its reports with one, and the agent uses the other. Both count for that session only.
+
+Some requests are yours alone, such as a change to a session's automatic approval. They need your token and a program that belongs to no session. A program belongs to a session when it runs under the wrapper, or when its terminal session began there. If the daemon can't find out where a program came from, it refuses the request and the session goes on.
+
+An agent works with the rights of your user account. It can open the files that you can open, and a program that it starts can leave the wrapper and the terminal session. So the tokens keep sessions apart and stop mistakes, but they can't stop an agent that sets out to act as you. Among the requests that automatic approval always leaves to you are those that name Vapor's folders or a client's sign-in, and Rex commands that type into a pane. To keep an agent away from your files and tokens, run it under another user account or in a virtual machine.
