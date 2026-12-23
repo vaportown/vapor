@@ -406,6 +406,48 @@ async fn the_last_tenth_is_no_room_while_a_mission_is_active() {
     assert_eq!(opus(&shelf), ready);
 }
 
+// [missions.wait]
+/// Nobody presses Enter for a worker, so it costs money only where no other login could run its
+/// mission.
+#[tokio::test]
+async fn a_worker_leaves_a_login_billed_per_token_to_the_person() {
+    let place = Place::new();
+    // Claude Code says that such a login has no limits.
+    let paid = "claude:paid";
+    place
+        .login(paid, ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    let opus = |allowed: &[Family]| {
+        let rows = for_worker(&place.1, allowed);
+        let mut models = rows.into_iter().flat_map(|row| row.models);
+        let opus = models.find(|model| model.family == Family::Opus).unwrap();
+        (opus.room, opus.order)
+    };
+    let on_paid = (Room::Ready, vec![paid.to_owned()]);
+    assert_eq!(opus(&[]), on_paid, "it is the only one");
+
+    // The other one is full, and it could do the work later.
+    let soon = DaemonState::now_secs() + 90_000;
+    let full = BasisPoints::FULL;
+    place
+        .week_for("codex:plan", ProviderKind::Codex, full, soon)
+        .await;
+    assert_eq!(opus(&[]), (Room::UsedUp { until: None }, vec![]));
+    assert_eq!(opus(&[Family::Opus, Family::Astra]).0, opus(&[]).0);
+    // This mission may not use the models of the other client.
+    assert_eq!(opus(&[Family::Opus]), on_paid);
+
+    // The person starts what they want.
+    assert_eq!(launch(&place.1, Family::Opus, None), Ok(()));
+
+    place.week("claude:plan", full, soon).await;
+    let until = Some(soon);
+    assert_eq!(opus(&[Family::Opus]), (Room::UsedUp { until }, vec![]));
+    place.week("claude:plan", BasisPoints::ZERO, soon).await;
+    let on_plan = (Room::Ready, vec!["claude:plan".to_owned()]);
+    assert_eq!(opus(&[]), on_plan);
+}
+
 #[tokio::test]
 async fn a_signed_out_login_keeps_its_row_and_starts_nothing() {
     let place = Place::new();
@@ -550,6 +592,22 @@ async fn a_saved_default_without_its_login_never_becomes_fable() {
     assert!(best.contains(&target), "{target:?}");
 }
 
+// [prompt.default]
+#[tokio::test]
+async fn fable_is_the_default_only_where_nothing_else_is_there() {
+    let place = Place::new();
+    place
+        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    let fable = ("claude:a", "fable", "claude-fable-5-5");
+    let opus = ("claude:a", "opus", "claude-opus-5-6");
+    let default = || choices(&place.1).default.target;
+    place.answers(&[fable, opus]);
+    assert_eq!(default(), Target::Model(Family::Opus));
+    place.answers(&[fable]);
+    assert_eq!(default(), Target::Model(Family::Fable));
+}
+
 #[tokio::test]
 async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     let place = Place::new();
@@ -598,7 +656,7 @@ async fn the_screen_hears_in_which_folder_vapor_was_typed_also_without_rex() {
     assert_eq!(choices(&place.1).typed, now.typed);
 }
 
-// [prompt.mission]
+// [prompt.names]
 #[tokio::test(start_paused = true)]
 async fn a_prompt_for_a_mission_becomes_its_brief() {
     let place = Place::new();

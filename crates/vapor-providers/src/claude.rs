@@ -18,7 +18,7 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 
 mod branches;
 mod inbox;
-pub use branches::{GoesOn, copied_for_login, goes_on};
+pub use branches::{Place, copied_for_login, goes_on, which_one};
 pub(crate) use inbox::{Inbox, arrived};
 pub use inbox::{WAITED, Waiting};
 
@@ -164,6 +164,14 @@ pub fn opens_conversation(args: &[String]) -> bool {
             "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
         )
     })
+}
+
+/// Whether a Claude command line answers without a screen, as a script wants it.
+pub fn prints(args: &[String]) -> bool {
+    let options = options(args).iter();
+    options
+        .map(String::as_str)
+        .any(|arg| matches!(arg, "-p" | "--print"))
 }
 
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
@@ -787,7 +795,7 @@ pub fn remove_unused_copy(
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
 /// under `target`, so `claude --resume <id>` finds it on whichever account the session
 /// leases. Never loses a transcript: a copy already under `target` that is at least as new
-/// stays as it is, and an older one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
+/// stays as it is, and another one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
 /// before the newer one replaces it.
 pub fn place_conversation(
     source: &Path,
@@ -814,7 +822,10 @@ pub fn place_conversation(
             from.display()
         ));
     }
-    if have >= want {
+    // A client that only opened the copy can have written to it after the last message came to
+    // the original.
+    let last = branches::last_message;
+    if have >= want && last(target, &to) >= last(source, &from) {
         return Ok(Placement {
             path: to,
             wrote: None,
@@ -3069,6 +3080,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&placed).unwrap(), "newest\n");
         let kept = placed.with_file_name(format!("{id}.jsonl.before-resume-77"));
         assert_eq!(fs::read_to_string(kept).unwrap(), "newer\n");
+        // A client that opened the copy wrote to it, and then a message came to the original.
+        let said =
+            |at: &str| format!("{{\"type\":\"user\",\"uuid\":\"{at}\",\"timestamp\":\"{at}\"}}\n");
+        let (first, last) = (
+            said("2026-12-23T08:00:00.000Z"),
+            said("2026-12-23T09:00:00.000Z"),
+        );
+        let all = format!("{first}{last}");
+        write_at(&conversation_path(&src, cwd, id), &all, 4_000);
+        write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
+        place_conversation(&src, &dst, cwd, id, 78).unwrap();
+        assert_eq!(fs::read_to_string(&placed).unwrap(), all);
     }
 
     #[test]
