@@ -184,6 +184,52 @@ fn a_wide_column_has_the_curve_beside_the_logins() {
 }
 
 #[test]
+fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
+    use vapor_proto::pool_governor::{LimitException, LimitOutcome};
+    let mut home = busy();
+    home.sessions[0].id = "work-3".into();
+    home.sessions[0].title = "Paint".into();
+    let (wake, events) = std::sync::mpsc::channel();
+    let mut part = Usage::with_history(
+        || {
+            Some(SessionLimitSummary {
+                total: 31,
+                went_on_without_you: 30,
+                exceptions: vec![LimitException {
+                    session_id: "vapor-1-2".into(),
+                    task_id: Some("work-3".into()),
+                    seen_at_secs: NOW - 900,
+                    outcome: LimitOutcome::Stood,
+                }],
+            })
+        },
+        wake,
+    );
+    for pane in [cx(40), cx(60), tall(80, 40)] {
+        let login = Tap("login codex-a".into());
+        assert!(!text(&part.lines(&home, &pane)).contains("Last 30 days"));
+        part.tap(&login, &home, &pane);
+        assert!(matches!(events.recv().unwrap(), Event::Learned));
+        let lines = part.lines(&home, &pane);
+        let words = lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+        assert!(words.contains("Last 30 days: 31 limits, 30 went on without you"));
+        let line = lines
+            .iter()
+            .find(|line| line.text().contains("No answer in 10 min"))
+            .unwrap();
+        assert!(line.text().contains("Paint"));
+        assert_eq!(
+            part.tap(line.tap.as_ref().unwrap(), &home, &pane),
+            Did::And(Then::Ask(HomeRequest::Open {
+                session: "work-3".into(),
+                from: None
+            }))
+        );
+        part.tap(&login, &home, &pane);
+    }
+}
+
+#[test]
 fn a_login_that_stopped_says_why_and_until_when() {
     let says = |change: fn(&mut Login)| {
         let home = one(change);

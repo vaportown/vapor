@@ -510,8 +510,7 @@ mod tests {
         }
     }
 
-    async fn adopted() -> DaemonState {
-        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    async fn adopt(state: &DaemonState) -> String {
         state
             .adopt_session(AdoptSessionRequest {
                 native_session_id: None,
@@ -525,7 +524,13 @@ mod tests {
                 rex_block: None,
             })
             .await
-            .unwrap();
+            .unwrap()
+            .id
+    }
+
+    async fn adopted() -> DaemonState {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        adopt(&state).await;
         state
     }
 
@@ -1052,9 +1057,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn repeated_limit_reports_and_a_later_answer_reach_one_history_row() {
+    #[tokio::test]
+    async fn repeated_limit_reports_and_a_later_answer_reach_one_history_row() {
         let (dir, state) = file_state("limit-history");
+        let task = adopt(&state).await;
         let session = SessionId("s1".into());
         let now = DaemonState::now_secs();
         let mut progress = vapor_proto::LimitProgress {
@@ -1103,6 +1109,16 @@ mod tests {
             .unwrap()
         };
         assert_eq!(count("action = 'moved' AND outcome IS NULL"), 1);
+        let limits = || {
+            state
+                .quota_history(None, now - 30)
+                .unwrap()
+                .session_limits
+                .unwrap()
+        };
+        let pending = limits();
+        assert_eq!(pending.went_on_without_you, 0);
+        assert_eq!(pending.exceptions[0].task_id, Some(task));
         progress.first_answer_at_secs = Some(now - 10);
         send(
             "answer",
@@ -1116,6 +1132,9 @@ mod tests {
         );
         assert_eq!(count("outcome = 'went_on'"), 1);
         assert_eq!(count("1"), 1);
+        let settled = limits();
+        assert_eq!((settled.total, settled.went_on_without_you), (1, 1));
+        assert!(settled.exceptions.is_empty());
     }
 
     // Each of the seven kinds: when the store does not take the log append, the report
@@ -1125,20 +1144,7 @@ mod tests {
     #[tokio::test]
     async fn a_report_the_log_did_not_take_is_refused_and_its_repeat_only_records_it() {
         let (dir, state) = file_state("unlogged");
-        state
-            .adopt_session(AdoptSessionRequest {
-                native_session_id: None,
-                pid: std::process::id(),
-                host_id: None,
-                session_id: SessionId("s1".into()),
-                account_id: AccountId("claude:a".into()),
-                provider: ProviderKind::Claude,
-                cwd: "/w".into(),
-                rex_session: None,
-                rex_block: None,
-            })
-            .await
-            .unwrap();
+        adopt(&state).await;
         let session = SessionId("s1".into());
         let account = AccountId("claude:a".into());
         let kinds = [

@@ -2507,12 +2507,20 @@ impl DaemonState {
         account_id: Option<&AccountId>,
         since_secs: u64,
     ) -> io::Result<vapor_proto::HarnessQuotaHistory> {
-        let marks = self
-            .vapor_store()?
+        let db = self.vapor_store()?;
+        let now = Self::now_secs();
+        let marks = db
             .load_quota_marks(account_id, since_secs)
             .map_err(io::Error::other)?;
+        let mut limits = db
+            .session_limits(account_id, since_secs, now)
+            .map_err(io::Error::other)?;
+        for limit in &mut limits.exceptions {
+            limit.task_id = self.task_id_for_session(&limit.session_id);
+        }
         Ok(vapor_proto::HarnessQuotaHistory {
-            generated_at_secs: Self::now_secs(),
+            generated_at_secs: now,
+            session_limits: Some(limits),
             since_secs,
             summaries: vapor_core::quota_history::summarize(&marks),
             marks,

@@ -10,16 +10,19 @@
 use crate::curve;
 use crate::forecast::{self, about, until, when};
 use crate::layout::is_blank;
+use crate::run::Event;
 use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
+use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
 use vapor_proto::home::{
     Changed, Client, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
     Outlook, Refusal, Secs, Session, SessionState, Window,
 };
+use vapor_proto::pool_governor::SessionLimitSummary;
 
 /// A curve needs this many cells to say more than a bar, and a bar needs this many.
 const CURVE: usize = 14;
@@ -55,6 +58,37 @@ pub struct Usage {
     on: Option<Act>,
     /// What the daemon hasn't answered yet.
     waits: Vec<HomeRequest>,
+    history: Option<History>,
+}
+
+#[derive(Debug)]
+struct History {
+    read: fn() -> Option<SessionLimitSummary>,
+    wake: Sender<Event>,
+    answer: Option<Arc<OnceLock<Option<SessionLimitSummary>>>>,
+}
+
+impl History {
+    fn refresh(&mut self) {
+        if self
+            .answer
+            .as_ref()
+            .is_some_and(|answer| answer.get().is_none())
+        {
+            return;
+        }
+        let answer = Arc::new(OnceLock::new());
+        self.answer = Some(answer.clone());
+        let (read, wake) = (self.read, self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = answer.set(read());
+            let _ = wake.send(Event::Learned);
+        });
+    }
+
+    fn limits(&self) -> Option<&SessionLimitSummary> {
+        self.answer.as_ref()?.get()?.as_ref()
+    }
 }
 
 /// A row that can have the highlight.
@@ -654,6 +688,20 @@ impl Form {
 }
 
 impl Usage {
+    pub(crate) fn with_history(
+        read: fn() -> Option<SessionLimitSummary>,
+        wake: Sender<Event>,
+    ) -> Self {
+        Self {
+            history: Some(History {
+                read,
+                wake,
+                answer: None,
+            }),
+            ..Self::default()
+        }
+    }
+
     fn rows(home: &Home) -> Vec<Row> {
         let logins = home.usage.logins.iter();
         let logins = logins.map(|login| Row::Login(login.id.clone()));
@@ -687,6 +735,9 @@ impl Usage {
 
     /// Shows what can be done with the highlighted login.
     fn unfold(&mut self, cx: &Cx) {
+        if let Some(history) = &mut self.history {
+            history.refresh();
+        }
         self.show(Some(Step::Menu));
         self.whole = cx.room.is_none();
     }
@@ -829,6 +880,23 @@ impl Usage {
         lines.extend(in_rows(pills, room, cx));
         for line in &mut lines {
             line.asks = !menu;
+        }
+        if menu && let Some(limits) = self.history.as_ref().and_then(History::limits) {
+            lines.push(Line::blank());
+            lines.extend(words(Tone::Text, &limits.line(30), room));
+            for limit in &limits.exceptions {
+                let id = limit.task_id.as_deref();
+                let title = id
+                    .and_then(|id| home.session(id))
+                    .map(|session| session.title.as_str())
+                    .unwrap_or(id.unwrap_or(&limit.session_id));
+                let outcome = Piece::new(Tone::Dim, format!("{}  ", limit.outcome.words()));
+                let title = Piece::new(Tone::Text, title);
+                let ago = Piece::new(Tone::Dim, age(cx.now, limit.seen_at_secs));
+                let mut line = Line::new("", vec![outcome, title]).right(vec![ago]);
+                line.tap = id.map(|id| Tap(format!("open {id}")));
+                lines.push(line);
+            }
         }
         if alone {
             lines.push(Line::blank());

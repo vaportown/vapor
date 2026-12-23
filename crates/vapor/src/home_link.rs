@@ -58,6 +58,13 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
+        usage_history: Some(|| {
+            let daemon = Daemon::local().ok()?;
+            let history: vapor_proto::HarnessQuotaHistory = runtime()
+                .ok()?
+                .block_on(daemon.read_json("GET /v1/harnesses/resets"))?;
+            history.session_limits
+        }),
         folder,
         block,
         ..Options::from_env()
@@ -161,17 +168,21 @@ impl Daemon {
     }
 
     async fn version(&self) -> Option<Version> {
+        let health: HealthResponse = self.read_json("GET /v1/health").await?;
+        Version::parse(&health.version)
+    }
+
+    async fn read_json<T: serde::de::DeserializeOwned>(&self, request: &str) -> Option<T> {
         let token = (self.token)().ok()?;
         let asked = async {
-            let (_, body, _) = self.send("GET /v1/health", &token, None, None).await.ok()?;
+            let (200, body, _) = self.send(request, &token, None, None).await.ok()? else {
+                return None;
+            };
             let (mut body, mut json) = (body.take(self.line_limit), Vec::new());
             body.read_to_end(&mut json).await.ok()?;
-            serde_json::from_slice::<HealthResponse>(&json).ok()
+            serde_json::from_slice(&json).ok()
         };
-        let health = tokio::time::timeout(self.reply_within, asked)
-            .await
-            .ok()??;
-        Version::parse(&health.version)
+        tokio::time::timeout(self.reply_within, asked).await.ok()?
     }
 
     /// Makes sure that the screen is open in Rex, and goes there from the pane `from`, where the

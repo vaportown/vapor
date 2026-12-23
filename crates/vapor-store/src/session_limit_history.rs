@@ -8,6 +8,7 @@ use crate::VaporStore;
 use crate::sqlite_ffi::SqlVal;
 use sha2::{Digest, Sha256};
 use vapor_proto::home::Effort;
+use vapor_proto::pool_governor::{LimitException, LimitOutcome, SessionLimitSummary};
 use vapor_proto::{
     AccountId, LimitKind, LimitProgress, PoolEvent, ProviderKind, QUOTA_HISTORY_RETENTION_SECS,
     SessionId,
@@ -34,6 +35,46 @@ fn login_id(account: &AccountId) -> SqlVal {
 }
 
 impl VaporStore {
+    /// Count sessions hitting a limit, even when several share a login.
+    pub fn session_limits(
+        &self,
+        account: Option<&AccountId>,
+        since: u64,
+        now: u64,
+    ) -> Result<SessionLimitSummary, String> {
+        let rows = self.lock().conn.query(
+            "SELECT session_id, seen_at_secs, outcome, person_typed FROM session_limit_history
+             WHERE seen_at_secs BETWEEN ?1 AND ?2 AND (?3 IS NULL OR account_id = ?3)
+             ORDER BY seen_at_secs DESC, session_id, account_id",
+            &[
+                since.into(),
+                now.into(),
+                account.map_or(SqlVal::Null, login_id),
+            ],
+        )?;
+        let mut summary = SessionLimitSummary::default();
+        for row in rows {
+            summary.total += 1;
+            let outcome = match row.text(2) {
+                "went_on" if row.get_u64(3) == 0 => {
+                    summary.went_on_without_you += 1;
+                    continue;
+                }
+                "stood" => LimitOutcome::Stood,
+                "closed" => LimitOutcome::Closed,
+                "person_stepped_in" | "went_on" => LimitOutcome::PersonSteppedIn,
+                _ => LimitOutcome::Pending,
+            };
+            summary.exceptions.push(LimitException {
+                session_id: row.get_string(0),
+                task_id: None,
+                seen_at_secs: row.get_u64(1),
+                outcome,
+            });
+        }
+        Ok(summary)
+    }
+
     /// Apply one wrapper report. The session, original sighting and destination
     /// keep a delayed activity update from settling a later move.
     pub fn observe_session_limit(
@@ -397,6 +438,45 @@ mod tests {
         assert_eq!(saved[0].get_u64(13), NOW + 3);
         assert_eq!(saved[0].text(14), "person_stepped_in");
         assert_eq!(saved[0].get_u64(15), 1);
+    }
+
+    #[test]
+    fn only_unassisted_answers_count_and_exceptions_are_newest_first() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let first = SessionId::new(1, NOW - 10);
+        let mut facts = moved(&store, &first);
+        facts.first_answer_at_secs = Some(NOW + 11);
+        store
+            .observe_session_limit(&report(&first), Some(&facts), NOW + 11)
+            .unwrap();
+        let second = SessionId::new(2, NOW);
+        let third = SessionId::new(3, NOW);
+        for (session, at) in [(&first, NOW - 1), (&second, NOW + 1), (&third, NOW + 2)] {
+            store
+                .record_session_limit_at(&limit(session, at), NOW + 12)
+                .unwrap();
+        }
+        facts.seen_at_secs = NOW + 2;
+        facts.person_typed = true;
+        store
+            .observe_session_limit(&report(&third), Some(&facts), NOW + 12)
+            .unwrap();
+        let summary = store.session_limits(None, NOW, NOW + 12).unwrap();
+        assert_eq!((summary.total, summary.went_on_without_you), (3, 1));
+        assert_eq!(summary.exceptions.len(), 2);
+        assert_eq!(summary.exceptions[0].session_id, third.0);
+        assert_eq!(summary.exceptions[0].outcome, LimitOutcome::PersonSteppedIn);
+        assert_eq!(summary.exceptions[1].session_id, second.0);
+        assert_eq!(summary.exceptions[1].outcome, LimitOutcome::Pending);
+        let other = AccountId("claude:second".into());
+        assert_eq!(
+            store
+                .session_limits(Some(&other), NOW, NOW + 12)
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(store.session_limits(None, NOW, NOW + 1).unwrap().total, 2);
     }
 
     fn rows(store: &VaporStore) -> Vec<SqlRow> {

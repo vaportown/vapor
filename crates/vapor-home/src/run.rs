@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
 use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
+use vapor_proto::pool_governor::SessionLimitSummary;
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,8 @@ pub struct Options {
     pub folder: Option<String>,
     /// Shared with the socket reader so a stopped terminal also stops the feed.
     pub feed: Option<FeedLimit>,
+    /// Read the last 30 days only when someone opens usage details.
+    pub usage_history: Option<fn() -> Option<SessionLimitSummary>>,
 }
 
 impl Default for Options {
@@ -69,6 +72,7 @@ impl Default for Options {
             setup: None,
             folder: None,
             feed: None,
+            usage_history: None,
         }
     }
 }
@@ -97,6 +101,7 @@ impl Options {
             setup: None,
             folder: None,
             feed: None,
+            usage_history: None,
         }
     }
 }
@@ -111,7 +116,7 @@ pub enum Event {
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
     Daemon(u64, FromDaemon),
-    /// Setup or the folder picker learned something about this computer.
+    /// A background reader finished, so the screen can show its answer.
     Learned,
 }
 
@@ -394,6 +399,10 @@ fn drive_loop<'a>(
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
     let mut parts = screen::with_prompt(prompt);
+    if let Some(read) = options.usage_history {
+        parts[Which::Usage as usize] =
+            Box::new(crate::usage::Usage::with_history(read, into.clone()));
+    }
     if let Some(computer) = options.setup.clone() {
         let into = into.clone();
         let wake = move || drop(into.send(Event::Learned));
