@@ -190,6 +190,29 @@ fn a_fast_answer_costs_more_than_its_tokens_say() {
     assert_eq!(first, &read(Writer::Claude, &[usual])[0]);
     assert_eq!((more.tokens, &more.model), (None, &first.model));
     assert_eq!(again, [first.clone(), more.clone()]);
+
+    // Codex says once how fast it is from then on. A helper starts with a copy of its parent.
+    let from_here = |thread: &str, tier: &str| {
+        json!({"timestamp": NOON, "type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": thread,
+            "thread_settings": {"model": "gpt-6.3-astra", "service_tier": tier}
+        }})
+    };
+    let answer = |response: &str| codex_record(OWN, response, 1_000, 900, 40);
+    let rows = [
+        from_here(OWN, "default"),
+        answer("resp-1"),
+        from_here(OWN, "priority"),
+        from_here("another", "default"),
+        answer("resp-2"),
+        from_here(OWN, "flex"),
+        answer("resp-3"),
+    ];
+    let answers = read(Writer::Codex, &rows);
+    let missing: Vec<_> = answers.iter().map(|a| a.tokens.is_none()).collect();
+    assert_eq!(missing, [false, false, true, false]);
+    let ids: std::collections::BTreeSet<_> = answers.iter().map(|a| a.id).collect();
+    assert_eq!(ids.len(), 4);
 }
 
 /// One call that shortens a conversation: the model, what it was asked, and what came.

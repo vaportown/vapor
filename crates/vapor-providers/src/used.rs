@@ -69,6 +69,9 @@ pub struct Memory {
     /// before it, or this is a helper, which starts with its parent's total.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     says: bool,
+    /// Codex answers in fast mode from here on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fast: bool,
 }
 
 /// More calls than this never run at the same time. An older one was given up.
@@ -157,9 +160,7 @@ impl Writer {
         let answers = match self {
             Self::Claude if may(&["\"assistant\"", "compact_boundary"]) => claude(text),
             Self::ClaudeCalls => claude_call(text, memory),
-            Self::Codex if may(&["token_usage_record", "last_token_usage", "session_meta"]) => {
-                codex(text, own, memory).map(|answer| vec![answer])
-            }
+            Self::Codex if may(&CODEX) => codex(text, own, memory),
             Self::Antigravity if may(&["_tokens\"", "PLANNER_RESPONSE"]) => {
                 antigravity(text, own).map(|answer| vec![answer])
             }
@@ -168,6 +169,14 @@ impl Writer {
         answers.unwrap_or_default()
     }
 }
+
+/// The lines of Codex that say something about what it used.
+const CODEX: [&str; 4] = [
+    "token_usage_record",
+    "last_token_usage",
+    "session_meta",
+    "thread_settings_applied",
+];
 
 /// Eight bytes tell answers apart: among a million, two are the same once in 40 million times.
 pub fn id(client: &str, name: &str) -> u64 {
@@ -255,18 +264,23 @@ fn known(tokens: Tokens) -> Option<Tokens> {
     (tokens != Tokens::default()).then_some(tokens)
 }
 
+/// A fast answer costs more than its tokens say, and Trail only has the usual prices. So this
+/// says that something is missing.
+fn faster(client: &str, name: &str, at: u64, model: &str) -> Answer {
+    Answer {
+        id: id(client, &format!("{name}/fast")),
+        at,
+        model: model.into(),
+        tokens: None,
+    }
+}
+
 /// What each model used for one answer. Most answers take one call. The numbers beside the list
 /// of calls leave out a model that declined before another one answered, one that gave advice,
 /// and a call that shortened the conversation. Now and then all of them are 0.
 fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> Vec<Answer> {
-    // Trail only knows what the usual speed costs, so there is something missing.
     let fast = usage.speed.as_deref() == Some("fast");
-    let more = fast.then(|| Answer {
-        id: id("claude", &format!("{name}/fast")),
-        at,
-        model: model.into(),
-        tokens: None,
-    });
+    let more = fast.then(|| faster("claude", name, at, model));
     let mut calls = usage.iterations.take().unwrap_or_default();
     if calls.is_empty() {
         calls.push(usage);
@@ -414,6 +428,14 @@ struct CodexPayload<'a> {
     #[serde(default, deserialize_with = "or_none")]
     usage: Option<CodexUsage>,
     info: Option<CodexInfo>,
+    #[serde(borrow)]
+    thread_settings: Option<CodexSettings<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexSettings<'a> {
+    #[serde(borrow)]
+    service_tier: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -447,11 +469,18 @@ impl From<CodexUsage> for Tokens {
 
 /// Codex also writes running totals. They start with the parent's in a forked conversation and
 /// leave out the calls that shorten one, so only the record of each answer counts.
-fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
+fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
     let row: CodexRow = serde_json::from_str(line).ok()?;
     let payload = row.payload?;
     if row.kind == "session_meta" {
         memory.says |= payload.parent_thread_id.is_some();
+        return None;
+    }
+    if payload.kind == "thread_settings_applied" {
+        if payload.thread_id == own {
+            let tier = payload.thread_settings.and_then(|its| its.service_tier);
+            memory.fast = matches!(tier.as_deref(), Some("fast" | "priority"));
+        }
         return None;
     }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
@@ -460,24 +489,28 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
             return None;
         }
         memory.says = true;
-        return Some(Answer {
-            id: id("codex", &payload.response_id),
+        let (name, model) = (payload.response_id, payload.model);
+        let more = memory.fast.then(|| faster("codex", &name, at, &model));
+        let answer = Answer {
+            id: id("codex", &name),
             at,
-            model: payload.model.into(),
+            model: model.into(),
             tokens: payload.usage.map(Tokens::from).and_then(known),
-        });
+        };
+        return Some([answer].into_iter().chain(more).collect());
     }
     // A Codex that writes no such records only has the totals.
     let answered = payload.kind == "token_count"
         && payload
             .info
             .is_some_and(|info| info.last_token_usage.is_some());
-    (answered && !memory.says).then(|| Answer {
+    let gap = Answer {
         id: id("codex", own),
         at,
         model: String::new(),
         tokens: None,
-    })
+    };
+    (answered && !memory.says).then(|| vec![gap])
 }
 
 #[derive(Deserialize)]

@@ -79,7 +79,7 @@ An archived mission closes its tabs. After a restart of Rex, the tab of a finish
 
 Press → on a mission to see how much fuel it used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
 
-The details say “at least” when Vapor can’t price a part of the work. Codex’s automatic review has no price, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
+The details say “at least” when Vapor can’t price a part of the work. Codex’s automatic review has no price, fast mode costs more than Vapor counts, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 
 A mission has no limit until you set one. Tell its chat “at most 500 fuel a week,” or set it from your own terminal:
 
