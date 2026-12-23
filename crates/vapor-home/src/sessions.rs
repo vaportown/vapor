@@ -693,7 +693,10 @@ impl Sessions {
         let off = wrap(OFF, width.saturating_sub(YES.len()), 0);
         let mut lines: Vec<_> = off.into_iter().map(say).collect();
         if self.at == Item::Offer && self.explains() {
-            lines.extend(wrap(&means(home), width, 0).into_iter().map(say));
+            lines.extend(wrap(&means(home), width, 0).into_iter().map(|text| Line {
+                asks: true,
+                ..say(text)
+            }));
             lines.push(line(Piece::new(Tone::On, YES)));
         } else {
             lines[0].right = vec![Piece::new(Tone::Text, YES.trim())];
