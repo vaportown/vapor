@@ -15501,13 +15501,23 @@ cat '{working}'
     /// Vapor gives it as options, starts the client again with them, or types the commands
     /// before the person's first request.
     fn real_pty_claude_opened_again_by_hand_runs_what_it_ran_before() {
-        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        opened_by_hand(&[
+            ("by id", &["--resume", OPENED_BY_HAND]),
+            ("as the last one", &["--continue"]),
+        ]);
+    }
+
+    /// The client shows its own list first, so Vapor learns only then which conversation opens.
+    fn real_pty_claude_opened_from_its_list_runs_what_it_ran_before() {
+        opened_by_hand(&[("from the client's list", &["--resume"])]);
+    }
+
+    const OPENED_BY_HAND: &str = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+
+    fn opened_by_hand(ways: &[(&str, &[&str])]) {
+        let id = OPENED_BY_HAND;
         let mut lost = Vec::new();
-        for (way, args) in [
-            ("by id", vec!["--resume", id]),
-            ("as the last one", vec!["--continue"]),
-            ("from the client's list", vec!["--resume"]),
-        ] {
+        for &(way, args) in ways {
             let dir = unique_temp_dir("opened-by-hand");
             let cwd = dir.to_string_lossy().into_owned();
             let profile = dir.join("a");
@@ -15538,7 +15548,7 @@ exit 0
                 ),
             );
             let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
-            config.extra_args = args.into_iter().map(str::to_owned).collect();
+            config.extra_args = args.iter().map(|&arg| arg.to_owned()).collect();
             config.pace = fast_pace();
             config.primer = false;
             config.handoff_dir = dir.join("handoffs");
@@ -16083,6 +16093,7 @@ exit 8
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
+        real_pty_claude_opened_from_its_list_runs_what_it_ran_before,
         real_pty_codex_resume_by_id_starts_the_login_that_holds_the_conversation,
         real_pty_claude_session_that_goes_to_codex_and_back_is_never_weaker,
         real_pty_codex_session_that_goes_to_claude_and_back_is_never_weaker,
