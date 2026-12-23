@@ -157,13 +157,21 @@ fn a_new_look_brings_every_line_again() {
 }
 
 #[test]
-fn a_session_that_the_screen_forgot_begins_anew() {
+fn a_session_with_another_conversation_begins_anew() {
     let mut a = Bench::new();
     a.at(0, &does("cargo test", 0, None));
     a.at(1_000, &does("cargo test", 0, None));
     a.lines.forget(&["a".into()]);
     assert_eq!(a.news(1_100), []);
     assert_eq!(a.at(1_200, &does("git push", 1, None)), nothing());
+    // The screen has nothing for it already.
+    a.lines.forget(&["a".into()]);
+    assert_eq!(a.at(1_300, &does("git log", 1, None)), None);
+    // A session that was away for a moment took its line with it.
+    a.lines.working.clear();
+    assert_eq!(a.news(1_400), []);
+    a.lines.working.insert("a".into(), true);
+    assert_eq!(a.news(1_500).len(), 1);
 }
 
 proptest! {

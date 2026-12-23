@@ -251,7 +251,12 @@ async fn a_session_is_read_at_most_twice_a_second() {
     let reads = async {
         let mut last = None;
         while screen.words("a").last() != Some(&"50") {
+            let before = screen.words("a").len();
             assert!(screen.next().await);
+            // Each look brings the live lines, too, whatever was read.
+            if screen.words("a").len() == before {
+                continue;
+            }
             let now = Instant::now();
             assert!(last.replace(now).is_none_or(|last| now - last >= PACE));
         }
@@ -370,6 +375,8 @@ async fn a_new_conversation_with_an_empty_file_clears_even_a_hidden_tile() {
     bed.look(None, &["a"]);
     assert!(screen.next().await);
     assert!(screen.home.recent("a").unwrap().moments.is_empty());
+    // Then comes the answer for the live line.
+    assert!(screen.next().await && screen.words("a").is_empty());
     assert!(!screen.next().await);
     bed.asks(OTHER, "New");
     assert!(screen.next().await);

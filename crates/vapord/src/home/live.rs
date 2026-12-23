@@ -75,11 +75,12 @@ impl Lines {
         }
     }
 
-    /// The screen dropped these sessions. One that comes back while it is in view begins anew.
+    /// These sessions are gone or have another conversation, so what was read isn't theirs.
     pub(super) fn forget(&mut self, sessions: &[String]) {
         for id in sessions {
             if let Some(line) = self.lines.get_mut(id) {
-                *line = Line::default();
+                line.facts = None;
+                line.calm = Calm::default();
             }
         }
     }
@@ -88,8 +89,9 @@ impl Lines {
     pub(super) fn news(&mut self, now: Instant, clock: Secs) -> Vec<Now> {
         let mut news = Vec::new();
         for (id, line) in &mut self.lines {
-            // A session that isn't there has no row, so its line would have no place.
             let Some(working) = self.working.get(id) else {
+                // The screen dropped the line with the session.
+                line.sent = None;
                 continue;
             };
             let Some(live) = line.live(*working, now, clock) else {
