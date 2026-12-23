@@ -825,9 +825,16 @@ impl VaporStore {
             let Some(id) = of_session(conn, session)? else {
                 return Ok(());
             };
-            if stored_status(conn, &id)?.is_none() {
+            // A closed worker also leaves a personal decision with a session.
+            // Mark permissions separately. Each append advances the revision
+            // in this transaction, even for two choices in the same second.
+            let rows = conn.query_cached(
+                "SELECT revision FROM missions WHERE id=?1",
+                &[id.as_str().into()],
+            )?;
+            let Some(mission) = rows.first() else {
                 return Ok(());
-            }
+            };
             let who = vapor_proto::missions::short_name(&id, session).unwrap_or("this session");
             let choice = if allow { "allowed" } else { "rejected" };
             let decision = NewEntry {
@@ -835,7 +842,7 @@ impl VaporStore {
                 kind: EntryKind::Decision,
                 text: format!("The person {choice} the permission request from {who}."),
                 session: Some(session.into()),
-                key: None,
+                key: Some(format!("permission/{}", mission.get_u64(0))),
             };
             append(conn, &id, &decision, now).map(drop)
         })
