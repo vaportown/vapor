@@ -77,6 +77,8 @@ struct Seen {
     claim: u64,
     /// The login was nearly empty at the last look.
     nearly_empty: bool,
+    /// The page confirmed a reset, but the queue still says the numbers are missing.
+    awaiting_week: bool,
     /// The end of the offer that the person has answered about, if it has one.
     answered: Option<Option<u64>>,
     /// The end of the offer that Vapor couldn't claim, because the page has changed.
@@ -146,10 +148,21 @@ fn week(usage: Option<&UsageSnapshot>, now: u64) -> (BasisPoints, Option<u64>) {
     })
 }
 
+/// Keep the comparison tied to the enrollment and organization that pressed the button.
+struct Attempt {
+    revision: u64,
+    org: String,
+    before: (BasisPoints, Option<u64>),
+    confirmed_at: Option<u64>,
+}
+
 /// Claude can verify a page that shows only the five-hour meter.
 fn verified_week(report: &ClaudeUsageReport, now: u64) -> Option<&vapor_proto::QuotaWindow> {
     report.snapshot.weekly.as_ref().filter(|week| {
-        report.reset_meter_verified && week.resets_at_secs.is_some_and(|at| at > now)
+        report.reset_meter_verified
+            && week
+                .resets_at_secs
+                .map_or(week.used == BasisPoints::ZERO, |at| at > now)
     })
 }
 
@@ -335,6 +348,14 @@ impl DaemonState {
         };
         let (now, seen) = (Self::now_secs(), notes.seen(id));
         let week = week(row.usage.as_ref(), now);
+        let has_week = row
+            .usage
+            .as_ref()
+            .is_some_and(|usage| usage.weekly.is_some());
+        if seen.awaiting_week && has_week {
+            settle(self, &key(RESULT, id));
+            notes.note(id, |seen| seen.awaiting_week = false);
+        }
         let nearly_empty = nearly_empty(week.0, row.active_sessions);
         if !at_limit && (seen.look <= now || (nearly_empty && !seen.nearly_empty)) {
             let found = self.look(&row, bin).await;
@@ -357,7 +378,7 @@ impl DaemonState {
         }
         let seen = notes.seen(id);
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
-            if week.0.0 < 5_000 {
+            if has_week && week.0.0 < 5_000 {
                 settle(self, &key(RESULT, id));
                 notes.note(id, |seen| seen.answered = None);
             }
@@ -481,13 +502,21 @@ impl DaemonState {
     async fn claim(&self, row: &AccountRecord, by: ClaimRequester, bin: &str) -> Result<(), Stop> {
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
+        let revision = {
+            let ledger = self.ledger().read().await;
+            let current = ledger.get_account(id).ok_or(Stop::NoAnswer)?;
+            if current.provider != row.provider
+                || current.config_dir != row.config_dir
+                || current.label != row.label
+            {
+                return Err(Stop::NoAnswer);
+            }
+            ledger.account_revision(id).ok_or(Stop::NoAnswer)?
+        };
         let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
         let (org, before, within) = if by == ClaimRequester::Person {
             let org = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
-            let before = row
-                .usage
-                .as_ref()
-                .map_or(BasisPoints::FULL, |usage| week(Some(usage), now).0);
+            let before = week(row.usage.as_ref(), now);
             (org, before, PERSON_WITHIN)
         } else {
             self.may_claim(row)?;
@@ -507,18 +536,21 @@ impl DaemonState {
             }
             // The person may have turned claims off during the usage check.
             self.may_claim(row)?;
-            (org, week.used, VISIT_WITHIN)
+            (org, (week.used, week.resets_at_secs), VISIT_WITHIN)
         };
         let journal = self.reset_journal();
         let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by);
         let pressed = self.visit(id, org.clone(), within, press).await;
-        if let Err(problem) = pressed {
-            if problem == Problem::NoOffer {
-                self.show_offers(id, Vec::new()).await;
-                self.resets().note(id, |seen| seen.look = 0);
+        let confirmed_at = match pressed {
+            Ok(claim) => claim.confirmed.then(Self::now_secs),
+            Err(problem) => {
+                if problem == Problem::NoOffer {
+                    self.show_offers(id, Vec::new()).await;
+                    self.resets().note(id, |seen| seen.look = 0);
+                }
+                return Err(Stop::Page(problem));
             }
-            return Err(Stop::Page(problem));
-        }
+        };
         eprintln!(
             "vapord: pressed \"Reset for free\" on claude.ai for {}",
             id.0
@@ -529,44 +561,97 @@ impl DaemonState {
         settle(self, &key(ASK, id));
         crate::home::touch(self);
         let (state, row, bin) = (self.clone(), row.clone(), bin.to_owned());
-        crate::spawn_background(async move { state.confirm(&row, &org, before, &bin).await });
+        let attempt = Attempt {
+            revision,
+            org,
+            before,
+            confirmed_at,
+        };
+        crate::spawn_background(async move { state.confirm(&row, &attempt, &bin).await });
         Ok(())
     }
 
-    /// Reads the login after a claim until less is used than before. If that never happens, the
-    /// person hears of it once.
-    async fn confirm(&self, row: &AccountRecord, org: &str, before: BasisPoints, bin: &str) {
+    /// Claude Code can still show the old week for a while after a successful press.
+    async fn confirm(&self, row: &AccountRecord, attempt: &Attempt, bin: &str) {
+        let result = key(RESULT, &row.id);
+        let (used, reset) = attempt.before;
+        let mut old_week = false;
+        let mut reading = None;
         for wait in READ_AFTER {
+            // A receipt is enough to release waiters when the first read fails.
+            // Retry if Claude Code still shows the old week or the page never answered.
+            if wait > 0 && attempt.confirmed_at.is_some() && !old_week {
+                break;
+            }
             tokio::time::sleep(Duration::from_secs(wait)).await;
+            if self.ledger().read().await.account_revision(&row.id) != Some(attempt.revision) {
+                return;
+            }
             let Some((payer, report)) = self.read_login(row, bin).await else {
                 continue;
             };
+            if payer != attempt.org {
+                return;
+            }
             let Some(week) = verified_week(&report, Self::now_secs()) else {
                 continue;
             };
-            if payer != org || week.used.0 > before.0 / 2 {
+            old_week = reset.is_some() && week.resets_at_secs == reset && week.used >= used;
+            if reset.is_none() || week.used >= used || week.resets_at_secs == reset {
                 continue;
             }
-            let mut usage = report.snapshot;
-            let more = self.usage_notes().offer(&row.id, Self::now_secs());
-            usage.earned_reset_available = more.is_some();
-            let Some(revision) = self.ledger().read().await.account_revision(&row.id) else {
-                return;
-            };
-            match self.finish_reset(row, revision, Some(usage)).await {
-                Ok(true) => return settle(self, &key(RESULT, &row.id)),
-                // The login changed meanwhile. The next reading shows whether it's the same.
-                Ok(false) => {}
-                Err(error) => eprintln!("vapord: could not save a claimed reset: {error}"),
-            }
+            reading = Some(report.snapshot);
+            break;
         }
-        let title = format!("The free reset of {} did nothing", name(row));
-        let body = format!(
-            "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
-             Look at {USAGE_PAGE}."
-        );
-        let content = item(Some(&row.id), title, body, None);
-        tell(self, &key(RESULT, &row.id), content);
+
+        let mut usage = if let Some(reading) = reading {
+            reading
+        } else if old_week {
+            let title = format!("The free reset of {} did nothing", name(row));
+            let body = format!(
+                "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
+                 Look at {USAGE_PAGE}."
+            );
+            return tell(self, &result, item(Some(&row.id), title, body, None));
+        } else if let Some(observed_at_secs) = attempt.confirmed_at {
+            if self
+                .signed_in(row, bin)
+                .await
+                .is_some_and(|payer| payer != attempt.org)
+            {
+                return;
+            }
+            // The receipt is a fresh observation for waiting sessions. Replace the
+            // old full meters without inventing a percentage for the new week.
+            UsageSnapshot {
+                observed_at_secs,
+                ..Default::default()
+            }
+        } else {
+            let title = format!("Vapor couldn't verify the free reset of {}", name(row));
+            let body = format!("Check {USAGE_PAGE}.");
+            return tell(self, &result, item(Some(&row.id), title, body, None));
+        };
+        let missing = usage.weekly.is_none();
+        usage.earned_reset_available = self
+            .usage_notes()
+            .offer(&row.id, Self::now_secs())
+            .is_some();
+        match self.finish_reset(row, attempt.revision, Some(usage)).await {
+            Ok(true) if missing => {
+                let title = "The reset was claimed. Vapor couldn't read the new numbers yet.";
+                let content = Content {
+                    body: None,
+                    ..item(Some(&row.id), title.into(), String::new(), None)
+                };
+                tell(self, &result, content);
+                self.resets()
+                    .note(&row.id, |seen| seen.awaiting_week = true);
+            }
+            Ok(true) => settle(self, &result),
+            Ok(false) => {}
+            Err(error) => eprintln!("vapord: could not save a claimed reset: {error}"),
+        }
     }
 
     /// Does something on claude.ai as the account of this login.

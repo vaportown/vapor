@@ -246,7 +246,6 @@ struct RuntimeNotes {
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
-    auto_claim_reset: std::sync::atomic::AtomicBool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
@@ -311,10 +310,6 @@ impl Default for RuntimeNotes {
             #[cfg(test)]
             skip_auto_name: false.into(),
             panes: Default::default(),
-            auto_claim_reset: crate::auto_claim::enabled(
-                std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
-            )
-            .into(),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
             event_log: crate::events_v2::EventLogNotes::default(),
@@ -2594,10 +2589,6 @@ impl DaemonState {
         &self.inner.runtime.hook_judge_standby
     }
 
-    pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
-        &self.inner.runtime.auto_claim_reset
-    }
-
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {
         self.inner.ledger.read().await.get_account(id).cloned()
     }
@@ -3457,6 +3448,20 @@ impl DaemonState {
         codex_bin: &str,
         requester: vapor_providers::codex_rpc::ClaimRequester,
     ) -> io::Result<ClaimResetResponse> {
+        // A session at a limit asks directly, without going through the probe.
+        if requester == vapor_providers::codex_rpc::ClaimRequester::Unattended
+            && !self.claims_resets()
+        {
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: ClaimResetStatus::NotClaimed,
+                reason: Some("Automatic claims are off.".into()),
+                reason_code: None,
+                claim_url: None,
+                source: "pool".into(),
+            });
+        }
         if !self
             .codex_claim_current(&account.id, revision, requester)
             .await
@@ -3605,6 +3610,9 @@ impl DaemonState {
 
         self.record_quota_marks(&claimed);
         self.persist().await?;
+        self.mission_accounts_changed();
+        crate::home::touch(self);
+        crate::home::usage::items::refresh(self);
         self.publish_meter(account, committed, MeterUpdate::Reset, |event| {
             self.emit_event(event);
         })
@@ -4288,6 +4296,9 @@ pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
 pub fn save_snapshot_atomic(path: &Path, snapshot: &impl Serialize) -> io::Result<()> {
+    // Stage beside the target so the rename leaves the person's link in place.
+    let target = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+    let path = target.as_deref().unwrap_or(path);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
