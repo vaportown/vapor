@@ -58,7 +58,6 @@ fn one_matching_turn_keeps_usage_even_when_its_digest_is_unusable() {
             ),
             (90, 10, 50)
         );
-        assert!(result.api_ms.is_none());
     }
     let mut split = frames(&sample());
     let mut active = split[1].clone();

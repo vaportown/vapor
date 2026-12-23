@@ -124,12 +124,6 @@ pub enum Event {
     },
     SessionStarted(Harness),
     RotationPerformed(Harness),
-    AccountSignedIn,
-    AccountSignedOut,
-    /// Links the install id to the vapor.town user id the envelope carries.
-    Identify {
-        anon_distinct_id: String,
-    },
     /// Built by [`crate::panic`]; its properties are already scrubbed.
     Exception(Map<String, Value>),
 }
@@ -169,19 +163,13 @@ impl Event {
             Self::UpdateApplied { .. } => "update_applied",
             Self::SessionStarted(_) => "session_started",
             Self::RotationPerformed(_) => "rotation_performed",
-            Self::AccountSignedIn => "account_signed_in",
-            Self::AccountSignedOut => "account_signed_out",
-            Self::Identify { .. } => "$identify",
             Self::Exception(_) => "$exception",
         }
     }
 
     fn properties(&self) -> Map<String, Value> {
         let value = match self {
-            Self::InstallFirstRun
-            | Self::AppDailyActive
-            | Self::AccountSignedIn
-            | Self::AccountSignedOut => json!({}),
+            Self::InstallFirstRun | Self::AppDailyActive => json!({}),
             Self::CommandRun {
                 command,
                 exit_class,
@@ -204,7 +192,6 @@ impl Event {
             Self::SessionStarted(h) | Self::RotationPerformed(h) => {
                 json!({"harness": h.as_str()})
             }
-            Self::Identify { anon_distinct_id } => json!({"$anon_distinct_id": anon_distinct_id}),
             Self::Exception(props) => return props.clone(),
         };
         match value {
@@ -247,13 +234,11 @@ impl Context {
     }
 }
 
-/// The PostHog event `event` becomes: `distinct_id` is the install id, or the vapor.town
-/// user id when `identified`.
+/// The PostHog event `event` becomes. `distinct_id` is the install id.
 pub fn envelope(
     context: &Context,
     event: &Event,
     distinct_id: &str,
-    identified: bool,
     uuid: &str,
     timestamp: &str,
 ) -> Value {
@@ -267,7 +252,7 @@ pub fn envelope(
     properties.insert("arch".into(), context.arch.into());
     properties.insert("install_method".into(), context.install_method.into());
     properties.insert("schema_v".into(), 1.into());
-    properties.insert("$process_person_profile".into(), identified.into());
+    properties.insert("$process_person_profile".into(), false.into());
     properties.extend(event.properties());
     json!({
         "event": event.name(),
@@ -302,7 +287,7 @@ mod tests {
             exit_class: ExitClass::UserError,
             duration: Duration::from_millis(12_500),
         };
-        let v = envelope(&context(), &event, "id", false, "u", "t");
+        let v = envelope(&context(), &event, "id", "u", "t");
         assert_eq!(v["event"], "command_run");
         let p = &v["properties"];
         assert_eq!(p["command"], "harness ls");
@@ -330,9 +315,8 @@ mod tests {
             to_version: "/Users/me/evil".into(),
             method: UpdateMethod::Manual,
         };
-        let v = envelope(&context(), &event, "id", true, "u", "t");
+        let v = envelope(&context(), &event, "id", "u", "t");
         assert_eq!(v["properties"]["from_version"], "0.7.9");
         assert_eq!(v["properties"]["to_version"], "unknown");
-        assert_eq!(v["properties"]["$process_person_profile"], true);
     }
 }
