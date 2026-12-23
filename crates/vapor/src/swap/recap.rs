@@ -14,7 +14,10 @@ use super::{
 pub(super) fn go_on(bundle: &HandoffBundle) -> Option<String> {
     let finished = stage::is_recap_prompt(&bundle.continuation_prompt);
     let start = if finished { "Vapor:" } else { CONTINUE_PROMPT };
-    let note = bundle.background_note.as_deref().unwrap_or_default();
+    // Vapor could not read the conversation. The client that opened it could.
+    let note = (bundle.background_note.as_deref())
+        .filter(|note| !note.starts_with(stage::UNREAD))
+        .unwrap_or_default();
     let first = note.split_inclusive(". ").next().unwrap_or_default();
     [note, first]
         .into_iter()
@@ -61,10 +64,11 @@ pub(super) fn keep_launch_request(
     let Some(request) = request else {
         return Ok(false);
     };
-    if bundle.active_prompt.is_some()
-        || bundle.last_final_answer_index.is_some()
-        || bundle.recent_turns.iter().any(|turn| turn.role == "user")
-    {
+    // A conversation that was opened again can end in an older answer. The request is on
+    // record when its words are, or when any request came after the last answer.
+    let answered = bundle.last_final_answer_index;
+    let mut asked = (bundle.recent_turns.iter().enumerate()).filter(|(_, t)| t.role == "user");
+    if asked.any(|(i, turn)| Some(i) > answered || turn.text.trim() == request.trim()) {
         return Ok(false);
     }
     // Keep Antigravity's private log paths out of its public handoff.
@@ -135,9 +139,10 @@ pub(super) fn source(
 }
 
 impl PendingHandoff {
-    /// A fresh refusal of exactly the handoff can carry its original
-    /// action. Ambiguous delivery can only carry the answer for a recap.
-    /// Once the transcript shows new work, stage that conversation instead.
+    /// Work that was cut off goes on in the next client, also when this one refused before it
+    /// wrote the handoff down. A recap keeps its answer for the review only when the client
+    /// refused exactly this handoff. Once the transcript shows new work, stage that
+    /// conversation instead.
     pub(super) fn carry(
         &self,
         reader: &FailureReader,
@@ -148,21 +153,21 @@ impl PendingHandoff {
         if self.submission == Submission::BeforeEnter {
             return original();
         }
-        if let Some(tail) = tail {
-            let start = unix_ms(reader.started_at);
-            let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
-            match handoff_progress(reader.provider, tail, &prompt, start) {
-                HandoffProgress::Advanced => return None,
-                HandoffProgress::PromptOnly
-                    if reader.parse_failure(tail).is_some_and(|failure| {
-                        failure.kind != FailureKind::Transient && failure.at_ms > start
-                    }) =>
-                {
-                    return original();
-                }
-                _ => {}
-            }
+        let start = unix_ms(reader.started_at);
+        let prompt = typed_input::join_lines(&self.bundle.continuation_prompt);
+        let progress = tail.map_or(HandoffProgress::Unknown, |tail| {
+            handoff_progress(reader.provider, tail, &prompt, start)
+        });
+        let refused = || {
+            (tail.and_then(|tail| reader.parse_failure(tail))).is_some_and(|failure| {
+                failure.kind != FailureKind::Transient && failure.at_ms > start
+            })
+        };
+        match progress {
+            HandoffProgress::Advanced => None,
+            _ if self.action == stage::HandoffAction::Resume => original(),
+            HandoffProgress::PromptOnly if refused() => original(),
+            _ => Some((stage::HandoffAction::Recap, None)),
         }
-        Some((stage::HandoffAction::Recap, None))
     }
 }
