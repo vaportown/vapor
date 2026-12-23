@@ -86,14 +86,16 @@ impl Steps {
     }
 
     /// Lets go of a step like `step` if there are as many as `most`. The first one stays, and
-    /// so does one with a higher number: it shows that the client wrote an old step again.
+    /// so does one with a higher number: it shows that the client wrote an old step again. One
+    /// with the number of the request shows that the request was taken back.
     fn make_room(&mut self, step: &Step, most: usize) {
+        let request = self.current.first().and_then(|step| step.number);
         let alike: Vec<usize> = (0..self.current.len())
             .filter(|at| self.current[*at].kind == step.kind)
             .collect();
         let older = |at: &usize| {
             let number = self.current[*at].number;
-            number.is_none() || number < step.number
+            number.is_none() || (number < step.number && number != request)
         };
         if alike.len() >= most
             && let Some(at) = alike.into_iter().skip(1).find(older)
@@ -223,7 +225,7 @@ pub(super) mod tests {
             "ERROR_MESSAGE",
             "SOMETHING_NEW",
         ]);
-        let statuses = select(vec!["DONE", "DONE", "DONE", "RUNNING", "CANCELED"]);
+        let statuses = select(vec!["DONE", "DONE", "DONE", "RUNNING", "CANCELED", "ERROR"]);
         let errors = select(vec![
             "quota exceeded",
             "The stream was interrupted.",

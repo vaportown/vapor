@@ -1374,6 +1374,13 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
         let read =
             |tail: &str, prompt: &str| handoff_progress(provider, tail, prompt, NOW_MS - 10_000);
         assert_eq!(read(&tail, prompt), PromptOnly);
+        if provider == ProviderKind::Antigravity {
+            // The answer that the refusal cut off is a step of its own.
+            let mut cut_off = step(2, NOW_MS / 1000 - 5, "PLANNER_RESPONSE", "MODEL");
+            cut_off["status"] = json!("ERROR");
+            let tail = lines(&[request.clone(), cut_off, refusal.clone()]);
+            assert_eq!(read(&tail, prompt), PromptOnly);
+        }
         assert_eq!(read(&tail, "Other handoff."), Advanced);
         assert_eq!(read(tail.trim_end(), prompt), Unknown);
         let mirrored = lines(&[request.clone(), request.clone(), refusal.clone()]);
@@ -2349,26 +2356,36 @@ fn an_antigravity_writer_can_reopen_only_for_older_work() {
 }
 
 #[test]
-fn a_late_antigravity_step_must_finish_before_the_notice_at_its_recorded_precision() {
-    let step = with(
+fn a_late_antigravity_step_from_the_second_of_the_notice_came_before_it() {
+    let edit = with(
         step(8, NOW_MS / 1000, "GENERIC", "MODEL"),
         "content",
         json!("Edited parser.rs"),
     );
-    let current =
-        |row: Value, offset| antigravity_limit_still_current(&lines(&[row]), NOW_MS + offset);
-    assert!(!current(step.clone(), 250));
-    assert!(current(step.clone(), 1000));
-    assert!(!current(
-        with(step.clone(), "status", json!("RUNNING")),
-        1000
-    ));
-    assert!(!current(with(step.clone(), "error", json!("failed")), 1000));
-    for (fraction, end) in [("2", 300), ("24", 250), ("249", 250), ("249999", 250)] {
+    // The refusal leaves the answer that it cut off, and a step of its own.
+    let mut cut_off = step(9, NOW_MS / 1000 + 1, "PLANNER_RESPONSE", "MODEL");
+    cut_off["status"] = json!("ERROR");
+    cut_off["error"] = json!("Individual quota reached");
+    let refusal = agy_failed(10, NOW_MS / 1000 + 1, "Individual quota reached");
+    let current = |rows: &[&Value], at| {
+        let rows: Vec<Value> = rows.iter().map(|row| (*row).clone()).collect();
+        antigravity_limit_still_current(&lines(&rows), at)
+    };
+    for last in [
+        edit.clone(),
+        // A task that goes on beside the agent, and a tool that failed.
+        with(edit.clone(), "status", json!("RUNNING")),
+        with(edit.clone(), "error", json!("failed")),
+    ] {
+        assert!(!current(&[&last], NOW_MS - 1), "{last}");
+        assert!(current(&[&last], NOW_MS + 250), "{last}");
+        assert!(current(&[&last, &cut_off, &refusal], NOW_MS + 250));
+    }
+    for (fraction, start) in [("2", 200), ("24", 240), ("249", 249), ("249999", 249)] {
         let timestamp = format!("2027-01-15T12:00:00.{fraction}Z");
-        let precise = with(step.clone(), "created_at", json!(timestamp));
-        assert!(!current(precise.clone(), end - 1));
-        assert!(current(precise, end));
+        let precise = with(edit.clone(), "created_at", json!(timestamp));
+        assert!(!current(&[&precise], NOW_MS + start - 1), "{precise}");
+        assert!(current(&[&precise], NOW_MS + start), "{precise}");
     }
 }
 

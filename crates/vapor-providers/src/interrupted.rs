@@ -1139,6 +1139,8 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
 /// A log discovered during admission can contain work that happened after
 /// the refusal first appeared. Neither a checkpoint nor the quota message
 /// cancels that evidence. An incomplete record cannot establish idleness.
+/// The client writes whole seconds, so the last step and the refusal can share
+/// one. A client that goes on writes a later step.
 #[must_use]
 pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
     if !tail.ends_with('\n') {
@@ -1149,13 +1151,12 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
             return false;
         };
         if agy_checkpoint(&row)
+            || agy_cut_off(&row)
             || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
         {
             continue;
         }
-        return row["status"] == "DONE"
-            && row["error"].is_null()
-            && record_interval(&row["created_at"]).is_some_and(|time| time.end <= seen_ms);
+        return record_interval(&row["created_at"]).is_some_and(|time| time.start <= seen_ms);
     }
     false
 }
@@ -1455,7 +1456,7 @@ enum AgyStep<'a> {
 
 fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
-    if agy_checkpoint(row) || agy_refusal(row) {
+    if agy_checkpoint(row) || agy_cut_off(row) || agy_refusal(row) {
         return Some(AgyStep::Ignore);
     }
     record_ms(&row["created_at"])?;
@@ -1520,6 +1521,11 @@ pub(crate) fn agy_checkpoint(step: &Value) -> bool {
         && step["status"] == "DONE"
         && step["error"].is_null()
         && !crate::completed_turn::agy_has_tool_calls(step)
+}
+
+/// The model's answer that an error cut off. The error has a step of its own behind it.
+fn agy_cut_off(step: &Value) -> bool {
+    step["type"] == "PLANNER_RESPONSE" && step["status"] == "ERROR"
 }
 
 pub(crate) fn agy_refusal(step: &Value) -> bool {

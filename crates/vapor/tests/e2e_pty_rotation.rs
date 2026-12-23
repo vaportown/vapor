@@ -12035,8 +12035,9 @@ perl -0777 -e '
   my ($idle, $working) = <>;
   open my $received, ">", "received" or die;
   print $idle;
-  sysread(STDIN, my $line, 65536) and print $received $line;
-  sysread(STDIN, my $enter, 1);
+  sysread(STDIN, my $line, 65536) or exit 4;
+  print $received $line;
+  sysread(STDIN, my $enter, 1) or exit 4;
   print $working;
 ' codex-idle codex-working
 sleep 0.2

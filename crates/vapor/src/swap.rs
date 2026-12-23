@@ -4549,8 +4549,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             antigravity_limit_still_current(&tail, agy_limit.seen_ms)
                         })
                 {
-                    // After a late writer or a missing preview, only a complete
-                    // original step predating the refusal can justify a switch.
+                    // After a late writer or a missing preview, a step that is newer
+                    // than the refusal shows that the original went on by itself.
                     agy_limit.generation = None;
                     continue;
                 }
