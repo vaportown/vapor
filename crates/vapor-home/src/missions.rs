@@ -5,8 +5,8 @@
 //! stands under the count with its manager's last word.
 //!
 //! The list reads like the session list, and it only looks. Enter opens the mission's chat,
-//! which is where the person changes it. Right shows its workers, the newest lines of its
-//! log, and the few things that can be done from here.
+//! which is where the person changes it. Right shows its brief, its workers, the newest lines
+//! of its log, and the few things that can be done from here.
 //!
 //! The preview tells the whole story: the brief, the manager's last word, what each worker
 //! does, and the log.
@@ -28,7 +28,8 @@ const ROOMY: u16 = 52;
 const EACH: usize = 3;
 /// A longer line is hard to read.
 const LONGEST: usize = 80;
-/// Entries of the log in the list. The preview has all that the daemon sends.
+/// Rows of the brief and entries of the log in the list. The preview has more of both.
+const BRIEF: usize = 3;
 const NEWEST: usize = 6;
 
 /// Rows in the preview for the only worker, and for each of several. All of them together get
@@ -421,6 +422,15 @@ impl Missions {
         }
         if !more {
             return lines;
+        }
+        // Its first line stands above as long as the manager has said nothing.
+        let known = usize::from(one_line(&mission.status).is_empty());
+        let brief = tiles::plain(&mission.brief);
+        let brief = brief.lines().filter(|line| !line.trim().is_empty());
+        let brief = brief.skip(known).collect::<Vec<_>>().join("\n");
+        let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
+        for row in tiles::start(&brief, width, BRIEF) {
+            under(Line::new(id, vec![Piece::new(Tone::Dim, row)]));
         }
         for session in open_workers(mission, home) {
             let mut line = Line::new(

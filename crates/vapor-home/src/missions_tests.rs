@@ -149,6 +149,7 @@ fn press(part: &mut Missions, home: &Home, codes: &[Code]) -> Did {
     did
 }
 
+// [missions.list]
 #[test]
 fn the_list_follows_rex_and_says_how_each_mission_goes() {
     let home = home();
@@ -244,18 +245,21 @@ fn right_on_the_count_goes_to_the_sessions_when_they_stand_beside_it() {
     assert!(part.open());
 }
 
+// [missions.list]
 #[test]
-fn right_shows_workers_the_log_and_what_can_be_done() {
+fn right_shows_the_brief_workers_the_log_and_what_can_be_done() {
     let home = home();
     let mut part = Missions::default();
     press(&mut part, &home, &[Code::Enter, Code::Right]);
     let shown = draw(&part, &home, 76);
-    let ship: Vec<_> = shown.lines().skip(2).take(8).collect();
+    let ship: Vec<_> = shown.lines().skip(2).take(10).collect();
     assert_eq!(
         ship,
         [
             ">● Ship 0.8  1 worker",
             "   The parser is merged. One worker is fixing two screen tests.  check in 20m",
+            "   Ship the new version.",
+            "   More.",
             "   ● Fix the two failing screen tests  Sol high  2m",
             "   4m   Manager   Started w1 for the screen tests.",
             "   2h   Worker 0  The build failed.",
@@ -278,6 +282,18 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
     press(&mut part, &home, &[Code::Down]);
     assert!(draw(&part, &home, 76).contains(">○ Docs"));
     assert!(!draw(&part, &home, 76).contains("Pause"));
+    // The manager of this one has said nothing yet.
+    press(&mut part, &home, &[Code::Right]);
+    let shown = draw(&part, &home, 76);
+    let docs: Vec<_> = shown.lines().skip_while(|row| *row != ">○ Docs").collect();
+    assert_eq!(
+        docs[1..4],
+        [
+            "   Ship the new version.  check Thu 10am",
+            "   More.",
+            "    Open    Pause    Archive",
+        ]
+    );
 }
 
 /// What `ship-w1` did last: a command that printed this many lines.
@@ -514,6 +530,7 @@ fn a_phone_shows_the_state_or_the_next_check() {
     assert!(shown.contains("◇ Docs  until Thu 10am\n"), "{shown}");
 }
 
+// [missions.chat]
 #[test]
 fn actions_name_the_mission_and_change_with_its_state() {
     let mut home = home();
