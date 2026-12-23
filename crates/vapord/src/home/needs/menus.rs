@@ -139,7 +139,7 @@ impl Menus {
 
     #[cfg(test)]
     fn take(&self, session: &str, pid: u32, report: Report) -> (u64, bool) {
-        self.take_with(session, pid, report, |_| true)
+        self.take_with(session, pid, report, |_| Ok(()))
     }
 
     /// Takes in a report. Returns its number, and whether the person's screen changes.
@@ -148,7 +148,7 @@ impl Menus {
         session: &str,
         pid: u32,
         report: Report,
-        save: impl FnOnce(bool) -> bool,
+        save: impl FnOnce(bool) -> Result<(), String>,
     ) -> (u64, bool) {
         let mut sessions = self.lock();
         let number = self.moved();
@@ -184,11 +184,12 @@ impl Menus {
         sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
         sessions.insert(session.to_owned(), known);
         drop(sessions);
-        // The screen may have disconnected after dispatch. Record the wrapper's
-        // confirmation once, before acknowledging it to any waiting screen.
-        if let Some((asked, pressed)) = confirmed
-            && (!pressed || save(asked.answer.allow))
-        {
+        // Try to record the choice once, even if the screen disconnected.
+        // A failed write cannot undo a key the wrapper already pressed.
+        if let Some((asked, pressed)) = confirmed {
+            if pressed && let Err(why) = save(asked.answer.allow) {
+                eprintln!("vapord: couldn't record the permission decision: {why}");
+            }
             let _ = asked.done.send(pressed);
         }
         (number, changed)
@@ -298,22 +299,16 @@ pub(crate) async fn report(
     let (session, number, changed) = crate::blocking::run(move || {
         let (session, pid) = wrapper(&reader, &id, peer)?;
         let save = |allow| {
-            let Some(task) = reader.get_task(&session) else {
-                return false;
-            };
-            if vapor_proto::missions::mission_of(&task).is_none() {
-                return true;
+            if let Some(task) = reader.get_task(&session)
+                && vapor_proto::missions::mission_of(&task).is_some()
+            {
+                reader
+                    .vapor_store()
+                    .map_err(|e| e.to_string())?
+                    .mission_permission(&session, allow, DaemonState::now_secs())?;
+                reader.mission_wake().notify_one();
             }
-            let saved = reader
-                .vapor_store()
-                .map_err(|e| e.to_string())
-                .and_then(|db| db.mission_permission(&session, allow, DaemonState::now_secs()));
-            if let Err(why) = saved {
-                eprintln!("vapord: couldn't record the permission decision: {why}");
-                return false;
-            }
-            reader.mission_wake().notify_one();
-            true
+            Ok(())
         };
         let (number, changed) = reader
             .notifications()
@@ -467,6 +462,33 @@ mod tests {
         assert_eq!(menus.shown("t", Some(7)), Shown::Pressed);
         tokio::time::advance(SETTLE).await;
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+    }
+
+    // [queue.answer-once]
+    #[tokio::test(start_paused = true)]
+    async fn a_confirmed_answer_still_counts_when_the_mission_log_write_fails() {
+        for allow in [true, false] {
+            let menus = Menus::default();
+            let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+            let seen = shown_id(&menus);
+            let person = menus.press("t", &seen, allow);
+            let wrapper = async {
+                tokio::task::yield_now().await;
+                let sent = answer(menus.reply("t", number)).unwrap();
+                assert_eq!(sent.allow, allow);
+                let confirmed = || says(None, Some((sent.id, true)));
+                let mut attempted = None;
+                menus.take_with("t", 7, confirmed(), |choice| {
+                    attempted = Some(choice);
+                    Err("Mission log is full".into())
+                });
+                assert_eq!(attempted, Some(allow));
+                menus.take_with("t", 7, confirmed(), |_| panic!("duplicate decision"));
+            };
+            assert_eq!(tokio::join!(person, wrapper).0, Delivery::Pressed);
+            assert_eq!(menus.shown("t", Some(7)), Shown::Pressed);
+            assert_eq!(menus.press("t", &seen, allow).await, Delivery::NotPressed);
+        }
     }
 
     #[tokio::test(start_paused = true)]

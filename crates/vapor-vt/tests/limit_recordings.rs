@@ -1,0 +1,257 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Antigravity CLI 1.6.3 and Claude Code 2.1.357 against a stand-in service with made-up names.
+
+use vapor_vt::{
+    AntigravityState, ClaudeCodeState, FolderStep, LimitedModel, VtScreen, antigravity_limit_id,
+    classify_antigravity, classify_claude_code, claude_limit_in_history, claude_limited_model,
+    offers_paid_usage, read_claude_limit_menu, samples,
+};
+
+fn replay(bytes: &[u8]) -> VtScreen {
+    let mut screen = VtScreen::new(40, 120, 0);
+    screen.feed(bytes);
+    screen
+}
+
+#[test]
+fn claude_quotes_in_answers_and_tool_output_are_not_refusals() {
+    let idle = |history: &str| replay(samples::CLAUDE_IDLE.replace("⏺ Done.", history).as_bytes());
+    let notice = "  ⎿  You've hit your Opus limit · resets 10pm";
+    for history in [
+        "❯ You've hit your Opus limit · resets 10pm",
+        "⏺ You've hit your Opus limit · resets 10pm",
+        "⏺ Now using usage credits",
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  You've hit your usage limit",
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using usage credits",
+        &format!("⏺ The client printed this line.\r\n\r\n{notice}"),
+        &format!("⏺ Bash(cat notice.txt)\r\n{notice}"),
+        &format!("● Read(a long file name\r\n     on two rows)\r\n{notice}"),
+    ] {
+        let screen = idle(history);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox,
+            "{history}"
+        );
+        assert!(screen.claude_limit_notice().is_none());
+        assert!(!claude_limit_in_history(&screen.visible_lines()));
+    }
+    // The same row can be a real refusal on the request after a tool returned.
+    let live = idle(&format!(
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  All clear\r\n{notice}"
+    ));
+    assert_eq!(
+        classify_claude_code(&live),
+        ClaudeCodeState::ClientResetWait
+    );
+    assert!(claude_limit_in_history(&live.visible_lines()));
+    let next = idle(&format!("⏺ Earlier answer.\r\n\r\n❯ Go on.\r\n{notice}"));
+    assert_eq!(
+        classify_claude_code(&next),
+        ClaudeCodeState::ClientResetWait
+    );
+}
+
+#[test]
+fn a_resumed_conversation_can_show_a_limit_that_already_ended() {
+    let vapor = include_bytes!("fixtures/limits/claude-resumed-vapor.raw");
+    let bare = include_bytes!("fixtures/limits/claude-resumed-bare.raw");
+    for bytes in [&vapor[..4_561], &vapor[..10_407], &bare[..3_817]] {
+        let screen = replay(bytes);
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox
+        );
+        assert!(screen.claude_limit_notice().is_none());
+        assert_eq!(claude_limited_model(&screen), None);
+    }
+}
+
+#[test]
+fn an_antigravity_quote_cannot_supply_a_refusal_even_with_an_error_id() {
+    let notice = "⚠ You have exhausted your quota on this model.";
+    let id = "Error ID: 11111111-2222-4333-8444-555555555555-1234";
+    let editor = samples::ANTIGRAVITY_IDLE.trim_start_matches("\x1b[2J\x1b[H");
+    for prefix in ["● ", "  ", "  ⎿  ", "> "] {
+        let frame = format!("{prefix}{notice}\r\n{id}\r\n\r\n{editor}");
+        let screen = replay(frame.as_bytes());
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::EmptyInputBox
+        );
+        assert!(screen.antigravity_limit().is_none());
+        assert!(antigravity_limit_id(&screen).is_none());
+    }
+    let live = replay(format!("{notice}\r\n{id}\r\n\r\n{editor}").as_bytes());
+    assert!(live.antigravity_limit().unwrap().model_only());
+}
+
+#[test]
+fn a_limit_on_one_model_names_the_model() {
+    let weekly = include_bytes!("fixtures/limits/claude-week-claimed.raw");
+    for (bytes, model) in [
+        (
+            &include_bytes!("fixtures/limits/claude-opus-limit.raw")[..],
+            Some("Opus"),
+        ),
+        (
+            &include_bytes!("fixtures/limits/claude-opus-limit-fallback-flag.raw")[..],
+            Some("Opus"),
+        ),
+        (&weekly[..5_689], None),
+    ] {
+        let (partial, end) = bytes.split_at(bytes.len() - b"\x1b[?2026l".len());
+        let mut screen = replay(partial);
+        assert_eq!(claude_limited_model(&screen), None);
+        screen.feed(end);
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::LimitDialog);
+        assert_eq!(
+            read_claude_limit_menu(&screen).unwrap().step_to_wait(),
+            FolderStep::MoveDown
+        );
+        assert!(offers_paid_usage(&screen));
+        assert!(screen.claude_limit_notice().is_none());
+        assert_eq!(
+            claude_limited_model(&screen),
+            model.map(|name| LimitedModel::Named(name.into()))
+        );
+    }
+    for (at, state) in [
+        (7_404, ClaudeCodeState::ClientResetWait),
+        (8_649, ClaudeCodeState::EmptyInputBox),
+    ] {
+        let screen = replay(&weekly[..at]);
+        assert_eq!(classify_claude_code(&screen), state);
+        assert_eq!(claude_limited_model(&screen), None);
+    }
+}
+
+#[test]
+fn a_reset_wait_ends_without_spending_credits() {
+    use ClaudeCodeState::{ClientResetWait, EmptyInputBox, LimitDialog};
+    let auto = include_bytes!("fixtures/limits/claude-week-auto.raw");
+    let again = include_bytes!("fixtures/limits/claude-week-again.raw");
+    let agents = include_bytes!("fixtures/limits/claude-helpers-agents.raw");
+    let workflow = include_bytes!("fixtures/limits/claude-helpers-workflow.raw");
+    for (bytes, at, state) in [
+        (&auto[..], 4_760, ClientResetWait),
+        (auto, 5_950, EmptyInputBox),
+        (again, 6_194, ClientResetWait),
+        (again, 7_912, ClientResetWait),
+        (again, 13_767, LimitDialog),
+        (agents, 6_959, EmptyInputBox),
+        (agents, 9_302, LimitDialog),
+        (agents, 17_869, ClientResetWait),
+        (agents, 23_135, EmptyInputBox),
+        (workflow, 5_612, EmptyInputBox),
+        (workflow, 7_352, LimitDialog),
+        (workflow, 9_218, ClientResetWait),
+        (workflow, 10_455, EmptyInputBox),
+    ] {
+        let screen = replay(&bytes[..at]);
+        assert_eq!(classify_claude_code(&screen), state, "byte {at}");
+        assert_eq!(
+            screen
+                .claude_limit_notice()
+                .map(|notice| notice.using_credits()),
+            (state == ClientResetWait).then_some(false),
+            "byte {at}"
+        );
+    }
+}
+
+#[test]
+fn claude_can_spend_credits_while_still_working() {
+    // Synthetic status rows. The recordings above only show offers to switch.
+    for notice in [
+        "Now using usage credits",
+        "⚠ You're now using usage credits · Your 5-hour limit resets 10pm",
+        "You’re now using extra usage · Your weekly limit resets Wed 8pm",
+        "Now using extra usage",
+        "Continuing with usage credits",
+    ] {
+        let frame = format!(
+            "\x1b[?2026h──────────────\r\n❯ \r\n──────────────\r\n  {notice}\r\n  esc to interrupt"
+        );
+        let mut screen = replay(frame.as_bytes());
+        assert!(screen.claude_limit_notice().is_none());
+        screen.feed(b"\x1b[?2026l");
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Working);
+        assert!(
+            screen.claude_limit_notice().unwrap().using_credits(),
+            "{notice}"
+        );
+        screen.feed(b"\r\x1b[2K");
+        assert_eq!(
+            classify_claude_code(&screen),
+            ClaudeCodeState::EmptyInputBox
+        );
+        assert!(screen.claude_limit_notice().unwrap().using_credits());
+    }
+    let paid = replay(
+        "  ⎿  You've hit your weekly limit · resets 10pm\r\n──────────────\r\n❯ \r\n──────────────\r\n  Now using usage credits".as_bytes(),
+    );
+    assert_eq!(classify_claude_code(&paid), ClaudeCodeState::EmptyInputBox);
+    assert!(paid.claude_limit_notice().unwrap().using_credits());
+}
+
+#[test]
+fn antigravitys_refusals_for_claude_and_gpt_models_are_limits_too() {
+    for bytes in [
+        &include_bytes!("fixtures/limits/agy-third-party-week.raw")[..],
+        &include_bytes!("fixtures/limits/agy-third-party-five.raw")[..],
+    ] {
+        // The editor is visible before the client finishes the synchronized update.
+        let (partial, end) = bytes.split_at(bytes.len() - b"\x1b[?2026l".len());
+        let mut screen = replay(partial);
+        assert!(screen.antigravity_limit().is_none());
+        assert!(antigravity_limit_id(&screen).is_none());
+        screen.feed(end);
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::UsageLimitRefusal
+        );
+        assert!(antigravity_limit_id(&screen).is_some());
+        let limit = screen.antigravity_limit().unwrap();
+        assert!(limit.third_party_only());
+        assert!(!limit.model_only());
+        assert_eq!(limit.reset_after_secs, Some(4_323));
+    }
+}
+
+#[test]
+fn antigravitys_own_words_for_a_refusal_are_a_limit_too() {
+    let quota = include_bytes!("fixtures/limits/agy-quota.raw");
+    let typed = include_bytes!("fixtures/limits/agy-quota-typed.raw");
+    let pro = include_bytes!("fixtures/limits/agy-quota-pro.raw");
+    let ultra = include_bytes!("fixtures/limits/agy-quota-ultra.raw");
+    let idle = replay(&quota[..6_474]);
+    assert_eq!(classify_antigravity(&idle), AntigravityState::EmptyInputBox);
+    assert!(idle.antigravity_limit().is_none());
+    for (bytes, at, model_only, seconds) in [
+        (&quota[..], 10_068, true, Some(44)),
+        (&typed[..], 10_039, true, None),
+        (&pro[..], 10_089, false, Some(40)),
+        (&ultra[..], 10_264, false, Some(40)),
+    ] {
+        let mut screen = replay(&bytes[..at]);
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::UsageLimitRefusal
+        );
+        assert!(antigravity_limit_id(&screen).is_some());
+        let limit = screen.antigravity_limit().unwrap();
+        assert!(!limit.third_party_only());
+        assert_eq!(limit.model_only(), model_only);
+        assert_eq!(limit.reset_after_secs, seconds);
+
+        screen.feed(&bytes[at..]);
+        assert_eq!(
+            classify_antigravity(&screen),
+            AntigravityState::EmptyInputBox
+        );
+        assert!(screen.antigravity_limit().is_none());
+    }
+}
