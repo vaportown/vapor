@@ -170,7 +170,7 @@ A wrapper may report only for its own session. A session cannot submit lifecycle
 
 ## What the tokens protect
 
-The daemon keeps one token for you in `~/.local/share/vapor/local-token`. It also gives each session two tokens: the wrapper sends its reports with one, and the agent uses the other. Both count for that session only.
+The daemon keeps one token for you in `~/.local/share/vapor/local-token`. It also gives each session two tokens: the wrapper sends its reports with one, and the agent uses the other. Both count for that session only, and only when one of its own programs sends them.
 
 Some requests are yours alone, such as a change to a session's automatic approval. They need your token and a program that belongs to no session. A program belongs to a session when it runs under the wrapper, or when its terminal session began there. If the daemon can't find out where a program came from, it refuses the request and the session goes on.
 

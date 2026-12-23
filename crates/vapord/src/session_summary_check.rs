@@ -88,6 +88,7 @@ impl Checks {
 pub(super) async fn read(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
+    peer: crate::prompt_history::Origin,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
@@ -99,7 +100,9 @@ pub(super) async fn read(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let writer = guard.authenticated_writer(&headers).map_err(|e| e.0)?;
+    let peer = peer.map(|p| p.0.0);
+    let writer = guard.authenticated_writer(&headers, peer);
+    let writer = writer.map_err(|e| e.0)?;
     let Writer::Session { session } = &writer else {
         return Err(StatusCode::FORBIDDEN);
     };
@@ -124,7 +127,7 @@ pub(super) async fn read(
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     // Recheck after the database read. Borrow the binding in place so
     // even large prompts and unrelated facets stay out of the check.
-    if guard.authenticated_writer(&headers).ok().as_ref() != Some(&writer)
+    if guard.authenticated_writer(&headers, peer).ok().as_ref() != Some(&writer)
         || state.task_id_for_session(session).as_ref() != Some(&record)
     {
         return Err(StatusCode::FORBIDDEN);
