@@ -154,7 +154,7 @@ const fn back(room: Room) -> Secs {
 
 /// This machine's logins. Async code calls this too, where waiting for the lock would panic,
 /// so it tries for a moment.
-fn logins(state: &DaemonState, now: Secs) -> Vec<AccountRecord> {
+pub(crate) fn logins(state: &DaemonState, now: Secs) -> Vec<AccountRecord> {
     for _ in 0..200 {
         if let Ok(ledger) = state.ledger().try_read() {
             let all: Vec<_> = ledger.accounts_at(now).collect();
