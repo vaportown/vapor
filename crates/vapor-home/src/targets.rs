@@ -4,10 +4,11 @@
 //! Finds what a tap hit, and knows which rows have only just come to their place.
 //!
 //! A question can arrive under a finger that is already on its way down. A row that is new,
-//! or that moved, takes no tap for a moment, and Enter can't answer it.
+//! or that moved, takes no tap for a moment, and Enter can't answer it. Nobody can have read
+//! words that have only just come into view, so they take no answer either.
 
 use crate::layout::{Frame, Row, What};
-use crate::view::{Tap, Which};
+use crate::view::{Tap, Tone, Which};
 
 /// How long, in milliseconds, a row must have stood still.
 pub const HOLD: u64 = 400;
@@ -57,67 +58,99 @@ fn is_empty(row: &Row) -> bool {
     row.spots.is_empty() && row.tap.is_none()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct Seen {
-    /// The item and its row. A question also has its words: the same prompt with another
-    /// command in it is a new question.
-    id: (Which, String, usize, String),
-    since: u64,
-    by_daemon: bool,
+    which: Which,
+    key: String,
+    /// Counts the rows of one item.
+    nth: usize,
+    /// A question has its words: the same prompt with another command in it is a new question.
+    words: String,
+    asks: bool,
+    /// How many rows it stands under the highlight.
+    from: isize,
+    /// Since when it has stood in this place.
+    still: u64,
+    /// When the daemon brought it or moved it away from the highlight, or when words that
+    /// have to be read came into view.
+    came: Option<u64>,
 }
 
 /// When each row on screen came to its place.
 #[derive(Debug, Default)]
-pub struct Targets(Vec<Seen>);
+pub struct Targets {
+    rows: Vec<Seen>,
+    /// The row that Enter is about.
+    target: usize,
+}
 
 impl Targets {
     /// Notes a new frame. `by_daemon` says that the person didn't cause it.
     pub fn note(&mut self, frame: &Frame, ms: u64, by_daemon: bool) {
-        let mut seen: Vec<Seen> = Vec::with_capacity(frame.rows.len());
-        for row in &frame.rows {
+        let target = frame.target().unwrap_or(0);
+        let mut rows: Vec<Seen> = Vec::with_capacity(frame.rows.len());
+        for (i, row) in frame.rows.iter().enumerate() {
             let words = if row.which == Which::Queue {
                 words(row)
             } else {
                 String::new()
             };
-            let nth = seen
-                .iter()
-                .filter(|s| s.id.0 == row.which && s.id.1 == row.key)
+            let above = rows.iter();
+            let nth = above
+                .filter(|s| (s.which, &s.key) == (row.which, &row.key))
                 .count();
-            let id = (row.which, row.key.clone(), nth, words);
-            let new = match self.0.get(seen.len()) {
-                Some(old) if old.id == id => old.clone(),
-                _ => Seen {
-                    id,
-                    since: ms,
-                    by_daemon,
-                },
+            let from = i as isize - target as isize;
+            let same = |old: &&Seen| {
+                (old.which, &old.key, old.nth, &old.words) == (row.which, &row.key, nth, &words)
             };
-            seen.push(new);
+            let still = self.rows.get(i).filter(same).map_or(ms, |old| old.still);
+            // The person may move the highlight meanwhile. That doesn't make a row older.
+            let old = self.rows.iter().find(same);
+            let old = old.filter(|old| !by_daemon || old.from == from);
+            let came = old.map_or((by_daemon || row.asks).then_some(ms), |old| old.came);
+            rows.push(Seen {
+                which: row.which,
+                key: row.key.clone(),
+                nth,
+                words,
+                asks: row.asks,
+                from,
+                still,
+                came,
+            });
         }
-        self.0 = seen;
+        *self = Self { rows, target };
     }
 
-    /// The row has stood still long enough for a tap.
-    pub fn settled(&self, row: usize, ms: u64) -> bool {
-        self.0.get(row).is_some_and(|s| ms >= s.since + HOLD)
-    }
-
-    /// No row of this item came or moved by itself a moment ago, so Enter means it.
-    pub fn steady(&self, which: Which, key: &str, ms: u64) -> bool {
-        !self
-            .0
+    /// The rows in view of the item that this row belongs to.
+    fn item(&self, row: usize) -> impl Iterator<Item = &Seen> {
+        let of = self.rows.get(row).map(|s| (s.which, &s.key));
+        self.rows
             .iter()
-            .any(|s| s.id.0 == which && s.id.1 == key && s.by_daemon && ms < s.since + HOLD)
+            .filter(move |s| Some((s.which, &s.key)) == of)
+    }
+
+    /// The row, and the words that it is about, have stood still long enough for a tap.
+    pub fn settled(&self, row: usize, ms: u64) -> bool {
+        let still = |s: &Seen| ms >= s.still + HOLD;
+        self.rows.get(row).is_some_and(still) && self.item(row).filter(|s| s.asks).all(still)
+    }
+
+    /// The item with the highlight didn't come, change, or get there by itself a moment ago,
+    /// so Enter means it.
+    pub fn steady(&self, ms: u64) -> bool {
+        self.item(self.target)
+            .all(|s| s.came.is_none_or(|came| ms >= came + HOLD))
     }
 }
 
+/// The words that matter. An age changes by itself, and is dim.
 fn words(row: &Row) -> String {
     row.spots
         .iter()
         .filter_map(|s| match &s.what {
-            What::Words(text, _) => Some(text.as_str()),
-            What::Bar { .. } | What::Mark(_) => None,
+            What::Words(text, tone) if *tone != Tone::Dim => Some(text.as_str()),
+            What::Words(..) | What::Bar { .. } | What::Mark(_) => None,
         })
         .collect()
 }
@@ -138,7 +171,11 @@ mod tests {
 
     fn answers() -> Vec<Line> {
         vec![
-            Line::new("n1", vec![Piece::new(Tone::Title, "Rotate the keys")]),
+            Line {
+                marked: true,
+                asks: true,
+                ..Line::new("n1", vec![Piece::new(Tone::Title, "Rotate the keys")])
+            },
             Line::new(
                 "n1",
                 vec![
@@ -180,31 +217,105 @@ mod tests {
         assert_eq!(at(26, 3), None, "too far from any answer");
     }
 
+    // [screen.guard]
     #[test]
     fn a_row_that_just_came_or_moved_takes_no_tap_and_no_enter() {
         let mut targets = Targets::default();
         targets.note(&frame(80, answers()), 1_000, true);
         assert!(!targets.settled(3, 1_399));
-        assert!(!targets.steady(Which::Queue, "n1", 1_399));
+        assert!(!targets.steady(1_399));
         assert!(targets.settled(3, 1_400));
-        assert!(targets.steady(Which::Queue, "n1", 1_400));
+        assert!(targets.steady(1_400));
 
-        // The same frame again changes nothing.
-        targets.note(&frame(80, answers()), 5_000, true);
+        // The same frame again changes nothing, and neither does an age.
+        let mut later = answers();
+        later[0].right = vec![Piece::new(Tone::Dim, "waiting 5m")];
+        targets.note(&frame(80, later), 5_000, true);
         assert!(targets.settled(3, 5_000));
+        assert!(targets.steady(5_000));
 
-        // The same prompt asks for something else.
+        // The same prompt asks for something else. The answers under it stay where they are.
         let mut other = answers();
         other[0].left = vec![Piece::new(Tone::Title, "Delete the keys")];
         targets.note(&frame(80, other), 6_000, true);
-        assert!(!targets.steady(Which::Queue, "n1", 6_100));
-        assert!(targets.settled(5, 6_100), "the row below didn't move");
+        assert!(!targets.steady(6_399));
+        assert!(!targets.settled(3, 6_399));
+        assert!(targets.settled(5, 6_100), "another item didn't change");
+        assert!(targets.steady(6_400));
+        assert!(targets.settled(3, 6_400));
 
         // The person moved it, so Enter follows at once, but a tap still waits.
         let mut lower = answers();
+        lower[0].left = vec![Piece::new(Tone::Title, "Delete the keys")];
         lower.insert(0, Line::new("n0", vec![Piece::new(Tone::Title, "Name it")]));
         targets.note(&frame(80, lower), 9_000, false);
-        assert!(targets.steady(Which::Queue, "n1", 9_001));
+        assert!(targets.steady(9_001));
         assert!(!targets.settled(3, 9_001));
+    }
+
+    /// The open queue with the highlight on one item, which shows more of its request.
+    fn list(items: &[&str], at: &str) -> Frame {
+        let line = |key: &str, words: &str| Line {
+            asks: true,
+            ..Line::new(key, vec![Piece::new(Tone::Text, words)])
+        };
+        let rows = items.iter().flat_map(|key| {
+            let mut rows = vec![line(key, &format!("Run {key}"))];
+            if *key == at {
+                rows[0].marked = true;
+                if key.starts_with("long") {
+                    rows.push(line(key, "and delete the rest"));
+                }
+                rows.push(Line {
+                    asks: false,
+                    ..line(key, " Allow once ")
+                });
+            }
+            rows
+        });
+        frame(80, rows.collect())
+    }
+
+    // [screen.guard]
+    #[test]
+    fn enter_waits_for_what_the_daemon_moved_under_the_next_key() {
+        let mut targets = Targets::default();
+        let mut enter = |items: &[&str], at: &str, ms: u64, by_daemon: bool| {
+            targets.note(&list(items, at), ms, by_daemon);
+            targets.steady(ms)
+        };
+        enter(&["a", "b", "c"], "a", 0, true);
+        assert!(enter(&["a", "b", "c"], "a", 1_000, false));
+        // An old item is ready as soon as the person moves to it.
+        assert!(enter(&["a", "b", "c"], "b", 1_010, false));
+        assert!(enter(&["a", "b", "c"], "a", 1_020, false));
+        // A new one comes in where the next key goes.
+        enter(&["a", "new", "b", "c"], "a", 2_000, true);
+        assert!(!enter(&["a", "new", "b", "c"], "new", 2_100, false));
+        assert!(!enter(&["a", "new", "b", "c"], "new", 2_399, false));
+        assert!(enter(&["a", "new", "b", "c"], "new", 2_400, false));
+        // One goes away, so the next key lands on the one after it.
+        enter(&["a", "b", "c"], "a", 3_000, false);
+        enter(&["a", "c"], "a", 4_000, true);
+        assert!(!enter(&["a", "c"], "c", 4_100, false));
+        assert!(enter(&["a", "c"], "c", 4_400, false));
+        // The highlight itself stays where it is, so what happens around it doesn't matter.
+        enter(&["c", "d"], "c", 5_000, true);
+        assert!(enter(&["c", "d"], "c", 5_400, false));
+        assert!(enter(&["b", "c", "d"], "c", 6_000, true));
+        // It went to another item by itself.
+        assert!(!enter(&["b", "d"], "d", 7_000, true));
+    }
+
+    // [queue.show-all]
+    #[test]
+    fn words_that_nobody_can_have_read_take_no_enter() {
+        let mut targets = Targets::default();
+        targets.note(&list(&["a", "long"], "a"), 0, false);
+        assert!(!targets.steady(399));
+        assert!(targets.steady(400));
+        targets.note(&list(&["a", "long"], "long"), 1_000, false);
+        assert!(!targets.steady(1_399), "its second row is new");
+        assert!(targets.steady(1_400));
     }
 }

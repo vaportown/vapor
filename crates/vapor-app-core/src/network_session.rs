@@ -1,17 +1,10 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Shared client session for the local daemon and authenticated cloud relay.
-pub mod fuel_field;
-pub mod fuel_views;
-pub mod notification_form;
-pub mod paired_input;
-pub mod paired_notifications;
-pub mod session_views;
+//! The old terminal's connection to a daemon.
 #[cfg(test)]
 mod tests;
 mod transport;
-use crate::bindings::SurfaceError;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -27,13 +20,19 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 const HTTP_LIMIT: usize = 24 * 1024 * 1024;
 const RESOURCES: [&str; 5] = ["snapshot", "tasks", "projects", "hosts", "health"];
 
-#[derive(uniffi::Record)]
+#[derive(Debug, thiserror::Error)]
+pub enum SurfaceError {
+    #[error("{message}")]
+    Invalid { message: String },
+    #[error("{message}")]
+    Unavailable { message: String },
+}
+
 pub struct SurfaceHttpReply {
     pub status: u16,
     pub body: Vec<u8>,
 }
 
-#[derive(uniffi::Record)]
 pub struct SurfaceRequestOptions {
     pub response_limit: u32,
     pub timeout_ms: u32,
@@ -111,7 +110,6 @@ where
         .map_err(transport_failure)
 }
 
-#[uniffi::export]
 pub async fn surface_request(
     endpoint: String,
     relay: bool,
@@ -133,7 +131,6 @@ pub async fn surface_request(
     .await
 }
 
-#[uniffi::export]
 pub async fn surface_request_with_options(
     endpoint: String,
     relay: bool,
@@ -152,27 +149,6 @@ pub async fn surface_request_with_options(
     .await
 }
 
-/// Same-origin, credentialed replica traffic permits only identity, sync and content-addressed blobs.
-pub async fn paired_request(
-    endpoint: &str,
-    bearer: &str,
-    method: &str,
-    path: &str,
-    body: Vec<u8>,
-    content_type: &str,
-    response_limit: u32,
-) -> Result<SurfaceHttpReply, SurfaceError> {
-    let endpoint = Endpoint::new(endpoint, true, Some(bearer.to_owned())).map_err(invalid)?;
-    let (method, path, mime) = (method.to_owned(), path.to_owned(), content_type.to_owned());
-    on_runtime(async move {
-        endpoint
-            .paired(&method, &path, body, &mime, response_limit)
-            .await
-    })
-    .await
-}
-
-#[derive(uniffi::Object)]
 pub struct SurfaceSession {
     refresh: watch::Sender<u64>,
     stop: watch::Sender<bool>,
@@ -181,9 +157,7 @@ pub struct SurfaceSession {
     authorization: watch::Receiver<u16>,
 }
 
-#[uniffi::export]
 impl SurfaceSession {
-    #[uniffi::constructor]
     pub fn open(
         endpoint: String,
         relay: bool,

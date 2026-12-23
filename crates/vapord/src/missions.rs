@@ -13,9 +13,9 @@ mod git;
 mod hands;
 mod keep;
 mod seen;
-pub(crate) use keep::{Memory, hold, turns};
-#[allow(unused_imports)] // The lanes `missions` and `usage` call these next.
-pub(crate) use keep::{act, any_active};
+#[allow(unused_imports)] // The lane `usage` calls this next.
+pub(crate) use keep::any_active;
+pub(crate) use keep::{Memory, act, hold, turns};
 
 impl DaemonState {
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {

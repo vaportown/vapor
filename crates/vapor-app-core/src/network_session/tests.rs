@@ -99,7 +99,7 @@ async fn one(
 }
 
 #[tokio::test]
-async fn paired_loop_delivers_origin_resource_sequence_and_cancels_pending_read() {
+async fn a_session_delivers_events_and_resources_in_order_and_cancels_a_pending_read() {
     let (origin, _server) = listener().await;
     let session = SurfaceSession::open(
         format!("{origin}/api/relay"),
@@ -134,29 +134,6 @@ async fn paired_loop_delivers_origin_resource_sequence_and_cancels_pending_read(
     })
     .await
     .unwrap();
-    let denied = paired_request(
-        &origin,
-        "device-test",
-        "GET",
-        "/api/other",
-        Vec::new(),
-        "application/json",
-        100,
-    )
-    .await;
-    assert!(denied.is_err());
-    let identity = paired_request(
-        &origin,
-        "device-test",
-        "GET",
-        "/api/device/current",
-        Vec::new(),
-        "application/json",
-        512,
-    )
-    .await
-    .unwrap();
-    assert_eq!(identity.status, 200);
     session.stop();
     assert!(session.next_message().await.is_none());
     assert!(
@@ -282,22 +259,6 @@ fn connect_permission_denied_is_distinct_from_invalid_input() {
         )),
         crate::bindings::SurfaceError::Unavailable { .. }
     ));
-}
-
-#[test]
-fn project_scores_match_native_unicode_and_partial_contract() {
-    let scores = crate::bindings::project_fuzzy_scores_json(
-        "é".into(),
-        json!(["e\u{301}", "été", "🧑‍💻é", "no"]).to_string(),
-    )
-    .unwrap();
-    assert_eq!(scores, "[1000,850,699,null]");
-    let scores = crate::bindings::project_fuzzy_scores_json(
-        "vf".into(),
-        json!(["Vapor Forum", "Forum"]).to_string(),
-    )
-    .unwrap();
-    assert_eq!(scores, "[100,null]");
 }
 
 #[tokio::test]

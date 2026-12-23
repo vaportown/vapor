@@ -15,10 +15,6 @@ use crate::http::Peer;
 use crate::state::DaemonState;
 
 impl DaemonState {
-    pub fn connections_on(&self) -> bool {
-        false
-    }
-
     pub(crate) fn with_forum_quote_check<T>(
         &self,
         work: impl FnOnce(&vapor_store::forum_quotes::TextCheck<'_>) -> Result<T, String>,

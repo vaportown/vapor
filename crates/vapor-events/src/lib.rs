@@ -443,16 +443,15 @@ pub struct Meta {
         skip_serializing_if = "Option::is_none"
     )]
     pub update_pending: Option<Option<PendingUpdate>>,
-    /// Sessions the daemon knows are running; it never restarts for an update while
-    /// this is above zero.
+    /// Sessions the daemon knows are running. A restart doesn't end them.
     #[serde(
         default,
         rename = "liveSessions",
         skip_serializing_if = "Option::is_none"
     )]
     pub live_sessions: Option<u32>,
-    /// Work the daemon itself is doing, such as trigger runs and landings in progress;
-    /// it never restarts for an update while this is above zero either.
+    /// Work that a restart would cut short: turns of managers, and landings that are
+    /// being advanced. An update waits until this is zero.
     #[serde(
         default,
         rename = "runningJobs",
