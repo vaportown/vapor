@@ -907,16 +907,18 @@ fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
     last_inline_limit(above, 4)
 }
 
-/// What Claude Code draws after a request fails for a reason another try can cure (a dropped
-/// connection, an overloaded or failed server). Like the welcome example, it stands in for
-/// an empty draft. The first is what 2.1.357 draws, the second what earlier clients drew.
-const RETRY_HINTS: [&str; 2] = [
+/// What Claude Code draws in its empty editor after a request fails. The first: another try
+/// can cure it (a dropped connection, an overloaded or failed server). The second: the
+/// person has to fix something first, such as the sign-in. The last: earlier clients. Like
+/// the welcome example, each stands in for an empty draft.
+const FAILURE_HINTS: [&str; 3] = [
     "Send a message to try again",
+    "Once fixed, send a message",
     "Resend your message to try again",
 ];
 
 /// One of Claude Code's own placeholders for an empty editor: the welcome example or a
-/// retry hint. Claude Code sets a no-break space after its mark; older clients drew a
+/// failure hint. Claude Code sets a no-break space after its mark; older clients drew a
 /// plain one.
 ///
 /// Missing for lack of ink: the client draws its placeholder dim, and the grid does not
@@ -934,7 +936,7 @@ fn placeholder(prompt: &str) -> bool {
     else {
         return false;
     };
-    RETRY_HINTS.iter().any(|hint| eq_norm_words(text, hint))
+    FAILURE_HINTS.iter().any(|hint| eq_norm_words(text, hint))
         || strip_prefix_norm(text, "Try \"")
             .and_then(|example| strip_suffix_norm(example, "\""))
             .is_some_and(|example| {
@@ -1856,6 +1858,7 @@ mod tests {
             ("❯\u{a0}Try \"fix lint errors\"", 2),
             ("❯ Try \"how does main.rs work?\"", 2),
             ("❯\u{a0}Send a message to try again", 2),
+            ("❯\u{a0}Once fixed, send a message", 2),
             ("❯ Resend your message to try again", 2),
             (" ❯ Try \"fix lint errors\"", 3),
         ] {
@@ -1877,6 +1880,7 @@ mod tests {
             &["❯ Try \"a\" and \"b\""],
             &["❯ Try this"],
             &["❯ Send a message to try again tomorrow"],
+            &["❯ Once fixed, send a message to the group"],
             &["! ls -la"],
             &["# remember this"],
         ] {
