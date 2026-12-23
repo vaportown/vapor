@@ -2146,7 +2146,7 @@ fn two_writable_codex_roots_are_ambiguous_even_when_one_is_newer() {
     let primary = make("one", "user", 1);
     let second = make("two", "user", 2);
     let side = make("side", "tui_side_chat", 3);
-    let choose = |files| owned_conversation(files, ProviderKind::Codex, "/app");
+    let choose = owned_conversation;
     assert_eq!(
         choose(vec![primary.clone(), primary.clone(), side.clone()]),
         Some(primary.clone())

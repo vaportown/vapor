@@ -42,19 +42,13 @@ pub(super) enum Who {
     Harness(String),
 }
 
-/// Reads the words after `vapor harness login`. Nothing means that help was asked for.
-pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Option<Who>, String> {
+/// Reads the words after `vapor harness login`.
+pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Who, String> {
     let args: Vec<String> = args.collect();
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
-    {
-        return Ok(None);
-    }
     let [who] = args.as_slice() else {
         return Err(format!("Name one client or one harness ID. {USAGE}"));
     };
-    Ok(Some(match who.as_str() {
+    Ok(match who.as_str() {
         "claude" => Who::New(ProviderKind::Claude),
         "codex" => Who::New(ProviderKind::Codex),
         "antigravity" | "agy" => Who::New(ProviderKind::Antigravity),
@@ -62,7 +56,7 @@ pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Option<Who>, S
         "" => return Err(format!("Name one client or one harness ID. {USAGE}")),
         flag if flag.starts_with('-') => return Err(format!("unknown option `{flag}`. {USAGE}")),
         id => Who::Harness(id.to_owned()),
-    }))
+    })
 }
 
 /// Returns 0 once the client confirms sign-in, even if the login is on hold.
@@ -949,14 +943,12 @@ mod tests {
             ("antigravity", ProviderKind::Antigravity),
             ("agy", ProviderKind::Antigravity),
         ] {
-            assert_eq!(read(&[word]), Ok(Some(Who::New(client))));
+            assert_eq!(read(&[word]), Ok(Who::New(client)));
         }
         assert_eq!(
             read(&["claude:work"]),
-            Ok(Some(Who::Harness("claude:work".into())))
+            Ok(Who::Harness("claude:work".into()))
         );
-        assert_eq!(read(&["--help"]), Ok(None));
-        assert_eq!(read(&["claude", "-h"]), Ok(None));
         for wrong in [
             &[][..],
             &[""],
