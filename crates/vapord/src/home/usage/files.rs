@@ -45,7 +45,13 @@ pub(super) async fn look(state: &DaemonState) {
     let here = state.clone();
     let decided = blocking::run(move || {
         let (home, logins) = known(&here)?;
-        let mut decided = Vec::new();
+        // Writing it down once more takes away the name that sessions of 0.8.1 look for.
+        let earlier = logins.iter().filter(|login| login.has_earlier_sharing());
+        let earlier = earlier.filter_map(|login| match login.sharing() {
+            Sharing::With(from) => Some((login.id.clone(), Some(from.into()))),
+            _ => None,
+        });
+        let mut decided: Vec<Decided> = earlier.collect();
         for client in CLIENTS {
             mend(&logins, client);
             let open = open(&logins, client, &home);

@@ -113,8 +113,11 @@ impl AccountRecord {
             return Sharing::Undecided;
         };
         match saved["mode"].as_str() {
-            Some("shared") => saved["from"]
-                .as_str()
+            // Up to 0.8.1 the name was `from`. Sessions of these versions must not find it.
+            Some("shared") => saved
+                .get("from")
+                .or_else(|| saved.get("uses"))
+                .and_then(serde_json::Value::as_str)
                 .filter(|folder| !folder.is_empty())
                 .map_or(Sharing::Undecided, Sharing::With),
             Some("kept") => Sharing::Kept,
@@ -122,6 +125,12 @@ impl AccountRecord {
             // where it is does no harm, and one that crosses can.
             _ => Sharing::Separate,
         }
+    }
+
+    /// Whether a version up to 0.8.1 wrote down whose files this login uses.
+    pub fn has_earlier_sharing(&self) -> bool {
+        let saved = self.facets.get(SHARING);
+        saved.is_some_and(|saved| saved.get("from").is_some())
     }
 
     /// Changes only what this version knows, so that a later one finds the rest again.
@@ -142,7 +151,7 @@ impl AccountRecord {
         saved.insert("mode".into(), mode.into());
         saved.remove("from");
         if let Some(folder) = from {
-            saved.insert("from".into(), folder.into());
+            saved.insert("uses".into(), folder.into());
         }
         self.facets.insert(SHARING.into(), json!(saved));
     }
