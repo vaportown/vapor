@@ -180,6 +180,18 @@ pub struct Entry {
     pub key: Option<String>,
 }
 
+impl Entry {
+    /// Who wrote it, in the words of `vapor mission`: `person`, `manager`, or the name that a
+    /// worker has in the commands, such as `w2`.
+    pub fn by(&self, mission: &str) -> String {
+        let session = self.session.as_deref();
+        match session.and_then(|session| short_name(mission, session)) {
+            Some(name) if self.author == Author::Worker => name.into(),
+            _ => self.author.clone().into(),
+        }
+    }
+}
+
 /// One thing that the manager, the chat, or the person asks Vapor to do.
 ///
 /// `session` is a worker's short name, such as `w2`.

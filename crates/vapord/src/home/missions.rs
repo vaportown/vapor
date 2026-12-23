@@ -31,8 +31,9 @@ use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
 
 /// How much of a mission the screen gets. Its chat and `vapor mission show` have the rest.
-const LINES: usize = 6;
+const LINES: usize = 12;
 const WORDS: usize = 300;
+const BRIEF: usize = 2_000;
 const ARCHIVED: usize = 30;
 
 /// Runs `work` on the database, away from the async threads.
@@ -103,21 +104,26 @@ fn on_the_screen(
         by: by(entry, &mission.id, &title),
         text: match entry.kind {
             EntryKind::Brief => "Wrote the brief.".into(),
-            _ => start_of(&entry.text),
+            _ => start_of(&entry.text, WORDS),
         },
+    };
+    // Every change sends all missions, and there can be many archived ones.
+    let (brief, lines) = match mission.status {
+        Status::Archived => (WORDS, 3),
+        _ => (BRIEF, LINES),
     };
     let open = manager.workers.iter().filter(|w| w.holds_place());
     Mission {
         id: mission.id.clone(),
         title: mission.title.clone(),
-        brief: start_of(&mission.brief),
+        brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
         state: state_of(mission, &manager, sessions, needs),
         status: mission.status_line.clone(),
         next_check: mission.check_at,
         chat: mission.chat.clone(),
         workers: open.filter_map(|w| w.session.clone()).collect(),
-        log: listed.log.iter().rev().map(line).collect(),
+        log: listed.log.iter().rev().take(lines).map(line).collect(),
         updated: mission.updated,
     }
 }
@@ -135,8 +141,8 @@ fn state_of(
     shown(mission, manager, asked, state)
 }
 
-fn start_of(text: &str) -> String {
-    match text.char_indices().nth(WORDS) {
+fn start_of(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", text[..end].trim_end()),
         None => text.into(),
     }
@@ -153,17 +159,17 @@ const fn kind(kind: EntryKind) -> LogKind {
     }
 }
 
+/// Who wrote an entry, in the words of the screen.
 fn by(entry: &Entry, mission: &str, title: impl Fn(&str) -> String) -> String {
-    let session = entry.session.as_deref();
     match &entry.author {
-        Author::Person => "you".into(),
-        Author::Manager => "manager".into(),
+        Author::Person => "You".into(),
+        Author::Manager => "Manager".into(),
         Author::Vapor => "Vapor".into(),
-        Author::Chat => "chat".into(),
-        Author::Worker => session
-            .and_then(|session| wire::short_name(mission, session))
-            .unwrap_or("worker")
-            .into(),
+        Author::Chat => "Chat".into(),
+        Author::Worker => match entry.by(mission).trim_start_matches('w').parse::<u64>() {
+            Ok(number) => format!("Worker {number}"),
+            Err(_) => "Worker".into(),
+        },
         Author::Mission(id) => title(id),
     }
 }
@@ -373,8 +379,8 @@ fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     if !log.is_empty() {
         prompt.push_str("The newest entries of the log:\n\n");
         for entry in log {
-            let who = by(entry, &mission.id, |_| "another mission".into());
-            prompt.push_str(&format!("- {who}: {}\n", start_of(&entry.text)));
+            let (who, text) = (entry.by(&mission.id), start_of(&entry.text, WORDS));
+            prompt.push_str(&format!("- {who}: {text}\n"));
         }
         prompt.push('\n');
     }

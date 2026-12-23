@@ -14,9 +14,7 @@ use vapor_core::usage_outlook::when;
 use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, Secs, SessionState};
-use vapor_proto::missions::{
-    Author, Edit, Entry, EntryKind, ROUTE, Reply, Request, Schedule, Shown, short_name,
-};
+use vapor_proto::missions::{Edit, Entry, EntryKind, ROUTE, Reply, Request, Schedule, Shown};
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
 
 const HELP: &str = "\
@@ -474,14 +472,7 @@ fn span(secs: u64) -> String {
 }
 
 fn entry(entry: &Entry, mission: &str, now: Secs) -> String {
-    let session = entry.session.as_deref();
-    let by = match &entry.author {
-        Author::Worker => session
-            .and_then(|s| short_name(mission, s))
-            .unwrap_or("worker")
-            .into(),
-        author => String::from(author.clone()),
-    };
+    let by = entry.by(mission);
     let kind = match entry.kind {
         EntryKind::Note | EntryKind::Message => "",
         EntryKind::Brief => " wrote the brief",
@@ -498,15 +489,6 @@ fn entry(entry: &Entry, mission: &str, now: Secs) -> String {
     }
     let text = entry.text.lines().map(|line| format!("\n     {line}"));
     format!("{head}{}", text.collect::<String>())
-}
-
-/// Whether this names a pass of a mission from before 0.8. A pane can still ask for one.
-pub(crate) fn is_run_id(id: &str) -> bool {
-    id.strip_prefix("mission-").is_some_and(|v| {
-        v.len() == 32
-            && v.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
 }
 
 // ---- For the old screen. This goes with it. ----
