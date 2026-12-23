@@ -426,41 +426,67 @@ fn every_recorded_request_still_waits_when_its_top_is_off_the_screen() {
     }
 }
 
+/// Recordings of a request that is too long for 80x24, in a pane that is resized while it
+/// waits: Claude Code 2.1.357, Codex 0.179.0, and Antigravity 1.6.3. After a new size, Codex
+/// and Antigravity erase the screen. Claude Code erases row by row.
+#[test]
+fn every_client_shows_the_whole_request_in_a_pane_that_grew() {
+    let recordings: [(ProviderKind, &[u8], [usize; 4], &str, &str); 3] = [
+        (
+            ClaudeCode,
+            include_bytes!("fixtures/claude-tall-request-80x24.raw"),
+            [4_625, 9_127, 14_606, 16_502],
+            "python3 - <<'EOF'\n",
+            "\nEOF",
+        ),
+        (
+            Codex,
+            include_bytes!("fixtures/codex-tall-request-80x24.raw"),
+            [17_272, 20_495, 24_660, 26_745],
+            "python3 - <<'EOF'\n",
+            "\nEOF",
+        ),
+        (
+            Antigravity,
+            include_bytes!("fixtures/antigravity-tall-request-80x24.raw"),
+            [8_071, 12_673, 18_559, 21_777],
+            "wc -w menu/part-1.txt",
+            "menu/part-35.txt > made-up.txt",
+        ),
+    ];
+    for (provider, recording, ends, first, last) in recordings {
+        let read = |screen: &VtScreen| read_approval_request(provider, screen);
+        let mut screen = VtScreen::new(24, 80, 0);
+        let mut drawn = ends[0];
+        screen.feed(&recording[..drawn]);
+        let small = read(&screen).unwrap_or_else(|| panic!("{provider:?} waits"));
+        assert!(small.part.is_some() && small.once_choice().is_none());
+        for ((cols, rows), until) in [(80, 60), (120, 60), (80, 24)].into_iter().zip(&ends[1..]) {
+            let at = format!("{provider:?} at {cols}x{rows}");
+            screen.resize(rows, cols);
+            assert_eq!(read(&screen), None, "{at} has drawn nothing");
+            screen.feed(&recording[drawn..*until]);
+            drawn = *until;
+            let seen = read(&screen).unwrap_or_else(|| panic!("{at} waits"));
+            if rows == 24 {
+                assert_eq!(seen, small, "{at}");
+                continue;
+            }
+            assert!(seen.once_choice().is_some(), "{at}: {seen:?}");
+            assert!(seen.part.is_none() && small.could_be(&seen), "{at}");
+            let text = seen.shown.expect("the whole text").text;
+            assert!(
+                text.starts_with(first) && text.ends_with(last),
+                "{at}: {text}"
+            );
+        }
+        assert_eq!(drawn, recording.len());
+    }
+}
+
 /// Claude Code 2.1.357 in auto mode, when it can't check actions: "No" comes first, and the
 /// choices have no numbers. The names in the recording are made up.
 // [queue.unsure]
-/// A recording of Claude Code 2.1.357 in a pane whose size changes under the request. The
-/// client draws on the alternate screen, and after a change it erases row by row.
-#[test]
-fn claude_code_shows_the_whole_request_in_a_pane_that_grew() {
-    let recording = include_bytes!("fixtures/claude-tall-request-80x24.raw");
-    let read = |screen: &VtScreen| read_approval_request(ClaudeCode, screen);
-    let mut screen = VtScreen::new(24, 80, 0);
-    let mut drawn = 4625;
-    screen.feed(&recording[..drawn]);
-    let end = read(&screen).expect("the end of the request");
-    assert!(end.part.is_some() && end.once_choice().is_none());
-    for (cols, rows, until) in [(80, 60, 9127), (120, 60, 14606), (80, 24, 16502)] {
-        screen.resize(rows, cols);
-        assert_eq!(
-            read(&screen),
-            None,
-            "the client has drawn nothing for {cols}x{rows}"
-        );
-        screen.feed(&recording[drawn..until]);
-        drawn = until;
-        let seen = read(&screen).expect("the request");
-        if rows == 24 {
-            assert_eq!(seen, end);
-        } else {
-            assert!(seen.once_choice().is_some(), "{cols}x{rows}: {seen:?}");
-            assert!(seen.part.is_none() && end.could_be(&seen));
-            assert!(seen.shown.unwrap().text.starts_with("python3 - <<'EOF'"));
-        }
-    }
-    assert_eq!(drawn, recording.len());
-}
-
 #[test]
 fn a_permission_menu_with_no_first_waits_for_the_person() {
     let bytes = include_bytes!("fixtures/limits/claude-menu-no-first.raw");
