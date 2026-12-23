@@ -331,8 +331,8 @@ impl VaporStore {
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.conn.with_tx(|db| {
-            db.exec_batch(&crate::schema::optional()?.calls)?;
-            db.exec_batch(&crate::schema::optional()?.summaries)?;
+            db.exec_batch(include_str!("../digest_calls.sql"))?;
+            db.exec_batch(include_str!("../automatic_summaries.sql"))?;
             // Retrying a save after a lost response must preserve the original
             // opt-in time, pending sessions and any matching in-flight work.
             let existing = policy(db, host, now)?;
@@ -350,7 +350,6 @@ impl VaporStore {
                 return Ok(existing);
             }
             db.execute_cached("DELETE FROM automatic_summary_queue WHERE host=?1", &[host.into()])?;
-            db.execute_cached("DELETE FROM _vapor_mission_summaries WHERE host=?1", &[host.into()])?;
             db.execute_cached(
                 "INSERT INTO automatic_summaries(host,epoch,since,source,daily,per_turn,cursor)
                 VALUES(?1,1,?2,?3,?4,?5,(SELECT COALESCE(MAX(seq),0) FROM events))
@@ -386,7 +385,7 @@ impl VaporStore {
         };
         inner.conn.with_tx(|db| {
             if !has_options(db)? {
-                db.exec_batch(&crate::schema::optional()?.summaries)?;
+                db.exec_batch(include_str!("../automatic_summaries.sql"))?;
             }
             // A legacy grant can finish its first call after an upgrade.
             // Derive its defaults from the database. A worker may only change

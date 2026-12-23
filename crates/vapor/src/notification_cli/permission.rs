@@ -11,11 +11,10 @@ use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_events::Timestamp;
 use vapor_notify::{
-    Answer, AnswerKind, AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request,
-    RequestAction, Resolution, State, Urgency,
+    Answer, AnswerKind, AnswerPath, Content, DECISIONS_FEATURE, How, Kind, Need, Origin, Reason,
+    Refs, Request, RequestAction, Resolution, State, Urgency,
 };
 use vapor_proto::panel::{Panel, Subject};
-use vapor_store::notifications::paired::wire::DECISIONS_FEATURE;
 
 const USAGE: &str =
     "Use `vapor ask --permission \"Describe one action and its target\" [--wait 1..300]`.";

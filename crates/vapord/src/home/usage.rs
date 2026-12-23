@@ -56,7 +56,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             ..last
         };
     };
-    let (outlook, logins) = rows::read(&accounts, mission_is_active(state), now);
+    let (outlook, logins) = rows::read(&accounts, crate::missions::any_active(state), now);
     let usage = Usage {
         outlook: steady(shown.take().map(|last| last.outlook), outlook, now),
         logins,
@@ -96,16 +96,11 @@ pub(crate) fn reserve<'a>(
     accounts: impl Iterator<Item = &'a AccountRecord>,
     now: u64,
 ) -> Option<Vec<AccountId>> {
-    if !mission_is_active(state) {
+    if !crate::missions::any_active(state) {
         return None;
     }
     let here = accounts.filter(|row| crate::trail::local_enrollment(row, state.host_id()));
     Some(reserve_holders(here, now))
-}
-
-// The lane that rebuilds missions answers this.
-fn mission_is_active(_state: &DaemonState) -> bool {
-    false
 }
 
 /// Where a manager's turn may run now.
@@ -263,6 +258,43 @@ mod tests {
         assert_eq!(room(&[held], &[]), empty(Some(NOW + 500)));
     }
 
+    /// Whether a session that asks for a login of Claude Code gets one, of any client.
+    async fn gets_a_login(state: &DaemonState) -> bool {
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("one".into()),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let lease = state.acquire_lease(request).await.unwrap();
+        if let Some(lease) = &lease {
+            state.release_lease(lease.token).await.unwrap();
+        }
+        lease.is_some()
+    }
+
+    #[tokio::test]
+    async fn a_session_leaves_the_last_tenth_to_managers_while_a_mission_goes_on() {
+        let dir = crate::TempDir::new("vapord-reserve");
+        let path = Some(dir.join("pool.json"));
+        let state = DaemonState::load_or_new(Default::default(), path, None).unwrap();
+        let now = DaemonState::now_secs();
+        let mut tenth = login("tenth", 1_000, 0);
+        let usage = tenth.usage.as_mut().unwrap();
+        usage.observed_at_secs = now;
+        usage.weekly.as_mut().unwrap().resets_at_secs = Some(now + 90_000);
+        state.upsert_account(tenth).await.unwrap();
+        for active in [false, true, false] {
+            state.mission_memory().note(active, 0);
+            assert_eq!(gets_a_login(&state).await, !active);
+        }
+    }
+
     #[tokio::test]
     async fn a_session_stays_with_its_client_when_the_person_says_so() {
         let dir = crate::TempDir::new("vapord-same-client");
@@ -272,24 +304,7 @@ mod tests {
             DaemonState::load_or_new(Default::default(), path, None).unwrap()
         };
         // No Claude login has room, and one of Codex has.
-        let moves = async |state: &DaemonState| {
-            let request = AcquireLeaseRequest {
-                session_id: SessionId("one".into()),
-                host_id: state.host_id().clone(),
-                provider: ProviderKind::Claude,
-                tier: ModelTier::Standard,
-                exclude_accounts: Vec::new(),
-                allow_model_fallback: true,
-                allow_cross_provider: true,
-                has_queued_images: false,
-                ttl_secs: 60,
-            };
-            let lease = state.acquire_lease(request).await.unwrap();
-            if let Some(lease) = &lease {
-                state.release_lease(lease.token).await.unwrap();
-            }
-            lease.is_some()
-        };
+        let moves = gets_a_login;
         let state = start();
         let mut codex = login("codex", 5_000, 90_000);
         codex.usage = None;

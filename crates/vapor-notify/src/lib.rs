@@ -22,6 +22,8 @@ pub use record::{
 
 /// The feature a daemon that serves notification records lists at `GET /v2/meta`.
 pub const NOTIFICATIONS_FEATURE: &str = "notifications";
+/// The feature a daemon lists that keeps the answer to a request for one permission.
+pub const DECISIONS_FEATURE: &str = "paired-session-decisions-v1";
 /// A local person can submit a mailbox answer bound to the displayed host and version.
 pub const LOCAL_ANSWER_FEATURE: &str = "local-notification-answer-v1";
 

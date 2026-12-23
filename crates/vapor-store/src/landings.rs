@@ -6,7 +6,7 @@
 //! A landing is one pull request `vapord` watches until it merges: the row keeps
 //! the reducer's state as JSON and when to read the forge next. The inbox holds
 //! the one-line messages a session's wrapper claims, types at an empty prompt, and
-//! settles. Both are host-local: neither feeds the replication outbox.
+//! settles.
 
 use std::sync::{
     Arc,
@@ -782,7 +782,6 @@ impl VaporStore {
                     return Ok(Queued::NoSession);
                 }
             }
-            super::selection_effects::prune_listings(conn, now)?;
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
             conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
             conn.execute("DELETE FROM session_inbox_meta WHERE created < ?1", &cutoff)?;
@@ -1127,15 +1126,8 @@ impl VaporStore {
             .conn
             .query(
                 &format!(
-                    "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM (
-                       SELECT {INBOX_COLUMNS},rowid AS tie FROM session_inbox WHERE session=?1
-                       UNION ALL
-                       SELECT 'selection/'||request,task,'','','selection',
-                         CASE phase WHEN 'queued' THEN 'queued' WHEN 'delivered' THEN 'delivered'
-                           WHEN 'refused' THEN 'failed' ELSE 'claimed' END,
-                         listed_at,started,settled,phase,0
-                       FROM _vapor_selection_effects WHERE task=?1 AND listed_at IS NOT NULL
-                     ) AS i ORDER BY created,tie,id"
+                    "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i
+                     WHERE session=?1 ORDER BY created,rowid"
                 ),
                 &[session.into()],
             )?

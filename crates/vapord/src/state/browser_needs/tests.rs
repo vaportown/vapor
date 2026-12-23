@@ -60,7 +60,7 @@ async fn neither_a_stored_facet_nor_an_emitted_event_can_claim_a_shared_tab() {
     state.hold_tasks().upsert(forged.clone());
     assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
     let mut event = PoolEvent::TaskUpdated(forged);
-    state.populate_event_facets(&mut event).await;
+    state.present_event(&mut event);
     let PoolEvent::TaskUpdated(row) = event else {
         panic!()
     };
@@ -128,7 +128,7 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     observe(&state, &mut poll, std::slice::from_ref(&request), 10);
 
     let mut event = rx.try_recv().unwrap();
-    state.populate_event_facets(&mut event).await;
+    state.present_event(&mut event);
     let PoolEvent::TaskUpdated(visible) = event else {
         panic!()
     };

@@ -334,6 +334,8 @@ fn a_daemon_brings_the_old_missions_over_when_it_opens_the_database() {
     let path = dir.path().join("vapor.db");
     drop(VaporStore::open(&path, "host").unwrap());
     let db = vapor_store::sqlite_ffi::SqliteConn::open_file(&path).unwrap();
+    db.exec_batch(include_str!("../../../vapor-store/src/old_tables.sql"))
+        .unwrap();
     let next = DaemonState::now_secs() + 3_600;
     for (id, title, at_work) in [
         ("news", "The news", None),
