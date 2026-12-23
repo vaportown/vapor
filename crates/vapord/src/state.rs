@@ -471,6 +471,8 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    trouble: crate::probe::Trouble,
+    usage_payers: crate::probe::Payers,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
     local_leases: LocalLeases,
@@ -555,6 +557,8 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            trouble: crate::probe::Trouble::default(),
+            usage_payers: crate::probe::Payers::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
@@ -965,10 +969,12 @@ impl DaemonState {
     ) -> io::Result<Self> {
         let mut ledger = PoolLedger::new();
         let local_leases = LocalLeases::default();
+        let usage_payers = crate::probe::Payers::default();
         if let Some(ref path) = state_path {
             match load_snapshot(path) {
                 Ok(snapshot) => {
                     local_leases.restore(&snapshot, &host_id);
+                    usage_payers.restore(&snapshot);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
                         let watermark = raw.parse::<u64>().map_err(|_| {
                             io::Error::new(
@@ -1017,6 +1023,7 @@ impl DaemonState {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::new(RuntimeNotes {
                     local_leases,
+                    usage_payers,
                     ..RuntimeNotes::default()
                 }),
                 ledger: Arc::new(RwLock::new(ledger)),
@@ -5335,9 +5342,10 @@ impl DaemonState {
             crate::probe::ProbeScope {
                 collect_identity: true,
                 rotation,
+                payers: Some(&self.inner.runtime.usage_payers),
             },
         );
-        let (updated, logins) = if rotation.is_some() {
+        let pass = if rotation.is_some() {
             meters.await
         } else {
             tokio::join!(
@@ -5347,6 +5355,8 @@ impl DaemonState {
             )
             .0
         };
+        self.inner.runtime.trouble.note(pass.trouble, rotation);
+        let (updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
@@ -5363,6 +5373,7 @@ impl DaemonState {
                     native,
                     login,
                     summary_windows,
+                    payer,
                 } in updated
                 {
                     // Only a reading from the provider's own client is fresh at `now`.
@@ -5473,6 +5484,7 @@ impl DaemonState {
                             ));
                         }
                         updated = ledger.update_account_usage(&account.id, usage);
+                        self.inner.runtime.usage_payers.note(&account.id, payer);
                     } else if clear {
                         updated = ledger.clear_account_usage(&account.id);
                     }
@@ -6143,7 +6155,7 @@ impl DaemonState {
             .cloned()
             .collect();
         let targets = BTreeSet::from([account.id.clone()]);
-        let (readings, _) = crate::probe::probe_observations(
+        let pass = crate::probe::probe_observations(
             &accounts,
             &self.effective_home_dir(),
             Self::now_secs(),
@@ -6153,10 +6165,11 @@ impl DaemonState {
             crate::probe::ProbeScope {
                 collect_identity: true,
                 rotation: Some(&targets),
+                payers: None,
             },
         )
         .await;
-        readings
+        pass.observations
             .into_iter()
             .find(|reading| reading.native && reading.identity.is_some())?
             .account
@@ -7020,6 +7033,7 @@ impl DaemonState {
             let ledger = self.inner.ledger.read().await;
             let mut snapshot = ledger.snapshot(Self::now_secs());
             self.local_leases().save(&mut snapshot, self.host_id())?;
+            self.inner.runtime.usage_payers.save(&mut snapshot);
             snapshot
         };
         crate::blocking::run(move || save_snapshot_atomic(&path, &snapshot))

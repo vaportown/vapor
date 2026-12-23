@@ -8,21 +8,25 @@
 //! JSON payload, parses 5-hour and 7-day quota windows using pure-integer
 //! Gregorian UTC date math (zero `chrono` dependency), and passively inspects
 //! `<config_dir>/.claude.json` for the 5-hour limit reset offer flag.
+//!
+//! [`written`] has what the client wrote down by itself. Ask that first.
 
 use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_proto::{
     AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
 };
+
+mod written;
+pub use written::{Written, written};
 
 /// Isolation and safety flags for the zero-turn Claude `/usage` probe.
 pub const CLAUDE_USAGE_FLAGS: [&str; 15] = [
@@ -54,10 +58,7 @@ pub const CLAUDE_USAGE_ARGS: [&str; 7] = [
     "/usage",
 ];
 
-/// Maximum size of `<config_dir>/.claude.json` read by [`limit_reset_offered`] (2 MiB).
-const MAX_CLAUDE_JSON_BYTES: usize = 2 * 1024 * 1024;
-
-/// Maximum stdout/stderr bytes captured per stream from the `claude` subprocess (2 MiB).
+/// Maximum stdout bytes captured from the `claude` subprocess (2 MiB).
 const MAX_SUBPROCESS_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Tolerance added to a quota window span when validating parsed reset timestamps (1 hour).
@@ -80,7 +81,8 @@ static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 pub struct ClaudeUsageReport {
     pub snapshot: UsageSnapshot,
     pub fable_weekly: Option<QuotaWindow>,
-    pub five_hour_limit_reset_offered: bool,
+    /// `None` when the client's settings can't say.
+    pub five_hour_limit_reset_offered: Option<bool>,
     /// One complete, unambiguous native reading. A cached or partial snapshot
     /// can be displayed but cannot authorize a new summary before calibration.
     #[serde(skip)]
@@ -243,6 +245,9 @@ pub fn model_capped(
 ///
 /// Handles both a single JSON object and a JSON array of event objects.
 /// Enforces zero-turn / zero-cost safety invariants before accepting any output.
+///
+/// An error goes into the log, so it never repeats what the client printed. That can name the
+/// person.
 pub fn parse_claude_usage_json(
     raw: &str,
     observed_at_secs: u64,
@@ -295,7 +300,8 @@ pub fn parse_claude_usage_json(
     }
 
     let Some(windows) = parsed_windows else {
-        return Err("no Claude usage windows found in /usage text body".to_string());
+        // Without a connection the client prints what went wrong instead.
+        return Err("Claude Code showed no limits".to_string());
     };
 
     // `/usage` alone cannot confirm whether Anthropic is offering a free weekly reset
@@ -317,7 +323,7 @@ pub fn parse_claude_usage_json(
             groups: windows.groups,
             earned_reset_available: false,
         },
-        five_hour_limit_reset_offered: false,
+        five_hour_limit_reset_offered: None,
     })
 }
 
@@ -340,49 +346,28 @@ pub fn holiday_reset_season(now_secs: u64) -> bool {
     (month == 12 && day >= 15) || (month == 1 && day <= 7)
 }
 
-/// Passively reads `<config_dir>/.claude.json` (bounded to <= 2 MiB) and returns
-/// `true` iff `cachedGrowthBookFeatures.tengu_cedar_ember.enabled == true`.
-pub fn limit_reset_offered(config_dir: &Path) -> bool {
-    let path = config_dir.join(".claude.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
+/// Whether the client's settings in `config_dir` say that a reset of the five-hour limit is
+/// on offer. `None` when there are settings that Vapor can't read.
+pub fn limit_reset_offered(config_dir: &Path) -> Option<bool> {
+    let file = config_dir.join(".claude.json");
+    if let Ok(false) = file.try_exists() {
+        return Some(false);
     }
-    if meta.len() > MAX_CLAUDE_JSON_BYTES as u64 {
-        return false;
-    }
+    let settings: Value = written::read_json(&file)?;
+    Some(reset_offered(&settings["cachedGrowthBookFeatures"]))
+}
 
-    let Ok(file) = File::open(&path) else {
-        return false;
-    };
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CLAUDE_JSON_BYTES));
-    if file
-        .take((MAX_CLAUDE_JSON_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return false;
-    }
-    if buf.len() > MAX_CLAUDE_JSON_BYTES {
-        return false;
-    }
-
-    let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
-        return false;
-    };
-
-    val.get("cachedGrowthBookFeatures")
-        .and_then(|v| v.get("tengu_cedar_ember"))
-        .and_then(|v| v.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true)
+fn reset_offered(features: &Value) -> bool {
+    features["tengu_cedar_ember"]["enabled"] == true
 }
 
 /// Runs `claude_bin` synchronously in a private `0700` temporary working directory
 /// with [`CLAUDE_USAGE_FLAGS`], [`CLAUDE_USAGE_ARGS`], `TZ=UTC`, and optional
 /// `CLAUDE_CONFIG_DIR`, enforcing `timeout` cleanly and cleaning up on exit.
+///
+/// `/usage` also searches the last week of conversations to say what used the limits. In a
+/// busy login that is several gigabytes and takes minutes, so where the system can, the
+/// client starts without its conversations.
 pub fn probe_claude_usage_sync(
     claude_bin: &str,
     config_dir: Option<&Path>,
@@ -391,88 +376,40 @@ pub fn probe_claude_usage_sync(
 ) -> Result<ClaudeUsageReport, String> {
     let temp_dir = PrivateTempDir::create()?;
 
-    let mut cmd = Command::new(claude_bin);
+    let folder = config_dir
+        .map(Path::to_owned)
+        .or_else(crate::claude_auth::inherited_profile)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")));
+    let mut cmd = match folder {
+        Some(folder) => vapor_os::process::without_folder(claude_bin, &folder.join("projects")),
+        None => Command::new(claude_bin),
+    };
     cmd.current_dir(temp_dir.path())
         .args(CLAUDE_USAGE_FLAGS)
         .args(CLAUDE_USAGE_ARGS)
-        .env("TZ", "UTC")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .env("TZ", "UTC");
 
     if let Some(dir) = config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{claude_bin}`: {e}"))?;
-
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture child stdout".to_string())?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture child stderr".to_string())?;
-
-    let stdout_handle =
-        thread::spawn(move || read_bounded(stdout_pipe, MAX_SUBPROCESS_STREAM_BYTES));
-    let stderr_handle =
-        thread::spawn(move || read_bounded(stderr_pipe, MAX_SUBPROCESS_STREAM_BYTES));
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(format!(
-                        "claude /usage probe timed out after {}ms",
-                        timeout.as_millis()
-                    ));
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(remaining.min(Duration::from_millis(10)));
+    let (status, stdout) = crate::native_output::read(cmd, timeout, MAX_SUBPROCESS_STREAM_BYTES)
+        .map_err(|e| match e.kind() {
+            ErrorKind::TimedOut => {
+                format!("Claude Code took more than {} seconds", timeout.as_secs())
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(format!("failed while waiting for `{claude_bin}`: {e}"));
-            }
-        }
-    };
-
-    let stdout_bytes = stdout_handle
-        .join()
-        .map_err(|_| "stdout reader thread panicked".to_string())??;
-    let stderr_bytes = stderr_handle
-        .join()
-        .map_err(|_| "stderr reader thread panicked".to_string())??;
+            _ => format!("Claude Code gave no usable answer: {e}"),
+        })?;
 
     if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        let snippet = stderr_text.trim();
-        return Err(if snippet.is_empty() {
-            format!("claude /usage probe failed with status {status}")
-        } else {
-            format!("claude /usage probe failed with status {status}: {snippet}")
-        });
+        return Err(format!("Claude Code stopped with {status}"));
     }
 
-    let stdout_str = String::from_utf8(stdout_bytes)
+    let stdout = String::from_utf8(stdout)
         .map_err(|e| format!("claude /usage stdout was not valid UTF-8: {e}"))?;
 
-    let mut report = parse_claude_usage_json(&stdout_str, observed_at_secs)?;
-    report.five_hour_limit_reset_offered = config_dir.is_some_and(limit_reset_offered);
+    let mut report = parse_claude_usage_json(&stdout, observed_at_secs)?;
+    report.five_hour_limit_reset_offered = config_dir.and_then(limit_reset_offered);
     Ok(report)
 }
 
@@ -578,9 +515,7 @@ fn verify_zero_cost_invariants(obj: &serde_json::Map<String, Value>) -> Result<(
             _ => false,
         };
         if !ok {
-            return Err(format!(
-                "zero-turn invariant violated: num_turns={num_turns}"
-            ));
+            return Err("zero-turn invariant violated: num_turns".to_string());
         }
     }
 
@@ -588,16 +523,14 @@ fn verify_zero_cost_invariants(obj: &serde_json::Map<String, Value>) -> Result<(
         if let Some(cost) = obj.get(cost_key)
             && !is_zero_or_null_nonneg_number(cost)
         {
-            return Err(format!("zero-cost invariant violated: {cost_key}={cost}"));
+            return Err(format!("zero-cost invariant violated: {cost_key}"));
         }
     }
 
     if let Some(api_ms) = obj.get("duration_api_ms")
         && !is_zero_or_null_nonneg_number(api_ms)
     {
-        return Err(format!(
-            "zero-API invariant violated: duration_api_ms={api_ms}"
-        ));
+        return Err("zero-API invariant violated: duration_api_ms".to_string());
     }
 
     for model_key in ["modelUsage", "model_usage"] {
@@ -633,7 +566,7 @@ fn verify_zero_cost_invariants(obj: &serde_json::Map<String, Value>) -> Result<(
         if let Some(val) = obj.get(token_key)
             && !is_zero_or_null_nonneg_number(val)
         {
-            return Err(format!("zero-token invariant violated: {token_key}={val}"));
+            return Err(format!("zero-token invariant violated: {token_key}"));
         }
     }
 
@@ -644,16 +577,14 @@ fn verify_zero_token_usage(usage: &Value) -> Result<(), String> {
     match usage {
         Value::Null => Ok(()),
         Value::Object(map) => {
-            for (key, val) in map {
+            for val in map.values() {
                 if val.is_number() && !is_zero_or_null_nonneg_number(val) {
-                    return Err(format!("zero-token invariant violated: usage.{key}={val}"));
+                    return Err("zero-token invariant violated: usage".to_string());
                 }
                 if let Value::Object(nested) = val {
-                    for (sub_key, sub_val) in nested {
+                    for sub_val in nested.values() {
                         if sub_val.is_number() && !is_zero_or_null_nonneg_number(sub_val) {
-                            return Err(format!(
-                                "zero-token invariant violated: usage.{key}.{sub_key}={sub_val}"
-                            ));
+                            return Err("zero-token invariant violated: usage".to_string());
                         }
                     }
                 }
@@ -2207,9 +2138,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reading_leaves_out_what_the_client_printed() {
+        let name = "you@example.com";
+        for printed in [
+            json!({"type": "result", "result": format!("No usage data for {name}")}),
+            json!({"num_turns": name}),
+            json!({"num_turns": 0, "total_cost_usd": name}),
+            json!({"num_turns": 0, "duration_api_ms": name}),
+            json!({"num_turns": 0, "total_tokens": name}),
+            json!({"num_turns": 0, "usage": {name: 1}}),
+            json!({"num_turns": 0, "usage": {"cache": {name: 1}}}),
+            json!(name),
+            json!([name]),
+        ] {
+            let why = parse_claude_usage_json(&printed.to_string(), 1_800_000_000).unwrap_err();
+            assert!(!why.contains(name), "{why}");
+        }
+        assert!(
+            !parse_claude_usage_json(name, 1_800_000_000)
+                .unwrap_err()
+                .contains(name)
+        );
+    }
+
+    #[test]
     fn limit_reset_offered_reads_growthbook_flag_safely() {
         let dir = PrivateTempDir::create().expect("temp dir");
-        assert!(!limit_reset_offered(dir.path()));
+        assert_eq!(limit_reset_offered(dir.path()), Some(false));
 
         let claude_json = dir.path().join(".claude.json");
         fs::write(
@@ -2217,14 +2172,14 @@ mod tests {
             r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":false}}}"#,
         )
         .expect("write false");
-        assert!(!limit_reset_offered(dir.path()));
+        assert_eq!(limit_reset_offered(dir.path()), Some(false));
 
         fs::write(
             &claude_json,
             r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":true}}}"#,
         )
         .expect("write true");
-        assert!(limit_reset_offered(dir.path()));
+        assert_eq!(limit_reset_offered(dir.path()), Some(true));
     }
 
     #[cfg(unix)]
@@ -2232,7 +2187,7 @@ mod tests {
     fn probe_claude_usage_sync_invokes_mock_binary_with_strict_flags_and_env() {
         let fixture_dir = PrivateTempDir::create().expect("fixture dir");
         let config_dir = fixture_dir.path().join("cfg");
-        fs::create_dir(&config_dir).expect("create config dir");
+        fs::create_dir_all(config_dir.join("projects")).expect("create config dir");
         fs::write(
             config_dir.join(".claude.json"),
             r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":true}}}"#,
@@ -2253,6 +2208,11 @@ fi
 if [ "$#" -ne 22 ]; then
   echo "unexpected argc=$#" >&2
   exit 13
+fi
+# Searching the conversations is what makes the client slow.
+if [ "$(uname)" = "Darwin" ] && ls "$CLAUDE_CONFIG_DIR/projects" >/dev/null 2>&1; then
+  echo "found the conversations" >&2
+  exit 14
 fi
 # Verify key safety flags are present in order.
 [ "$1" = "--setting-sources" ]
@@ -2291,7 +2251,7 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
         )
         .expect("probe should succeed");
 
-        assert!(report.five_hour_limit_reset_offered);
+        assert_eq!(report.five_hour_limit_reset_offered, Some(true));
         assert!(!report.snapshot.earned_reset_available);
         assert!(is_weekly_reset_candidate(&report.snapshot, obs));
         assert_eq!(
@@ -2308,6 +2268,49 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
             report.snapshot.groups[0].weekly.as_ref().unwrap().used,
             BasisPoints(3_000)
         );
+    }
+
+    /// Every login waits for the pass, so a client that leaves a helper behind with its output
+    /// open mustn't hold it.
+    #[test]
+    fn a_probe_ends_although_a_helper_keeps_the_output_open() {
+        let dir = test_dir();
+        let client = dir.join("claude");
+        vapor_test_support::write_executable(
+            &client,
+            r#"#!/bin/sh
+cd "$CLAUDE_CONFIG_DIR" || exit 2
+(
+    tries=0
+    while [ ! -f returned ] && [ "$tries" -lt 500 ]; do
+        tries=$((tries + 1))
+        sleep 0.01
+    done
+    if [ -f returned ]; then echo after; else echo before; fi > ended
+) &
+"#,
+            0o755,
+        );
+        let why = probe_claude_usage_sync(
+            client.to_str().unwrap(),
+            Some(&dir),
+            1_800_000_000,
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        fs::write(dir.join("returned"), "").unwrap();
+        let started = std::time::Instant::now();
+        let helper = loop {
+            if let Ok(ended) = fs::read_to_string(dir.join("ended"))
+                && !ended.is_empty()
+            {
+                break ended;
+            }
+            assert!(started.elapsed().as_secs() < 10, "the helper didn't run");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(helper, "after\n");
+        assert_eq!(why, "Claude Code took more than 0 seconds");
     }
 
     proptest! {
