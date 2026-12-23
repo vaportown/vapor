@@ -12,7 +12,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The last row spells out what the highlighted row shortens, such as a model's release or a login's name, and says what Enter does there. `[screen.foot]`
 - Where the sessions have room to spare, their last row counts those closed in the last seven days and leads to them. It goes away when the count reaches zero. `[screen.way-back]`
 - Letters and pasted text go to the text cursor, which starts in the prompt. On a row or in an empty prompt, `?` shows every key on one page. On a row, `/` searches the sessions. `[screen.letters]`
-- A click or a tap can do everything that a key can do on a row. Pointing at a row only shades it and changes the preview. `[screen.tap]`
+- A click or a tap can do everything that a key can do on a row. It counts for the row that stood there when you made it, wherever that row is by then, and does nothing if the row is gone. Pointing at a row only shades it and changes the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
 - The prompt, the choice above it, and the answers fit at 40, 60, and 80 columns. From 92 columns on, a preview stands beside them, and from 219 on, the sessions stand beside that, in as many columns as fit. `[screen.widths]`
 - An unchanged screen writes nothing but the moving signs of what works, and Vapor reads what a session does only while its row is in view. At the 95th percentile, CI allows 20 ms for the first frame and 8 ms for a key press. `[screen.fast]`
@@ -34,7 +34,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A known name after `@` selects a client, model, effort, or folder, and a file stays in the prompt as its path. With `@mission`, your text becomes the brief of a new mission. A command after `/` at the start does what its key does. Any other word is sent as you typed it. `[prompt.names]`
 - On a Mac with macOS 26 or later, F2 writes what you say into the prompt or into an answer. A recognizer on the Mac does the work, and Vapor neither stores nor sends the sound. Enter starts nothing from words that the recognizer never confirmed. `[prompt.voice]`
 - A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
-- Until you save a default, a new session runs the strongest model of your first client. That is Opus on Claude Code, else Astra on Codex, else Neon on Antigravity. Model quality starts at Best, which means the highest effort, and Balanced means medium. Ultra stays off, and Fable comes last, until you choose them. `[prompt.default]`
+- Until you save a default, a new session runs the strongest model of your first client. That is Opus on Claude Code, else Astra on Codex, else Neon on Antigravity. Model quality starts at Best, which means the highest effort, and Balanced means medium. Ultra stays off, and Fable comes last, until you choose them. When the default has no room, the prompt shows an equal model that has some and says why, unless you turned off switching logins. Enter starts that one. `[prompt.default]`
 
 ## Needs you
 
