@@ -35,6 +35,7 @@ const LOOK: Secs = 7 * 24 * 3_600;
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
+    pub(crate) settings_writer: tokio::sync::Mutex<()>,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
@@ -158,7 +159,7 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 /// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
-    let same_client = notes.same_client();
+    let same_client = !crate::settings::is_on(state, vapor_proto::settings::Setting::OtherClients);
     let facts = state.logins_now(now).map(|mut rows| {
         let latest = vapor_store::usage_readings::latest_reading_time(now);
         for row in &mut rows {

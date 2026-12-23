@@ -62,8 +62,23 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     };
     // Keep ties in the same order across reads, even when the clock stands still.
     rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
+    // Only login items need the local display names. Read them once for the queue.
+    let logins = std::cell::LazyCell::new(|| {
+        state
+            .logins_now(DaemonState::now_secs())
+            .unwrap_or_default()
+    });
+    let name = |id: &str| {
+        logins.iter().find(|row| row.id.0 == id).map_or_else(
+            || id.split_once(':').map_or(id, |(_, name)| name).to_owned(),
+            |row| super::usage::items::name(row, &logins),
+        )
+    };
     rows.into_iter()
-        .filter_map(|row| need(state, &db, &row))
+        .filter_map(|row| {
+            let login = row.content.refs.harness.as_deref().map(name);
+            need(state, &db, &row, login)
+        })
         .collect()
 }
 
@@ -84,7 +99,12 @@ fn closed(state: &DaemonState, refs: &Refs) -> bool {
 }
 
 /// Mission questions and questions with a deadline can outlive their session.
-fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<Need> {
+fn need(
+    state: &DaemonState,
+    db: &VaporStore,
+    row: &NotificationRow,
+    login: Option<String>,
+) -> Option<Need> {
     let content = &row.content;
     let refs = &content.refs;
     let task = refs.session.as_deref().and_then(|id| state.get_task(id));
@@ -97,7 +117,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
     let mut need = Need {
         id: row.id.clone(),
         kind: kind(content.need),
-        from: from(state, db, content, task.as_ref(), mission.as_deref()),
+        from: from(state, db, login, task.as_ref(), mission.as_deref()),
         client: task.as_ref().map(sessions::client),
         session: refs.session.clone(),
         mission,
@@ -144,18 +164,14 @@ fn kind(need: Asks) -> NeedKind {
 fn from(
     state: &DaemonState,
     db: &VaporStore,
-    content: &Content,
+    login: Option<String>,
     task: Option<&TaskRecord>,
     mission: Option<&str>,
 ) -> String {
     let mission = || Some(db.mission_record(mission?).ok()??.title);
-    let login = || {
-        let id = content.refs.harness.as_deref()?;
-        Some(id.split_once(':').map_or(id, |(_, name)| name).to_owned())
-    };
     task.map(|task| sessions::title(state, task))
         .or_else(mission)
-        .or_else(login)
+        .or(login)
         .unwrap_or_else(|| "Vapor".into())
 }
 

@@ -36,7 +36,7 @@ const OLD: u64 = HOUR;
 const OLD_SHARE: f64 = 0.20;
 /// A shorter gap without room isn't worth a warning.
 const OUTAGE: u64 = 30 * 60;
-/// A smaller share that expires unused counts as on pace.
+/// If less than this share of the remaining allowance expires, the login is on pace.
 const SPARE: f64 = 0.10;
 /// Points that only the managers of missions may use, on the last login with room.
 const RESERVE: f64 = crate::ranking::RESERVE.0 as f64 / 100.0;
@@ -109,8 +109,9 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     let meters: &[Meter] = &meters.iter().map(|m| gone_on(m, now)).collect::<Vec<_>>();
     let pool = pool(meters, now);
     let left = total(&pool);
+    let full: f64 = pool.iter().map(|t| t.full).sum();
     let too_soon = Outlook::TooSoon {
-        left: whole(left / pool.iter().map(|t| t.full).sum::<f64>() * 100.0),
+        left: whole(left / full * 100.0),
     };
     let Some((recent, usual)) = speeds(meters, now) else {
         return too_soon;
@@ -128,7 +129,8 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         };
     }
     let unused: f64 = walk.lost.iter().map(|l| l.0).sum();
-    if left <= NOTHING || unused < SPARE * left {
+    let percent = whole(unused / full * 100.0);
+    if percent == 0 || unused < SPARE * left {
         return Outlook::OnPace { resets: walk.end };
     }
     // A login that loses next to nothing doesn't set the time, unless they all do.
@@ -140,7 +142,7 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         .or_else(|| telling(NOTHING))
         .unwrap_or((walk.end, walk.end));
     Outlook::Spare {
-        percent: whole(unused / left * 100.0),
+        percent,
         expires: first,
         several: last - first > HOUR,
     }
@@ -213,6 +215,39 @@ pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
     }
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
+}
+
+/// The name in both the login row and its queue item. Keep the domain only when
+/// another login of this client would otherwise have the same name.
+pub fn login_name<'a>(
+    client: Client,
+    name: &str,
+    mut others: impl Iterator<Item = &'a str>,
+) -> String {
+    fn names(client: Client, name: &str) -> (&str, &str) {
+        // A login without an address may have its ID as a name, such as `codex:work`.
+        let own = name
+            .split_once(':')
+            .filter(|(kind, _)| kind.eq_ignore_ascii_case(client.name()))
+            .map_or(name, |(_, own)| own);
+        let short = own
+            .split_once('@')
+            .filter(|(who, _)| !who.is_empty())
+            .map_or(own, |(who, _)| who);
+        (own, short)
+    }
+    let (own, short) = names(client, name);
+    let twin = others.any(|other| names(client, other).1 == short);
+    let show = if twin { own } else { short };
+    let client = client.name();
+    if show
+        .get(..client.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(client))
+    {
+        show.to_owned()
+    } else {
+        format!("{client} {show}")
+    }
 }
 
 /// Percent left over all of a client's logins that are signed in and not on hold, each
@@ -696,6 +731,8 @@ impl Walk {
                     pool[i].take(taken, t);
                     need -= taken;
                 } else if let Some(i) = claimable(&pool, t) {
+                    // Only the balance before the first reset belongs to this week.
+                    lost[i].get_or_insert((pool[i].left, t));
                     pool[i].claim(t);
                 } else {
                     break;
@@ -763,13 +800,22 @@ impl Wall {
     }
 }
 
+/// A reset time that can stay in a queue item. Keep the minutes even if the
+/// reset is less than an hour away, since a countdown would go stale.
+pub fn clock(at: Secs, now: Secs, utc_offset: i32) -> String {
+    if at.saturating_sub(now) >= WEEK {
+        day(at, utc_offset)
+    } else {
+        Wall::new(at, utc_offset, 60).words(now, utc_offset)
+    }
+}
+
 /// A time that is known: `in 44m`, `7:30pm`, `Sat 1:15am`, `Mon 1pm`, or `3 Jan`. Minutes
 /// show within a day.
 pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
     match at.saturating_sub(now) {
         0 => "now".into(),
-        HOUR..DAY => Wall::new(at, utc_offset, 60).words(now, utc_offset),
-        WEEK.. => day(at, utc_offset),
+        HOUR..DAY | WEEK.. => clock(at, now, utc_offset),
         _ => about(at, now, utc_offset),
     }
 }

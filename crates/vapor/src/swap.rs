@@ -31,6 +31,7 @@ mod recap;
 mod renewal;
 pub(crate) mod running;
 mod selection;
+pub(crate) mod settings;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -1050,6 +1051,8 @@ pub struct RunnerConfig {
     pub primer: bool,
     /// How the client's requests for permission are handled, and who judges them.
     pub approvals: ApprovalSettings,
+    /// Standalone runners use only their explicit configuration.
+    pub(crate) settings: Option<settings::Reader>,
     /// Request the provider reviewer for launches authorized to use native Auto Review.
     pub native_auto_review: bool,
     /// How long a failed turn waits before it is retried, and how often.
@@ -1107,6 +1110,7 @@ impl RunnerConfig {
             auto_followup: true,
             primer: true,
             approvals: ApprovalSettings::default(),
+            settings: None,
             native_auto_review: false,
             continue_policy: ContinuationPolicy::default(),
             pace: Pace::default(),
@@ -3123,10 +3127,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
-    /// Harnesses this session saw at a usage limit, and when Vapor expects each limit to
-    /// lift (Unix seconds). A limit the client showed outranks a meter that says there is
-    /// room: until then the harness is not offered the session again.
-    limited: RefCell<BTreeMap<AccountId, u64>>,
+    /// A refusal outranks room in the old window, even when the daemon missed the limit.
+    limited: RefCell<BTreeMap<AccountId, availability::Refusal>>,
     /// The model and effort that each client last ran with in this session.
     kept: RefCell<BTreeMap<ProviderKind, running::Kept>>,
     follower: RefCell<Option<running::Follower>>,
@@ -3214,24 +3216,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Remembers that `account` showed a usage limit, until the reset its meters name, or
     /// for [`Pace::rewalk_unknown`] when they name none.
-    fn note_limited(&self, account: &AccountRecord) {
-        let now = now_secs();
+    fn note_limited(&self, account: &AccountRecord, now: u64) {
         let until = limit_lifts_at(account, now).unwrap_or_else(|| {
             now.saturating_add(self.config.pace.rewalk_unknown.as_secs().max(1))
         });
         let mut limited = self.limited.borrow_mut();
-        let entry = limited.entry(account.id.clone()).or_insert(until);
-        *entry = (*entry).max(until);
-    }
-
-    /// The harnesses this session saw at a limit that has not lifted yet.
-    fn still_limited(&self, now: u64) -> Vec<AccountId> {
-        self.limited
-            .borrow()
-            .iter()
-            .filter(|(_, until)| **until > now)
-            .map(|(id, _)| id.clone())
-            .collect()
+        let until = limited
+            .get(&account.id)
+            .map_or(until, |old| old.until.max(until));
+        limited.insert(
+            account.id.clone(),
+            availability::Refusal {
+                at: now,
+                until,
+                usage: account.usage.clone(),
+            },
+        );
     }
 
     /// Attaches a source the session polls to follow host terminal resizes.
@@ -3543,7 +3543,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let account = self
             .find_account(&handed.account_id)
             .unwrap_or_else(|_| handed.login());
-        self.limited.replace(handed.limited.clone());
+        // Older wrappers handed over only a deadline. Don't assume a cached reading is new.
+        let at = now_secs();
+        self.limited.replace(
+            handed
+                .limited
+                .iter()
+                .map(|(id, &until)| (id.clone(), availability::Refusal::after_upgrade(at, until)))
+                .collect(),
+        );
         self.kept.replace(handed.kept.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
@@ -4827,6 +4835,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 if !advisory_only && !limit.reported {
+                    let refused_at = now_secs();
                     limit.reported = true;
                     limit.enters_at = router.enters() + active.enters_written.get();
                     self.emit_event(PoolEvent::LimitHit {
@@ -4859,7 +4868,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         active.account.usage = fresh.usage;
                     }
-                    self.note_limited(&active.account);
+                    self.note_limited(&active.account, refused_at);
                 }
 
                 // A limit callback can itself give the person time to respond.
@@ -5219,7 +5228,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .session_access
                             .as_ref()
                             .map(|access| access.carry().to_string()),
-                        limited: self.limited.borrow().clone(),
+                        limited: self
+                            .limited
+                            .borrow()
+                            .iter()
+                            .map(|(id, refusal)| (id.clone(), refusal.until))
+                            .collect(),
                         kept: self.kept.borrow().clone(),
                     };
                     let _ = host_out.flush();
@@ -6538,11 +6552,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         continue;
                     }
                     let tried = exclude.clone();
-                    for id in self.still_limited(now_secs()) {
-                        if !exclude.contains(&id) {
-                            exclude.push(id);
-                        }
-                    }
                     for id in &walk_signed_out {
                         if !exclude.contains(id) {
                             exclude.push(id.clone());
@@ -6612,6 +6621,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         continue;
                     };
                     before_lease = selection.before;
+                    self.limited.replace(selection.limited);
                     for id in selection.signed_out {
                         if !walk_signed_out.contains(&id) {
                             walk_signed_out.push(id);
@@ -6756,7 +6766,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let admission =
                         self.admit_replacement(&mut rep, self.config.auto_approve_folder);
                     if matches!(admission, AdmissionResult::Limited(_)) {
-                        self.note_limited(&rep.account);
+                        self.note_limited(&rep.account, now_secs());
                     }
                     let miss = match admission {
                         AdmissionResult::Admitted => None,
@@ -6897,7 +6907,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Keep a second refusal from bouncing back to the picker.
                     // This exclusion belongs to this wrapper only, after commit.
                     if evidence.warning {
-                        self.note_limited(&active.account);
+                        self.note_limited(&active.account, now_secs());
                     }
 
                     let replacement = pending_pty
@@ -7173,12 +7183,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
-            let Some(lease) = self.acquire_provider_default(
-                req.clone(),
-                &before.accounts,
-                use_reserve,
-                &current,
-            )?
+            let mut request = req.clone();
+            if !initial && !before.restrict_replacement(self, &mut request) {
+                return Ok(None);
+            }
+            let Some(lease) =
+                self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
             else {
                 return Ok(None);
             };
@@ -16462,6 +16472,42 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert!(lease.is_none());
         assert_eq!(runner.transport.requests.lock().unwrap().len(), 1);
         assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
+    }
+
+    // [limit.switch] A reset can arrive during selection, before the session parks.
+    #[test]
+    fn a_replacement_request_rechecks_the_window_that_was_full() {
+        let home = tempfile::tempdir().unwrap();
+        let config = RunnerConfig::new(ProviderKind::Codex, home.path().to_string_lossy());
+        let request = asks(&config);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let now = now_secs();
+        let mut other = codex_account("codex:b", "B", home.path(), false);
+        let original = now + 86_400;
+        other.usage = Some(UsageSnapshot {
+            observed_at_secs: now - 60,
+            weekly: Some(window(10_000, Some(original))),
+            ..Default::default()
+        });
+        runner.note_limited(&other, now - 30);
+        let (mut active, ..) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        for reset in [Some(original), None, Some(now + 604_800)] {
+            other.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                weekly: reset.map(|at| window(800, Some(at))),
+                ..Default::default()
+            });
+            runner.transport.upsert_account(other.clone()).unwrap();
+            let select = runner.select_replacement(request.clone(), false, Default::default());
+            let result = active
+                .ask_at_limit(&mut Vec::new(), false, &router, 0, select)
+                .unwrap()
+                .unwrap()
+                .result
+                .unwrap();
+            assert_eq!(result.is_some(), reset == Some(now + 604_800));
+        }
     }
 
     #[test]

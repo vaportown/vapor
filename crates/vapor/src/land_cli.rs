@@ -530,7 +530,7 @@ fn cancelled(left: &Value, merging: bool) -> String {
         // Only a daemon that says it stored the cancel is said to have: one
         // from before that keeps it in memory and recalls no merge.
         let how = if left["cancelling"] == true {
-            "The cancel is stored. vapord ends the landing when its call to GitHub ends or when it next starts. Check GitHub for a pending merge."
+            "The cancel is stored. If GitHub doesn’t confirm the withdrawal, Vapor retries every 30 seconds for up to an hour, even after a restart. Check GitHub for a pending merge."
         } else {
             "vapord ends the landing when its call to GitHub ends."
         };
@@ -1269,6 +1269,10 @@ mod tests {
             "{said}"
         );
         assert!(said.ends_with(verify), "{said}");
+        assert!(
+            said.contains("every 30 seconds for up to an hour"),
+            "{said}"
+        );
         // A daemon from before the stored cancel is not said to have stored it.
         let older = json!({"repo": "a/b", "pr": 1, "url": "https://github.com/a/b/pull/1", "phase": "merging"});
         let said = cancelled(&older, true);

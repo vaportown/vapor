@@ -914,17 +914,19 @@ pub(crate) fn summaries(state: &DaemonState, usage: &Usage) -> Summaries {
         );
         login.client == Client::Claude && !stopped
     });
-    let (host, now) = (&state.host_id().0, DaemonState::now_secs());
-    let setting = state
-        .vapor_store()
-        .ok()
-        .and_then(|db| db.auto_summary_status(host, now).ok());
-    match setting {
-        Some(setting) if setting.enabled => Summaries::On,
-        // A no is stored too, so revision 0 means that nobody answered.
-        Some(setting) if setting.revision() == 0 && could_pay => Summaries::NotAsked,
+    match summary_choice(state) {
+        Ok(Some(true)) => Summaries::On,
+        Ok(None) if could_pay => Summaries::NotAsked,
         _ => Summaries::Off,
     }
+}
+
+/// A no is stored too, so revision 0 means that nobody answered.
+pub(crate) fn summary_choice(state: &DaemonState) -> Result<Option<bool>, String> {
+    let (host, now) = (&state.host_id().0, DaemonState::now_secs());
+    let db = state.vapor_store().map_err(|e| e.to_string())?;
+    let setting = db.auto_summary_status(host, now)?;
+    Ok((setting.revision() != 0).then_some(setting.enabled))
 }
 
 /// Stores the person's yes or no.
@@ -933,9 +935,11 @@ pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
     let stored = crate::blocking::run(move || {
         let db = writer.vapor_store().ok()?;
         let (host, now) = (&writer.host_id().0, DaemonState::now_secs());
+        // A repeated answer keeps the limits and model the person chose before.
+        if summary_choice(&writer).ok()? == Some(on) {
+            return Some(());
+        }
         let (source, daily, turn) = match on {
-            // The person may have chosen other limits or another model before.
-            true if db.auto_summary_status(host, now).ok()?.enabled => return Some(()),
             true => ("all", u64::from(SUMMARY_FUEL), 2),
             false => ("off", 0, 0),
         };

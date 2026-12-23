@@ -1802,6 +1802,84 @@ fn repository(bed: &Bed) -> PathBuf {
     app
 }
 
+// [missions.stop]
+#[test]
+fn automatic_starts_wait_until_the_old_missions_can_be_read() {
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    let _pending = bed.pending_start();
+    let other = bed.start("Downloads");
+    *lock(&bed.stand.now) += 120;
+    let running = bed.stand.world().running.clone();
+    let turns = bed.turns();
+
+    // The person paused Uploads in the previous version. Its worker is
+    // still ready to start here, and Downloads is due for a manager turn.
+    let state = &bed.desk.state;
+    let sql = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    sql.execute_batch(include_str!("../../../vapor-store/src/old_tables.sql"))
+        .unwrap();
+    let paused = json!({"mission": {"id": id, "status": "paused", "revision": 2}});
+    sql.execute(
+        "INSERT INTO mission_records(id,host,project,data) VALUES(?1,?2,'books',?3)",
+        [&id, &state.host_id().0, &paused.to_string()],
+    )
+    .unwrap();
+    sql.execute_batch("ALTER TABLE mission_records RENAME COLUMN data TO unreadable")
+        .unwrap();
+    bed.restart();
+
+    let db = bed.db();
+    let mut clock = bed.clock();
+    clock.awake = Duration::ZERO;
+    let waiting = |clock| {
+        assert!(bed.desk.look(clock).unwrap().is_empty());
+        assert_eq!(bed.stand.world().running, running);
+        assert_eq!(bed.turns(), turns);
+        assert!(bed.panes().is_empty());
+    };
+    waiting(clock);
+    assert_eq!(db.needs_you_count().unwrap(), 0);
+    clock.awake = Clock::read().awake + Duration::from_secs(60);
+    waiting(clock);
+    let notices = db.needs_you().unwrap();
+    assert_eq!(notices.len(), 1);
+    let warning = &notices[0];
+    assert!(
+        warning
+            .content
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("Nothing is lost")
+    );
+    clock.awake += Duration::from_secs(60);
+    waiting(clock);
+    assert_eq!(db.needs_you_count().unwrap(), 1);
+    assert_eq!(db.needs_you().unwrap()[0].id, warning.id);
+
+    sql.execute_batch("ALTER TABLE mission_records RENAME COLUMN unreadable TO data")
+        .unwrap();
+    clock.awake += Duration::from_secs(59);
+    waiting(clock);
+    clock.awake += Duration::from_secs(1);
+    let tasks = bed.desk.look(clock).unwrap();
+    assert_eq!(bed.mission(&id).0.status, Status::Paused);
+    assert!(!db.needs_you().unwrap().iter().any(|n| n.id == warning.id));
+    assert!(
+        tasks
+            .iter()
+            .any(|task| matches!(task, Task::Think { mission, .. } if mission == &other))
+    );
+    for task in tasks {
+        let news = bed.desk.carry_out(&task, clock);
+        bed.desk.hear(news, clock);
+    }
+    assert_eq!(bed.turns().len(), turns.len() + 1);
+    assert!(bed.panes().is_empty());
+    assert_eq!(bed.stand.world().running, running);
+}
+
 #[test]
 fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
     use vapor_store::sqlite_ffi::SqliteConn;

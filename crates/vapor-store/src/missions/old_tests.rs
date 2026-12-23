@@ -785,6 +785,8 @@ fn rollback_refunds_only_passes_that_never_claimed_a_launch() {
 fn a_failed_pause_rolls_back_the_whole_move() {
     let db = before();
     mission(&db, "news", "active", "Write the news.", daily());
+    db.mission_import_warning(HOST, NOW).unwrap();
+    let warning = db.needs_you().unwrap().pop().unwrap();
     sql(
         &db,
         "CREATE TRIGGER refuse_pause BEFORE UPDATE OF data ON mission_records
@@ -793,9 +795,11 @@ fn a_failed_pause_rolls_back_the_whole_move() {
     );
     assert!(db.move_old_missions(HOST, None, NOW).is_err());
     assert!(db.mission_records().unwrap().is_empty());
+    assert_eq!(db.needs_you().unwrap()[0].id, warning.id);
     sql(&db, "DROP TRIGGER refuse_pause", &[]);
     moved(&db);
     assert_eq!(get(&db, "news").mission.status, Status::Active);
+    assert!(!db.needs_you().unwrap().iter().any(|n| n.id == warning.id));
 }
 
 #[test]
