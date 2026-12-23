@@ -26,8 +26,9 @@ use vapor_core::contracts::RoutingPolicy;
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::ranking::{RankKey, rank_accounts, rank_key, reserve_holders};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HostId, Lease,
-    LeaseToken, ModelTier, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints,
+    ExclusiveSlotMeta, ExclusiveSlotState, HostId, Lease, LeaseToken, ModelTier, ProviderKind,
+    QuotaWindow, SessionId, UsageSnapshot,
 };
 
 #[path = "lean_oracle/meter.rs"]
@@ -115,6 +116,26 @@ fn encode_tier(t: ModelTier) -> &'static str {
     }
 }
 
+fn encode_slot(account: &AccountRecord) -> &'static str {
+    match ExclusiveSlotMeta::from_record(account).map(|slot| slot.state) {
+        None => "-",
+        Some(ExclusiveSlotState::Active) => "active",
+        Some(ExclusiveSlotState::Parked) => "parked",
+        Some(ExclusiveSlotState::Switching) => "switching",
+    }
+}
+
+fn put_on_slot(account: &mut AccountRecord, state: ExclusiveSlotState) {
+    let slot = ExclusiveSlotMeta {
+        state,
+        email: None,
+        browser_profile: None,
+        last_active_at_secs: None,
+        last_switch_error: None,
+    };
+    slot.apply_to_record(account);
+}
+
 fn encode_window(w: Option<&QuotaWindow>) -> String {
     match w {
         None => "-".to_string(),
@@ -156,10 +177,11 @@ fn format_upsert_cmd(acc: &AccountRecord) -> String {
     let five = acc.usage.as_ref().and_then(|u| u.five_hour.as_ref());
     let week = acc.usage.as_ref().and_then(|u| u.weekly.as_ref());
     let mut cmd = format!(
-        "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         acc.id.0,
         encode_provider(acc.provider),
         encode_bool(ready),
+        encode_slot(acc),
         pinned,
         encode_bool(acc.supports_images),
         observed,
@@ -457,11 +479,21 @@ fn host_id_strategy() -> impl Strategy<Value = String> {
     prop_oneof![Just("host-1".to_string()), Just("host-2".to_string())]
 }
 
+fn slot_strategy() -> impl Strategy<Value = Option<ExclusiveSlotState>> {
+    prop_oneof![
+        3 => Just(None),
+        1 => Just(Some(ExclusiveSlotState::Active)),
+        1 => Just(Some(ExclusiveSlotState::Parked)),
+        1 => Just(Some(ExclusiveSlotState::Switching)),
+    ]
+}
+
 fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
     (
         account_id_strategy(),
         provider_strategy(),
         any::<bool>(),
+        slot_strategy(),
         prop::option::of(host_id_strategy()),
         any::<bool>(),
         prop::option::of((
@@ -478,7 +510,7 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
         )),
     )
         .prop_map(
-            |(id, provider, ready, pinned, supports_images, usage_opt)| {
+            |(id, provider, ready, slot, pinned, supports_images, usage_opt)| {
                 let readiness = if ready {
                     AccountReadiness::Ready
                 } else {
@@ -499,7 +531,7 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
                             earned_reset_available: false,
                         },
                     );
-                AccountRecord {
+                let mut account = AccountRecord {
                     facets: Default::default(),
                     id: AccountId(id.clone()),
                     label: id,
@@ -512,7 +544,11 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
                     active_sessions: 0,
                     active_frontier_sessions: 0,
                     supports_images,
+                };
+                if let Some(state) = slot {
+                    put_on_slot(&mut account, state);
                 }
+                account
             },
         )
 }
@@ -834,7 +870,18 @@ fn wire_formatting_covers_rank_keys_and_commands() {
 
     acc.usage = None;
     let upsert = format_upsert_cmd(&acc);
-    assert_eq!(upsert, "UPSERT\tacc-a\tclaude\t1\thost-1\t1\t0\t-\t-");
+    assert_eq!(upsert, "UPSERT\tacc-a\tclaude\t1\t-\thost-1\t1\t0\t-\t-");
+    for (state, word) in [
+        (ExclusiveSlotState::Active, "active"),
+        (ExclusiveSlotState::Parked, "parked"),
+        (ExclusiveSlotState::Switching, "switching"),
+    ] {
+        put_on_slot(&mut acc, state);
+        assert_eq!(
+            format_upsert_cmd(&acc),
+            format!("UPSERT\tacc-a\tclaude\t1\t{word}\thost-1\t1\t0\t-\t-")
+        );
+    }
 }
 
 #[test]
@@ -848,8 +895,8 @@ fn oracle_catches_planted_rust_disagreements() {
     // 1. Unknown command returns ERR without breaking the persistent loop.
     assert_eq!(oracle.request("BOGUS_CMD"), "ERR\tUNKNOWN_COMMAND");
 
-    // 2. Every boundary of the order: a nearly full five-hour limit, a reset that is due, a
-    //    window without a reset, and a login without a week.
+    // 2. Every boundary of the order: a nearly full five-hour limit until its reset, a reset
+    //    that is due, a window without a reset, and a login without a week.
     let window = |used, resets_at_secs| {
         Some(QuotaWindow {
             used: BasisPoints(used),
@@ -870,7 +917,9 @@ fn oracle_catches_planted_rust_disagreements() {
     let week = window(5_000, Some(2_000));
     for (five_hour, weekly, key) in [
         (window(8_999, Some(1_500)), week.clone(), "0\t0\t2000"),
-        (window(9_000, Some(1_500)), week, "1\t0\t2000"),
+        (window(9_000, Some(1_001)), week.clone(), "1\t0\t2000"),
+        (window(10_000, Some(1_000)), week.clone(), "0\t0\t2000"),
+        (window(9_000, None), week, "1\t0\t2000"),
         (window(5_000, Some(1_001)), None, "0\t0\t1001"),
         (window(5_000, Some(1_000)), None, "0\t1\t0"),
         (window(5_000, Some(1_500)), window(5_000, None), "0\t1\t0"),
@@ -908,7 +957,26 @@ fn oracle_catches_planted_rust_disagreements() {
         assert_eq!(chosen, account, "{first} {second:?} {now}");
     }
 
-    // 4. `window_limited` boundaries on full (`10_000` bps) windows:
+    // 4. Of the logins that share a host's slot, only the one that is signed in to it. The
+    //    others still hold the reserve.
+    for (state, account) in [
+        (ExclusiveSlotState::Active, "a"),
+        (ExclusiveSlotState::Parked, "b"),
+        (ExclusiveSlotState::Switching, "b"),
+    ] {
+        let mut pair = LedgerComparison::new(&mut oracle).unwrap();
+        let mut sooner = metered("a", None, window(5_000, Some(RESET)));
+        put_on_slot(&mut sooner, state);
+        pair.upsert(sooner).unwrap();
+        pair.upsert(metered("b", None, window(9_500, Some(RESET + 1))))
+            .unwrap();
+        let lease = pair
+            .acquire_beside_managers(&work, 1_000, &policy, true)
+            .unwrap();
+        assert_eq!(lease.unwrap().account_id.0, account, "{state:?}");
+    }
+
+    // 5. `window_limited` boundaries on full (`10_000` bps) windows:
     //    - resetless full window blocks for `now - observed <= 900`, unblocks at `901`,
     //      and unblocks when `now < observed`;
     //    - full window with `resets_at_secs = 2000` blocks at `1999`, unblocks at `2000`.

@@ -406,10 +406,11 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
+    let kept = std::fs::read(&kept).unwrap();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
         // Without what the last one typed.
-        std::fs::copy(&kept, &saved).unwrap();
+        std::fs::write(&saved, &kept).unwrap();
         let start = Instant::now();
         let mut window = Window::open(role, cols, rows, Some(&saved));
         window.until("the program", |w| w.count("running 1 test") == 1);
@@ -423,9 +424,9 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
             window.until_shown(SAID);
             // The preview follows the highlight, and then the pointer.
             steps.extend([b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[A", b"\x1b[A"].map(Vec::from));
-            let [compare, limits, name] = ["Compare the two", "Add rate limits", "Name the new"]
+            let [login, mission, request] = ["Claude B", "Keep the test", "Rotate the signing"]
                 .map(|words| window.pointer_at(words));
-            steps.extend([compare.clone(), limits.clone(), name, compare, limits]);
+            steps.extend([login.clone(), mission.clone(), request, login, mission]);
         } else {
             // Ctrl+F shows the sessions, and Esc hides them.
             steps.extend(

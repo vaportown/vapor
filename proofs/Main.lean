@@ -63,6 +63,14 @@ private def parseOptStr (s : String) : Option String :=
   let t := trimStr s
   if t == "-" || t.isEmpty then none else some t
 
+private def parseSlot? (s : String) : Option (Option SlotState) :=
+  match trimStr s with
+  | "-" => some none
+  | "active" => some (some .Active)
+  | "parked" => some (some .Parked)
+  | "switching" => some (some .Switching)
+  | _ => none
+
 private def parseCsvList (s : String) : List String :=
   let t := trimStr s
   if t == "-" || t.isEmpty then
@@ -117,10 +125,11 @@ private def handleCommand (state : PoolState) (parts : List String) :
     let out :=
       s!"OK\tRANK_KEY\t{formatBool rk.demoted}\t{formatBool rk.unscheduled}\t{rk.resetsAtSecs}\t{rk.accountId}"
     return (state, out)
-  | "UPSERT" :: id :: provStr :: readyStr :: pinnedStr :: imgStr :: obsStr ::
+  | "UPSERT" :: id :: provStr :: readyStr :: slotStr :: pinnedStr :: imgStr :: obsStr ::
       fiveStr :: weekStr :: fields =>
     let some provider := parseProvider? provStr | throw "BAD_PROVIDER"
     let some ready := parseBool? readyStr | throw "BAD_READY"
+    let some slot := parseSlot? slotStr | throw "BAD_SLOT"
     let some supportsImages := parseBool? imgStr | throw "BAD_IMAGES"
     let some observedAt := parseSeconds? obsStr | throw "BAD_OBSERVED"
     let five ← parseWindow? fiveStr
@@ -130,6 +139,7 @@ private def handleCommand (state : PoolState) (parts : List String) :
       { id := id
         provider := provider
         ready := ready
+        slot := slot
         pinnedHost := parseOptStr pinnedStr
         supportsImages := supportsImages
         observedAtSecs := observedAt

@@ -20,7 +20,7 @@ use std::time::Duration;
 use vapor_home::first_run::rex_trouble;
 use vapor_proto::home::Rex;
 use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
-use vapor_providers::agy_update;
+use vapor_providers::client_update::{self, Update};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 use vapor_providers::onboarding::duplicate_readiness;
 
@@ -55,7 +55,7 @@ impl CheckStatus {
 /// One thing that `vapor doctor` looked at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// `daemon`, `rex`, `logins`, `antigravity`, or `permissions`.
+    /// `daemon`, `rex`, `logins`, `codex`, `antigravity`, or `permissions`.
     pub name: &'static str,
     pub status: CheckStatus,
     pub says: String,
@@ -168,19 +168,25 @@ async fn examine(
         ));
     }
     checks.extend(logins);
-    checks.extend(antigravity(home));
+    checks.extend(failed_updates(home));
     checks
 }
 
-/// The daemon updates this client, because its own updater is off in Vapor's sessions.
-fn antigravity(home: &Path) -> Option<Check> {
-    let failed = agy_update::Update::last(home)?.worked == Some(false);
-    agy_update::program(home).filter(|_| failed)?;
-    Some(Check::warn(
-        "antigravity",
-        "Vapor's last update of Antigravity failed, so new models may be missing.",
-        "Run `agy update`.",
-    ))
+/// The daemon updates these clients, because their own ways to do it are off in Vapor's sessions.
+fn failed_updates(home: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    for (client, command) in client_update::CLIENTS {
+        let worked = Update::last(client, home).and_then(|last| last.worked);
+        if worked == Some(false) && client_update::program(client, home).is_some() {
+            let name = logins::name(client);
+            checks.push(Check::warn(
+                client.as_str(),
+                format!("Vapor's last update of {name} failed, so new models may be missing."),
+                format!("Run `{command} update`."),
+            ));
+        }
+    }
+    checks
 }
 
 /// The file that makes the system start the daemon when the person logs in.
@@ -301,11 +307,18 @@ fn login_checks(pool: &PoolSnapshot, home: &Path) -> Vec<Check> {
             ));
             continue;
         }
-        for row in rows {
-            match login_check(&row) {
+        for row in &rows {
+            match login_check(row) {
                 Some(check) => checks.push(check),
                 None => set_up += 1,
             }
+        }
+        let codex = client == ProviderKind::Codex && !rows.is_empty();
+        if codex && client_update::program(client, home).is_none() {
+            checks.push(Check::fine(
+                "codex",
+                "Vapor doesn't update this copy of Codex. Run `codex update` to get new models.",
+            ));
         }
     }
     match set_up {
@@ -507,25 +520,75 @@ mod tests {
         }
     }
 
+    /// Puts a client where its own installer does.
+    fn install(home: &Path, client: ProviderKind) {
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        if client != ProviderKind::Codex {
+            return std::fs::write(bin.join("agy"), "").unwrap();
+        }
+        let own = home.join(".codex/packages/standalone");
+        let program = own.join("releases/0.180.0-mac/bin/codex");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        write_executable(&program, "", 0o755);
+        std::fs::write(own.join("auto-update-version"), "0.180.0-mac").unwrap();
+        vapor_os::update::symlink(&program, &bin.join("codex")).unwrap();
+    }
+
     #[test]
-    fn a_failed_update_of_antigravity_shows_until_the_next_one_works() {
-        let folder = tempfile::tempdir().unwrap();
-        let home = folder.path();
-        let last = |worked: &str| {
-            let file = agy_update::Update::file(home);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(file, format!(r#"{{"began":1,"worked":{worked}}}"#)).unwrap();
-            says(&Vec::from_iter(antigravity(home)))
+    fn a_failed_update_shows_until_the_next_one_works() {
+        for (client, name, command) in [
+            (ProviderKind::Antigravity, "Antigravity", "agy"),
+            (ProviderKind::Codex, "Codex", "codex"),
+        ] {
+            let folder = tempfile::tempdir().unwrap();
+            let home = folder.path();
+            let last = |worked: &str| {
+                let file = Update::file(client, home);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, format!(r#"{{"began":1,"worked":{worked}}}"#)).unwrap();
+                says(&failed_updates(home))
+            };
+            assert_eq!(last("false"), "", "it was removed since");
+            install(home, client);
+            assert_eq!(
+                last("false"),
+                format!(
+                    "⚠ Vapor's last update of {name} failed, so new models may be missing.\n  \
+                     Run `{command} update`.\n"
+                )
+            );
+            assert_eq!(last("null") + &last("true") + &last("?"), "");
+        }
+    }
+
+    /// Vapor's sessions don't ask about updates, so nothing else would say it.
+    #[test]
+    fn doctor_names_the_command_for_a_codex_that_vapor_does_not_update() {
+        let mut row = login("codex:a", AccountReadiness::Ready);
+        row.provider = ProviderKind::Codex;
+        let pool = PoolSnapshot {
+            generated_at_secs: 0,
+            accounts: vec![row],
+            leases: Vec::new(),
+            metadata: Default::default(),
         };
-        assert_eq!(last("false"), "", "it was removed since");
-        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
-        std::fs::write(home.join(".local/bin/agy"), "").unwrap();
+        let one = "✓ 1 login is set up.\n";
+        let folder = tempfile::tempdir().unwrap();
+        install(folder.path(), ProviderKind::Codex);
+        assert_eq!(says(&login_checks(&pool, folder.path())), one);
+
+        let other = tempfile::tempdir().unwrap();
+        let bin = other.path().join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_executable(bin.join("codex"), "", 0o755);
         assert_eq!(
-            last("false"),
-            "⚠ Vapor's last update of Antigravity failed, so new models may be missing.\n  \
-             Run `agy update`.\n"
+            says(&login_checks(&pool, other.path())),
+            format!(
+                "{one}✓ Vapor doesn't update this copy of Codex. Run `codex update` to get new \
+                 models.\n"
+            )
         );
-        assert_eq!(last("null") + &last("true") + &last("?"), "");
     }
 
     #[test]

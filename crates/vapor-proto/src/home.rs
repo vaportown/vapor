@@ -365,6 +365,9 @@ pub struct Recent {
     pub seq: u64,
     /// Oldest first, at most [`MOMENTS`]. Empty when the client recorded nothing yet.
     pub moments: Vec<Moment>,
+    /// Older moments may follow soon and stand before these. The preview leaves them room.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,6 +539,10 @@ pub struct Mission {
     pub chat: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workers: Vec<String>,
+    /// Workers that aren't open so far, such as `w2 waits for w1: Add the tests`. At most twelve,
+    /// a short line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
     /// The newest lines, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log: Vec<LogLine>,
@@ -583,10 +590,13 @@ pub enum Outlook {
     },
 }
 
+/// The name of the limit that fills within hours.
+pub const FIVE_HOURS: &str = "5 hours";
+
 /// One limit of a login, such as its week.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
-    /// `Week`, `5 hours`, or `Fable week`.
+    /// `Week`, [`FIVE_HOURS`], or `Fable week`.
     pub name: String,
     /// Percent left.
     pub left: u8,

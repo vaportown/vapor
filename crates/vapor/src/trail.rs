@@ -174,8 +174,6 @@ pub(crate) struct NativeSource {
     pub cwd: String,
     pub profile_key: String,
     pub kind: ProviderKind,
-    /// Always none. It goes when `rex/recovery/recorder.rs` stops naming it.
-    pub mission_run_id: Option<String>,
     pub explicit_id: Option<String>,
 }
 
@@ -407,7 +405,20 @@ impl Observation {
 /// unavailable. Only a file identity survives between observations.
 #[derive(Default)]
 pub(crate) struct MetadataIndex {
-    last: Option<(std::path::PathBuf, vapor_os::import_file::FileVersion)>,
+    last: Option<(std::path::PathBuf, FileVersion)>,
+}
+
+/// Device and inode, size, and the time of the last change. A file that has the same ones
+/// as before still has the same bytes.
+type FileVersion = ((u64, u64), u64, Option<(i64, i64)>);
+
+/// The version of a regular file of at most 128 MiB that no link below the profile leads to.
+fn file_version(profile: &std::path::Path, path: &std::path::Path) -> Option<FileVersion> {
+    use vapor_os::private_file::{file_change_time, file_identity, open_regular_below};
+    let file = open_regular_below(profile, path.strip_prefix(profile).ok()?).ok()?;
+    let meta = file.metadata().ok()?;
+    let version = (file_identity(&meta)?, meta.len(), file_change_time(&meta));
+    (meta.len() <= 128 * 1024 * 1024).then_some(version)
 }
 
 impl MetadataIndex {
@@ -455,7 +466,7 @@ impl MetadataIndex {
         {
             return None;
         }
-        let Ok(version) = vapor_os::import_file::file_version(&path, 128 * 1024 * 1024) else {
+        let Some(version) = file_version(&profile, &path) else {
             return Some(id);
         };
         if self
@@ -941,7 +952,6 @@ mod tests {
         std::fs::create_dir(&profile).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Claude,
             bin: "claude".into(),
             cwd: "/workspace".into(),
@@ -1088,7 +1098,6 @@ mod tests {
                 cwd: "/sample".into(),
                 profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
                 kind,
-                mission_run_id: None,
                 explicit_id: (kind == ProviderKind::Claude).then(|| id.to_owned()),
             };
             let mut seen = MetadataIndex::default();
@@ -1120,6 +1129,19 @@ mod tests {
             seen.observe_with(&src, helper, |_| false);
             seen.observe_with(&src, helper, inspect);
             assert_eq!(calls.get(), 2);
+            // The same bytes at a link, or in another file, are another version.
+            let version = || file_version(&profile, &path);
+            let (first, aside) = (version(), path.with_extension("aside"));
+            std::fs::rename(&path, &aside).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&aside, &path).unwrap();
+                assert!(version().is_none());
+                std::fs::remove_file(&path).unwrap();
+            }
+            std::fs::copy(&aside, &path).unwrap();
+            assert_ne!(version(), first);
+            std::fs::rename(&aside, &path).unwrap();
             src.profile_key = "replacement".into();
             writeln!(file, "{{}}").unwrap();
             assert!(seen.observe_with(&src, helper, inspect).is_none());
@@ -1180,7 +1202,6 @@ mod tests {
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "mock".into(),
             cwd: "/".into(),
@@ -1310,7 +1331,6 @@ mod tests {
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "mock".into(),
             cwd: "/".into(),
@@ -1399,7 +1419,6 @@ mod tests {
         let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/".into(),
@@ -1441,7 +1460,6 @@ mod tests {
         let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/repo".into(),
@@ -1600,10 +1618,10 @@ mod tests {
     }
 
     /// The primer does not change what a launch is billed as, for the launch shapes
-    /// Vapor's routing chooses.
+    /// Vapor's routing chooses. Neither does turning off Codex's question about updates.
     #[test]
     fn the_primer_leaves_metering_as_it_was() {
-        let launches: [(ProviderKind, &str, &[&str]); 4] = [
+        let launches: [(ProviderKind, &str, &[&str]); 6] = [
             (ProviderKind::Claude, "claude", &["--model", "m"]),
             (
                 ProviderKind::Claude,
@@ -1620,6 +1638,8 @@ mod tests {
                 "codex",
                 &["--model", "m", "--", "-c not an option"],
             ),
+            (ProviderKind::Codex, "codex", &[]),
+            (ProviderKind::Codex, "codex", &["-m", "gpt-6.3-astra"]),
         ];
         let home = tempfile::tempdir().unwrap();
         for (kind, program, argv) in launches {
@@ -1631,6 +1651,10 @@ mod tests {
                 initial_prompt_via_queue: true,
             };
             let mut primed = plain.clone();
+            if kind == ProviderKind::Codex {
+                let words = vapor_providers::codex::NO_UPDATE_QUESTION;
+                primed.argv.splice(0..0, words.map(str::to_owned));
+            }
             vapor_providers::primer::apply(kind, &mut primed, Some(home.path()));
             assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");
             assert_eq!(

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
 set -euo pipefail
-out="${RUNNER_TEMP:?}/result.txt"
+out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
 # Code that waits for another lane is unused for a while. The full CI still reports it.
 # These crates take longest to compile, so their tests get a job of their own.
 daemon=(vapord vapor-store)
 
 restore() { # part
+  # The check itself starts a new file. This line stays only when the job never gets there.
+  echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
   local id="" base name
   for name in "base-$1" base-test; do
@@ -14,7 +16,13 @@ restore() { # part
       --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
   done
   [[ -n "$id" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
-  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/base.zip"
+  # Up to 4 GB. A download that stalls for 30 seconds starts again once.
+  if ! curl -fsSL --retry 1 --retry-all-errors --speed-limit 1000000 --speed-time 30 --config - \
+    -o "$RUNNER_TEMP/base.zip" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+    <<< "header = \"Authorization: Bearer $GH_TOKEN\""; then
+    rm -f "$RUNNER_TEMP/base.zip"
+    echo "The saved build did not arrive. This run compiles everything."; return 0
+  fi
   unzip -p "$RUNNER_TEMP/base.zip" base.tar.zst | zstd -dc | tar -xf - -C "$HOME"
   rm "$RUNNER_TEMP/base.zip"
   # Cargo rebuilds a file that is newer than its last build. Make every file old,
@@ -32,6 +40,7 @@ complete() { git rev-parse HEAD > target/.lane-complete; }
 pack() {
   # A build that stopped halfway still holds parts of older commits, and cargo would take them for new.
   if [[ "$(cat target/.lane-complete 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
+    rm -f target/debug/vapor target/debug/vapord # Nobody should try old programs under a new commit's name.
     echo "This run did not compile everything. The last saved build stays."; return 0
   fi
   git rev-parse HEAD > target/.lane-base
@@ -41,12 +50,44 @@ pack() {
   ls -lh "$RUNNER_TEMP/base.tar.zst"
 }
 
+# Says what failed, and keeps the whole log of the step beside the result.
 report() { # name, exit code, log
-  if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; else
-    echo "$1: FAILED" >> "$out"
-    grep -E '^(error|warning: unused|[^ ]+:[0-9]+:[0-9]+: (error|warning))|^Diff in |FAILED$|panicked at|^    [a-z_0-9:]+$|^test result: FAILED|could not compile|^assertion |left:|right:|Test failed: |minimal failing input|^[A-Za-z.]+(Error|Expired):' "$3" |
-      grep -v '^error: aborting' | awk '!seen[$0]++ {print substr($0, 1, /failing input|Test failed|^assertion / ? 4000 : 300)}' | head -160 >> "$out" || true
-  fi
+  if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; return; fi
+  echo "$1: FAILED" >> "$out"
+  python3 -I - "$3" "$RUNNER_TEMP/logs/$1.log" >> "$out" <<'PY' || true
+import re, sys
+from pathlib import Path
+
+log, copy = map(Path, sys.argv[1:])
+# Tests print what a terminal got, with its colors, cursor moves, and titles.
+codes = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[0-~])|[\x00-\x08\x0b-\x1f\x7f]"
+text = re.sub(codes, "", log.read_text("utf-8", "replace"))
+copy.parent.mkdir(exist_ok=True)
+copy.write_text(text, "utf-8")
+
+telling = re.compile(r"^(error|FAIL: |\S+:\d+:\d+: error)|^Diff in |FAILED$|^    [a-z_0-9:]+$|^test result: FAILED"
+                     r"|could not compile|^assertion |left:|right:|Test failed: |minimal failing input"
+                     r"|^[A-Za-z.]*(Error|Expired):")
+long = re.compile(r"failing input|Test failed|^assertion |^AssertionError")
+over = re.compile(r"note: run with|---- |failures:|test .+ \.\.\. |test result: |     Running |   Doc-tests ")
+shown, seen, message = [], set(), 0
+for line in text.split("\n"):
+    if "panicked at" in line:
+        message = 46  # this line and what the test says after it
+    elif over.match(line):
+        message = 0
+    if message:
+        message -= 1
+    elif line in seen or line.startswith("error: aborting") or not telling.search(line):
+        continue
+    seen.add(line)
+    shown.append(line[:4000 if long.search(line) else 300].rstrip())
+if len(shown) > 300:
+    shown[300:] = [f"... and {len(shown) - 300} more lines"]
+sys.stdout.reconfigure(encoding="utf-8")
+print(*shown, sep="\n")
+PY
+  echo "The whole log: notes/ci/${GITHUB_RUN_ID:-}/result-$part/logs/$1.log" >> "$out"
 }
 
 step() { # name, command...
@@ -84,6 +125,12 @@ speed() {
   return "$code"
 }
 
+# The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
+long() { # name, command...
+  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then step "$@"; return; fi
+  echo "$1: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
+}
+
 case "$1" in
   restore) restore "$2" ;;
   pack) pack ;;
@@ -103,15 +150,20 @@ case "$1" in
     speed || failed=1
     exit "$failed" ;;
   test-daemon)
-    : > "$out"; which=("${daemon[@]/#/--package=}")
+    : > "$out"; which=("${daemon[@]/#/--package=}"); failed=0
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
     complete
-    step tests-daemon cargo test "${which[@]}" --no-fail-fast ;;
+    step tests-daemon cargo test "${which[@]}" --no-fail-fast || failed=1
+    # The one that is skipped needs Rex.
+    long tests-long-daemon cargo test "${which[@]}" --no-fail-fast --lib --test daemon_api -- \
+      --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server || failed=1
+    exit "$failed" ;;
   test-client)
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     complete
     step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
+    long tests-long-client cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
