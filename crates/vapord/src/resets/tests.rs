@@ -38,6 +38,7 @@ struct Account {
     confirms: bool,
     /// The usage page has changed, and nothing that Vapor looks for is on it.
     changed: bool,
+    disabled: bool,
     presses: usize,
 }
 
@@ -81,7 +82,8 @@ impl BrowserTransport for Browser {
             "title": "New session - Claude",
             "loaded": true,
             "text": format!("Settings Organization ID {ORG} {none}"),
-            "rows": if usage { account.offers.clone() } else { Vec::new() },
+            "disabled": usage && account.disabled,
+            "rows": if usage && !account.disabled { account.offers.clone() } else { Vec::new() },
             "dialogs": if account.confirms && account.presses > 0 {
                 vec!["Limits reset. Your weekly limits start fresh. Your week still resets Dec 28 at 7:00 PM."]
             } else {
@@ -135,6 +137,7 @@ impl Scene {
             ignores: false,
             confirms: false,
             changed: false,
+            disabled: false,
             presses: 0,
         }));
         let (page, meter) = (Arc::clone(&account), Arc::clone(&account));
@@ -423,34 +426,92 @@ async fn words_that_vapor_doesnt_know_are_for_the_person() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_offer_that_vapor_cant_find_any_more_is_the_persons() {
+async fn an_unpressed_offer_gets_another_look_before_it_expires() {
+    for disabled in [true, false] {
+        let scene = Scene::new(9_800).await;
+        scene.pass().await;
+        scene.change(|account| {
+            account.disabled = disabled;
+            account.changed = !disabled;
+            account.used = BasisPoints(9_900);
+        });
+        scene.read(1).await;
+        let start = DaemonState::now_secs();
+        scene.pass().await;
+        let notes = scene.state.resets();
+        let retry = notes.seen(&scene.id).look;
+        if disabled {
+            assert!(scene.items().is_empty());
+        }
+        assert!((start + 900..=DaemonState::now_secs() + 900).contains(&retry));
+        scene.change(|account| {
+            account.disabled = false;
+            account.changed = false;
+        });
+        scene.pass().await;
+        assert_eq!(scene.presses(), 0);
+        // Reach the deadline without waiting on the wall clock.
+        notes.note(&scene.id, |seen| seen.look = 0);
+        scene.pass().await;
+        scene.rest().await;
+        assert_eq!(
+            (scene.presses(), scene.items(), scene.used().await),
+            (1, vec![], 0)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_cannot_press_between_scheduled_looks() {
     let scene = Scene::new(9_800).await;
     scene.pass().await;
     scene.change(|account| {
-        account.changed = true;
-        account.used = BasisPoints(9_900);
+        account.used = BasisPoints::FULL;
+        account.disabled = true;
     });
-    scene.read(1).await;
-    let words = format!(
-        "Claude work@example.test has a free reset until {}\nClaude's usage page has words that \
-         Vapor doesn't know. You can claim it on {USAGE_PAGE}.",
-        scene.until()
-    );
-    let item = vec![(words, vec!["Dismiss".to_owned()])];
-    for changed in [true, true, false, false] {
-        // Even if the page is as it was, Vapor doesn't try a second time.
-        scene.change(|account| account.changed = changed);
-        scene.state.resets().look_again();
-        scene.pass().await;
-        scene.rest().await;
-        assert_eq!((scene.presses(), scene.items()), (0, item.clone()));
-        let login = crate::home::usage::read(&scene.state).logins.remove(0);
-        assert_eq!((login.to_claim, login.claims_itself), (1, false));
-    }
-    let claimed = scene.state.claim_reset(&scene.id, ClaimRequester::Person);
-    claimed.await.unwrap();
+    let ask = || {
+        scene
+            .state
+            .claim_reset(&scene.id, ClaimRequester::Unattended)
+    };
+    assert_eq!(ask().await.unwrap().status, ClaimResetStatus::NotClaimed);
+    scene.change(|account| account.disabled = false);
+    assert_eq!(ask().await.unwrap().status, ClaimResetStatus::NotClaimed);
+    assert_eq!(scene.presses(), 0);
+    scene.state.resets().note(&scene.id, |seen| seen.look = 0);
+    assert_eq!(ask().await.unwrap().status, ClaimResetStatus::Submitted);
     scene.rest().await;
-    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+    assert_eq!(scene.presses(), 1);
+}
+
+#[test]
+fn the_last_call_can_come_before_the_next_retry() {
+    let end = 1_800_000_000;
+    let last = last_call(end, utc_offset);
+    assert_eq!(retry_at(last - 30, Some(end), TRY_AGAIN), last);
+    assert_eq!(retry_at(last, Some(end), TRY_AGAIN), last + TRY_AGAIN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unfamiliar_button_gets_one_more_look_at_the_last_call() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| account.offers[0].push_str(" $5"));
+    scene.pass().await;
+    let notes = scene.state.resets();
+    assert_eq!(
+        notes.seen(&scene.id).look,
+        last_call(scene.ends, utc_offset)
+    );
+    assert_eq!((scene.items().len(), scene.presses()), (1, 0));
+    scene.answer("dismiss").await;
+    scene.change(|account| account.offers[0] = row(scene.ends));
+    notes.look_again();
+    scene.pass().await;
+    assert_eq!((scene.items(), scene.presses()), (vec![], 0));
+    notes.note(&scene.id, |seen| seen.look = 0);
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.items(), scene.presses()), (vec![], 1));
 }
 
 #[tokio::test(start_paused = true)]
