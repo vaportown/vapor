@@ -165,14 +165,15 @@ class Home:
         return json.loads(file.read_text()) if file.exists() else other
 
     def clients(self):
-        """Every stand-in client that runs in a terminal: its state, its request, its last words."""
+        """The stand-in client of every session: its state, its request, its last words."""
         out = []
         for door in sorted((self.x / "c").iterdir()):
             try:
                 out.append(ask(door, {"do": "look"}))
             except (OSError, ValueError):
                 pass  # it ended meanwhile
-        return out
+        # Vapor also starts clients in a terminal that nobody sees, to read what a login has left.
+        return [c for c in out if c["session"]]
 
     def client(self, words, within=15):
         """The one client whose prompt, ID, or last words contain these words."""
@@ -249,6 +250,14 @@ class Home:
             with socket.socket(socket.AF_UNIX) as s:
                 return s.connect_ex(f"{self.x}/d.sock") == 0 and (self.root / ".local/share/vapor/local-token").exists()
         until(answers, lambda: "The daemon didn't start: " + self.log("vapord"))
+
+    def free_reset(self, client_folder, login="claude:ana-example", days=8):
+        """Gives a Claude login a free reset of its week, and a stand-in for Vapor Browser in which it is signed in. Goes before `begin`."""
+        self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            port = s.getsockname()[1]
+        self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
+        self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))
 
     def begin(self, new=False):
         """Starts everything but the screen. Vapor knows the clients' logins and has the answers to its first questions, unless it is `new`."""

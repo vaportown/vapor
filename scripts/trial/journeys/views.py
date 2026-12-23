@@ -25,9 +25,12 @@ DAY = {
 }
 
 
-def still(me):
-    """The words of the screen without its times, which go on by themselves."""
-    return re.sub(r"\b\d+(:\d+)?(s|m|h|d|am|pm)\b|[◐◓◑◒⠁-⣿]", "", me.text())
+def still(me, columns):
+    """The words above the usage, without the times and who waits, which go on by themselves.
+    Beside the first column stands a preview, and it follows the highlight."""
+    rows = [re.sub("(◆.*?)  .*", r"\1", row[:50 if columns >= 104 else columns]) for row in me.tape.read().text().splitlines()]
+    above = " ".join(rows).split("Claude ana")[0]
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▎]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -41,21 +44,21 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "Allow once", "3 working", "2 done", within=40)
+    me.sees("1 mission active", "Allow once", "3 working", "2 done", "Usage read now", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)
         me.act("looks")
-        rest, at = still(me), f"at {size[0]}x{size[1]}"
+        rest, at = still(me, size[0]), f"at {size[0]}x{size[1]}"
         me.picture("rest")
-        home.check("◆" in rest, f"a request has no ◆ {at}", finding=55)
+        home.check("◆" in me.text(), f"a request has no ◆ {at}", finding=55)
         for name, (open_it, words, more) in VIEWS.items():
             open_it(me)
             if not comes(lambda: all(w in me.text() for w in words), 5):
                 wrong.append(f"{name} {at} has no {[w for w in words if w not in me.text()]}")
             me.picture(name)
             me.key("esc", *more)
-            if not comes(lambda: still(me) == rest, 3):
+            if not comes(lambda: still(me, size[0]) == rest, 3):
                 wrong.append(f"{name} {at} doesn't go back with Esc")
                 me.picture(f"{name}-after")
                 me.key("esc", "ctrl+u")

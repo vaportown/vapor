@@ -3,6 +3,7 @@
 
 """A session reaches the usage limit of its login in the middle of its work."""
 import re
+import time
 
 from home import comes, until
 from journeys import journey
@@ -63,23 +64,22 @@ def other_client(home):
 
 def nobody_has_room(home, client, model):
     """The only login is used up. The session waits, says so, and goes on after the reset."""
-    home.login(client)
+    reset = int(time.time()) + 75
+    home.login(client, five=96, five_resets=75 / 3600)
     home.begin()
-    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60], ["work", 3], ["say", "It waits for the lock."]]})
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit"], ["work", 3], ["say", "It waits for the lock."]]})
     me = home.screen()
     home.start_session("Fix the upload", model)
     first = home.client("Fix the upload")
     until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
-    # Vapor would read the time of the reset by itself within three minutes.
-    home.act(do="login", id=f"{client}:ana-example", act="read_again")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
-    home.check("harness" not in me.text(), "the item says “harness” where the prompt says “login”", finding=37)
+    home.check("harness" not in me.text(), "the screen says “harness” where the prompt says “login”", finding=37)
     me.tap("Fix the upload")
-    home.front("again", picture="waits")
+    home.front("automatically at" if client == "claude" else "Try again at", picture="waits")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
-    full = next(r["at"] for r in home.calls("step") if r["step"] == "limit")
-    home.check(said[0]["at"] >= full + 59, f"it went on {said[0]['at'] - full:.0f} s after the limit, before the reset")
+    home.check(said[0]["at"] >= reset, f"it went on {reset - said[0]['at']:.0f} s before the reset")
+    home.say(f"it went on {said[0]['at'] - reset:.0f} s after the reset")
     me.sees("1 done")
     me.picture("after")
     home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
@@ -126,8 +126,8 @@ def no_login(home):
     home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 5 * 3600 - 600]]})
     me = home.screen()
     home.start_session("Fix the upload", "opus")
-    first = home.client("Fix the upload")
-    until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    me.sees("No usage left")
+    # Vapor reads the numbers of a login every three minutes, and the item comes with them.
     home.act(do="login", id="claude:ana-example", act="read_again")
     me.sees("No login has room until")
     me.picture("empty")
@@ -140,3 +140,23 @@ def no_login(home):
     shown = home.front("again", picture="pane")
     home.check("mission reserve" not in shown, "the pane offers the reserve for missions, and there is none", finding=67)
     home.check("harness" not in shown, "the pane says “harness” where the screen says “login”", finding=67)
+
+
+@journey("limit.wait", "usage.forecast", limit=270)
+def free_reset(home):
+    """The week of the only login is used up, and Claude has a free reset for it. Vapor claims it once, and the session goes on by itself."""
+    home.free_reset(home.login("claude", week=60, week_resets=60))
+    home.begin()
+    home.stop("vapord")
+    home.start_daemon()  # It looks at every login that it knows when it starts, and then every three minutes.
+    until(lambda: any("usage" in r["url"] for r in home.calls("page opened")), "Vapor doesn't look for free resets", 60)
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60 * 3600, "week"]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)
+    me.picture("claimed")
+    until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 120)
+    me.sees("1 done", "100%")
+    me.misses("No login has room", "free reset")
+    me.picture("after")
+    home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
