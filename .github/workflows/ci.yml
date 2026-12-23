@@ -99,7 +99,7 @@ jobs:
 
           with open("budgets.json") as file:
               limit = json.load(file)["budgets"]["workspace_test_ms"]["max"]
-          # Retry a slow run on a busy host. A failed test stops the job at once.
+          # Retry a slow run on a busy host, but not a failed one.
           for _ in range(3):
               start = time.monotonic()
               subprocess.run(["cargo", "test", "--locked", "--workspace", "--all-targets", "--no-fail-fast", "--quiet"], check=True)
