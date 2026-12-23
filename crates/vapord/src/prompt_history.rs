@@ -429,16 +429,19 @@ mod tests {
                 .await
                 .unwrap();
             let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
-            assert_eq!(
-                meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),
-                expected
-            );
-            assert_eq!(meta.has_feature("history-session-summaries-v1"), expected);
-            assert_eq!(meta.has_feature("history-session-summaries-v2"), expected);
-            assert_eq!(meta.has_feature("history-reply-excerpt-v1"), expected);
-            assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
-            assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
+            for feature in [
+                "history-chapters-v1",
+                "history-session-timeline-v1",
+                "history-turn-completion-v1",
+                "history-session-summaries-v1",
+                "history-session-summaries-v2",
+                "history-reply-excerpt-v1",
+                "history-auto-summaries-v1",
+                "history-auto-summaries-v2",
+            ] {
+                assert_eq!(meta.has_feature(feature), expected, "{feature}");
+            }
+            assert!(!meta.has_feature("history-turn-original-v1"));
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected
@@ -458,10 +461,6 @@ mod tests {
                     feature.name == vapor_proto::session_approval::FEATURE
                         && feature.levels.iter().any(|level| level == "native-hook-v1")
                 }),
-                expected
-            );
-            assert_eq!(
-                meta.has_feature(vapor_proto::chapters::COMPLETION_FEATURE),
                 expected
             );
         }
