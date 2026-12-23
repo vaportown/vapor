@@ -276,11 +276,13 @@ impl Books {
             db.forget_used(today - REMEMBERED - 1)?;
         }
         let mut why = None;
+        // What can't be read of one mission doesn't stop the others.
+        let mut partly = HashSet::new();
         let open = |m: &&Counted| !m.settled;
         for mission in missions.iter().filter(open) {
-            // What can't be read of one mission doesn't stop the others.
             if let Err(e) = self.sessions(db, mission, began, at) {
                 why = Some(e);
+                partly.insert(&mission.id);
             }
         }
         self.rollouts(&missions, at.now);
@@ -292,7 +294,10 @@ impl Books {
                     self.files.remove(&mission.id);
                 }
                 Ok(_) => {}
-                Err(e) => why = Some(e),
+                Err(e) => {
+                    why = Some(e);
+                    partly.insert(&mission.id);
+                }
             }
         }
         self.counted |= left > 0 || why.is_some();
@@ -306,7 +311,14 @@ impl Books {
             }
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
-            let (fuel, week) = fuel(&days, at, &mut price);
+            let (mut fuel, mut week) = fuel(&days, at, &mut price);
+            if partly.contains(&mission.id) {
+                week.at_least = true;
+                fuel = fuel.map(|fuel| MissionFuel {
+                    gap: Some(Gap::Week),
+                    ..fuel
+                });
+            }
             let week = self.counted.then_some(week);
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
