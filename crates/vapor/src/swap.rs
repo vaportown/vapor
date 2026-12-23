@@ -4651,9 +4651,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
-            let sign_in_expired = transcript_limit
+            let login_blocked = transcript_limit
                 .as_ref()
-                .is_some_and(|failure| failure.kind == FailureKind::SignInExpired);
+                .is_some_and(|failure| failure.kind.login_blocked());
             let detected_limit: Option<(String, Option<String>)> = match screen_limit {
                 Some(reason)
                     if suppressed_limit_epoch != Some(active.screen.screen_epoch())
@@ -4850,7 +4850,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     _ => None,
                 };
                 if active.provider == ProviderKind::Antigravity
-                    && !sign_in_expired
+                    && !login_blocked
                     && agy_limit.writer_seen
                     && !active_conversation
                         .as_deref()
@@ -4979,7 +4979,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
 
                 if active.provider == ProviderKind::Antigravity
-                    && !sign_in_expired
+                    && !login_blocked
                     && action == stage::HandoffAction::Resume
                     && turns.retry
                     && !active.skip_handoff
@@ -5030,7 +5030,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     None => reset_tried_epoch != Some(screen_epoch),
                 };
                 if active.provider == ProviderKind::Codex
-                    && !sign_in_expired
+                    && !login_blocked
                     && !advisory_only
                     && !limit.reported
                     && attempts.refusals == 0
@@ -5122,7 +5122,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .codex_limit
                             .map(|c| c.seen_ms / 1000)
                             .unwrap_or_else(now_secs),
-                        ProviderKind::Antigravity if !sign_in_expired && agy_limit.seen_ms > 0 => {
+                        ProviderKind::Antigravity if !login_blocked && agy_limit.seen_ms > 0 => {
                             agy_limit.seen_ms / 1000
                         }
                         _ => now_secs(),
@@ -5141,8 +5141,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .and_then(|_| own_login::reset_time(&active.screen, refused_at)),
                             attempts.refusals,
                         );
-                        if sign_in_expired {
-                            wait.require_sign_in();
+                        if login_blocked {
+                            wait.require_recovery();
                         }
                         self.own_wait.replace(Some(wait));
                     } else {
@@ -5155,7 +5155,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         account_id: active.account.id.clone(),
                         provider: active.provider,
                         reason: if active.provider == ProviderKind::Claude
-                            && !sign_in_expired
+                            && !login_blocked
                             && let Some(LimitedModel::Named(name)) =
                                 claude_limited_model(&active.screen)
                             && let Some(named) =
@@ -5163,7 +5163,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         {
                             named.to_owned()
                         } else if active.provider == ProviderKind::Antigravity
-                            && !sign_in_expired
+                            && !login_blocked
                             && active
                                 .screen
                                 .antigravity_limit()
@@ -5456,7 +5456,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
                             .map_err(|e| format!("failed to write wait notice: {e}"))?;
-                        if sign_in_expired {
+                        if vapor_providers::interrupted::provider_hold(active.provider, reason) {
+                            // The daemon already opened the one appeal item for this login.
+                            tracker.set_hold(None);
+                        } else if login_blocked {
                             tracker.set_hold(Some(Status::needs_you(AttentionKind::Auth, reason)));
                         } else if attempts.refusals < 3 {
                             tracker.set_hold(Some(Status::needs_you(
@@ -9681,7 +9684,7 @@ impl FailureReader {
             }
             ProviderKind::Codex => {}
             // Quota still requires the visible notice and its error ID.
-            ProviderKind::Antigravity if failure.kind != FailureKind::SignInExpired => return None,
+            ProviderKind::Antigravity if !failure.kind.login_blocked() => return None,
             ProviderKind::Antigravity => {}
         }
         Some(failure)
