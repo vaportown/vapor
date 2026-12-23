@@ -10,9 +10,10 @@
 mod permission;
 
 use crate::VaporClient;
-use crate::trigger_cli::{answer, request_id, terminal_safe, write_token};
+use crate::shared::{answer, request_id, terminal_safe, token};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const HELP: &str = "Read and act on what needs you on this host.
 
@@ -365,20 +366,6 @@ fn report(args: &[String]) -> Result<Plan, String> {
     Ok(Plan::Write("/v2/notifications".into(), body))
 }
 
-/// The token a write sends: the session's own inside a session, else the person's.
-pub(crate) fn token(client: &VaporClient) -> Result<String, String> {
-    let local = client.endpoint().is_some_and(|e| e.is_local());
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let session = crate::client::session_token_from_env_strict()?;
-    write_token(
-        local,
-        session,
-        std::env::var("VAPOR_AUTH_TOKEN").ok(),
-        home.as_deref(),
-    )
-    .map_err(|e| e.replace("Triggers are written", "Notifications change"))
-}
-
 /// Names the session an ask or a report comes from when the session has no token of
 /// its own: the wrapper's session id, which the daemon resolves on this host.
 fn with_session(mut body: Value) -> Value {
@@ -409,7 +396,7 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
 }
 
 async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, String> {
-    let token = token(client)?;
+    let token = token(client).await?;
     let (status, reply) = client
         .v2_send(
             "POST",
@@ -456,20 +443,45 @@ fn answered_elsewhere(path: &str, reply: &[u8]) -> Option<Value> {
     Some(json!({"id": id, "disposition": "already_resolved_elsewhere", "resolution": resolution}))
 }
 
-/// Waits for the answer to record `id`, a minute at a time, up to `limit` seconds
-/// or until it resolves for `None`.
+/// How long a question waits for a daemon that is away. An update restarts the daemon, and
+/// the question stays in its database.
+const AWAY: Duration = Duration::from_secs(120);
+
+/// Waits for the answer to record `id`, up to `limit` seconds or until it resolves for
+/// `None`.
 async fn await_answer(client: &VaporClient, id: &str, limit: Option<u64>) -> Result<Value, String> {
-    let started = std::time::Instant::now();
+    let read = |wait: u64| async move {
+        let path = format!("/v2/notifications/{id}/answer?wait={wait}");
+        client.v2_get(&path, Duration::from_secs(wait + 10)).await
+    };
+    let settled = settle(limit, read).await;
+    settled.map_err(|err| {
+        format!("{err} To read the answer later, run `vapor notification show {id}`.")
+    })
+}
+
+/// Reads until there is an answer, a minute at a time.
+async fn settle<R>(limit: Option<u64>, read: impl Fn(u64) -> R) -> Result<Value, String>
+where
+    R: Future<Output = Result<(u16, Vec<u8>), String>>,
+{
+    let started = Instant::now();
+    let mut away = None;
     loop {
         let left = limit.map(|l| l.saturating_sub(started.elapsed().as_secs()));
         let wait = left.unwrap_or(60).min(60);
-        let (status, reply) = client
-            .v2_get(
-                &format!("/v2/notifications/{id}/answer?wait={wait}"),
-                Duration::from_secs(wait + 10),
-            )
-            .await?;
-        let text = answer(status, &reply)?;
+        let text = match read(wait).await {
+            Ok((status, reply)) if status != 503 => {
+                away = None;
+                answer(status, &reply)?
+            }
+            _ if left != Some(0) && away.get_or_insert_with(Instant::now).elapsed() < AWAY => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Ok((status, reply)) => answer(status, &reply)?,
+            Err(err) => return Err(err),
+        };
         let value: Value = serde_json::from_str(&text)
             .map_err(|e| format!("The daemon's answer was not JSON: {e}."))?;
         if value["state"] == "resolved" || left.is_some_and(|l| l <= wait) {
@@ -602,6 +614,41 @@ mod tests {
             assert_eq!(body["request"]["answer"]["kind"], kind);
         }
         assert!(ask(&args("Ready? --expires-at 2026-02-31T00:00:00.000Z")).is_err());
+    }
+
+    // Regression: an update restarted the daemon, and every question that waited for an
+    // answer failed.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_waits_for_a_daemon_that_restarts() {
+        let state = |state: &str| Ok((200, json!({"state": state}).to_string().into_bytes()));
+        let away = || Err("Could not reach vapord.".to_owned());
+        let replies = std::cell::RefCell::new(std::collections::VecDeque::from([
+            state("open"),
+            away(),
+            Ok((503, b"{}".to_vec())),
+            state("open"),
+            away(),
+            state("resolved"),
+        ]));
+        let read = |_| std::future::ready(replies.borrow_mut().pop_front().unwrap());
+        assert_eq!(settle(None, read).await.unwrap()["state"], "resolved");
+
+        // It gives up on a daemon that stays away, and at the end of its own time.
+        let tries = std::cell::Cell::new(0);
+        let gone = |_| {
+            tries.set(tries.get() + 1);
+            std::future::ready(away())
+        };
+        assert_eq!(
+            settle(None, gone).await,
+            Err("Could not reach vapord.".into())
+        );
+        assert_eq!(tries.replace(0), 121);
+        assert!(settle(Some(5), gone).await.is_err());
+        assert_eq!(tries.get(), 6);
+        // A refusal is an answer.
+        let refused = |_| std::future::ready(Ok((404, b"{}".to_vec())));
+        assert!(settle(None, refused).await.is_err());
     }
 
     #[test]
