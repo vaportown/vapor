@@ -1696,6 +1696,7 @@ mod tests {
     #[tokio::test]
     async fn a_dismissal_or_a_direct_read_never_starts_an_inbox_turn() {
         let (state, record) = adopted("s1").await;
+        state.set_local_token("person".into());
         let db = state.vapor_store().unwrap();
         let dismissed = open_ask(&state, "dismiss").await;
         reply_to(&state, &dismissed, None);
@@ -1707,12 +1708,17 @@ mod tests {
                 tick(&state, later()).unwrap();
                 assert_eq!(db.inbox(&record).unwrap().len(), 1);
             }
-            // Reading from outside this session gives no receipt.
+            // The person can read it too, and that gives no receipt.
             let path = format!("/notifications/{}", row.id);
+            let bearer = "Bearer person".parse().unwrap();
             let outside = show(
                 State(state.clone()),
                 axum::http::Method::GET,
-                Some(Extension(ConnectInfo(Peer::Unknown))),
+                Reader {
+                    guard: Guard::new(state.clone(), HostRule::Socket, None),
+                    headers: HeaderMap::from_iter([(axum::http::header::AUTHORIZATION, bearer)]),
+                    peer: None,
+                },
                 Path(row.id.clone()),
             )
             .await;
