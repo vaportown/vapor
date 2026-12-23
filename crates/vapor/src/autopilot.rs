@@ -102,6 +102,9 @@ pub struct Pace {
     /// After this long without a key, the person has left the pane. Until then a limit is
     /// theirs to answer, and their session waits for no other one.
     pub person_left: Duration,
+    /// How long the client of an interrupted turn waits for the daemon's word before it opens.
+    /// A word that comes later is typed.
+    pub launch_word: Duration,
 }
 
 impl Default for Pace {
@@ -127,6 +130,7 @@ impl Default for Pace {
             rewalk_ceiling: Duration::from_secs(6 * 3600),
             limit_background_grace: Duration::from_secs(5),
             person_left: Duration::from_secs(60),
+            launch_word: Duration::from_secs(3),
         }
     }
 }
@@ -173,6 +177,7 @@ impl Pace {
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
             person_left: self.person_left / factor,
+            launch_word: self.launch_word / factor,
         }
     }
 }

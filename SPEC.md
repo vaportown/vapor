@@ -45,7 +45,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - Every prompt that waits for you is an item. One that Vapor can't read in full and with certainty offers no answers and opens in its pane. `[queue.unsure]`
-- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. Vapor then also answers whether to trust the folder that a session starts in. It answers for a repository around that folder, or for a folder that the session moved to, only if a login of the same client trusts it already. If one of your Codex logins has a folder as untrusted, the question waits for you on all of them. `[approvals.judge]`
+- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. Vapor then also answers whether to trust the folder that a session starts in. It answers for a repository around that folder, or for a folder that the session moved to, only if a login of the same client trusts it already. When the session moves to another login, your yes to either Claude Code or Codex counts. If one of your Codex logins has a folder as untrusted, the question waits for you on all of them. `[approvals.judge]`
 - Vapor never denies a permission request, and fixed rules leave money, secrets, and large deletions to you without asking the judge. `[approvals.person]`
 - With “Approve routine permissions” off, `--approvals off`, or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
 
@@ -81,7 +81,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Usage
 
 - The heading says for each client when its logins will be empty, when one is back, or how much is left. Where the pane has room, words beside the curve of all logins say when every login will be empty and what resets next. If the logins last, they say what percentage of the full weekly allowance will expire unused. `[usage.line]`
-- The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
+- The forecast counts only resets that are scheduled or that Vapor claims by itself, and only logins that work can reach without you, each of them once. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, how long that lasts, when it resets, and its speed over three hours, or why it can't be used. Empty logins of a client that stand next to each other share a row until you open it. A pane without room for every login shows the most important ones, one for each client first, and a row that opens the rest. `[usage.login]`
 - Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
