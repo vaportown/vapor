@@ -17,7 +17,9 @@ Use `on` to turn it back on. Add `--json` to print the whole list, including whe
 
 ## What each setting controls
 
-After you add a login, Vapor shows the first five choices once. Press Enter to keep them, or select a row, press Space to change it, and choose **Keep these**. On a new installation, Vapor suggests turning everything on. It waits for your choice before sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
+After you add a login, Vapor shows **Model quality** and the first five switches once. Press Enter to keep them, or select a row, press Space to change it, and choose **Keep these**. On a new installation, Vapor suggests **Best** and turns on all five switches. It waits for your choice before sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
+
+**Model quality** sets the default for new sessions when you don’t choose a model. **Best** selects each client’s strongest model. **Balanced** uses its usual level. Run `vapor settings model-quality` to see the current choice. Use `vapor settings model-quality balanced` to change it or `vapor settings model-quality best` to restore the default. Vapor saves the choice in `settings.json`.
 
 | Setting | What Vapor does and uses | When off | Where Vapor saves it |
 | --- | --- | --- | --- |
@@ -25,11 +27,11 @@ After you add a login, Vapor shows the first five choices once. Press Enter to k
 | **Approve routine permissions** (`approve-permissions`) | Answers the folder question at launch. Rules or a model on one of your logins can check a tool request and allow it once. | Vapor leaves requests to you. | `mode` in `approvals.json` |
 | **Continue incomplete turns** (`continue-turns`) | Retries after an error or limit. A model can read the request and reply and ask the agent to finish work it missed. These turns use your allowance. | Vapor sends no automatic continuation, recap, or follow-up. | `settings.json` and `auto_followup` in `approvals.json` |
 | **Switch logins at usage limits** (`switch-logins`) | Uses another login in the same pane. Vapor can copy the conversation to that login or change Antigravity’s active login. | The session waits for its own login. You can still switch by hand. | `settings.json` |
-| **Summarize sessions** (`summarize-sessions`) | By default, Claude reads session text to write titles and [chapter summaries](prompt-history.md). The daily budget starts at 20 cents of estimated usage. | No new automatic summaries. Your first request still supplies a title. | `auto_summary` in `vapor.db` |
+| **Summarize sessions** (`summarize-sessions`) | By default, Claude reads session text to write titles and [chapter summaries](prompt-history.md). The daily budget starts at 20 cents of estimated usage. For a Codex login kept in the Mac's keychain, the summary process gets your home folder so that macOS can open the keychain. Every other login gets an empty one. | No new automatic summaries. Your first request still supplies a title. | `auto_summary` in `vapor.db` |
 | **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. Reopened sessions keep their client. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
 | **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) in its last three days. | Vapor warns you and leaves renewal to you. | `settings.json` |
 
-Changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
+Switch changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
 
 ## What can override a setting
 

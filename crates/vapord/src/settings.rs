@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use vapor_notify::{Need, Reason};
 use vapor_proto::home::{HomeReply, Refusal};
-use vapor_proto::settings::{Row, Saved, Setting, Settings};
+use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
 #[derive(Debug, Default)]
@@ -211,7 +211,20 @@ pub(crate) fn read(state: &DaemonState) -> Settings {
 }
 
 fn list(current: &Current<'_>) -> Settings {
-    let confirmed = current.saved().is_ok_and(|saved| saved.confirmed.is_some());
+    let (confirmed, value, fixed) = match current.saved() {
+        Ok(file) => (
+            file.confirmed.is_some(),
+            file.model_quality.unwrap_or_default(),
+            None,
+        ),
+        Err(why) => (false, Quality::default(), Some(why)),
+    };
+    let quality = QualityRow {
+        value,
+        fixed,
+        best: String::new(),
+        balanced: String::new(),
+    };
     let rows = Setting::ALL
         .into_iter()
         .map(|setting| {
@@ -226,7 +239,7 @@ fn list(current: &Current<'_>) -> Settings {
     Settings {
         confirmed,
         rows,
-        quality: None,
+        quality: Some(quality),
     }
 }
 
@@ -252,6 +265,7 @@ struct Changes {
 fn prepare(
     current: &Current<'_>,
     to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
     confirm: bool,
 ) -> Result<Changes, No> {
     let state = current.state;
@@ -297,9 +311,15 @@ fn prepare(
         let file = fields.get_or_insert_with(|| before.clone());
         file.insert(key.into(), value);
     }
-    if confirm {
+    if confirm || quality.is_some() {
         let before = current.saved().map_err(failed)?;
-        if before.confirmed.is_none() {
+        if let Some(value) = quality
+            && value != before.model_quality.unwrap_or_default()
+        {
+            let file = changes.saved.get_or_insert_with(|| before.clone());
+            file.model_quality = Some(value);
+        }
+        if confirm && before.confirmed.is_none() {
             let file = changes.saved.get_or_insert_with(|| before.clone());
             file.confirmed = Some(DaemonState::now_secs());
         }
@@ -325,12 +345,18 @@ fn prepare(
     Ok(changes)
 }
 
-async fn change(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> Reply {
+async fn change(
+    state: &DaemonState,
+    to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+) -> Reply {
     let _writer = state.usage_notes().settings.writer.lock().await;
     let reader = state.clone();
-    let changes = crate::blocking::run(move || prepare(&Current::new(&reader), to, confirm))
-        .await
-        .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
+    let changes =
+        crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
+            .await
+            .map_err(|_| failed("Vapor couldn't read the settings. Try again."))??;
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
@@ -347,13 +373,23 @@ async fn change(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool)
     Ok(HomeReply::Done)
 }
 
+#[cfg(test)]
 pub(crate) async fn set(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> Reply {
+    set_choices(state, to, None, confirm).await
+}
+
+pub(crate) async fn set_choices(
+    state: &DaemonState,
+    to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+) -> Reply {
     #[cfg(test)]
     assert_ne!(state.effective_home_dir(), crate::state::default_home_dir());
     // A dropped connection must not release the lock while a file is still being written.
     let state = state.clone();
     crate::spawn_background(async move {
-        let result = change(&state, to, confirm).await;
+        let result = change(&state, to, quality, confirm).await;
         home::touch(&state);
         result
     })
@@ -395,6 +431,55 @@ mod tests {
         assert!(!ApprovalSettings::path(&dir).exists());
         let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
+    }
+
+    #[tokio::test]
+    async fn quality_survives_restart_and_a_broken_file_refuses_even_the_default() {
+        use vapor_proto::home::HomeRequest;
+
+        let dir = crate::TempDir::new("settings-quality");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        let choose = |quality| HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: Some(quality),
+            confirm: false,
+        };
+        let best = read(&state).quality.unwrap();
+        assert_eq!(best.value, Quality::Best);
+        assert!(best.fixed.is_none());
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Done
+        );
+        assert!(!path.exists());
+
+        fs::write(&path, r#"{"later":42,"claim-resets":false}"#).unwrap();
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Balanced)).await,
+            HomeReply::Done
+        );
+        drop(state);
+        let state = daemon(&dir);
+        let settings = read(&state);
+        assert_eq!(settings.quality.unwrap().value, Quality::Balanced);
+        assert!(!settings.confirmed);
+        assert!(!is_on(&state, ClaimResets));
+        let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.rest["later"], 42);
+
+        let broken = r#"{"model-quality":"unknown"}"#;
+        fs::write(&path, broken).unwrap();
+        let reason = read(&state).quality.unwrap().fixed.unwrap();
+        assert!(reason.contains("settings.json"));
+        assert_eq!(
+            home::carry_out(&state, choose(Quality::Best)).await,
+            HomeReply::Refused {
+                why: Refusal::Failed,
+                say: reason
+            }
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), broken);
     }
 
     #[tokio::test]
@@ -525,7 +610,7 @@ mod tests {
         let (wrapper, agent) = state.tokens().issue(&session.0, "report").unwrap().unwrap();
         let change = HomeRequest::Set {
             to: [(ClaimResets, false)].into(),
-            quality: None,
+            quality: Some(Quality::Balanced),
             confirm: true,
         };
         let app = crate::http::router(state.clone());
@@ -547,6 +632,10 @@ mod tests {
             );
             let allowed = expected == StatusCode::OK;
             assert_eq!(read(&state).confirmed, allowed);
+            assert_eq!(
+                read(&state).quality.unwrap().value == Quality::Balanced,
+                allowed
+            );
             assert_eq!(is_on(&state, ClaimResets), !allowed);
             assert_eq!(dir.join(Saved::FILE).exists(), allowed);
         }
@@ -652,21 +741,30 @@ mod tests {
         )
         .unwrap();
         let choices = Setting::FIRST_RUN.map(|setting| (setting, setting != ApprovePermissions));
-        assert!(set(&state, choices.into(), true).await.is_err());
+        let quality = Some(Quality::Balanced);
+        assert!(
+            set_choices(&state, choices.into(), quality, true)
+                .await
+                .is_err()
+        );
         drop(state);
 
         // The permissions file was saved first. The list must come back on restart.
         let state = daemon(&dir);
         let pending = read(&state);
         assert!(!pending.confirmed);
+        assert_eq!(pending.quality.as_ref().unwrap().value, Quality::Best);
         assert!(!pending.row(ApprovePermissions).unwrap().on);
         assert!(!pending.row(SummarizeSessions).unwrap().on);
         raw.execute_batch("DROP TRIGGER refuse_summary").unwrap();
-        set(&state, choices.into(), true).await.unwrap();
+        set_choices(&state, choices.into(), quality, true)
+            .await
+            .unwrap();
         drop(state);
 
         let saved = read(&daemon(&dir));
         assert!(saved.confirmed);
+        assert_eq!(saved.quality.as_ref().unwrap().value, Quality::Balanced);
         for (setting, on) in choices {
             assert_eq!(saved.row(setting).unwrap().on, on, "{setting:?}");
         }
@@ -794,7 +892,7 @@ mod tests {
             assert!(!row.on);
             let why = row.fixed.as_deref().unwrap();
             assert!(why.contains(name));
-            let Err(no) = prepare(&current, [(setting, true)].into(), false) else {
+            let Err(no) = prepare(&current, [(setting, true)].into(), None, false) else {
                 panic!("accepted a change disabled by {name}");
             };
             assert_eq!(no.1, why);
@@ -802,7 +900,7 @@ mod tests {
 
         // Keeping the list should save confirmation, never the service's temporary no.
         let keep = Setting::FIRST_RUN.map(|setting| (setting, settings.row(setting).unwrap().on));
-        let changes = prepare(&current, keep.into(), true).unwrap();
+        let changes = prepare(&current, keep.into(), None, true).unwrap();
         let mut file = changes.saved.unwrap();
         assert!(file.confirmed.take().is_some());
         assert_eq!(file, Saved::read(Some(saved)).unwrap());

@@ -92,7 +92,8 @@ const PROVIDER_FLAGS: &[&str] = &[
 const OPENCODE_OUTPUT_FLAGS: &[(&str, &str)] = &[("models", "all"), ("status", "json")];
 
 // The build script generates the completions without linking vapor-proto.
-const SWITCHES: &[&str] = &[
+const SETTING_NAMES: &[&str] = &[
+    "model-quality",
     "claim-resets",
     "approve-permissions",
     "continue-turns",
@@ -323,7 +324,7 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "settings",
         description: "See or change what Vapor does by itself",
-        subcommands: SWITCHES,
+        subcommands: SETTING_NAMES,
         flags: &["--json", "-h", "--help"],
     },
     CommandSpec {
@@ -400,10 +401,11 @@ fn generate_bash() -> String {
             let _ = writeln!(
                 out,
                 r#"            case "${{COMP_WORDS[COMP_CWORD-1]}}" in
+                model-quality) COMPREPLY=( $(compgen -W 'best balanced --json' -- "$cur") ); return 0 ;;
                 {}) COMPREPLY=( $(compgen -W 'on off --json' -- "$cur") ); return 0 ;;
-                on|off) COMPREPLY=( $(compgen -W '--json' -- "$cur") ); return 0 ;;
+                on|off|best|balanced) COMPREPLY=( $(compgen -W '--json' -- "$cur") ); return 0 ;;
             esac"#,
-                SWITCHES.join("|")
+                SETTING_NAMES[1..].join("|")
             );
         }
         if spec.name == "doctor" {
@@ -495,10 +497,11 @@ fn generate_zsh() -> String {
             let _ = writeln!(
                 out,
                 r#"            case "${{words[CURRENT-1]}}" in
+                model-quality) _values 'quality' 'best' 'balanced' '--json'; return ;;
                 {}) _values 'setting' 'on' 'off' '--json'; return ;;
-                on|off) _values 'output' '--json'; return ;;
+                on|off|best|balanced) _values 'output' '--json'; return ;;
             esac"#,
-                SWITCHES.join("|")
+                SETTING_NAMES[1..].join("|")
             );
         }
         if spec.name == "doctor" {
@@ -581,8 +584,12 @@ fn generate_fish() -> String {
         if spec.name == "settings" {
             let _ = writeln!(
                 out,
+                "complete -c vapor -n '{condition}; and test (commandline -opc)[-1] = model-quality' -a 'best balanced'"
+            );
+            let _ = writeln!(
+                out,
                 "complete -c vapor -n '{condition}; and contains -- (commandline -opc)[-1] {}' -a 'on off'",
-                SWITCHES.join(" ")
+                SETTING_NAMES[1..].join(" ")
             );
             let _ = write!(
                 condition,
@@ -741,13 +748,21 @@ mod tests {
 
     #[test]
     fn settings_complete_the_names_and_switch_values() {
-        use vapor_proto::settings::Setting;
+        use vapor_proto::settings::{Quality, Setting};
 
-        assert_eq!(SWITCHES, Setting::ALL.map(Setting::name));
+        assert_eq!(SETTING_NAMES[0], Quality::NAME);
+        assert_eq!(SETTING_NAMES[1..], Setting::ALL.map(Setting::name));
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let script = generate(shell);
-            for &name in SWITCHES {
+            for &name in SETTING_NAMES {
                 assert!(script.contains(name));
+            }
+            let quality = script
+                .lines()
+                .find(|s| s.contains(Quality::NAME) && s.contains("balanced"))
+                .unwrap();
+            for value in Quality::ALL {
+                assert!(quality.contains(value.name()));
             }
             assert!(script.contains("on off") || script.contains("'on' 'off'"));
         }
