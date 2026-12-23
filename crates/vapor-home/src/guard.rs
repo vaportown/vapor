@@ -289,22 +289,29 @@ mod tests {
         use std::time::Duration;
 
         const CHILD: &str = "VAPOR_TEST_BLOCKED_FRAME";
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(progress) = std::env::var_os(CHILD) {
+            // The terminal itself can't report which call got stuck.
+            let mut progress = std::fs::File::create_new(progress).unwrap();
             let mut tty = Tty::open().unwrap();
             let (into, _events) = channel();
             tty.listen(into);
+            writeln!(progress, "writing the frame").unwrap();
             let cancelled = tty.write(&vec![b'#'; 1024 * 1024]).is_err() && tty.signal().is_some();
+            writeln!(progress, "dropping the terminal").unwrap();
             drop(tty);
             // The test harness would itself print into the full terminal.
+            writeln!(progress, "exiting the process").unwrap();
             std::process::exit(if cancelled { 42 } else { 1 });
         }
 
+        let folder = tempfile::tempdir().unwrap();
+        let progress = folder.path().join("progress");
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let modes = || pair.master.get_termios().unwrap();
         let before = modes();
         let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
         command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);
-        command.env(CHILD, "1");
+        command.env(CHILD, &progress);
         let mut child = pair.slave.spawn_command(command).unwrap();
         let pid = child.process_id().unwrap().to_string();
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -329,8 +336,10 @@ mod tests {
         let signal = |name: &str| Command::new("kill").args([name, &pid]).status().unwrap();
         assert!(signal("-TERM").success());
         let Ok(status) = ended.recv_timeout(Duration::from_secs(2)) else {
+            let progress = std::fs::read_to_string(progress).unwrap_or_default();
             signal("-KILL");
-            panic!("the screen waited for a reader after SIGTERM");
+            let stage = progress.lines().last().unwrap_or("starting");
+            panic!("the screen waited for a reader after SIGTERM while {stage}");
         };
         assert_eq!(status.unwrap().exit_code(), 42);
         assert_eq!(modes(), before);

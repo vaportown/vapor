@@ -7,7 +7,8 @@ use crate::home::sessions::tests::task;
 use serde_json::{Value, json};
 use vapor_proto::home::{Effort, HomeRequest};
 use vapor_proto::{
-    AccountReadiness, BasisPoints, ProviderKind, QuotaWindow, TaskOrigin, TaskState, UsageSnapshot,
+    AccountReadiness, AcquireLeaseRequest, BasisPoints, ModelTier, ProviderKind, QuotaWindow,
+    SessionId, TaskOrigin, TaskState, UsageSnapshot,
 };
 
 /// A daemon with its own folder.
@@ -128,9 +129,73 @@ async fn a_row_has_what_some_login_offers_at_its_newest_release() {
     // Neither login offers Fable, so it isn't on the board.
     let board = ["Claude: Opus claude-opus-5-6 Ready, Sonnet claude-sonnet-5 Ready"];
     assert_eq!(place.board(), board);
-    let offers = launch(&place.1, Family::Opus).unwrap();
-    let logins: Vec<_> = offers.iter().map(|o| o.login.0.as_str()).collect();
-    assert_eq!(logins, ["claude:b", "claude:a"]);
+}
+
+// [prompt.newest]
+#[tokio::test]
+async fn a_login_with_an_older_release_or_a_lower_level_comes_after_the_others() {
+    let place = Place::new();
+    let now = DaemonState::now_secs();
+    let used = BasisPoints(4_000);
+    for (day, login) in ["claude:old", "claude:low", "claude:max"]
+        .iter()
+        .enumerate()
+    {
+        let until = now + 90_000 * (1 + day as Secs);
+        place.week(login, used, until).await;
+    }
+    let answer = |login: &str, release: &str, efforts: &[&str]| {
+        let offer = json!({
+            "login": login, "family": "opus", "release": release, "efforts": efforts,
+        });
+        json!({"folder": "", "program": "", "asked": 1, "read": 1, "offers": [offer]})
+    };
+    let lists = json!({
+        "claude:old": answer("claude:old", "claude-opus-5-5", &["high", "ultra"]),
+        "claude:low": answer("claude:low", "claude-opus-5-6", &["low", "high"]),
+        "claude:max": answer("claude:max", "claude-opus-5-6", &["high", "max"]),
+    });
+    place.write(".cache/vapor/models.json", &lists);
+    let opus = || read(&place.1).remove(0).models.remove(0);
+    let all = [Effort::Low, Effort::High, Effort::Max];
+    assert_eq!(opus().efforts, all, "ultra belongs to the older release");
+    assert_eq!(opus().order, ["claude:low", "claude:max", "claude:old"]);
+
+    // A session takes the logins in the same order.
+    let mut request = AcquireLeaseRequest {
+        session_id: SessionId("one".into()),
+        host_id: place.1.host_id().clone(),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Standard,
+        exclude_accounts: vec![AccountId("claude:old".into())],
+        allow_model_fallback: true,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 60,
+    };
+    for login in &opus().order[..2] {
+        let lease = place.1.acquire_lease(request.clone()).await.unwrap();
+        assert_eq!(&lease.unwrap().account_id.0, login);
+        request.exclude_accounts.push(AccountId(login.clone()));
+    }
+
+    let max = choice(Family::Opus, Effort::Max, "/src/api");
+    set_default(&place.1, max).await.unwrap();
+    assert_eq!(opus().order, ["claude:max", "claude:low", "claude:old"]);
+
+    // Only the older release has room, and the row says so.
+    let newest = || (opus().release.unwrap(), opus().newest);
+    assert_eq!(newest(), ("claude-opus-5-6".into(), None));
+    for login in ["claude:low", "claude:max"] {
+        place.week(login, BasisPoints::FULL, now + 500_000).await;
+    }
+    assert_eq!(opus().order, ["claude:old"]);
+    let want = ("claude-opus-5-5".into(), Some("claude-opus-5-6".into()));
+    assert_eq!(newest(), want);
+    place
+        .week("claude:old", BasisPoints::FULL, now + 90_000)
+        .await;
+    assert_eq!(opus().newest, None, "nothing can start");
 }
 
 #[tokio::test]
@@ -167,7 +232,7 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
         .login("claude:c", ProviderKind::Claude, AccountReadiness::Ready)
         .await;
     assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 Ready"]);
-    assert_eq!(launch(&place.1, Family::Opus).unwrap().len(), 1);
+    assert_eq!(launch(&place.1, Family::Opus), Ok(()));
 }
 
 #[tokio::test]
@@ -177,15 +242,19 @@ async fn the_last_tenth_is_no_room_while_a_mission_is_active() {
     place.week("claude:a", BasisPoints(9_200), reset).await;
     place.answers(&[("claude:a", "opus", "claude-opus-5-6")]);
     let mut shelf = Shelf::read(&place.1);
-    let room = |shelf: &Shelf| shelf.model(Family::Opus).unwrap().room;
-    assert_eq!(room(&shelf), Room::Ready, "no mission is active");
+    let opus = |shelf: &Shelf| {
+        let opus = shelf.model(Family::Opus).unwrap();
+        (opus.room, opus.order.len())
+    };
+    let ready = (Room::Ready, 1);
+    assert_eq!(opus(&shelf), ready, "no mission is active");
 
     shelf.reserve = Some(Vec::new());
     let until = Some(reset - RESERVE_ENDS_SECS);
-    assert_eq!(room(&shelf), Room::UsedUp { until });
+    assert_eq!(opus(&shelf), (Room::UsedUp { until }, 0));
     // The manager can go on with the other login.
     shelf.reserve = Some(vec![AccountId("codex:b".into())]);
-    assert_eq!(room(&shelf), Room::Ready);
+    assert_eq!(opus(&shelf), ready);
 }
 
 #[tokio::test]
