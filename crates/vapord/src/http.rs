@@ -112,10 +112,6 @@ pub fn router(state: DaemonState) -> Router {
     router_with_auth(state, None)
 }
 
-pub(crate) fn relay_router(state: DaemonState) -> Router {
-    scoped_router(state, None, false, HostRule::Relay)
-}
-
 /// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints,
 /// optionally requiring `Authorization: Bearer <token>` on all `/v1/*` routes except
 /// `/v1/health` and `/healthz`.
@@ -1030,9 +1026,7 @@ async fn attach_task(
     peer: crate::prompt_history::Origin,
     PrivateJson(req): PrivateJson<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    if matches!(rule, HostRule::Remote | HostRule::Relay)
-        && req.host_id.as_ref() == Some(state.host_id())
-    {
+    if rule == HostRule::Remote && req.host_id.as_ref() == Some(state.host_id()) {
         return Err((
             StatusCode::FORBIDDEN,
             "Register the wrapper on its own host.".into(),

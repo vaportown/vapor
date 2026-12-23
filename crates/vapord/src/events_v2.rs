@@ -567,8 +567,6 @@ pub(crate) enum HostRule {
     Remote,
     /// A Unix socket: `Host` is absent or names a loopback address.
     Socket,
-    /// Requests the relay agent builds in this process: they carry no `Host`.
-    Relay,
 }
 
 #[derive(Clone)]
@@ -604,8 +602,8 @@ fn split_host(host: &str) -> Option<(&str, Option<u16>)> {
 
 fn host_allowed(rule: HostRule, host: Option<&str>) -> bool {
     match (rule, host) {
-        (HostRule::Remote, _) | (HostRule::Relay, None) | (HostRule::Socket, None) => true,
-        (HostRule::Relay, Some(_)) | (HostRule::Loopback(_), None) => false,
+        (HostRule::Remote, _) | (HostRule::Socket, None) => true,
+        (HostRule::Loopback(_), None) => false,
         (HostRule::Socket, Some(host)) => {
             split_host(host).is_some_and(|(name, _)| loopback_name(name))
         }
@@ -632,12 +630,6 @@ pub(crate) fn refusal(
     check_page_headers(rule, method, headers)?;
     if matches!(*method, Method::GET | Method::HEAD) {
         return Ok(None);
-    }
-    if rule == HostRule::Relay {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "this route does not accept changes through Cloud Relay",
-        ));
     }
     bearer_writer(headers, token, auth_token, issued).map(Some)
 }
@@ -1296,22 +1288,13 @@ pub(crate) mod tests {
             .map(|r| r.0),
             Some(StatusCode::UNAUTHORIZED)
         );
-        // The socket accepts no Host or a loopback one; the relay accepts no Host.
+        // The socket accepts no Host or a loopback one.
         let socket = |h: &[(&'static str, &str)]| {
             refusal(HostRule::Socket, &get, &headers(h), None, None, &none).err()
         };
         assert_eq!(socket(&[]), None);
         assert_eq!(socket(&[("host", "localhost")]), None);
         assert!(socket(&[("host", "evil.example")]).is_some());
-        let relay = |m: &Method, h: &[(&'static str, &str)]| {
-            refusal(HostRule::Relay, m, &headers(h), Some("t"), None, &none).err()
-        };
-        assert_eq!(relay(&get, &[]), None);
-        assert!(relay(&get, &[("host", "127.0.0.1:7845")]).is_some());
-        assert_eq!(
-            relay(&post, &[json, ("authorization", "Bearer t")]).map(|r| r.0),
-            Some(StatusCode::FORBIDDEN)
-        );
         // A write names its writer: the person for the local token, or whatever an
         // issued token stands for, and a token the daemon did not issue is refused.
         let issued = |presented: &str| {

@@ -1,8 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The outbound relay's byte transport. WebSocket framing, authorization, RPC
-//! dispatch and lifecycle stay with vapord; this process only establishes TLS.
+//! Carries the client's bytes to a daemon on another host over TLS.
 use std::io::{BufRead, Read};
 use tokio::io::{AsyncWriteExt, copy};
 
@@ -15,20 +14,16 @@ pub(super) fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let origin = origin.trim_end();
     if origin.len() > 2048 {
-        return Err("invalid relay origin".into());
+        return Err("invalid origin".into());
     }
-    let validated = vapord::relay::http_to_ws_origin(origin)?;
-    let uri: hyper::Uri = validated.parse().map_err(|_| "invalid relay origin")?;
-    if uri.scheme_str() != Some("wss") {
+    let uri: hyper::Uri = origin.parse().map_err(|_| "invalid origin")?;
+    if !matches!(uri.scheme_str(), Some("https" | "wss")) {
         return Err("TLS origin required".into());
     }
-    let host = uri
-        .host()
-        .ok_or("missing relay host")?
-        .trim_matches(['[', ']']);
+    let host = uri.host().ok_or("missing host")?.trim_matches(['[', ']']);
     let name =
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
-    vapord::relay::install_tls_provider();
+    vapor_tls::install_default_provider();
     let config = vapor_tls::client_config().map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

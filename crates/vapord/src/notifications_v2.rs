@@ -647,12 +647,12 @@ fn body<T: serde::de::DeserializeOwned>(
 }
 
 /// Refuses a write that did not come from this host: notifications change only
-/// through a loopback listener or the daemon's socket, never through Cloud Relay or
-/// a listener on another interface.
+/// through a loopback listener or the daemon's socket, never through a listener on
+/// another interface.
 fn on_this_host(rule: HostRule) -> Result<(), Refused> {
     match rule {
         HostRule::Loopback(_) | HostRule::Socket => Ok(()),
-        HostRule::Remote | HostRule::Relay => Err(refuse(
+        HostRule::Remote => Err(refuse(
             StatusCode::FORBIDDEN,
             "notifications change only through a request made on this host",
         )),
@@ -1130,37 +1130,21 @@ mod tests {
         assert!(rows(&state, false).is_empty());
     }
 
-    // Cloud Relay forwards no notification route, and the routes refuse a change
-    // through the relay or a listener on another interface even if one were forwarded.
     #[tokio::test]
-    async fn relay_and_other_hosts_change_nothing() {
+    async fn a_request_from_another_host_answers_nothing() {
         use tower::ServiceExt;
         let (state, _) = adopted("s1").await;
-        state.set_local_token("t".into());
         let db = state.vapor_store().unwrap();
         let id = declared(&db, &state, "ask/q1", Urgency::Active);
-        let relay = crate::http::relay_router(state.clone());
         let answer = json!({"request_id": "p1", "action": "reply", "text": "yes"});
-        for path in [
-            format!("/v2/notifications/{id}/answer"),
-            "/v2/notifications".to_owned(),
-            format!("/v2/notifications/{id}"),
-        ] {
-            let (status, _) =
-                crate::relay::execute_rpc(&relay, "POST", &path, Some(answer.clone())).await;
-            assert_eq!(status, 403, "{path}");
-            let (status, _) = crate::relay::execute_rpc(&relay, "GET", &path, None).await;
-            assert_eq!(status, 403, "{path}");
-        }
-        let direct = axum::http::Request::post(format!("/v2/notifications/{id}/answer"))
+        let request = axum::http::Request::post(format!("/notifications/{id}/answer"))
             .header("content-type", "application/json")
             .header("authorization", "Bearer t")
             .body(axum::body::Body::from(answer.to_string()))
             .unwrap();
-        let status = relay.oneshot(direct).await.unwrap().status();
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert!(on_this_host(HostRule::Remote).is_err());
-        assert!(on_this_host(HostRule::Relay).is_err());
+        let outside = crate::events_v2::routes(state.clone(), HostRule::Remote, Some("t".into()));
+        let status = outside.with_state(state.clone()).oneshot(request).await;
+        assert_eq!(status.unwrap().status(), StatusCode::FORBIDDEN);
         assert!(on_this_host(HostRule::Socket).is_ok());
         assert!(on_this_host(HostRule::Loopback(1)).is_ok());
         assert_eq!(
