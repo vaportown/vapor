@@ -791,6 +791,7 @@ async fn standalone_openrouter() {
             &account,
             Login::new(ID, GRANT.as_bytes()).unwrap(),
             Some(MODEL.into()),
+            None,
         )
         .await
         .unwrap()
@@ -805,6 +806,7 @@ async fn standalone_openrouter() {
             &root,
             &account,
             Login::new(ID, GRANT.as_bytes()).unwrap(),
+            None,
             None,
         )
         .await
