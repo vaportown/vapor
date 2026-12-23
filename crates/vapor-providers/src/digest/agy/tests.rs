@@ -294,7 +294,10 @@ fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
     let brain = home.join(".gemini/antigravity-cli/brain");
     let old = brain.join(OWN);
     fs::create_dir_all(&old).unwrap();
-    let began = old.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(60);
+    // Even a conversation from just one second earlier belongs to somebody else.
+    let at = old.metadata().unwrap();
+    let made = at.created().or_else(|_| at.modified()).unwrap();
+    let began = made + std::time::Duration::from_secs(1);
     let mut command = super::exchange::command(home, &home.join("agy"), home);
     command.args(["conversations", "clean", "--yes"]);
     forget::run(command, &brain, OWN, began);
