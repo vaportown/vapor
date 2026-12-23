@@ -6333,6 +6333,9 @@ set -eu
 test "$HOME/agy" = "$0"
 test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
 if [ "$1" = conversations ]; then
+    # 1.6.3 needs about this long, and says what it found before it removes it.
+    test ! -e "$HOME/like-1.6.3" || sleep 0.2
+    echo "Matched 1 conversation(s) to delete"
     printf '%s\n' "$*" >> "$HOME/removed"
     exit 0
 fi
@@ -6399,6 +6402,57 @@ IFS= read -r line && cat "$HOME/answer"
         let tmp = PrivateTempDir::create().unwrap();
         let unused = agy_reviewer(tmp.path(), |_| {}, "");
         check_review_cleanup(tmp.path(), unused);
+    }
+
+    // Second look: a session that ends in the middle of a turn drops its spare, and
+    // the program ends a moment later. Nobody reads the client's first line then, so
+    // the closed pipe stops it, and the conversation stays in the person's list.
+    #[cfg(unix)]
+    #[test]
+    fn second_look_a_spare_leaves_no_conversation_when_its_session_ends() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        const CHILD: &str = "VAPOR_TEST_SPARE_AT_THE_END";
+        if std::env::var_os(CHILD).is_some() {
+            let home = std::env::current_dir().unwrap();
+            let standby = JudgeStandby::default();
+            standby.slot.lock().unwrap().ready = Some(agy_reviewer(&home, |_| {}, ""));
+            return;
+        }
+        let tmp = PrivateTempDir::create().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        fs::write(home.join("like-1.6.3"), b"").unwrap();
+        let (mut ended, held) = io::pipe().unwrap();
+        let fd = held.as_raw_fd();
+        let mut session = Command::new(std::env::current_exe().unwrap());
+        session
+            .args([
+                "--exact",
+                "judge::tests::second_look_a_spare_leaves_no_conversation_when_its_session_ends",
+            ])
+            .current_dir(&home)
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("TMPDIR", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        // SAFETY: only fcntl runs between fork and exec, on a descriptor that stays open.
+        unsafe {
+            session.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        assert!(session.status().unwrap().success());
+        // Every program that the session started holds the other end until it ends.
+        drop(held);
+        ended.read_to_end(&mut Vec::new()).unwrap();
+        assert_eq!(
+            fs::read_to_string(home.join("removed")).unwrap_or_default(),
+            format!("conversations clean --yes {REVIEW_ID}\n")
+        );
     }
 
     #[test]
