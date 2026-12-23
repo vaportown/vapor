@@ -148,3 +148,20 @@ fn a_session_whose_login_is_signed_out_still_opens_where_there_is_less() {
     assert_eq!(while_it_runs.as_deref(), Some("claude:less"));
     assert_eq!(opens_again_on(lists, logins), "claude:less");
 }
+
+// [limit.switch]
+/// The same when the provider has blocked the session's own login. It can't open there either.
+#[test]
+fn a_session_whose_login_is_blocked_still_opens_where_there_is_less() {
+    let lists: &[(&str, &str, &str, &[&str])] = &[
+        ("claude:own", "opus", "claude-opus-5-6", ALL),
+        ("claude:less", "opus", "claude-opus-5-6", &ALL[..2]),
+    ];
+    let mut own = login("claude:own", 20, None);
+    own.readiness = AccountReadiness::Limited {
+        resets_at_secs: None,
+        reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+    };
+    let on = opens_again_on(lists, [own, login("claude:less", 20, None)]);
+    assert_eq!(on, "claude:less");
+}
