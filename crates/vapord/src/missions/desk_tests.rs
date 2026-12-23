@@ -1719,7 +1719,7 @@ fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
 }
 
 #[test]
-fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
+fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where() {
     let bed = Bed::new();
     let app = repository(&bed);
     let id = bed.works("Uploads");
@@ -1731,6 +1731,7 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert!(said.contains(&format!("vapor/{id}/w1")), "{said}");
 
     std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    std::fs::write(copy.join(".gitignore"), "build/\n").unwrap();
     git(&copy, &["add", "-A"]);
     git(&copy, &["commit", "-qm", "Add a"]);
     bed.finish(&worker, "Done.");
@@ -1740,7 +1741,24 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     assert_eq!(bed.stand.world().open, [app.clone(), copy.clone()]);
     bed.wait(600);
     assert!(copy.exists(), "its work isn't merged");
+    // An earlier warning about the merge must not hide the ignored report.
+    let build = copy.join("build");
+    std::fs::create_dir(&build).unwrap();
+    let report = build.join("results.pdf");
+    std::fs::write(&report, "only copy").unwrap();
     git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    bed.wait(600);
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "only copy");
+    let notes = bed.log(&id, EntryKind::Note);
+    let kept: Vec<_> = notes
+        .iter()
+        .filter(|line| line.contains("Git ignores"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{notes:?}");
+    assert!(kept[0].contains(copy.to_str().unwrap()) && kept[0].contains("build"));
+    std::fs::remove_file(report).unwrap();
+    std::fs::remove_dir(build).unwrap();
     bed.wait(600);
     assert!(!copy.exists());
 }
