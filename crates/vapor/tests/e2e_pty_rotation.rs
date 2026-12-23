@@ -6122,7 +6122,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         frame: &str,
         tenths: u32,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
-        run_approval_with(label, frame, tenths, false)
+        run_approval_with(label, frame, tenths, false, 200)
     }
 
     fn run_approval_with(
@@ -6130,6 +6130,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         frame: &str,
         tenths: u32,
         redraw: bool,
+        cols: u16,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
         let dir = unique_temp_dir(label);
         let cfg = dir.join("cfg");
@@ -6144,7 +6145,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId(format!("e2e-{label}"));
-        config.cols = 200;
+        config.cols = cols;
         config.pace = fast_pace();
         config.approvals.mode = ApprovalMode::Auto;
 
@@ -6363,6 +6364,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             samples::CLAUDE_COMMAND_APPROVAL,
             40,
             true,
+            200,
         );
         assert!(captured.contains("DONE keys=[0a]"), "captured:\n{captured}");
         assert_eq!(
@@ -6388,6 +6390,28 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             needs_you.contains(&AttentionKind::Permission),
             "{needs_you:?}"
         );
+    }
+
+    /// Nobody has opened this session's pane, so it has 24 rows. Only the end of the
+    /// request is on the screen.
+    // [queue.unsure]
+    fn real_pty_a_request_taller_than_its_pane_needs_the_person() {
+        let frame = samples::command_request(vapor_vt::ProviderKind::ClaudeCode, 80);
+        let (captured, records, needs_you) =
+            run_approval_with("approval-tall", &frame, 15, false, 80);
+        assert!(captured.contains("DONE keys=[]"), "captured:\n{captured}");
+        assert_eq!(
+            &approval_states(&records)[..2],
+            [ApprovalState::Reviewing, ApprovalState::Escalated],
+            "{records:?}"
+        );
+        assert!(records.iter().all(|r| r.judge.is_none()), "{records:?}");
+        assert_eq!(needs_you, [AttentionKind::Permission]);
+        let said = vapor_vt::encode_osc_7501(
+            vapor_vt::ProgramStatus::Blocked,
+            "Part of the request is off the screen. Review it in the session.",
+        );
+        assert!(captured.contains(&said), "captured:\n{captured}");
     }
 
     /// Claude Code's question about a conversation another account started, or its
@@ -11772,6 +11796,90 @@ exit 8
         );
     }
 
+    /// While the next client starts, Claude Code adds a row to its own file that begins no turn:
+    /// the title it gives the conversation, or the end of a background command. The refusal
+    /// stands as it did, and the move goes through with the client that was started for it.
+    fn real_pty_claude_row_without_a_turn_leaves_the_move_alone() {
+        let title = serde_json::json!({
+            "type": "ai-title", "sessionId": "SESSION", "aiTitle": "Export",
+        });
+        let report = serde_json::json!({
+            "type": "queue-operation", "operation": "enqueue", "sessionId": "SESSION",
+            "content": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"make check\" completed (exit code 0)</summary>\n</task-notification>",
+        });
+        let mut wrong = Vec::new();
+        for (what, row) in [("a title", title), ("a background report", report)] {
+            let starts = claude_move_with_a_row(&row);
+            if starts != 1 {
+                wrong.push(format!(
+                    "after {what} the next client started {starts} times"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Moves a Claude session that adds `row` to its file while the next client starts, and
+    /// returns how often the next client was started.
+    fn claude_move_with_a_row(row: &serde_json::Value) -> usize {
+        let dir = unique_temp_dir("row-without-turn");
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(a.join("projects").join(&slug)).unwrap();
+        fs::create_dir_all(a.join("sessions")).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let history: String = claude_turn("Move the export to the new interface.", 1)
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect();
+        fs::write(dir.join("history"), history).unwrap();
+        fs::write(dir.join("row"), format!("{row}\n")).unwrap();
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+[ "$1" = "--session-id" ] || exit 7
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+cat history > "$log"
+now=$({STAMP})
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{idle}'
+while [ ! -e starts ]; do sleep 0.02; done
+sed "s/SESSION/$id/" row >> "$log"
+: > added
+IFS= read -r unexpected || :
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf x >> starts\nstty -echo\n\
+                 while [ ! -e added ]; do sleep 0.02; done\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (outcome, screen, _, _) = run_claude_pool(
+            config,
+            &[("claude:a", &a, &first), ("claude:b", &b, &second)],
+        );
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert_eq!(outcome.active_account_id, AccountId("claude:b".into()));
+        fs::read(dir.join("starts")).unwrap().len()
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -11802,6 +11910,7 @@ exit 8
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
+        real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
@@ -11940,6 +12049,7 @@ exit 8
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
         real_pty_escalates_a_hard_floor_command_without_a_key,
+        real_pty_a_request_taller_than_its_pane_needs_the_person,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
