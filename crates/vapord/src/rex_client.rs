@@ -139,6 +139,17 @@ pub trait RexClient: Send + Sync {
         Ok(())
     }
 
+    /// The `rex` program. A stand-in that runs inside a test has none.
+    fn program(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// What a pane runs for the session `id`: `vapor <client> --task <id>`. The prompt stays in
+    /// the session's record, so that no process list shows it.
+    fn session_command(&self, id: &str, client: &str) -> Vec<String> {
+        wrapper(id, client, None)
+    }
+
     /// The server generation and exact pane must come from one connection.
     fn recovery_view(&self, _block: &str) -> Option<View> {
         None
@@ -805,6 +816,14 @@ impl CliRexClient {
 }
 
 impl RexClient for CliRexClient {
+    fn program(&self) -> Option<PathBuf> {
+        self.resolve_binary().ok()
+    }
+
+    fn session_command(&self, id: &str, client: &str) -> Vec<String> {
+        wrapper(id, client, self.daemon_url.as_deref())
+    }
+
     fn recovery_view(&self, block: &str) -> Option<View> {
         View::inspect(&self.resolve_binary().ok()?, block, None)
     }
@@ -1433,6 +1452,15 @@ pub fn resolve_vapor_binary() -> String {
         return homebrew.to_string_lossy().into_owned();
     }
     "vapor".to_string()
+}
+
+/// The environment travels inside the command, because a pane gets a login shell's.
+fn wrapper(id: &str, client: &str, daemon_url: Option<&str>) -> Vec<String> {
+    let mut command = vec!["/usr/bin/env".into(), format!("VAPOR_TASK_ID={id}")];
+    command.extend(daemon_url.map(|url| format!("VAPOR_DAEMON_URL={url}")));
+    command.extend([resolve_vapor_binary(), client.into()]);
+    command.extend(["--task".into(), id.into()]);
+    command
 }
 
 /// The command a pane runs, after Rex's own flags: `-- /usr/bin/env NAME=VALUE... vapor
