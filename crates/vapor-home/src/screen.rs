@@ -95,6 +95,8 @@ struct Side {
     /// The item that the pointer came to last. A key forgets it.
     pointed: Option<Item>,
     shown: Option<Item>,
+    /// The same, but for the choice of a model, which has the column only while it is open.
+    kept: Option<Item>,
     scroll: Scroll,
 }
 
@@ -585,7 +587,7 @@ impl Screen {
         let items = [
             self.side.pointed.clone(),
             self.highlighted(),
-            self.side.shown.clone(),
+            self.side.kept.clone(),
             first.map(request),
             newest.map(|session| (Which::Sessions, session.id.clone())),
         ];
@@ -595,6 +597,9 @@ impl Screen {
             self.side.scroll = Scroll::default();
         }
         self.side.shown = item;
+        if let Some(item) = self.side.shown.as_ref().filter(|i| i.0 != Which::Prompt) {
+            self.side.kept = Some(item.clone());
+        }
         self.shade();
         // Enter does something else than usual for a moment, so a row says what.
         let hidden = self.hidden_request();
