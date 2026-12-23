@@ -27,8 +27,8 @@ impl Place {
         DaemonState::new(Default::default(), Some(path), None).with_home_dir(dir.path().into())
     }
 
-    async fn login(&self, id: &str, provider: ProviderKind, readiness: AccountReadiness) {
-        let login = AccountRecord {
+    fn account(id: &str, provider: ProviderKind, readiness: AccountReadiness) -> AccountRecord {
+        AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
             label: id.into(),
@@ -41,19 +41,23 @@ impl Place {
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
-        };
+        }
+    }
+
+    async fn login(&self, id: &str, provider: ProviderKind, readiness: AccountReadiness) {
+        let login = Self::account(id, provider, readiness);
         self.1.upsert_account(login).await.unwrap();
     }
 
     /// Adds a Claude login that used this much of the week that ends then.
     async fn week(&self, id: &str, used: BasisPoints, until: Secs) {
-        self.login(id, ProviderKind::Claude, AccountReadiness::Ready)
-            .await;
-        let now = DaemonState::now_secs();
-        let mut logins = logins(&self.1, now).into_iter();
-        let mut login = logins.find(|l| l.id.0 == id).unwrap();
+        self.week_for(id, ProviderKind::Claude, used, until).await;
+    }
+
+    async fn week_for(&self, id: &str, provider: ProviderKind, used: BasisPoints, until: Secs) {
+        let mut login = Self::account(id, provider, AccountReadiness::Ready);
         login.usage = Some(UsageSnapshot {
-            observed_at_secs: now,
+            observed_at_secs: DaemonState::now_secs(),
             weekly: Some(QuotaWindow {
                 used,
                 resets_at_secs: Some(until),
@@ -218,6 +222,86 @@ async fn a_login_that_has_not_answered_offers_a_guess_without_a_name() {
         place.board(),
         ["Codex: Astra ? Ready, Sol ? Ready, Terra ? Ready"]
     );
+}
+
+// [limit.wait] [limit.other-client]
+#[tokio::test]
+async fn a_waiting_session_names_the_first_reset_it_can_use() {
+    use vapor_proto::home::SessionState::{Done, WaitingForUsage};
+    use vapor_proto::{AttentionKind, RESUME_FACET, TaskAttention};
+
+    let place = Place::new();
+    let state = &place.1;
+    let now = DaemonState::now_secs();
+    let (other, same, own) = (now + 600, now + 3600, now + 7200);
+    place.week("claude:a", BasisPoints::FULL, own).await;
+    place.week("claude:b", BasisPoints::FULL, same).await;
+    place.week("claude:c", BasisPoints::FULL, now + 60).await;
+    place
+        .week_for("codex:a", ProviderKind::Codex, BasisPoints::FULL, other)
+        .await;
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("claude:b", "opus", "claude-opus-5-6"),
+        ("claude:c", "sonnet", "claude-sonnet-5-2"),
+        ("codex:a", "sol", "gpt-6.2-sol"),
+    ]);
+    assert_eq!(
+        Shelf::read(state).model(Family::Sol).unwrap().room,
+        Room::UsedUp { until: Some(other) }
+    );
+    let mut waiting = task("waiting");
+    waiting.model = Some("claude-opus-5-6".into());
+    waiting.account_id = Some(AccountId("claude:a".into()));
+    waiting.attention = Some(TaskAttention {
+        kind: AttentionKind::Limit,
+        message: String::new(),
+        since_secs: now,
+    });
+    let shown = |task: &vapor_proto::TaskRecord| {
+        state.hold_tasks().upsert(task.clone());
+        crate::home::sessions::read(state, &[]).1[0].state
+    };
+    let at = |time| WaitingForUsage { until: Some(time) };
+    assert_eq!(shown(&waiting), at(other));
+    let results = crate::home::sessions::search(state, "waiting").0;
+    assert_eq!(results[0].state, at(other));
+    state.usage_notes().keep_same_client(true);
+    assert_eq!(shown(&waiting), at(same));
+    let model = waiting.model.take();
+    assert_eq!(shown(&waiting), at(now + 60));
+    waiting.model = model;
+    state.usage_notes().keep_same_client(false);
+    waiting.facets.insert(
+        RESUME_FACET.into(),
+        json!({"id":"saved","account_id":"claude:a"}),
+    );
+    assert_eq!(shown(&waiting), at(same));
+    waiting.facets.remove(RESUME_FACET);
+    place.write(
+        ".config/vapor/settings.json",
+        &json!({"switch-logins": "bad"}),
+    );
+    assert_eq!(shown(&waiting), at(own));
+    place.write(
+        ".config/vapor/settings.json",
+        &json!({"switch-logins":false}),
+    );
+    assert_eq!(shown(&waiting), at(own));
+    waiting.account_id = None;
+    assert_eq!(shown(&waiting), WaitingForUsage { until: None });
+    place.write(
+        ".config/vapor/settings.json",
+        &json!({"switch-logins":true}),
+    );
+    assert_eq!(shown(&waiting), at(other));
+    place
+        .login("claude:b", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    assert_eq!(shown(&waiting), WaitingForUsage { until: None });
+    waiting.attention = None;
+    waiting.state = TaskState::Idle;
+    assert_eq!(shown(&waiting), Done);
 }
 
 #[tokio::test]
