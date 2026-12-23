@@ -6034,9 +6034,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     CompletedTurnRead::NotCompleted => TurnRead::None,
                     CompletedTurnRead::NoTranscript => {
                         let raw_tail = active.screen.tail_text(100);
-                        let clean = vapor_core::approval::redact_secrets(
-                            &vapor_providers::antigravity::sanitize_public_screen_tail(&raw_tail),
-                        );
+                        let clean =
+                            vapor_providers::antigravity::sanitize_public_screen_tail(&raw_tail);
                         let trimmed = clean.trim();
                         if trimmed.is_empty() {
                             return TurnRead::None;
@@ -6630,7 +6629,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         Ok(Some(offer)) => {
                             let target_account = &offer.account;
-                            let screen_tail = active.screen.tail_text(80);
+                            let screen_tail =
+                                vapor_core::secrets::redact_secrets(&active.screen.tail_text(80));
                             let built_handoff = if let Some(prior) = evidence.forward {
                                 evidence.source.action.forward(
                                     prior,

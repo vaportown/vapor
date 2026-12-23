@@ -225,6 +225,72 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(late, Err(gone));
 }
 
+// [missions.turn]
+#[tokio::test]
+async fn only_confirmed_permission_choices_reach_the_mission_log() {
+    use vapor_proto::home::Role;
+    use vapor_proto::missions::{EntryKind, FACET, facet};
+
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let new = NewMission {
+        key: "release".into(),
+        title: "Ship".into(),
+        brief: "Check both builds.".into(),
+        folder: "/w".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&new, 1).unwrap();
+    let id = session(&state, "s1").await;
+    state
+        .change_session(&id, |task| {
+            task.facets
+                .insert(FACET.into(), facet(&mission.id, Role::Worker));
+        })
+        .await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("A permission request"));
+    for (number, choice, pressed) in [(1, ALLOW, false), (2, ALLOW, true), (3, REJECT, true)] {
+        let shown = shows(Some((number, "Private command")), None);
+        let person = async {
+            let mut needs = until(&state, |needs| {
+                needs.first().is_some_and(|n| n.reply != wire::Reply::Pane)
+            })
+            .await;
+            let asked = needs.remove(0);
+            answer(&state, asked.id, asked.seen, Given::One(choice.into())).await
+        };
+        let client = async {
+            let (_, reply) = post(&state, wrapper(), &token, menu::PATH, &shown).await;
+            let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply.answer.unwrap().allow, choice == ALLOW);
+            let done = shows(None, Some((number, pressed)));
+            // Retrying a report after a lost reply must leave only one decision.
+            for _ in 0..2 {
+                let (status, _) = post(&state, wrapper(), &token, menu::PATH, &done).await;
+                assert_eq!(status, StatusCode::OK);
+            }
+        };
+        let (result, ()) = tokio::join!(person, client);
+        assert_eq!(result.is_ok(), pressed);
+        let log = db.mission_log(&mission.id, 10).unwrap();
+        assert_eq!(log.len(), number as usize);
+        if pressed {
+            let decision = log.last().unwrap();
+            assert_eq!(decision.author, Author::Person);
+            assert_eq!(decision.kind, EntryKind::Decision);
+            assert_eq!(decision.session.as_deref(), Some(id.as_str()));
+            assert!(decision.text.contains(if choice == ALLOW {
+                "allowed"
+            } else {
+                "rejected"
+            }));
+            assert!(!decision.text.contains("Private command"));
+            assert!(!decision.text.contains("The release needs it."));
+        }
+    }
+}
+
 // Enter can meet a session that closes in the same moment.
 #[tokio::test]
 async fn an_item_goes_with_its_session_and_a_late_answer_hears_why() {
@@ -443,6 +509,73 @@ async fn the_persons_token_is_the_persons_only_outside_every_session() {
             assert_eq!(status, yes, "{verb}");
         }
     }
+}
+
+// [queue.changed]
+#[tokio::test]
+async fn later_and_an_answer_for_a_replaced_question_leave_its_successor_alone() {
+    let state = state();
+    let first = ask(&state, "Deploy?", None, 1, TEXT);
+    let mut next = content("Deploy?", None, TEXT);
+    next.body = Some("Production".into());
+    let second = open(&state, next, 2);
+    assert!(later(&state, first.clone()).await.is_err());
+    assert!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into()))
+            .await
+            .is_err()
+    );
+    let row = state
+        .vapor_store()
+        .unwrap()
+        .notification(&second)
+        .unwrap()
+        .unwrap();
+    assert!(row.life.snoozed_until.is_none() && row.life.resolution.is_none());
+    assert_eq!(read(&state)[0].id, second);
+}
+
+#[tokio::test]
+async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
+    let state = state();
+    let record = session(&state, "s1").await;
+    let expires = Timestamp::from_secs(4_102_444_800);
+    let mut timed = content("Deploy?", Some(&record), TEXT);
+    timed.request.as_mut().unwrap().expires = Some(expires);
+    let first = open(&state, timed.clone(), 1);
+    timed.title = "Publish?".into();
+    let second = open(&state, timed, 2);
+    ask(&state, "Untimed?", Some(&record), 3, TEXT);
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 1,
+    });
+    records::reconcile_at_start(&state).unwrap();
+    let items = read(&state);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item.text.contains("session ended")));
+    assert_eq!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into())).await,
+        Ok(HomeReply::Done)
+    );
+    let db = state.vapor_store().unwrap();
+    records::tick(&state, expires).unwrap();
+    assert_eq!(
+        db.notification(&second)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap()
+            .reason,
+        Reason::Expired
+    );
+    assert!(read(&state).is_empty());
 }
 
 // [queue.changed]

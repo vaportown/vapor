@@ -1306,10 +1306,9 @@ impl Approver {
             pending.reading_since = now;
         }
         if pending.request != *request {
-            // Only pointer motion preserves the reviewed choices and readings.
-            // Keep the last complete identity across a clipped frame.
-            if pending.request.same_request(request) && pending.request.readings == request.readings
-            {
+            // Only pointer motion preserves the verdict. Two different edits
+            // to the same file can have identical summaries and readings.
+            if pending.request.same_menu(request) {
                 pending.request = request.clone();
                 pending.reading_since = now;
             } else if matches!(
@@ -1812,22 +1811,28 @@ impl Pending {
                 return None;
             }
             readings::Decision::Review(branch) => {
-                let tail = redact_secrets(&screen_tail());
-                let task = facts.task.as_deref().map(redact_secrets);
                 let prompt = judge_prompt_with_branch(
                     &ApprovalContext {
                         client: record.provider.as_str(),
                         kind: record.kind,
-                        request: &record.summary,
-                        client_reason: record.client_reason.as_deref(),
+                        request: &self.request.summary,
+                        client_reason: self.request.reason.as_deref(),
                         cwd: &facts.cwd,
-                        task: task.as_deref(),
-                        screen_tail: &tail,
+                        task: facts.task.as_deref(),
+                        screen_tail: &screen_tail(),
                     },
                     branch.as_deref(),
                 );
-                self.phase = Phase::Judging;
-                return Some((record.approval_id.clone(), prompt));
+                match prompt {
+                    Ok(prompt) => {
+                        self.phase = Phase::Judging;
+                        return Some((record.approval_id.clone(), prompt));
+                    }
+                    Err(reason) => (
+                        ReviewCause::FixedRule,
+                        format!("Vapor's fixed rules: {reason}"),
+                    ),
+                }
             }
         };
         self.cause = Some(cause);
@@ -2571,6 +2576,18 @@ mod tests {
         let step = rig.at(0, Some(&r), None);
         assert!(step.judge.is_none());
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
+    }
+
+    #[test]
+    fn a_request_that_mixes_a_secret_with_code_goes_to_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("TOKEN=$(node x.js) ./run", 0);
+        let step = rig.at(0, Some(&r), None);
+        assert!(step.judge.is_none());
+        let record = step.records.last().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        let reason = record.rationale.as_deref().unwrap();
+        assert!(reason.contains("token holds code"), "{reason}");
     }
 
     // Regression: secrets in the command, the client's reason and the task reached the
@@ -4183,6 +4200,56 @@ mod tests {
             assert_replacement_stops_review(&original, &changed);
             assert_replacement_stops_review(&changed, &original);
         }
+    }
+
+    // [queue.changed] [approvals.judge]
+    #[test]
+    fn changing_the_diff_for_the_same_file_voids_both_kinds_of_answer() {
+        use vapor_notify::menu::{Answer, Took};
+
+        let edit = |replacement: &str| {
+            let rows = [
+                "─".repeat(60),
+                " Edit file".into(),
+                " README.md".into(),
+                "╌".repeat(60),
+                "  1 -old".into(),
+                format!("  1 +{replacement}"),
+                "╌".repeat(60),
+                " Do you want to proceed?".into(),
+                " ❯ 1. Yes".into(),
+                "   2. No".into(),
+                " Tab to amend · Esc to cancel".into(),
+            ];
+            vapor_vt::read_approval_request_lines(VtProvider::ClaudeCode, &rows, 60).unwrap()
+        };
+        let first = edit("first");
+        let second = edit("second");
+        assert!(first.same_request(&second));
+        assert_eq!(first.readings, second.readings);
+        assert_ne!(first.shown, second.shown);
+        assert_replacement_stops_review(&first, &second);
+
+        let mut rig = Rig::new(ApprovalMode::Off);
+        let answers = answers::Answers::default();
+        let reports = answers.subscribe();
+        rig.approver = rig.approver.with_answers(answers.clone());
+        let mut observe = |ms, menu: &ApprovalRequest| {
+            let _ = rig.at(ms, Some(menu), None);
+            let frame = ApprovalFrame::Visible(menu, Duration::from_secs(1));
+            rig.approver
+                .person_key(|| Some(ms), frame, true, &rig.modes)
+        };
+        assert_eq!(observe(0, &first), None);
+        let id = reports.borrow().menu.as_ref().unwrap().id;
+        answers.give(Answer::new(id, true, 0));
+        assert_eq!(observe(20, &second), None);
+        assert_eq!(reports.borrow().took, Some(Took { id, pressed: false }));
+        let next = reports.borrow().menu.clone().unwrap();
+        assert_ne!(id, next.id);
+        assert_eq!(next.text, second.shown.as_ref().unwrap().text);
+        answers.give(Answer::new(next.id, true, 20));
+        assert_eq!(observe(40, &second), Some(&b"\r"[..]));
     }
 
     fn assert_replacement_stops_review(original: &ApprovalRequest, changed: &ApprovalRequest) {
