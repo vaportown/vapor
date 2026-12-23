@@ -237,13 +237,22 @@ pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
 }
 
 /// Takes out what names a conversation in a Claude command line: `--resume`, `-r`,
-/// `--session-id`, each with its ID, and `--fork-session`.
+/// `--session-id`, each with its ID, and `--fork-session`. The options that make a worktree go
+/// too, because the conversation goes on in the one that it has.
 pub fn without_conversation(args: &mut Vec<String>) {
     while let Some((at, _)) = resume_source(args).or_else(|| pinned_id(args)) {
         let one_word = ["--resume=", "--session-id="]
             .iter()
             .any(|name| args[at].starts_with(name));
         args.drain(if one_word { at } else { at - 1 }..=at);
+    }
+    let names = |a: &String| matches!(a.split('=').next(), Some("--worktree" | "-w" | "--tmux"));
+    while let Some(at) = options(args).iter().position(names) {
+        let next = args
+            .get(at + 1)
+            .filter(|_| matches!(&*args[at], "--worktree" | "-w"));
+        let named = next.is_some_and(|name| !name.starts_with('-'));
+        args.drain(at..=at + usize::from(named));
     }
     let end = options(args).len();
     if let Some(at) = args[..end].iter().position(|a| a == "--fork-session") {
@@ -454,6 +463,30 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
         .join("projects")
         .join(slug_for_cwd(cwd))
         .join(format!("{id}.jsonl"))
+}
+
+/// The project in which `profile` keeps conversation `id`, or the one for `cwd` when it has
+/// none. `/cd` and a worktree move the conversation to another one, and a login that had it
+/// before keeps its older copy. A project has the name that its folder's path becomes in a
+/// profile, so that name can stand for the path.
+pub fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    let found = find_conversation_anywhere(&[profile.to_owned()], id);
+    let name = found
+        .as_ref()
+        .and_then(|found| found.path.parent()?.file_name()?.to_str());
+    name.map_or_else(|| slug_for_cwd(cwd), str::to_owned)
+}
+
+/// The folder to which conversation `id` of `profile` belongs, if both are there. Claude Code
+/// finds the conversation only from that one. `cwd` is where its session worked last.
+pub fn folder_of(profile: &Path, id: &str, cwd: &str) -> Option<String> {
+    let found = find_conversation_anywhere(&[profile.to_owned()], id)?;
+    let folder = if found.path == conversation_path(profile, cwd, id) {
+        cwd.to_owned()
+    } else {
+        found.recorded_cwd().ok()??
+    };
+    Path::new(&folder).is_dir().then_some(folder)
 }
 
 /// A copy of a Claude conversation kept in one profile, found by
@@ -2499,12 +2532,63 @@ mod tests {
             &["--fork-session", "-r", id],
             &[&one_word[0], "--fork-session"],
             &[&one_word[1]],
+            &["--worktree", "--resume", id],
+            &["-w", "export", "--tmux", "--resume", id],
+            &["--resume", id, "--worktree=export", "--tmux=classic"],
         ] {
             let rest = ["--model", "opus", "--", "--resume", id];
             let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
             without_conversation(&mut line);
             assert_eq!(line, args(&rest), "{named:?}");
         }
+    }
+
+    /// Claude Code 2.1.357 opens a conversation only in the folder to which `/cd` or a worktree
+    /// moved it. From the first folder it finds none.
+    #[test]
+    fn a_conversation_opens_in_the_folder_to_which_it_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("login");
+        let [first, moved, gone] = ["first", "moved", "gone"].map(|name| {
+            let folder = root.path().join(name);
+            folder.to_str().unwrap().to_owned()
+        });
+        fs::create_dir_all(Path::new(&first)).unwrap();
+        fs::create_dir_all(Path::new(&moved).join("src")).unwrap();
+        let below = format!("{moved}/src");
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let row = |cwd: &str| serde_json::json!({"type": "user", "cwd": cwd}).to_string() + "\n";
+        for (filed, rows, at, opens) in [
+            (&first, row(&first), &first, Some(&first)),
+            (&moved, row(&first) + &row(&moved), &first, Some(&moved)),
+            (&moved, row(&first) + &row(&below), &below, Some(&moved)),
+            // Nothing was said there yet, but the client works there.
+            (&moved, row(&first), &moved, Some(&moved)),
+            (&gone, row(&gone), &gone, None),
+        ] {
+            let path = conversation_path(&profile, filed, id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rows).unwrap();
+            let case = format!("{filed}, last in {at}");
+            assert_eq!(folder_of(&profile, id, at).as_ref(), opens, "{case}");
+            assert_eq!(project_of(&profile, id, at), slug_for_cwd(filed), "{case}");
+            fs::remove_file(path).unwrap();
+        }
+        // The login had the conversation before it moved.
+        for (cwd, hour) in [(&first, 1), (&moved, 2)] {
+            let path = conversation_path(&profile, cwd, id);
+            fs::write(&path, row(cwd)).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(hour * 3_600);
+            file.set_modified(written).unwrap();
+        }
+        assert_eq!(folder_of(&profile, id, &first).as_ref(), Some(&moved));
+        assert_eq!(project_of(&profile, id, &first), slug_for_cwd(&moved));
+        for cwd in [&first, &moved] {
+            fs::remove_file(conversation_path(&profile, cwd, id)).unwrap();
+        }
+        assert_eq!(folder_of(&profile, id, &first), None);
+        assert_eq!(project_of(&profile, id, &first), slug_for_cwd(&first));
     }
 
     #[test]

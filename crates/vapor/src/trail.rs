@@ -266,9 +266,15 @@ impl NativeSource {
             // directory and transcript only on the first turn. Reserve no account binding
             // until the file materializes at this exact, unredirected location.
             let mut path = self.profile.canonicalize().ok()?;
+            let usual = vapor_providers::claude::slug_for_cwd(&self.cwd);
+            let there = vapor_providers::claude::conversation_path(&path, &usual, id).is_file();
             for component in [
                 "projects".to_owned(),
-                vapor_providers::claude::slug_for_cwd(&self.cwd),
+                if there {
+                    usual
+                } else {
+                    vapor_providers::claude::project_of(&path, id, &usual)
+                },
                 format!("{id}.jsonl"),
             ] {
                 path.push(component);
@@ -1024,6 +1030,29 @@ mod tests {
 
     fn writer_for(pid: u32, paths: &[std::path::PathBuf]) -> RestoreWriter {
         RestoreWriter(WRITER.replace(Some((pid, paths.to_vec()))))
+    }
+
+    /// `/cd` and a worktree move the file of a conversation to the project of another folder.
+    #[test]
+    fn a_claude_session_keeps_its_conversation_in_another_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let source = NativeSource {
+            pid: 0,
+            bin: "fixture".into(),
+            cwd: "/sample".into(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile: profile.clone(),
+            kind: ProviderKind::Claude,
+            explicit_id: Some(id.to_owned()),
+        };
+        let file = |cwd| vapor_providers::claude::conversation_path(&profile, cwd, id);
+        let found = |cwd| Some((id.to_owned(), file(cwd)));
+        assert_eq!(source.receipt_source(), found("/sample"));
+        std::fs::create_dir_all(file("/moved").parent().unwrap()).unwrap();
+        std::fs::write(file("/moved"), "{}\n").unwrap();
+        assert_eq!(source.receipt_source(), found("/moved"));
     }
 
     /// After `/new` Codex keeps the conversation from before open.

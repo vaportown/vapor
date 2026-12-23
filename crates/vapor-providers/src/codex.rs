@@ -6,8 +6,8 @@
 mod rollout;
 mod turn_status;
 pub use rollout::{
-    conversation_of, last_written, named_conversation, on_the_screen, only_opens,
-    place_conversation, saved_rollout, takes_value,
+    conversation_of, folder_of, last_written, named_conversation, on_the_screen, only_opens,
+    place_conversation, saved_rollout, takes_value, without_folder,
 };
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
