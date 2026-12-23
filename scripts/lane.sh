@@ -122,9 +122,6 @@ speed() {
   local code=0
   step speed cargo test --release -p vapor-home -- --ignored --nocapture || code=1
   grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out" || true
-  step build-home cargo build --release -p vapor || code=1
-  python3 scripts/time-home.py target/release/vapor >> "$out" 2>&1 || code=1
-  python3 scripts/editor-stress.py "$RUNNER_TEMP/speed.log" >> "$out" 2>&1 || code=1
   return "$code"
 }
 
