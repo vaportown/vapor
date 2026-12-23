@@ -50,6 +50,11 @@
         },
         {
           "class": "fact",
+          "emitted": true,
+          "name": "session.screen.redrawn"
+        },
+        {
+          "class": "fact",
           "emitted": false,
           "name": "session.paused"
         },
@@ -715,6 +720,12 @@
       "types": [
         "session.switch.failed",
         "session.switch.cancelled"
+      ]
+    },
+    {
+      "alias": "screen_redrawn",
+      "types": [
+        "session.screen.redrawn"
       ]
     },
     {

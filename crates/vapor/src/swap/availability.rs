@@ -265,7 +265,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Sample before asking for a lease. An arrival between a failed
         // request and the wait notice must be new to the next check.
         // Even a pinned client can have logins with different models.
-        let opens = initial && self.opens().is_some();
+        let opens = initial && self.starts_from().is_some();
         let needs_list = opens
             || (initial && self.config.first_login.is_some())
             || self.config.started.is_some()
