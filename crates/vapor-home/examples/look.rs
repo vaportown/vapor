@@ -29,11 +29,11 @@ use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
-use vapor_proto::home::{Client, Home, LoginState, Outlook, Rex, Summaries};
+use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|queue|offline]
-     [--state first-run|sign-in|no-rex|summaries|key]
+     [--state busy|many|rough|morning|quiet|low|careful|queue|offline]
+     [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
@@ -115,7 +115,6 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("first-run", "first-run", "", "", ""),
         ("sign-in", "sign-in", "", "", ""),
         ("no-rex", "no-rex", "", "", ""),
-        ("summaries", "summaries", "", "", ""),
         ("key", "key", "", "", ""),
         ("queue", "queue", "", "", ""),
         ("queue-open", "busy", "more need you", "", ""),
@@ -166,12 +165,32 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (80, 30, true),
         (80, 12, false),
     ];
+    // What Vapor does by itself, before the first session and later.
+    let settings = [
+        ("defaults", "defaults", "", "", ""),
+        ("defaults-off", "defaults", "", "up space", ""),
+        ("settings", "busy", "Settings", "", ""),
+        ("settings-off", "careful", "Settings", "down", ""),
+    ];
+    let both = [
+        (40, 24, false),
+        (40, 52, false),
+        (40, 52, true),
+        (60, 40, false),
+        (60, 40, true),
+        (80, 24, false),
+        (80, 30, false),
+        (80, 30, true),
+        (156, 50, false),
+        (156, 50, true),
+    ];
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
@@ -242,7 +261,7 @@ impl Shot {
         };
         Here {
             rex,
-            startup: if matches!(self.state.as_str(), "summaries" | "key") {
+            startup: if matches!(self.state.as_str(), "defaults" | "key") {
                 Startup::Automatic
             } else {
                 Startup::Install
@@ -264,13 +283,10 @@ impl Shot {
             "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
+            "careful" => (sample::careful(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
-            "summaries" => {
-                let mut home = sample::quiet();
-                home.summaries = Summaries::NotAsked;
-                (home, "")
-            }
+            "defaults" => (sample::defaults(), ""),
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
         let mut parts = screen::parts();
@@ -283,11 +299,15 @@ impl Shot {
             };
             parts[Which::Setup as usize] = Box::new(setup);
         }
-        let saved = Saved::new(Some(home), serde_json::Map::new(), None);
+        let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
+        if self.state == "defaults" {
+            // Nobody is asked because of what an earlier screen has saved.
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        }
         if self.state == "offline" {
             let words = "The daemon isn't running. Run `vapor daemon start`.".into();
             screen.daemon(FromDaemon::Offline { words, stuck: true }, 1_000);
