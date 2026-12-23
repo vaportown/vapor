@@ -61,6 +61,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
+- A manager's turn has no way to run a command, change a file, or open a web page, whatever the files it reads ask for. It reads nothing outside the mission's folders. `[missions.reads-only]`
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
