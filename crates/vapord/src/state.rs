@@ -1464,20 +1464,23 @@ impl DaemonState {
                 return Ok(());
             }
             task.state = TaskState::Failed;
-            task.headline = "Could not start the session. Open its terminal for details.".into();
             task.updated_at_secs = Self::now_secs();
-            // A resume that never started leaves its conversation untouched: it can be
-            // resumed again.
-            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+            // Restore the saved offer before a failed resume can replace its loss record.
+            let reason = "It couldn't start.";
+            task.headline = if crate::home::needs::lost::refused(&mut task, reason) {
+                reason.into()
+            } else if task.facets.contains_key(vapor_proto::RESUME_FACET) {
                 task.facets.insert(
                     vapor_proto::LOST_FACET.to_owned(),
                     serde_json::json!({"at": task.updated_at_secs}),
                 );
-                task.headline = format!(
+                format!(
                     "Could not resume. Open its terminal for details, or try again with \
                      `vapor sessions resume {id}`"
-                );
-            }
+                )
+            } else {
+                "Could not start the session. Open its terminal for details.".into()
+            };
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);

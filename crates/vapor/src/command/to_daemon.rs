@@ -14,7 +14,7 @@ use vapor_proto::{AdoptSessionRequest, PoolEvent, dispatch::Attachment};
 use vapor_providers::mission_receipts;
 use vapor_providers::session_options::WithOptions;
 
-use super::InputPoll;
+use super::{InputPoll, START_PAUSE, START_WAIT};
 use crate::client::{Sent, VaporClient};
 
 /// Registrations back off from one second to the same interval as reports.
@@ -83,6 +83,32 @@ pub(super) enum Registration {
     Attach(String, WithOptions<Attachment>),
     /// A session that a person started by hand.
     Adopt(WithOptions<AdoptSessionRequest>),
+}
+
+/// Before starting the client, confirm that this wrapper owns the resume.
+/// The daemon may have accepted the first request and lost only the reply.
+pub(super) async fn register_resume(
+    client: &VaporClient,
+    id: &str,
+    request: &vapor_proto::AttachTaskRequest,
+) -> Result<(), String> {
+    let confirm = async {
+        loop {
+            match client.attach_task(id, request).await {
+                Ok(_) => return Ok(()),
+                Err(no) if no.later => tokio::time::sleep(START_PAUSE).await,
+                Err(no) => return Err(String::from(no)),
+            }
+        }
+    };
+    tokio::time::timeout(START_WAIT, confirm)
+        .await
+        .map_err(|_| {
+            format!(
+                "Vapor didn't confirm the session within {} seconds.",
+                START_WAIT.as_secs()
+            )
+        })?
 }
 
 /// Keep the latest registration after success too. The next daemon may
@@ -375,7 +401,11 @@ mod tests {
         }
         let mut body = vec![0; length];
         stream.read_exact(&mut body).await.unwrap();
-        let result = if status == 200 && path == "POST /v1/sessions/adopt " {
+        let result = if status == 200
+            && matches!(
+                path,
+                "POST /v1/sessions/adopt " | "POST /v1/tasks/task/attach "
+            ) {
             serde_json::json!({"id":"task","prompt":"","title":"Session","provider":"claude",
                 "cwd":"/w","project":"w","rex_session":"r","state":"working","headline":"",
                 "created_at_secs":1,"updated_at_secs":2})
@@ -695,6 +725,40 @@ mod tests {
         tokio::time::pause();
         timeout(REPORT_AGAIN / 2, finish(telling)).await.unwrap();
         assert_eq!(saved(home.path()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_resume_retries_the_same_registration_until_confirmed_or_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&daemon, None).unwrap();
+        let request = vapor_proto::AttachTaskRequest {
+            pid: 11,
+            host_id: None,
+            session_id: SessionId("s".into()),
+            account_id: AccountId("claude:a".into()),
+            rex_block: Some("pane".into()),
+            native_session_id: Some("conversation".into()),
+        };
+        let path = "POST /v1/tasks/task/attach ";
+        let register = || register_resume(&client, "task", &request);
+        let (result, ()) = tokio::join!(register(), async {
+            drop(connection(&listener).await);
+            let first = answer(&listener, path, 503).await;
+            assert_eq!(answer(&listener, path, 409).await, first);
+            assert_eq!(answer(&listener, path, 200).await, first);
+        });
+        result.unwrap();
+        let (result, _) = tokio::join!(register(), answer(&listener, path, 403));
+        assert!(result.unwrap_err().contains("403"));
+
+        // The deadline includes the time spent waiting for an answer.
+        let (result, ()) = tokio::join!(register(), async {
+            let _stalled = connection(&listener).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(30)).await;
+        });
+        assert!(result.unwrap_err().contains("30 seconds"));
     }
 
     #[tokio::test]

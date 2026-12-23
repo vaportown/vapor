@@ -1945,24 +1945,26 @@ async fn run_session_command(
     result
 }
 
+const START_WAIT: Duration = Duration::from_secs(30);
+const START_PAUSE: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_millis(500)
+};
+
 /// The record of the session that this wrapper runs. A daemon that is starting again answers
 /// after a few seconds.
 async fn own_record(client: &VaporClient, id: &str) -> Result<TaskRecord, String> {
-    const PAUSE: Duration = if cfg!(test) {
-        Duration::ZERO
-    } else {
-        Duration::from_millis(500)
-    };
     let record = client.get_task(id).await;
     if record.is_ok() {
         return record;
     }
     let (since, mut said) = (Instant::now(), false);
-    while !matches!(client.health().await, Ok(true)) && since.elapsed() < Duration::from_secs(30) {
+    while !matches!(client.health().await, Ok(true)) && since.elapsed() < START_WAIT {
         if !std::mem::replace(&mut said, true) {
             eprintln!("Waiting for the Vapor service.");
         }
-        tokio::time::sleep(PAUSE).await;
+        tokio::time::sleep(START_PAUSE).await;
     }
     client.get_task(id).await
 }
@@ -2061,19 +2063,15 @@ async fn run_provider(
     // An ordinary first registration would erase that ID before Claude starts.
     if let (Some(id), Some(resume)) = (task_id, &config.resume) {
         // A timed-out Rex launch cannot claim a retired task.
-        client
-            .attach_task(
-                id,
-                &AttachTaskRequest {
-                    pid: std::process::id(),
-                    host_id: host_id.clone(),
-                    session_id: config.session_id.clone(),
-                    account_id: resume.account.clone(),
-                    rex_block: rex_env.block.clone(),
-                    native_session_id: Some(resume.id.clone()),
-                },
-            )
-            .await?;
+        let request = AttachTaskRequest {
+            pid: std::process::id(),
+            host_id: host_id.clone(),
+            session_id: config.session_id.clone(),
+            account_id: resume.account.clone(),
+            rex_block: rex_env.block.clone(),
+            native_session_id: Some(resume.id.clone()),
+        };
+        to_daemon::register_resume(&client, id, &request).await?;
         native_resume = true;
     }
     config.extra_args = extra_args;
