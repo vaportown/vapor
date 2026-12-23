@@ -4,14 +4,29 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 
 ## 0.8.1 (prerelease)
 
-23 December 2026. Vapor 0.7.85 stays the latest release. Sessions of 0.8.0 change to 0.8.1 by themselves when they rest.
+23 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.1 only when you ask for this version. After the update, the open screen and the sessions of 0.8.0 change to it by themselves.
 
-### Sessions at a limit
+### What is new
 
-- A Codex session goes on in the same conversation on its next login, as a Claude Code session does. Both stay in the folder or worktree where they work.
-- When a session has to start a new conversation, the client goes on with the work that was cut off. After a finished answer or an open question, it recaps instead.
+- **Speak a prompt or an answer.** Press F2 on Vapor's screen. Space pauses, Esc takes back what you said, and Enter sends it after your last word. A program on your Mac [turns the sound into words](docs/voice.md). You need macOS 26 or later.
+- **See every key.** Press `?`.
+- **Limit a mission.** `vapor mission edit "Docs" --limit 500` sets the most fuel that a mission may use in seven days. At the limit, Vapor starts no more work and asks you once.
+- **Keep a Codex conversation at a limit.** A Codex session opens the same conversation on its next Codex login, as a Claude Code session does. Both stay in the folder or worktree where they work.
+- **Follow a conversation that moved.** `vapor sessions resume` leads from an earlier ID to the place where the conversation went on. If the agent went on in more than one copy, it lists them.
+
+### What works differently
+
 - A full five-hour limit alone never uses up a free reset. Vapor claims one when a full week stops work, or when the offer is about to expire.
-- When the screen of a client contradicts what Vapor read, Vapor has the client draw it again.
+- In a new conversation after a limit, the client goes on with the work that was cut off. After a finished answer or an open question, it recaps instead. If Vapor couldn't read the old conversation, **Needs you** says so.
+- A mission uses a login that is billed per token only if none of your other logins could run it.
+- Vapor answers Codex's folder question on Linux, too, and asks you before a session works in a folder that none of your logins trusts. If one of your Codex logins has the folder as `untrusted`, the question waits for you on every Codex login.
+
+### Fixed
+
+- When Claude Code reports a dialog, a limit, or the end of its turn and Vapor sees nothing of it, Vapor has it draw its screen again.
+- A session that found a login with room could wait for the next reset after one failed start. Vapor tries again, and the pane names the login.
+- A script that waits in `vapor ask` gets its answer also after its terminal has closed or Vapor's service has restarted.
+- A mission's fuel counts every call that an answer of Claude Code took, and says “at least” for fast mode.
 
 ## 0.8.0 (prerelease)
 
