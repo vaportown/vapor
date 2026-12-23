@@ -1518,20 +1518,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vapor-files"
-version = "0.8.0"
-dependencies = [
- "ring",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "vapor-os",
- "vapor-store",
- "zeroize",
-]
-
-[[package]]
 name = "vapor-home"
 version = "0.8.0"
 dependencies = [
@@ -1737,7 +1723,6 @@ dependencies = [
  "tower",
  "vapor-core",
  "vapor-events",
- "vapor-files",
  "vapor-notify",
  "vapor-os",
  "vapor-proto",
