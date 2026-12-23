@@ -104,12 +104,16 @@ impl Sessions {
         let told: usize = shown.iter().map(|s| self.told_rows(&draw, s)).sum();
         let names = if named { groups.len() } else { 0 };
         let hidden = groups.iter().filter(|group| folded(group)).count();
-        let after = rest.len() + usize::from(closed);
+        // Those that somebody unfolded, or that a filter shows, count like any others.
+        let (shut, wide): (Vec<_>, Vec<_>) =
+            rest.iter().partition(|section| self.folded(&section.head));
+        let wide: usize = wide.iter().map(|section| 1 + section.sessions.len()).sum();
+        let after = shut.len() + usize::from(closed);
         let extras = if self.open {
             extras(usize::MAX, 0, after, names)
         } else {
             let room = usize::from(cx.room.unwrap_or_default());
-            let titles = shown.len() + hidden + told;
+            let titles = shown.len() + hidden + told + wide;
             if room < FEW && (titles + after).max(1) > room {
                 return Vec::new();
             }
@@ -135,20 +139,21 @@ impl Sessions {
                 self.session(&draw, session, line, second, &mut rows);
             }
         }
-        if extras.rest {
-            for section in &rest {
+        for section in &rest {
+            let folded = self.folded(&section.head);
+            if !folded || extras.rest {
                 rows.push(self.name(section, cx));
-                if !self.folded(&section.head) {
-                    let titles = section.sessions.iter().map(|s| self.title(home, cx, s));
-                    let titles = fit::table(&titles.collect::<Vec<_>>(), cx.width);
-                    for (session, line) in section.sessions.iter().zip(titles) {
-                        self.session(&draw, session, line, self.open, &mut rows);
-                    }
+            }
+            if !folded {
+                let titles = section.sessions.iter().map(|s| self.title(home, cx, s));
+                let titles = fit::table(&titles.collect::<Vec<_>>(), cx.width);
+                for (session, line) in section.sessions.iter().zip(titles) {
+                    self.session(&draw, session, line, self.open, &mut rows);
                 }
             }
-            if closed {
-                rows.push(gone(home));
-            }
+        }
+        if closed && extras.rest {
+            rows.push(gone(home));
         }
         rows.extend(self.none(home).map(|line| (Some(Item::Count), line)));
         rows

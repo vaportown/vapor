@@ -685,8 +685,9 @@ impl Screen {
         }
         self.frame = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
         self.frame.cols = self.cols;
-        self.foot();
+        // The highlight may move on to another tile here, and the foot is about where it stands.
         self.wall();
+        self.foot();
         self.beside();
         self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;

@@ -293,7 +293,7 @@ fn the_heading_counts_the_sessions_and_opens_the_whole_list() {
     assert_eq!(head(&shut, &home, 75), none);
     home.sessions.clear();
     home.recently_closed = 0;
-    assert_eq!(head(&shut, &home, 75), "");
+    assert!(shut.head(&home, &cx(75)).is_none());
     // An open list stays open, so that the person can still look at the closed ones.
     assert_eq!(head(&part, &home, 75), "◎ Sessions  Rex order");
 }
@@ -357,10 +357,10 @@ fn the_list_follows_rex() {
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
     );
-    // A phone has no room for the logins and the models.
+    // A phone has room for the login beside each title, but not for its client and the model.
     let phone = draw(&part, &home, 37);
     assert!(
-        phone.contains("\n Vapor  7 sessions\n>● Fix the flaky upload test    2m\n"),
+        phone.contains("\n Vapor  7 sessions\n>● Fix the flaky upload test  clb   2m\n"),
         "{phone}"
     );
 }

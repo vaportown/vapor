@@ -1584,8 +1584,8 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
             rows: own(rows),
         })
     };
-    looks(&mut stage, 1_000);
-    assert_eq!(in_view(&mut stage, 1_100), look(&[], &["s1", "s2", "s3"]));
+    stage.screen.stale = true;
+    assert_eq!(in_view(&mut stage, 1_000), look(&[], &["s1", "s2", "s3"]));
     let live = vec![Live::Doing("Editing usage.rs".into())];
     let id = "s1".to_owned();
     stage.screen.home.live.push(Now { id, live });

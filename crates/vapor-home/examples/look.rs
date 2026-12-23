@@ -32,7 +32,7 @@ use vapor_home::view::{CellWidth, Code, Key, Which};
 use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex, SessionState};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
+     [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
      [--state queue|offline]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
@@ -188,6 +188,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // The list of the sessions in all of its forms, in panes that people have.
     let list = [
         ("list", "busy", "", "", ""),
+        ("list-answered", "answered", "", "", ""),
         ("list-one", "one", "", "", ""),
         ("list-many", "many", "", "", ""),
         ("list-crowd", "crowd", "", "", ""),
@@ -313,6 +314,7 @@ impl Shot {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "crowd" => (sample::many(400), ""),
+            "answered" => (answered(), ""),
             "one" => (one(), ""),
             "stopped" => (stopped(), ""),
             "old-daemon" => (old_daemon(), ""),
@@ -420,6 +422,17 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// The same day while nothing needs the person.
+fn answered() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let sessions = home.sessions.iter_mut();
+    for session in sessions.filter(|s| s.state == SessionState::NeedsYou) {
+        session.state = SessionState::Working;
+    }
     home
 }
 
