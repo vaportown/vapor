@@ -7,7 +7,7 @@
 use super::{DaemonEndpoint, VaporClient, http_request_async_with_auth};
 use crate::approvals::answers::Answers;
 use std::time::Duration;
-use vapor_notify::menu::{PATH, Reply, Report};
+use vapor_notify::menu::{Menu, PATH, Reply, Report};
 
 const CONNECT: Duration = Duration::from_secs(1);
 /// Longer than the daemon holds a report while it waits for the person.
@@ -24,17 +24,33 @@ pub(super) async fn watch(
     answers: Answers,
 ) {
     let mut offers = answers.subscribe();
+    let home = std::env::var("HOME").ok();
+    // The last menu that the fixed rules read. It goes out again and again.
+    let mut read: Option<Menu> = None;
     // Whether the daemon may still list a menu of this session.
     let mut listed = false;
     loop {
-        let report = {
+        let (offer, took) = {
             let now = offers.borrow_and_update();
-            Report {
-                session_id: session.clone(),
-                instance: instance.clone(),
-                menu: now.menu.as_deref().cloned(),
-                took: now.took,
+            (now.menu.clone(), now.took)
+        };
+        let menu = match offer {
+            Some(offer) if read.as_ref().is_none_or(|menu| menu.id != offer.id) => {
+                read = tokio::select! {
+                    biased;
+                    _ = offers.changed() => continue,
+                    menu = offer.menu(answers.clone(), home.clone()) => Some(menu),
+                };
+                read.clone()
             }
+            Some(_) => read.clone(),
+            None => None,
+        };
+        let report = Report {
+            session_id: session.clone(),
+            instance: instance.clone(),
+            menu,
+            took,
         };
         if report.menu.is_none() && report.took.is_none() && !listed {
             // This task holds a sender too, so the channel stays open.

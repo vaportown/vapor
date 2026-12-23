@@ -6,11 +6,14 @@ use axum::body::{Body, to_bytes};
 use axum::http::StatusCode;
 use serde_json::json;
 use tower::ServiceExt;
-use vapor_proto::missions::{Edit, FACET, Reply as Said, Request, facet};
+use vapor_core::missions::{Folder, Login, Outcome, Room, Seen, View};
+use vapor_proto::home::Client;
+use vapor_proto::missions::{Edit, FACET, ManagerAnswer, Reply as Said, Request, Schedule, facet};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, EmitEventRequest, PoolEvent, ProviderKind,
     SessionId,
 };
+use vapor_store::missions::MissionStep;
 
 fn state() -> (tempfile::TempDir, DaemonState) {
     let home = tempfile::tempdir().unwrap();
@@ -215,6 +218,150 @@ async fn only_the_person_and_its_own_chat_change_a_mission() {
     assert!(!refused(&ask(&state, &stranger, &look).await));
     let nobody = send(&state, "wrong", &look).await;
     assert_eq!(nobody.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Looks at a mission until nothing changes, with a login that has room, and returns how many
+/// turns its manager has begun. With `answer`, the turn that runs ends, and rests until then.
+fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
+    loop {
+        let found = db.managed_mission(id).unwrap().unwrap();
+        let manager = Manager::decode(&found.manager).unwrap();
+        let turn = manager.turn.as_ref().map(|turn| turn.id);
+        let view = View {
+            mission: &found.mission,
+            manager: &manager,
+            unread: &found.unread,
+            seen: &Seen {
+                sessions: Default::default(),
+                turn,
+                room: Room::Free(Login {
+                    id: AccountId("claude:work".into()),
+                    client: Client::Claude,
+                }),
+                rex: true,
+                folder: Folder::Own,
+                usual: Family::Opus,
+            },
+            now,
+        };
+        let step = match answer.take() {
+            Some(next) => {
+                let answer = ManagerAnswer {
+                    status: "Fine.".into(),
+                    next_check: String::new(),
+                    done: false,
+                    actions: Vec::new(),
+                };
+                view.ended(turn.unwrap(), Outcome::Answer(answer, next))
+            }
+            None => view.look(),
+        };
+        let Some(step) = step else {
+            return manager.turns;
+        };
+        let step = MissionStep {
+            id: id.into(),
+            revision: found.mission.revision,
+            manager: step.manager.json(),
+            busy: step.busy(),
+            status: step.status,
+            status_line: step.status_line,
+            done: step.done,
+            check_at: step.check_at,
+            run_at: step.run_at,
+            read_to: step.read_to,
+            lines: Vec::new(),
+            messages: Vec::new(),
+            asks: Vec::new(),
+            withdraw: Vec::new(),
+        };
+        assert!(db.step_mission("host", &step, now).unwrap());
+    }
+}
+
+// [missions.next-check]
+#[tokio::test]
+async fn asking_twice_for_a_check_is_one_check() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let db = state.vapor_store().unwrap();
+    let mission = || db.mission_record(&id).unwrap().unwrap();
+    let start = mission().check_at.unwrap();
+    let day = 24 * 60 * 60;
+    assert_eq!(look(&db, &id, start, None), 1, "the brief is new");
+    let now = start + 600;
+    assert_eq!(look(&db, &id, start, Some(start + day)), 1);
+    assert_eq!(look(&db, &id, now, None), 1, "it rests until tomorrow");
+
+    let before = mission();
+    check_now(&db, &id, now).unwrap();
+    check_now(&db, &id, now + 1).unwrap();
+    let asked = mission();
+    assert!(asked.check_at.is_some_and(|at| at <= now + 1));
+    assert!(asked.revision > before.revision, "an older step undoes it");
+    // The manager would take a turn for an entry in the log, too.
+    assert_eq!(asked.last_line, before.last_line);
+    assert_eq!(look(&db, &id, now + 1, None), 2);
+
+    let running = mission();
+    let no = check_now(&db, &id, now + 2);
+    assert_eq!(no, Err("A check is already running.".into()));
+    assert_eq!(mission(), running);
+    assert_eq!(look(&db, &id, now + 2, Some(now + day)), 2);
+    assert_eq!(
+        look(&db, &id, now + 60, None),
+        2,
+        "all three were one check"
+    );
+
+    // A worker starts on schedule in the very second that the person asks.
+    let run = now + 7_200;
+    let edit = Edit {
+        schedule: Some(Schedule::Every {
+            secs: day,
+            next: run,
+        }),
+        ..Edit::default()
+    };
+    db.edit_mission(&id, &edit, Author::Person, None, now + 60)
+        .unwrap();
+    let later = now + 600;
+    assert_eq!(look(&db, &id, later, None), 3, "the edit is news");
+    assert_eq!(look(&db, &id, later, Some(later + day)), 3);
+    assert_eq!(mission().check_at, Some(run));
+    check_now(&db, &id, run).unwrap();
+    assert_eq!(look(&db, &id, run, None), 4);
+}
+
+// [missions.next-check]
+#[tokio::test]
+async fn only_the_person_asks_for_a_check_and_only_while_the_mission_is_active() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (_, chat) = session(&state, "talk", Some((&id, Role::Chat))).await;
+    let check = Request::Set {
+        mission: Some(id.clone()),
+        act: MissionAct::CheckNow,
+    };
+    let next = || read(&state, &[], &[])[0].next_check;
+    let before = next();
+    assert!(refused(&ask(&state, &chat, &check).await));
+    assert_eq!(next(), before);
+    assert!(!refused(&ask(&state, "person", &check).await));
+    assert!(next() < before);
+
+    let no = |say: &str| -> Reply { Err(No::new(Refusal::Failed, say)) };
+    for (to, say) in [
+        (MissionAct::Pause, "This mission is paused."),
+        (MissionAct::Archive, "This mission is archived."),
+    ] {
+        act(&state, id.clone(), to).await.unwrap();
+        let said = act(&state, id.clone(), MissionAct::CheckNow).await;
+        assert_eq!(said, no(say));
+        assert_eq!(next(), None);
+    }
+    let gone = act(&state, "m-gone".into(), MissionAct::CheckNow).await;
+    assert_eq!(gone, no("This mission is gone."));
 }
 
 #[tokio::test]
@@ -708,7 +855,9 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
         effort: None,
     };
     let named = |name: &str| Said::Worker { name: name.into() };
-    let tests = begin("Write the tests.", Some(Family::Sol));
+    let weak = begin("Write the tests.", Some(Family::Sol));
+    assert!(refused(&ask(&state, &chat, &weak).await));
+    let tests = begin("Write the tests.", Some(Family::Astra));
     assert!(refused(&ask(&state, &member, &tests).await));
     assert_eq!(ask(&state, &chat, &tests).await, named("w1"));
     let docs = begin("Write the docs.", None);
@@ -739,7 +888,7 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
         .map(|e| (e.author, e.text))
         .collect();
     let expected = [
-        (Author::Chat, "w1 starts with Sol: Write the tests."),
+        (Author::Chat, "w1 starts with Astra: Write the tests."),
         (Author::Person, "w2 starts with Opus: Write the docs."),
         (Author::Chat, "Told w1: Run them too."),
         (Author::Chat, "Stopped w1."),

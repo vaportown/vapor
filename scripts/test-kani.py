@@ -24,7 +24,7 @@ def sample(unreachable=False, selected=names):
             checks = [("screen::kani_proofs::assert_invariants", f"assertion failed: {expr}")
                       for expr in sorted(runner["SCREEN_ASSERTIONS"])]
             checks.append((name, "assertion failed: screen.screen_epoch >= prev_epoch"))
-        elif name.startswith("terminal_replies::"):
+        elif name.startswith("terminal_input::"):
             checks = [(name, "assertion failed: " + expr) for expr in (
                 "rest.len() < len", "read[0] == 0x1b",
                 r"index >= read.len() || !matches!(read[index], b'\r' | b'\n' | 3)",
@@ -60,9 +60,9 @@ class ResultTests(unittest.TestCase):
             declared.extend(proofs)
         self.assertCountEqual(declared, [name.split("::")[-1] for name in names])
 
-    def test_terminal_reply_assertions_and_witnesses(self):
+    def test_terminal_report_assertions_and_witnesses(self):
         good = sample()
-        name = "terminal_replies::short_replies_cannot_hide_submit_or_cancel"
+        name = "terminal_input::short_reports_cannot_hide_submit_or_cancel"
         self.assertIn(name, names)
         witness = f"{name}.cover.2\n\t - Status: "
         with self.assertRaisesRegex(ValueError, "UNSATISFIABLE"):
@@ -70,8 +70,8 @@ class ResultTests(unittest.TestCase):
         for text in (
             "rest.len() < len", "read[0] == 0x1b", "index >= read.len()", "read[index]",
             r"b'\r' | b'\n' | 3",
-            "complete six-byte terminal reply", "return after a reply",
-            "line feed after a reply", "cancel after a reply",
+            "complete six-byte terminal report", "return after a report",
+            "line feed after a report", "cancel after a report",
             name + ".assertion.", name + ".cover.",
         ):
             with self.subTest(text=text):

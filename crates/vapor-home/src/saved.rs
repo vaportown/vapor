@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use vapor_os::private_file::{self, Create};
 use vapor_proto::home::{FORMAT, Home};
+
+const RESTART_PREFIX: &str = "home-screen.restart-";
+const RESTART_LIFETIME: Duration = Duration::from_secs(60);
 
 /// What the last screen showed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,7 +80,37 @@ impl Saved {
 
     /// The replacement runs in the same process. Only this name is accepted.
     pub fn restart_name() -> String {
-        format!("home-screen.restart-{}.json", std::process::id())
+        format!("{RESTART_PREFIX}{}.json", std::process::id())
+    }
+
+    /// An older program or a failed update may never have taken its draft.
+    pub(crate) fn remove_stale_restarts(path: &Path) {
+        let Some(entries) = path.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+            return;
+        };
+        let Some(cutoff) = SystemTime::now().checked_sub(RESTART_LIFETIME) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(digits) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(RESTART_PREFIX))
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            if digits.starts_with(['0', '+']) || digits.parse::<u32>().is_err() {
+                continue;
+            }
+            let file = entry.path();
+            if let Ok(Some(metadata)) = private_file::owned_single_file(&file)
+                && let Ok(modified) = metadata.modified()
+                && modified < cutoff
+            {
+                let _ = std::fs::remove_file(file);
+            }
+        }
     }
 
     /// Moving the cursor into an empty field leaves nothing to lose.
@@ -126,7 +159,7 @@ impl Saved {
         drop(file);
         std::fs::remove_file(path).ok()?;
         read.ok()?;
-        if modified.ok()?.elapsed().ok()? > Duration::from_secs(60) {
+        if modified.ok()?.elapsed().ok()? > RESTART_LIFETIME {
             return None;
         }
         let (pid, all): (u32, _) = serde_json::from_slice(&bytes).ok()?;

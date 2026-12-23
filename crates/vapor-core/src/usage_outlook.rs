@@ -820,6 +820,17 @@ pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
     }
 }
 
+/// The same where a row has only a few cells for it: `2:10p` today, `Thu 9a` or `Sat 6:42p`
+/// within a week, and `3 Jan` after that.
+pub fn short(at: Secs, now: Secs, utc_offset: i32) -> String {
+    let mut words = clock(at, now, utc_offset);
+    // No month ends with this letter.
+    if words.ends_with('m') {
+        words.pop();
+    }
+    words
+}
+
 /// The same for something that lasts until then: `for 44m`, or `until 7:30pm`.
 pub fn until(at: Secs, now: Secs, utc_offset: i32) -> String {
     let when = when(at, now, utc_offset);
