@@ -363,7 +363,7 @@ mod tests {
         assert_eq!(both, "\n▎ Fix\n\n▸ 9 working\n\n\n");
     }
 
-    // [screen.pointer]
+    // [screen.tap]
     #[test]
     fn the_terminal_says_where_the_pointer_is_only_while_a_preview_follows_it() {
         let mut painter = Painter::new(theme());

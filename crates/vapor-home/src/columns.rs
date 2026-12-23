@@ -6,7 +6,7 @@
 //! A wider pane only adds things at the right, so nothing that was there moves. The size of a
 //! tile depends on the pane and on how many tiles there are, and never on what is in them.
 
-use crate::layout::Margins;
+use crate::layout::{Margins, Region};
 use crate::view::{Code, Group, Line};
 use std::cmp::Reverse;
 
@@ -17,7 +17,7 @@ const THREE: u16 = 150;
 /// From this width on, sessions may stand beside each other.
 const MANY: u16 = 200;
 /// From this height on, the tiles of such a pane show what the sessions did last.
-const HIGH: u16 = 60;
+pub const HIGH: u16 = 60;
 
 /// Cells for the words of one tile, at least and at most.
 const TILE: (u16, u16) = (47, 60);
@@ -92,6 +92,15 @@ impl Columns {
         }
     }
 
+    /// The column that this cell belongs to.
+    pub const fn region(&self, col: u16) -> Region {
+        match (self.side, self.tiles) {
+            (_, Some((first, _))) if col >= first.from => Region::Tiles,
+            (Some(side), _) if col >= side.from => Region::Side,
+            _ => Region::Main,
+        }
+    }
+
     /// Whether tiles have room for what their sessions did last.
     pub const fn high(cols: u16, rows: u16) -> bool {
         cols >= MANY && rows >= HIGH
@@ -109,6 +118,13 @@ pub struct Place {
     pub rows: usize,
     /// The name of a group whose items have no room.
     pub name: Option<Line>,
+}
+
+impl Place {
+    /// It has room for what its session did last.
+    pub const fn is_tall(&self) -> bool {
+        self.rows >= TALL.0
+    }
 }
 
 /// All tiles, as they would stand in a pane that is high enough.
@@ -159,28 +175,42 @@ struct Form {
     gap: usize,
 }
 
-/// A title and a summary.
+/// How high tiles may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Height {
+    /// As high as there is room for.
+    Tall,
+    /// A title and a summary.
+    Low,
+    /// Three rows, whether they all fit or not.
+    Three,
+}
+
+/// A title and one row of the summary.
 const SHORT: Form = Form { rows: 2, gap: 1 };
+const THREE_ROWS: Form = Form { rows: 3, gap: 1 };
 
 impl Form {
     /// The highest tiles that are all in view, or else the lowest ones.
-    fn of(shelves: &[Shelf], room: usize, high: bool) -> Self {
+    fn of(shelves: &[Shelf], room: usize, height: Height) -> Self {
         let names = shelves.iter().filter(|shelf| is_named(shelf)).count();
         // The last shelf needs no empty row under it.
         let each = (room + 1).saturating_sub(names) / shelves.len().max(1);
-        let (rows, gap) = match each {
-            _ if high && each > TALL.0 => ((each - 1).min(TALL.1), 1),
-            4.. => (3, 1),
-            3 => return SHORT,
-            _ => (2, 0),
-        };
-        Self { rows, gap }
+        match (height, each) {
+            (Height::Tall, _) if each > TALL.0 => Self {
+                rows: (each - 1).min(TALL.1),
+                gap: 1,
+            },
+            (Height::Three, _) | (_, 4..) => THREE_ROWS,
+            (_, 3) => SHORT,
+            _ => Self { rows: 2, gap: 0 },
+        }
     }
 }
 
 impl Wall {
     /// Places the items of these groups in `room` rows, or in more when they need them.
-    pub fn new(groups: Vec<Group>, across: u16, room: usize, high: bool) -> Self {
+    pub fn new(groups: Vec<Group>, across: u16, room: usize, height: Height) -> Self {
         let across = usize::from(across.max(1));
         let groups = groups.into_iter().filter(|group| !group.items.is_empty());
         let (last, groups): (Vec<_>, Vec<_>) = groups.partition(|group| group.last);
@@ -190,7 +220,7 @@ impl Wall {
             n => 1 + n.div_ceil(across),
         };
         let shelves = pack(groups, across);
-        let form = Form::of(&shelves, room.saturating_sub(names), high);
+        let form = Form::of(&shelves, room.saturating_sub(names), height);
         let mut wall = Self::default();
         for shelf in shelves {
             wall.add(shelf, form);
@@ -199,7 +229,9 @@ impl Wall {
         for (n, group) in last.into_iter().enumerate() {
             let alone = waits.is_empty() && n + 1 == count;
             let room = room.saturating_sub(if alone { 0 } else { names });
-            waits.extend(wall.squeeze(group, form, across, room));
+            if count > 1 || !group.list || !wall.under(&group, SHORT, across, room) {
+                waits.extend(wall.squeeze(group, form, across, room));
+            }
         }
         wall.fold(waits, across, room);
         wall
@@ -237,43 +269,48 @@ impl Wall {
         });
     }
 
+    /// Adds all tiles of a group under the others, if they fit into `room` rows.
+    fn under(&mut self, group: &Group, form: Form, across: usize, room: usize) -> bool {
+        let (row, _) = self.next(true, form);
+        let rows = group.items.len().div_ceil(across) * (form.rows + form.gap) - form.gap;
+        let fits = row + 1 + rows <= room;
+        for shelf in pack(vec![group.clone()], across)
+            .into_iter()
+            .filter(|_| fits)
+        {
+            self.add(shelf, form);
+        }
+        fits
+    }
+
     /// Adds a group that can wait, when it fits into `room` rows and nothing has to move for
-    /// it. Otherwise it comes back.
-    fn squeeze(
-        &mut self,
-        group: Group,
-        form: Form,
-        across: usize,
-        room: usize,
-    ) -> Option<Group> {
-        if let Some((shelf, column, top)) = self.beside(&group, form, across) {
-            self.names.extend(group.name.map(|name| (column, top - 1, name)));
+    /// it. Otherwise it comes back. A list shows as many of its items as there are rows left.
+    fn squeeze(&mut self, group: Group, form: Form, across: usize, room: usize) -> Option<Group> {
+        let few = group.items.len().min(FEW);
+        if let Some((shelf, column, top)) = self.beside(&group, form, across)
+            && (!group.list || top + few <= room)
+        {
+            self.names
+                .extend(group.name.map(|name| (column, top - 1, name)));
             for (n, key) in group.items.into_iter().enumerate() {
                 match n {
                     _ if !group.list => self.put(key, shelf, column + n as u16, top, form.rows),
-                    _ if n < form.rows => self.put(key, shelf, column, top + n, 1),
+                    _ if top + n < room => self.put(key, shelf, column, top + n, 1),
                     _ => {}
                 }
             }
             return None;
         }
-        // Under all the others, as tiles, or else one row for each item of a list.
-        let form = if group.list { SHORT } else { form };
         let (row, shelf) = self.next(true, form);
-        let free = room.saturating_sub(row + 1);
-        if group.items.len().div_ceil(across) * (form.rows + form.gap) <= free + form.gap {
-            for shelf in pack(vec![group], across) {
-                self.add(shelf, form);
-            }
-        } else if group.list && free >= group.items.len().min(FEW) {
+        if group.list && row + 1 + few <= room {
             self.names.extend(group.name.map(|name| (0, row, name)));
-            for (n, key) in group.items.into_iter().take(free).enumerate() {
-                self.put(key, shelf, 0, row + 1 + n, 1);
+            for (y, key) in (row + 1..room).zip(group.items) {
+                self.put(key, shelf, 0, y, 1);
             }
-        } else {
-            return Some(group);
+            return None;
         }
-        None
+        let fits = !group.list && self.under(&group, form, across, room);
+        (!fits).then_some(group)
     }
 
     /// The shelf, the column, and the row at which all of this group stands beside the last
@@ -285,8 +322,7 @@ impl Wall {
         let columns = if group.list { 1 } else { group.items.len() };
         let fits = last.rows == form.rows
             && last.top == row + 1
-            && usize::from(last.column) + 1 + columns <= across
-            && (!group.list || form.rows >= FEW);
+            && usize::from(last.column) + 1 + columns <= across;
         fits.then_some((last.shelf, last.column + 1, last.top))
     }
 
@@ -308,6 +344,12 @@ impl Wall {
 
     pub fn find(&self, key: &str) -> Option<&Place> {
         self.places.iter().find(|place| place.key == key)
+    }
+
+    /// The item that stands where another one was.
+    pub fn near(&self, column: u16, top: usize) -> Option<&Place> {
+        let far = |p: &&Place| (p.top.abs_diff(top), p.column.abs_diff(column));
+        self.places.iter().min_by_key(far)
     }
 
     /// The item that a key leads to, or nothing when there is none on that side. `page` is how
@@ -381,14 +423,17 @@ mod tests {
     /// The first cell of each column, and its width: the small screen, the preview, and tiles.
     fn cells(cols: u16) -> Vec<(u16, u16)> {
         let columns = Columns::of(cols);
-        let tiles = columns.tiles.into_iter().flat_map(|(first, across)| {
-            (0..across).map(move |n| first.column(n))
-        });
-        let all = std::iter::once(columns.main).chain(columns.side).chain(tiles);
+        let tiles = columns
+            .tiles
+            .into_iter()
+            .flat_map(|(first, across)| (0..across).map(move |n| first.column(n)));
+        let all = std::iter::once(columns.main)
+            .chain(columns.side)
+            .chain(tiles);
         all.map(|m| (m.left, m.width)).collect()
     }
 
-    // [screen.columns]
+    // [screen.rows]
     #[test]
     fn a_wider_pane_adds_columns_at_the_right() {
         assert_eq!(cells(99), [(3, 94)]);
@@ -446,83 +491,128 @@ mod tests {
 
     fn names(wall: &Wall) -> Vec<(&str, u16, usize)> {
         let names = wall.names.iter();
-        names.map(|(column, row, line)| (line.key.as_str(), *column, *row)).collect()
+        names
+            .map(|(column, row, line)| (line.key.as_str(), *column, *row))
+            .collect()
     }
 
-    // [screen.columns]
+    // [screen.rows]
     #[test]
     fn tiles_are_as_high_as_the_pane_allows() {
         // The large window has four columns. What can wait stands beside the last tile.
-        let wall = Wall::new(busy(), 4, 89, true);
+        let wall = Wall::new(busy(), 4, 89, Height::Tall);
         let all = places(&wall);
         assert_eq!(all[..2], [("a1", 0, 1, 15), ("a2", 1, 1, 15)]);
         assert_eq!(all[4], ("a5", 0, 17, 15), "the rest of a group has no name");
         assert_eq!(all[7], ("b1", 0, 34, 15));
-        let last = [("c1", 0, 51, 15), ("outside1", 1, 51, 15), ("closed1", 2, 51, 1)];
+        let last = [
+            ("c1", 0, 51, 15),
+            ("outside1", 1, 51, 15),
+            ("closed1", 2, 51, 1),
+        ];
         assert_eq!(all[11..14], last);
         assert_eq!((all.len(), wall.rows), (13 + 14, 66));
-        let named = [("a", 0, 0), ("b", 0, 33), ("c", 0, 50), ("outside", 1, 50), ("closed", 2, 50)];
+        let named = [
+            ("a", 0, 0),
+            ("b", 0, 33),
+            ("c", 0, 50),
+            ("outside", 1, 50),
+            ("closed", 2, 50),
+        ];
         assert_eq!(names(&wall), named);
         // A lower one shows fewer rows of each. With 7 rows, a tile still shows some words.
-        assert_eq!(places(&Wall::new(busy(), 4, 56, true))[0], ("a1", 0, 1, 12));
-        assert_eq!(places(&Wall::new(busy(), 4, 36, true))[0], ("a1", 0, 1, 7));
-        assert_eq!(places(&Wall::new(busy(), 4, 35, true))[0], ("a1", 0, 1, 3));
-        assert_eq!(places(&Wall::new(busy(), 4, 56, false))[0], ("a1", 0, 1, 3));
+        assert_eq!(
+            places(&Wall::new(busy(), 4, 56, Height::Tall))[0],
+            ("a1", 0, 1, 12)
+        );
+        assert_eq!(
+            places(&Wall::new(busy(), 4, 36, Height::Tall))[0],
+            ("a1", 0, 1, 7)
+        );
+        assert_eq!(
+            places(&Wall::new(busy(), 4, 35, Height::Tall))[0],
+            ("a1", 0, 1, 3)
+        );
+        assert_eq!(
+            places(&Wall::new(busy(), 4, 56, Height::Low))[0],
+            ("a1", 0, 1, 3)
+        );
 
         // One column: three rows for each session, and the closed ones in what is left.
-        let wall = Wall::new(busy(), 1, 78, false);
+        let wall = Wall::new(busy(), 1, 78, Height::Low);
         let all = places(&wall);
         assert_eq!(all[..2], [("a1", 0, 1, 3), ("a2", 0, 5, 3)]);
         assert_eq!(all[12..14], [("outside1", 0, 52, 3), ("closed1", 0, 57, 1)]);
         assert_eq!((all.len(), wall.rows), (13 + 14, 71));
 
         // A low pane: two rows each, and the names of the others at the bottom.
-        let wall = Wall::new(busy(), 1, 34, false);
+        let wall = Wall::new(busy(), 1, 34, Height::Low);
         let all = places(&wall);
         assert_eq!(all[..2], [("a1", 0, 1, 2), ("a2", 0, 3, 2)]);
         assert_eq!(all[12..], [("outside", 0, 32, 1), ("closed", 0, 33, 1)]);
         assert_eq!(wall.rows, 34);
     }
 
-    // [screen.columns]
     #[test]
-    fn on_a_quiet_day_closed_sessions_have_their_summaries() {
-        let mut groups = busy();
-        groups.drain(..3);
-        groups[0].last = false;
-        let wall = Wall::new(groups.clone(), 4, 89, true);
+    fn closed_sessions_have_their_summaries_when_there_is_room() {
+        let groups = || vec![group("a", 2), busy().pop().unwrap()];
+        let wall = Wall::new(groups(), 4, 89, Height::Tall);
         let all = places(&wall);
-        assert_eq!(all[..2], [("outside1", 0, 1, 15), ("closed1", 1, 1, 1)]);
-        // Without a free column beside the tiles, they stand under them.
-        groups[0] = group("a", 4);
-        let wall = Wall::new(groups, 4, 89, true);
+        assert_eq!(all[..2], [("a1", 0, 1, 15), ("a2", 1, 1, 15)]);
+        assert_eq!(all[2..4], [("closed1", 0, 18, 2), ("closed2", 1, 18, 2)]);
+        assert_eq!(all[6], ("closed5", 0, 21, 2));
+        assert_eq!((all.len(), wall.rows), (2 + 14, 29));
+        // Without it they have a row each, beside the last tile and down to the end.
+        let wall = Wall::new(groups(), 4, 24, Height::Tall);
         let all = places(&wall);
-        assert_eq!(all[4..6], [("closed1", 0, 18, 2), ("closed2", 1, 18, 2)]);
-        assert_eq!(all[8], ("closed5", 0, 21, 2));
-        assert_eq!((all.len(), wall.rows), (4 + 14, 29));
+        assert_eq!(all[1..3], [("a2", 1, 1, 15), ("closed1", 2, 1, 1)]);
+        assert_eq!((all.len(), all[15]), (2 + 14, ("closed14", 2, 14, 1)));
+        let wall = Wall::new(groups(), 4, 12, Height::Tall);
+        assert_eq!(places(&wall).last(), Some(&("closed11", 2, 11, 1)));
     }
 
-    // [screen.columns]
+    #[test]
+    fn what_a_search_finds_has_three_rows_however_many_there_are() {
+        for count in [1, 9, 40] {
+            let wall = Wall::new(vec![group("a", count)], 4, 20, Height::Three);
+            assert!(wall.places.iter().all(|place| place.rows == 3));
+            assert_eq!(wall.places[0].top, 1);
+        }
+    }
+
+    // [screen.rows]
     #[test]
     fn a_group_stands_beside_another_only_as_a_whole() {
-        let wall = Wall::new(vec![group("a", 2), group("b", 2), group("c", 1)], 4, 40, true);
-        let columns: Vec<_> = places(&wall).iter().map(|p| (p.0.to_owned(), p.1)).collect();
+        let wall = Wall::new(
+            vec![group("a", 2), group("b", 2), group("c", 1)],
+            4,
+            40,
+            Height::Tall,
+        );
+        let columns: Vec<_> = places(&wall)
+            .iter()
+            .map(|p| (p.0.to_owned(), p.1))
+            .collect();
         let row = [("a1", 0), ("a2", 1), ("b1", 2), ("b2", 3), ("c1", 0)];
         assert_eq!(columns, row.map(|(key, column)| (key.to_owned(), column)));
-        let wall = Wall::new(vec![group("a", 2), group("b", 3)], 4, 40, true);
+        let wall = Wall::new(vec![group("a", 2), group("b", 3)], 4, 40, Height::Tall);
         assert_eq!(names(&wall), [("a", 0, 0), ("b", 0, 17)]);
     }
 
     #[test]
     fn arrows_lead_to_what_stands_there() {
-        let wall = Wall::new(busy(), 4, 89, true);
+        let wall = Wall::new(busy(), 4, 89, Height::Tall);
         let to = |from: &str, code| wall.step(Some(from), code, 40).map(|p| p.key.clone());
         let is = |key: &str| Some(key.to_owned());
         assert_eq!(to("a1", Code::Right), is("a2"));
         assert_eq!(to("a4", Code::Right), None);
         assert_eq!(to("a1", Code::Left), None);
         assert_eq!(to("a1", Code::Up), None);
-        assert_eq!(to("a4", Code::Down), is("a7"), "the shelf below has three tiles");
+        assert_eq!(
+            to("a4", Code::Down),
+            is("a7"),
+            "the shelf below has three tiles"
+        );
         assert_eq!(to("a7", Code::Up), is("a3"));
         assert_eq!(to("b3", Code::Down), is("closed1"));
         assert_eq!(to("closed1", Code::Down), is("closed2"));
@@ -569,14 +659,14 @@ mod tests {
             groups in any_groups(),
             across in 1_u16..6,
             room in 0_usize..100,
-            high in any::<bool>(),
+            height in proptest::sample::select(vec![Height::Tall, Height::Low, Height::Three]),
         ) {
             let count = |last| {
                 let some = groups.iter().filter(move |g| g.last == last);
                 some.map(|g| g.items.len()).sum::<usize>()
             };
             let (must, may) = (count(false), count(true));
-            let wall = Wall::new(groups.clone(), across, room, high);
+            let wall = Wall::new(groups.clone(), across, room, height);
             let mut cells = std::collections::HashSet::new();
             for place in &wall.places {
                 prop_assert!(place.column < across);
@@ -592,7 +682,7 @@ mod tests {
             prop_assert!(wall.places.len() >= must);
             prop_assert!(wall.places.len() <= must + may.max(groups.len()));
             let first: Vec<_> = groups.iter().filter(|g| !g.last).cloned().collect();
-            let alone = Wall::new(first, across, room, high);
+            let alone = Wall::new(first, across, room, height);
             prop_assert!(wall.rows <= room.max(alone.rows + 1 + groups.len()));
             // Every item can be reached from the first one, and the way back is there, too.
             for place in &wall.places {

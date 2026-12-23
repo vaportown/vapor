@@ -124,7 +124,11 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (80, 30, false),
         (80, 30, true),
         (80, 12, false),
-        (160, 50, false),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
     ];
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (view, state, tap, keys) in views {

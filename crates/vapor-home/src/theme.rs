@@ -195,7 +195,9 @@ impl Theme {
 
     fn paper_of(&self, shade: impl Fn(Colors) -> Rgb) -> Paper {
         let own = self.shades();
-        let fill = own.map(shade).filter(|fill| own.is_some_and(|c| c.paper != *fill));
+        let fill = own
+            .map(shade)
+            .filter(|fill| own.is_some_and(|c| c.paper != *fill));
         let here = own.map(|c| Colors {
             paper: fill.unwrap_or(c.paper),
             ..c

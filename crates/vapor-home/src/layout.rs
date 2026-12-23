@@ -276,10 +276,20 @@ impl Frame {
         }
         scroll.offset = scroll.offset.min(wall.rows.saturating_sub(room));
         let (start, end) = (scroll.offset, scroll.offset + room);
-        let y = |row: usize| (start..end).contains(&row).then(|| HEAD + (row - start) as u16);
+        let y = |row: usize| {
+            (start..end)
+                .contains(&row)
+                .then(|| HEAD + (row - start) as u16)
+        };
         for (column, row, name) in &wall.names {
             if let Some(y) = y(*row) {
-                put(first.column(*column), y, name.clone(), false, Cut::default());
+                put(
+                    first.column(*column),
+                    y,
+                    name.clone(),
+                    false,
+                    Cut::default(),
+                );
             }
         }
         for place in &wall.places {
@@ -720,6 +730,8 @@ fn item(list: &[Placed], at: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::columns::Height;
+    use crate::view::Group;
     use proptest::prelude::*;
 
     fn words(text: &str) -> Piece {
@@ -828,7 +840,6 @@ mod tests {
     fn busy() -> Stack {
         Stack {
             head: lines("", &["prompt", "", "choice"]),
-            board: Vec::new(),
             parts: vec![
                 (
                     Which::Queue,
@@ -838,7 +849,7 @@ mod tests {
                 (Which::Missions, lines("", &["missions"])),
                 (Which::Usage, lines("", &["outlook", "", "one", "two"])),
             ],
-            open: false,
+            ..Stack::default()
         }
     }
 
@@ -909,9 +920,9 @@ mod tests {
         }
         Stack {
             head: lines("", &["prompt", "choice"]),
-            board: Vec::new(),
             parts: vec![(Which::Sessions, rows)],
             open: true,
+            ..Stack::default()
         }
     }
 
@@ -1033,6 +1044,110 @@ mod tests {
         assert_eq!(frame.thumbs, [(69, 6..7), (119, 2..7)]);
     }
 
+    // [screen.rows]
+    #[test]
+    fn the_last_parts_stand_at_the_bottom_while_there_is_room() {
+        let rows = |rows| {
+            let stack = Stack {
+                roomy: true,
+                low: 3,
+                ..busy()
+            };
+            shown(&stack.place(80, rows, &mut Scroll::default()))
+        };
+        let tall = rows(24);
+        assert_eq!(tall[5..10], ["title", "request", "answers", "", "more"]);
+        assert_eq!(tall[10..15].concat(), "");
+        // A longer part stands two rows apart, and one row stays empty at the end.
+        let last = ["missions", "", "", "outlook", "", "one", "two"];
+        assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
+        assert_eq!(rows(19)[9..14], ["more", "", "missions", "", ""]);
+    }
+
+    /// The rows with their places, of a wall with the tiles `a` and `b` beside each other and
+    /// `c` under them. In a pane of 10 rows, there is room for 6 of their 8.
+    fn tiles(at: Option<&str>, scroll: &mut Scroll) -> Frame {
+        let group = Group {
+            name: Some(Line::new("name", vec![words("Group")])),
+            items: ["a", "b", "c"].map(String::from).into(),
+            ..Group::default()
+        };
+        let wall = Wall::new(vec![group], 2, 6, Height::Three);
+        let first = Margins {
+            cols: 14,
+            ..Margins::around(60, 10)
+        };
+        let tile = |key: &str, rows| {
+            let row = |n| Line {
+                tap: (n == 0).then(|| Tap(format!("open {key}"))),
+                ..Line::new("", vec![words(&format!("{key}{n}"))])
+            };
+            (0..rows).map(row).collect()
+        };
+        let mut frame = Frame::empty(90);
+        let head = lines("", &["count"]);
+        frame.tiles((first, 10), (head, &wall), at, scroll, tile);
+        frame
+    }
+
+    // [screen.rows]
+    #[test]
+    fn tiles_stand_beside_each_other_and_scroll_under_the_count() {
+        let mut scroll = Scroll::default();
+        let places = |frame: &Frame| -> Vec<(u16, u16, String)> {
+            let rows = frame.rows.iter().zip(shown(frame));
+            rows.map(|(row, words)| (row.margins.from, row.y, words))
+                .collect()
+        };
+        let at = |places: &[(u16, u16, &str)]| -> Vec<(u16, u16, String)> {
+            let places = places.iter();
+            places
+                .map(|(x, y, words)| (*x, *y, (*words).to_owned()))
+                .collect()
+        };
+        let frame = tiles(Some("b"), &mut scroll);
+        let first = [
+            (60, 1, "count"),
+            (60, 3, "Group"),
+            (60, 4, "a0"),
+            (60, 5, "a1"),
+            (60, 6, "a2"),
+            (74, 4, "b0"),
+            (74, 5, "b1"),
+            (74, 6, "b2"),
+            (60, 8, "c0"),
+        ];
+        assert_eq!(places(&frame), at(&first));
+        assert_eq!(frame.thumbs, [(89, 3..7)]);
+        // One row has the mark, and all of them are the same thing to tap.
+        let of = |key: &'static str| frame.rows.iter().filter(move |row| row.key == key);
+        assert_eq!(
+            of("b").map(|row| row.marked).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert!(of("b").all(|row| row.tap == Some(Tap("open b".into()))));
+        assert!(of("a").all(|row| !row.marked && row.cut == Cut::default()));
+        assert!(of("c").all(|row| row.cut.below));
+        assert!(frame.rows.iter().all(|row| row.region == Region::Tiles));
+
+        // It scrolls as far as it must, and says where the whole of a tile is in view.
+        let frame = tiles(Some("c"), &mut scroll);
+        let last = [(60, 6, "c0"), (60, 7, "c1"), (60, 8, "c2")];
+        assert_eq!(places(&frame)[5..], at(&last));
+        assert_eq!(places(&frame)[1], (60, 3, "a1".into()));
+        assert_eq!((scroll.offset, frame.rows[1].cut.above), (2, Some(0)));
+        assert_eq!(frame.thumbs, [(89, 5..9)]);
+        tiles(Some("a"), &mut scroll);
+        assert_eq!(scroll.offset, 0);
+        // The wheel can go anywhere but beyond the end.
+        scroll = Scroll {
+            offset: 40,
+            free: true,
+        };
+        tiles(Some("a"), &mut scroll);
+        assert_eq!(scroll.offset, 2);
+    }
+
     #[test]
     fn a_tall_board_scrolls_to_the_highlighted_model() {
         let mut board = lines(
@@ -1094,15 +1209,17 @@ mod tests {
             part in proptest::collection::vec(any_line(), 0..20),
             (cols, rows) in (0_u16..130, 0_u16..30),
             offset in 0_usize..40,
-            (open, free) in (any::<bool>(), any::<bool>()),
+            (open, free, roomy) in any::<(bool, bool, bool)>(),
+            low in 0_usize..3,
         ) {
-            let stack = Stack { head, board, parts: vec![(Which::Usage, part)], open };
+            let parts = vec![(Which::Queue, part.clone()), (Which::Usage, part)];
+            let stack = Stack { head, board, parts, open, roomy, low };
             let mut scroll = Scroll { offset, free };
             let frame = stack.clone().place(cols, rows, &mut scroll);
             if let Some((row, offset)) = frame.rows.iter().find_map(|r| Some((r, r.cut.above?))) {
                 // There, all of the item is in view.
                 let there = stack.place(cols, rows, &mut Scroll { offset, free: true });
-                let whole = |r: &Row| r.key == row.key && r.cut == Cut::default();
+                let whole = |r: &Row| r.item() == row.item() && r.cut == Cut::default();
                 prop_assert!(there.rows.iter().any(whole), "{row:?} {:?}", there.rows);
             }
             prop_assert!(frame.rows.len() <= usize::from(rows));

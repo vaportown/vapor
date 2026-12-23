@@ -279,6 +279,8 @@ fn drive_by(
         screen.settle(ms);
         let mut started = false;
         loop {
+            // What is on screen can call for something, too.
+            screen.frame();
             let effects = screen.effects();
             if effects.is_empty() {
                 break;
@@ -737,7 +739,7 @@ mod tests {
         assert_eq!((start.wakes, hour.wakes), (0, 60));
     }
 
-    // [screen.pointer]
+    // [screen.fast]
     #[test]
     fn a_pointer_that_moves_over_one_column_writes_nothing() {
         let moves = (0..100).map(|n| {
