@@ -176,7 +176,7 @@ fn a_pane_with_rows_to_spare_shows_every_mission_under_the_count() {
         ">2 missions active / 1 paused
 
  ● Ship 0.8  1 worker
-   The parser is merged. One worker is fixing…
+   The parser is merged. One worker is fixing tw…
 
  ○ Docs  check Thu 10am
    Ship the new version.
