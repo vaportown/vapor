@@ -286,6 +286,23 @@ fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
     assert!(!home.join("removed").exists());
 }
 
+// The client saves a conversation as soon as it starts, before any request.
+#[test]
+fn second_look_a_start_without_a_request_leaves_no_conversation_either() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    for input in [None, Some(&INPUT)] {
+        let result = saved_turn(home, "", OWN).execute(input, || false);
+        assert_eq!(result.is_some(), input.is_none());
+        assert!(!home.join("dispatched").exists());
+        forget::hold()();
+        let left = brain.join(OWN).exists();
+        assert!(!left, "after a summary was withdrawn: {}", input.is_some());
+        assert!(brain.join(OTHER).is_dir());
+    }
+}
+
 #[test]
 fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     let dir = PrivateTempDir::create().unwrap();
