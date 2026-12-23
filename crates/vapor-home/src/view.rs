@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, Session, SessionState};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,20 +137,6 @@ impl Piece {
             tone,
             tap: Some(Tap(tap.into())),
         }
-    }
-
-    /// The sign before a session, the same in every list. The last row writes it out.
-    pub fn session(session: &Session) -> Self {
-        let (tone, mark) = match session.state {
-            SessionState::NeedsYou => (Tone::NeedsYou, "!"),
-            // As a closed one, it goes on where it was.
-            _ if session.cut_off => (Tone::Low, "↺"),
-            SessionState::Closed => (Tone::Dim, "↺"),
-            SessionState::Working => (Tone::Working, "●"),
-            SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
-            SessionState::Done => (Tone::Done, "○"),
-        };
-        Self::new(tone, mark)
     }
 
     /// The mark of a question or a mission.

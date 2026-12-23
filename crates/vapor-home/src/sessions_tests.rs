@@ -326,7 +326,7 @@ fn the_list_follows_rex() {
     let part = opened(&home);
     assert_eq!(
         draw(&part, &home, 75),
-        " Find in titles and chapters
+        "❯Find in titles and chapters
  Vapor  7 sessions
 >● Fix the flaky upload test  Cld·clb Opus high     2m
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
@@ -406,6 +406,73 @@ fn a_changed_launch_names_the_actual_model_effort_and_login() {
             "{foot}"
         );
     }
+}
+
+// [sessions.count]
+#[test]
+fn finished_work_has_a_sign_of_its_own_until_someone_has_looked_at_it() {
+    let mut home = busy();
+    let id = home.sessions[5].id.clone();
+    let part = Sessions {
+        at: Item::Session(id.clone()),
+        ..Sessions::default()
+    };
+    let says = |home: &Home| {
+        let Foot { left, right } = part.foot(home, &cx(75));
+        let rows = part.lines(
+            home,
+            &Cx {
+                room: Some(40),
+                ..cx(75)
+            },
+        );
+        let row = rows.iter().find(|line| line.key == id).unwrap();
+        (row.text(), fit::line(left, right, 75).text())
+    };
+    let (row, foot) = says(&home);
+    assert!(row.starts_with("○ Draft the 2.4") && foot.starts_with("done · "));
+    home.needs.push(vapor_proto::home::Need {
+        kind: vapor_proto::home::NeedKind::Review,
+        session: Some(id.clone()),
+        ..home.needs[0].clone()
+    });
+    let (row, foot) = says(&home);
+    assert!(row.starts_with("✓ Draft the 2.4"), "{row}");
+    assert!(foot.starts_with("done, not looked at · "), "{foot}");
+}
+
+#[test]
+fn the_last_row_names_the_release_that_runs() {
+    let mut home = busy();
+    let foot = |home: &Home| {
+        let part = Sessions {
+            at: Item::Session("s0".into()),
+            ..Sessions::default()
+        };
+        let Foot { left, right } = part.foot(home, &cx(90));
+        fit::line(left, right, 90).text()
+    };
+    assert!(foot(&home).contains(" · Opus high · "), "{}", foot(&home));
+    home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+        client: vapor_proto::home::Client::Claude,
+        model: "claude-opus-5-6".into(),
+        effort: Some(vapor_proto::home::Effort::High),
+        changed: false,
+    });
+    // Nobody has said how people call it.
+    let id = " · claude-opus-5-6 high · ";
+    for row in &mut home.models {
+        row.models.retain(|model| model.release.is_none());
+    }
+    assert!(foot(&home).contains(id), "{}", foot(&home));
+    let model = &mut home.models[0].models[0];
+    model.release = Some("claude-opus-5-6".into());
+    model.name = Some("Opus 5.6".into());
+    assert!(
+        foot(&home).contains(" · Opus 5.6 high · "),
+        "{}",
+        foot(&home)
+    );
 }
 
 // [sessions.reopen]
@@ -579,7 +646,7 @@ fn a_search_reads_titles_and_every_chapter() {
     assert_eq!(head(&part, &home, 75), found);
     assert_eq!(
         draw(&part, &home, 75),
-        " lock
+        "❯lock
 >● Fix the flaky upload test  Vapor Cld·clb Opus high      2m
    Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
  ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high   14m
