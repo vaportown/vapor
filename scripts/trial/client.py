@@ -336,7 +336,7 @@ def streamed(schema):
 class Client:
     def __init__(self):
         self.prompt, self.id, self.old = self.arguments()
-        self.said, self.typed, self.steps = [], "", []
+        self.first, self.said, self.typed, self.steps = "", [], "", []
         self.state, self.since, self.words, self.until = "idle", time.time(), "", None
         self.menu, self.pointer, self.limited, self.child = None, 0, None, None
         self.code, self.size = None, None
@@ -677,6 +677,7 @@ class Client:
 
     def start(self, prompt):
         note("prompt", prompt=prompt, conversation=self.id)
+        self.first = self.first or prompt
         self.said.append(("user", prompt))
         self.write("user", prompt)
         plans = read(f"{X}/plan.json", {})
@@ -888,7 +889,7 @@ class Client:
         elif q["do"] == "slow":
             self.slow = q["secs"]
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
-                "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "menu": self.menu, "pointer": self.pointer, "said": self.said[-2:],
+                "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
                 "typed": self.typed, "model": self.model, "args": ARGS}
 
     def run(self):

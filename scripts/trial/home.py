@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import http.client, json, os, platform, shutil, signal, socket, subprocess, sys, time, uuid
+import http.client, json, os, platform, re, shutil, signal, socket, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -84,6 +84,18 @@ class Home:
         for program in Path(folder).iterdir():
             (self.bin / program.name).unlink(missing_ok=True)
             os.link(program, self.bin / program.name)  # macOS checks each new program for a second, but not a link to an old one
+
+    def keep(self):
+        """After a failure: the text of every pane in Rex, and what Vapor's own list says."""
+        try:
+            for group, _, tabs in self.app.tree():
+                for _, tab, panes in tabs:
+                    for block, label in panes:
+                        text = self.app.text({"session_id": group, "block_id": block})
+                        (self.out / f"last-pane-{re.sub(r'[^A-Za-z0-9]+', '-', label or tab)[:40]}-{block[-4:]}.txt").write_text(text)
+            (self.out / "last-sessions.txt").write_text(self.run("vapor", "sessions").stdout)
+        except Exception as e:
+            print(f"The panes aren't kept: {e}", flush=True)
 
     # Clients and their logins
 
@@ -224,6 +236,7 @@ class Home:
             settings.write_text(self.vapor("rex", "key"))
         self.start_rex()
         self.start_daemon()
+        self.say("Rex's settings:", *self.run("rex", "config", "check").stdout.split())
         if not new:
             self.vapor("harness", "import")
             self.act(do="summaries", on=False)
