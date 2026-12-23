@@ -1507,6 +1507,77 @@ async fn two_sessions_from_one_conversation_stay_two() {
     }
 }
 
+/// The person has an old ID in their notes. Where it leads, by who has which part: a session
+/// that runs, one that ended, or nobody.
+#[tokio::test]
+async fn second_look_an_old_id_leads_to_the_newest_part() {
+    let ended = TaskState::Exited;
+    let runs = TaskState::Working;
+    let old = |login| (CONVERSATION, login, ended);
+    for (case, went_on, sessions, expected) in [
+        (
+            "the copy runs",
+            false,
+            vec![old("a"), (SECOND, "b", runs)],
+            (1, SECOND),
+        ),
+        (
+            "the copy ended",
+            false,
+            vec![old("a"), (SECOND, "b", ended)],
+            (1, SECOND),
+        ),
+        ("nobody has the copy", false, vec![old("a")], (9, SECOND)),
+        (
+            "0.7.85 kept the old ID",
+            false,
+            vec![old("a"), old("b")],
+            (1, SECOND),
+        ),
+        (
+            "0.7.85 runs with the old ID",
+            false,
+            vec![old("a"), (CONVERSATION, "b", runs)],
+            (1, CONVERSATION),
+        ),
+        (
+            "the original went on by itself",
+            true,
+            vec![old("a"), (SECOND, "b", runs)],
+            (0, CONVERSATION),
+        ),
+        ("no session at all", false, vec![], (9, SECOND)),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        second_login(&state).await;
+        let hours: &[u8] = if went_on { &[8, 9] } else { &[8] };
+        written(&state, ("b", CONVERSATION, "a", None, 0, &[8]));
+        written(&state, ("a", CONVERSATION, "a", None, 0, hours));
+        let copy = ("b", SECOND, "b", Some(CONVERSATION), 1, &[8, 10][..]);
+        written(&state, copy);
+        for (n, (id, login, now)) in sessions.into_iter().enumerate() {
+            recorded(
+                &state,
+                &format!("s{n}"),
+                id,
+                &format!("claude:{login}"),
+                now,
+            );
+        }
+        state.hold_tasks().remove("one");
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let opened = resume(&state, CONVERSATION).await.unwrap().unwrap();
+        let task = state.get_task(&opened).unwrap();
+        let has = task.facets[NATIVE_SESSION_FACET]["id"].clone();
+        let (session, id) = expected;
+        assert_eq!(has, id, "{case}");
+        let known = opened == format!("s{session}");
+        assert_eq!(known, session != 9, "{case}: {opened}");
+    }
+}
+
 /// A move to another client leaves the first conversation behind in the middle of its work. Its
 /// ID is the one that somebody has in their notes, days later.
 #[tokio::test]
