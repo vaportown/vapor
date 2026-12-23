@@ -304,7 +304,12 @@ async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) 
     })
     .await;
     match result {
-        Ok(Ok(changed)) => Json(json!({"changed":changed})).into_response(),
+        Ok(Ok(changed)) => {
+            if persist && changed > 0 {
+                crate::home::touch(state);
+            }
+            Json(json!({"changed":changed})).into_response()
+        }
         Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -344,7 +349,10 @@ async fn forget(
     })
     .await;
     match result {
-        Ok(Ok(removed)) => Json(json!({"removed":removed})).into_response(),
+        Ok(Ok(removed)) => {
+            crate::home::touch(&state);
+            Json(json!({"removed":removed})).into_response()
+        }
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

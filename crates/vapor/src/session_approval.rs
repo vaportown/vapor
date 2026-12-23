@@ -29,6 +29,8 @@ pub struct SessionApproval {
     /// The registration confirmed by a service predating Rex recovery.
     pub(crate) earlier_terminal: Arc<OnceLock<vapor_proto::session_approval::Subject>>,
     pub(crate) audit: Option<crate::launch_choice::Audit>,
+    /// The person's answers to permission menus, from outside the terminal.
+    pub(crate) answers: crate::approvals::answers::Answers,
     // Hook support belongs to one connection. The person's setting is separate.
     generation: Arc<AtomicU64>,
     hook: watch::Sender<(u64, ReviewRoute)>,
@@ -54,6 +56,7 @@ impl SessionApproval {
             })),
             earlier_terminal: Arc::default(),
             audit: None,
+            answers: Default::default(),
             hook: watch::Sender::new((0, route)),
             generation,
             instance: None,

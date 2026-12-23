@@ -1,0 +1,328 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use axum::body::{Body, to_bytes};
+use axum::http::StatusCode;
+use tower::ServiceExt;
+use vapor_proto::missions::{Edit, FACET, Reply as Said, Request, facet};
+use vapor_proto::{AccountId, AdoptSessionRequest, ProviderKind, SessionId};
+
+fn state() -> (tempfile::TempDir, DaemonState) {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    state.set_local_token("person".into());
+    (home, state)
+}
+
+async fn new_mission(state: &DaemonState, key: &str) -> String {
+    let prompt = "\n## Ship 0.8\nShip it on Friday.".into();
+    match start(state, key.into(), prompt, Some("/src/vapor".into())).await {
+        Ok(HomeReply::Started { id }) => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Adds a session, and returns its ID and the token that its agent has.
+async fn session(state: &DaemonState, name: &str, of: Option<(&str, Role)>) -> (String, String) {
+    let mut task = state
+        .adopt_session(AdoptSessionRequest {
+            pid: 0,
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId(name.into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/src/vapor".into(),
+            rex_session: None,
+            rex_block: None,
+            native_session_id: None,
+        })
+        .await
+        .unwrap();
+    if let Some((mission, role)) = of {
+        task.facets.insert(FACET.into(), facet(mission, role));
+        state.vapor_store().unwrap().upsert_task(&task).unwrap();
+        state.reload_tasks();
+    }
+    let tokens = state.tokens().issue(name, "report").unwrap().unwrap();
+    (task.id, tokens.1)
+}
+
+async fn ask(state: &DaemonState, token: &str, request: &Request) -> Said {
+    let response = send(state, token, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+async fn send(state: &DaemonState, token: &str, request: &Request) -> Response {
+    let request = axum::http::Request::post(wire::ROUTE)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(serde_json::to_string(request).unwrap()))
+        .unwrap();
+    let app = crate::http::router(state.clone());
+    app.oneshot(request).await.unwrap()
+}
+
+fn refused(said: &Said) -> bool {
+    matches!(said, Said::Refused { .. })
+}
+
+fn log(state: &DaemonState, id: &str) -> Vec<Entry> {
+    let db = state.vapor_store().unwrap();
+    db.mission_log(id, 50).unwrap()
+}
+
+#[tokio::test]
+async fn the_same_key_starts_one_mission_also_when_its_chat_cannot_open() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    assert_eq!(new_mission(&state, "k").await, id);
+    let missions = read(&state, &[], &[]);
+    let [mission] = missions.as_slice() else {
+        panic!("{missions:?}")
+    };
+    assert_eq!(mission.title, "Ship 0.8");
+    assert_eq!(mission.state, MissionState::Resting);
+    assert!(mission.next_check.is_some());
+    // There is no Rex here to open it in.
+    let kinds: Vec<_> = mission.log.iter().map(|l| l.kind).collect();
+    assert_eq!(kinds, [LogKind::Problem, LogKind::Brief]);
+}
+
+#[tokio::test]
+async fn looking_at_an_archived_mission_starts_nothing() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (own, _) = session(&state, "talk", Some((&id, Role::Chat))).await;
+    let (worker, _) = session(&state, "work", Some((&id, Role::Worker))).await;
+    let shown = || read(&state, &[], &[]).remove(0);
+    for open in [&id, &own] {
+        act(&state, id.clone(), MissionAct::Archive).await.unwrap();
+        assert_eq!(chat(&state, worker.clone()).await.unwrap(), worker);
+        assert_eq!(shown().state, MissionState::Archived);
+
+        assert_eq!(chat(&state, open.clone()).await.unwrap(), own);
+        let now = shown();
+        assert_eq!((now.state, now.next_check), (MissionState::Paused, None));
+        assert!(now.status.contains("vapor mission resume"), "{now:?}");
+    }
+    assert_eq!(chat(&state, "other".into()).await.unwrap(), "other");
+}
+
+#[tokio::test]
+async fn only_the_person_and_its_own_chat_change_a_mission() {
+    let (_home, state) = state();
+    let one = new_mission(&state, "a").await;
+    let two = new_mission(&state, "b").await;
+    let (_, chat) = session(&state, "s1", Some((&one, Role::Chat))).await;
+    let (_, worker) = session(&state, "s2", Some((&one, Role::Worker))).await;
+    let (_, neighbour) = session(&state, "s3", Some((&two, Role::Chat))).await;
+    let (_, stranger) = session(&state, "s4", None).await;
+
+    let named = Some(one.clone());
+    let changes = [
+        Request::Set {
+            mission: named.clone(),
+            act: MissionAct::Pause,
+        },
+        Request::Edit {
+            mission: named.clone(),
+            edit: Edit {
+                title: Some("Mine".into()),
+                ..Edit::default()
+            },
+        },
+        Request::StartWorker {
+            mission: named.clone(),
+            brief: "Do more.".into(),
+            model: None,
+            effort: None,
+        },
+    ];
+    let before = state.vapor_store().unwrap().mission_record(&one).unwrap();
+    for request in &changes {
+        for token in [&worker, &neighbour, &stranger] {
+            assert!(refused(&ask(&state, token, request).await), "{request:?}");
+        }
+    }
+    let after = state.vapor_store().unwrap().mission_record(&one).unwrap();
+    assert_eq!(after, before);
+    for token in [chat.as_str(), "person"] {
+        for request in &changes[..2] {
+            let said = ask(&state, token, request).await;
+            assert!(matches!(said, Said::Mission { .. }), "{said:?}");
+        }
+    }
+
+    // Everybody on this computer may look, with a token.
+    let look = Request::Show {
+        mission: named,
+        log: 5,
+    };
+    assert!(!refused(&ask(&state, &stranger, &look).await));
+    let nobody = send(&state, "wrong", &look).await;
+    assert_eq!(nobody.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_log_knows_who_wrote_to_it() {
+    let (_home, state) = state();
+    let one = new_mission(&state, "a").await;
+    let two = new_mission(&state, "b").await;
+    let (id, worker) = session(&state, "s1", Some((&one, Role::Worker))).await;
+    let (_, neighbour) = session(&state, "s2", Some((&two, Role::Chat))).await;
+    let (_, stranger) = session(&state, "s3", None).await;
+    let write = |to: Option<&String>, text: &str| Request::Log {
+        to: to.cloned(),
+        kind: EntryKind::Result,
+        text: text.into(),
+        key: text.into(),
+    };
+    let before = log(&state, &one).len();
+    // A worker names no mission, and sending twice writes once.
+    for _ in 0..2 {
+        let said = ask(&state, &worker, &write(None, "Tests pass.")).await;
+        assert!(matches!(said, Said::Logged { .. }), "{said:?}");
+    }
+    ask(&state, &neighbour, &write(Some(&one), "Please wait.")).await;
+    ask(&state, "person", &write(Some(&one), "Go on.")).await;
+    assert!(refused(
+        &ask(&state, &stranger, &write(Some(&one), "Stop.")).await
+    ));
+    let new: Vec<_> = log(&state, &one)
+        .into_iter()
+        .skip(before)
+        .map(|e| (e.author, e.kind, e.text, e.session.as_deref() == Some(&id)))
+        .collect();
+    assert_eq!(
+        new,
+        [
+            (
+                Author::Worker,
+                EntryKind::Result,
+                "Tests pass.".into(),
+                true
+            ),
+            (
+                Author::Mission(two),
+                EntryKind::Message,
+                "Please wait.".into(),
+                false
+            ),
+            (Author::Person, EntryKind::Message, "Go on.".into(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_title_finds_its_mission_when_only_one_has_it() {
+    let (_home, state) = state();
+    let one = new_mission(&state, "a").await;
+    let show = Request::Show {
+        mission: Some("ship 0.8".into()),
+        log: 0,
+    };
+    assert!(!refused(&ask(&state, "person", &show).await));
+    new_mission(&state, "b").await;
+    assert!(refused(&ask(&state, "person", &show).await));
+    act(&state, one, MissionAct::Archive).await.unwrap();
+    assert!(!refused(&ask(&state, "person", &show).await));
+    let list = |all| Request::List { all };
+    for (all, count) in [(false, 1), (true, 2)] {
+        let Said::Missions { missions } = ask(&state, "person", &list(all)).await else {
+            panic!("the list comes back");
+        };
+        assert_eq!(missions.len(), count);
+    }
+}
+
+#[test]
+fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
+    let entry = |author, session: Option<&str>, text: &str| Entry {
+        seq: 1,
+        at: 5,
+        author,
+        kind: EntryKind::Note,
+        text: text.into(),
+        session: session.map(Into::into),
+        key: None,
+    };
+    let long = "ä".repeat(WORDS + 1);
+    let mission = MissionRecord {
+        id: "m-1".into(),
+        title: "Ship 0.8".into(),
+        brief: long.clone(),
+        folder: "/src".into(),
+        status: Status::Paused,
+        status_line: String::new(),
+        done: false,
+        check_at: None,
+        every_secs: None,
+        run_at: None,
+        chat: None,
+        max_workers: 4,
+        models: Vec::new(),
+        read_to: 0,
+        last_line: 3,
+        revision: 1,
+        brief_revision: 1,
+        created: 1,
+        updated: 1,
+    };
+    let listed = Listed {
+        mission,
+        manager: "{}".into(),
+        log: vec![
+            entry(Author::Mission("m-2".into()), None, "Hello."),
+            entry(Author::Worker, Some("m-1-w2-resume-9"), "Half done."),
+            entry(Author::Worker, Some("run-7"), &long),
+        ],
+    };
+    let mission = on_the_screen(&listed, &[], &[], |id| format!("title of {id}"));
+    let by: Vec<_> = mission.log.iter().map(|l| l.by.as_str()).collect();
+    assert_eq!(by, ["worker", "w2", "title of m-2"], "newest first");
+    for text in [&mission.brief, &mission.log[0].text] {
+        assert_eq!(text.chars().count(), WORDS + 1);
+        assert!(text.ends_with("ä…"));
+    }
+}
+
+#[tokio::test]
+async fn a_chat_is_told_what_state_its_mission_is_in() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let db = state.vapor_store().unwrap();
+    let prompt = |log: &[Entry]| chat_prompt(&db.mission_record(&id).unwrap().unwrap(), log);
+    let entries = log(&state, &id);
+    let new = prompt(&entries[..1]);
+    assert!(new.contains(CHAT_NEW) && new.ends_with("Ship it on Friday."));
+    assert!(!new.contains("The newest entries"));
+    let going = prompt(&entries);
+    assert!(going.contains(CHAT_GOING));
+    assert!(going.contains("- Vapor: The chat didn't open"), "{going}");
+    act(&state, id.clone(), MissionAct::Pause).await.unwrap();
+    assert!(prompt(&entries).contains(CHAT_PAUSED));
+}
+
+#[test]
+fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
+    let (opus, sol, terra) = (Family::Opus, Family::Sol, Family::Terra);
+    assert_eq!(chat_model(&[], Some(sol)), sol);
+    assert_eq!(chat_model(&[terra, sol], Some(sol)), sol);
+    assert_eq!(chat_model(&[terra, sol], Some(opus)), terra);
+    assert_eq!(chat_model(&[], None), opus);
+}
+
+#[test]
+fn a_prompt_gives_a_short_title() {
+    assert_eq!(title("\n# Fix the tests\nThen ship."), "Fix the tests");
+    assert_eq!(title(" \n"), "Mission");
+    let long = title(&"word ".repeat(40));
+    assert!(
+        long.ends_with("word…") && long.chars().count() <= 61,
+        "{long}"
+    );
+}

@@ -1,0 +1,432 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The terminal that a full-screen program draws in.
+//!
+//! One wait covers keys, a new size, and the signals that end the program, so a screen with
+//! nothing to do sleeps until something happens.
+
+#[cfg(feature = "terminal")]
+pub use device::{Ear, Stop, Terminal, end_with};
+
+/// How large the terminal is, in cells and in pixels. A terminal that doesn't say its size
+/// in pixels reports zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Size {
+    pub cols: u16,
+    pub rows: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// What [`Ear::wait`] heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Heard {
+    /// This many bytes of input are in the buffer.
+    Bytes(usize),
+    /// The terminal has a new size.
+    Resized,
+    /// This signal asks the program to end.
+    End(i32),
+    /// The terminal is gone.
+    HungUp,
+    /// [`Stop::stop`] was called.
+    Stopped,
+}
+
+/// Seconds to add to this Unix time for the time on the wall here.
+pub fn utc_offset(at: u64) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        let at = libc::time_t::try_from(at).ok()?;
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: localtime_r reads `at` and fills `tm`, and returns null when it didn't.
+        let tm = unsafe {
+            if libc::localtime_r(&raw const at, tm.as_mut_ptr()).is_null() {
+                return None;
+            }
+            tm.assume_init()
+        };
+        i32::try_from(tm.tm_gmtoff).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = at;
+        None
+    }
+}
+
+#[cfg(all(unix, feature = "terminal"))]
+mod device {
+    use super::{Heard, Size};
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::io::Errno;
+    use rustix::termios::{self, OptionalActions, SpecialCodeIndex, Termios};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+    use std::fs::File;
+    use std::io::{self, IsTerminal, PipeReader, PipeWriter, Read, Write};
+    use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, OnceLock};
+
+    /// Signals that end the program after it has put the terminal back.
+    const ENDINGS: [i32; 3] = [SIGHUP, SIGTERM, SIGINT];
+
+    /// A terminal, and the modes it had before.
+    #[derive(Debug)]
+    pub struct Terminal {
+        tty: File,
+        before: Termios,
+    }
+
+    impl Terminal {
+        /// The terminal that this program runs in. Both input and output must be one.
+        pub fn open() -> io::Result<Self> {
+            let (input, output) = (io::stdin(), io::stdout());
+            if !input.is_terminal() || !output.is_terminal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Vapor needs a terminal for input and output.",
+                ));
+            }
+            // macOS can't wait on /dev/tty, which a script may have put in place of input.
+            // Output then still names the terminal itself.
+            let input = input.as_fd().try_clone_to_owned()?;
+            let mut fds = [PollFd::new(&input, PollFlags::IN)];
+            poll(&mut fds, Some(&rustix::event::Timespec::default()))?;
+            let tty = if fds[0].revents().contains(PollFlags::NVAL) {
+                output.as_fd().try_clone_to_owned()?
+            } else {
+                input
+            };
+            Self::on(File::from(tty))
+        }
+
+        /// This terminal device, such as one end of a pair in a test.
+        pub fn on(tty: File) -> io::Result<Self> {
+            let before = termios::tcgetattr(&tty)?;
+            Ok(Self { tty, before })
+        }
+
+        /// Hands every key to the program as it is typed, without printing it.
+        pub fn raw(&self) -> io::Result<()> {
+            let mut mode = self.before.clone();
+            mode.make_raw();
+            // A read never waits. Waiting is the job of `Ear`, which also hears signals.
+            mode.special_codes[SpecialCodeIndex::VMIN] = 0;
+            mode.special_codes[SpecialCodeIndex::VTIME] = 0;
+            Ok(termios::tcsetattr(&self.tty, OptionalActions::Now, &mode)?)
+        }
+
+        /// Puts the modes back that the terminal had before. Answers that the terminal sent
+        /// too late for this program would otherwise land in the shell's next command.
+        pub fn restore(&self) -> io::Result<()> {
+            termios::tcflush(&self.tty, termios::QueueSelector::IFlush)?;
+            Ok(termios::tcsetattr(
+                &self.tty,
+                OptionalActions::Now,
+                &self.before,
+            )?)
+        }
+
+        pub fn size(&self) -> io::Result<Size> {
+            let size = termios::tcgetwinsize(&self.tty)?;
+            Ok(Size {
+                cols: size.ws_col,
+                rows: size.ws_row,
+                width: size.ws_xpixel,
+                height: size.ws_ypixel,
+            })
+        }
+
+        /// Writes all of it, also when another program left the terminal in non-blocking mode.
+        pub fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+            while !bytes.is_empty() {
+                match (&self.tty).write(bytes) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        match poll(&mut [PollFd::new(&self.tty, PollFlags::OUT)], None) {
+                            Ok(_) | Err(Errno::INTR) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        /// Starts to listen for signals, and gives the end that waits and the end that stops
+        /// the wait. The signals do what they usually do again once the ear is dropped.
+        pub fn listen(&self) -> io::Result<(Ear, Stop)> {
+            let (bell, ring) = io::pipe()?;
+            let ended = Arc::new(AtomicUsize::new(0));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut ear = Ear {
+                tty: self.tty.try_clone()?,
+                bell,
+                ended,
+                stopped: stopped.clone(),
+                ids: Vec::new(),
+                empty: 0,
+            };
+            for signal in ENDINGS {
+                let id = signal_hook::flag::register_usize(
+                    signal,
+                    ear.ended.clone(),
+                    signal.unsigned_abs() as usize,
+                )?;
+                ear.ids.push(id);
+            }
+            for signal in ENDINGS.into_iter().chain([SIGWINCH]) {
+                let id = signal_hook::low_level::pipe::register(signal, ring.try_clone()?)?;
+                ear.ids.push(id);
+            }
+            usual()?.store(false, SeqCst);
+            Ok((ear, Stop { ring, stopped }))
+        }
+    }
+
+    /// Whether the ending signals do what they usually do. A handler stays in place once it
+    /// is registered, so without this nothing could end the program after its screen closed.
+    fn usual() -> io::Result<&'static Arc<AtomicBool>> {
+        static USUAL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+        if let Some(usual) = USUAL.get() {
+            return Ok(usual);
+        }
+        let usual = Arc::new(AtomicBool::new(false));
+        for signal in ENDINGS {
+            signal_hook::flag::register_conditional_default(signal, usual.clone())?;
+        }
+        Ok(USUAL.get_or_init(|| usual))
+    }
+
+    /// Ends this program the way the signal would have.
+    pub fn end_with(signal: i32) -> io::Result<()> {
+        signal_hook::low_level::emulate_default_handler(signal)
+    }
+
+    /// Waits for input, a new size, and signals.
+    #[derive(Debug)]
+    pub struct Ear {
+        tty: File,
+        bell: PipeReader,
+        ended: Arc<AtomicUsize>,
+        stopped: Arc<AtomicBool>,
+        ids: Vec<signal_hook::SigId>,
+        /// Reads in a row that found nothing where a wait had promised something.
+        empty: u8,
+    }
+
+    /// Ends a wait from another thread.
+    #[derive(Debug)]
+    pub struct Stop {
+        ring: PipeWriter,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl Stop {
+        pub fn stop(&mut self) {
+            self.stopped.store(true, SeqCst);
+            // The reader is gone when this fails, and then there is no wait to end.
+            let _ = self.ring.write(b".");
+        }
+    }
+
+    impl Ear {
+        /// Forgets Ctrl+C in another program that had this terminal for a while. The signal
+        /// goes to every program in the foreground, and it was meant for that one.
+        pub fn forget_interrupt(&mut self) {
+            let interrupt = SIGINT.unsigned_abs() as usize;
+            let _ = self.ended.compare_exchange(interrupt, 0, SeqCst, SeqCst);
+        }
+
+        /// Sleeps until something happens, and puts input into `buffer`.
+        pub fn wait(&mut self, buffer: &mut [u8]) -> Heard {
+            loop {
+                let mut fds = [
+                    PollFd::new(&self.tty, PollFlags::IN),
+                    PollFd::new(&self.bell, PollFlags::IN),
+                ];
+                match poll(&mut fds, None) {
+                    Ok(_) => {}
+                    Err(Errno::INTR) => continue,
+                    Err(_) => return Heard::HungUp,
+                }
+                let (input, bell) = (fds[0].revents(), fds[1].revents());
+                if !bell.is_empty() {
+                    // One read takes every ring so far, so ten resizes are one event.
+                    let _ = self.bell.read(&mut [0; 64]);
+                    if self.stopped.swap(false, SeqCst) {
+                        return Heard::Stopped;
+                    }
+                    return match i32::try_from(self.ended.load(SeqCst)) {
+                        Ok(signal) if signal != 0 => Heard::End(signal),
+                        _ => Heard::Resized,
+                    };
+                }
+                if input.contains(PollFlags::IN) {
+                    match (&self.tty).read(buffer) {
+                        Ok(n) if n > 0 => {
+                            self.empty = 0;
+                            return Heard::Bytes(n);
+                        }
+                        // Another program may have taken the bytes. A terminal that is gone
+                        // promises bytes and never has any.
+                        Ok(_) if self.empty < 3 => self.empty += 1,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) => {}
+                        Ok(_) | Err(_) => return Heard::HungUp,
+                    }
+                } else if !input.is_empty() {
+                    return Heard::HungUp;
+                }
+            }
+        }
+    }
+
+    impl Drop for Ear {
+        fn drop(&mut self) {
+            for id in self.ids.drain(..) {
+                signal_hook::low_level::unregister(id);
+            }
+            if let Ok(usual) = usual() {
+                usual.store(true, SeqCst);
+            }
+        }
+    }
+}
+
+#[cfg(all(not(unix), feature = "terminal"))]
+mod device {
+    use super::{Heard, Size};
+    use std::io;
+
+    /// There is no terminal of this kind here.
+    #[derive(Debug)]
+    pub enum Terminal {}
+    #[derive(Debug)]
+    pub enum Ear {}
+    #[derive(Debug)]
+    pub enum Stop {}
+
+    impl Terminal {
+        pub fn open() -> io::Result<Self> {
+            Err(crate::unsupported("drawing in this terminal"))
+        }
+        pub fn raw(&self) -> io::Result<()> {
+            match *self {}
+        }
+        pub fn restore(&self) -> io::Result<()> {
+            match *self {}
+        }
+        pub fn size(&self) -> io::Result<Size> {
+            match *self {}
+        }
+        pub fn write(&self, _bytes: &[u8]) -> io::Result<()> {
+            match *self {}
+        }
+        pub fn listen(&self) -> io::Result<(Ear, Stop)> {
+            match *self {}
+        }
+    }
+
+    impl Stop {
+        pub fn stop(&mut self) {
+            match *self {}
+        }
+    }
+
+    impl Ear {
+        pub fn forget_interrupt(&mut self) {
+            match *self {}
+        }
+
+        pub fn wait(&mut self, _buffer: &mut [u8]) -> Heard {
+            match *self {}
+        }
+    }
+
+    pub fn end_with(_signal: i32) -> io::Result<()> {
+        Err(crate::unsupported("ending with a signal"))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn the_offset_is_a_whole_number_of_quarter_hours() {
+        // 2026-12-22. Every place on Earth is within 14 hours of UTC today.
+        let offset = super::utc_offset(1_797_940_800).unwrap();
+        assert_eq!(offset % 900, 0);
+        assert!(offset.abs() <= 14 * 3600);
+    }
+
+    #[cfg(all(feature = "terminal", feature = "pty-handover"))]
+    #[test]
+    fn one_wait_hears_keys_a_resize_and_a_hangup() {
+        use super::{Heard, Terminal};
+        use portable_pty::{PtySize, native_pty_system};
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 800,
+                pixel_height: 480,
+            })
+            .unwrap();
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(pair.master.tty_name().unwrap())
+            .unwrap();
+        let terminal = Terminal::on(tty).unwrap();
+        let size = terminal.size().unwrap();
+        assert_eq!((size.cols, size.rows), (80, 24));
+        assert_eq!((size.width, size.height), (800, 480));
+        terminal.raw().unwrap();
+        let (mut ear, mut stop) = terminal.listen().unwrap();
+        let mut buffer = [0; 8];
+
+        let mut keys = pair.master.take_writer().unwrap();
+        keys.write_all(b"ab").unwrap();
+        assert_eq!(ear.wait(&mut buffer), Heard::Bytes(2));
+        assert_eq!(&buffer[..2], b"ab");
+
+        signal_hook::low_level::raise(signal_hook::consts::SIGWINCH).unwrap();
+        assert_eq!(ear.wait(&mut buffer), Heard::Resized);
+
+        // An editor had the terminal for a while, and Ctrl+C was meant for it.
+        stop.stop();
+        assert_eq!(ear.wait(&mut buffer), Heard::Stopped);
+        signal_hook::low_level::raise(signal_hook::consts::SIGINT).unwrap();
+        ear.forget_interrupt();
+        assert_eq!(ear.wait(&mut buffer), Heard::Resized);
+
+        signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+        let end = Heard::End(signal_hook::consts::SIGTERM);
+        assert_eq!(ear.wait(&mut buffer), end);
+
+        drop(ear);
+        let (mut ear, _stop) = terminal.listen().unwrap();
+        drop(keys);
+        drop(pair);
+        // The writer sends an end of input when it closes, which may still arrive.
+        let last = loop {
+            match ear.wait(&mut buffer) {
+                Heard::Bytes(_) => {}
+                other => break other,
+            }
+        };
+        assert_eq!(last, Heard::HungUp);
+    }
+}

@@ -523,14 +523,7 @@ pub(crate) fn open_in(
     if content.refs.mission.is_none()
         && let Some(session) = &content.refs.session
     {
-        // A Mission's session names its run; the run names the Mission.
-        content.refs.mission = conn
-            .query(
-                "SELECT mission_id FROM mission_runs WHERE id = ?1",
-                &[session.as_str().into()],
-            )?
-            .first()
-            .map(|row| row.get_string(0));
+        content.refs.mission = crate::missions::of_session(conn, session)?;
     }
     if let Some(old) = unresolved(conn, key)? {
         let (merged, changed, rose) = machine::merge(&old.content, content);
@@ -624,6 +617,7 @@ fn step_in(
     if effect != Effect::Nothing {
         write(conn, &row, false, w.now)?;
         record(conn, &row, effect.events(), effect_data(effect), w)?;
+        crate::missions::settled(conn, &row, w.now)?;
     }
     Ok(Ok((row, effect)))
 }

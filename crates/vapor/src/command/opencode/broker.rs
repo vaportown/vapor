@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! One broker per supervised PTY. Scope the listener to one client lifetime,
-//! one selected source, and one model or the previewed Auto pool. The only
+//! one selected source, and the one model the person named. The only
 //! upstream credential stays in this process.
 
 use super::{
@@ -35,7 +35,7 @@ use vapor_os::{peer, secrets::openrouter::Login};
 use vapor_providers::opencode::{
     allowance::{EXHAUSTED, Ledger, PAUSED, PENDING, Usd},
     request::{INVALID, Prompt, Review},
-    routing::{AUTO, Catalog, Offer},
+    routing::{Catalog, Offer},
     usage::{Balance, LOCAL, Stream, Usage},
 };
 
@@ -49,7 +49,7 @@ pub(super) struct Cloud {
     pub wallet: Wallet,
     pub login: Login,
     pub catalog: Catalog,
-    pub pin: Option<String>,
+    pub model: String,
 }
 
 pub(super) enum Target {
@@ -60,7 +60,7 @@ pub(super) enum Target {
 impl Target {
     pub(super) fn model(&self) -> &str {
         match self {
-            Self::Cloud(cloud) => cloud.pin.as_deref().unwrap_or(AUTO),
+            Self::Cloud(cloud) => &cloud.model,
             Self::Local(device) => &device.weights.id,
         }
     }
@@ -68,7 +68,7 @@ impl Target {
     pub(super) fn review(&self) -> Review {
         match self {
             Self::Local(device) => device.review,
-            Self::Cloud(cloud) => cloud.catalog.review(cloud.pin.as_deref()),
+            Self::Cloud(cloud) => cloud.catalog.review(&cloud.model),
         }
     }
 
@@ -121,7 +121,7 @@ struct Debit {
 }
 
 impl Cloud {
-    async fn reserve(&self, prompt: &str) -> Result<Debit, &'static str> {
+    async fn reserve(&self) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
         ready(&self.wallet.read()?, self.login.id())?;
         let (usage, balance, current) = tokio::try_join!(
@@ -130,10 +130,7 @@ impl Cloud {
             self.router.catalog(&self.login)
         )?;
         let eligible = current.within_selection(&self.catalog);
-        if eligible
-            .choose(self.pin.as_deref(), prompt, Usd::MAX)
-            .is_none()
-        {
+        if eligible.get(&self.model).is_none() {
             return Err(
                 "The model selection or prices changed. Start OpenCode again to review them.",
             );
@@ -141,9 +138,7 @@ impl Cloud {
         self.wallet.update(|ledger| {
             ready(ledger, self.login.id())?;
             let funds = available(ledger, usage, balance);
-            let offer = eligible
-                .choose(self.pin.as_deref(), prompt, funds)
-                .ok_or(EXHAUSTED)?;
+            let offer = eligible.affordable(&self.model, funds).ok_or(EXHAUSTED)?;
             let number = ledger.reserve(
                 self.login.id(),
                 &offer.id,
@@ -379,7 +374,7 @@ impl Session {
         let prompt = Prompt::parse(raw, model, review)?;
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
-                let d = cloud.reserve(&prompt.text).await?;
+                let d = cloud.reserve().await?;
                 let mut body = prompt.body(model, Some(&d.offer));
                 let hash = digest(
                     &SHA256,

@@ -1,4 +1,296 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! How each tone looks.
+//! How each tone looks: the terminal's own two colors, grays between them, and one accent.
+
+use crate::view::Tone;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Rgb(pub [u8; 3]);
+
+impl Rgb {
+    /// `rgb:1414/1414/1414`, the way a terminal answers. Each part has one to four digits.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.strip_prefix("rgb")?;
+        let mut parts = text
+            .strip_prefix('a')
+            .unwrap_or(text)
+            .strip_prefix(':')?
+            .split('/');
+        let mut part = || {
+            let digits = parts.next().filter(|d| (1..=4).contains(&d.len()))?;
+            let most = (1_u32 << (4 * digits.len())) - 1;
+            let value = u32::from_str_radix(digits, 16).ok()?;
+            u8::try_from((value * 255 + most / 2) / most).ok()
+        };
+        Some(Self([part()?, part()?, part()?]))
+    }
+
+    /// This color, moved toward another one by a share from 0 to 1.
+    #[must_use]
+    pub fn toward(self, other: Self, share: f32) -> Self {
+        let mix = |i: usize| {
+            let (from, to) = (f32::from(self.0[i]), f32::from(other.0[i]));
+            (from + (to - from) * share.clamp(0.0, 1.0)).round() as u8
+        };
+        Self([mix(0), mix(1), mix(2)])
+    }
+
+    /// How bright it looks, from 0 to 1, as WCAG defines it.
+    fn luminance(self) -> f32 {
+        let part = |i: usize| {
+            let c = f32::from(self.0[i]) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(0) + 0.7152 * part(1) + 0.0722 * part(2)
+    }
+
+    /// The WCAG contrast ratio, from 1 to 21.
+    pub fn contrast(self, other: Self) -> f32 {
+        let (a, b) = (self.luminance(), other.luminance());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+}
+
+/// Vapor's orange. It marks the row with the text cursor or the highlight, and nothing else.
+pub const ACCENT: Rgb = Rgb([232, 93, 42]);
+
+/// What small gray text needs, with a little to spare over the 4.5 of WCAG.
+const READABLE: f32 = 4.6;
+
+/// The terminal's own colors for text and background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Colors {
+    pub ink: Rgb,
+    pub paper: Rgb,
+}
+
+impl Colors {
+    /// The softest gray that is still readable. A theme whose own text has less contrast
+    /// than that keeps its own color.
+    pub fn gray(self) -> Rgb {
+        (0..=20_u8)
+            .rev()
+            .map(|step| self.ink.toward(self.paper, f32::from(step) / 20.0))
+            .find(|c| c.contrast(self.paper) >= READABLE)
+            .unwrap_or(self.ink)
+    }
+
+    /// A shade between the background and the text, for shapes that carry no words.
+    pub fn shade(self, share: f32) -> Rgb {
+        self.paper.toward(self.ink, share)
+    }
+
+    /// Red for what failed or runs out: darker on a light background, lighter on a dark one.
+    pub fn alarm(self) -> Rgb {
+        let red = Rgb([214, 48, 49]);
+        let far = [Rgb([0; 3]), Rgb([255; 3])]
+            .into_iter()
+            .max_by(|a, b| a.contrast(self.paper).total_cmp(&b.contrast(self.paper)))
+            .unwrap_or(self.ink);
+        (0..=20_u8)
+            .map(|step| red.toward(far, f32::from(step) / 20.0))
+            .find(|c| c.contrast(self.paper) >= READABLE)
+            .unwrap_or(far)
+    }
+}
+
+/// How many colors the terminal can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+    /// `NO_COLOR` is set. Weight and reversed text still work.
+    None,
+    /// The 256 colors of an older terminal.
+    Few,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Paint {
+    Rgb(Rgb),
+    Index(u8),
+}
+
+/// How one cell looks. An absent color is the terminal's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Look {
+    pub ink: Option<Paint>,
+    pub paper: Option<Paint>,
+    pub bold: bool,
+    pub faint: bool,
+    /// Text and background change places.
+    pub swap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    /// Unknown until the terminal answers. Everything is readable without them.
+    pub colors: Option<Colors>,
+    pub depth: Depth,
+    /// The terminal said that it shows pictures.
+    pub pictures: bool,
+    /// Things may move by themselves.
+    pub motion: bool,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            colors: None,
+            depth: Depth::Full,
+            pictures: false,
+            motion: false,
+        }
+    }
+}
+
+impl Theme {
+    /// The colors, when shades of them can be shown.
+    pub fn shades(&self) -> Option<Colors> {
+        self.colors.filter(|_| self.depth == Depth::Full)
+    }
+
+    /// The colors for pictures, when there are any. Shapes take the colors of the text
+    /// around them, so nothing is drawn before those are known.
+    pub fn art(&self) -> Option<Colors> {
+        self.shades().filter(|_| self.pictures)
+    }
+
+    pub fn look(&self, tone: Tone) -> Look {
+        let plain = Look::default();
+        match tone {
+            Tone::Text | Tone::Title | Tone::Changed | Tone::Working => plain,
+            Tone::NeedsYou | Tone::Match => Look {
+                bold: true,
+                ..plain
+            },
+            Tone::Dim | Tone::Done => match self.shades() {
+                Some(c) => ink(c.gray()),
+                None => Look {
+                    faint: true,
+                    ..plain
+                },
+            },
+            Tone::On => match self.shades() {
+                Some(c) => Look {
+                    paper: Some(Paint::Rgb(c.ink)),
+                    ..ink(c.paper)
+                },
+                None => Look {
+                    swap: true,
+                    ..plain
+                },
+            },
+            Tone::Low => match (self.shades(), self.depth) {
+                (Some(c), _) => ink(c.alarm()),
+                (None, Depth::None) => Look {
+                    bold: true,
+                    ..plain
+                },
+                (None, _) => Look {
+                    ink: Some(Paint::Index(1)),
+                    ..plain
+                },
+            },
+        }
+    }
+
+    /// The mark before the row that has the text cursor or the highlight.
+    pub fn mark(&self) -> Look {
+        match self.depth {
+            Depth::None => Look::default(),
+            Depth::Few => Look {
+                ink: Some(Paint::Index(202)),
+                ..Look::default()
+            },
+            Depth::Full => ink(ACCENT),
+        }
+    }
+
+    /// Lines that carry no words, such as the bracket that joins sessions in one tab.
+    pub fn line(&self) -> Look {
+        match self.shades() {
+            Some(c) => ink(c.shade(0.3)),
+            None => Look {
+                faint: true,
+                ..Look::default()
+            },
+        }
+    }
+}
+
+fn ink(color: Rgb) -> Look {
+    Look {
+        ink: Some(Paint::Rgb(color)),
+        ..Look::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn it_reads_the_forms_that_terminals_send() {
+        for (text, color) in [
+            ("rgb:1414/1414/1414", [20, 20, 20]),
+            ("rgb:ff/80/00", [255, 128, 0]),
+            ("rgb:f/0/8", [255, 0, 136]),
+            ("rgba:ffff/ffff/0000/ffff", [255, 255, 0]),
+        ] {
+            assert_eq!(Rgb::parse(text), Some(Rgb(color)), "{text}");
+        }
+        for text in [
+            "",
+            "rgb:",
+            "rgb:1/2",
+            "rgb:12345/0/0",
+            "#141414",
+            "rgb:g/0/0",
+        ] {
+            assert_eq!(Rgb::parse(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn everything_is_readable_before_the_colors_are_known_and_without_color() {
+        let unknown = Theme::default();
+        assert!(unknown.look(Tone::Dim).faint);
+        assert!(unknown.look(Tone::On).swap);
+        let none = Theme {
+            colors: Some(Colors {
+                ink: Rgb([0; 3]),
+                paper: Rgb([255; 3]),
+            }),
+            depth: Depth::None,
+            ..Theme::default()
+        };
+        for tone in [Tone::Dim, Tone::On, Tone::Low, Tone::Match, Tone::NeedsYou] {
+            let look = none.look(tone);
+            assert_eq!((look.ink, look.paper), (None, None), "{tone:?}");
+            assert_ne!(look, Look::default(), "{tone:?}");
+        }
+        assert_eq!(none.mark(), Look::default());
+    }
+
+    fn any_color() -> impl Strategy<Value = Rgb> {
+        any::<[u8; 3]>().prop_map(Rgb)
+    }
+
+    proptest! {
+        #[test]
+        fn words_stay_readable_on_any_background(ink in any_color(), paper in any_color()) {
+            let colors = Colors { ink, paper };
+            let gray = colors.gray().contrast(paper);
+            // A theme that is hard to read by itself isn't made worse.
+            prop_assert!(gray >= READABLE || colors.gray() == ink, "{gray}");
+            prop_assert!(colors.alarm().contrast(paper) >= 4.5);
+        }
+    }
+}

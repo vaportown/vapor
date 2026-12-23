@@ -1,0 +1,344 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The whole screen, in a real terminal and in a program of its own. A stand-in takes the
+//! daemon's place. Nothing here sleeps: each test waits for output, and a limit ends the wait
+//! only when something is broken.
+
+#![cfg(unix)]
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, SlavePty, native_pty_system};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+use vapor_home::link::{FromDaemon, Link};
+use vapor_home::run::{Options, run};
+use vapor_home::sample;
+use vapor_proto::home::{HomeEvent, HomeRequest};
+use vapor_vt::VtScreen;
+
+/// Says what the stand-in for the daemon does. Only the program in the terminal has it.
+const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
+const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
+
+/// The other tests start this one again, inside a terminal.
+#[test]
+fn the_program_in_the_terminal() {
+    let Ok(role) = std::env::var(ROLE) else {
+        return;
+    };
+    let options = Options {
+        saved: std::env::var_os(SAVED).map(PathBuf::from),
+        terminal: "test".into(),
+        ..Options::default()
+    };
+    let link = StandIn {
+        role,
+        feeds: Mutex::default(),
+    };
+    let ended = run(Box::new(link), options);
+    println!("The screen ended: {ended:?}");
+}
+
+struct StandIn {
+    role: String,
+    /// The feeds stay open, as the daemon's do.
+    feeds: Mutex<Vec<Sender<FromDaemon>>>,
+}
+
+impl Link for StandIn {
+    fn listen(&self, into: Sender<FromDaemon>) {
+        match self.role.as_str() {
+            "crash" => panic!("The stand-in broke."),
+            "restart" => into.send(FromDaemon::Restart).unwrap(),
+            "silent" => {}
+            _ => {
+                let all = HomeEvent::All(Box::new(sample::busy()));
+                into.send(FromDaemon::Event(all)).unwrap();
+            }
+        }
+        self.feeds.lock().unwrap().push(into);
+    }
+
+    fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {}
+}
+
+struct Window {
+    master: Box<dyn MasterPty + Send>,
+    slave: Box<dyn SlavePty + Send>,
+    keys: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    output: Receiver<Vec<u8>>,
+    /// Everything that the program wrote.
+    seen: Vec<u8>,
+    screen: VtScreen,
+    /// The terminal's modes before the program started.
+    before: String,
+}
+
+/// What is left when the program has ended.
+struct Left {
+    status: portable_pty::ExitStatus,
+    seen: String,
+    before: String,
+    after: String,
+}
+
+fn cells(cols: u16, rows: u16) -> PtySize {
+    PtySize {
+        rows,
+        cols,
+        pixel_width: cols * 10,
+        pixel_height: rows * 20,
+    }
+}
+
+fn modes(master: &dyn MasterPty) -> String {
+    let modes = master.get_termios().unwrap();
+    format!(
+        "{:?} {:?} {:?} {:?}",
+        modes.input_flags, modes.output_flags, modes.control_flags, modes.local_flags
+    )
+}
+
+impl Window {
+    fn open(role: &str, cols: u16, rows: u16, saved: Option<&Path>) -> Self {
+        let pair = native_pty_system().openpty(cells(cols, rows)).unwrap();
+        let before = modes(&*pair.master);
+        let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "the_program_in_the_terminal", "--nocapture"]);
+        command.cwd(env!("CARGO_MANIFEST_DIR"));
+        command.env(ROLE, role);
+        if let Some(saved) = saved {
+            command.env(SAVED, saved);
+        }
+        let child = pair.slave.spawn_command(command).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let (into, output) = channel();
+        thread::spawn(move || {
+            let mut buffer = [0; 16 * 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buffer) {
+                if into.send(buffer[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            keys: pair.master.take_writer().unwrap(),
+            master: pair.master,
+            slave: pair.slave,
+            child,
+            output,
+            seen: Vec::new(),
+            screen: VtScreen::new(rows.into(), cols.into(), 0),
+            before,
+        }
+    }
+
+    fn press(&mut self, bytes: &[u8]) {
+        self.keys.write_all(bytes).unwrap();
+    }
+
+    /// Reads until this is so.
+    fn until(&mut self, what: &str, so: impl Fn(&Self) -> bool) {
+        while !so(self) {
+            match self.output.recv_timeout(Duration::from_secs(30)) {
+                Ok(bytes) => {
+                    self.screen.feed(&bytes);
+                    self.seen.extend(bytes);
+                }
+                Err(_) => panic!("{what} never came. {:#?}", self.screen.visible_lines()),
+            }
+        }
+    }
+
+    fn until_shown(&mut self, words: &str) {
+        self.until(words, |w| {
+            w.screen.frame_complete() && w.screen.visible_lines().iter().any(|l| l.contains(words))
+        });
+    }
+
+    fn count(&self, what: &str) -> usize {
+        let seen = self.seen.windows(what.len());
+        seen.filter(|w| *w == what.as_bytes()).count()
+    }
+
+    fn frames(&self) -> usize {
+        self.count("\x1b[?2026l")
+    }
+
+    /// Waits for the program to end by itself, and reads what it wrote last.
+    fn end(mut self) -> Left {
+        let status = self.child.wait().unwrap();
+        let after = modes(&*self.master);
+        // The output ends once nothing has the terminal open.
+        drop(self.slave);
+        while let Ok(bytes) = self.output.recv_timeout(Duration::from_secs(30)) {
+            self.seen.extend(bytes);
+        }
+        Left {
+            status,
+            seen: String::from_utf8_lossy(&self.seen).into_owned(),
+            before: self.before,
+            after,
+        }
+    }
+}
+
+impl Left {
+    /// The terminal is as it was, and says these words where the shell goes on.
+    fn is_as_before(&self, words: &str) {
+        assert_eq!(self.before, self.after);
+        let mut on = std::collections::BTreeMap::new();
+        for part in self.seen.split("\x1b[?").skip(1) {
+            let end = part.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+            for mode in part[..end].split(';') {
+                on.insert(mode.to_owned(), &part[end..=end] == "h");
+            }
+        }
+        assert!(on.len() > 6, "{on:?}");
+        for (mode, on) in on {
+            // Lines wrap and the cursor shows, as in every shell. Nothing else is on.
+            assert_eq!(on, matches!(mode.as_str(), "7" | "25"), "mode {mode}");
+        }
+        let (_, shell) = self.seen.rsplit_once("\x1b[?1049l").unwrap();
+        assert!(shell.contains(words), "{shell:?}");
+    }
+}
+
+const QUIT: &str = "Press Ctrl+C again to quit.";
+
+#[test]
+fn it_gives_the_terminal_back_when_the_person_quits() {
+    let mut window = Window::open("busy", 80, 24, None);
+    window.until("a frame", |w| w.frames() > 0);
+    window.press(b"\x03");
+    window.until_shown(QUIT);
+    window.press(b"\x03");
+    let left = window.end();
+    assert!(left.status.success());
+    left.is_as_before("The screen ended: Ok(Quit)");
+}
+
+#[test]
+fn it_gives_the_terminal_back_before_it_prints_a_crash() {
+    let left = Window::open("crash", 80, 24, None).end();
+    assert!(!left.status.success());
+    left.is_as_before("The stand-in broke.");
+}
+
+#[test]
+fn a_signal_ends_it_the_usual_way_with_the_terminal_as_it_was() {
+    for signal in ["-TERM", "-HUP", "-INT"] {
+        let mut window = Window::open("busy", 80, 24, None);
+        window.until("a frame", |w| w.frames() > 0);
+        let id = window.child.process_id().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args([signal, &id])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let left = window.end();
+        assert!(
+            left.status.signal().is_some(),
+            "{signal}: {:?}",
+            left.status
+        );
+        left.is_as_before("");
+    }
+}
+
+#[test]
+fn it_ends_at_once_when_vapor_was_updated() {
+    let left = Window::open("restart", 80, 24, None).end();
+    assert!(left.status.success());
+    left.is_as_before("The screen ended: Ok(Restart)");
+}
+
+#[test]
+fn a_new_size_draws_the_whole_screen_once() {
+    let mut window = Window::open("silent", 80, 24, None);
+    window.until("a frame", |w| w.frames() > 0);
+    window.press(b"\x03");
+    window.until_shown(QUIT);
+    assert_eq!(window.count("\x1b[2J"), 1);
+    window.screen.resize(12, 40);
+    window.master.resize(cells(40, 12)).unwrap();
+    window.until("the new size", |w| w.count("\x1b[2J") == 2);
+    window.until_shown(QUIT);
+    window.press(b"\x03");
+    window.end().is_as_before("Ok(Quit)");
+}
+
+#[test]
+fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
+    let mut window = Window::open("silent", 80, 24, None);
+    window.until("the questions", |w| w.count("a=q") == 1);
+    window.press(b"\x03");
+    window.until_shown(QUIT);
+    let (frames, bytes) = (window.frames(), window.seen.len());
+    for _ in 0..10 {
+        // Any key but Ctrl+C takes the words away.
+        window.press(b"\x1b[C");
+        window.until("no words", |w| {
+            w.screen.frame_complete() && !w.screen.visible_lines().concat().contains(QUIT)
+        });
+        window.press(b"\x03");
+        window.until_shown(QUIT);
+    }
+    assert_eq!(window.frames(), frames + 20);
+    let each = (window.seen.len() - bytes) / 20;
+    assert!(each < 300, "{each} bytes for a frame");
+    window.press(b"\x03");
+    window.end().is_as_before("Ok(Quit)");
+}
+
+/// Prints the two times that `budgets.json` limits:
+/// `cargo test --release -p vapor-home --test terminal -- --ignored --nocapture`
+#[test]
+#[ignore = "It times the screen, which says nothing about a debug build."]
+fn time_the_first_frame_and_each_key() {
+    let folder = tempfile::tempdir().unwrap();
+    let saved = folder.path().join("screen.json");
+    let ask = |window: &mut Window| {
+        window.press(b"\x03");
+        window.until_shown(QUIT);
+    };
+    // The first run leaves a busy screen for the others.
+    let mut window = Window::open("busy", 80, 30, Some(&saved));
+    window.until_shown("missions");
+    ask(&mut window);
+    window.press(b"\x03");
+    window.end();
+    let (mut first, mut keys) = (Vec::new(), Vec::new());
+    for _ in 0..40 {
+        let start = Instant::now();
+        let mut window = Window::open("silent", 80, 30, Some(&saved));
+        window.until("a frame", |w| w.frames() == 1);
+        first.push(start.elapsed());
+        window.until("the questions", |w| w.count("a=q") == 1);
+        for _ in 0..10 {
+            ask(&mut window);
+            let (frames, start) = (window.frames(), Instant::now());
+            window.press(b"\x1b[C");
+            window.until("a frame", |w| w.frames() > frames);
+            keys.push(start.elapsed());
+        }
+        ask(&mut window);
+        window.press(b"\x03");
+        window.end();
+    }
+    let p95 = |mut times: Vec<Duration>| {
+        times.sort_unstable();
+        times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
+    };
+    let (first, keys) = (p95(first), p95(keys));
+    println!("PERF_METRIC home_first_frame_ms_p95={first:.2}");
+    println!("PERF_METRIC home_key_to_frame_ms_p95={keys:.2}");
+}

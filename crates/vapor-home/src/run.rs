@@ -2,10 +2,28 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The loop: keys, taps, and daemon events in, frames out.
+//!
+//! One thread waits on one channel and draws. It never waits for anything else: input, the
+//! feed, requests, and the disk each have a thread of their own. With nothing to do it sleeps
+//! until the next minute, when the ages on screen change.
 
-use crate::link::Link;
+use crate::guard::Tty;
+use crate::keys::{Input, Parser};
+use crate::link::{FromDaemon, Link};
+use crate::paint::Painter;
+use crate::pictures;
+use crate::saved::{self, Saved, SavedLook};
+use crate::screen::{self, Effect, Screen};
+use crate::theme::{Colors, Depth, Rgb, Theme};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vapor_os::process::raise_priority;
+use vapor_os::terminal::{self, Size};
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,24 +33,570 @@ pub enum Exit {
     Restart,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
     pub saved: Option<PathBuf>,
     /// The Rex block that shows this screen.
     pub block: Option<String>,
+    pub depth: Depth,
+    /// Names the terminal. What another one said about itself doesn't count here.
+    pub terminal: String,
+    /// The terminal may be asked whether it shows pictures.
+    pub pictures: bool,
+    /// Things may move by themselves.
+    pub motion: bool,
 }
 
-impl Options {
-    pub fn from_env() -> Self {
+impl Default for Options {
+    fn default() -> Self {
         Self {
             saved: None,
-            block: std::env::var("REX_BLOCK").ok().filter(|b| !b.is_empty()),
+            block: None,
+            depth: Depth::Full,
+            terminal: String::new(),
+            pictures: true,
+            motion: true,
         }
     }
 }
 
+impl Options {
+    pub fn from_env() -> Self {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let block = var("REX_BLOCK");
+        let (term, program) = (var("TERM"), var("TERM_PROGRAM"));
+        let depth = if !var("NO_COLOR").is_empty() || term == "dumb" {
+            Depth::None
+        } else if !block.is_empty() || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
+            Depth::Full
+        } else {
+            Depth::Few
+        };
+        // A program between this one and the terminal shows the question as a title, and the
+        // Mac's own terminal prints it.
+        let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());
+        Self {
+            saved: None,
+            block: Some(block).filter(|b| !b.is_empty()),
+            depth,
+            pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
+            motion: var("VAPOR_REDUCE_MOTION").is_empty(),
+            terminal: format!("{program} {term}"),
+        }
+    }
+}
+
+/// What reaches the loop.
+#[derive(Debug)]
+pub enum Event {
+    /// What the person typed, and what the terminal answered.
+    Bytes(Vec<u8>),
+    Resized,
+    /// The terminal is gone, or this signal asks the program to end.
+    End(Option<i32>),
+    /// From the daemon. The number says which opening of the feed it belongs to.
+    Daemon(u64, FromDaemon),
+}
+
+/// What shows the screen: a terminal, a Rex block, or a test.
+pub trait Host {
+    /// Starts to send input and sizes to the loop, on another thread.
+    fn listen(&mut self, into: Sender<Event>);
+    fn size(&self) -> io::Result<Size>;
+    /// Writes one whole frame.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Gives the screen to the person's editor, and returns the text that it saved, or words
+    /// that say why there is none.
+    fn edit(&mut self, text: &str) -> Result<String, String>;
+}
+
 /// Shows the screen until the person quits. It blocks, and it needs no async runtime.
-pub fn run(_link: Box<dyn Link>, _options: Options) -> io::Result<Exit> {
-    Err(io::ErrorKind::Unsupported.into())
+pub fn run(link: Box<dyn Link>, options: Options) -> io::Result<Exit> {
+    let mut tty = Tty::open()?;
+    let ended = drive(&mut tty, &*link, &options);
+    drop(tty);
+    match ended? {
+        Ended::Exit(exit) => Ok(exit),
+        Ended::Signal(signal) => {
+            terminal::end_with(signal)?;
+            Ok(Exit::Quit)
+        }
+        Ended::HungUp => Ok(Exit::Quit),
+    }
+}
+
+/// How the loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Exit(Exit),
+    Signal(i32),
+    HungUp,
+}
+
+/// The terminal's text color and background, in case the person changes them.
+const ASK_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+/// An Esc on its own is the Esc key when nothing follows it for this long.
+const ESC: u64 = 30;
+/// The end of pasted text got lost when nothing follows for this long.
+const PASTE: u64 = 1_000;
+/// Input that arrives together is drawn together, but never later than this.
+const TOGETHER: u64 = 8;
+/// How long the screen may differ from what is kept on disk.
+const KEEP: u64 = 2_000;
+
+/// Runs the screen on any host.
+pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Result<Ended> {
+    raise_priority();
+    let clock = Clock(Instant::now());
+    let saved = options.saved.as_deref().and_then(Saved::read);
+    let look = saved.as_ref().and_then(|s| s.look.clone());
+    let look = look.filter(|l| l.terminal == options.terminal);
+    let mut own = Own {
+        ink: look.as_ref().and_then(|l| l.colors).map(|c| c.ink),
+        paper: look.as_ref().and_then(|l| l.colors).map(|c| c.paper),
+        pictures: options.pictures && look.is_some_and(|l| l.pictures),
+    };
+    let mut painter = Painter::new(own.theme(options));
+    let mut screen = Screen::new(screen::parts(), saved, options.block.clone());
+    let mut rows = resize(host, &mut screen, &mut painter)?;
+    let (now, offset) = clock.wall();
+    screen.clock(now, offset);
+    // The first frame comes from the last run, before anything can answer.
+    if let Err(e) = host.write(painter.draw(screen.frame(), rows, 0).as_bytes()) {
+        return gone(e);
+    }
+
+    let (into, events) = channel();
+    host.write(ASK_COLORS.as_bytes())?;
+    if options.pictures {
+        host.write(pictures::ASK.as_bytes())?;
+    }
+    host.listen(into.clone());
+    let mut feed = Feed {
+        opened: Arc::default(),
+        into: into.clone(),
+    };
+    feed.open(link);
+    let (replies, answered) = channel();
+    forward(answered, into, 0, None);
+    let keeper = options.saved.clone().map(saved::keep);
+
+    let mut parser = Parser::default();
+    let mut parser_due = None;
+    let mut keep_due: Option<u64> = None;
+    let mut minute = next_minute(now, clock.ms());
+    let ended = 'ended: loop {
+        let wake = [Some(minute), screen.wake_at(), parser_due, keep_due]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(minute);
+        let Ok(mut event) = clock.wait(&events, wake) else {
+            break Ended::HungUp;
+        };
+        let drawn_by = clock.ms() + TOGETHER;
+        let mut inputs = Vec::new();
+        while let Some(heard) = event {
+            let ms = clock.ms();
+            match heard {
+                Event::Bytes(bytes) => {
+                    parser.feed(&bytes, &mut inputs);
+                    parser_due = parser
+                        .waiting()
+                        .then(|| ms + if parser.pasting() { PASTE } else { ESC });
+                }
+                Event::Resized => {
+                    rows = resize(host, &mut screen, &mut painter)?;
+                    // In Rex this may be another device that took over, with other colors.
+                    host.write(ASK_COLORS.as_bytes())?;
+                }
+                Event::Daemon(opened, _) if opened != 0 && opened != feed.newest() => {}
+                Event::Daemon(_, from) => {
+                    screen.daemon(from, ms);
+                    keep_due = keep_due.or(Some(ms + KEEP));
+                }
+                Event::End(signal) => {
+                    break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
+                }
+            }
+            for input in inputs.drain(..) {
+                match input {
+                    Input::Ink(color) => own.ink = Some(color),
+                    Input::Paper(color) => own.paper = Some(color),
+                    Input::NewColors => host.write(ASK_COLORS.as_bytes())?,
+                    Input::Pictures => own.pictures = options.pictures,
+                    input => {
+                        screen.input(input, ms);
+                        keep_due = keep_due.or(Some(ms + KEEP));
+                    }
+                }
+            }
+            painter.theme = own.theme(options);
+            event = if ms < drawn_by {
+                events.try_recv().ok()
+            } else {
+                None
+            };
+        }
+
+        let ms = clock.ms();
+        if parser_due.is_some_and(|due| ms >= due) {
+            parser_due = None;
+            parser.settle(&mut inputs);
+            for input in inputs {
+                screen.input(input, ms);
+            }
+        }
+        if ms >= minute {
+            let (now, offset) = clock.wall();
+            screen.clock(now, offset);
+            minute = next_minute(now, ms);
+        }
+        screen.settle(ms);
+        let mut started = false;
+        loop {
+            let effects = screen.effects();
+            if effects.is_empty() {
+                break;
+            }
+            for effect in effects {
+                match effect {
+                    Effect::Ask(number, request) => link.ask(number, request, replies.clone()),
+                    Effect::Reopen => feed.open(link),
+                    Effect::Edit(part, text) => {
+                        let text = host.edit(&text);
+                        painter.forget();
+                        rows = resize(host, &mut screen, &mut painter)?;
+                        screen.edited(part, text);
+                    }
+                    Effect::Started => started = true,
+                    Effect::End(exit) => break 'ended Ended::Exit(exit),
+                }
+            }
+        }
+        let mut bytes = painter.draw(screen.frame(), rows, ms);
+        if started {
+            bytes += &painter.ripple(ms);
+        }
+        if !bytes.is_empty()
+            && let Err(e) = host.write(bytes.as_bytes())
+        {
+            break gone(e)?;
+        }
+        if keep_due.is_some_and(|due| ms >= due) {
+            keep_due = None;
+            if let Some((into, _)) = &keeper {
+                let _ = into.send(screen.save(own.look(options)));
+            }
+        }
+    };
+    let _ = host.write(painter.close().as_bytes());
+    if let Some((into, thread)) = keeper {
+        let _ = into.send(screen.save(own.look(options)));
+        drop(into);
+        let _ = thread.join();
+    }
+    Ok(ended)
+}
+
+/// A terminal that closed is a normal end. Any other failure is an error.
+fn gone(error: io::Error) -> io::Result<Ended> {
+    match error.kind() {
+        io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected => Ok(Ended::HungUp),
+        // What a terminal without its window answers.
+        _ if error.raw_os_error() == Some(5) => Ok(Ended::HungUp),
+        _ => Err(error),
+    }
+}
+
+/// Tells the screen its size, and returns the number of rows.
+fn resize(host: &dyn Host, screen: &mut Screen, painter: &mut Painter) -> io::Result<u16> {
+    let size = host.size()?;
+    painter.resize(size);
+    // Some terminals report nothing until they have drawn their window.
+    let (cols, rows) = match (size.cols, size.rows) {
+        (0, _) | (_, 0) => (80, 24),
+        size => size,
+    };
+    screen.resize(cols, rows);
+    Ok(rows)
+}
+
+/// What the terminal said about itself. It answers one question after the other.
+struct Own {
+    ink: Option<Rgb>,
+    paper: Option<Rgb>,
+    pictures: bool,
+}
+
+impl Own {
+    fn colors(&self) -> Option<Colors> {
+        let (ink, paper) = (self.ink?, self.paper?);
+        Some(Colors { ink, paper })
+    }
+
+    fn theme(&self, options: &Options) -> Theme {
+        Theme {
+            colors: self.colors(),
+            depth: options.depth,
+            pictures: self.pictures,
+            motion: options.motion,
+        }
+    }
+
+    fn look(&self, options: &Options) -> Option<SavedLook> {
+        Some(SavedLook {
+            terminal: options.terminal.clone(),
+            colors: Some(self.colors()?),
+            pictures: self.pictures,
+        })
+    }
+}
+
+struct Clock(Instant);
+
+impl Clock {
+    /// Milliseconds since the start.
+    fn ms(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// The time on the wall, and what to add to it for the hour here.
+    fn wall(&self) -> (u64, i32) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        (now, terminal::utc_offset(now).unwrap_or(0))
+    }
+
+    /// Sleeps until an event comes, or until this time.
+    fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
+        let long = Duration::from_millis(until.saturating_sub(self.ms()));
+        match events.recv_timeout(long) {
+            Ok(event) => Ok(Some(event)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(()),
+        }
+    }
+}
+
+fn next_minute(now: u64, ms: u64) -> u64 {
+    ms + (60 - now % 60) * 1_000
+}
+
+/// The daemon's feed. When a change went missing it is opened again, and what the earlier
+/// one still sends doesn't count.
+struct Feed {
+    opened: Arc<AtomicU64>,
+    into: Sender<Event>,
+}
+
+impl Feed {
+    fn newest(&self) -> u64 {
+        self.opened.load(SeqCst)
+    }
+
+    fn open(&mut self, link: &dyn Link) {
+        let number = self.opened.fetch_add(1, SeqCst) + 1;
+        let (into, from) = channel();
+        link.listen(into);
+        forward(from, self.into.clone(), number, Some(self.opened.clone()));
+    }
+}
+
+/// Passes the daemon's messages into the loop's one channel. It ends with the loop, or when
+/// a newer feed took its place.
+fn forward(
+    from: Receiver<FromDaemon>,
+    into: Sender<Event>,
+    number: u64,
+    newest: Option<Arc<AtomicU64>>,
+) {
+    thread::spawn(move || {
+        raise_priority();
+        for message in from {
+            let old = newest.as_ref().is_some_and(|n| n.load(SeqCst) != number);
+            if old || into.send(Event::Daemon(number, message)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sample;
+    use std::sync::Mutex;
+    use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeRequest};
+
+    /// Shows the screen to a test.
+    struct Paper {
+        listening: Sender<Sender<Event>>,
+        written: Sender<String>,
+        gone: bool,
+    }
+
+    impl Host for Paper {
+        fn listen(&mut self, into: Sender<Event>) {
+            self.listening.send(into).unwrap();
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            Ok(Size {
+                cols: 80,
+                rows: 24,
+                width: 0,
+                height: 0,
+            })
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if self.gone {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            let _ = self
+                .written
+                .send(String::from_utf8(bytes.to_vec()).unwrap());
+            Ok(())
+        }
+
+        fn edit(&mut self, text: &str) -> Result<String, String> {
+            Ok(text.to_owned())
+        }
+    }
+
+    /// Hands every feed that is opened to a test.
+    struct Feeds(Mutex<Sender<Sender<FromDaemon>>>);
+
+    impl Link for Feeds {
+        fn listen(&self, into: Sender<FromDaemon>) {
+            self.0.lock().unwrap().send(into).unwrap();
+        }
+
+        fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {}
+    }
+
+    struct Show {
+        input: Sender<Event>,
+        feeds: Receiver<Sender<FromDaemon>>,
+        written: Receiver<String>,
+        ended: thread::JoinHandle<io::Result<Ended>>,
+    }
+
+    fn show(options: Options) -> Show {
+        let ((listening, input), (written, read), (feed, feeds)) =
+            (channel(), channel(), channel());
+        let ended = thread::spawn(move || {
+            let mut paper = Paper {
+                listening,
+                written,
+                gone: false,
+            };
+            drive(&mut paper, &Feeds(Mutex::new(feed)), &options)
+        });
+        Show {
+            input: input.recv().unwrap(),
+            feeds,
+            written: read,
+            ended,
+        }
+    }
+
+    impl Show {
+        fn end(self, by: Event) -> (Ended, String) {
+            self.input.send(by).unwrap();
+            let ended = self.ended.join().unwrap().unwrap();
+            (ended, self.written.iter().collect())
+        }
+    }
+
+    fn change(version: u64) -> FromDaemon {
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version,
+            ..HomeChange::default()
+        })))
+    }
+
+    #[test]
+    fn a_missed_change_opens_another_feed_and_the_old_one_stops_counting() {
+        let folder = tempfile::tempdir().unwrap();
+        let saved = folder.path().join("screen.json");
+        let show = show(Options {
+            saved: Some(saved.clone()),
+            ..Options::default()
+        });
+        let all = |version| {
+            let home = Home {
+                version,
+                ..sample::busy()
+            };
+            FromDaemon::Event(HomeEvent::All(Box::new(home)))
+        };
+        let first = show.feeds.recv().unwrap();
+        first.send(all(1)).unwrap();
+        first.send(change(5)).unwrap();
+        let second = show.feeds.recv().unwrap();
+        second.send(all(7)).unwrap();
+        // The first one is closed, or what it sends doesn't count.
+        while first.send(all(3)).is_ok() {
+            thread::yield_now();
+        }
+        second.send(change(8)).unwrap();
+        second.send(FromDaemon::Restart).unwrap();
+        let ended = show.ended.join().unwrap().unwrap();
+        assert_eq!(ended, Ended::Exit(Exit::Restart));
+        assert!(show.feeds.try_recv().is_err(), "nothing else was missed");
+        let kept = Saved::read(&saved).unwrap().home.unwrap();
+        assert_eq!(kept.version, 8);
+    }
+
+    #[test]
+    fn it_starts_from_what_it_kept_and_learns_the_terminal_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            saved: Some(folder.path().join("screen.json")),
+            terminal: "one".into(),
+            ..Options::default()
+        };
+        let first = show(options.clone());
+        first.feeds.recv().unwrap();
+        let home = HomeEvent::All(Box::new(sample::busy()));
+        let home = Event::Daemon(1, FromDaemon::Event(home));
+        first.input.send(home).unwrap();
+        let answers = "\x1b]10;rgb:11/22/33\x1b\\\x1b]11;rgb:f/f/f\x07\x1b_Gi=1;OK\x1b\\";
+        first.input.send(Event::Bytes(answers.into())).unwrap();
+        assert_eq!(first.end(Event::End(Some(15))).0, Ended::Signal(15));
+
+        let look = |options: &Options| {
+            let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
+            assert_eq!(kept.home, Some(sample::busy()));
+            let look = kept.look.unwrap();
+            let colors = Some(Colors {
+                ink: Rgb([0x11, 0x22, 0x33]),
+                paper: Rgb([255; 3]),
+            });
+            assert_eq!((look.colors, look.pictures), (colors, true));
+        };
+        look(&options);
+        // The same terminal needs no answers to look the same, and they aren't forgotten.
+        let second = show(options.clone());
+        second.feeds.recv().unwrap();
+        assert_eq!(second.end(Event::End(None)).0, Ended::HungUp);
+        look(&options);
+    }
+
+    #[test]
+    fn a_terminal_that_is_gone_ends_it_without_an_error() {
+        let ((listening, _input), (written, _read), (feed, _feeds)) =
+            (channel(), channel(), channel());
+        let mut paper = Paper {
+            listening,
+            written,
+            gone: true,
+        };
+        let ended = drive(&mut paper, &Feeds(Mutex::new(feed)), &Options::default());
+        assert_eq!(ended.unwrap(), Ended::HungUp);
+    }
 }

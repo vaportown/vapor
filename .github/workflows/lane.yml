@@ -31,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test-daemon, test-client]
+        # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
+        part: ${{ fromJSON(github.ref == 'refs/heads/rex/next' && '["lint"]' || '["lint", "test-daemon", "test-client"]') }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -54,7 +55,9 @@ jobs:
         if: always()
         with:
           name: result-${{ matrix.part }}
-          path: ${{ runner.temp }}/result.txt
+          path: |
+            ${{ runner.temp }}/result.txt
+            ${{ runner.temp }}/look/
           retention-days: 3
       - name: Pack this build for the lanes
         if: always() && github.ref == 'refs/heads/rex-first'
