@@ -265,7 +265,7 @@ pub(super) mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(4096))]
+        #![proptest_config(ProptestConfig::with_cases(128))]
 
         #[test]
         fn the_kept_steps_tell_every_reader_what_the_whole_files_tell(

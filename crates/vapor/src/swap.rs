@@ -12469,7 +12469,7 @@ mod tests {
         let carry = || {
             let path = reader.active_path().unwrap();
             // The first read of a long file happens on a thread, unless somebody waits for it.
-            vapor_providers::completed_turn::read_completed_turn(reader.provider, &path);
+            let _ = vapor_providers::completed_turn::read_completed_turn(reader.provider, &path);
             let window = read_limit_tail(reader.provider, &path).unwrap();
             pending.carry(&reader, true, window.for_automation())
         };
