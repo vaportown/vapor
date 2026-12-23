@@ -47,8 +47,8 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let typed = !daemon.restarted;
     let folder = std::env::current_dir().ok().filter(|_| typed);
     let folder = folder.and_then(|f| work_folder(f, vapor_os::paths::local_client_home()));
-    let pane = rex_pane(|name| std::env::var(name).ok());
-    if let Some(pane) = pane.filter(|_| typed && !here)
+    let block = crate::rex::RexEnv::detect().block;
+    if let Some(pane) = block.clone().filter(|_| typed && !here)
         && let Ok((_, say)) = daemon.show(Some(pane), folder.clone()).await
     {
         say.iter().for_each(|say| println!("{say}"));
@@ -61,6 +61,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
         folder,
+        block,
         ..Options::from_env()
     };
     match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
@@ -88,14 +89,6 @@ fn work_folder(folder: PathBuf, home: Option<PathBuf>) -> Option<String> {
         return None;
     }
     folder.into_os_string().into_string().ok()
-}
-
-/// The Rex pane that this program runs in. A program that was started from a pane, such as an
-/// editor, may hand Rex's variables to a terminal of its own.
-fn rex_pane(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let in_rex = var("TERM_PROGRAM").is_some_and(|program| program == "rex");
-    let pane = var("REX_BLOCK").filter(|block| !block.is_empty());
-    pane.filter(|_| in_rex)
 }
 
 impl Daemon {
