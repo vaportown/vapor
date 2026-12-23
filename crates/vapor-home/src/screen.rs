@@ -23,6 +23,8 @@ use vapor_proto::home::{
     SessionState, Target,
 };
 
+mod letters;
+
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
 
@@ -156,8 +158,8 @@ struct Look {
 struct Said {
     key: &'static str,
     words: String,
-    /// The next key takes them away, but not before this time.
-    until: u64,
+    /// A reply needs time to read. Other words go with the next key.
+    reply: Option<Since>,
 }
 
 struct PasteNotice {
@@ -204,6 +206,8 @@ pub struct Screen {
     /// Until then, events of the daemon wait here.
     still_until: u64,
     last_key: u64,
+    /// Letters that may still be the start of a sentence.
+    letters: letters::Letters,
     searching: bool,
     held: VecDeque<FromDaemon>,
     /// A change went missing. Later ones don't fit until the feed starts again.
@@ -288,6 +292,7 @@ impl Screen {
             tapped: None,
             still_until: 0,
             last_key: 0,
+            letters: letters::Letters::default(),
             searching: false,
             held: VecDeque::new(),
             missed: false,
@@ -365,7 +370,13 @@ impl Screen {
         let held = self.held.front().map(|_| 0);
         let away = self.away.as_ref().and_then(|away| away.say_at);
         let daemon = held.or(away).map(|at| at.max(self.still_until));
-        let all = [daemon, self.words_due, self.look.due].into_iter();
+        let all = [
+            daemon,
+            self.words_due,
+            self.look.due,
+            self.letters.wake_at(),
+        ]
+        .into_iter();
         all.flatten().min()
     }
 
@@ -408,8 +419,9 @@ impl Screen {
         let parts = self.saved_parts();
         // What people and agents said to each other stays out of Vapor's files.
         let recent = std::mem::take(&mut self.home.recent);
+        let live = std::mem::take(&mut self.home.live);
         let mut home = self.known.then(|| self.home.clone());
-        self.home.recent = recent;
+        (self.home.recent, self.home.live) = (recent, live);
         // So does a command that a client wants to run, because it can hold a password. The
         // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
@@ -544,6 +556,19 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        // A paste notice can cover the reply for as long as the paste takes.
+        if !self.stale
+            && self.paste_notice.is_none()
+            && let Some(said) = &mut self.said
+            && let Some(since) = &mut said.reply
+            && self
+                .frame
+                .rows
+                .iter()
+                .any(|r| r.which == Which::Prompt && r.key == said.key)
+        {
+            since.show(ms);
+        }
         if let Some(notice) = &mut self.paste_notice
             && notice.stopped
             && !self.stale
@@ -1071,10 +1096,13 @@ impl Screen {
         let sessions = self.look.wanted.clone();
         self.look.sent = Some(sessions.clone());
         self.look.reset = false;
+        // What goes on is soon out of date. A row that comes back into view asks again.
+        self.home.live.retain(|now| sessions.contains(&now.id));
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
-        let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
-        self.effects.push(ask);
+        let rows = Vec::new();
+        let look = HomeRequest::Look { sessions, rows };
+        self.effects.push(Effect::Ask(self.asked_so_far, look));
     }
 
     // ---- What the person does ----
@@ -1108,6 +1136,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
+        self.after_letters(&input, arrived);
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
             return;
         }
@@ -1225,17 +1254,20 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
-        let did = self.offer(which, key, arrived);
-        if did != Did::Pass {
-            self.move_to(which);
-            self.done(which, did);
-            return;
+        match self.offer(which, key, arrived) {
+            Did::Pass => {}
+            Did::Letter(then) => return self.letter_acted(which, key, then, arrived),
+            did => {
+                self.move_to(which);
+                self.done(which, did);
+                return;
+            }
         }
         match key.code {
             _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
             _ if ctrl('c') => {
                 self.quitting = true;
-                self.say("Press Ctrl+C again to quit.".into(), 0);
+                self.say("Press Ctrl+C again to quit.".into(), None);
             }
             Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
             Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
@@ -1373,7 +1405,7 @@ impl Screen {
             self.said = Some(Said {
                 key: queue::FINISHED,
                 words: queue::NOTICE.into(),
-                until: 0,
+                reply: None,
             });
         }
         true
@@ -1465,8 +1497,9 @@ impl Screen {
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
-        if let Some(offset) = cut.above.filter(|_| hit.which != Which::Prompt) {
-            // The tap may be about words that are out of view. They come into view first.
+        // The tap may be about words that are out of view. They come into view first.
+        let hidden = cut.above.filter(|_| hit.which != Which::Prompt);
+        if let Some(offset) = hidden.or(cut.below.filter(|_| unread)) {
             scroll.offset = offset;
             return;
         }
@@ -1503,7 +1536,7 @@ impl Screen {
                 let did = self.parts[part as usize].edited(text, &self.home, &cx);
                 self.done(part, did);
             }
-            Err(words) => self.say(words, 0),
+            Err(words) => self.say(words, None),
         }
     }
 
@@ -1524,6 +1557,9 @@ impl Screen {
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
         self.send_look();
+        if self.letters.wake_at().is_some_and(|due| ms >= due) {
+            self.letters_count();
+        }
         if ms >= self.still_until {
             self.take_in(ms);
         }
@@ -1659,7 +1695,7 @@ impl Screen {
             return;
         }
         if let Did::And(Then::Say(words)) = did {
-            self.say(words, self.ms + READ);
+            self.say(words, Some(Since::Pending));
             self.keep_focus();
         } else {
             self.done(part, did);
@@ -1670,13 +1706,14 @@ impl Screen {
     // ---- What follows ----
 
     fn done(&mut self, part: Which, did: Did) {
-        match did {
-            Did::Pass | Did::Done => {}
-            Did::And(Then::Ask(request)) => self.ask(part, request),
-            Did::And(Then::Focus(which)) => self.move_to(which),
-            Did::And(Then::Say(words)) => self.say(words, 0),
-            Did::And(Then::Edit(text)) => self.effects.push(Effect::Edit(part, text)),
-            Did::And(Then::Quit) => self.effects.push(Effect::End(Exit::Quit)),
+        if let Did::And(then) | Did::Letter(Some(then)) = did {
+            match then {
+                Then::Ask(request) => self.ask(part, request),
+                Then::Focus(which) => self.move_to(which),
+                Then::Say(words) => self.say(words, None),
+                Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
+            }
         }
         self.keep_focus();
     }
@@ -1711,16 +1748,27 @@ impl Screen {
         self.effects.push(Effect::Ask(self.asked_so_far, request));
     }
 
-    fn say(&mut self, words: String, until: u64) {
+    pub(crate) fn draft_lost(&mut self) {
+        self.say(
+            "Vapor couldn't keep your draft.".into(),
+            Some(Since::Pending),
+        );
+    }
+
+    fn say(&mut self, words: String, reply: Option<Since>) {
         self.said = Some(Said {
             key: CHOICE,
             words,
-            until,
+            reply,
         });
     }
 
     fn hush(&mut self) {
-        self.said.take_if(|said| self.ms >= said.until);
+        self.said.take_if(|said| match said.reply {
+            None => true,
+            Some(Since::Pending) => false,
+            Some(Since::Shown(at)) => self.ms.saturating_sub(at) >= READ,
+        });
     }
 
     fn move_to(&mut self, which: Which) {
@@ -1833,11 +1881,13 @@ fn only_words(from: &FromDaemon) -> bool {
         models: None,
         choices: None,
         recent,
+        live,
     } = &**change
     else {
         return false;
     };
-    !recent.is_empty() && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
+    let words = !recent.is_empty() || !live.is_empty();
+    words && sessions.is_empty() && gone.is_empty() && chapters.is_empty()
 }
 
 /// The words in at most this many rows.

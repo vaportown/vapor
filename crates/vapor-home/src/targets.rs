@@ -738,7 +738,7 @@ mod tests {
 
     // [screen.guard] [settings.now]
     #[test]
-    fn second_look_a_tap_on_a_half_hidden_summary_switch_shows_its_sentence() {
+    fn a_tap_on_the_half_hidden_switch_for_summaries_shows_its_sentence() {
         let mut home = sample::quiet();
         for row in &mut home.settings.rows {
             row.on &= row.setting != Setting::SummarizeSessions;

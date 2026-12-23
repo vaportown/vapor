@@ -13,6 +13,7 @@ pub mod view;
 // The screen: what it shows, and what each key does.
 pub mod columns;
 pub mod cursor;
+pub mod fit;
 pub mod layout;
 pub mod screen;
 pub mod targets;
@@ -40,6 +41,7 @@ pub mod history;
 pub mod names;
 pub mod picker;
 pub mod prompt;
+pub mod voice;
 
 pub mod queue;
 

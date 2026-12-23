@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use vapor_home::link::{FromDaemon, Link};
-use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
+use vapor_home::run::{FeedLimit, FeedReader, Options};
 use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
@@ -60,17 +60,22 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         restart: std::env::var(RESTARTED).ok(),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
+        usage_history: Some(|| {
+            let daemon = Daemon::local().ok()?;
+            runtime()
+                .ok()?
+                .block_on(daemon.read_json("GET /v1/harnesses/resets"))
+        }),
         folder,
         block,
         ..Options::from_env()
     };
-    match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
-        Exit::Quit => Ok(()),
-        Exit::Restart => {
-            drop(release);
-            Err(start_again())
-        }
+    let exit = vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())?;
+    if let Some(marker) = exit.restart_marker() {
+        drop(release);
+        return Err(start_again(&marker));
     }
+    Ok(())
 }
 
 /// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
@@ -163,17 +168,21 @@ impl Daemon {
     }
 
     async fn version(&self) -> Option<Version> {
+        let health: HealthResponse = self.read_json("GET /v1/health").await?;
+        Version::parse(&health.version)
+    }
+
+    async fn read_json<T: serde::de::DeserializeOwned>(&self, request: &str) -> Option<T> {
         let token = (self.token)().ok()?;
         let asked = async {
-            let (_, body, _) = self.send("GET /v1/health", &token, None, None).await.ok()?;
+            let (200, body, _) = self.send(request, &token, None, None).await.ok()? else {
+                return None;
+            };
             let (mut body, mut json) = (body.take(self.line_limit), Vec::new());
             body.read_to_end(&mut json).await.ok()?;
-            serde_json::from_slice::<HealthResponse>(&json).ok()
+            serde_json::from_slice(&json).ok()
         };
-        let health = tokio::time::timeout(self.reply_within, asked)
-            .await
-            .ok()??;
-        Version::parse(&health.version)
+        tokio::time::timeout(self.reply_within, asked).await.ok()?
     }
 
     /// Makes sure that the screen is open in Rex, and goes there from the pane `from`, where the
@@ -193,7 +202,7 @@ impl Daemon {
 }
 
 /// Replaces this process with the installed release. Returns only when that fails.
-fn start_again() -> String {
+fn start_again(marker: &str) -> String {
     let newer = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
         .ok()
         .and_then(|ctx| {
@@ -205,7 +214,7 @@ fn start_again() -> String {
             let mut command = std::process::Command::new(program);
             command
                 .args(std::env::args_os().skip(1))
-                .env(RESTARTED, Saved::restart_name());
+                .env(RESTARTED, marker);
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,

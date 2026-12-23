@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
+use vapor_proto::HarnessQuotaHistory;
 use vapor_proto::home::{HomeReply, HomeRequest, Refusal, Secs, TypedIn};
 
 /// How the screen ended. The terminal is as it was before.
@@ -34,13 +35,26 @@ pub enum Exit {
     Quit,
     /// Vapor was updated. Start the same command again.
     Restart,
+    /// Start again and tell the person that this screen couldn't save their draft.
+    RestartWithoutDraft,
+}
+
+impl Exit {
+    /// The replacement alone gets the file name or the reason there is no file.
+    pub fn restart_marker(self) -> Option<String> {
+        match self {
+            Self::Quit => None,
+            Self::Restart => Some(Saved::restart_name()),
+            Self::RestartWithoutDraft => Some(format!("draft-lost-{}", std::process::id())),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
     pub saved: Option<PathBuf>,
-    /// Only the process replacing this screen gets its private file name.
+    /// Only the process replacing this screen gets its restart marker.
     pub restart: Option<String>,
     /// The Rex block that shows this screen.
     pub block: Option<String>,
@@ -57,6 +71,8 @@ pub struct Options {
     pub folder: Option<String>,
     /// Shared with the socket reader so a stopped terminal also stops the feed.
     pub feed: Option<FeedLimit>,
+    /// Read the last 30 days only when someone opens usage details.
+    pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
 }
 
 impl Default for Options {
@@ -72,6 +88,7 @@ impl Default for Options {
             setup: None,
             folder: None,
             feed: None,
+            usage_history: None,
         }
     }
 }
@@ -101,6 +118,7 @@ impl Options {
             setup: None,
             folder: None,
             feed: None,
+            usage_history: None,
         }
     }
 }
@@ -115,7 +133,7 @@ pub enum Event {
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
     Daemon(u64, FromDaemon),
-    /// Setup or the folder picker learned something about this computer.
+    /// A background reader finished, so the screen can show its answer.
     Learned,
 }
 
@@ -404,12 +422,19 @@ fn drive_loop<'a>(
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
     let mut parts = screen::with_prompt(prompt);
+    if let Some(read) = options.usage_history {
+        parts[Which::Usage as usize] =
+            Box::new(crate::usage::Usage::with_history(read, into.clone()));
+    }
     if let Some(computer) = options.setup.clone() {
         let into = into.clone();
         let wake = move || drop(into.send(Event::Learned));
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
+        screen.draft_lost();
+    }
     let mut rows = resize(host, &mut screen, &mut painter)?;
     tell_time(&mut screen);
     // Input can arrive while even the first write waits for the terminal.
@@ -444,7 +469,7 @@ fn drive_loop<'a>(
     let mut arrived = 0;
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
-    let ended = 'ended: loop {
+    let mut ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
         let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
@@ -616,18 +641,18 @@ fn drive_loop<'a>(
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
         let mut last = screen.save(own.look(options));
-        let handoff = if ended == Ended::Exit(Exit::Restart)
+        if ended == Ended::Exit(Exit::Restart)
             && let Some(path) = &options.saved
         {
             // The shared prompt may already belong to another screen. Hand
             // off our own state even when the person only moved the cursor.
             last.edited = edits.at;
-            last.write_restart(path)
-        } else {
-            Ok(())
-        };
+            // Returning the write error here would close the pane in Rex.
+            if last.write_restart(path).is_err() && last.has_draft() {
+                ended = Ended::Exit(Exit::RestartWithoutDraft);
+            }
+        }
         let _ = into.send(edits.save(last, None));
-        handoff?;
     }
     Ok(ended)
 }
@@ -1549,6 +1574,33 @@ mod tests {
         requests
     }
 
+    // [screen.letters]
+    #[test]
+    fn the_loop_waits_for_the_rest_of_a_sentence_after_a_letter_that_acts() {
+        let play = |reads: &[(u64, &str)], end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::bytes("\x1b[B")),
+            ];
+            events.extend(reads.iter().map(|&(ms, read)| (ms, Event::bytes(read))));
+            let mut played = play(events, end);
+            let later = |r: &HomeRequest| matches!(r, HomeRequest::Later { .. });
+            played.requests.retain(later);
+            (played.requests.len(), played.shown)
+        };
+        assert_eq!(play(&[(2_000, "l")], 2_599).0, 0);
+        assert_eq!(play(&[(2_000, "l")], 2_600).0, 1);
+        for reads in [
+            vec![(2_000, "look at this")],
+            vec![(2_000, "l"), (2_500, "ook at this")],
+        ] {
+            let (later, shown) = play(&reads, 9_000);
+            assert_eq!(later, 0);
+            assert!(shown.contains("look at this"), "{shown}");
+        }
+    }
+
     // After a stall, a slow line brings the rest in pieces, each a round trip after the last.
     // Nobody has pressed a key.
     // [screen.letters] [prompt.start]
@@ -1909,6 +1961,68 @@ mod tests {
                 if text == "Because it is clearer")
         };
         assert!(sent.iter().any(answer), "{sent:?}");
+    }
+
+    // The disk is full, or the folder belongs to somebody else. The next program needs nothing from
+    // this one, and a pane in Rex closes with its program.
+    // [screen.restart]
+    #[test]
+    fn a_screen_that_cannot_hand_over_its_answers_starts_again_all_the_same() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let screen = show(Options {
+            // Nothing fits below a file, not even for root.
+            saved: Some(file.path().join("screen.json")),
+            ..Options::default()
+        });
+        let restart = Event::Daemon(1, FromDaemon::Restart);
+        screen.input.send(restart).unwrap();
+        let ended = screen.ended.join().unwrap();
+        assert!(matches!(ended, Ok(Ended::Exit(Exit::Restart))), "{ended:?}");
+    }
+
+    // [screen.restart]
+    #[test]
+    fn only_a_failed_save_with_a_draft_warns_on_the_next_screen() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let options = Options {
+            saved: Some(file.path().join("screen.json")),
+            ..Options::default()
+        };
+        let warning = "Vapor couldn't keep your draft.";
+        let feed = |home| Event::Daemon(1, FromDaemon::Event(HomeEvent::All(Box::new(home))));
+        for (keys, gone, warn) in [
+            ("draft", false, true),
+            ("\x1b[B", false, false),
+            ("\x1b[B", true, false),
+            ("\x1b[Banswer", false, true),
+            ("\x1b[Banswer", true, true),
+        ] {
+            let mut home = a_question();
+            if gone {
+                home.needs.clear();
+            }
+            let events = vec![
+                (100, feed(a_question())),
+                (1_000, Event::bytes(keys)),
+                (2_000, feed(home)),
+                (3_000, Event::Daemon(1, FromDaemon::Restart)),
+            ];
+            let (ended, _) = play_until(&options, events, 4_000, &[]);
+            let Ended::Exit(exit) = ended else {
+                panic!("{ended:?}");
+            };
+            let next = Options {
+                restart: Some(exit.restart_marker().unwrap()),
+                ..options.clone()
+            };
+            let played = play_with(&next, vec![(100, feed(a_question()))], 500);
+            assert_eq!(
+                played.shown.contains(warning),
+                warn,
+                "{keys:?}, gone={gone}: {}",
+                played.shown
+            );
+        }
     }
 
     // [screen.letters]

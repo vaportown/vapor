@@ -16,14 +16,17 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use vapor_core::usage_outlook::{day, day_and_time};
-use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
+use vapor_events::Timestamp;
+use vapor_notify::{
+    AnswerPath, Content, How, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
+};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
     PoolEvent, ProviderKind, UsageSnapshot,
 };
 use vapor_providers::claude_auth;
 use vapor_providers::claude_reset::{
-    Offer, Problem, Seats, USAGE_PAGE, Visit, needs_reading, tried,
+    Offer, Problem, Seats, USAGE_PAGE, Visit, needs_reading, pending_since, tried,
 };
 use vapor_providers::claude_usage::ClaudeUsageReport;
 use vapor_providers::codex_rpc::ClaimRequester;
@@ -76,12 +79,14 @@ struct Seen {
     look: u64,
     /// When a claim that something stopped may be tried again.
     claim: u64,
+    /// The last press whose result this daemon checks in `confirm`.
+    pressed_at: u64,
     /// The login was nearly empty at the last look.
     nearly_empty: bool,
+    /// The last look succeeded and the list was empty.
+    no_offers: bool,
     /// The page confirmed a reset, but the queue still says the numbers are missing.
     awaiting_week: bool,
-    /// The end of the offer that the person has answered about, if it has one.
-    answered: Option<Option<u64>>,
     /// Why the last look can't tell whether there is an offer.
     unread: Option<Problem>,
 }
@@ -97,6 +102,8 @@ impl Seen {
     /// The button may lose its date when Claude disables it, even between a look and a press.
     fn retry_page(self, problem: Problem, ends: Option<u64>, now: u64) -> (u64, Option<Problem>) {
         match problem {
+            // The daemon can start before Vapor Browser. Retry on the next pass.
+            Problem::NoBrowser => (0, Some(problem)),
             Problem::Blocked(at) => {
                 let end = at.or(self.blocked_end().filter(|end| *end > now)).or(ends);
                 (retry_at(now, end, TRY_AGAIN), Some(Problem::Blocked(end)))
@@ -330,6 +337,12 @@ fn unsure(row: &AccountRecord, problem: Problem) -> Content {
     item(Some(&row.id), title, body, None)
 }
 
+fn unverified(row: &AccountRecord) -> Content {
+    let title = format!("Vapor couldn't verify the free reset of {}", name(row));
+    let body = format!("Vapor won't try again. Check {USAGE_PAGE}.");
+    item(Some(&row.id), title, body, None)
+}
+
 impl DaemonState {
     /// Vapor Browser, if there is a file in which to note claims. A test never opens the one of
     /// whoever runs it.
@@ -361,7 +374,8 @@ impl DaemonState {
     /// A session has reached a limit on this login, which its meters can show minutes later.
     pub(crate) fn reset_at_limit(&self, id: &AccountId) {
         let offer = self.usage_notes().offer(id, Self::now_secs());
-        if offer.is_none() || self.reset_browser().is_none() {
+        if (offer.is_none() && !self.resets().seen(id).no_offers) || self.reset_browser().is_none()
+        {
             return;
         }
         let (state, id) = (self.clone(), id.clone());
@@ -395,7 +409,9 @@ impl DaemonState {
             notes.note(id, |seen| seen.awaiting_week = false);
         }
         let nearly_empty = nearly_empty(week.0, row.active_sessions);
+        // Claude can add a reset between looks. A session limit can outdate an empty list.
         if (seen.look <= now && (!at_limit || seen.unread.is_some()))
+            || (at_limit && seen.no_offers)
             || (!at_limit && nearly_empty && !seen.nearly_empty && seen.unread.is_none())
         {
             let ends = self.usage_notes().offer(id, now).and_then(|(ends, _)| ends);
@@ -405,19 +421,21 @@ impl DaemonState {
                     Some(offer) if !offer.known => {
                         seen.retry_page(Problem::OtherWords, offer.ends, now)
                     }
-                    _ => (now + LOOK_EVERY, None),
+                    Some(_) => (now + LOOK_EVERY, None),
+                    None => (now + HOUR, None),
                 },
-                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
-                    (retry_at(now, ends, HOUR), None)
-                }
                 Err(Stop::Page(problem)) => {
                     self.usage_notes().leave(id);
-                    seen.retry_page(*problem, ends, now)
+                    match problem {
+                        Problem::SignedOut => (retry_at(now, ends, HOUR), Some(*problem)),
+                        _ => seen.retry_page(*problem, ends, now),
+                    }
                 }
                 Err(_) => (retry_at(now, ends, TRY_AGAIN), seen.unread),
             };
             notes.note(id, |seen| {
                 (seen.look, seen.nearly_empty) = (look, nearly_empty);
+                seen.no_offers = found.as_ref().is_ok_and(Vec::is_empty);
                 seen.unread = unread;
             });
             if let Ok(offers) = found {
@@ -431,18 +449,29 @@ impl DaemonState {
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
             if has_week && week.0.0 < 5_000 {
                 settle(self, &key(RESULT, id));
-                notes.note(id, |seen| seen.answered = None);
             }
             let matters = due(week, row.active_sessions, None, now, utc_offset);
             match seen.unread.filter(|_| matters) {
                 None => settle(self, &key(ASK, id)),
-                Some(_) if seen.answered == Some(None) => {}
-                Some(problem) => tell(self, &key(ASK, id), unsure(&row, problem)),
+                Some(problem) => self.ask_once(id, None, unsure(&row, problem)),
             }
             return;
         };
         let due = at_limit || due(week, row.active_sessions, ends, now, utc_offset);
-        if !due || self.has_tried(id, ends, now) {
+        if !due {
+            return settle(self, &key(ASK, id));
+        }
+        if self.has_tried(id, ends, now) {
+            // A restart can leave only the note written before the press.
+            let result = key(RESULT, id);
+            if let Some(at) = pending_since(&self.reset_journal(), &id.0, ends)
+                && at > seen.pressed_at
+                && let Ok(db) = self.vapor_store()
+                && let Ok(last) = db.newest_notification(&result)
+                && last.is_none_or(|item| item.life.updated < Timestamp::from_secs(at))
+            {
+                tell(self, &result, unverified(&row));
+            }
             return settle(self, &key(ASK, id));
         }
         let why = if let Some(problem) = seen.unread {
@@ -468,9 +497,37 @@ impl DaemonState {
                 }
             }
         };
-        if seen.answered != Some(ends) {
-            tell(self, &key(ASK, id), ask(&row, ends, why, now));
+        self.ask_once(id, ends, ask(&row, ends, why, now));
+    }
+
+    /// The queue remembers the answer across restarts. Claude identifies an offer by its end.
+    fn ask_once(&self, id: &AccountId, ends: Option<u64>, mut content: Content) {
+        let key = key(ASK, id);
+        let expires = ends.map(Timestamp::from_secs);
+        if let Some(request) = &mut content.request {
+            request.expires = expires;
         }
+        if let Ok(db) = self.vapor_store()
+            && let Ok(Some(last)) = db.newest_notification(&key)
+            && last
+                .life
+                .resolution
+                .is_some_and(|r| r.reason == Reason::Answered)
+        {
+            let same = match last.content.request.and_then(|r| r.expires) {
+                Some(end) => Some(end) == expires,
+                // As in the claim journal, allow a week to tell undated offers apart.
+                None => {
+                    last.content.title == content.title
+                        && Self::now_secs().saturating_sub(last.life.updated.millis() / 1000)
+                            < 7 * DAY
+                }
+            };
+            if same {
+                return;
+            }
+        }
+        tell(self, &key, content);
     }
 
     /// A disabled reset may never have appeared among the offers Vapor can claim.
@@ -484,10 +541,8 @@ impl DaemonState {
         if now < last_call(end, utc_offset) || now >= end || self.has_tried(id, Some(end), now) {
             return settle(self, &key);
         }
-        if seen.answered != Some(Some(end)) {
-            let why = Stop::Page(Problem::Blocked(Some(end)));
-            tell(self, &key, ask(row, Some(end), why, now));
-        }
+        let why = Stop::Page(Problem::Blocked(Some(end)));
+        self.ask_once(id, Some(end), ask(row, Some(end), why, now));
     }
 
     /// The offers on claude.ai for the account of this login.
@@ -662,7 +717,10 @@ impl DaemonState {
         );
         self.usage_notes().spend(id);
         // The next look says what is there after this one.
-        self.resets().note(id, |seen| seen.look = 0);
+        self.resets().note(id, |seen| {
+            seen.look = 0;
+            seen.pressed_at = pressed_at;
+        });
         settle(self, &key(ASK, id));
         crate::home::touch(self);
         let (state, bin) = (self.clone(), bin.to_owned());
@@ -748,9 +806,7 @@ impl DaemonState {
             );
             return tell(self, &result, item(Some(&row.id), title, body, None));
         } else {
-            let title = format!("Vapor couldn't verify the free reset of {}", name(row));
-            let body = format!("Check {USAGE_PAGE}.");
-            return tell(self, &result, item(Some(&row.id), title, body, None));
+            return tell(self, &result, unverified(row));
         };
         usage.earned_reset_available = self
             .usage_notes()
@@ -853,20 +909,15 @@ impl DaemonState {
     }
 }
 
-/// The person answered an item. Vapor doesn't ask again about the same offer.
+/// An explicit approval lets Vapor claim the reset for the person.
 pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     let Some(id) = key.strip_prefix(ASK) else {
         return;
     };
-    let id = AccountId(id.into());
-    let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
-    let ends = offer.and_then(|(ends, _)| ends);
-    state.resets().note(&id, |seen| {
-        seen.answered = Some(seen.blocked_end().or(ends));
-    });
     if action != YES {
         return;
     }
+    let id = AccountId(id.into());
     let state = state.clone();
     crate::spawn_background(async move {
         let Some(row) = state.account(&id).await else {

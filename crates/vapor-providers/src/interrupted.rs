@@ -11,8 +11,8 @@
 //! Only failures that asking again can get past count as [`FailureKind::Transient`]: a lost
 //! or timed-out connection, a failing or overloaded server, a server that held requests back
 //! for a moment, a computer that slept. Usage limits, account holds, and expired sign-ins go to the
-//! wrapper to find another login. A rejected request, blocked network or cancelled turn
-//! is not reported at all.
+//! wrapper to find another login. Only [`session_failure`] also reports unfamiliar
+//! errors for the person to review.
 //! A failure also stops being reported the moment anything follows it in the conversation,
 //! so an interrupt, a typed message or a queued one always wins.
 //!
@@ -34,8 +34,7 @@
 //! was recorded settles it, and `decide` leaves it to the person from then on. A caller that
 //! could not type anything simply records nothing and is asked again on its next read.
 //!
-//! Nothing here reads credentials. A failure's [`TurnFailure::summary`] contains only
-//! classified fields, known client notices, and recognized public help links.
+//! Unfamiliar errors are redacted before shortening them for the queue.
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use serde_json::Value;
@@ -70,9 +69,16 @@ pub enum FailureKind {
     SignInExpired,
     /// The provider stopped serving this account. Signing in again cannot fix it.
     AccountHeld,
+    /// The client reported an error that only the person can assess.
+    Unrecognized,
 }
 
 impl FailureKind {
+    /// Whether the wrapper can look for another login for this turn.
+    pub fn can_move(self) -> bool {
+        self == Self::UsageLimit || self.login_blocked()
+    }
+
     /// Neither a quota reset nor a different model can restore this login.
     pub fn login_blocked(self) -> bool {
         matches!(self, Self::SignInExpired | Self::AccountHeld)
@@ -182,11 +188,36 @@ pub struct TurnFailure {
     /// When the failure was recorded, epoch milliseconds (0 if the record has no timestamp).
     pub at_ms: u64,
     /// Short human-readable cause for UI and logs, e.g. "API overloaded (529)".
-    /// One line of at most 120 characters, with no arbitrary response text.
+    /// Unrecognized errors carry one redacted line of at most 120 characters.
     pub summary: String,
     /// The transient failures the transcript text holds in the six hours up to this one,
     /// this one included. Always 1 for a Claude or Codex usage limit.
     pub recent: u32,
+}
+
+/// Include errors that belong only in the session's queue item. Readers for
+/// automatic actions continue to return only failures they understand.
+pub fn session_failure(
+    provider: vapor_proto::ProviderKind,
+    tail: &str,
+    claude_session: Option<&str>,
+) -> Option<TurnFailure> {
+    use vapor_proto::ProviderKind;
+    match provider {
+        ProviderKind::Claude => claude_failure(tail, Some(claude_session?)),
+        ProviderKind::Codex => codex_failure(tail),
+        ProviderKind::Antigravity => agy_failure(tail),
+    }
+}
+
+fn unrecognized(words: &str) -> Option<String> {
+    if matches!(words.trim(), "Canceled by user" | "Cancelled by user") {
+        return None;
+    }
+    let clean = vapor_core::secrets::redact_secrets(words);
+    let line = clean.replace(char::is_control, " ");
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| line.chars().take(120).collect())
 }
 
 /// A record's time in epoch milliseconds, from its RFC 3339 timestamp.
@@ -370,16 +401,19 @@ pub(crate) fn claude_usage_limit(row: &Value) -> bool {
         && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
 }
 
+fn claude_error_text(row: &Value) -> Option<&str> {
+    let content = &row["message"]["content"];
+    match content.as_array().map(Vec::as_slice) {
+        Some([block]) if block["type"] == "text" => block["text"].as_str(),
+        _ => content.as_str(),
+    }
+}
+
 fn claude_account_held(row: &Value) -> bool {
     if !claude_failed(row) {
         return false;
     }
-    let content = &row["message"]["content"];
-    let text = match content.as_array().map(Vec::as_slice) {
-        Some([block]) if block["type"] == "text" => block["text"].as_str(),
-        _ => content.as_str(),
-    };
-    let Some(text) = text.map(str::trim) else {
+    let Some(text) = claude_error_text(row).map(str::trim) else {
         return false;
     };
     let notice = text
@@ -430,10 +464,12 @@ fn claude_summary(row: &Value, kind: FailureKind) -> String {
 /// it is complete.
 ///
 /// The failure is the latest `assistant` row with `isApiErrorMessage`. Rows of helper agents
-/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, and its bookkeeping
-/// may follow it. A message that waits in the client goes on after a server error, and leaves
-/// a usage limit as it is. Any other `user`, `assistant`, `attachment`, `system` or
-/// `queue-operation` row answers the failure, and nothing is reported.
+/// (`isSidechain`, `agentId`), the client's own notes on the ended turn, the commands it ran
+/// without the agent, and its bookkeeping may follow it. A message that waits in the client,
+/// or a result that it added without asking the model, leaves a usage limit as it is. After a
+/// server error the client goes on with it by itself. Any other `user`, `assistant`,
+/// `attachment`, `system` or `queue-operation` row answers the failure, and nothing is
+/// reported.
 ///
 /// Rows are not matched against a session id, so the caller must pass the transcript of the
 /// terminal's own conversation, and [`ContinuationPolicy::decide`] must be told when that
@@ -446,7 +482,7 @@ pub fn claude_turn_failure(transcript_tail: &str) -> Option<TurnFailure> {
 /// As for [`claude_turn_failure`], with the session id required on a login or usage
 /// refusal. A fork may include another conversation's error.
 pub fn claude_session_failure(transcript_tail: &str, session: &str) -> Option<TurnFailure> {
-    claude_failure(transcript_tail, Some(session))
+    claude_failure(transcript_tail, Some(session)).filter(|f| f.kind != FailureKind::Unrecognized)
 }
 
 fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFailure> {
@@ -481,6 +517,8 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
                     FailureKind::SignInExpired
                 } else if claude_usage_limit(&row) {
                     FailureKind::UsageLimit
+                } else if session.is_some() {
+                    FailureKind::Unrecognized
                 } else {
                     return None;
                 };
@@ -495,7 +533,11 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
                     id: failure_id("claude", &row["timestamp"], cause, line),
                     kind,
                     at_ms: record_ms(&row["timestamp"]).unwrap_or(0),
-                    summary: claude_summary(&row, kind),
+                    summary: if kind == FailureKind::Unrecognized {
+                        unrecognized(claude_error_text(&row)?)?
+                    } else {
+                        claude_summary(&row, kind)
+                    },
                     recent: 1,
                 };
                 if kind != FailureKind::Transient {
@@ -778,6 +820,10 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// is the last word so far. The tail may begin mid-file. An incomplete
 /// last line postpones the decision.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
+    codex_failure(rollout_tail).filter(|f| f.kind != FailureKind::Unrecognized)
+}
+
+fn codex_failure(rollout_tail: &str) -> Option<TurnFailure> {
     let raw = scan_codex_failure(rollout_tail, false);
     if raw.is_none()
         && !(rollout_tail.contains("\"turn_id\"") && codex_failure_candidate(rollout_tail))
@@ -935,6 +981,12 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
                 refusal
             } else if codex_transient(error) {
                 (FailureKind::Transient, codex_transient_summary(error))
+            } else if !loose_error {
+                let message = error["message"]
+                    .as_str()
+                    .or_else(|| error.as_str())
+                    .or_else(|| error["codex_error_info"].as_str())?;
+                (FailureKind::Unrecognized, unrecognized(message)?)
             } else {
                 return None;
             };
@@ -1191,6 +1243,57 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
     false
 }
 
+/// First timestamp of an actual reply in the active writer. Exclude copied
+/// history, the wrapper's own prompt, and synthetic refusals.
+pub fn first_answer_ms(
+    provider: vapor_proto::ProviderKind,
+    tail: &str,
+    since_ms: u64,
+) -> Option<u64> {
+    use vapor_proto::ProviderKind;
+    let words = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    tail.split_terminator('\n').find_map(|line| {
+        let row = serde_json::from_str::<Value>(line).ok()?;
+        let at = record_ms(match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        })?;
+        if at < since_ms {
+            return None;
+        }
+        let message = &row["message"];
+        let item = &row["payload"];
+        let answered = match provider {
+            ProviderKind::Claude => {
+                row["type"] == "assistant"
+                    && row["isSidechain"] != true
+                    && !claude_failed(&row)
+                    && message["model"] != "<synthetic>"
+                    && message["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p["type"] == "text" && words(&p["text"]))
+                    })
+            }
+            ProviderKind::Codex => match row["type"].as_str() {
+                Some("response_item") => {
+                    item["type"] == "message"
+                        && item["role"] == "assistant"
+                        && item["content"].as_array().is_some_and(|parts| {
+                            parts
+                                .iter()
+                                .any(|p| p["type"] == "output_text" && words(&p["text"]))
+                        })
+                }
+                Some("event_msg") => item["type"] == "agent_message" && words(&item["message"]),
+                _ => false,
+            },
+            ProviderKind::Antigravity => matches!(agy_handoff_step(&row), Some(AgyStep::Answer)),
+        };
+        answered.then_some(at)
+    })
+}
+
 /// What a replacement recorded after a handoff. A log header or a
 /// working indicator alone cannot establish that the request ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1282,10 +1385,9 @@ pub fn handoff_progress(
                 {
                     progress
                 }
-                Some("user") => crate::claude::extract_public_turns(line, 1)
-                    .first()
-                    .filter(|t| t.role == "user")
-                    .map_or(Unknown, |t| request(&t.text)),
+                Some("user" | "attachment") => crate::claude::request_text(&row)
+                    .as_deref()
+                    .map_or(Unknown, request),
                 Some("assistant")
                     if claude_usage_limit(&row)
                         || claude_sign_in_expired(&row)
@@ -1295,7 +1397,7 @@ pub fn handoff_progress(
                 }
                 Some("assistant") => progress,
                 Some("queue-operation") if row["operation"] == "enqueue" => continue,
-                Some("attachment" | "queue-operation") => Unknown,
+                Some("queue-operation") => Unknown,
                 _ => continue,
             },
             ProviderKind::Antigravity => match agy_handoff_step(&row) {
@@ -1457,9 +1559,13 @@ fn agy_hold(step: &Value) -> Option<String> {
     Some(format!("{text} {link}"))
 }
 
+fn agy_error(step: &Value) -> bool {
+    step["type"] == "ERROR_MESSAGE" && step["source"] == "SYSTEM" && step["status"] == "DONE"
+}
+
 /// What an Antigravity step says went wrong, when it is the service's own finished error.
 fn agy_cause(step: &Value) -> Option<(FailureKind, String)> {
-    if step["type"] != "ERROR_MESSAGE" || step["source"] != "SYSTEM" || step["status"] != "DONE" {
+    if !agy_error(step) {
         return None;
     }
     // The error field belongs to the provider. Planner, tool and command output and echoed
@@ -1518,6 +1624,10 @@ fn agy_cause(step: &Value) -> Option<(FailureKind, String)> {
 /// `steps_text` is the end of the conversation's `transcript.jsonl`. Its timestamps can have
 /// only second resolution, so the step's index is part of the failure's identity.
 pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
+    agy_failure(steps_text).filter(|f| f.kind != FailureKind::Unrecognized)
+}
+
+fn agy_failure(steps_text: &str) -> Option<TurnFailure> {
     let mut lines = steps_text
         .lines()
         .rev()
@@ -1531,7 +1641,15 @@ pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
         if agy_checkpoint(&step) {
             continue;
         }
-        let (kind, summary) = agy_cause(&step)?;
+        let (kind, summary) = if let Some(cause) = agy_cause(&step) {
+            cause
+        } else if agy_error(&step) && steps_text.ends_with('\n') {
+            let error = &step["error"];
+            let words = error.as_str().or_else(|| error["message"].as_str())?;
+            (FailureKind::Unrecognized, unrecognized(words)?)
+        } else {
+            return None;
+        };
         let index = step["step_index"].as_u64().map(u64::to_be_bytes);
         let index = index.as_ref().map_or(&[][..], |index| &index[..]);
         let identity = match kind {
@@ -1680,6 +1798,7 @@ impl ContinuationPolicy {
         use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};
         let at_ms = failure.at_ms;
         match failure.kind {
+            FailureKind::Unrecognized => return LeaveToPerson("Unrecognized client error"),
             FailureKind::AccountHeld => {
                 return LeaveToPerson("The provider put this account on hold.");
             }

@@ -8,7 +8,7 @@ pub mod chapters;
 pub mod dispatch;
 pub mod home;
 mod login;
-pub use login::{NATIVE_LOGIN, login_address, login_plan_code};
+pub use login::{NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;
@@ -334,6 +334,42 @@ pub struct PoolSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Facts the wrapper adds to its local reports while a session is at a limit.
+/// A move and an answer are separate observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitProgress {
+    pub seen_at_secs: u64,
+    /// The login that hit this limit, even after a move to another login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<AccountId>,
+    pub kind: Option<LimitKind>,
+    pub model: Option<String>,
+    pub effort: Option<home::Effort>,
+    pub waited: bool,
+    pub person_typed: bool,
+    pub first_answer_at_secs: Option<u64>,
+}
+
+impl LimitProgress {
+    pub const ANSWER_WAIT_SECS: u64 = 10 * 60;
+
+    pub fn identifier(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    Session,
+    Week,
+    Model,
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
 /// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -631,8 +667,8 @@ pub enum TaskOrigin {
     /// Created by `POST /v1/dispatch`; `vapord` opened the terminal for it.
     #[default]
     Dispatch,
-    /// A person ran `vapor <provider>` in their own terminal and the wrapper registered it.
-    /// Such a task lives exactly as long as its session.
+    /// A person ran `vapor <provider>` in a terminal and the wrapper registered it. When it
+    /// ends, its record stays only if its conversation can be opened again.
     Terminal,
 }
 

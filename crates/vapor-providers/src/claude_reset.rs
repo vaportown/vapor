@@ -94,6 +94,13 @@ pub fn needs_reading(journal: &Path, login: &str) -> bool {
     Journal::load(journal).is_ok_and(|journal| journal.pending(login).is_some())
 }
 
+/// When Vapor recorded a claim for this offer without a receipt from Claude.
+pub fn pending_since(journal: &Path, login: &str, ends: Option<u64>) -> Option<u64> {
+    let journal = Journal::load(journal).ok()?;
+    let entry = journal.pending(login)?;
+    same_end(entry.ends, ends).then_some(entry.recorded_at_secs)
+}
+
 /// Why Vapor couldn't look at the offers of a login, or didn't press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
@@ -181,9 +188,9 @@ impl<'a> Visit<'a> {
         let _lock = private_file::lock(&journal.with_extension("json.lock")).map_err(no_note)?;
         let mut tried = Journal::load(journal).map_err(no_note)?;
         if tried.forbids(self.login, offer.ends, self.now, by)
-            || tried
-                .pending(self.login)
-                .is_some_and(|press| verified_at.is_none_or(|at| at <= press || at > self.now))
+            || tried.pending(self.login).is_some_and(|press| {
+                verified_at.is_none_or(|at| at <= press.recorded_at_secs || at > self.now)
+            })
         {
             return Err(Problem::Tried);
         }
@@ -262,8 +269,8 @@ impl<'a> Visit<'a> {
         Ok((tab, page))
     }
 
-    /// The profile that is signed in to this login's organization. Its name proves nothing,
-    /// because a person can sign in to any account in it.
+    /// Members of one organization have separate resets. Check the login's own profile
+    /// first and verify the organization on the account page every time.
     fn profile(&self) -> Result<String, Problem> {
         let profiles = self.browser.list_connected_profiles(self.until);
         let mut profiles = profiles.map_err(|_| Problem::NoBrowser)?;
@@ -274,7 +281,7 @@ impl<'a> Visit<'a> {
             recent.then(|| org.as_deref() == Some(self.org))
         };
         profiles.retain(|name| name.starts_with("claude:") && ours(name) != Some(false));
-        profiles.sort_by_key(|name| (ours(name).is_none(), name != self.login));
+        profiles.sort_by_key(|name| (name != self.login, ours(name).is_none()));
         let mut problem = Problem::SignedOut;
         for profile in profiles {
             let says = |page: &Page| page.is_signed_out() || page.organization().is_some();
@@ -285,6 +292,7 @@ impl<'a> Visit<'a> {
             };
             let page = match tab.and_then(read) {
                 Ok(page) => page,
+                Err(why) if profile == self.login => return Err(why),
                 Err(why) => {
                     problem = why;
                     continue;
@@ -490,13 +498,12 @@ struct Entry {
 }
 
 impl Journal {
-    fn pending(&self, login: &str) -> Option<u64> {
+    fn pending(&self, login: &str) -> Option<&Entry> {
         self.entries
             .iter()
             .rev()
             .find(|entry| entry.account_id == login)
             .filter(|entry| entry.status == "submitted")
-            .map(|entry| entry.recorded_at_secs)
     }
 
     /// By itself Vapor presses once for an offer, and at most once a day for a login. A

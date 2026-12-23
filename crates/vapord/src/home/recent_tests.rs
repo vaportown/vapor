@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
+use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest, SessionState};
 use vapor_proto::{PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
@@ -804,6 +804,46 @@ async fn words_from_elsewhere_name_no_session() {
     assert_eq!(title(&bed, "told").await, "api");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_session_that_a_person_started_can_be_reopened_once_they_asked_for_something() {
+    let bed = Bed::new().await;
+    bed.asks(OTHER, "Explain the upload test");
+    let copied = "01a29d31-8d00-7000-8000-000000000004";
+    let row = json!({"type": "user", "forkedFrom": {"sessionId": TALK},
+                     "message": {"role": "user", "content": "One"}});
+    let file = format!(".claude/projects/-work-api/{copied}.jsonl");
+    bed.append(&file, &row);
+    // Nobody can look into the folder of a login that is gone.
+    let mut gone = started("gone", "claude", THIRD);
+    gone.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("claude:9");
+    for task in [
+        started("used", "claude", OTHER),
+        started("copy", "claude", copied),
+        started("unused", "claude", THIRD),
+        gone,
+    ] {
+        let session_id = task.session_id.clone().unwrap();
+        bed.put(task);
+        bed.state.emit_event(PoolEvent::SessionEnded {
+            session_id,
+            account_id: AccountId("claude:1".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/api".into(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 9,
+        });
+    }
+    assert_eq!(title(&bed, "used").await, "Explain the upload test");
+    let found = sessions::search(&bed.state, "").0;
+    let closed = |session: &&vapor_proto::home::Session| session.state == SessionState::Closed;
+    let closed = found.iter().filter(closed);
+    let mut closed: Vec<_> = closed.map(|session| session.id.as_str()).collect();
+    closed.sort_unstable();
+    assert_eq!(closed, ["copy", "gone", "used"]);
+    assert!(bed.state.get_task("unused").is_none());
+}
+
 #[tokio::test]
 async fn only_the_person_can_look() {
     let bed = Bed::new().await;
@@ -816,14 +856,16 @@ async fn only_the_person_can_look() {
     };
     let look = |token| {
         let sessions = vec!["a".to_owned()];
-        let look = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        let rows = Vec::new();
+        let look = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
         ask(Request::post(ACT), token, Body::from(look))
     };
     let feed = Request::get(format!("{FEED}?format={FORMAT}"));
     let feed = ask(feed, "fixture", Body::empty()).await.unwrap();
     let id = feed.headers()["x-vapor-feed"].to_str().unwrap().to_owned();
     let numbered = async |number: u64, sessions| {
-        let body = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        let rows = Vec::new();
+        let body = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
         let request = Request::post(ACT).header("x-vapor-look", format!("{id}.{number}"));
         let response = ask(request, "fixture", Body::from(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);

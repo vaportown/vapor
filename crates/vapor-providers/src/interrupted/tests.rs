@@ -29,6 +29,70 @@ fn lines(rows: &[Value]) -> String {
 }
 
 #[test]
+fn unfamiliar_failures_only_report_the_clients_redacted_words_until_work_resumes() {
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+
+    let words = format!(
+        "Request\n refused\tpassword=sample-value \u{1b}{}",
+        "界".repeat(150)
+    );
+    let error = worded(
+        api_error(1_000, "invalid_request", Value::Null, json!(400)),
+        &words,
+    );
+    let mut end = failed(1_000, json!("other"));
+    end["payload"]["error"]["message"] = json!(words);
+    let step_error = agy_failed(1, T, &words);
+    for (provider, row, next) in [
+        (Claude, error.clone(), prompt(0)),
+        (Codex, end, started(0)),
+        (
+            Antigravity,
+            step_error,
+            step(2, T + 1, "PLANNER_RESPONSE", "MODEL"),
+        ),
+    ] {
+        let read = |tail: &str| session_failure(provider, tail, Some(SESSION));
+        let tail = lines(std::slice::from_ref(&row));
+        let failure = read(&tail).unwrap();
+        assert_eq!(failure.kind, FailureKind::Unrecognized);
+        assert!(!failure.kind.can_move());
+        assert!(matches!(
+            decide(&failure, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+        assert!(
+            failure
+                .summary
+                .starts_with("Request refused password=[redacted] ")
+        );
+        assert_eq!(failure.summary.chars().count(), 120);
+        assert!(!failure.summary.chars().any(char::is_control));
+        assert_eq!(read(tail.trim_end()), None);
+        assert_eq!(read(&lines(&[row, next])), None);
+    }
+    assert_eq!(
+        session_failure(Claude, &lines(std::slice::from_ref(&error)), Some("other")),
+        None
+    );
+    let mut tool = error;
+    tool["message"]["content"][0]["type"] = json!("tool_result");
+    assert_eq!(
+        session_failure(Claude, &lines(&[tool]), Some(SESSION)),
+        None
+    );
+    let canceled = agy_failed(1, T, "Canceled by user");
+    assert_eq!(
+        session_failure(Antigravity, &lines(&[canceled]), None),
+        None
+    );
+    // A cut before redaction would lose the host and expose the password.
+    let prefix = format!("{} https://", "界".repeat(101));
+    let url = format!("{prefix}a:example-value@example.invalid/");
+    assert_eq!(unrecognized(&url).unwrap(), format!("{prefix}[redacted]"));
+}
+
+#[test]
 fn only_a_fresh_terminal_error_can_corroborate_the_final_screen_on_exit() {
     let record = |message| {
         json!({
@@ -2069,6 +2133,46 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
     assert_eq!(claude_turn_failure(&cut).unwrap().id, reported.id);
 }
 
+/// While a limit stands, the client writes rows of its own: the notice of its wait, results
+/// of background work that it holds in its queue, and the entry of its limit menu. None of
+/// them says that the login has room again.
+#[test]
+fn a_claude_usage_limit_stands_while_only_the_client_writes() {
+    for (what, after) in [
+        (
+            "the notice of the client's own wait",
+            vec![claude(
+                4_900,
+                json!({"type":"system","subtype":"informational","content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
+            )],
+        ),
+        (
+            "a background result held in the queue",
+            vec![
+                turn_note(4_000, "turn_duration"),
+                claude(
+                    3_000,
+                    json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
+                ),
+            ],
+        ),
+        (
+            "the entry of the limit menu",
+            vec![claude(
+                3_000,
+                json!({"type":"system","subtype":"local_command","content":"<command-name>/rate-limit-options</command-name>"}),
+            )],
+        ),
+    ] {
+        let rows = [vec![prompt(20_000), usage_limit()], after].concat();
+        assert_eq!(
+            kind(claude_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{what}"
+        );
+    }
+}
+
 #[test]
 fn claude_failures_within_the_window_are_counted() {
     let failure = |ago_ms| api_error(ago_ms, "overloaded", Value::Null, json!(529));
@@ -3144,4 +3248,33 @@ fn around() -> impl Strategy<Value = u64> {
 /// A time within the eight hours after the fixture failure.
 fn after() -> impl Strategy<Value = u64> {
     (0u64..8 * 3_600_000).prop_map(|ms| NOW_MS + ms)
+}
+
+#[test]
+fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
+    use vapor_proto::ProviderKind::*;
+    let said = |at| {
+        json!({"type":"assistant", "timestamp":stamp(at),
+        "message":{"content":[{"type":"text","text":"ok"}]}})
+    };
+    let mut failure = said(NOW_MS);
+    failure["isApiErrorMessage"] = json!(true);
+    let mut helper = said(NOW_MS);
+    helper["isSidechain"] = json!(true);
+    let before = lines(&[said(NOW_MS - 1), failure, helper]);
+    assert_eq!(first_answer_ms(Claude, &before, NOW_MS), None);
+    let after = before + &lines(&[said(NOW_MS + 1), said(NOW_MS + 2)]);
+    assert_eq!(first_answer_ms(Claude, &after, NOW_MS), Some(NOW_MS + 1));
+    let prompt = codex(0, json!({"type":"user_message","message":"go"}));
+    let answer = codex(0, json!({"type":"agent_message","message":"ok"}));
+    assert_eq!(first_answer_ms(Codex, &lines(&[prompt]), NOW_MS), None);
+    assert_eq!(
+        first_answer_ms(Codex, &lines(&[answer]), NOW_MS),
+        Some(NOW_MS)
+    );
+    let response = json!({"created_at":stamp(NOW_MS), "source":"MODEL", "type":"PLANNER_RESPONSE","status":"DONE","content":"ok"});
+    assert_eq!(
+        first_answer_ms(Antigravity, &lines(&[response]), NOW_MS),
+        Some(NOW_MS)
+    );
 }

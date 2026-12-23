@@ -9,6 +9,8 @@ use std::path::Path;
 use vapor_store::VaporStore;
 
 use crate::home::needs::lost::{BEGAN, RETRY};
+use crate::home::sessions::state_of;
+use vapor_proto::home::SessionState;
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, AttentionKind, HostId, LOST_FACET,
     ModelTier, NATIVE_SESSION_FACET, PoolEvent, ProviderKind, SessionActivity, SessionId,
@@ -29,6 +31,28 @@ pub struct TaskStore {
 /// Opening the pane again does not mean that the person has seen it.
 const CUT_OFF: &str = "vapor.cut_off";
 const EXIT_CODE: &str = "vapor.exit_code";
+const STATE_SINCE: &str = "vapor.state_since_secs";
+
+/// The two times agree at a state change and on records from earlier releases.
+pub(crate) fn state_since(task: &TaskRecord) -> u64 {
+    task.facets
+        .get(STATE_SINCE)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(task.updated_at_secs)
+}
+
+/// A fresh lease must advance the record's time for automatic summaries. Save
+/// the start of the state the first time an update would overwrite it.
+fn record_update(task: &mut TaskRecord, before: SessionState, at: u64) {
+    if before == SessionState::Closed || before != state_of(task) {
+        task.facets.remove(STATE_SINCE);
+    } else if at != task.updated_at_secs {
+        task.facets
+            .entry(STATE_SINCE.into())
+            .or_insert_with(|| task.updated_at_secs.into());
+    }
+    task.updated_at_secs = at;
+}
 
 /// Older records kept the exit code only in the headline.
 pub(crate) fn exit_code(task: &TaskRecord) -> Option<i32> {
@@ -40,6 +64,12 @@ pub(crate) fn exit_code(task: &TaskRecord) -> Option<i32> {
             .parse()
             .ok(),
     }
+}
+
+/// A session that a person started has no request to put back in the prompt. Without its
+/// conversation there is nothing to reopen, so its row goes when it ends.
+pub(crate) fn leaves_nothing(task: &TaskRecord) -> bool {
+    task.origin == TaskOrigin::Terminal && !task.facets.contains_key(NATIVE_SESSION_FACET)
 }
 
 pub(crate) fn cut_off(task: &TaskRecord) -> bool {
@@ -54,6 +84,9 @@ pub(crate) fn cut_off(task: &TaskRecord) -> bool {
 /// Keep this separate from the loss record. Recovery can act on "working", but
 /// neither an open request nor a mark on the list authorizes another turn.
 pub(crate) fn back_in_rex(task: &mut TaskRecord) {
+    if task.state == TaskState::Launching || state_of(task) == SessionState::Closed {
+        task.facets.remove(STATE_SINCE);
+    }
     task.facets.remove(EXIT_CODE);
     if task.facets.contains_key(LOST_FACET) && cut_off(task) {
         task.facets.insert(CUT_OFF.into(), true.into());
@@ -343,6 +376,7 @@ impl TaskStore {
         }
 
         // Repeating a registration for the current login preserves newer activity.
+        let before = state_of(task);
         let previous = registration(task);
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
@@ -389,7 +423,7 @@ impl TaskStore {
             task.headline = format!("Running on {}", req.account_id.0);
         }
         if registration(task) != previous {
-            task.updated_at_secs = now_secs;
+            record_update(task, before, now_secs);
         }
         self.dirty.insert(task.id.clone());
         Some(task.clone())
@@ -454,6 +488,7 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
+            let before = state_of(task);
             let previous = registration(task);
             task.title = title;
             task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
@@ -472,7 +507,7 @@ impl TaskStore {
                 task.rex_block = Some(block);
             }
             if registration(task) != previous {
-                task.updated_at_secs = now_secs;
+                record_update(task, before, now_secs);
             }
             self.dirty.insert(task.id.clone());
             return task.clone();
@@ -514,7 +549,7 @@ impl TaskStore {
     }
 
     /// Marks a session failed when its wrapper vanished without reporting an exit.
-    /// A terminal session is forgotten unless it ran in Rex and can be resumed.
+    /// One that [`leaves_nothing`] is forgotten.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
         self.lost_with_recovery(session_id, now_secs, None)
     }
@@ -546,6 +581,7 @@ impl TaskStore {
             task.facets.remove(crate::home::actions::ENDED);
         }
         task.state = TaskState::Failed;
+        task.facets.remove(STATE_SINCE);
         task.attention = None;
         let mut lost = serde_json::json!({
             "at": now_secs, "working": working, "rex_recovery": saved.is_some(),
@@ -570,15 +606,7 @@ impl TaskStore {
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
         let task = task.clone();
-        // A terminal session outside Rex also ends this way when its tab is closed, so
-        // only one Rex hosted (whose closed pane says so instead) is kept to be resumed.
-        let hosted = task
-            .rex_block
-            .as_deref()
-            .is_some_and(|b| !b.trim().is_empty());
-        // Vapor's screen opens it again when it knows the conversation.
-        let known = task.facets.contains_key(NATIVE_SESSION_FACET);
-        if task.origin == TaskOrigin::Terminal && !(hosted && known) {
+        if leaves_nothing(&task) {
             self.tasks.remove(&id);
         }
         Some(task)
@@ -593,6 +621,7 @@ impl TaskStore {
             return None;
         }
         task.state = TaskState::Exited;
+        task.facets.remove(STATE_SINCE);
         task.attention = None;
         task.headline = headline.to_string();
         task.updated_at_secs = now_secs;
@@ -627,6 +656,7 @@ impl TaskStore {
             TaskState::Failed
         };
         task.attention = None;
+        task.facets.remove(STATE_SINCE);
         task.facets.insert(EXIT_CODE.into(), exit_code.into());
         task.headline = vapor_proto::dispatch::exit_message(exit_code).into();
         task.updated_at_secs = now_secs;
@@ -651,10 +681,11 @@ impl TaskStore {
                 }) {
                     return None;
                 }
+                let before = state_of(task);
                 task.account_id = Some(lease.account_id.clone());
                 task.provider = lease.provider;
                 task.tier = Some(lease.tier);
-                task.updated_at_secs = lease.acquired_at_secs.max(now_secs);
+                record_update(task, before, lease.acquired_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
@@ -669,13 +700,14 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                let before = state_of(task);
                 task.account_id = Some(account_id.clone());
                 task.provider = *provider;
                 task.facets.remove(EXIT_CODE);
                 task.state = TaskState::Working;
                 task.attention = None;
                 task.headline = format!("Running on {}", account_id.0);
-                task.updated_at_secs = (*started_at_secs).max(now_secs);
+                record_update(task, before, (*started_at_secs).max(now_secs));
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
@@ -691,8 +723,9 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                let before = state_of(task);
                 task.headline = format!("Switching harness: {reason}");
-                task.updated_at_secs = now_secs;
+                record_update(task, before, now_secs);
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
@@ -739,10 +772,11 @@ impl TaskStore {
                 {
                     return None;
                 }
+                let before = state_of(task);
                 task.state = state;
                 task.attention = attention;
                 task.headline = headline;
-                task.updated_at_secs = now_secs;
+                record_update(task, before, now_secs);
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
@@ -751,9 +785,10 @@ impl TaskStore {
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
+                let before = state_of(task);
                 continued_on(task, &receipt.to_account);
                 task.provider = receipt.to_provider;
-                task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
+                record_update(task, before, receipt.committed_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
@@ -1081,6 +1116,7 @@ mod tests {
         // An omitted pane keeps the last known location.
         req.rex_block = None;
         assert_eq!(register(&req, 105), 104);
+        assert_eq!(state_since(&store.get("session-sess-1").unwrap()), 100);
     }
 
     #[test]
@@ -1112,6 +1148,17 @@ mod tests {
         let after = store.apply_pool_event(&late, 114).unwrap();
         assert_eq!(after.attention, current.attention);
         assert_eq!(after.state, TaskState::Waiting);
+        assert_eq!(state_since(&after), 113);
+        assert_eq!(after.updated_at_secs, 114);
+
+        // Both are Waiting in the record, but the screen now shows a usage wait.
+        let limit = status(
+            SessionActivity::NeedsYou,
+            Some((AttentionKind::Limit, "No room")),
+            None,
+        );
+        let waiting = store.apply_pool_event(&limit, 115).unwrap();
+        assert_eq!(state_since(&waiting), 115);
     }
 
     #[test]
@@ -1219,10 +1266,7 @@ mod tests {
             .session_lost(&SessionId("sess-1".into()), 200)
             .expect("lost");
         assert_eq!(lost.origin, TaskOrigin::Terminal);
-        assert!(
-            store.list().is_empty(),
-            "terminal sessions leave no history"
-        );
+        assert!(store.list().is_empty(), "nobody knows its conversation");
         assert!(
             store
                 .session_lost(&SessionId("sess-1".into()), 201)
@@ -1374,14 +1418,14 @@ mod tests {
         let back = store.adopt(&adopt, Some(this_host()), None, 300);
         assert_eq!(back.resumable_conversation(), None);
 
-        // Outside Rex the same end means its tab was closed: it is forgotten.
+        // Its terminal can be another one than Rex. Vapor reopens it in Rex.
         let mut store = TaskStore::new();
         let mut adopt = adopt_request("sess-3", "claude:a");
         adopt.native_session_id = Some(conversation.into());
         adopt.rex_block = None;
         store.adopt(&adopt, Some(this_host()), None, 100);
         store.session_lost(&SessionId("sess-3".into()), 200);
-        assert!(store.list().is_empty());
+        assert_eq!(store.list().len(), 1);
     }
 
     fn attached_store() -> TaskStore {

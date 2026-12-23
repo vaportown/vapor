@@ -59,7 +59,7 @@ def all_sizes(home):
                 wrong.append(f"{name} {at} has no {[w for w in words if w not in me.text()]}")
             me.picture(name)
             me.key("esc", *more)
-            if not comes(lambda: still(me, size[0]) == rest, 3):
+            if not comes(lambda: still(me, size[0]) == rest, 15):  # A busy Mac needed 8 s to take in the long prompt.
                 wrong.append(f"{name} {at} doesn't go back with Esc")
                 me.picture(f"{name}-after")
                 me.key("esc", "ctrl+u")
