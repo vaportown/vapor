@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 const CONTROL: &str = include_str!("control.lua");
 /// It needs no Remote Control, because here Rex's app itself asks to switch groups.
 const KEY: &str = include_str!("key.lua");
-/// Rex has the key when its settings name the file that the daemon keeps for it.
+/// The settings have these lines when they name the file that the daemon keeps for the key.
 const MARK: &str = "/vapor/rex-screen";
 /// Rex's own way back works in every group, and nobody has to set it up.
 const BACK: &str =
@@ -40,9 +40,16 @@ pub(crate) fn print_key() -> Result<(), String> {
 }
 
 pub(crate) fn has_key() -> bool {
-    let file = find_rex_binary().and_then(|rex| settings(&rex).ok());
-    let text = file.and_then(|file| fs::read(file).ok());
-    text.is_some_and(|text| String::from_utf8_lossy(&text).contains(MARK))
+    find_rex_binary().is_some_and(|rex| took_key(&rex) == Ok(true))
+}
+
+/// Only the running Rex knows this. It can read another file than the one that a pane names, and
+/// it can refuse the lines.
+fn took_key(rex: &Path) -> Result<bool, String> {
+    let keys = ask(rex, &["keymap", "--json"])?;
+    let keys: Value = serde_json::from_str(&keys).unwrap_or_default();
+    let mut keys = keys["bindings"].as_array().into_iter().flatten();
+    Ok(keys.any(|key| key["action"] == "vapor"))
 }
 
 /// Adds the key to Rex's settings. The person said yes to that.
@@ -51,7 +58,15 @@ pub(crate) fn add_key() -> Result<(), String> {
     let file = settings(&rex)?;
     append(&file, &key(&program()?), || {
         ask(&rex, &["config", "check"])?;
-        ask(&rex, &["config", "reload"]).map(drop)
+        ask(&rex, &["config", "reload"])?;
+        if took_key(&rex)? {
+            return Ok(());
+        }
+        Err(format!(
+            "Rex didn't take the key from {}. It may read another settings file. Run \
+             `vapor rex key` for the lines to add there.",
+            file.display()
+        ))
     })
 }
 

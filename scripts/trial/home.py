@@ -133,6 +133,8 @@ class Home:
             (self.out / "last-records.txt").write_text("\n\n".join(f"{record}\n{facets}" for record, facets in rows))
             asked = (self.ask(f"/v1/tasks/{json.loads(record)['id']}/approvals") for record, _ in rows)
             (self.out / "last-requests.txt").write_text("\n".join(asked))
+            logins = json.loads(self.ask("/v1/snapshot"))["accounts"]
+            (self.out / "last-logins.txt").write_text(json.dumps(logins, indent=1))
             files = (str(f.relative_to(self.root)) for f in self.root.rglob("*") if f.is_file() and "/work/" not in str(f))
             (self.out / "last-files.txt").write_text("\n".join(sorted(files)))
         except Exception as e:
