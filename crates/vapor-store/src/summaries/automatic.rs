@@ -77,7 +77,63 @@ pub struct Work {
     pub policy: Policy,
     attempts: u64,
     seq: u64,
+    expires_at: u64,
 }
+
+/// The queue points to the event that woke it. Use that clock even after a crash
+/// or an upgrade. A title change republishes the task with its old update time.
+fn expires_at(db: &SqliteConn, host: &str, task: &str, seq: u64) -> Result<u64, String> {
+    const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
+    let subject = format!("session/{task}");
+    let activity = db.query_cached(
+        "SELECT seq, min(time,received)/1000, received/1000 FROM events
+         WHERE subject=?1 AND host=?2 AND seq<=?3 AND trust='internal'
+         AND (type='session.activity.changed' OR (type='session.updated'
+              AND coalesce(json_extract(data,'$.state'),'') NOT IN ('exited','failed')))
+         ORDER BY seq DESC LIMIT 1",
+        &[subject.as_str().into(), host.into(), seq.into()],
+    )?;
+    let last = activity.first();
+    let limit = last.map_or(u64::MAX, |row| row.get_u64(1) + DAY);
+    let after = last.map_or(0, |row| row.get_u64(0));
+    if after < seq {
+        // The wrapper and the daemon can both report the same close. Only
+        // the first one starts the hour, and it can't extend the day.
+        let closed = db.query_cached(
+            "SELECT min(time,received)/1000 FROM events
+             WHERE subject=?1 AND host=?2 AND seq>?3 AND seq<=?4 AND trust='internal'
+             AND type IN ('session.ended','session.updated') ORDER BY seq LIMIT 1",
+            &[
+                subject.as_str().into(),
+                host.into(),
+                after.into(),
+                seq.into(),
+            ],
+        )?;
+        return Ok(closed
+            .first()
+            .map_or(0, |row| limit.min(row.get_u64(0) + HOUR)));
+    }
+    // Rex can close a pane before its wrapper exits. The close changes a
+    // facet without changing the time of the last turn.
+    let closed = db.query_cached(
+        r#"SELECT updated_at_secs, json_extract(record_json,'$.state') FROM core_tasks
+           WHERE id=?1 AND (json_extract(record_json,'$.state') IN ('exited','failed')
+                         OR json_extract(facets_json,'$."vapor.ended"') IS NOT NULL)"#,
+        &[task.into()],
+    )?;
+    let Some(row) = closed.first() else {
+        return Ok(limit);
+    };
+    let at = if matches!(row.text(1), "exited" | "failed") {
+        row.get_u64(0)
+    } else {
+        last.map_or(0, |event| event.get_u64(2))
+    };
+    Ok(limit.min(at + HOUR))
+}
+
 /// Only a missing source consumes an index retry. A new turn deserves
 /// a full retry window, even after recovering a long backlog.
 pub enum Progress {
@@ -430,29 +486,41 @@ impl VaporStore {
             if let Some(last) = rows.last() {
                 db.execute_cached("UPDATE automatic_summaries SET cursor=?2 WHERE host=?1", &[host.into(), last.get_u64(0).into()])?;
             }
-            if !p.covers_turn() {
-                return Ok(None);
+            // Bound cleanup after a long absence, just like event ingestion.
+            for _ in 0..512 {
+                let rows = db.query_cached(
+                    "SELECT task,seq,attempts FROM automatic_summary_queue
+                     WHERE host=?1 AND due<=?2 AND task<>?3 ORDER BY due,seq LIMIT 1",
+                    &[host.into(), now.into(), active.into()],
+                )?;
+                let Some(row) = rows.first() else { return Ok(None) };
+                let record = row.text(0);
+                let seq = row.get_u64(1);
+                let expires_at = expires_at(db, host, record, seq)?;
+                if now >= expires_at {
+                    db.execute_cached(
+                        "DELETE FROM automatic_summary_queue WHERE host=?1 AND task=?2",
+                        &[host.into(), record.into()],
+                    )?;
+                    continue;
+                }
+                if !p.covers_turn() {
+                    return Ok(None);
+                }
+                db.execute_cached(
+                    "UPDATE automatic_summary_queue SET due=?3,attempts=attempts+1 WHERE host=?1 AND task=?2",
+                    &[host.into(), record.into(), now.saturating_add(180).min(expires_at).into()],
+                )?;
+                return Ok(Some(Work {
+                    host: host.into(),
+                    record: record.to_owned(),
+                    policy: p,
+                    seq,
+                    attempts: row.get_u64(2),
+                    expires_at,
+                }));
             }
-            let rows = db.query_cached("SELECT task,seq,attempts FROM automatic_summary_queue WHERE host=?1 AND due<=?2 AND task<>?3 ORDER BY due,seq LIMIT 1", &[host.into(), now.into(), active.into()])?;
-            let Some(row) = rows.first() else {
-                return Ok(None);
-            };
-            let record = row.get_string(0);
-            db.execute_cached(
-                "UPDATE automatic_summary_queue SET due=?3,attempts=attempts+1 WHERE host=?1 AND task=?2",
-                &[
-                    host.into(),
-                    record.as_str().into(),
-                    now.saturating_add(180).into(),
-                ],
-            )?;
-            Ok(Some(Work {
-                host: host.into(),
-                record,
-                policy: p,
-                seq: row.get_u64(1),
-                attempts: row.get_u64(2),
-            }))
+            Ok(None)
         })
     }
     pub fn finish_summary(&self, w: &Work, progress: Progress, now: u64) -> Result<(), String> {
@@ -473,14 +541,14 @@ impl VaporStore {
             w.record.as_str().into(),
             w.seq.into(),
         ];
-        if let Some((at, attempts)) = retry {
+        if let Some((at, attempts)) = retry.filter(|_| now < w.expires_at) {
             inner.conn.execute_cached(
                 "UPDATE automatic_summary_queue SET due=?4,attempts=?5 WHERE host=?1 AND task=?2 AND seq=?3",
                 &[
                     w.host.as_str().into(),
                     w.record.as_str().into(),
                     w.seq.into(),
-                    at.into(),
+                    at.min(w.expires_at).into(),
                     attempts.into(),
                 ],
             )?;
@@ -527,7 +595,8 @@ impl VaporStore {
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.conn.with_tx(|db| {
-            if !approval.current(db, inner.clock.device_hex16(), now)?
+            if now >= approval.job.expires_at
+                || !approval.current(db, inner.clock.device_hex16(), now)?
                 || grant.session_id != approval.session
                 || grant.max_microfuel != approval.job.policy.per_turn_microfuel
                 || grant.vendors != approval.job.policy.vendors()
@@ -577,7 +646,8 @@ impl VaporStore {
         let host = &*approval.job.host;
         let key = digest::identity(host, grant, lineage.0, lineage.1)?;
         inner.conn.with_tx(|db| {
-            if !approval.current(db, inner.clock.device_hex16(), at)?
+            if at >= approval.job.expires_at
+                || !approval.current(db, inner.clock.device_hex16(), at)?
                 || !approval.job.policy.permits_model(model)
                 || approval.job.policy.choice.effort != effort
                 || grant.session_id != approval.session
@@ -654,6 +724,116 @@ impl VaporStore {
             db.execute_cached("INSERT INTO mission_budget_entries(owner,budget_id,effect,movement,amount,at) VALUES('automatic-summaries','turn.summarize',?1,'charge',?2,?3)", &[key.into(), cost.microfuel.into(), at.into()])?;
             Ok(true)
         })
+    }
+}
+
+#[cfg(test)]
+fn session_event(store: &VaporStore, host: &str, kind: &str, state: &str, at: u64) {
+    store
+        .inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute_cached(
+            "INSERT INTO events(source,type,class,time,received,host,subject,trust,data)
+         VALUES('test',?1,'state',?2,?2,?4,'session/task','internal',json_object('state',?3))",
+            &[kind.into(), (at * 1000).into(), state.into(), host.into()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_capacity_wait_ends_after_a_day_even_across_restart() {
+    let dir = crate::TestDir::new("summary-wait");
+    let open = || VaporStore::open(&dir.join("vapor.db"), "fixture").unwrap();
+    let db = open();
+    db.set_auto_summary("fixture", "all", 20, 2, 1).unwrap();
+    session_event(&db, "fixture", "session.updated", "idle", 100);
+    let end = 100 + 86_400;
+    let job = db.next_summary("fixture", 100).unwrap().unwrap();
+    db.finish_summary(&job, Progress::Capacity, 100).unwrap();
+    // A crash leaves the last attempt leased. Its timeout cannot extend the wait.
+    let last = db.next_summary("fixture", end - 1).unwrap().unwrap();
+    drop(db);
+    let db = open();
+    assert!(db.next_summary("fixture", end).unwrap().is_none());
+    db.finish_summary(&last, Progress::Capacity, end).unwrap();
+    assert!(db.next_summary("fixture", end + 600).unwrap().is_none());
+    // Republish the old state, as a title change would.
+    session_event(&db, "fixture", "session.updated", "idle", 100);
+    db.inner
+        .lock()
+        .unwrap()
+        .conn
+        .execute_cached(
+            "UPDATE events SET received=?1 WHERE seq=(SELECT max(seq) FROM events)",
+            &[((end + 601) * 1000).into()],
+        )
+        .unwrap();
+    assert!(db.next_summary("fixture", end + 601).unwrap().is_none());
+    session_event(
+        &db,
+        "fixture",
+        "session.activity.changed",
+        "working",
+        end + 602,
+    );
+    assert!(db.next_summary("fixture", end + 602).unwrap().is_some());
+}
+
+#[test]
+fn a_close_near_the_end_of_the_day_does_not_buy_another_hour() {
+    let db = VaporStore::open_in_memory("fixture").unwrap();
+    db.set_auto_summary("fixture", "all", 20, 2, 1).unwrap();
+    session_event(&db, "fixture", "session.updated", "idle", 100);
+    session_event(&db, "fixture", "session.ended", "", 86_400);
+    let job = db.next_summary("fixture", 86_440).unwrap().unwrap();
+    db.finish_summary(&job, Progress::Capacity, 86_440).unwrap();
+    assert!(db.next_summary("fixture", 86_500).unwrap().is_none());
+}
+
+#[test]
+fn a_closed_rex_pane_expires_even_without_a_wrapper_exit() {
+    let db = VaporStore::open_in_memory("fixture").unwrap();
+    db.set_auto_summary("fixture", "all", 20, 2, 1).unwrap();
+    let mut task = crate::tests::sample_task("task", "review", 100);
+    task.facets.insert("vapor.ended".into(), "closed".into());
+    db.upsert_task(&task).unwrap();
+    session_event(&db, "fixture", "session.updated", "working", 100);
+    let job = db.next_summary("fixture", 3_640).unwrap().unwrap();
+    db.finish_summary(&job, Progress::Capacity, 3_640).unwrap();
+    assert!(db.next_summary("fixture", 3_700).unwrap().is_none());
+}
+
+#[test]
+fn a_close_shortens_a_capacity_wait_and_only_activity_can_restart_it() {
+    for (kind, state) in [
+        ("session.ended", ""),
+        ("session.updated", "exited"),
+        ("session.updated", "failed"),
+    ] {
+        let db = VaporStore::open_in_memory("fixture").unwrap();
+        db.set_auto_summary("fixture", "all", 20, 2, 1).unwrap();
+        let next = |now| db.next_summary("fixture", now).unwrap();
+        session_event(&db, "fixture", "session.updated", "working", 10);
+        let first = next(10).unwrap();
+        db.finish_summary(&first, Progress::Capacity, 10).unwrap();
+        session_event(&db, "fixture", kind, state, 100);
+        let closing = next(100).unwrap();
+        db.finish_summary(&closing, Progress::Capacity, 100)
+            .unwrap();
+        let last = next(3_640).unwrap();
+        db.finish_summary(&last, Progress::Capacity, 3_640).unwrap();
+        assert!(next(3_700).is_none());
+        session_event(&db, "fixture", "session.updated", "exited", 4_000);
+        assert!(next(4_000).is_none());
+        assert!(next(2_000_000).is_none());
+        session_event(&db, "fixture", "session.updated", "working", 2_000_001);
+        let reopened = next(2_000_001).unwrap();
+        db.finish_summary(&last, Progress::Done, 2_000_002).unwrap();
+        db.finish_summary(&reopened, Progress::Capacity, 2_000_002)
+            .unwrap();
+        assert!(next(2_000_062).is_some());
     }
 }
 
@@ -931,6 +1111,7 @@ fn model_selection_is_fenced_across_restarts_and_a_change_in_the_same_second() {
         policy: after,
         attempts: 0,
         seq: 1,
+        expires_at: u64::MAX,
     };
     db.note_summary(&job, SummaryResult::Published, 12).unwrap();
     db.note_summary(&job, SummaryResult::Model, 13).unwrap();
@@ -971,6 +1152,7 @@ fn upgrading_a_legacy_grant_does_not_reset_its_eligibility() {
         policy: old,
         attempts: 0,
         seq: 1,
+        expires_at: u64::MAX,
     };
     db.note_summary(&job, SummaryResult::Published, 10).unwrap();
     let updated = db.auto_summary_status("fixture", 11).unwrap();
@@ -1001,6 +1183,7 @@ fn a_session_that_left_the_history_gets_no_reservation() {
             policy,
             attempts: 0,
             seq: 1,
+            expires_at: u64::MAX,
         },
         binding: db.task_chapter_binding(host, &task.id).unwrap().unwrap(),
         session: grant.session_id.clone(),

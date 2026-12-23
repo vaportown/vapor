@@ -107,7 +107,7 @@ pub(super) fn write(db: &SqliteConn, host: &str, destinations: &[Fallback]) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Approval, Settings, SummaryResult, Work, digest};
+    use super::super::{Approval, Settings, SummaryResult, digest, session_event};
     use super::*;
     use crate::VaporStore;
     use serde_json::json;
@@ -255,18 +255,33 @@ mod tests {
             "source_revision":"a".repeat(64), "context":"session_chapter_summaries",
             "retain":"local_summaries", "vendors":policy.vendors(), "max_microfuel":2_000_000
         })).unwrap();
+        session_event(&db, host, "session.updated", "working", 12);
         let approval = Approval {
-            job: Work {
-                host: host.into(),
-                record: task.id.clone(),
-                policy,
-                attempts: 0,
-                seq: 1,
-            },
+            job: db.next_summary(host, 12).unwrap().unwrap(),
             binding: db.task_chapter_binding(host, &task.id).unwrap().unwrap(),
             session: grant.session_id.clone(),
         };
         (db, approval, grant)
+    }
+
+    #[test]
+    fn a_helper_ready_at_expiry_cannot_reserve_fuel() {
+        let host = "fixture";
+        let (db, mut approval, grant) = pending_turn(host);
+        session_event(&db, host, "session.ended", "", 100);
+        approval.job = db.next_summary(host, 3_699).unwrap().unwrap();
+        let result = db
+            .reserve_summary(
+                (&approval, &grant),
+                (1, 0),
+                ("claude-sonnet-4-6", "low"),
+                db.summary_capacity(host, 3_699).unwrap(),
+                3_700,
+                |_, _| Ok(Some(())),
+            )
+            .unwrap();
+        assert!(matches!(result, digest::Reserved::Refused("withdrawn")));
+        assert!(!db.attempted_summary(host, &grant, 1, 0).unwrap());
     }
 
     // Removing the local model changes no subscription vendor. A copy
