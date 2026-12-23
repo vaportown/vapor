@@ -7,14 +7,14 @@
 //! the client. Afterwards Vapor asks the client who is signed in.
 
 use crate::client::VaporClient;
-use crate::onboarding::logins::{self, Account, Place, Reading, name};
+use crate::onboarding::logins::{self, Account, Place, Reading, hold, name, needed_sign_in};
+use crate::shared::terminal_safe;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
-use vapor_core::ranking::timed_hold;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, ProviderKind,
 };
@@ -185,7 +185,10 @@ impl SignIn {
             return Ok(());
         };
         if !is_about_the_sign_in(reason) {
-            println!("Vapor doesn't use this login, because it is on hold: {reason}");
+            println!(
+                "Vapor doesn't use this login, because it is on hold: {}",
+                terminal_safe(reason)
+            );
             let question = "Press Enter to end the hold, or type n to keep it.";
             let answer = self.person.answer(question).await;
             if answer.is_none_or(|answer| answer.to_ascii_lowercase().starts_with('n')) {
@@ -627,30 +630,6 @@ impl SignIn {
             let _ = in_this_terminal(command).await;
         }
         let _ = std::fs::remove_dir_all(folder);
-    }
-}
-
-/// Whether Vapor set this login aside until somebody signs in again.
-fn needed_sign_in(readiness: &AccountReadiness) -> bool {
-    match readiness {
-        AccountReadiness::SignedOut => true,
-        AccountReadiness::Limited {
-            resets_at_secs: None,
-            reason,
-        } => reason == claude_auth::UNVERIFIED || reason == "Local login unavailable",
-        _ => false,
-    }
-}
-
-/// Why somebody set this login aside with `vapor harness hold`.
-fn hold(readiness: &AccountReadiness) -> Option<&str> {
-    match readiness {
-        AccountReadiness::Held { reason } => Some(reason),
-        AccountReadiness::Limited { reason, .. } if timed_hold(readiness) => {
-            let why = reason.split_once(": ").map(|(_, why)| why);
-            Some(why.unwrap_or(reason))
-        }
-        _ => None,
     }
 }
 

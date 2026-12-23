@@ -357,6 +357,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
     let panes = state.spawn_pane_sync();
     let browser = state.start_browser_needs();
+    crate::awake::start(&state);
     let probe_interval_secs = cfg
         .probe_interval_secs
         .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);

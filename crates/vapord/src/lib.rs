@@ -10,6 +10,7 @@ mod agy_login;
 mod approvals;
 mod attention;
 mod auto_claim;
+mod awake;
 mod blocking;
 mod claude_login;
 mod connections;
