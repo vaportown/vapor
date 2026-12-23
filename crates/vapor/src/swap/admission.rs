@@ -14,10 +14,47 @@ const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
 pub(super) enum AdmissionResult {
     Admitted,
     SwitchingOff,
-    ModelChange,
+    /// Nobody sees this terminal, and the answer is the person's.
+    Asks(StartQuestion),
     Limited(String),
     TimedOut,
     Exited,
+}
+
+/// What a client asks before its first prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StartQuestion {
+    /// Codex asks it again for every folder with a new or changed hook.
+    Hooks,
+    Folder,
+    Model,
+    Other,
+}
+
+impl StartQuestion {
+    /// Follows the name of the login that asks.
+    pub(super) fn words(self) -> &'static str {
+        match self {
+            Self::Hooks => "asks whether to trust its hooks",
+            Self::Folder => "asks whether to trust this folder",
+            Self::Model => "asks to change its model",
+            Self::Other => "asks a question at its start",
+        }
+    }
+
+    fn read(rep: &LivePty, view: &ScreenView) -> Option<Self> {
+        if rep
+            .reported
+            .as_ref()
+            .is_some_and(|r| r.asks("startup/hooks"))
+        {
+            Some(Self::Hooks)
+        } else if view.model_change || is_codex_warning(view.classification) {
+            Some(Self::Model)
+        } else {
+            view.person_question().then_some(Self::Other)
+        }
+    }
 }
 
 /// Waits for a replacement client to reach an empty prompt. It is not attached to the host
@@ -55,7 +92,12 @@ pub(super) fn wait_for_replacement_admission(
         }
         last = now;
         if now >= deadline {
-            return AdmissionResult::TimedOut;
+            let recognized = view.folder_question.is_some() || view.account_copy.is_some();
+            return if !recognized && rep.native_activity() == SessionActivity::NeedsYou {
+                AdmissionResult::Asks(StartQuestion::Other)
+            } else {
+                AdmissionResult::TimedOut
+            };
         }
         let remaining = deadline.saturating_duration_since(now).min(POLL_INTERVAL);
 
@@ -129,16 +171,15 @@ pub(super) fn wait_for_replacement_admission(
             || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
         {
             rep.choice_audit.waiting();
-            return AdmissionResult::TimedOut;
+            return if view.folder_question.is_some() {
+                AdmissionResult::Asks(StartQuestion::Folder)
+            } else {
+                AdmissionResult::TimedOut
+            };
         }
-        // This client has no attached terminal for the person to decide in.
-        // Decline the handoff without approving a switch or charging a limit.
-        if view.person_question() && rep.output_current() {
-            return AdmissionResult::TimedOut;
-        }
-        if view.model_change || is_codex_warning(view.classification) {
+        if let Some(question) = StartQuestion::read(rep, &view) {
             if rep.output_current() {
-                return AdmissionResult::ModelChange;
+                return AdmissionResult::Asks(question);
             }
             continue;
         }
@@ -242,7 +283,7 @@ impl StartupRetry {
                 .any(|(_, miss)| *miss == SwitchMiss::StartupFailed)
             || misses
                 .iter()
-                .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::ModelChange))
+                .any(|(_, miss)| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
         {
             return false;
         }

@@ -111,7 +111,10 @@ impl State {
     /// Takes in what the file has gained. `None` if that is more than `most` bytes.
     fn look(&mut self, path: &Path, most: u64) -> io::Result<Option<String>> {
         let now = TranscriptRevision::read(path)?;
-        if let Some(failed) = self.failed
+        // An unfinished row stays one until the file grows. Any other error can pass, so it
+        // is reported once and the next look reads again.
+        let failed = (self.failed).take_if(|kind| *kind != ErrorKind::UnexpectedEof);
+        if let Some(failed) = failed.or(self.failed)
             && self.seen.as_ref() == Some(&now)
         {
             return Err(failed.into());
@@ -236,6 +239,20 @@ mod tests {
         let kept = claude(&path, true).unwrap();
         assert_eq!(kept, compact(&text).unwrap());
         assert!(kept.len() < 1024);
+    }
+
+    #[test]
+    fn a_read_that_failed_once_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let text = [request("Build it."), answer("Built.")].concat();
+        fs::write(&path, &text).unwrap();
+        claude(&path, false).unwrap();
+        // As after a read on the thread that found no free file handle.
+        followed(&path).state.lock().unwrap().failed = Some(ErrorKind::Other);
+        assert_eq!(claude(&path, false).unwrap_err().kind(), ErrorKind::Other);
+        // The client waits at its limit, so the file stays as it is.
+        assert_eq!(claude(&path, false).unwrap(), compact(&text).unwrap());
     }
 
     #[test]
