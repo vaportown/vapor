@@ -44,7 +44,9 @@ The heading of the list counts the archived missions. Select that number to see 
 
 The manager runs in `vapord`. It uses Opus on Claude Code or Astra on Codex at your chosen effort. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
-Workers use your chosen model or a stronger one. They inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
+Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
+
+If no login has room at that strength, Vapor can use a weaker model or a lower effort from your allowed choices. The mission list shows why while the worker runs, and you get one message in the mission chat. If all the choices are full, the worker waits.
 
 The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
 
