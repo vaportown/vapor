@@ -6,17 +6,17 @@
 //! Which sessions there are, in which groups and order, is decided as in the list. The loop
 //! moves the highlight, because only it knows which tiles stand beside each other.
 
-use super::{GONE, Item, OUTSIDE, Section, Sessions, Show, open};
+use super::{GONE, Item, NONE, OUTSIDE, Section, Sessions, Show, open, rows};
 use crate::find::Marked;
 use crate::tiles;
-use crate::view::{Code, Cx, Did, Group, Key, Line, Piece, Tap, Tiles, Tone};
+use crate::view::{Code, Cx, Did, Group, Key, Line, Part, Piece, Tap, Tiles, Tone};
 use std::cmp::Reverse;
-use vapor_core::find::{At, CLOSED, Text};
+use vapor_core::find::{At, Text};
 use vapor_proto::home::{Chapter, Home, Session};
 
 /// Before the name of a group, in its key. A session's key is its ID.
 const HEAD: &str = "head ";
-/// A single selectable row when the last open session has closed.
+/// The last row, which leads to the closed sessions.
 const RECENT: &str = "recent count";
 
 // ---- What is on screen ----
@@ -24,72 +24,63 @@ const RECENT: &str = "recent count";
 impl Sessions {
     /// Every session under the name of its group.
     pub(super) fn wall(&self, home: &Home, cx: &Cx) -> Tiles {
-        if !self.open && !super::has_open(home) {
-            if home.recently_closed == 0 {
-                return Tiles::default();
-            }
-            return Tiles {
-                groups: vec![Group {
-                    items: vec![RECENT.into()],
-                    list: true,
-                    ..Group::default()
-                }],
-                low: true,
-                ..Tiles::default()
-            };
-        }
         let sections = self.sections(home);
-        if sections.is_empty() && !self.open {
+        let last = if self.can_fold() && home.recently_closed > 0 {
+            Some(RECENT)
+        } else {
+            self.none(home).map(|_| NONE)
+        };
+        if sections.is_empty() && last.is_none() && !self.open {
             return Tiles::default();
         }
         let at = match &self.at {
-            Item::Count => None,
+            Item::Count => last.filter(|key| *key == NONE).map(Into::into),
+            Item::Head(head) if head == GONE => Some(RECENT.into()),
             Item::Head(head) => Some(format!("{HEAD}{head}")),
             Item::Session(id) | Item::Chapter(id, _) => Some(id.clone()),
         };
+        let last = last.map(|key| Group {
+            items: vec![key.into()],
+            list: true,
+            last: !sections.is_empty(),
+            ..Group::default()
+        });
         Tiles {
             head: self.top(home, cx),
-            groups: sections.iter().map(|s| self.group(s)).collect(),
+            groups: sections.iter().map(|s| self.group(s)).chain(last).collect(),
             at,
-            low: self.searches() || self.show == Show::Closed,
+            low: sections.is_empty() || self.searches() || self.show == Show::Closed,
         }
     }
 
-    /// The count, and the search while it is open.
+    /// The heading, and the search while it is open.
     fn top(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let rows = self.header(home, cx).into_iter();
-        let rows = rows.map(|(_, line)| line);
-        rows.take(if self.open { usize::MAX } else { 1 }).collect()
+        let head = self.head(home, cx).into_iter();
+        let head = head.flat_map(|head| head.rows(cx.width, false, cx.focused));
+        let field = self.open.then(|| self.field_rows(home, cx));
+        let field = field.into_iter().flatten().map(|(_, line)| line);
+        head.chain(field).collect()
     }
 
     fn group(&self, section: &Section) -> Group {
-        let waits = self.waits(section);
         Group {
-            name: self.name(section),
+            name: self.label(section),
             items: section.sessions.iter().map(|s| s.id.clone()).collect(),
-            list: waits && section.head == GONE,
-            last: waits,
+            list: false,
+            last: self.folded(&section.head),
         }
     }
 
-    /// Nobody works with these sessions, so they can wait until there is room for them.
-    pub(super) fn waits(&self, section: &Section) -> bool {
-        self.can_fold() && [OUTSIDE, GONE].contains(&&*section.head)
-    }
-
-    /// The name of a group above its sessions. One that may stand alone says how many they are,
-    /// and leads to them.
-    pub(super) fn name(&self, section: &Section) -> Option<Line> {
-        let waits = self.waits(section);
+    /// The name of a group above its sessions. The sessions outside Rex wait until there is
+    /// room for them, so their name says how many they are and unfolds them.
+    fn label(&self, section: &Section) -> Option<Line> {
         let mut name = section.name.to_owned();
-        let count = section.sessions.len();
-        // Only the newest closed ones are here, so nobody knows how many there are.
-        if waits && count < CLOSED {
-            name = format!("{name}  {count}");
+        if self.folded(&section.head) {
+            name = format!("{name}  {}", section.sessions.len());
         }
         let key = format!("{HEAD}{}", section.head);
         let name = Line {
-            tap: waits.then(|| Tap(key.clone())),
+            tap: (section.head == OUTSIDE).then(|| Tap(key.clone())),
             ..Line::new(key, vec![Piece::new(Tone::Dim, name)])
         };
         (!section.head.is_empty()).then_some(name)
@@ -97,11 +88,10 @@ impl Sessions {
 
     pub(super) fn one(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         if key == RECENT {
-            return self
-                .short(home, cx)
-                .into_iter()
-                .map(|(_, line)| line)
-                .collect();
+            return vec![rows::gone(home).1];
+        }
+        if key == NONE {
+            return self.none(home).into_iter().collect();
         }
         let Some(session) = self.all(home).find(|session| session.id == key) else {
             return Vec::new();
@@ -172,7 +162,8 @@ impl Sessions {
     pub(super) fn stand_at(&mut self, key: &str) {
         self.at = match key.strip_prefix(HEAD) {
             Some(head) => Item::Head(head.into()),
-            None if key == RECENT => Item::Count,
+            None if key == RECENT => Item::Head(GONE.into()),
+            None if key == NONE => Item::Count,
             None => Item::Session(key.into()),
         };
     }
@@ -191,17 +182,19 @@ impl Sessions {
                     self.start(home, cx);
                 }
             }
+            Code::Char('/') if plain && !self.open => self.start(home, cx),
             Code::Tab if plain => self.filter(self.next(home), home, cx),
             Code::Tab if key == sorts => self.reorder(home, cx),
             Code::Enter if plain => match self.at.clone() {
                 Item::Session(id) | Item::Chapter(id, _) => return open(home, &id),
-                Item::Head(head) => self.only(&head, home, cx),
-                Item::Count if !self.open && home.recently_closed > 0 && !super::has_open(home) => {
-                    self.start(home, cx)
-                }
-                Item::Count => {}
+                Item::Head(head) => self.press_head(&head, home, cx),
+                Item::Count => self.filter(Show::All, home, cx),
             },
-            Code::Esc if plain && self.open => self.close(cx),
+            Code::Esc if plain => {
+                if !self.back(home, cx) {
+                    return Did::Pass;
+                }
+            }
             _ if self.open => return self.write(key, home, cx),
             _ => return Did::Pass,
         }
