@@ -83,7 +83,7 @@ fn approvals(path: &Path) -> Result<Approvals, String> {
     Ok((settings.mode == ApprovalMode::Auto, fields))
 }
 
-/// One read per file for a screen, and only the file in question for a daemon decision.
+/// One read per file for the list, and only the file in question for a daemon decision.
 struct Current<'a> {
     state: &'a DaemonState,
     saved: OnceCell<Result<Saved, String>>,
@@ -204,9 +204,12 @@ pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
     Current::new(state).value(setting) == Ok(Some(true))
 }
 
+pub(crate) fn report(state: &DaemonState) {
+    Current::new(state).report();
+}
+
 pub(crate) fn read(state: &DaemonState) -> Settings {
     let current = Current::new(state);
-    current.report();
     let confirmed = current.saved().is_ok_and(|saved| saved.confirmed.is_some());
     let rows = Setting::ALL
         .into_iter()
@@ -227,14 +230,7 @@ fn failed(why: impl Into<String>) -> No {
 }
 
 fn save(path: &Path, data: &impl serde::Serialize) -> Result<(), No> {
-    let write = || {
-        if path.is_symlink() {
-            save_snapshot_atomic(&path.canonicalize()?, data)
-        } else {
-            save_snapshot_atomic(path, data)
-        }
-    };
-    write().map_err(|error| {
+    save_snapshot_atomic(path, data).map_err(|error| {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         failed(format!("Vapor couldn't save {file}. {error}"))
     })
@@ -299,23 +295,15 @@ fn prepare(state: &DaemonState, to: BTreeMap<Setting, bool>, confirm: bool) -> R
             file.confirmed = Some(DaemonState::now_secs());
         }
     }
-    // The pool writer replaces the whole snapshot. Don't let a settings change
-    // replace a link or discard a file the daemon can no longer read.
+    // Don't discard a pool that became unreadable since startup.
     if changes.other_clients.is_some()
         && let Some(path) = state.state_path()
+        && let Err(error) = crate::state::load_snapshot(path)
+        && (error.kind() != ErrorKind::NotFound || path.is_symlink())
     {
-        if path.is_symlink() {
-            return Err(failed(
-                "Vapor can't save this choice through a link to pool.json.",
-            ));
-        }
-        if let Err(error) = crate::state::load_snapshot(path)
-            && error.kind() != ErrorKind::NotFound
-        {
-            return Err(failed(
-                "Vapor couldn't read pool.json. Check the file and try again.",
-            ));
-        }
+        return Err(failed(
+            "Vapor couldn't read pool.json. Check the file and try again.",
+        ));
     }
     if let Some(fields) = fields
         && fields != current.approvals().map_err(failed)?.1
@@ -456,8 +444,8 @@ mod tests {
         let invalid = r#"{"claim-resets":"private value"}"#;
         fs::write(&path, invalid).unwrap();
         let warning = |state: &DaemonState| {
-            let settings = read(state);
             let mut needs = home::needs::read(state);
+            let settings = read(state);
             assert_eq!(needs.len(), 1);
             let need = needs.remove(0);
             let why = settings.row(ClaimResets).unwrap().fixed.as_ref().unwrap();
@@ -490,24 +478,20 @@ mod tests {
         assert!(home::needs::read(&state).is_empty());
 
         fs::write(&approvals, r#"{"mode":"unknown"}"#).unwrap();
-        read(&state);
         let asked = home::needs::read(&state).remove(0);
         assert!(asked.text.contains("approvals.json"));
         let dismiss = Given::One("dismiss".into());
         home::needs::answer(&state, asked.id, asked.seen, dismiss)
             .await
             .unwrap();
-        read(&state);
         assert!(home::needs::read(&state).is_empty());
         drop(state);
         let state = daemon(&dir);
-        read(&state);
         assert!(home::needs::read(&state).is_empty());
         assert!(!is_on(&state, ApprovePermissions));
         fs::write(&approvals, "{}").unwrap();
-        read(&state);
+        assert!(home::needs::read(&state).is_empty());
         fs::write(&approvals, r#"{"mode":"unknown"}"#).unwrap();
-        read(&state);
         assert_eq!(home::needs::read(&state).len(), 1);
     }
 
@@ -639,6 +623,38 @@ mod tests {
         set(&state, change.into(), true).await.unwrap();
         let again = daemon(&dir);
         assert!(read(&again).confirmed);
+        assert!(!is_on(&again, OtherClients));
+        assert!(!is_on(&again, ApprovePermissions));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changing_clients_and_permissions_writes_through_relative_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = crate::TempDir::new("settings-links");
+        let state = daemon(&dir);
+        state.persist().await.unwrap();
+        let pool = state.state_path().unwrap();
+        let approvals = ApprovalSettings::path(&dir);
+        fs::write(&approvals, r#"{"timeout_secs":42}"#).unwrap();
+        let links = [(pool, "logins"), (approvals.as_path(), "permissions")];
+        for (path, name) in links {
+            fs::rename(path, path.with_file_name(name)).unwrap();
+            symlink(name, path).unwrap();
+        }
+        let change = [(OtherClients, false), (ApprovePermissions, false)];
+        set(&state, change.into(), false).await.unwrap();
+        for (path, name) in links {
+            assert_eq!(fs::read_link(path).unwrap(), Path::new(name));
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let file: Value = serde_json::from_slice(&fs::read(approvals).unwrap()).unwrap();
+        assert_eq!(file["timeout_secs"], 42);
+        let again = daemon(&dir);
         assert!(!is_on(&again, OtherClients));
         assert!(!is_on(&again, ApprovePermissions));
     }
