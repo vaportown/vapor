@@ -6,19 +6,17 @@
 //! Every function here is one transaction. The database itself refuses an active mission
 //! without a next check, because that check is what keeps a mission from stopping.
 
+use crate::VaporStore;
 use crate::notifications::{self, NotificationRow, Write};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
-use crate::{VaporStore, normalize_device_hex16};
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::{
     Answer, AnswerKind, AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request,
     RequestAction, Resolution, Urgency,
 };
-use vapor_proto::home::{MissionAct, Role, Secs};
-use vapor_proto::missions::{
-    Author, Edit, Entry, EntryKind, MissionRecord, Schedule, Status, mission_of,
-};
-use vapor_proto::{TaskRecord, TaskState};
+use vapor_proto::TaskRecord;
+use vapor_proto::home::{MissionAct, Secs};
+use vapor_proto::missions::{Author, Edit, Entry, EntryKind, MissionRecord, Schedule, Status};
 
 /// The chat can improve the brief before the manager looks at it for the first time.
 pub const FIRST_CHECK_SECS: u64 = 120;
@@ -873,48 +871,6 @@ impl VaporStore {
             for (to, text) in &step.messages {
                 send(conn, &step.id, to, text, now)?;
             }
-            Ok(true)
-        })
-    }
-
-    /// Writes the record of a mission's session before its pane opens. The record names its
-    /// mission. False when that session was claimed before, or when the mission isn't going:
-    /// then nothing may be opened. That is what keeps one start from opening two panes.
-    pub fn claim_mission_session(&self, host: &str, task: &TaskRecord) -> Result<bool, String> {
-        let Some((mission, role)) = mission_of(task) else {
-            return Err("This session names no mission.".into());
-        };
-        if task.host_id.as_ref().map(|h| h.0.as_str()) != Some(host)
-            || task.state != TaskState::Launching
-        {
-            return Err("This session can't start for a mission.".into());
-        }
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.clock.device_hex16() != normalize_device_hex16(host) {
-            return Err("This mission belongs to another computer.".into());
-        }
-        guard.conn.with_tx(|conn| {
-            let status = get(conn, mission)?.status;
-            let going = match role {
-                Role::Worker => status == Status::Active,
-                Role::Chat => status != Status::Archived,
-            };
-            let known = conn.query_cached(
-                "SELECT 1 FROM core_tasks WHERE id=?1",
-                &[task.id.as_str().into()],
-            )?;
-            if !going || !known.is_empty() {
-                return Ok(false);
-            }
-            crate::write_task(
-                conn,
-                guard.fts5_enabled,
-                guard.stamp(task.updated_at_secs.saturating_mul(1000))?,
-                task,
-                0,
-                guard.mission_shadow_host.as_deref(),
-            )?;
-            crate::session_views::birth(conn, task, host)?;
             Ok(true)
         })
     }

@@ -4,6 +4,8 @@
 use super::*;
 use crate::notifications::{ListQuery, Step};
 use vapor_notify::Given;
+use vapor_proto::TaskState;
+use vapor_proto::home::Role;
 use vapor_proto::missions::{FACET, facet};
 
 const HOST: &str = "host";
@@ -104,36 +106,13 @@ fn the_same_key_starts_one_mission() {
 }
 
 #[test]
-fn a_session_is_claimed_once_and_only_while_its_mission_goes_on() {
-    let db = store();
-    let id = start(&db, "a").id;
-    let claim = |role, name: &str| {
-        db.claim_mission_session(HOST, &session(&id, role, name))
-            .unwrap()
-    };
-    assert!(claim(Role::Worker, "m-w1"));
-    assert!(!claim(Role::Worker, "m-w1"));
-    db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
-    assert!(!claim(Role::Worker, "m-w2"));
-    assert!(
-        claim(Role::Chat, "m-chat"),
-        "the person can still talk to it"
-    );
-    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
-    assert!(!claim(Role::Chat, "m-chat-2"));
-    let sessions = db.mission_sessions(&id).unwrap();
-    let found: Vec<_> = sessions.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(found, ["m-w1", "m-chat"]);
-}
-
-#[test]
 fn a_mission_talks_through_its_newest_chat() {
     let db = store();
     let id = start(&db, "a").id;
     let chat = || db.mission_record(&id).unwrap().unwrap().chat;
     assert_eq!(chat(), None);
     let mut first = session(&id, Role::Chat, "m-chat");
-    db.claim_mission_session(HOST, &first).unwrap();
+    db.upsert_task(&first).unwrap();
     // It is resumed under a new record, which takes the facet along.
     db.upsert_task(&session(&id, Role::Chat, "m-chat-resume-1"))
         .unwrap();
