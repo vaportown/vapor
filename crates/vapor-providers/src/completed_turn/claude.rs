@@ -70,6 +70,18 @@ pub(crate) fn compact(text: &str) -> Option<String> {
     Some(fold.text())
 }
 
+/// Whether `rows` hold a request, an answer, or something that can't be read. The client also
+/// writes rows of its own between turns: a title, a mode, or the result of background work
+/// that it holds for the next request.
+pub(crate) fn has_turn(rows: &str) -> bool {
+    let Some(rows) = rows.strip_suffix('\n') else {
+        return true;
+    };
+    let mut fold = Fold::default();
+    rows.split('\n').for_each(|line| fold.push(line));
+    fold.last.is_some() || !fold.newest.is_empty()
+}
+
 impl Fold {
     /// Takes in the next whole row.
     pub(super) fn push(&mut self, line: &str) {

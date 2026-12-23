@@ -117,6 +117,15 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             mission.check_at = None;
         }
         mission.status_line = problem.text;
+    } else if mission.status == Status::Active
+        && let Some(why) = manager
+            .workers
+            .iter()
+            .filter(|w| w.holds_place())
+            .find_map(|w| w.weaker.as_ref())
+    {
+        let line = format!("{why} {}", mission.status_line);
+        mission.to_mut().status_line = line.trim_end().into();
     }
     (mission, manager)
 }
@@ -281,6 +290,7 @@ pub(crate) async fn start(
                 effort: None,
                 ultra: false,
                 folder: Some(new.folder),
+                login: None,
             };
             models::started(&daemon, &choice);
         }
@@ -430,6 +440,7 @@ pub(crate) async fn fresh_chat(
         effort: choice.effort,
         ultra: choice.ultra == Some(true),
         folder: mission.folder,
+        login: None,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await

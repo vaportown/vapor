@@ -80,6 +80,9 @@ pub enum Ground {
     Alarm,
 }
 
+/// The sign before a text field, and before nothing else.
+pub const FIELD: char = '❯';
+
 /// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
 /// and never needs to know it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -203,8 +206,8 @@ pub struct Line {
     pub right: Vec<Piece>,
     /// Cells of space before `left`.
     pub indent: u16,
-    /// This row has the highlight. The loop draws the orange mark before it, or `▸` while
-    /// another row has the text cursor.
+    /// This row has the highlight. The loop draws `▸` before it, and a shade behind every row
+    /// with the same key.
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,

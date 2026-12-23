@@ -140,7 +140,13 @@ pub(crate) fn parse_antigravity_payload(payload: &Value) -> Option<ApproveHookRe
 /// Extract a canonical [`ApproveHookRequest`] from Claude Code's `PermissionRequest` JSON.
 pub(crate) fn parse_claude_payload(payload: &Value) -> Option<ApproveHookRequest> {
     let name = payload.get("tool_name")?.as_str()?.trim();
-    if name.is_empty() {
+    // In plan mode Claude Code asks before the first change of a file, and a yes writes it.
+    // Only the person ends the plan.
+    if name.is_empty()
+        || payload
+            .get("permission_mode")
+            .is_some_and(|mode| mode == "plan")
+    {
         return None;
     }
     let input = payload.get("tool_input").unwrap_or(&Value::Null);

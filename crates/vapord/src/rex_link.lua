@@ -239,9 +239,11 @@ local exits = {
 }
 
 function run.open(ask)
+  -- What the person typed gets its title later, from Vapor. Until then Rex names the tab.
+  local title = ask.title ~= "" and ask.title or nil
   local layout = { block = {
     flavor = "com.superlogical.terminal.shell",
-    label = ask.title,
+    label = title,
     options = { cwd = ask.folder, command = ask.command, exit = exits[ask.closes] },
   } }
   local old = ask.instead
@@ -258,7 +260,7 @@ function run.open(ask)
     end
   end
   local made, why = rex.call("session.new_window", {
-    session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
+    session_id = ask.group, window_label = title, layout = layout, focus = false,
     idempotency_key = ask.key,
   })
   if not made then return nil, why end

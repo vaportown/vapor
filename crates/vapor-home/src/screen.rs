@@ -858,7 +858,7 @@ impl Screen {
             let all = Margins {
                 from: 0,
                 cols: self.cols,
-                width: self.cols.saturating_sub(5),
+                width: self.cols.saturating_sub(main.left + 1),
                 ..main
             };
             let hidden = self.count_hidden();
