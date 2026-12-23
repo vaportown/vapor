@@ -1478,7 +1478,12 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     }
     match (row["type"].as_str()?, row["source"].as_str()?) {
         // A handoff is too short to be shortened, so a shortened request is another one.
-        ("USER_INPUT", "USER_EXPLICIT" | "USER") => Some(AgyStep::Request(agy_step_text(row)?)),
+        ("USER_INPUT", "USER_EXPLICIT" | "USER")
+            if !vapor_proto::off("shortened-request")
+                || !crate::completed_turn::agy_content_truncated(row) =>
+        {
+            Some(AgyStep::Request(agy_step_text(row)?))
+        }
         ("PLANNER_RESPONSE", "MODEL") if agy_has_tool_calls(row) => Some(AgyStep::Tool),
         ("GENERIC", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Tool),
         ("PLANNER_RESPONSE", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Answer),
@@ -1495,7 +1500,7 @@ pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
     for step in steps {
         match agy_handoff_step(step) {
             Some(AgyStep::Request(text)) => {
-                if answered && !text.starts_with(CONTINUE_PROMPT) {
+                if answered && (vapor_proto::off("go-on") || !text.starts_with(CONTINUE_PROMPT)) {
                     history.close();
                 }
                 answered = false;
@@ -1503,15 +1508,17 @@ pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
                 history.push(PublicTurn { role, text }, false);
             }
             Some(AgyStep::Tool) => {
-                answered = false;
+                answered &= vapor_proto::off("tool-open");
                 history.ran_tool();
             }
             Some(AgyStep::Answer) => answered = true,
-            None if crate::completed_turn::agy_news(step).is_some() => answered = false,
+            None if crate::completed_turn::agy_news(step).is_some() => {
+                answered &= vapor_proto::off("woken");
+            }
             Some(AgyStep::Ignore) | None => {}
         }
     }
-    if answered {
+    if answered && !vapor_proto::off("ended") {
         history.close();
     }
     history

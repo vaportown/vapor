@@ -45,6 +45,7 @@ pub(crate) fn agy_content_truncated(step: &Value) -> bool {
 pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
     let mut text = agy_written(step)?.trim();
     if step["type"] == "USER_INPUT"
+        && !vapor_proto::off("frame")
         && let Some(framed) = text.strip_prefix("<USER_REQUEST>")
     {
         text = (framed.rsplit_once("</USER_REQUEST>")).map_or(framed, |(words, _)| words);
@@ -59,15 +60,18 @@ fn agy_written(step: &Value) -> Option<&str> {
 /// Whether the client shortened `whole` to `short`. It takes out the middle of a long text and
 /// says in a line of its own how much that was.
 fn agy_shortened(short: &str, whole: &str) -> bool {
-    short.match_indices("\n<truncated ").any(|(at, mark)| {
-        let (before, rest) = (&short[..at], &short[at + mark.len()..]);
-        rest.split_once(" bytes>\n").is_some_and(|(bytes, after)| {
-            let left = whole.len().checked_sub(before.len() + after.len());
-            bytes.parse().is_ok_and(|bytes| left == Some(bytes))
-                && whole.starts_with(before)
-                && whole.ends_with(after)
+    !vapor_proto::off("middle")
+        && short.match_indices("\n<truncated ").any(|(at, mark)| {
+            let (before, rest) = (&short[..at], &short[at + mark.len()..]);
+            rest.split_once(" bytes>\n").is_some_and(|(bytes, after)| {
+                let left = whole.len().checked_sub(before.len() + after.len());
+                bytes
+                    .parse()
+                    .is_ok_and(|bytes| left == Some(bytes) || vapor_proto::off("middle-count"))
+                    && whole.starts_with(before)
+                    && whole.ends_with(after)
+            })
         })
-    })
 }
 
 /// Work that goes on beside the agent: a task in the background, or another agent. When it
@@ -490,7 +494,7 @@ pub fn antigravity_completed_turn(
                 still_open = leaves_open(antigravity_turn_failure, steps_text, line, &text);
                 user_prompt = Some(text);
             } else if still_open {
-                let step = if agy_content_truncated(&step) {
+                let step = if agy_content_truncated(&step) && !vapor_proto::off("earlier-middle") {
                     agy_whole(&step, full_steps_text?)?
                 } else {
                     step
@@ -604,7 +608,8 @@ pub(crate) fn asked(path: &Path, most: usize) -> io::Result<HandoffHistory> {
         .filter(|step| step["type"] == "USER_INPUT" && agy_content_truncated(step))
         .peekable();
     // Without the other file, the shortened request still says most of it.
-    if short.peek().is_some()
+    if !vapor_proto::off("request-middle")
+        && short.peek().is_some()
         && let Ok(full) = read(&path.with_file_name("transcript_full.jsonl"))
     {
         for step in short {

@@ -784,7 +784,9 @@ impl AntigravityAdapter {
         let mut unread = None;
         if let Some(path) = source.path {
             match crate::completed_turn::antigravity_asked(path, MAX_RECENT_TURNS) {
+                Ok(_) if vapor_proto::off("named") => {}
                 Ok(asked) => history = asked,
+                Err(_) if vapor_proto::off("unread") => {}
                 Err(_) => unread = Some(source.unread(&mut history)),
             }
         }
@@ -792,7 +794,10 @@ impl AntigravityAdapter {
         let inherited = history.inherit(&mut source, &mut active_prompt, handoff_dir);
         let background_note = unread.or(inherited);
         let (mut recent_turns, last_final_answer_index) = history.finish();
-        for turn in &mut recent_turns {
+        for turn in recent_turns
+            .iter_mut()
+            .filter(|_| !vapor_proto::off("log-paths"))
+        {
             turn.text = sanitize_public_screen_tail(&turn.text);
         }
 
@@ -817,7 +822,11 @@ impl AntigravityAdapter {
             source_account: source_account.id.clone(),
             target_provider: target_account.provider,
             target_account: target_account.id.clone(),
-            active_prompt: active_prompt.as_deref().map(sanitize_public_screen_tail),
+            active_prompt: if vapor_proto::off("log-paths") {
+                active_prompt.clone()
+            } else {
+                active_prompt.as_deref().map(sanitize_public_screen_tail)
+            },
             recent_turns,
             last_final_answer_index,
             background_note,

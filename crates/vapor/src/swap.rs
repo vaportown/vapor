@@ -4682,7 +4682,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Only the original, still pending decision goes to the reviewer.
                     completed = Some(source);
                     stage::HandoffAction::Recap
-                } else if advisory_only || agy_answer || finished || !self.config.auto_continue {
+                } else if advisory_only
+                    || agy_answer
+                    || finished
+                    || !self.config.auto_continue
+                    || (vapor_proto::off("recap-stays")
+                        && active.provider == ProviderKind::Antigravity
+                        && pending.is_some_and(|p| p.action == stage::HandoffAction::Recap))
+                {
                     stage::HandoffAction::Recap
                 } else {
                     stage::HandoffAction::Resume
