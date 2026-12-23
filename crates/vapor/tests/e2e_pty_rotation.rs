@@ -576,6 +576,83 @@ mod unix_e2e {
         }
     }
 
+    fn real_pty_codex_starts_without_a_retired_update_question() {
+        let home = unique_temp_dir("codex-options");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let mut account = make_claude_account("codex:work", "Work", &home);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        write_executable_script(
+            &home.join("codex"),
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex-cli 0.181.0'; exit 0 ;;
+    *'features list') echo "$*" >> "$0.probes" ;;
+    *'app-server'*) exit 2 ;;
+    *) echo "$*" >> "$CODEX_HOME/started" ;;
+esac
+case "$*" in
+    *'check_for_update_on_startup='*)
+        echo 'Error: unknown configuration field `check_for_update_on_startup` for -c/--config.' >&2
+        exit 1 ;;
+    *'sandbox_mode='*)
+        echo 'Error: unknown configuration field `sandbox_mode` for -c/--config.' >&2
+        exit 1 ;;
+    *'features list') exit 0 ;;
+esac
+[ -t 0 ] || exit 2
+"#,
+        );
+        let launch = |mode: &str, prompt: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_vapor"))
+                .current_dir(&*home)
+                .env_clear()
+                .env("HOME", &*home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env(
+                    "VAPOR_DAEMON_URL",
+                    format!("unix://{}/absent.sock", home.display()),
+                )
+                .args([
+                    "codex",
+                    "--no-primer",
+                    "--approvals",
+                    mode,
+                    "-c",
+                    "user.choice=true",
+                    "--",
+                    prompt,
+                ])
+                .output()
+                .unwrap()
+        };
+        // Each invocation has a fresh process cache. The second uses the saved answer.
+        for prompt in ["first", "second"] {
+            let output = launch("off", prompt);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(home.join("codex.probes")).unwrap(),
+            "-c check_for_update_on_startup=false features list\n"
+        );
+        // Automatic review needs the workspace sandbox. Never launch without it.
+        let blocked = launch("auto", "third");
+        let why = String::from_utf8_lossy(&blocked.stderr);
+        assert!(!blocked.status.success());
+        assert!(
+            why.contains("sandbox_mode") && why.contains("0.181.0"),
+            "{why}"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("started")).unwrap(),
+            "-c user.choice=true -- first\n-c user.choice=true -- second\n"
+        );
+    }
+
     // An idle session moves to a newer release in place: the same wrapper process and
     // client, the client redrawn once, keys still reaching it, and the shell's terminal
     // restored when it ends. The test names the release, so it moves exactly once.
@@ -10292,6 +10369,7 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_codex_starts_without_a_retired_update_question,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
