@@ -413,7 +413,7 @@ impl Seen {
         }
         let record = self.record.as_mut()?;
         record.follow_rollout(|| self.place.as_ref()?.find(state));
-        let moments = match record.read() {
+        let moments = match record.read(true) {
             Ok(true) => record.moments().collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.record = None;
