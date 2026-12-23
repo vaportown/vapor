@@ -1263,6 +1263,15 @@ fn labelled(row: &str, label: &str) -> bool {
     strip_prefix_ci(row, label).is_some_and(|rest| rest.is_empty() || rest.starts_with("  "))
 }
 
+/// Escape dismisses this picker without changing the model. A limit
+/// notice alone, a credit request or a picker in another pane is insufficient.
+#[must_use]
+pub fn codex_model_offer(lines: &[String]) -> bool {
+    limit_advice(lines).is_some()
+        && !full_screen_side_tab(lines)
+        && split_side_panes(lines).is_none()
+}
+
 /// The model suggestion replaces the editor. Only an adjacent refusal means
 /// the account is out of quota. The picker alone also blocks the next turn.
 fn limit_advice(lines: &[String]) -> Option<Reading> {
@@ -2017,6 +2026,7 @@ mod tests {
     fn a_refusal_confirms_an_empty_editor_only_after_the_footer_arrives() {
         for editor in [RULED, PLAIN] {
             let screen = format!("{NOTICE}\n{editor}");
+            assert!(!codex_model_offer(&lines(&screen)));
             assert_eq!(
                 codex_editor(&lines(&screen)),
                 Some(CodexEditor::EmptyAtLimit)
@@ -2355,6 +2365,14 @@ mod tests {
         const ADVICE: &str = "■ You’ve hit your usage limit. Try again at 3:13 PM.\n\n  Approaching rate limits\n  Switch to gpt-6.2-mini for lower credit usage?\n\n› 1. Switch to gpt-6.2-mini\n  2. Keep current model\n  3. Keep current model (never show again)\n\n  enter select · esc back";
         assert_eq!(read(&lines(ADVICE)), Reading::UsageLimit);
         assert_eq!(codex_editor(&lines(ADVICE)), None);
+        assert!(codex_model_offer(&lines(ADVICE)));
+        assert!(codex_model_offer(&lines(
+            ADVICE.split_once('\n').unwrap().1
+        )));
+        assert!(!codex_model_offer(&lines(CREDITS)));
+        assert!(!codex_model_offer(&lines(
+            &ADVICE.replace("esc back", "esc")
+        )));
         for changed in [
             ADVICE.replace(
                 "■ You’ve hit your usage limit.",

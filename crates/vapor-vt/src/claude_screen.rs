@@ -572,6 +572,15 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
     Some((top, bottom, last))
 }
 
+/// Only the conversation above the editor contains the notice. A new
+/// client can show that history before it has attempted its first turn.
+pub fn claude_limit_in_history(lines: &[String]) -> bool {
+    composer_bounds(lines).is_some_and(|(top, bottom, _)| {
+        !lines.get(bottom + 1).is_some_and(|line| limit_notice(line))
+            && inline_limit_notice(&lines[..top])
+    })
+}
+
 /// The composer at the bottom of a Claude Code screen: a prompt row between two rules, with
 /// nothing below the second rule that takes an answer. While it is there the keyboard goes
 /// to the draft, so the rows above it are conversation whatever they say.
