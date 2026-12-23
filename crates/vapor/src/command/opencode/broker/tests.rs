@@ -266,6 +266,7 @@ async fn session(target: Target) -> (Session, TcpListener) {
             client,
             last_paid: Mutex::new(None),
             works: watch::Sender::new(false),
+            asked: watch::Sender::default(),
         },
         listener,
     )
@@ -309,7 +310,12 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
         assert!(reply.contains(REFUSED));
     }
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*s.asked.borrow(), None);
     let reply = request(&s, &l, SESSION, "").await;
+    assert_eq!(
+        s.asked.borrow().as_deref(),
+        Some("private synthetic prompt")
+    );
     assert!(
         reply.contains("fixture-result") && reply.contains(MODEL) && reply.contains("[DONE]"),
         "{reply}"
@@ -828,7 +834,7 @@ async fn standalone_openrouter() {
         Ok(())
     };
     timeout(Duration::from_secs(120), async {
-        let running = super::super::connected(&root, &account, login, open).await?;
+        let running = super::super::connected(&root, &account, login, None, open).await?;
         super::super::finish(running).await
     })
     .await

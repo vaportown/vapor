@@ -1417,6 +1417,158 @@ fn a_late_refusal_waits_until_the_person_leaves_the_next_field() {
     assert!(draw(&queue, &now, WIDE).contains("Pages"));
 }
 
+/// The items that this puts off.
+fn put_off(screen: &mut Screen) -> Vec<String> {
+    let asked = asked(screen).into_iter();
+    let later = asked.filter_map(|request| match request {
+        HomeRequest::Later { need } => Some(need),
+        _ => None,
+    });
+    later.collect()
+}
+
+/// One letter after another, with this pause between them. The loop has its turn after each.
+fn typed(screen: &mut Screen, text: &str, mut ms: u64, pause: u64) {
+    for letter in text.chars() {
+        screen.input(pressed(Code::Char(letter)), ms);
+        screen.settle(ms);
+        ms += pause;
+    }
+}
+
+/// These words stand in the prompt.
+fn in_prompt(screen: &mut Screen, words: &str) -> bool {
+    let rows = screen.frame().rows.iter();
+    let mut spots = rows
+        .filter(|row| row.which == Which::Prompt)
+        .flat_map(|row| &row.spots);
+    spots.any(|spot| matches!(&spot.what, What::Words(text, _) if text.as_str() == words))
+}
+
+// [screen.letters]
+#[test]
+fn a_letter_puts_an_item_off_when_no_sentence_follows() {
+    for letter in ['l', 'L'] {
+        let letter = || pressed(Code::Char(letter));
+        let mut screen = at_the_queue((80, 30), feed([keys(), store(), name()]));
+        screen.input(letter(), 3_000);
+        assert!(in_queue(screen.frame(), "Add rate limits").is_some());
+        screen.settle(3_599);
+        assert_eq!(put_off(&mut screen), NONE);
+        assert_eq!(screen.wake_at(), Some(3_600), "nothing else wakes the loop");
+        screen.settle(3_600);
+        assert_eq!(put_off(&mut screen), ["keys"]);
+        // Twice in a row for two of them. The second takes an answer in the person's words.
+        screen.input(letter(), 5_000);
+        screen.input(letter(), 5_200);
+        assert!(in_queue(screen.frame(), "Rotate the signing keys").is_some());
+        screen.settle(5_799);
+        assert_eq!(put_off(&mut screen), NONE);
+        screen.settle(5_800);
+        assert_eq!(put_off(&mut screen), ["store", "name"]);
+        // Another key says so before the time is over. The next item still waits for its Enter.
+        screen.input(letter(), 7_000);
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 7_100), NONE);
+        screen.input(letter(), 8_000);
+        screen.input(pressed(Code::Right), 8_100);
+        assert_eq!(put_off(&mut screen), ["store"]);
+    }
+}
+
+// [screen.letters]
+#[test]
+fn a_sentence_that_starts_with_the_same_letter_puts_nothing_off() {
+    let texts = ["Look at this", "llms", "LLM costs", "l1"];
+    for size in [(40, 24), (80, 30), (156, 82), (315, 87)] {
+        for text in texts {
+            // The letters come in one read, at a usual pace, or as slowly as they may.
+            for pause in [0, 90, 599] {
+                let mut screen = at_the_queue(size, feed([keys(), store()]));
+                typed(&mut screen, text, 3_000, pause);
+                screen.settle(60_000);
+                let what = format!("{text}, {pause} ms, {size:?}");
+                assert!(in_prompt(&mut screen, text), "{what}");
+                assert_eq!(put_off(&mut screen), NONE, "{what}");
+                let frame = screen.frame();
+                let first = in_queue(frame, "Rotate the signing keys").unwrap();
+                let next = in_queue(frame, "Add rate limits");
+                assert!(next.is_none_or(|next| first.1 < next.1), "{what}");
+            }
+        }
+    }
+}
+
+// [screen.letters]
+#[test]
+fn what_comes_right_after_a_letter_that_acted_says_what_it_was() {
+    let start = || {
+        let mut screen = at_the_queue((80, 30), feed([keys(), store()]));
+        typed(&mut screen, "l", 3_000, 0);
+        screen
+    };
+    let mut screen = start();
+    screen.input(Input::Paste("ook at this".into()), 3_100);
+    assert!(in_prompt(&mut screen, "look at this"));
+    screen.settle(9_000);
+    assert_eq!(put_off(&mut screen), NONE);
+    // The person corrects the first letter.
+    let mut screen = start();
+    screen.input(pressed(Code::Backspace), 3_100);
+    typed(&mut screen, "Fix it", 3_200, 90);
+    assert!(in_prompt(&mut screen, "Fix it"));
+    assert_eq!(put_off(&mut screen), NONE);
+    // The item goes away between two letters.
+    let mut screen = start();
+    screen.daemon(feed([store()]), 3_010);
+    screen.settle(3_500);
+    typed(&mut screen, "ook", 3_550, 10);
+    screen.settle(9_000);
+    assert!(in_prompt(&mut screen, "look"));
+    assert_eq!(put_off(&mut screen), NONE);
+    // Nobody writes a sentence with these.
+    let (col, row) = place(start().frame(), "Later").unwrap();
+    for other in [
+        pressed(Code::Esc),
+        pressed(Code::Down),
+        Input::Tap { col, row },
+    ] {
+        let mut screen = start();
+        screen.input(other, 3_100);
+        assert_eq!(put_off(&mut screen), ["keys"]);
+    }
+}
+
+// [screen.letters]
+#[test]
+fn a_letter_in_a_field_stays_a_letter() {
+    let mut screen = at_the_queue((80, 30), feed([store(), keys()]));
+    screen.input(pressed(Code::Right), 3_000);
+    screen.input(pressed(Code::Right), 3_100);
+    typed(&mut screen, "l", 3_200, 0);
+    screen.settle(9_000);
+    typed(&mut screen, "ocal disk", 9_000, 90);
+    assert!(in_queue(screen.frame(), "local disk").is_some());
+    assert_eq!(put_off(&mut screen), NONE);
+}
+
+#[test]
+fn the_only_item_cannot_be_put_off() {
+    let only = "Nothing else needs you.";
+    let mut screen = at_the_queue((80, 30), feed([keys()]));
+    typed(&mut screen, "l", 3_000, 0);
+    assert!(place(screen.frame(), only).is_some());
+    screen.settle(9_000);
+    assert_eq!(put_off(&mut screen), NONE);
+    assert!(in_queue(screen.frame(), "Rotate the signing keys").is_some());
+    typed(&mut screen, "look", 10_000, 90);
+    assert!(in_prompt(&mut screen, "look"));
+    assert!(place(screen.frame(), only).is_none());
+    // The same with the pill.
+    let home = home([keys()]);
+    let later = [Code::Right, Code::Right, Code::Enter];
+    assert_eq!(press(&mut entered(&home), &home, &later), say(only));
+}
+
 /// A wide pane may already show the next request in the preview.
 fn in_queue(frame: &Frame, words: &str) -> Option<(u16, u16)> {
     let mut rows = frame
@@ -1926,7 +2078,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Code::Right),
         1 => proptest::sample::select(vec![
             Code::Tab, Code::Left, Code::Esc, Code::PageDown, Code::PageUp, Code::Home,
-            Code::End, Code::Char('a'), Code::Char('y'), Code::Char(' '),
+            Code::End, Code::Char('a'), Code::Char('y'), Code::Char(' '), Code::Char('l'),
         ]),
     ];
     let alone = Just((false, false, false));

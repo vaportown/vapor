@@ -556,13 +556,12 @@ async fn launch(
     instead: Option<String>,
     program: String,
 ) -> Result<(), No> {
-    let started = Started::of(task).map(|started| started.family.client());
-    let client = match (started, task.provider) {
-        (Some(Client::OpenCode), _) => "opencode",
-        // The conversation may have moved to another client since the start.
-        (_, ProviderKind::Claude) => "claude",
-        (_, ProviderKind::Codex) => "codex",
-        (_, ProviderKind::Antigravity) => "agy",
+    // The conversation may have moved to another client since the start.
+    let client = match super::sessions::client(task) {
+        Client::Claude => "claude",
+        Client::Codex => "codex",
+        Client::Antigravity => "agy",
+        Client::OpenCode => "opencode",
     };
     let key = task.facets.get(OPENING).and_then(|key| key.as_str());
     let opening = session_id(key.unwrap_or(&task.id));

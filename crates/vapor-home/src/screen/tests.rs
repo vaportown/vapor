@@ -143,6 +143,10 @@ impl Part for FakePart {
         self.hear(format!("{:?}", key.code)).unwrap_or(default)
     }
 
+    fn take_back(&mut self, asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        self.note(format!("take back {}", asked.is_some()));
+    }
+
     fn tap(&mut self, tap: &Tap, _home: &Home, _cx: &Cx) -> Did {
         self.hear(format!("tap {}", tap.0)).unwrap_or(Did::Done)
     }
@@ -490,6 +494,51 @@ fn letters_and_pasted_text_reach_the_prompt_from_anywhere() {
     stage.parts[SESSIONS].answer(Did::Done);
     stage.press(Code::Char('y'), 1_000);
     assert_eq!(stage.screen.focus, Which::Sessions);
+}
+
+// [screen.letters]
+#[test]
+fn a_letter_that_acted_is_taken_back_and_typed_when_a_sentence_follows() {
+    let later = || HomeRequest::Later { need: "a".into() };
+    let mut stage = Stage::new();
+    stage.press(Code::Down, 1_000);
+    stage.parts[SESSIONS].heard();
+    stage.parts[SESSIONS].answer(Did::Letter(Some(Then::Ask(later()))));
+    stage.press(Code::Char('x'), 2_000);
+    stage.parts[SESSIONS].answer(Did::Letter(None));
+    stage.press(Code::Char('x'), 2_500);
+    assert_eq!(stage.screen.focus, Which::Sessions);
+    stage.parts[PROMPT].heard();
+    stage.press(Code::Char('y'), 3_099);
+    let heard = [
+        "Char('x')",
+        "Char('x')",
+        "take back false",
+        "take back true",
+        "leave",
+    ];
+    assert_eq!(stage.parts[SESSIONS].heard(), heard);
+    let typed = ["enter Below", "Char('x')", "Char('x')", "Char('y')"];
+    assert_eq!(stage.parts[PROMPT].heard(), typed);
+    stage.screen.settle(9_000);
+    assert!(stage.screen.effects().is_empty());
+
+    // The prompt can have such a letter, too, while its text is empty.
+    stage.parts[PROMPT].answer(Did::Letter(Some(Then::Say("Ultra".into()))));
+    stage.press(Code::Char('u'), 10_000);
+    assert!(stage.text().iter().any(|row| row.contains("Ultra")));
+    stage.press(Code::Char('p'), 10_100);
+    assert!(!stage.text().iter().any(|row| row.contains("Ultra")));
+    let typed = ["Char('u')", "take back false", "Char('u')", "Char('p')"];
+    assert_eq!(stage.parts[PROMPT].heard(), typed);
+
+    // The daemon hears of it once no sentence can follow.
+    stage.parts[PROMPT].answer(Did::Letter(Some(Then::Ask(later()))));
+    stage.press(Code::Char('u'), 11_000);
+    assert!(stage.screen.effects().is_empty());
+    stage.press(Code::Char('p'), 11_600);
+    assert_eq!(stage.screen.effects(), [Effect::Ask(1, later())]);
+    assert_eq!(stage.parts[PROMPT].heard(), ["Char('u')", "Char('p')"]);
 }
 
 #[test]

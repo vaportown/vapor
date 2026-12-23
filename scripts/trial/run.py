@@ -48,8 +48,8 @@ def keep(root, out):
 
 
 def together(names, programs, out):
-    """Runs these journeys side by side, each in its own process and home. They mostly wait, so two fit on a core. Returns how many failed."""
-    room, running, failed = (os.cpu_count() or 2) * 2, {}, 0
+    """Runs these journeys side by side, each in its own process and home. They mostly wait, so three fit on a core. Returns how many failed."""
+    room, running, failed = (os.cpu_count() or 2) * 3, {}, 0
     result = open(out / "result.txt", "w")
     while names or running:
         while names and len(running) < room:
