@@ -1866,6 +1866,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                             effort: None,
                             ultra: false,
                             folder: None,
+                            login: None,
                         };
                         let draft = HomeReply::Draft { prompt: word, choice };
                         t.prompt.reply_to(&open, draft, &t.home, &t.cx);
