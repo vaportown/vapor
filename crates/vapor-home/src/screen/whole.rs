@@ -341,18 +341,54 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
 
 #[test]
 fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
-    walk(48);
+    walk(48, ways());
 }
 
 /// Now and then the few days above miss something, and somebody else finds it.
 #[test]
 #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
 fn a_terminal_shows_the_frame_on_thousands_of_days() {
-    walk(1_500);
+    walk(1_500, ways());
 }
 
-/// Draws a day after up to thirty things that happen, this many times.
-fn walk(cases: u32) {
+/// It once kept a row about a session that the new day no longer had.
+#[test]
+fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
+    let here = Here {
+        clients: vec![(Client::Claude, Found::NotInstalled)],
+        ..computer(false)
+    };
+    let day = |counts| Day {
+        home: 0,
+        words: Vec::new(),
+        counts,
+    };
+    let enter = Key {
+        alt: true,
+        shift: true,
+        ..Key::plain(Code::Enter)
+    };
+    let acts = vec![
+        Act::Key(enter),
+        Act::Wait(400),
+        Act::Tap(0, 7),
+        Act::Day(day([0; 4])),
+        Act::Wait(400),
+        Act::Wait(0),
+    ];
+    walk(1, Just((here, day([1, 1, 0, 0]), acts, false)));
+}
+
+/// What setup finds, the first day, what happens then, and whether there are pictures.
+type Way = (Here, Day, Vec<Act>, bool);
+
+fn ways() -> impl Strategy<Value = Way> {
+    let acts = proptest::collection::vec(act(), 0..30);
+    (here(), day(), acts, any::<bool>())
+}
+
+/// Draws a day after everything that happens on the way, this many times.
+fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
     let config = ProptestConfig {
         cases,
         // Few steps say more about what went wrong than many.
@@ -360,12 +396,7 @@ fn walk(cases: u32) {
         failure_persistence: None,
         ..ProptestConfig::default()
     };
-    proptest!(config, |(
-        here in here(),
-        first in day(),
-        acts in proptest::collection::vec(act(), 0..30),
-        pictures in any::<bool>(),
-    )| {
+    proptest!(config, |((here, first, acts, pictures) in ways)| {
         let theme = Theme {
             colors: Some(Colors { ink: Rgb([20; 3]), paper: Rgb([250; 3]) }),
             pictures,
