@@ -274,6 +274,13 @@ impl Sessions {
             line.left.pop();
             line.left.extend(title);
         }
+        // The sign opens the chapters, as the right arrow does. The rest of the row opens the
+        // session.
+        if !draw.chapters.get(id).is_empty()
+            && let Some(Piece::Text { tap, .. }) = line.left.first_mut()
+        {
+            *tap = Some(Tap(format!("chapters {id}")));
+        }
         (line.key, line.tap) = (id.into(), tap.clone());
         rows.push((Some(Item::Session(id.into())), line));
         if self.told_rows(draw, session) > 0 {
@@ -345,7 +352,7 @@ impl Sessions {
                 .pieces(tone, usize::MAX)
         };
         for chapter in chapters {
-            let id = format!("{}/{}", session.id, chapter.number);
+            let id = chapter_key(chapter);
             let new = |indent: usize, left| Line {
                 indent: u16::try_from(indent).unwrap_or(u16::MAX),
                 tap: Some(Tap(format!("open {}", session.id))),
@@ -382,6 +389,11 @@ impl Sessions {
             }));
         }
     }
+}
+
+/// The key of a chapter's rows, from which [`Sessions::session_of`] finds the session again.
+pub(super) fn chapter_key(chapter: &Chapter) -> String {
+    format!("{}/{}", chapter.session, chapter.number)
 }
 
 /// The last row, which leads to the closed sessions.

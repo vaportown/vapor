@@ -173,6 +173,15 @@ const fn does(session: &Session) -> &'static str {
     }
 }
 
+/// The key of the group that a session stands in.
+fn around(sections: &[Section], id: &str) -> Option<String> {
+    let has = |section: &&Section| section.sessions.iter().any(|session| session.id == id);
+    sections
+        .iter()
+        .find(has)
+        .map(|section| section.head.clone())
+}
+
 /// Opens the pane of a session, and brings a closed one back.
 fn open(home: &Home, id: &str) -> Did {
     match home.session(id) {
@@ -661,15 +670,25 @@ impl Sessions {
     /// Folds the group of a session, where the list names the groups.
     fn fold_around(&mut self, id: &str, home: &Home, cx: &Cx) {
         let sections = self.sections(home);
-        let has = |section: &&Section| section.sessions.iter().any(|session| session.id == id);
         let named = sections.iter().filter(|section| section.head != OUTSIDE);
         let several = named.count() > 1;
-        let around = sections
-            .iter()
-            .find(has)
-            .map(|section| section.head.clone());
+        let around = around(&sections, id);
         if let Some(head) = around.filter(|head| head == OUTSIDE || several && !head.is_empty()) {
             self.press_head(&head, home, cx);
+        }
+    }
+
+    /// Opens the chapters of a session, or closes them, after a tap. The preview can be about a
+    /// session in a folded group.
+    fn turn_chapters(&mut self, id: &str, home: &Home) {
+        self.at = Item::Session(id.into());
+        if self.told.remove(id) {
+            return;
+        }
+        self.told.insert(id.into());
+        let around = around(&self.sections(home), id);
+        if let Some(head) = around.filter(|head| self.folded(head)) {
+            self.turn(&head);
         }
     }
 
@@ -755,6 +774,7 @@ impl Part for Sessions {
             }
             ("sort", _) => self.reorder(home, cx),
             ("head", head) => self.press_head(head, home, cx),
+            ("chapters", id) => self.turn_chapters(id, home),
             ("open", id) => {
                 self.at = Item::Session(id.into());
                 did = open(home, id);

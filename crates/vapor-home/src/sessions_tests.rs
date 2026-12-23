@@ -832,6 +832,38 @@ fn chapters_open_under_their_session() {
     assert!(matches!(did, Did::And(Then::Say(_))));
 }
 
+// [sessions.chapters] [screen.tap]
+#[test]
+fn a_tap_on_the_sign_opens_the_chapters_and_a_second_one_closes_them() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    let sign = |part: &Sessions, home: &Home, id: &str| {
+        let mut lines = part.lines(home, &cx(75)).into_iter();
+        let row = lines.find(|line| line.key == id).unwrap();
+        match &row.left[0] {
+            Piece::Text { tap, .. } => tap.clone(),
+            _ => None,
+        }
+    };
+    let tap = sign(&part, &home, "s0").unwrap();
+    assert_eq!(part.tap(&tap, &home, &cx(75)), Did::Done);
+    assert!(draw(&part, &home, 75).contains("   4  Fix the race"));
+    part.tap(&tap, &home, &cx(75));
+    assert!(part.told.is_empty());
+    assert_eq!(part.at, Item::Session("s0".into()));
+    // Without chapters the sign is a part of the row, which opens the session.
+    assert_eq!(sign(&part, &home, "s1"), None);
+
+    // The preview can lead to one in a folded group.
+    let mut outside = home.sessions.iter().filter(|s| s.place == Place::Elsewhere);
+    let id = outside.next().unwrap().id.clone();
+    home.chapters[0].session.clone_from(&id);
+    assert!(!titles(&part, &home).contains(&home.session(&id).unwrap().title));
+    part.tap(&Tap(format!("chapters {id}")), &home, &cx(75));
+    assert_eq!(part.at, Item::Session(id));
+    assert!(draw(&part, &home, 75).contains("   1  Set up the branch"));
+}
+
 #[test]
 fn a_session_that_closes_is_looked_up_again() {
     let mut home = busy();

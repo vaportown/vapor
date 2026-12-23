@@ -9,7 +9,7 @@
 
 use crate::fit::{self, Token};
 use crate::tiles::{doing, folder};
-use crate::view::{CellWidth, Cx, Line, Tone};
+use crate::view::{CellWidth, Cx, Line, Piece, Tone};
 use vapor_proto::home::{Changing, Home, Live, PullState, Session, SessionState};
 
 /// Cells that words of any length keep before the others give way.
@@ -77,8 +77,33 @@ fn change(live: &[Live], home: &Home) -> Option<Token> {
     })
 }
 
-/// What the client and the daemon say now.
+/// Each thing that goes on in a row of its own, for the preview, and how much runs beside them.
+pub(crate) fn each(session: &Session, home: &Home, width: u16) -> (Vec<Line>, Vec<Piece>) {
+    let live = home.live(&session.id);
+    let (left, right) = match (change(live, home), session.state) {
+        (Some(change), _) => (vec![change], Vec::new()),
+        (None, SessionState::Working) => goes_on(live),
+        (None, SessionState::Done | SessionState::Closed) => (pulls(live), Vec::new()),
+        (None, _) => (Vec::new(), Vec::new()),
+    };
+    let rows = left.into_iter();
+    let rows = rows.map(|word| fit::line(vec![word], Vec::new(), width));
+    (rows.collect(), fit::line(Vec::new(), right, width).right)
+}
+
+/// What the client and the daemon say now, or where the session is.
 fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
+    let (mut left, right) = goes_on(live);
+    if left.is_empty() {
+        left = place(session);
+    } else if let Some(branch) = &session.branch {
+        left.push(Token::new(Tone::Dim, branch).or(1, ""));
+    }
+    (left, right)
+}
+
+/// What runs, and how much runs beside it, which stands at the right end.
+fn goes_on(live: &[Live]) -> (Vec<Token>, Vec<Token>) {
     let mut left: Vec<Token> = Vec::new();
     let mut right = Vec::new();
     for live in live {
@@ -91,11 +116,6 @@ fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
             ),
             live => left.extend(told(live, left.len())),
         }
-    }
-    if left.is_empty() {
-        left = place(session);
-    } else if let Some(branch) = &session.branch {
-        left.push(Token::new(Tone::Dim, branch).or(1, ""));
     }
     (left, right)
 }

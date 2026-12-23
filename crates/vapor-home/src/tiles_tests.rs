@@ -10,7 +10,7 @@ use crate::screen::{Effect, Screen, parts};
 use crate::theme::Theme;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use vapor_proto::home::{HomeEvent, HomeRequest, MomentLine};
+use vapor_proto::home::{Changing, HomeEvent, HomeRequest, Live, MomentLine, Now, PullState};
 
 fn cx(width: u16, rows: u16) -> Cx {
     Cx {
@@ -446,26 +446,31 @@ fn the_preview_has_the_chapters_and_the_whole_record() {
     let shown = |cx: &Cx| preview(&session, Some(&upload()), &chapters, &home, cx);
     let rows = shown(&cx(81, 90));
     assert_eq!(
-        text(&rows)[..13],
+        text(&rows)[..18],
         [
             "● Fix the flaky upload test  2m",
             "Opus high   Claude B 43% left   /src/vapor   fix-upload-lock",
             "",
-            " 2:40pm  Fix the race",
+            "Now  3 in the background",
+            "flaky-upload 4/8",
+            "Editing upload_test.rs",
+            "",
+            "Chapters · 4",
+            "4  Fix the race  2:40pm",
             "The retry starts before the lock is released.",
-            " 2:20pm  Reproduce it",
+            "3  Reproduce it  2:20pm",
             "Fails 3 times in 50 with two uploads.",
-            " 2:00pm  Read the queue code",
+            "2  Read the queue code  2:00pm",
             "One worker owns the lock, two can retry.",
-            " 1:40pm  Set up the branch",
+            "1  Set up the branch  1:40pm",
             "Tests pass on a fresh checkout.",
             "",
             "",
         ]
     );
-    assert!(rows[..12].iter().all(|row| row.ground == Ground::None));
-    assert!(rows[12..].iter().all(|row| row.ground == Ground::Soft));
-    let record = text(&rows[13..]).join("\n");
+    assert!(rows[..17].iter().all(|row| row.ground == Ground::None));
+    assert!(rows[17..].iter().all(|row| row.ground == Ground::Soft));
+    let record = text(&rows[18..]).join("\n");
     assert!(record.starts_with("You     The upload test fails now and then."));
     let edit = "\
 Edited  src/upload/queue.rs  +2  -2
@@ -477,9 +482,70 @@ Edited  src/upload/queue.rs  +2  -2
           Ok(())
 Ran     cargo test upload -- --count 50";
     assert!(record.ends_with(&format!("{edit}\n")), "{record}");
-    // A narrow preview has no column for the times.
-    let narrow = text(&shown(&cx(48, 90)));
-    assert_eq!(narrow[4], "Fix the race  2:40pm");
+}
+
+#[test]
+fn what_goes_on_has_rows_of_its_own_that_move_nothing_below() {
+    let mut home = busy();
+    let mut now = |state, live: &[Live]| {
+        home.live = vec![Now {
+            id: "s0".into(),
+            live: live.to_vec(),
+        }];
+        let rows = preview(&session(state), Some(&upload()), &[], &home, &cx(60, 60));
+        let rows = text(&rows);
+        let at = rows.iter().position(|row| row.starts_with("Now"));
+        let summary = rows
+            .iter()
+            .position(|row| row.starts_with("Found the race"));
+        let shown = at.map_or_else(Vec::new, |at| rows[at..summary.unwrap()].to_vec());
+        (shown, summary)
+    };
+    let doing = |words: &str| Live::Doing(words.into());
+    let steps = Live::Steps {
+        name: "review".into(),
+        done: 1,
+        of: 3,
+    };
+    let (none, at) = now(SessionState::Working, &[]);
+    assert_eq!(none, ["Now", "Working", "", ""]);
+    let one = [doing("Editing upload_test.rs"), Live::Beside(1)];
+    let one = now(SessionState::Working, &one);
+    assert_eq!(
+        one.0,
+        ["Now  1 in the background", "Editing upload_test.rs", "", ""]
+    );
+    let two = now(SessionState::Working, &[steps, doing("Reading")]);
+    assert_eq!(two.0, ["Now", "review 1/3", "Reading", ""]);
+    assert_eq!((one.1, two.1), (at, at));
+    // A change of the session itself stands alone, and one at rest has only its pull request.
+    let change = [
+        doing("Reading"),
+        Live::Changing(Changing::Compacting),
+        Live::Beside(2),
+    ];
+    let change = now(SessionState::Working, &change).0;
+    assert_eq!(change, ["Now", "Compacting its conversation", "", ""]);
+    let pull = Live::Pull {
+        number: 402,
+        state: PullState::Merged,
+        passed: 7,
+        checks: 7,
+    };
+    let merged = now(SessionState::Done, &[pull, doing("Reading")]).0;
+    assert_eq!(merged, ["Now", "PR #402 merged", ""]);
+    assert_eq!(now(SessionState::Done, &[]).0, [""; 0]);
+}
+
+#[test]
+fn a_session_that_waits_says_for_what_beside_its_chapters() {
+    let home = busy();
+    let session = session(SessionState::WaitingForUsage { until: None });
+    let chapters: Vec<_> = home.chapters[..4].iter().rev().collect();
+    let rows = text(&preview(&session, None, &chapters, &home, &cx(60, 40)));
+    let at = rows.iter().position(|row| row == "Now").unwrap();
+    assert_eq!(rows[at + 1], "No usage left.");
+    assert_eq!(rows[at + 3], "Chapters · 4");
 }
 
 #[test]
@@ -494,12 +560,31 @@ fn a_long_list_of_chapters_leaves_room_for_the_record() {
     };
     let all: Vec<_> = (1..=30).rev().map(chapter).collect();
     let all: Vec<_> = all.iter().collect();
-    let rows = preview(&session, Some(&upload()), &all, &busy(), &cx(81, 37));
-    let rows = text(&rows);
-    assert_eq!(rows[3], "    Wed  Chapter 30");
-    assert_eq!(rows[13], "    Wed  Chapter 25");
-    assert_eq!(rows[15], "24 earlier");
+    let shown = |tiles| {
+        let cx = Cx {
+            tiles,
+            ..cx(81, 37)
+        };
+        preview(&session, Some(&upload()), &all, &busy(), &cx)
+    };
+    let lines = shown(false);
+    let rows = text(&lines);
+    let at = rows.iter().position(|row| row == "Chapters · 30  → all");
+    let chapters = &rows[at.unwrap() + 1..][..13];
+    assert_eq!(chapters[0], "30  Chapter 30  Wed");
+    assert_eq!(chapters[10..], ["25  Chapter 25  Wed", "It went well.", ""]);
     assert!(rows.contains(&"Ran     cargo test upload -- --count 50".into()));
+    // The list beside it has all of them. Tiles have no place for them.
+    let tap = |lines: &[Line]| {
+        let pieces = lines.iter().flat_map(|line| &line.right);
+        let mut taps = pieces.filter_map(|piece| match piece {
+            Piece::Text { tap, .. } => tap.clone(),
+            _ => None,
+        });
+        taps.next()
+    };
+    assert_eq!(tap(&lines), Some(Tap("chapters s0".into())));
+    assert_eq!(tap(&shown(true)), None);
 }
 
 #[test]
@@ -861,6 +946,10 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
             "list stops after the first thousand rows, and add",
             "a test that covers more than one page",
             "Opus high   /src/vapor",
+            "",
+            "Now  3 in the background",
+            "flaky-upload 4/8",
+            "Editing upload_test.rs",
         ]
     );
     let silent = Recent {
@@ -936,7 +1025,9 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
         }
         let rows = preview(session, recent, &[], &home, &cx(81, 80));
         let blank = |row: &Line| row.text().trim().is_empty() && row.ground == Ground::None;
-        assert!(!rows.windows(2).any(|two| two.iter().all(blank)));
+        // One that works keeps a row for the second thing that goes on.
+        let blanks = 2 + usize::from(session.state == SessionState::Working);
+        assert!(!rows.windows(blanks).any(|rows| rows.iter().all(blank)));
         assert!(!rows.last().is_some_and(blank), "{:?}", text(&rows));
     }
     let long = home.needs.iter().map(|need| need.text.lines().count());

@@ -31,9 +31,6 @@ const HEAD: usize = 4;
 const LOWEST: usize = HEAD + 3;
 /// The verbs stand in a column of their own, so that what they are about lines up.
 const VERB: usize = 8;
-/// The times of chapters do the same in a preview with this many columns.
-const TIME: usize = 9;
-const WIDE: u16 = 60;
 /// Cells for the age of a session, or for the time or the day it was closed, with a space before.
 const AGE: usize = 8;
 /// Rows of a command, or of what the person asked. The session itself has the rest.
@@ -142,8 +139,9 @@ fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Li
     on(ground, 1, width, rows)
 }
 
-/// More about a session: where it runs, its chapters, and what it did last. `chapters` has the
-/// newest one first. Everything fits in `cx.rows`, so the newest words are in view.
+/// More about a session: where it runs, what goes on, its chapters, and what it did last.
+/// `chapters` has the newest one first. Everything fits in `cx.rows`, so the newest words are in
+/// view.
 pub fn preview(
     session: &Session,
     recent: Option<&Recent>,
@@ -182,11 +180,17 @@ pub(crate) fn found(
         );
     }
     rows.extend(facts(session, home, under(cx)));
-    let about = if chapters.is_empty() {
-        let subtitle = subtitle(session, home, cx, 3, Tone::Text).into_iter();
-        subtitle.map(row).collect()
-    } else {
-        contents(chapters, at, cx, mark)
+    let words = subtitle(session, home, cx, 3, Tone::Text).into_iter();
+    let words: Vec<_> = words.map(row).collect();
+    // What it waits for goes on now. Its summary is about what it did.
+    let (asks, did) = match session.state {
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => (words, Vec::new()),
+        _ => (Vec::new(), words),
+    };
+    let now = now(session, home, cx, asks);
+    let about = match chapters {
+        [] => did,
+        _ => contents(session, chapters, at, cx, mark),
     };
     let mut add = |part: Vec<Line>| {
         if !part.is_empty() {
@@ -195,12 +199,34 @@ pub(crate) fn found(
         }
         all.saturating_sub(rows.len() + 1)
     };
+    add(now);
     let left = add(about);
     let more = recent.is_some_and(|recent| recent.more);
     add(record(past(session, recent), cx.width, left, more));
     rows.truncate(all);
+    while rows.last() == Some(&Line::blank()) {
+        rows.pop();
+    }
     for row in &mut rows {
         row.key.clone_from(&session.id);
+    }
+    rows
+}
+
+/// What goes on in the session, one thing in each row, and what it `asks`. While it works, there
+/// are at least two rows, so nothing below moves when the first or the second thing comes or goes.
+fn now(session: &Session, home: &Home, cx: &Cx, asks: Vec<Line>) -> Vec<Line> {
+    let (rows, beside) = doing::each(session, home, cx.width.saturating_sub(2));
+    let rows = rows.into_iter().map(|line| Line { indent: 2, ..line });
+    let mut rows: Vec<_> = rows.chain(asks).collect();
+    if session.state == SessionState::Working {
+        if rows.is_empty() {
+            rows.push(words(Tone::Dim, "Working"));
+        }
+        rows.resize(rows.len().max(2), Line::blank());
+    }
+    if !rows.is_empty() {
+        rows.insert(0, Line::heading("", "Now").right(beside));
     }
     rows
 }
@@ -870,7 +896,8 @@ pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
     let own = session.family.and_then(|family| limit(Some(family)));
     let own = own.map(|limit| format!("{} {}% left", limit.name, limit.left));
     let place = [Some(folder(&session.folder)), session.branch.clone()];
-    let facts = [Some(model(session)), name, own].into_iter().chain(place);
+    let facts = [Some(release(session, home)), name, own];
+    let facts = facts.into_iter().chain(place);
     in_rows(facts.flatten(), width)
 }
 
@@ -908,44 +935,51 @@ pub(crate) fn time(at: Secs, now: Secs, utc_offset: i32) -> String {
 }
 
 /// The chapters, in about a third of the preview. The record needs the rest. When this one has
-/// no room among the newest, the list starts with it.
-fn contents(chapters: &[&Chapter], at: usize, cx: &Cx, mark: &Mark<'_>) -> Vec<Line> {
-    let (rows, shown) = newest(chapters, cx, mark);
-    if at < shown || at >= chapters.len() {
-        return rows;
+/// no room among the newest, the rows start with it. The heading leads to all of them, which
+/// the list beside the preview has.
+fn contents(
+    session: &Session,
+    chapters: &[&Chapter],
+    at: usize,
+    cx: &Cx,
+    mark: &Mark<'_>,
+) -> Vec<Line> {
+    let (mut rows, mut shown) = newest(chapters, cx, mark);
+    if (shown..chapters.len()).contains(&at) {
+        (rows, shown) = newest(&chapters[at..], cx, mark);
     }
-    let (mut rows, _) = newest(&chapters[at..], cx, mark);
-    rows.insert(0, words(Tone::Dim, format!("{at} later")));
+    let mut heading = Line::heading("", "Chapters");
+    let count = format!(" · {}", chapters[0].number);
+    heading.left.push(Piece::new(Tone::Dim, count));
+    if shown < chapters.len() && !cx.tiles {
+        let all = Piece::tap(Tone::Dim, "→ all", format!("chapters {}", session.id));
+        heading.right.push(all);
+    }
+    rows.insert(0, heading);
     rows
 }
 
 /// As many chapters as there is room for, and how many those are.
 fn newest(chapters: &[&Chapter], cx: &Cx, mark: &Mark<'_>) -> (Vec<Line>, usize) {
     let most = usize::from(cx.rows / 3);
-    let column = if cx.width >= WIDE { TIME } else { 0 };
+    let last = chapters.first().map(|chapter| chapter.number);
+    let digits = last.unwrap_or_default().to_string().len();
     let mut rows = Vec::new();
     for (i, chapter) in chapters.iter().enumerate() {
         let time = time(chapter.at, cx.now, cx.utc_offset);
+        let number = format!("{:>digits$}  ", chapter.number);
         let mut title = row(mark(&chapter.title, Text::Title, Tone::Text));
-        if column == 0 {
-            title.right = vec![Piece::new(Tone::Dim, time)];
-        } else {
-            // Two pieces, because the layout moves a row that begins with a space on both
-            // sides of its first words.
-            let time = Piece::new(Tone::Dim, format!("{time:>7}"));
-            title.left.splice(0..0, [time, Piece::new(Tone::Dim, "  ")]);
-        }
+        title.left.insert(0, Piece::new(Tone::Dim, number));
+        title.right = vec![Piece::new(Tone::Dim, time)];
         // The first one is what the session works on.
         let tone = if i == 0 { Tone::Text } else { Tone::Dim };
-        let summary = start(&chapter.summary, under(cx).saturating_sub(column), 3);
+        let summary = start(&chapter.summary, under(cx).saturating_sub(digits + 2), 3);
         if i > 0 && rows.len() + 1 + summary.len() > most {
-            let earlier = chapters.len() - i;
-            rows.push(words(Tone::Dim, format!("{earlier} earlier")));
             return (rows, i);
         }
         rows.push(title);
         rows.extend(summary.iter().map(|text| Line {
-            indent: 2 + column as u16,
+            indent: (digits + 4) as u16,
             ..row(mark(text, Text::Summary, tone))
         }));
     }
