@@ -7125,6 +7125,67 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(host.as_string().matches("RECEIVED_HANDOFF").count(), 1);
     }
 
+    // [limit.safe]
+    fn real_pty_a_missing_folder_keeps_the_original_client_in_charge() {
+        let dir = unique_temp_dir("missing-folder");
+        let project = dir.join("project");
+        fs::create_dir(&project).unwrap();
+        let store = LocalPoolStore::in_memory();
+        for id in ["codex:a", "codex:b"] {
+            let mut login = make_claude_account(id, id, &dir.join(id));
+            login.provider = ProviderKind::Codex;
+            store.upsert_account(login).unwrap();
+        }
+        let first = dir.join("original");
+        let limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT);
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\n\
+                 IFS= read -r answer && test \"$answer\" = stay || exit 3\n"
+            ),
+        );
+        let second = dir.join("replacement");
+        write_executable_script(
+            &second,
+            &format!("#!/bin/sh\n: > '{}/started'\n", dir.display()),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Codex, project.to_string_lossy());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        let home = dir.to_string_lossy().into_owned();
+        let screen = SharedBuf::default();
+        let (tx, rx) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [("[vapor] The session folder", b"stay\r".as_slice())].into(),
+            tx,
+            signal: None,
+        };
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let path = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    // Lose the folder after selection, just before the replacement starts.
+                    fs::rename(&project, project.with_file_name("moved")).unwrap();
+                    &second
+                };
+                spec.program = path.to_string_lossy().into_owned();
+                spec.env.push(("HOME".into(), home.clone()));
+                spec
+            })
+            .run_with_writer(host, Some(rx))
+            .unwrap();
+        let output = screen.as_string();
+        assert!(!dir.join("started").exists(), "{output}");
+        assert_eq!(output.matches("[vapor] ").count(), 1, "{output}");
+        assert!(output.contains("session folder"), "{output}");
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        assert_eq!(outcome.active_account_id.0, "codex:a");
+        assert!(outcome.handoff_receipts.is_empty());
+    }
+
     // [limit.wait]
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
         check_new_capacity(Some("No harness has capacity"));
@@ -9855,6 +9916,7 @@ perl -0777 -e '
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
+        real_pty_a_missing_folder_keeps_the_original_client_in_charge,
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_moves_to_a_new_harness_after_a_single_startup_exit,

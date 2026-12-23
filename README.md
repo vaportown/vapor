@@ -19,7 +19,7 @@ Install Vapor on the machine running Rex and your coding client. Sign in through
 
 ### Install by hand
 
-The installer fetches a [published release](https://github.com/vaportown/vapor/releases) for Apple silicon Macs or Linux on x86-64 or ARM64. To try the screen in this checkout, [build from source](#build-from-source).
+The installer fetches a [published release](https://github.com/vaportown/vapor/releases) for Apple silicon Macs or Linux on x86-64 or ARM64. To run this checkout instead, [build from source](#build-from-source).
 
 ```sh
 (setup=$(curl -fsSL https://vapor.town/install.sh) &&
@@ -74,7 +74,7 @@ cargo build --locked --bin vapor --bin vapord
 ./target/debug/vapor --help
 ```
 
-This checkout includes a preview of the Rex screen. With a matching local daemon, run `./target/debug/vapor home` in Rex to open it directly. A published release can have a different start screen.
+With a daemon of the same version running, `./target/debug/vapor --here` opens the screen in the Rex pane you are in.
 
 Read [the product spec](SPEC.md) for the behavior under test and [the contributor guide](AGENTS.md) for crate ownership, verification, and landing.
 

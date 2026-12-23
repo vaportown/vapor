@@ -25,7 +25,9 @@ use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
 
 mod screen;
+mod shell;
 pub(crate) use screen::show;
+pub(crate) use shell::{Shell, unused as unused_shell};
 
 const SCRIPT: &str = include_str!("rex_link.lua");
 
@@ -85,8 +87,15 @@ pub(crate) struct NewPane {
     pub(crate) title: String,
     pub(crate) folder: String,
     pub(crate) command: Vec<String>,
-    /// A pane whose program has ended. The new one takes its place.
-    pub(crate) instead: Option<String>,
+    /// The new pane takes the place of this one, if it makes room.
+    pub(crate) instead: Option<Old>,
+}
+
+/// An older pane. It makes room when its program has ended, or when it still shows this shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Old {
+    pub(crate) block: String,
+    pub(crate) shell: Option<Shell>,
 }
 
 /// Vapor makes at most three groups.
@@ -235,21 +244,23 @@ async fn bring(
 /// Opens a pane in the background, in a tab of its own. An error means that nothing opened and
 /// nothing will. Hold [`DaemonState::session_turn`] around it.
 pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, No> {
-    open_over(state, pane, None).await
-}
-
-/// The same, where the shell with this process ID may end with the pane that it is in.
-async fn open_over(state: &DaemonState, pane: NewPane, shell: Option<u64>) -> Result<Opened, No> {
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
     let layout = layout(state).unwrap_or_default();
-    let instead = pane.instead.and_then(|block| layout.pane(&block));
+    let old = pane.instead.as_ref();
+    let instead = old.and_then(|old| layout.pane(&old.block).zip(Some(&old.shell)));
     // The new pane keeps the name that a person gave the old one.
-    let title = instead.and_then(|old| old.named.clone());
+    let title = instead.and_then(|(old, _)| old.named.clone());
     let title = title.unwrap_or(pane.title);
-    let instead =
-        instead.map(|old| json!({"group": old.group, "block": old.block, "shell": shell}));
+    let instead = instead.map(|(old, shell)| {
+        let mut old = json!({"group": old.group, "block": old.block});
+        if let Some(shell) = shell {
+            old["shell"] = shell.pid.into();
+            old["text"] = shell.text.as_str().into();
+        }
+        old
+    });
     // Vapor's screen leaves nothing to read when it quits.
     let closes = pane.group == OurGroup::Screen;
     // The person may have closed the group a moment ago. Then Vapor makes another.
@@ -846,17 +857,22 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     // Opened for reading too, so that this doesn't wait for the script.
     let commands = OpenOptions::new().read(true).write(true).open(&pipe)?;
     let (lines, out) = io::pipe()?;
-    let mut script = Command::new(program)
-        .args(["--autostart=false", "do", "-e", SCRIPT, "--all", "--args"])
+    // As an argument, the script would fill every list of processes.
+    let mut rex = Command::new(program)
+        .args(["--autostart=false", "do", "-", "--all", "--args"])
         .arg(json!({"pipe": pipe, "oldest": OLDEST}).to_string())
         // A daemon that was started from a Rex pane must not act as that pane.
         .env_remove("REX_BLOCK")
         .env_remove("REX_SESSION")
         .env_remove("REX_WINDOW")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(out.try_clone()?)
         .stderr(out)
         .spawn()?;
+    if let Some(mut script) = rex.stdin.take() {
+        // A Rex that doesn't take it says why, below.
+        let _ = script.write_all(SCRIPT.as_bytes());
+    }
     state.rex_link().now().commands = Some(commands);
     // The daemon has to be free to end while this waits for a line.
     drop(state);
@@ -870,8 +886,8 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
             Err(_) => ended.words = line,
         }
     }
-    let _ = script.kill();
-    let _ = script.wait();
+    let _ = rex.kill();
+    let _ = rex.wait();
     if ended.socket.is_none() {
         ended.socket = socket_in(&ended.words);
     }
