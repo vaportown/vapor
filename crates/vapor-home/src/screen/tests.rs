@@ -299,8 +299,11 @@ fn need(id: &str, text: &str) -> vapor_proto::home::Need {
         mission: None,
         text: text.into(),
         detail: None,
+        held: None,
+        care: false,
         reply: Reply::Pane,
         since: 0,
+        until: None,
         seen: "1".into(),
     }
 }

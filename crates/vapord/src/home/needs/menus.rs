@@ -263,7 +263,7 @@ impl Menus {
         }
     }
 
-    pub(crate) fn forget(&self, session: &str) {
+    pub(super) fn forget(&self, session: &str) {
         self.lock().remove(session);
     }
 }

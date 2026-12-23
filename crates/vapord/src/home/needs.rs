@@ -7,6 +7,7 @@
 //! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
 //! request and the two answers that Vapor can press.
 
+mod held;
 pub(crate) mod lost;
 mod menus;
 
@@ -17,6 +18,7 @@ use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::{Delivery, Shown};
 use serde_json::json;
+use vapor_core::approval::needs_care;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
@@ -38,11 +40,12 @@ const CHANGED: &str = "It changed. Open the session.";
 const CLOSED: &str = "The session is closed.";
 const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
 
-/// The live menus and the last list this daemon could show. The list is
-/// only for display. Neither survives a daemon restart.
+/// The live menus, why Vapor left requests to the person, and the last list this daemon could
+/// show. The list is only for display. None of them survives a daemon restart.
 #[derive(Default)]
 pub(crate) struct Menus {
     live: menus::Menus,
+    pub(crate) held: held::Held,
     last: std::sync::Mutex<Vec<Need>>,
 }
 
@@ -50,6 +53,13 @@ impl std::fmt::Debug for Menus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // A question or command may contain private text.
         f.write_str("Menus")
+    }
+}
+
+impl Menus {
+    pub(crate) fn forget(&self, session: &str) {
+        self.live.forget(session);
+        self.held.forget(session);
     }
 }
 
@@ -162,8 +172,16 @@ fn need(
         mission,
         text: text(content),
         detail: None,
+        held: None,
+        care: false,
         reply: reply(content),
         since: row.life.opened.millis() / 1000,
+        until: content
+            .request
+            .as_ref()
+            .and_then(|request| request.expires)
+            .filter(|_| row.has_question_deadline())
+            .map(|at| at.millis() / 1000),
         seen: row.life.updated.millis().to_string(),
     };
     if ended && row.has_question_deadline() {
@@ -173,11 +191,21 @@ fn need(
         describe_interruptions(state, &mut need.text);
     }
     if let Some(session) = prompt(row) {
-        let pid = task.and_then(|task| task.pid);
-        match state.notifications().menus.shown(session, pid) {
+        let menus = &state.notifications().menus;
+        match menus.shown(session, task.as_ref().and_then(|task| task.pid)) {
             Shown::Menu { menu, seen } => {
                 let answers = [ALLOW, REJECT].into_iter().filter_map(known).collect();
                 need.reply = wire::Reply::One { answers };
+                let place = held::Place {
+                    folder: task.as_ref().map_or("", |task| task.cwd.as_str()),
+                    home: &state.effective_home_dir(),
+                };
+                let review = menus.held.why(session, &menu.text, place);
+                // A named risk says more than any other words.
+                let why = [review, menu.held].into_iter().flatten();
+                let why = why.max_by_key(|why| needs_care(why));
+                need.care = menu.care || why.as_deref().is_some_and(needs_care);
+                need.held = why.as_deref().and_then(held::brief);
                 (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
             }
             Shown::Pressed => return None,

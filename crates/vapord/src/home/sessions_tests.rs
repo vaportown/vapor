@@ -216,8 +216,11 @@ fn a_session_in_the_queue_waits_for_the_person() {
             mission: None,
             text: String::new(),
             detail: None,
+            held: None,
+            care: false,
             reply: vapor_proto::home::Reply::Text,
             since,
+            until: None,
             seen: String::new(),
         };
         let mut sessions = [shown("a")];
