@@ -64,6 +64,9 @@ struct AcquireLease {
     /// The person lets this session use what is left for mission managers.
     #[serde(default)]
     use_reserve: bool,
+    /// The session opens again while no login has room.
+    #[serde(default)]
+    at_limit: bool,
 }
 
 /// Request payload for `POST /v1/leases/renew`.
@@ -794,11 +797,12 @@ async fn acquire_lease(
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
     Json(ask): Json<AcquireLease>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
-    state
-        .acquire_from(ask.lease, local, ask.use_reserve)
-        .await
-        .map(Json)
-        .map_err(internal_error)
+    let lease = if ask.at_limit {
+        state.acquire_at_limit(ask.lease, local).await
+    } else {
+        state.acquire_from(ask.lease, local, ask.use_reserve).await
+    };
+    lease.map(Json).map_err(internal_error)
 }
 
 #[derive(Deserialize)]
@@ -1611,9 +1615,11 @@ mod tests {
         assert!(!check(next.token, &capability).await);
     }
 
-    /// The wrapper of a session that began under an earlier version sends and reads less.
+    /// The person can let a session use what is left for managers, and one that opens again
+    /// can wait on a full login. The wrapper of a session that began under an earlier version
+    /// sends and reads less.
     #[tokio::test]
-    async fn a_session_uses_what_is_left_for_managers_only_when_the_person_lets_it() {
+    async fn a_login_with_little_or_no_room_goes_only_to_a_session_that_asks_for_it() {
         use axum::body::{Body, to_bytes};
         use axum::http::Request;
         use serde_json::{Value, json};
@@ -1649,6 +1655,13 @@ mod tests {
             let answer = post("/v1/leases/renew", &renew).await;
             assert_eq!(answer, json!({"renewed": true, "leave": on}));
         }
+        let mut full = nearly_full_login();
+        full.usage.as_mut().unwrap().weekly.as_mut().unwrap().used = vapor_proto::BasisPoints::FULL;
+        state.upsert_account(full).await.unwrap();
+        assert_eq!(post("/v1/leases/acquire", &ask).await, Value::Null);
+        ask["at_limit"] = true.into();
+        let lease = post("/v1/leases/acquire", &ask).await;
+        assert_eq!(lease["account_id"], "codex:a");
     }
 
     #[tokio::test]

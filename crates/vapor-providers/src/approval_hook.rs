@@ -59,8 +59,8 @@ fn is_shell_safe_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.')
 }
 
-/// Shell-quote an executable path for POSIX `sh -c` hook execution.
-fn shell_quote(path: &str) -> String {
+/// Shell-quote a path as one word for a POSIX shell.
+pub fn shell_quote(path: &str) -> String {
     if !path.is_empty() && path.bytes().all(is_shell_safe_char) {
         return path.to_owned();
     }
@@ -348,17 +348,19 @@ pub fn apply(
     }
 }
 
-/// Returns whether a `--settings` JSON string contains only Vapor's own injected
-/// `PermissionRequest` hook (and optionally `skipWorkflowUsageWarning: true`), so
-/// fuel metering does not treat the ephemeral approval hook as a custom user flag.
+/// Returns whether a `--settings` JSON string contains only what Vapor itself puts there: its
+/// `PermissionRequest` hook, Ultra on or off, or both (and optionally
+/// `skipWorkflowUsageWarning: true`). None of them changes what a launch is billed as or which
+/// conversation it opens, so such a launch counts as one without settings.
 pub fn is_vapor_claude_settings(raw: &str) -> bool {
     let Ok(obj) = serde_json::from_str::<Map<String, Value>>(raw) else {
         return false;
     };
-    let mut saw_vapor_hook = false;
+    let mut from_vapor = false;
     for (k, v) in &obj {
         match k.as_str() {
             "skipWorkflowUsageWarning" if v == &Value::Bool(true) => {}
+            "ultracode" if v.is_boolean() => from_vapor = true,
             "hooks" => {
                 let Some(hooks_obj) = v.as_object() else {
                     return false;
@@ -400,7 +402,7 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
                     return false;
                 };
                 if is_valid_quoted_exe(exe) {
-                    saw_vapor_hook = true;
+                    from_vapor = true;
                 } else {
                     return false;
                 }
@@ -408,7 +410,7 @@ pub fn is_vapor_claude_settings(raw: &str) -> bool {
             _ => return false,
         }
     }
-    saw_vapor_hook
+    from_vapor
 }
 
 #[cfg(test)]
@@ -490,6 +492,32 @@ mod tests {
         assert_eq!(model_value.argv[1], "--settings");
         assert_eq!(model_value.argv[2], "--settings");
         assert!(is_vapor_claude_settings(&model_value.argv[3]));
+    }
+
+    #[test]
+    fn a_launch_with_ultra_still_counts_as_one_without_settings() {
+        for on in [true, false] {
+            let own = json!({ "ultracode": on }).to_string();
+            assert!(is_vapor_claude_settings(&own), "without the hook");
+            let mut s = spec("claude", &["--settings", &own]);
+            let applied = apply(
+                ProviderKind::Claude,
+                &mut s,
+                Path::new("/usr/local/bin/vapor"),
+                None,
+            );
+            assert_eq!(applied, Applied::Merged);
+            assert!(is_vapor_claude_settings(&s.argv[1]), "{}", s.argv[1]);
+            let parsed: Value = serde_json::from_str(&s.argv[1]).unwrap();
+            assert_eq!(parsed["ultracode"], Value::Bool(on));
+        }
+        for other in [
+            r#"{"ultracode":"yes"}"#,
+            r#"{"ultracode":true,"apiKeyHelper":"key"}"#,
+            "{}",
+        ] {
+            assert!(!is_vapor_claude_settings(other), "{other}");
+        }
     }
 
     #[test]

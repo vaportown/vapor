@@ -21,6 +21,7 @@ fn cx(width: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     }
@@ -67,6 +68,11 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         waiting: Vec::new(),
         log: Vec::new(),
         updated: NOW - 3 * 86_400,
+        code: String::new(),
+        fuel: None,
+        limit: None,
+        models: Vec::new(),
+        every: None,
     }
 }
 

@@ -628,6 +628,7 @@ fn an_answer_that_doesnt_fit_is_refused() {
 fn a_worker_runs_on_any_client() {
     for model in Family::ALL {
         let mut bed = Bed::new();
+        bed.mission.models = vec![model];
         bed.wait(120);
         let start = Act::Start {
             client: model.client(),
@@ -639,6 +640,99 @@ fn a_worker_runs_on_any_client() {
         assert_eq!(bed.worker("w1").model, model);
         assert_eq!(bed.todo(), [open(W1, "w1", None)]);
     }
+}
+
+#[test]
+fn a_manager_cannot_order_ultra_or_persistent_as_a_level() {
+    for level in [Effort::Ultra, Effort::Persistent, Effort::High] {
+        let mut bed = Bed::new();
+        bed.wait(120);
+        let start = Act::Start {
+            client: Client::Codex,
+            model: Family::Astra,
+            effort: Some(level),
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        assert_eq!(
+            bed.worker("w1").effort,
+            (level == Effort::High).then_some(level)
+        );
+    }
+}
+
+// A manager decides alone, so it takes nothing weaker than the person's own model.
+#[test]
+fn a_manager_hires_nothing_weaker_than_the_persons_model() {
+    for (model, allowed) in [
+        (Family::Opus, true),
+        (Family::Astra, true),
+        (Family::Neon, true),
+        (Family::Fable, false),
+        (Family::Sonnet, false),
+        (Family::Sol, false),
+        (Family::Terra, false),
+        (Family::Helium, false),
+    ] {
+        let mut bed = Bed::new();
+        assert_eq!(bed.seen.usual, Family::Opus);
+        assert!(bed.mission.models.is_empty());
+        bed.wait(120);
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        let hired = bed.manager.workers.len();
+        assert_eq!(hired, usize::from(allowed), "{model:?}");
+    }
+}
+
+#[test]
+fn a_worker_can_move_up_on_its_client_or_take_the_first_model_elsewhere() {
+    let mut bed = Bed::new();
+    bed.seen.usual = Family::Sol;
+    for (model, allowed) in [
+        (Family::Astra, true),
+        (Family::Sol, true),
+        (Family::Terra, false),
+        (Family::Opus, true),
+        (Family::Sonnet, false),
+        (Family::Neon, true),
+        (Family::Carbon, false),
+    ] {
+        let start = Act::Start {
+            client: model.client(),
+            model,
+            effort: None,
+            brief: "Fix it.".into(),
+        };
+        assert_eq!(
+            bed.view().act(&Author::Manager, &start).is_ok(),
+            allowed,
+            "{model:?}"
+        );
+    }
+}
+
+#[test]
+fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
+    let mut bed = Bed::new();
+    bed.seen.usual = Family::DeepSeek;
+    let start = Act::Start {
+        client: Client::OpenCode,
+        model: Family::DeepSeek,
+        effort: None,
+        brief: "Fix it.".into(),
+    };
+    assert_eq!(model_for(&[], Some(bed.seen.usual)), Family::Opus);
+    for by in [Author::Manager, Author::Chat, Author::Person] {
+        assert!(bed.view().act(&by, &start).is_err());
+    }
+    bed.mission.models = vec![Family::Opus, Family::DeepSeek];
+    assert!(bed.view().act(&Author::Manager, &start).is_ok());
 }
 
 #[test]
@@ -936,6 +1030,18 @@ fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
     assert_eq!(bed.mission.check_at, Some(first + HOUR));
     bed.wait(first + HOUR - bed.now);
     assert_eq!(bed.turn().id, 7);
+}
+
+#[test]
+fn a_turn_queued_on_fable_before_an_update_cannot_start() {
+    let mut bed = Bed::new();
+    bed.now += 120;
+    bed.store(bed.view().plan().unwrap());
+    let id = bed.turn().id;
+    bed.seen.turn = Some(id);
+    bed.manager.turn.as_mut().unwrap().model = Family::Fable;
+    assert!(bed.view().begin(id).is_none());
+    assert!(bed.manager.began.is_empty());
 }
 
 #[test]
@@ -1920,15 +2026,35 @@ fn a_check_from_a_wrong_clock_is_due() {
 }
 
 #[test]
-fn after_two_repairs_a_better_model_looks() {
+fn a_manager_thinks_with_opus_or_astra_only() {
+    for (client, best) in [
+        (Client::Claude, Family::Opus),
+        (Client::Codex, Family::Astra),
+    ] {
+        for repairs in 0..4 {
+            let model = manager_model(client, repairs);
+            assert_eq!(model, Some(best), "after {repairs} repairs");
+        }
+    }
+}
+
+#[test]
+fn a_repair_keeps_the_model_and_a_scheduled_check_ends_the_run_of_repairs() {
+    for client in [Client::Antigravity, Client::OpenCode] {
+        assert_eq!(manager_model(client, 0), None);
+        assert_eq!(manager_model(client, 2), None);
+    }
     let mut bed = Bed::checked();
-    for model in [Family::Opus, Family::Opus, Family::Fable] {
+    for repairs in 0..3 {
         bed.write(Author::Vapor, EntryKind::Problem, "A check failed.");
         bed.look();
-        assert_eq!(bed.turn().model, model);
+        assert_eq!(bed.turn().model, Family::Opus);
+        assert!(bed.turn().repair);
+        assert_eq!(bed.manager.repairs, repairs);
         bed.answer(bed.now + HOUR, false, Vec::new());
     }
     bed.wait(HOUR);
+    assert!(!bed.turn().repair);
     assert_eq!(bed.turn().model, Family::Opus);
     bed.answer(bed.now + HOUR, false, Vec::new());
     assert_eq!(bed.manager.repairs, 0);

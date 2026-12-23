@@ -8,7 +8,10 @@
 //!
 //! What the loop does with the lines, so that no part has to:
 //!
-//! - It puts one blank row between parts, and takes blank rows out when a wide pane is short.
+//! - It draws the heading of each part from its [`Head`], and one last row for the whole
+//!   screen from the [`Foot`] of the part with the highlight.
+//! - It puts one blank row between parts where headings take three rows, and none where they
+//!   take one.
 //! - It draws the margins, the highlight's mark, the pills, and everything that moves.
 //! - It scrolls. A part returns every row it has, and the loop keeps the marked one in view.
 //! - It sends a tap to the part that owns the row, after giving that part the highlight.
@@ -16,6 +19,7 @@
 //! - It cuts what doesn't fit and drops control characters, so any text is safe in a piece.
 
 use crate::curve::Slice;
+use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, Session, SessionState};
 
@@ -26,6 +30,8 @@ pub enum Tone {
     Text,
     /// The title of a row.
     Title,
+    /// The name in a heading. The painter makes its capitals.
+    Name,
     /// Labels, ages, and anything that can wait.
     Dim,
     /// A word in the choice line that differs from the default.
@@ -108,6 +114,21 @@ impl Card {
             Self::Top | Self::Rule | Self::End => width - 3,
         }
     }
+}
+
+/// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
+/// and never needs to know it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Form {
+    /// A row of a part.
+    #[default]
+    Row,
+    /// A line from one end of the column to the other, with the words on it.
+    Rule,
+    /// The words of a heading between two lines. The sign stands where a row has its mark.
+    Title,
+    /// The words at the foot of the screen.
+    Foot,
 }
 
 /// Names something to click or tap. Only the part that made it reads it.
@@ -199,6 +220,14 @@ pub enum Stick {
 /// The key of the choice line. [`Then::Say`] puts its words there.
 pub const CHOICE: &str = "choice";
 
+/// The key of the heading above a list that belongs to the prompt, such as the models. The
+/// rows after it scroll by themselves.
+pub const LIST: &str = "list";
+
+/// The key of the row with a [`Head`]. That row has the highlight while the part has it and
+/// none of its own rows is marked.
+pub const HEAD: &str = "head";
+
 /// One row. The loop cuts `left` with an ellipsis before it touches `right`.
 ///
 /// A row that begins with a pill starts one cell early, and one that ends with a pill ends one
@@ -236,6 +265,9 @@ pub struct Line {
     /// cell before them. It ends at the right margin.
     pub ground: Ground,
     pub card: Card,
+    pub form: Form,
+    /// The heading belongs to the part with the highlight.
+    pub lit: bool,
 }
 
 impl Line {
@@ -244,6 +276,15 @@ impl Line {
             key: key.into(),
             left,
             ..Self::default()
+        }
+    }
+
+    /// A heading inside a part, such as `Models` under the prompt. It takes one row in every
+    /// pane and has no sign. The heading of the part itself is a [`Head`].
+    pub fn heading(key: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            form: Form::Rule,
+            ..Self::new(key, vec![Piece::new(Tone::Name, name)])
         }
     }
 
@@ -286,6 +327,113 @@ impl Line {
     }
 }
 
+/// The heading of a part, or of the preview. The part says what stands there, and the screen
+/// draws it, so that all of them look the same: in one row with a line through it, or in three
+/// rows where the pane has them. The part never needs to know which.
+///
+/// The screen picks the longest forms of the words that fit. They get the same cells in one
+/// row and in three, so no word changes with the height of the pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    pub sign: Piece,
+    /// In sentence case. The painter makes the capitals. It is empty where the words speak for
+    /// themselves, such as the model and the effort above the prompt.
+    pub name: &'static str,
+    /// What follows the name, such as `5 working` and `1 done`.
+    pub left: Vec<Token>,
+    /// A summary, or what the keys do.
+    pub right: Vec<Token>,
+    /// Clicking the heading does this, unless a word has a tap of its own.
+    pub tap: Option<Tap>,
+}
+
+impl Head {
+    /// The heading of a part, with its sign and its name.
+    #[must_use]
+    pub fn of(which: Which) -> Self {
+        let (sign, name) = which.heading();
+        Self {
+            name,
+            ..Self::about(Piece::new(Tone::Title, sign), Vec::new())
+        }
+    }
+
+    /// A heading without a name, such as the title of a session above its preview.
+    #[must_use]
+    pub const fn about(sign: Piece, left: Vec<Token>) -> Self {
+        Self {
+            sign,
+            name: "",
+            left,
+            right: Vec::new(),
+            tap: None,
+        }
+    }
+
+    /// The cells for all of its words in a column of this width. Its two ends and the sign
+    /// have theirs already.
+    #[must_use]
+    pub const fn room(width: u16) -> u16 {
+        width.saturating_sub(5)
+    }
+
+    #[must_use]
+    pub fn left(mut self, left: Vec<Token>) -> Self {
+        self.left = left;
+        self
+    }
+
+    #[must_use]
+    pub fn right(mut self, right: Vec<Token>) -> Self {
+        self.right = right;
+        self
+    }
+
+    #[must_use]
+    pub fn tap(mut self, tap: impl Into<String>) -> Self {
+        self.tap = Some(Tap(tap.into()));
+        self
+    }
+
+    /// Its rows in a column of this width: a line, the words, and another line, or all of it
+    /// in one row. `lit` says that its part has the highlight.
+    pub(crate) fn rows(self, width: u16, tall: bool, lit: bool) -> Vec<Line> {
+        let name = (!self.name.is_empty()).then(|| Token::new(Tone::Name, self.name));
+        let left = name.into_iter().chain(self.left).collect();
+        let mut words = fit::line(left, self.right, Self::room(width));
+        let space = Piece::new(Tone::Dim, if tall { "  " } else { " " });
+        words.left.splice(0..0, [self.sign, space]);
+        let row = |form, lit, words| Line {
+            form,
+            lit,
+            key: HEAD.into(),
+            tap: self.tap.clone(),
+            stick: Stick::Top,
+            ..words
+        };
+        if tall {
+            vec![
+                row(Form::Rule, lit, Line::blank()),
+                row(Form::Title, lit, words),
+                row(Form::Rule, false, Line::blank()),
+            ]
+        } else {
+            vec![row(Form::Rule, lit, words)]
+        }
+    }
+}
+
+/// The last row of the screen, which all parts share. The one with the highlight says what
+/// stands there. While it says nothing, the prompt's words do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Foot {
+    /// What the highlighted row had to shorten, written out: the whole address of a login, the
+    /// whole name of a model, a folder, or what exactly an answer does.
+    pub left: Vec<Token>,
+    /// What Enter does there.
+    pub right: Vec<Token>,
+}
+
 /// What a part may need to know to lay out its lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cx {
@@ -298,6 +446,10 @@ pub struct Cx {
     /// the short form needs. The part returns its fullest form that fits. A small screen has
     /// no such number, and then every part is as short as it can be.
     pub room: Option<u16>,
+    /// The pane has 38 rows or more, so headings take three of them. A part can then give a
+    /// row of its own to what stands in the [`Foot`] otherwise, such as the folder and the
+    /// keys under the prompt. Only the height of the pane decides this.
+    pub tall: bool,
     /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
     pub tiles: bool,
     /// The width and the rows of the preview, or nothing while there is none.
@@ -373,6 +525,19 @@ pub enum Which {
     Missions,
     Setup,
     Usage,
+}
+
+impl Which {
+    /// The sign and the name in the heading. No other place has them.
+    const fn heading(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Prompt | Self::Setup => ("≋", ""),
+            Self::Queue => ("!", "Needs you"),
+            Self::Sessions => ("◎", "Sessions"),
+            Self::Missions => ("❖", "Missions"),
+            Self::Usage => ("◔", "Usage"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,6 +616,18 @@ pub trait Part {
     /// must be quick and must not change anything.
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;
 
+    /// The heading above these rows, or none when there is nothing to say. A part can have a
+    /// heading and no rows, such as sessions in a very low pane. The heading has the highlight
+    /// then, and Enter goes to the part as always.
+    fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
+        None
+    }
+
+    /// What the last row of the screen says while this part has the highlight.
+    fn foot(&self, _home: &Home, _cx: &Cx) -> Foot {
+        Foot::default()
+    }
+
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did;
 
     /// Undo a [`Did::Letter`], because it was the start of a sentence. `asked` is what it
@@ -506,6 +683,12 @@ pub trait Part {
     /// one.
     fn preview(&self, _key: &str, _home: &Home, _cx: &Cx) -> Vec<Line> {
         Vec::new()
+    }
+
+    /// The heading above the preview, such as the title of a session. It is always quiet,
+    /// because the highlight stays in the list.
+    fn preview_head(&self, _key: &str, _home: &Home, _cx: &Cx) -> Option<Head> {
+        None
     }
 
     /// The sessions whose last steps the preview of this item shows. The loop asks the daemon
@@ -690,6 +873,27 @@ mod tests {
             assert_eq!(cut(&text, 5), format!("{pair}{pair}…"));
             assert_eq!(wrap(&format!("ab {pair}"), 4, 0), ["ab", pair]);
         }
+    }
+
+    #[test]
+    fn a_heading_keeps_its_name_when_its_other_words_have_no_room() {
+        let head = |width| {
+            let word = |text, rank, short| Token::new(Tone::Text, text).or(rank, short);
+            let left = vec![
+                word("5 working", 10, "5"),
+                word("1 done", 5, "").tap("done"),
+            ];
+            let head = Head::of(Which::Sessions).left(left);
+            let rows = head
+                .right(vec![word("/ find", 1, "")])
+                .rows(width, false, true);
+            assert_eq!(rows.len(), 1);
+            rows[0].text()
+        };
+        assert_eq!(head(60), "◎ Sessions · 5 working · 1 done  / find");
+        assert_eq!(head(40), "◎ Sessions · 5 working · 1 done");
+        assert_eq!(head(30), "◎ Sessions · 5 working");
+        assert_eq!(head(20), "◎ Sessions · 5");
     }
 
     #[test]

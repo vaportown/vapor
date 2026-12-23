@@ -26,6 +26,7 @@ fn cx(width: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         room: None,
+        tall: false,
         tiles: false,
         beside: None,
     }
@@ -46,6 +47,7 @@ fn answers(answers: &[(&str, &str)]) -> Vec<Answer> {
         id: (*id).into(),
         label: (*label).into(),
         covers: None,
+        opens: false,
     });
     answers.collect()
 }
@@ -60,8 +62,11 @@ fn need(id: &str, from: &str, text: &str, reply: Reply) -> Need {
         mission: None,
         text: text.into(),
         detail: None,
+        held: None,
+        care: false,
         reply,
         since: NOW - 240,
+        until: None,
         seen: "1".into(),
     }
 }
@@ -956,6 +961,55 @@ fn a_refusal_names_its_item_and_brings_it_back() {
     assert!(first_row(&queue, &home).contains("Rotate the signing keys"));
 }
 
+/// A step in another window: one answer opens it, and the other ends the item.
+fn step() -> Need {
+    let mut answers = answers(&[("open", "Open browser"), ("dismiss", "Dismiss")]);
+    answers[0].opens = true;
+    Need {
+        kind: NeedKind::SignIn,
+        ..need(
+            "step",
+            "Compare two libraries",
+            "Continue in Vapor Browser.",
+            Reply::One { answers },
+        )
+    }
+}
+
+// [queue.next]
+#[test]
+fn an_answer_that_opens_a_window_leaves_the_item_until_the_step_is_done() {
+    let home = home([step(), store()]);
+    let mut queue = entered(&home);
+    let before = draw(&queue, &home, WIDE);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Enter]) else {
+        panic!("no answer went out");
+    };
+    assert_eq!(draw(&queue, &home, WIDE), before);
+    // The window takes a moment, and a second press must not ask for it twice.
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "Vapor Browser didn't come forward.".into(),
+    };
+    let said = say("Compare two libraries: Vapor Browser didn't come forward.");
+    assert_eq!(queue.reply_to(&to, refused, &home, &cx(WIDE)), said);
+    assert_eq!(draw(&queue, &home, WIDE), before);
+
+    // The person closed the window and wants it again.
+    for _ in 0..2 {
+        assert_eq!(press(&mut queue, &home, &[Code::Enter]), ask(to.clone()));
+        let said = queue.reply_to(&to, HomeReply::Done, &home, &cx(WIDE));
+        assert_eq!(said, say(GOES_ON));
+        assert_eq!(draw(&queue, &home, WIDE), before);
+    }
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Right, Code::Enter]),
+        answer("step", Given::One("dismiss".into()))
+    );
+    assert!(first_row(&queue, &home).contains("Add rate limits"));
+}
+
 #[test]
 fn a_refused_answer_is_still_in_its_field() {
     let home = home([name()]);
@@ -1707,10 +1761,10 @@ fn esc_waits_until_the_terminal_has_shown_how_to_close_the_answer() {
 fn esc_repeats_a_hidden_notice_before_dropping_the_words() {
     let mut screen = a_question_went_away((80, 30));
     screen.input(Input::Paste("\nb\nc\nd\nlast".into()), 4_000);
-    // A row for the prompt, one for the notice, and four for the answer.
-    screen.resize(80, 6);
+    // A row for the prompt, two for the headings, one for the notice, and four for the answer.
+    screen.resize(80, 8);
     assert!(in_queue(screen.frame(), NOTICE).is_some());
-    screen.resize(80, 5);
+    screen.resize(80, 7);
     assert!(in_queue(screen.frame(), NOTICE).is_none());
     assert!(in_queue(screen.frame(), "last").is_some());
     screen.input(pressed(Code::Esc), 5_000);
