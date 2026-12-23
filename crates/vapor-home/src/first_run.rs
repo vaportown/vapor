@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What is left to set up, one thing at a time: Rex, a first login, the service, whether Vapor
-//! may write summaries, and a key in Rex. It shows nothing once that is done.
+//! may write summaries, and a key in Rex. It confirms the key until the highlight leaves.
 //!
 //! Most of it has to work before the daemon ever ran. So this part asks the computer itself,
 //! through [`Computer`], and never on the thread that draws.
@@ -169,6 +169,8 @@ struct Local {
     said: Option<(Tone, String)>,
     /// Rex could have a key that goes to this screen.
     lacks_key: bool,
+    /// This screen just added the key. An existing binding needs no announcement.
+    added_key: bool,
 }
 
 impl Local {
@@ -190,8 +192,9 @@ impl Local {
     }
 
     fn end(&mut self, came: Result<Option<String>, String>) {
-        if self.running.take() == Some(Act::Key(true)) {
-            self.lacks_key = came.is_err();
+        self.added_key = self.running.take() == Some(Act::Key(true)) && came.is_ok();
+        if self.added_key {
+            self.lacks_key = false;
         }
         self.said = match came {
             Ok(words) => words.map(|words| (Tone::Text, words)),
@@ -366,6 +369,8 @@ impl FirstRun {
             );
             page.gap();
             page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
+        } else if is_set_up(home) && local.added_key && cx.focused {
+            page.words(Tone::Text, "Cmd+J opens Vapor.");
         }
         if let Some((tone, words)) = &local.said
             && !page.lines.is_empty()
@@ -611,6 +616,10 @@ impl Part for FirstRun {
         if here.is_some_and(|here| !here.is_ready()) {
             self.start(None);
         }
+    }
+
+    fn leave(&mut self) {
+        lock(&self.local).added_key = false;
     }
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {

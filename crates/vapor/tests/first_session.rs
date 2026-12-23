@@ -416,8 +416,10 @@ fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
     screen.until(|text| text.contains("Add the key"));
     assert!(!settings.exists());
     screen.click("Add the key");
-    screen.until(|text| !text.contains("Cmd+J"));
+    screen.until(|text| text.contains("Cmd+J opens Vapor."));
     assert!(fs::read_to_string(settings).unwrap().contains("cmd+j"));
+    screen.press("\x1b");
+    screen.until(|text| !text.contains("Cmd+J"));
     // The key goes to the group that this prints.
     let mut key = daemon.open(&["rex", "open"]);
     assert!(key.child.wait().unwrap().success());
