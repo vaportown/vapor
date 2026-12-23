@@ -1041,7 +1041,7 @@ impl LivePty {
             },
         )?;
         pty.modes.feed(&carry.modes);
-        pty.review_route = carry.review_route.into();
+        pty.review_route = reviewer(carry.provider, carry.review_route.into());
         pty.resumed = carry.resumed.clone();
         pty.forks = carry.forks;
         pty.opening_history = carry.only_opened.then_some((0, 0));
@@ -7682,14 +7682,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // A worker starts on a login billed per token by its name. Every other session starts
-        // where the person starts it.
+        // Nobody presses Enter for what a worker costs, or a session that opens again. Where the
+        // person starts one without the name of a login, one billed per token comes last.
+        let may_cost = std::cell::Cell::new(false);
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
             if own_login.as_ref() == Some(&login.id) {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            self.config.worker && now.person_only(&self.config, login)
+            !may_cost.get() && now.person_only(&self.config, login)
                 || self.runs_less_on(login, &lists)
+                || opens.is_some() && self.opens_with_less_on(login, &lists)
         };
         loop {
             if !current() {
@@ -7769,6 +7771,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
                 }
+                if opens.is_none() && !self.config.worker && !may_cost.replace(true) {
+                    let paid = |id: &AccountId| {
+                        let mut logins = before.accounts.iter();
+                        logins.any(|l| l.id == *id && before.person_only(&self.config, l))
+                    };
+                    if before.accounts.iter().any(|login| paid(&login.id)) {
+                        (req.exclude_accounts).retain(|id| tried.contains(id) || !paid(id));
+                        continue;
+                    }
+                }
                 if at_limit || opens.is_none() {
                     return Ok(None);
                 }
@@ -7779,17 +7791,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.transport.release_lease(lease.token)?;
                 return Ok(None);
             }
-            // A login can join after the list was read. Nobody presses Enter for what a worker
-            // costs, so its login is looked at again in any case.
+            // A login can join after the list was read, and the daemon has just read one that
+            // nobody had read before. That of a worker is looked at again in any case.
             let unfit = || {
-                let mut listed = before.accounts.iter().map(|login| &login.id);
-                let known = listed.len() == 0 || listed.any(|id| *id == lease.account_id);
-                if known && !self.config.worker {
+                let is_it = |login: &&AccountRecord| login.id == lease.account_id;
+                let row = before.accounts.iter().find(is_it);
+                let joined = !before.accounts.is_empty() && row.is_none();
+                if !(joined || self.config.worker || row.is_some_and(ranking::unread)) {
                     return false;
                 }
                 before.again(self.transport.as_ref()).map_or(true, |now| {
-                    let mut logins = now.accounts.iter();
-                    logins.any(|l| l.id == lease.account_id && not_for_it(&now, l))
+                    let login = now.accounts.iter().find(is_it);
+                    login.is_some_and(|login| not_for_it(&now, login))
                 })
             };
             // A new login can win between listing accounts and taking the lease.
@@ -8621,7 +8634,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && self.judge.is_none()
             && self.spawn_customizer.is_none()
         {
-            self.approval_control.hook_route()
+            reviewer(account.provider, self.approval_control.hook_route())
         } else {
             ReviewRoute::Terminal
         };
@@ -8660,6 +8673,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             left_out.then_some(mode::LEFT_OUT)
         };
         Ok((spec, review_route, launch_notice))
+    }
+}
+
+/// Who reviews what a client asks when its connection offers `route`. Antigravity draws its menu
+/// also after a yes of a hook, so its wrapper reviews that menu, as it does for Codex.
+fn reviewer(kind: ProviderKind, route: ReviewRoute) -> ReviewRoute {
+    match (kind, route) {
+        (ProviderKind::Antigravity, ReviewRoute::Native) => ReviewRoute::Terminal,
+        (_, route) => route,
     }
 }
 
@@ -11838,6 +11860,30 @@ mod tests {
         let account = old.account.clone();
         let new = LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
         assert_eq!(new.native_id.as_deref(), Some("second"));
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn a_client_that_is_taken_over_gets_a_reviewer_that_can_answer_it() {
+        for (kind, expected) in [
+            (ProviderKind::Claude, ReviewRoute::Native),
+            (ProviderKind::Antigravity, ReviewRoute::Terminal),
+        ] {
+            let (mut old, _tx, _, _) = idle_handoff_client();
+            old.provider = kind;
+            old.review_route = ReviewRoute::Native;
+            let mut account = old.account.clone();
+            account.provider = kind;
+            let size = TermSize {
+                rows: 24,
+                cols: 100,
+            };
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let child = Box::new(FakeChild::default());
+            let new =
+                LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
+            assert_eq!(new.review_route, expected, "{kind:?}");
+        }
     }
 
     #[test]
@@ -17553,9 +17599,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 assert_eq!(&spec.argv[..2], [mode, "auto"]);
             }
             control.offer_hook(0, true);
-            let (_, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
+            let (spec, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
             control.offer_hook(0, false);
-            assert_eq!(installed, ReviewRoute::Native);
+            let hooked = spec.argv.iter().any(|arg| {
+                arg.contains("approve-hook") || arg.contains("/.local/state/vapor/hooks/agy/")
+            });
+            let native = account.provider == ProviderKind::Claude;
+            assert_eq!(installed == ReviewRoute::Native, native);
+            assert_eq!(hooked, native, "{:?}", spec.argv);
             assert_eq!(
                 runner.build_spawn_spec_with_hook(account, false).unwrap().1,
                 ReviewRoute::Terminal
@@ -17640,15 +17691,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             ApprovalMode::Auto,
             true,
         );
-        assert_eq!(agy_auto[0], "--add-dir");
-        assert!(
-            agy_auto[1].contains("/.local/state/vapor/hooks/agy/"),
-            "{agy_auto:?}"
-        );
-        assert_eq!(
-            &agy_auto[2..],
-            ["--mode", "auto", "--model", "gemini-4-neon"]
-        );
+        // Its menu comes whatever a hook says, so it gets none.
+        assert_eq!(agy_auto, ["--mode", "auto", "--model", "gemini-4-neon"]);
         for explicit in [
             &["--mode", "plan"][..],
             &["--mode=accept-edits"][..],

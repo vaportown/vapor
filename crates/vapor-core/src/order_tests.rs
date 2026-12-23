@@ -534,6 +534,15 @@ fn cases() -> Vec<Case> {
         ),
         lacking(
             at_limit(
+                "the same, and no other client has room",
+                "A",
+                vec![week("A", 0.0, 72.0), week("B", 60.0, 80.0)],
+                "8 wait for A, 72 h 0 min",
+            ),
+            &[("B", 0)],
+        ),
+        lacking(
+            at_limit(
                 "no login of the client lists the model any more",
                 "A",
                 vec![
@@ -541,7 +550,7 @@ fn cases() -> Vec<Case> {
                     week("B", 60.0, 50.0),
                     week("D", 60.0, 100.0),
                 ],
-                "3 go to D",
+                "6 go to D",
             ),
             &[("A", 1), ("B", 1), ("D", 0)],
         ),
@@ -1040,6 +1049,15 @@ proptest! {
                 prop_assert!(*id != session.login);
                 prop_assert!(!full(&login.five_hour) && !full(&login.week) && !full(&login.model));
                 prop_assert!(!matches!(login.door, Door::Refused(until) if until.is_none_or(|at| at > NOW)));
+                // It takes less only when nothing equal has room.
+                let equal = |other: &Login| {
+                    some_offer(other) == Offered::Same
+                        && other.id != session.login
+                        && !other.per_token
+                        && (session.other_clients || other.client == session.client)
+                        && has_room(other, NOW)
+                };
+                prop_assert!(some_offer(login) == Offered::Same || !logins.iter().any(equal));
             }
             Step::Claim(id) => {
                 let login = find(id);

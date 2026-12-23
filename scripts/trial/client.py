@@ -632,7 +632,7 @@ class Client:
             name, given, text = {
                 "read": lambda: ("read_file", {"Path": at(more[0])}, "fn main() {}"),
                 "search": lambda: ("search_files", {"query": more[0], "Path": at(more[1])}, more[2]),
-                "ran": lambda: ("run_command", {"CommandLine": more[0], "Cwd": CWD}, f"Command exited with code {code}.\nCommand output:\n{more[1]}\n"),
+                "ran": lambda: ("run_command", {"CommandLine": more[0]}, f"Command exited with code {code}.\nCommand output:\n{more[1]}\n"),
                 "edit": lambda: ("edit_file", {"Path": at(more[0]), "Target": old, "Replacement": new}, "Edited."),
             }[what]()
             rows = [self.step("PLANNER_RESPONSE", "", [{"name": name, "args": given}]),
@@ -640,11 +640,13 @@ class Client:
         self.keep(path, rows)
 
     def calls(self, asked):
-        """Claude writes a call into its record before it asks for permission."""
+        """Claude and Antigravity write a call into their records before they ask for permission."""
         if NAME == "claude":
             given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
             self.called = self.used("Bash", given, "", {})[0]
             self.keep(self.record(), [self.called])
+        elif NAME == "agy":
+            self.keep(self.record(), [self.planned(asked["command"])])
 
     def settled(self, asked, allowed):
         """What the record says after the person has answered. The words for Antigravity's refusal are a guess."""
@@ -665,12 +667,11 @@ class Client:
             self.keep(self.record(), rows)
         else:
             text = f"Command exited with code 0.\nCommand output:\n{out}\n" if allowed else "The user denied permission to run this command."
-            rows = [] if asked is self.open else [self.planned(command)]
-            self.keep(self.record(), rows + [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
+            self.keep(self.record(), [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
 
     def planned(self, command):
-        """Antigravity's row with a call. What comes back gets a row of its own."""
-        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command, "Cwd": CWD}}])
+        """Antigravity's row with a call, which can't name a folder in 1.6.3. What comes back gets a row of its own."""
+        return self.step("PLANNER_RESPONSE", "", [{"name": "run_command", "args": {"CommandLine": command}}])
 
     def hold(self):
         """Antigravity keeps a database and a lock per conversation. Vapor finds the conversation by the lock that is open."""
@@ -1176,8 +1177,6 @@ class Client:
         elif what == "runs":
             self.open = {"command": more[0], "why": None}
             self.calls(self.open)
-            if NAME == "agy":
-                self.keep(self.record(), [self.planned(more[0])])
             self.go("work", secs=more[1])
         elif what == "run":
             asked = {"command": more[0], "why": more[1] if len(more) > 1 else None, "out": more[2] if len(more) > 2 else "ok"}
@@ -1222,8 +1221,7 @@ class Client:
                 for h in hooks.values():
                     command = h["PreToolUse"][0]["hooks"][0]["command"]
             what = {"cwd": CWD, "hookEventName": "PreToolUse", "lastUserInput": next((t for w, t in self.said[::-1] if w == "user"), ""),
-                    "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": asked["command"], "Cwd": CWD,
-                                 **({"toolSummary": asked["why"]} if asked["why"] else {})}}}
+                    "toolCall": {"id": "1", "name": "run_command", "args": {"CommandLine": asked["command"], **({"toolSummary": asked["why"]} if asked["why"] else {})}}}
         if not command:
             return
         plain = not re.search(r"[|&;<>()$`]", command)

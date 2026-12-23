@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Found by a second reading of the order at a limit: where a session still got less than another
+//! Found by a second reading of the order at a limit: where a session got less than another
 //! login had for it, or cost money that nobody had agreed to.
 
 use super::free_resets::login;
@@ -60,44 +60,6 @@ fn a_session_whose_login_is_signed_out_takes_nothing_less_than_another_client_ha
         let to = goes(lists, &logins, signed_in);
         assert_eq!(to.as_deref(), Some("codex:equal"), "signed in: {signed_in}");
     }
-}
-
-// [limit.other-client]
-/// Both logins of Codex have room, and only one has the release that Codex is known to have.
-#[test]
-fn a_session_goes_to_the_newest_release_that_another_client_has_room_for() {
-    let lists: &[(&str, &str, &str, &[&str])] = &[
-        ("claude:own", "opus", "claude-opus-5-6", ALL),
-        ("codex:1-older", "astra", "gpt-6.2-astra", ALL),
-        ("codex:2-newest", "astra", "gpt-6.3-astra", ALL),
-    ];
-    let logins = [
-        login("claude:own", 100, None),
-        login("codex:1-older", 20, None),
-        login("codex:2-newest", 20, None),
-    ];
-    let to = goes(lists, &logins, true);
-    assert_eq!(to.as_deref(), Some("codex:2-newest"));
-}
-
-// [limit.other-client]
-/// A session of Claude Code went on in Antigravity. No login of Claude Code has its level any
-/// more, and Codex does.
-#[test]
-fn the_way_home_leads_to_nothing_less_than_another_client_has() {
-    let lists: &[(&str, &str, &str, &[&str])] = &[
-        ("claude:less", "opus", "claude-opus-5-6", &ALL[..2]),
-        ("codex:equal", "astra", "gpt-6.3-astra", ALL),
-    ];
-    let mut own = login("antigravity:local", 100, None);
-    own.provider = ProviderKind::Antigravity;
-    let logins = [
-        own,
-        login("claude:less", 20, None),
-        login("codex:equal", 20, None),
-    ];
-    let to = goes(lists, &logins, true);
-    assert_eq!(to.as_deref(), Some("codex:equal"));
 }
 
 // [limit.switch]

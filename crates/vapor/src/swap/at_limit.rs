@@ -217,6 +217,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         offered.collect()
     }
 
+    /// Whether a login offers less than the session runs, when that opens again.
+    pub(super) fn opens_with_less_on(&self, login: &AccountRecord, lists: &Lists) -> bool {
+        let wanted = self.at_home().filter(|_| login.provider == self.home());
+        wanted.is_some_and(|wanted| !self.lists_it(&login.id, &wanted, lists))
+    }
+
     /// Whether a login of the client that the session began in has its model at its level: the
     /// release that runs, or a newer one.
     fn lists_it(&self, login: &AccountId, wanted: &Started, lists: &Lists) -> bool {

@@ -438,6 +438,33 @@ fn a_refusal_that_names_a_day_a_time_zone_and_spent_credits_is_a_limit_with_its_
     }
 }
 
+// [limit.claim] Codex's words when the week is used up, in a wide pane and in a narrow one.
+#[test]
+fn a_refusal_of_codex_names_the_day_on_which_its_limit_ends() {
+    let refused_at = 1_798_050_000; // 23 December 2026
+    let more = "Visit https://chatgpt.com/settings/usage to purchase more credits or";
+    for (said, days) in [
+        ("try again at Dec 27th, 2026 10:24 AM.", Some(3..5)),
+        ("try again at Dec\r\n27th, 2026 10:24 AM.", Some(3..5)),
+        ("try again at Dec 27th, 2025 10:24 AM.", None),
+    ] {
+        let mut screen = VtScreen::new(24, 120, 0);
+        let said = format!("{more}\r\n{said}");
+        let frame = vapor_vt::samples::CODEX_USAGE_LIMIT.replace("Try again at 3:13 PM.", &said);
+        screen.feed(frame.as_bytes());
+        let state = classify(vapor_vt::ProviderKind::Codex, &screen);
+        assert!(is_limit_state(state).is_some(), "{said}: {state:?}");
+        let left = own_login::reset_time(&screen, refused_at).map(|at| (at - refused_at) / 86_400);
+        match days {
+            Some(days) => assert!(
+                left.is_some_and(|left| days.contains(&left)),
+                "{said}: {left:?}"
+            ),
+            None => assert_eq!(left, None, "{said}"),
+        }
+    }
+}
+
 #[test]
 fn repainting_the_same_refusal_after_a_reset_is_not_another_refusal() {
     let (mut client, _tx, _, pace) = idle_handoff_client();
