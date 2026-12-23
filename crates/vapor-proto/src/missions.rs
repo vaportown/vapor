@@ -366,7 +366,8 @@ pub struct Worker {
     pub state: Option<SessionState>,
 }
 
-// ---- The Missions before 0.8. They go once the move is in place. ----
+// ---- The Missions before 0.8. These go with the old screen, except what summaries and the choice
+// of a model use: `DigestOutcome`, `usable_summary`, and `WorkClass`. ----
 
 /// The original tuple is the unmarked response for ordinary passes, including
 /// those launched on an older host. A private reply needs an aware wrapper.
@@ -573,27 +574,6 @@ pub struct MissionList {
     pub missions: Vec<Mission>,
     #[serde(default)]
     pub next_cursor: Option<String>,
-}
-
-/// Whole-day fuel divided among this host's Missions using integer weights.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct MissionFuelPool {
-    pub id: String,
-    pub host: String,
-    pub revision: u64,
-    pub daily_microfuel: i64,
-    pub weights: std::collections::BTreeMap<String, u32>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MissionPoolCommand {
-    pub request_id: String,
-    pub host: String,
-    pub pool_id: String,
-    pub expected_revision: u64,
-    pub daily_microfuel: i64,
-    pub weights: std::collections::BTreeMap<String, u32>,
 }
 
 /// Before each background launch, retain the owner's interactive fuel reserve
