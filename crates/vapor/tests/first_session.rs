@@ -27,8 +27,6 @@ mod stand_in;
 use stand_in::{Asked, Home, serve};
 
 const PROMPT: &str = "Fix the flaky upload test";
-/// The daemon's name for the session, so that the prompt isn't mistaken for it.
-const TITLE: &str = "Uploads fail at random";
 
 /// A terminal that runs the program.
 struct Window {
@@ -164,13 +162,17 @@ impl Daemon {
         (state.usage.logins[0].id, state.usage.logins[0].name) = (id.clone(), name.clone());
         let session = |_: &String| Session {
             id: "first".into(),
-            title: TITLE.into(),
+            title: PROMPT.into(),
             client: Client::Claude,
             family: None,
             effort: None,
             folder: "/src/api".into(),
             state: SessionState::Working,
-            place: Place::Elsewhere,
+            place: Place::Rex {
+                group: "vapor".into(),
+                tab: "first".into(),
+                order: 0,
+            },
             started: sample::NOW,
             updated: sample::NOW,
             summary: String::new(),
@@ -224,7 +226,8 @@ impl Daemon {
         screen.until(|text| !text.contains("Add a harness"));
         screen.press(PROMPT);
         screen.until(|text| text.contains(PROMPT));
-        screen.enter_until(TITLE);
+        screen.enter_until("Started");
+        screen.until(|text| text.contains("1 working"));
         assert_eq!(*self.started.lock().unwrap(), [PROMPT]);
         assert_eq!(self.home.logins()[0].1, "ann@example.com");
     }

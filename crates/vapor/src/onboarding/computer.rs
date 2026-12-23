@@ -396,7 +396,7 @@ mod tests {
             assert_eq!(apart(|| computer.add(&[Client::Claude])), Ok(()));
             assert_eq!(
                 home.logins(),
-                [ann.clone()],
+                std::slice::from_ref(&ann),
                 "only the client that was named"
             );
             assert_eq!(apart(|| computer.add(&[Client::Antigravity])), Ok(()));
