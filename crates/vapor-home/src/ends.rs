@@ -242,7 +242,7 @@ pub(crate) fn place(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> Line
 /// The same in the last row of a lower pane, or why Enter wouldn't start this.
 pub(crate) fn low_foot(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> Foot {
     if why(pick, home, cx).is_some() {
-        return foot(pick, home, cx, false);
+        return foot(pick, home, cx, Enter::Start, false);
     }
     let words = of_prompt(cx);
     let used: usize = words.iter().map(|(word, _)| word.width() + 3).sum();
@@ -252,25 +252,36 @@ pub(crate) fn low_foot(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> F
     let left = folder.into_iter().chain([models, effort.or(20, "")]);
     Foot {
         left: left.collect(),
-        right: enter(cx, false),
+        right: keys_of(cx, Enter::Start, false),
     }
 }
 
+/// What Enter does in the prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Enter {
+    Start,
+    /// A list is open, and nothing is written yet.
+    Choose,
+    /// It opens what was started last.
+    Open,
+}
+
 /// What Enter does, after the key that closes an open list.
-fn enter(cx: &Cx, open: bool) -> Vec<Token> {
-    let words = if cx.width < WORDS {
-        "↵ start"
-    } else {
-        "Enter start"
+fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
+    let (does, hit) = match enter {
+        Enter::Start => ("start", Hit::Start),
+        Enter::Choose => ("choose", Hit::Start),
+        Enter::Open => ("open", Hit::Open),
     };
+    let key = if cx.width < WORDS { "↵" } else { "Enter" };
     let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
-    let start = Token::new(Tone::Dim, words).tap(Hit::Start.tap());
     let undo = open.then(|| undo.or(5, ""));
-    undo.into_iter().chain([start]).collect()
+    let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
+    undo.into_iter().chain([does]).collect()
 }
 
 /// What Ultra does, while it is highlighted.
-pub(crate) fn about_ultra(cx: &Cx) -> Foot {
+pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
     let words = Token::new(
         Tone::Dim,
         "Splits large tasks among agents, uses limits faster",
@@ -278,34 +289,55 @@ pub(crate) fn about_ultra(cx: &Cx) -> Foot {
     let words = words.or(10, "Splits large tasks, uses limits faster");
     Foot {
         left: vec![words.or(20, "Uses limits faster")],
-        right: enter(cx, true),
+        right: keys_of(cx, enter, true),
     }
 }
 
 /// The names that the screen shortens, written out: the release and the login.
-pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, open: bool) -> Foot {
-    let choice = pick.choice(home);
-    let left = match (why(pick, home, cx), choice.target) {
-        (Some(why), _) => vec![Token::title(Tone::Caution, why, 12)],
-        (None, Target::Mission) => vec![Token::new(Tone::Dim, "a manager picks the models")],
-        (None, Target::Model(family)) => {
-            let release = picker::find(home, family).and_then(|m| m.release.clone());
-            let mut words = release.unwrap_or_else(|| picker::full(family, home));
-            if let Some(effort) = choice.effort {
-                words = format!("{words} {}", effort.name());
-            }
-            if choice.ultra {
-                words += " with Ultra";
-            }
-            let name = login(&choice, home).map(|login| login.name.clone());
-            let name = name.map(|name| Token::title(Tone::Dim, name, 12));
-            let words = Token::new(Tone::Dim, words).or(30, "");
-            [words].into_iter().chain(name).collect()
-        }
+pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
+    let left = match why(pick, home, cx) {
+        Some(why) => vec![Token::title(Tone::Caution, why, 12)],
+        None => written_out(&pick.choice(home), home),
     };
     Foot {
         left,
-        right: enter(cx, open),
+        right: keys_of(cx, enter, open),
+    }
+}
+
+fn written_out(choice: &Choice, home: &Home) -> Vec<Token> {
+    let Target::Model(family) = choice.target else {
+        return vec![Token::new(Tone::Dim, "a manager picks the models")];
+    };
+    let release = picker::find(home, family).and_then(|m| m.release.clone());
+    let release = release.unwrap_or_else(|| picker::full(family, home));
+    whole(&release, choice.effort, choice.ultra, login(choice, home))
+}
+
+/// `claude-opus-5-6 max with Ultra · alex@example.com`
+fn whole(release: &str, effort: Option<Effort>, ultra: bool, login: Option<&Login>) -> Vec<Token> {
+    let level = effort.map_or(String::new(), |effort| format!(" {}", effort.name()));
+    let ultra = if ultra { " with Ultra" } else { "" };
+    let words = Token::new(Tone::Dim, format!("{release}{level}{ultra}")).or(30, "");
+    let name = login.map(|login| Token::title(Tone::Dim, &*login.name, 12));
+    [words].into_iter().chain(name).collect()
+}
+
+/// What runs in the session that was started, or what will once the daemon knows it.
+pub(crate) fn foot_of_started(choice: &Choice, id: &str, home: &Home, cx: &Cx) -> Foot {
+    let session = home.session(id);
+    let ran = session.and_then(|session| Some((session, session.launch.as_ref()?)));
+    let left = match ran {
+        Some((session, ran)) => {
+            let logins = &mut home.usage.logins.iter();
+            let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
+            whole(&ran.model, ran.effort, choice.ultra && !ran.changed, login)
+        }
+        None => written_out(choice, home),
+    };
+    Foot {
+        left,
+        right: keys_of(cx, Enter::Open, false),
     }
 }
 

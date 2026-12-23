@@ -211,6 +211,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (54, 24, false),
         (54, 40, true),
         (84, 40, false),
+        (104, 39, false),
+        (156, 82, false),
     ];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small

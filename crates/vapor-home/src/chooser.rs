@@ -366,9 +366,9 @@ impl Chooser {
                 line.marked = now.iter().flatten().any(is_on);
                 line.right = end.take().unwrap_or_default();
                 lines.push(line);
+                lines.extend(thumb(cx));
                 rest = after;
             }
-            lines.extend(thumb(cx));
         }
 
         let mission = Hit::Pick(Word::Target(Target::Mission));
