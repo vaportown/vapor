@@ -12367,9 +12367,9 @@ sleep 30
 
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. The conversation began in another folder. At each limit the next login
-    /// opens the same conversation in that folder. Codex shows the old refusal there again, and
-    /// that isn't a new one. Nobody could answer a question about a newer model or about the
-    /// folder there.
+    /// opens the same conversation in that folder, with the message that waited in the first
+    /// client. Codex shows the old refusal there again, and that isn't a new one. Nobody could
+    /// answer a question about a newer model or about the folder there.
     fn real_pty_codex_goes_on_in_the_same_conversation_on_each_login() {
         const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
         let dir = unique_temp_dir("codex-same-conversation");
@@ -12396,6 +12396,10 @@ sleep 30
         let settings = serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
             "payload":{"turn_id":"old","cwd":folder,"model":"gpt-6.3-astra","effort":"high"}});
         fs::write(&begun, format!("{meta}\n{settings}\n")).unwrap();
+        // Codex sends what waits in it only after it has read its limits again.
+        let waits = "\r\n\r\n• Queued follow-up inputs\r\n  ↳ Then publish it.\r\n    ⇧← edit last \
+                     queued message\r\n\r\n› ";
+        let holds = samples::CODEX_USAGE_LIMIT.replacen("\r\n\r\n› ", waits, 1);
         let client = dir.join("client");
         write_executable_script(
             &client,
@@ -12423,12 +12427,22 @@ say '"type":"user_message","message":"'"$request"'"'
 cat '{working}'
 sleep 0.3
 say '"type":"agent_message","message":"Part '$turn' is written."'
-if [ $turn = 2 ]; then exit 0; fi
-say '"type":"task_complete","turn_id":"'$turn'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+if [ $turn = 3 ]; then exit 0; fi
+refused() {{ say '"type":"task_complete","turn_id":"'$turn'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'; }}
+refused
+if [ $turn = 0 ]; then
+    cat '{holds}'
+    sleep 1.5
+    turn=1
+    say '"type":"task_started","turn_id":"1"'
+    say '"type":"user_message","message":"Then publish it."'
+    refused
+fi
 cat '{limit}'
 sleep 15
 "#,
                 limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                holds = frame_file(&dir, "holds", &holds),
                 working = frame_file(&dir, "working", samples::CODEX_WORKING),
             ),
         );
@@ -12472,10 +12486,11 @@ sleep 15
         let expected = [
             "Finish the export.",
             "Part 0 is written.",
-            CONTINUE_PROMPT,
-            "Part 1 is written.",
+            "Then publish it.",
             CONTINUE_PROMPT,
             "Part 2 is written.",
+            CONTINUE_PROMPT,
+            "Part 3 is written.",
         ];
         assert_eq!(said, expected, "{screen}");
     }
