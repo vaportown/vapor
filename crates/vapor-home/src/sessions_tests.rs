@@ -477,6 +477,34 @@ fn the_last_row_names_the_release_that_runs() {
 
 // [screen.widths]
 #[test]
+fn the_last_row_has_the_title_that_its_own_row_cuts() {
+    let home = busy();
+    let foot = |id: &str, beside, width| {
+        let part = Sessions {
+            at: Item::Session(id.into()),
+            ..Sessions::default()
+        };
+        let cx = Cx {
+            room: Some(40),
+            beside,
+            ..cx(width)
+        };
+        let Foot { left, right } = part.foot(&home, &cx);
+        fit::line(left, right, width).text()
+    };
+    let whole = "working · Claude B · Opus high  Enter open";
+    assert_eq!(foot("s0", None, 50), whole);
+    let cut = "Split billing into its own service  Enter open";
+    assert_eq!(foot("s7", None, 50), cut);
+    let wide = "working · Claude B · Fable max with Ultra · /src/api  Enter open";
+    assert_eq!(foot("s7", None, 75), wide);
+    // The preview has it, too.
+    let beside = "Claude B · Fable max with Ultra  Enter open";
+    assert_eq!(foot("s7", Some((44, 37)), 50), beside);
+}
+
+// [screen.widths]
+#[test]
 fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
     let mut home = busy();
     // Codex has it among its levels.
@@ -494,9 +522,9 @@ fn ultra_stays_longer_than_the_model_and_the_last_row_writes_it_out() {
         let row = rows.iter().find(|line| line.key == id).unwrap().text();
         assert!(row.ends_with(end), "{width}: {row}");
     };
-    ends("s7", 57, "Cld·clb Fable max  Ultra   1m");
-    ends("s10", 57, "Cdx·coa Sol max  Ultra     6m");
-    ends("s7", 52, "Cld·clb Fable max·u   1m");
+    ends("s7", 60, "Cld·clb Fable max  Ultra   1m");
+    ends("s10", 60, "Cdx·coa Sol max  Ultra     6m");
+    ends("s7", 55, "Cld·clb Fable max·u   1m");
     ends("s7", 47, "Cld·clb max·u    1m");
     ends("s0", 47, "Cld·clb Opus     2m");
     ends("s7", 42, "  clb max·u   1m");

@@ -18,8 +18,6 @@ use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
 use vapor_proto::home::{Chapter, Home, Place, Session, SessionState};
 
-/// Cells that a title keeps before the words at the right give way.
-const TITLE: usize = 24;
 /// With less room than this, the summary of a chapter stands under its title.
 const WIDE: u16 = 64;
 
@@ -32,6 +30,13 @@ struct Extras {
     rest: bool,
     /// The sessions from the first one on that have a second row.
     second: usize,
+}
+
+/// Cells that a title keeps before the words at the right give way. A shorter one leaves them
+/// what it doesn't need. In a pane of 54 columns, the client, the login, and the model fit beside
+/// the longest title.
+fn least(title: &str, width: u16) -> usize {
+    title.width().min(if width < 50 { 24 } else { 27 })
 }
 
 /// The one place that decides how much of the list a number of free rows shows.
@@ -215,7 +220,11 @@ impl Sessions {
     fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
         let left = vec![
             Token::of(tiles::sign(session, home)).cells(1),
-            Token::title(Tone::Title, &*session.title, TITLE),
+            Token::title(
+                Tone::Title,
+                &*session.title,
+                least(&session.title, cx.width),
+            ),
         ];
         let group = self.whereabouts(home, session).unwrap_or_default();
         let group = Token::new(Tone::Dim, group).or(1, "");
@@ -234,6 +243,18 @@ impl Sessions {
         }
         right.push(when);
         (left, right)
+    }
+
+    /// The row of this session has only the start of its title, and no preview has all of it.
+    pub(super) fn cuts(&self, session: &Session, home: &Home, cx: &Cx) -> bool {
+        let rows = if cx.beside.is_none() {
+            self.list(home, cx)
+        } else {
+            Vec::new()
+        };
+        let mut lines = rows.iter().map(|(_, line)| line);
+        let row = lines.find(|line| line.key == session.id);
+        row.is_some_and(|line| !line.text().contains(&*session.title))
     }
 
     /// Where a session is, when no name above it says so.

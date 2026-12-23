@@ -16,7 +16,7 @@ use crate::find::Chapters;
 use crate::fit::Token;
 use crate::tiles;
 use crate::view::{
-    Code, Cx, Did, Foot, From, Head, Key, Line, Part, Tap, Then, Tiles, Tone, Which,
+    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Tap, Then, Tiles, Tone, Which,
 };
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -732,10 +732,19 @@ impl Part for Sessions {
         let enter = |does: &str| vec![Token::new(Tone::Dim, format!("Enter {does}")).or(9, "↵")];
         let say = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
         let (left, right) = match &self.at {
-            Item::Session(id) => match self.all(home).find(|session| session.id == *id) {
-                Some(session) => (tiles::in_full(session, home, cx), enter(does(session))),
-                None => return Foot::default(),
-            },
+            Item::Session(id) => {
+                let Some(session) = self.all(home).find(|session| session.id == *id) else {
+                    return Foot::default();
+                };
+                let mut left = tiles::in_full(session, home, cx);
+                if self.cuts(session, home, cx) {
+                    // Everything else gives way before a cell of it does.
+                    let least = usize::from(cx.width).saturating_sub(3);
+                    let least = session.title.width().min(least);
+                    left.insert(0, Token::title(Tone::Text, &*session.title, least));
+                }
+                (left, enter(does(session)))
+            }
             Item::Chapter(id, number) => {
                 let chapters = home.chapters.iter().chain(&self.closed_chapters);
                 let mut chapters = chapters.filter(|c| c.session == *id && c.number == *number);

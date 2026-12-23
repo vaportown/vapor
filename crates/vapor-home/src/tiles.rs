@@ -892,7 +892,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
         None => {
             let login = login_of(session, home);
             let login = login.map(|login| Token::new(Tone::Dim, &*login.name).or(4, ""));
-            let model = Token::new(Tone::Dim, release(session, home));
+            let model = Token::new(Tone::Dim, release(session, home)).or(5, "");
             login.into_iter().chain([model]).collect()
         }
     };
@@ -997,11 +997,10 @@ fn newest(chapters: &[&Chapter], cx: &Cx, mark: &Mark<'_>) -> (Vec<Line>, usize)
     let digits = last.unwrap_or_default().to_string().len();
     let mut rows = Vec::new();
     for (i, chapter) in chapters.iter().enumerate() {
-        let time = time(chapter.at, cx.now, cx.utc_offset);
         let number = format!("{:>digits$}  ", chapter.number);
         let mut title = row(mark(&chapter.title, Text::Title, Tone::Text));
         title.left.insert(0, Piece::new(Tone::Dim, number));
-        title.right = vec![Piece::new(Tone::Dim, time)];
+        title.right = vec![Piece::new(Tone::Dim, age(cx.now, chapter.at))];
         // The first one is what the session works on.
         let tone = if i == 0 { Tone::Text } else { Tone::Dim };
         let summary = start(&chapter.summary, under(cx).saturating_sub(digits + 2), 3);

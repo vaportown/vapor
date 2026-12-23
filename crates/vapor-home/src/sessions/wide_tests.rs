@@ -179,13 +179,13 @@ fn the_chapter_that_a_search_found_is_in_view() {
         rows[at.unwrap() + 1].clone()
     };
     let found = first(part.preview("s0", &home, &beside()));
-    assert_eq!(found, "  3  Reproduce it  2:20pm");
+    assert_eq!(found, "  3  Reproduce it  1h");
     // The list has only the title of the chapter with the highlight.
     let part = Sessions::default();
     let marked = first(part.preview("s0/2", &home, &beside()));
-    assert_eq!(marked, "  2  Read the queue code  2:00pm");
+    assert_eq!(marked, "  2  Read the queue code  1h");
     let newest = first(part.preview("s0", &home, &beside()));
-    assert_eq!(newest, "  59  Try again  2:40pm");
+    assert_eq!(newest, "  59  Try again  40m");
 }
 
 #[test]

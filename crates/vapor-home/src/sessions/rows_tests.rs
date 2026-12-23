@@ -96,6 +96,27 @@ fn a_narrow_row_keeps_the_title_and_the_age() {
     );
 }
 
+// [screen.widths]
+#[test]
+fn the_words_at_the_right_get_the_cells_that_no_title_needs() {
+    let mut home = busy();
+    let first = |home: &Home| {
+        let cx = Cx {
+            width: 50,
+            ..with(12)
+        };
+        let rows = Sessions::default().lines(home, &cx);
+        rows.iter().find(|row| row.key == "s0").unwrap().text()
+    };
+    home.sessions.truncate(1);
+    // One cell too few for the level, which the last row has as well.
+    let whole = "● Fix the flaky upload test  Cld·clb Opus   2m";
+    assert_eq!(first(&home), whole);
+    home.sessions[0].title = "Fix the upload test".into();
+    let level = "● Fix the upload test  Cld·clb Opus high   2m";
+    assert_eq!(first(&home), level);
+}
+
 // [screen.rows]
 #[test]
 fn with_less_room_the_second_rows_go_first_and_then_the_names() {
