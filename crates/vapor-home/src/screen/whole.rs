@@ -763,6 +763,53 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     }
 }
 
+// [screen.tap] [screen.letters]
+#[test]
+fn tapping_either_line_of_the_stopped_paste_notice_restores_enter() {
+    for cols in [40, 60, 80] {
+        for word in ["The paste", "it."] {
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, 20);
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::All(Box::new(sample::quiet()))),
+                0,
+            );
+            screen.input(Input::PasteStopped("draft".into()), 10_000);
+            let row = screen
+                .frame()
+                .rows
+                .iter()
+                .find(|row| {
+                    row.spots.iter().any(
+                        |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().contains(word)),
+                    )
+                })
+                .expect("the notice appears before another key");
+            let tap = Input::Tap {
+                col: row.start,
+                row: row.y,
+            };
+            screen.input(tap, 11_000);
+            assert!(
+                !screen
+                    .effects()
+                    .iter()
+                    .any(|e| matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
+            );
+            screen.input(Input::Key(Key::plain(Code::Enter)), 11_001);
+            let sent = screen.effects();
+            assert!(
+                sent.iter().any(|effect| matches!(
+                    effect,
+                    Effect::Ask(_, HomeRequest::Start { prompt, .. }) if prompt == "draft"
+                )),
+                "{sent:?}"
+            );
+        }
+    }
+}
+
 // [screen.tap] [screen.guard]
 #[test]
 fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request() {
