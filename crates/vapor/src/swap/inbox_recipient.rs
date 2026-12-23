@@ -57,7 +57,8 @@ impl InboxWatch {
         }
         self.steering_frame.lock().ok().is_some_and(|frame| {
             frame.as_ref().is_some_and(|f| {
-                f.input.read.load(Ordering::SeqCst) == f.input_at_detection
+                f.input
+                    .current(vapor_vt::TerminalInput::Keys, f.input_at_detection)
                     && f.reads.load(Ordering::Acquire) == f.absorbed
             })
         })
@@ -296,7 +297,9 @@ mod tests {
         assert!(!watch.steering_current(&offered));
         let fresh = watch.snapshot();
         assert!(watch.steering_current(&fresh));
-        input.read.store(1, Ordering::SeqCst);
+        input.observe(b"\x1b[<35;10;5M");
+        assert!(watch.steering_current(&fresh), "the mouse is not typing");
+        input.observe(b"x");
         assert!(!watch.steering_current(&fresh));
         watch.request_reset();
         assert!(watch.snapshot().steering.is_none());

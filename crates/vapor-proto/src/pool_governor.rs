@@ -369,4 +369,56 @@ pub struct HarnessQuotaHistory {
     /// Oldest first.
     pub marks: Vec<HarnessQuotaMark>,
     pub summaries: Vec<HarnessQuotaSummary>,
+    /// Absent on daemons that only recorded login resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_limits: Option<SessionLimitSummary>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLimitSummary {
+    pub total: u64,
+    pub went_on_without_you: u64,
+    /// Newest first, including moves that haven't had an answer yet.
+    pub exceptions: Vec<LimitException>,
+}
+
+impl SessionLimitSummary {
+    pub fn line(&self, days: u64) -> String {
+        let day = if days == 1 { "day" } else { "days" };
+        let limit = if self.total == 1 { "limit" } else { "limits" };
+        format!(
+            "Last {days} {day}: {} {limit}, {} went on without you",
+            self.total, self.went_on_without_you
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitException {
+    pub session_id: String,
+    /// The session record to open, if it is still available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub seen_at_secs: u64,
+    pub outcome: LimitOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitOutcome {
+    Pending,
+    Stood,
+    PersonSteppedIn,
+    Closed,
+}
+
+impl LimitOutcome {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Pending => "Waiting for an answer",
+            Self::Stood => "No answer in 10 min",
+            Self::PersonSteppedIn => "You stepped in",
+            Self::Closed => "Session closed",
+        }
+    }
 }

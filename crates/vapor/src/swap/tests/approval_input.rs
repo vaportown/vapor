@@ -250,18 +250,19 @@ fn snapshots_during_queued_input_stay_stale_after_the_writer_catches_up() {
     let router = InputRouter::new(Arc::new(Mutex::new(Box::new(out.clone()))));
     router.forward(b"");
     let before = router.selection();
-    let report = router.input.observe(b"\x1b[15;6R".as_slice());
+    let report = router.input.observe(b"\x1b[15;6R");
     assert!(before.current());
-    assert!(!router.input_current(router.input_generation()));
-    let arrow = router.input.observe(b"\x1b[B".as_slice());
-    let click = router.input.observe(b"\x1b[<0;9;8M".as_slice());
+    assert!(router.input_current(router.input_generation()));
+    let arrow = router.input.observe(b"\x1b[B");
+    let click = router.input.observe(b"\x1b[<0;9;8M");
     let during = router.selection();
     let input = router.input_generation();
     assert!(!before.current() && !during.current());
     router.forward_observed(report);
-    router.forward_observed(arrow);
     assert!(!router.input_current(router.input_generation()));
-    assert!(!router.selection().current());
+    router.forward_observed(arrow);
+    assert!(router.input_current(router.input_generation()));
+    assert!(!router.selection().current(), "the click is on its way");
     router.forward_observed(click);
     assert!(!router.input_current(input));
     assert!(!before.current() && !during.current());
@@ -290,7 +291,7 @@ fn failed_input_flush_cannot_confirm_a_choice_or_release_an_automated_enter() {
 fn a_checkpoint_cannot_exit_over_buffered_input() {
     let (pty, _reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
-    let queued = router.input.observe(b"draft".as_slice());
+    let queued = router.input.observe(b"draft");
     assert!(
         !pty.send_turn(b"\x04", &router, router.input_generation())
             .unwrap()
@@ -322,7 +323,7 @@ fn a_selection_change_during_lookup_withholds_the_judge() {
         gate.current(),
         selection.while_current(pending),
         || {
-            queued = Some(router.input.observe(b"\x1b[B".as_slice()));
+            queued = Some(router.input.observe(b"\x1b[B"));
             Ok(Vec::new())
         },
         |_, _| panic!("a key arrived before judging"),
@@ -347,11 +348,7 @@ fn a_completed_read_before_enqueue_withholds_a_limit_menu_enter() {
         vapor_vt::FolderStep::Confirm
     );
     reader.reads.fetch_add(1, Ordering::Release);
-    assert_eq!(
-        pty.step_to_limit_wait(&router, router.input_generation())
-            .unwrap(),
-        None
-    );
+    assert_eq!(pty.step_to_limit_wait(router.selection()).unwrap(), None);
     assert!(written.text().is_empty());
 }
 
@@ -396,7 +393,7 @@ fn menu_input_between_quiet_ticks_leaves_the_choice_with_the_person() {
             now + quiet,
             Some(&question),
             quiet,
-            router.since_last_typed().is_some(),
+            router.selection().since_last().is_some(),
             &modes,
         );
         let expected = if person { None } else { Some(&b"\r"[..]) };
@@ -415,10 +412,12 @@ fn menu_input_does_not_create_a_draft() {
         for split in 0..=input.len() {
             let sink: SharedPtyWriter = Arc::new(Mutex::new(Box::new(std::io::sink())));
             let router = InputRouter::new(sink);
-            router.forward(&input[..split]);
-            router.forward(&input[split..]);
+            for part in [&input[..split], &input[split..]] {
+                router.forward_observed(router.input.observe(part));
+            }
             assert!(!router.has_draft(), "split {split} of {input:?}");
-            assert!(router.since_last_typed().is_some());
+            assert!(router.selection().since_last().is_some());
+            assert!(router.since_last_typed().is_none());
             router.forward(b"\r");
             assert_eq!(router.enters(), 0);
         }

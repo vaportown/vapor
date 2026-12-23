@@ -101,8 +101,8 @@ impl TurnSnapshot {
 pub(crate) struct FollowupFrame {
     pub seen: Observed,
     pub policy: Policy,
-    /// Person-only input counter (`router.selection().generation`), unaffected by terminal
-    /// focus reports (`\x1b[I` / `\x1b[O`).
+    /// Counts the person's keys (`router.typing().generation`). A look at the pane, such as
+    /// a mouse movement or a focus report, leaves it alone.
     pub selection_generation: u64,
     /// True when any modal, approval, folder question, account copy, model change,
     /// Codex dialog, blocked handoff, paid-usage prompt, human draft, reminder,
@@ -988,6 +988,7 @@ mod tests {
                 clear_to_submit: true,
             },
             policy: Policy {
+                known: true,
                 enabled: true,
                 revision: 1,
             },
@@ -2608,6 +2609,7 @@ mod tests {
         // Approve is OFF while a turn runs and finishes.
         let mut f = base_frame(t0, 11_000);
         f.policy = Policy {
+            known: true,
             enabled: false,
             revision: 2,
         };
@@ -2634,6 +2636,7 @@ mod tests {
 
         // Approve is turned back ON; the turn from the disabled period must NOT be evaluated.
         f.policy = Policy {
+            known: true,
             enabled: true,
             revision: 3,
         };

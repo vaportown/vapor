@@ -362,8 +362,8 @@ impl LivePty {
         true
     }
 
-    /// Check both writes under the input writer lock. Terminal replies don't
-    /// change the person's selection, even if they arrive between the writes.
+    /// Check both writes under the input writer lock. A look at the pane isn't typing, even
+    /// if it arrives between the writes.
     pub(super) fn continue_the_turn(
         &mut self,
         host: &mut impl Write,

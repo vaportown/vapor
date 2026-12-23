@@ -10,6 +10,7 @@ use super::{
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
+use vapor_core::approval::needs_care;
 
 #[derive(Clone, Debug)]
 pub(super) enum Decision {
@@ -45,6 +46,7 @@ pub(super) fn decide(
     let kind = action_kind(request.kind);
     let mut fast = fast;
     let mut first = None;
+    let mut blocked = None;
     for text in std::iter::once(&request.summary).chain(&request.readings) {
         if !current() {
             return None;
@@ -56,18 +58,26 @@ pub(super) fn decide(
                 ApprovalActionKind::Tool,
             ]
             .into_iter()
-            .find_map(|k| hard_floor_with(k, text, &facts))
+            .filter_map(|k| hard_floor_with(k, text, &facts))
+            .min_by_key(|reason| !needs_care(reason))
             .map_or(ReadingDecision::Review, ReadingDecision::Block)
         } else {
             check_reading(kind, text, &facts, fast)
         };
         match decision {
+            // A worse reason may follow in another reading.
+            ReadingDecision::Block(reason) if !needs_care(reason) => {
+                blocked.get_or_insert(reason);
+            }
             ReadingDecision::Block(reason) => return Some(Decision::Block(reason)),
             ReadingDecision::Allow(reason) => {
                 first.get_or_insert(reason);
             }
             ReadingDecision::Review => fast = None,
         }
+    }
+    if let Some(reason) = blocked {
+        return Some(Decision::Block(reason));
     }
     Some(match (fast, first) {
         (Some(_), Some(reason)) => Decision::Allow(reason),

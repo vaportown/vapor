@@ -187,6 +187,11 @@ impl Bench {
             waiting: Vec::new(),
             log: Vec::new(),
             updated: 0,
+            code: String::new(),
+            fuel: None,
+            limit: None,
+            models: Vec::new(),
+            every: None,
         };
         let missions = [
             other("m-1", MissionState::Working),
@@ -217,6 +222,7 @@ impl Bench {
             id: "claude:sam@example.com".into(),
             client: Client::Claude,
             name: "sam@example.com".into(),
+            code: "sam".into(),
             plan: None,
             state: LoginState::Ready,
             windows: vec![Window {
