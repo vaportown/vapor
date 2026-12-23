@@ -698,6 +698,43 @@ fn closed_shortens_old_headlines_and_shows_an_interruption_only_once() {
     assert_eq!(summary(), "Turn 1 ended.");
 }
 
+// [sessions.reopen] Only interrupted work or a pending request gets a mark.
+#[test]
+fn second_look_a_finished_session_does_not_read_cut_off_after_a_restart_of_rex() {
+    let book = Book::new();
+    for (id, state, number) in [
+        ("busy", TaskState::Working, 1),
+        ("idle", TaskState::Idle, 2),
+        ("waiting", TaskState::Waiting, 3),
+    ] {
+        let mut own = task(id);
+        let session = SessionId(id.into());
+        own.state = state;
+        own.rex_block = Some(id.into());
+        own.session_id = Some(session.clone());
+        own.account_id = Some(AccountId("claude:a".into()));
+        put(&book.state, &own);
+        let mut tasks = book.state.hold_tasks();
+        let conversation = native(number);
+        let lost = tasks.lost_with_recovery(&session, 30, Some(&conversation));
+        assert_eq!(lost.unwrap().state, TaskState::Failed);
+    }
+    let (mut rows, _) = matching(&book.state, "", false);
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|r| (&*r.id, r.cut_off, &*r.summary))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("busy", true, ""),
+            ("idle", false, ""),
+            ("waiting", true, "")
+        ]
+    );
+}
+
 #[test]
 fn the_chapters_of_a_closed_session_can_be_read() {
     let book = Book::new();
