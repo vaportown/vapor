@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[path = "missions/limit_tests.rs"]
+mod with_a_limit;
+
 const T0: Secs = 1_800_000_000;
 const CHAT: &str = "m-1-chat";
 const W1: &str = "m-1-w1";
@@ -94,6 +97,7 @@ impl Bed {
                 chat: Some(CHAT.into()),
                 max_workers: 4,
                 models: Vec::new(),
+                limit: None,
                 read_to: 0,
                 last_line: 0,
                 revision: 1,
@@ -110,6 +114,7 @@ impl Bed {
                 rex: true,
                 folder: Folder::Own,
                 usual: Family::Opus,
+                week: None,
             },
             now: T0,
             busy: true,
@@ -226,6 +231,7 @@ impl Bed {
         self.mission.check_at = step.check_at;
         self.mission.run_at = step.run_at;
         self.mission.read_to = self.mission.read_to.max(step.read_to);
+        self.mission.limit = step.limit.map_or(self.mission.limit, Limit::fuel);
         self.mission.revision += 1;
         for line in step.lines {
             self.write_about(line.author, line.kind, &line.text, line.session);

@@ -391,6 +391,7 @@ mod tests {
             rex: true,
             folder: Folder::Own,
             usual: Family::Local,
+            week: None,
         };
         let view = View {
             mission: &mission,

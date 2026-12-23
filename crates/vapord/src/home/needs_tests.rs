@@ -770,6 +770,7 @@ fn an_answer_that_vapor_knows_is_called_what_it_does() {
     assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
 }
 
+// [queue.next]
 #[tokio::test]
 async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     let home = tempfile::tempdir().unwrap();

@@ -52,6 +52,7 @@ fn step(of: &MissionRecord) -> MissionStep {
         messages: Vec::new(),
         asks: Vec::new(),
         withdraw: Vec::new(),
+        limit: None,
     }
 }
 
@@ -297,6 +298,7 @@ fn a_step_is_stored_whole_or_not_at_all() {
     )];
     both.messages = vec![(two.id.clone(), "Please test it.".into())];
     both.asks = vec![question("db")];
+    both.limit = Some(Limit::Fuel(800));
     let mut bad = both.clone();
     bad.asks.push(NewQuestion {
         choices: vec!["Only one".into()],
@@ -308,6 +310,8 @@ fn a_step_is_stored_whole_or_not_at_all() {
     assert!(open_questions(&db).is_empty());
 
     assert!(db.step_mission(HOST, &both, NOW).unwrap());
+    let limit = |id: &str| db.mission_record(id).unwrap().unwrap().limit;
+    assert_eq!((limit(&one.id), limit(&two.id)), (Some(800), None));
     let sent = db.mission_log(&two.id, 1).unwrap();
     assert_eq!(sent[0].author, Author::Mission(one.id.clone()));
     assert_eq!(open_questions(&db).len(), 1);
@@ -347,7 +351,14 @@ fn a_message_that_nobody_reads_comes_back() {
 #[test]
 fn saving_the_same_settings_leaves_the_turn_alone() {
     let db = store();
-    let mission = start(&db, "a");
+    let id = start(&db, "a").id;
+    let limit = Edit {
+        limit: Some(Limit::Fuel(500)),
+        ..Edit::default()
+    };
+    let mission = db
+        .edit_mission(&id, &limit, Author::Person, None, NOW)
+        .unwrap();
     let edit = Edit {
         title: Some(format!(" {} ", mission.title)),
         folder: Some(mission.folder.clone()),
@@ -355,11 +366,56 @@ fn saving_the_same_settings_leaves_the_turn_alone() {
         schedule: Some(Schedule::Off),
         max_workers: Some(mission.max_workers),
         models: Some(mission.models.clone()),
+        ..limit
     };
     let same = db
         .edit_mission(&mission.id, &edit, Author::Person, None, NOW + 5)
         .unwrap();
     assert_eq!(same, mission);
+}
+
+// [missions.limit]
+#[test]
+fn a_session_sets_a_limit_or_lowers_it_and_only_the_person_raises_it() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let set = |by: Author, limit| {
+        let edit = Edit {
+            limit: Some(limit),
+            ..Edit::default()
+        };
+        db.edit_mission(&id, &edit, by, None, NOW).map(|m| m.limit)
+    };
+    assert_eq!(set(Author::Chat, Limit::Fuel(500)), Ok(Some(500)));
+    assert_eq!(set(Author::Chat, Limit::Fuel(400)), Ok(Some(400)));
+    for more in [Limit::Fuel(401), Limit::Off] {
+        for by in [Author::Chat, Author::Manager] {
+            let no = set(by, more).unwrap_err();
+            assert!(no.starts_with("Only the person"), "{no}");
+        }
+    }
+    let no = set(Author::Person, Limit::Fuel(0)).unwrap_err();
+    assert!(no.contains("at least 1 fuel"), "{no}");
+    assert_eq!(set(Author::Person, Limit::Fuel(1_500)), Ok(Some(1_500)));
+    // Every mission is read with its own limit.
+    let other = start(&db, "b").id;
+    let limits = |id: &str| {
+        let record = db.mission_record(id).unwrap().unwrap();
+        let managed = db.managed_mission(id).unwrap().unwrap();
+        assert_eq!(managed.mission, record);
+        record.limit
+    };
+    assert_eq!((limits(&id), limits(&other)), (Some(1_500), None));
+    assert_eq!(set(Author::Person, Limit::Off), Ok(None));
+    assert_eq!(
+        texts(&db, &id)[1..],
+        [
+            "Set the limit to 500 fuel in seven days.",
+            "Set the limit to 400 fuel in seven days.",
+            "Set the limit to 1500 fuel in seven days.",
+            "Took the limit away.",
+        ]
+    );
 }
 
 #[test]
@@ -925,7 +981,7 @@ fn a_worker_cannot_use_a_log_key_to_suppress_an_answer() {
 }
 
 #[test]
-fn only_a_choice_on_this_missions_question_carries_a_control_key() {
+fn only_an_answer_to_this_missions_own_question_carries_its_key() {
     let db = store();
     let mission = start(&db, "a");
     let id = &mission.id;
@@ -955,10 +1011,16 @@ fn only_a_choice_on_this_missions_question_carries_a_control_key() {
     let answers = &seen.unread[1..];
     assert_eq!(answers.len(), 4);
     assert!(answers.iter().all(|e| e.text == answers[0].text));
-    assert!(answers[..3].iter().all(|e| e.key.is_none()));
+    let keys: Vec<_> = answers.iter().map(|e| e.key.as_deref()).collect();
     assert_eq!(
-        answers[3].key.as_deref(),
-        Some(r#"["manager","Pause the mission"]"#)
+        keys,
+        [
+            // The person typed these words, so nothing may take them for a choice.
+            Some(r#"["manager",null,"Pause the mission"]"#),
+            None,
+            None,
+            Some(r#"["manager","Pause the mission"]"#),
+        ]
     );
     assert_eq!(
         db.mission_log(id, 1).unwrap()[0].key.as_deref(),

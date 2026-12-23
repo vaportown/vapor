@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use vapor_core::missions::{
-    Doing, Folder, Manager, Question, Seen, Stage, Why, Worker, for_a_model, may_hire,
+    Doing, Folder, Manager, Question, Seen, Stage, Why, Worker, for_a_model, grouped, may_hire,
 };
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -195,6 +195,24 @@ impl Facts<'_> {
             ),
             _ => String::new(),
         };
+        let limit = match (self.manager.limit.full, mission.limit.zip(self.seen.week)) {
+            (Some(full), _) => format!(
+                "- This mission is at its limit of {} fuel in seven days. No worker starts or \
+                 gets more work before {}, unless the person raises the limit. Vapor asks them. \
+                 What you start or tell now waits until then. Say in `status` what is left to \
+                 do.\n",
+                grouped(full.limit),
+                at(full.until)
+            ),
+            (None, Some((limit, week))) => format!(
+                "- This mission may use {} fuel in seven days, and it used {}. One fuel is one US \
+                 cent at the price of the API. Your turns, the chat, and the workers all count. \
+                 At the limit, no worker starts or gets more work.\n",
+                grouped(limit),
+                week.used()
+            ),
+            (None, None) => String::new(),
+        };
         let place = match self.seen.folder {
             Folder::Own => "Git gives every worker a worktree and a branch of its own.",
             Folder::Shared { .. } => {
@@ -247,7 +265,7 @@ How to decide:
 - When the person closed a worker, ask before its work starts again.
 - Ask the person only what is theirs to decide: money, publishing, deleting, accounts, or a choice that the brief leaves open and that is hard to undo. Decide the rest yourself. Work that doesn't depend on the answer goes on.
 - Write to another mission only when it has to know or do something. That wakes its manager.
-{schedule}
+{limit}{schedule}
 Your answer is one JSON object and nothing else:
 
 {{"status": "The parser is merged. One worker fixes two screen tests.", "next_check": "{example}", "done": false, "actions": []}}
@@ -345,6 +363,7 @@ Your answer is one JSON object and nothing else:
         let session = worker.session.as_ref();
         let seen = session.and_then(|id| self.seen.sessions.get(id));
         let words = match &worker.stage {
+            Stage::Queued if self.manager.limit.full.is_some() => "waits for the limit",
             Stage::Opening { asked: false, .. } if worker.no_usage => {
                 "can't start before a login has room for its model"
             }

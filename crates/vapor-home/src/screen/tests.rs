@@ -228,7 +228,7 @@ impl Part for FakePart {
         let items = self.keys(home);
         let line = |key: &str, words: String| Line::new(key, vec![Piece::new(Tone::Dim, words)]);
         Tiles {
-            head: vec![line("count", format!("{} in all", items.len()))],
+            field: Vec::new(),
             at: items.get(self.shared.0.borrow().at).cloned(),
             groups: vec![Group {
                 name: Some(line("group", "Group".into())),
@@ -498,6 +498,7 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
 }
 
+// [screen.rows]
 #[test]
 fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
     let mut stage = Stage::new();
@@ -938,13 +939,13 @@ fn a_missing_change_opens_the_feed_again_once() {
 fn rows_change_by_themselves_with_the_minute_or_when_a_part_says_so() {
     let mut stage = Stage::new();
     stage.screen.clock(600 + 15, 0);
-    assert_eq!(stage.screen.changes_in(), 45);
+    assert_eq!(stage.screen.changes_at(), 660);
     stage.parts[QUEUE].0.borrow_mut().changes = Some(600 + 20);
     stage.parts[USAGE].0.borrow_mut().changes = Some(600 + 90);
-    assert_eq!(stage.screen.changes_in(), 5);
+    assert_eq!(stage.screen.changes_at(), 620);
     // What was due by now is on screen, or the loop would never sleep again.
     stage.screen.clock(600 + 20, 0);
-    assert_eq!(stage.screen.changes_in(), 40);
+    assert_eq!(stage.screen.changes_at(), 660);
 }
 
 #[test]
@@ -961,8 +962,9 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     // The daemon never ran, but setup knows this computer and says what to do.
     stage.parts[SETUP].show(&["Add Claude Code"]);
     stage.screen.learned(10);
+    // Between the heading and the last two rows.
     let button = "   text ▸ Add Claude Code";
-    assert_eq!(stage.text().concat(), button);
+    assert_eq!(stage.text()[1..22].concat(), button);
     // It works before the daemon does.
     stage.press(Code::Enter, 1_000);
     assert_eq!(stage.parts[SETUP].heard(), ["enter Above", "Enter"]);
@@ -974,7 +976,7 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
         stage.parts[part].show(&[]);
     }
     stage.event(HomeEvent::All(Box::new(new)), 2_000);
-    assert_eq!(stage.text().concat(), button);
+    assert_eq!(stage.text()[1..22].concat(), button);
 
     stage.event(HomeEvent::All(Box::new(home())), 3_000);
     assert_eq!(stage.screen.focus, Which::Prompt);
@@ -1209,6 +1211,34 @@ fn each_part_gets_back_what_it_kept() {
 
 // [screen.tap]
 #[test]
+fn a_light_shade_follows_the_pointer_in_every_pane() {
+    let shaded = |stage: &mut Stage| -> Vec<String> {
+        let rows = stage.screen.frame().rows.iter().filter(|row| row.shown);
+        rows.map(|row| row.key.clone()).collect()
+    };
+    for cols in [40, 54, 99] {
+        let mut stage = Stage::sized(cols, 40, &["s1", "s2"]);
+        assert_eq!(shaded(&mut stage), [""; 0]);
+        stage.point(Which::Sessions, "s2", 1_000);
+        assert_eq!(shaded(&mut stage), ["s2"]);
+        assert_eq!(stage.screen.focus, Which::Prompt, "the highlight stays");
+        // The rows move, and the pointer doesn't.
+        stage.parts[SESSIONS].show(&["s0", "s1", "s2"]);
+        stage.screen.stale = true;
+        assert_eq!(shaded(&mut stage), ["s1"]);
+        // A key means the highlight, wherever the pointer rests.
+        stage.press(Code::Down, 2_000);
+        assert_eq!(shaded(&mut stage), [""; 0]);
+        // While the person is in another window, the pointer can be anywhere.
+        stage.point(Which::Missions, "missions", 3_000);
+        assert_eq!(shaded(&mut stage), ["missions"]);
+        stage.screen.input(Input::Focus(false), 4_000);
+        assert_eq!(shaded(&mut stage), [""; 0]);
+    }
+}
+
+// [screen.tap]
+#[test]
 fn the_preview_follows_the_pointer_and_after_a_key_the_highlight() {
     let mut stage = Stage::wide();
     assert_eq!(
@@ -1327,7 +1357,7 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
 }
 
-// [screen.rows]
+// [screen.foot]
 #[test]
 fn the_last_row_always_has_words() {
     let mut stage = Stage::sized(54, 24, &["s1", "s2"]);
@@ -1350,6 +1380,11 @@ fn the_last_row_always_has_words() {
     assert_eq!(last(&mut stage), "s1 ↵ unfold");
     stage.screen.resize(80, 24);
     assert_eq!(last(&mut stage), "s1 Enter unfold");
+    // In a low pane, only the heading of a list may be left, and it begins with a sign.
+    stage.parts[SESSIONS].show(&[]);
+    stage.parts[SESSIONS].0.borrow_mut().head = Some(Head::of(Which::Sessions));
+    stage.screen.stale = true;
+    assert_eq!(last(&mut stage), "Sessions Enter unfold");
 }
 
 // [screen.rows]
@@ -1567,7 +1602,7 @@ fn nothing_moves_while_the_pointer_crosses_the_tiles() {
     let mut stage = Stage::full();
     looks(&mut stage, 1_000);
     for (col, waits) in [(4, false), (170, true), (171, true)] {
-        stage.screen.input(Input::Point { col, row: 20 }, 5_000);
+        stage.screen.input(Input::Point { col, row: 22 }, 5_000);
         stage.screen.frame();
         stage.needs(stage.version + 1, Vec::new(), 5_100);
         assert_eq!(stage.screen.stale, !waits, "{col}");
@@ -1585,7 +1620,7 @@ fn a_session_with_a_request_stands_for_the_request() {
         ..need("a", "ls")
     };
     stage.needs(2, vec![asks], 1_000);
-    let (col, row) = (170, 20);
+    let (col, row) = (170, 22);
     stage.screen.input(Input::Point { col, row }, 2_000);
     let cell = stage.screen.frame().at(col, row).unwrap();
     let key = stage.screen.frame().rows[cell].key.clone();

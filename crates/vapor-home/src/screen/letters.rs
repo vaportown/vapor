@@ -17,7 +17,8 @@ const PAUSE: u64 = 600;
 
 #[derive(Debug)]
 struct Letter {
-    part: Which,
+    /// The one that acted, or none when the screen itself did.
+    part: Option<Which>,
     key: Key,
     /// The daemon can't take it back, so this waits.
     asks: Option<HomeRequest>,
@@ -38,7 +39,13 @@ impl Letters {
 }
 
 impl Screen {
-    pub(super) fn letter_acted(&mut self, part: Which, key: Key, then: Option<Then>, at: u64) {
+    pub(super) fn letter_acted(
+        &mut self,
+        part: Option<Which>,
+        key: Key,
+        then: Option<Then>,
+        at: u64,
+    ) {
         let (asks, then) = match then {
             Some(Then::Ask(request)) => (Some(request), None),
             then => (None, then),
@@ -47,7 +54,9 @@ impl Screen {
         self.letters.until = at + PAUSE;
         // What the daemon says waits too, so that there is something to go back to.
         self.still_until = self.still_until.max(self.letters.until);
-        self.done(part, then.map_or(Did::Done, Did::And));
+        if let Some(part) = part {
+            self.done(part, then.map_or(Did::Done, Did::And));
+        }
     }
 
     /// The next thing that the person does says what the letters were.
@@ -69,8 +78,12 @@ impl Screen {
         }
         let typed = std::mem::take(&mut self.letters.typed);
         for Letter { part, asks, .. } in typed.iter().rev() {
-            let cx = self.cx(*part);
-            self.parts[*part as usize].take_back(asks.as_ref(), &self.home, &cx);
+            let Some(part) = *part else {
+                self.hide_help();
+                continue;
+            };
+            let cx = self.cx(part);
+            self.parts[part as usize].take_back(asks.as_ref(), &self.home, &cx);
         }
         self.move_to(Which::Prompt);
         for letter in typed {
@@ -82,8 +95,8 @@ impl Screen {
     /// No sentence followed.
     pub(super) fn letters_count(&mut self) {
         for letter in std::mem::take(&mut self.letters.typed) {
-            if let Some(request) = letter.asks {
-                self.ask(letter.part, request);
+            if let (Some(part), Some(request)) = (letter.part, letter.asks) {
+                self.ask(part, request);
             }
         }
     }
