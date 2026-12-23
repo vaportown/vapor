@@ -21,6 +21,7 @@
 
 use crate::approvals::ApprovalNotice;
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
@@ -476,8 +477,9 @@ pub enum LeftToPerson {
     Typed,
     /// The person turned off automatic answers while this question stood.
     Disabled,
-    /// The question names a folder other than the one the session was started in, or an
-    /// account other than the one the profile is signed in to.
+    /// The question names a folder other than the one the session was started in, a
+    /// repository that the session may not answer for, or an account other than the one the
+    /// profile is signed in to.
     OtherFolder,
     /// The pointer never reached the accepting choice.
     Stuck,
@@ -488,9 +490,10 @@ pub enum LeftToPerson {
 pub trait LaunchQuestion: Clone + PartialEq {
     /// The next key toward the accepting choice.
     fn next_step(&self) -> FolderStep;
-    /// Whether the question is only about what `allowed` names. `None` when the question
-    /// names nothing to check, which leaves it unverified.
-    fn names_only(&self, allowed: &[String]) -> Option<bool>;
+    /// Whether the question is only about what `allowed` names, and at most a repository
+    /// whose root is one of `repositories`. `None` when the question names nothing to check,
+    /// which leaves it unverified.
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool>;
     /// Whether the same question shows the one move the client was asked to make.
     /// A reader that cannot check the pointer must leave the next key to the person.
     fn follows_arrow(&self, _previous: &Self) -> bool {
@@ -507,13 +510,14 @@ impl LaunchQuestion for FolderQuestion {
         FolderQuestion::next_step(self)
     }
 
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
-        FolderQuestion::names_only(self, allowed)
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool> {
+        FolderQuestion::names_only(self, allowed, repositories)
     }
 
     fn follows_arrow(&self, previous: &Self) -> bool {
         self.provider == previous.provider
-            && self.folders == previous.folders
+            && self.folder == previous.folder
+            && self.repository == previous.repository
             && self.choice_count == previous.choice_count
             && self.accept == previous.accept
             && one_row_closer(previous.selected, self.selected, self.accept)
@@ -527,7 +531,7 @@ impl LaunchQuestion for AccountCopyQuestion {
 
     /// `allowed` holds the account the profile is signed in to. With none known the copy is
     /// never confirmed.
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
         Some(allowed.iter().any(|login| self.copies_to(login)))
     }
 
@@ -551,6 +555,10 @@ pub struct LaunchAnswerer<Q> {
     answered: bool,
     last_sent: Option<Instant>,
     allowed_folders: Vec<String>,
+    /// Roots of repositories around the session's folder that an answer may cover.
+    repositories: Vec<String>,
+    /// More such roots, from a thread that is still reading what the person trusts.
+    trusted: Option<Receiver<Vec<String>>>,
     started: Instant,
     enabled: bool,
     moves: u32,
@@ -573,6 +581,8 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             enabled,
             pace,
             allowed_folders,
+            repositories: Vec::new(),
+            trusted: None,
             started,
             first_seen: None,
             reading: None,
@@ -583,6 +593,21 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             answered: false,
             left: None,
         }
+    }
+
+    /// Lets an answer cover the repositories with these roots.
+    #[must_use]
+    pub(crate) fn for_repositories(mut self, roots: Vec<String>) -> Self {
+        self.repositories = roots;
+        self
+    }
+
+    /// Lets an answer also cover the roots that `trusted` brings. A question that nothing
+    /// else allows waits for them.
+    #[must_use]
+    pub(crate) fn for_trusted(mut self, trusted: Option<Receiver<Vec<String>>>) -> Self {
+        self.trusted = trusted;
+        self
     }
 
     /// An answerer that never answers: for a child that is past its launch.
@@ -657,7 +682,19 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             self.left = Some(LeftToPerson::Stuck);
             return None;
         }
-        if question.names_only(&self.allowed_folders) != Some(true) {
+        let allowed =
+            |own: &Self| question.names_only(&own.allowed_folders, &own.repositories) == Some(true);
+        if !allowed(self)
+            && let Some(trusted) = &self.trusted
+        {
+            match trusted.try_recv() {
+                Ok(roots) => self.repositories.extend(roots),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.trusted = None;
+        }
+        if !allowed(self) {
             self.left = Some(LeftToPerson::OtherFolder);
             return None;
         }
@@ -2275,7 +2312,8 @@ mod tests {
     fn question(selected: usize, accept: usize) -> FolderQuestion {
         FolderQuestion {
             provider: VtProvider::ClaudeCode,
-            folders: vec!["/work/app".to_string()],
+            folder: Some("/work/app".to_string()),
+            repository: None,
             selected,
             accept,
             choice_count: 2,
@@ -2821,6 +2859,55 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let later = start + Duration::from_secs(1);
+        let mut asked = question(0, 0);
+        asked.folder = None;
+        asked.repository = Some("/work".to_string());
+        let look = |answerer: &mut FolderAnswerer, at: Instant| {
+            answerer.observe(at, Some(&asked), QUIET, false, &modes)
+        };
+
+        // The folder alone says nothing about the repository around it.
+        let mut folder = answerer(start);
+        assert_eq!(look(&mut folder, later), None);
+        assert_eq!(folder.left_to_person(), Some(LeftToPerson::OtherFolder));
+
+        // The session worked in this folder before.
+        let mut worked = answerer(start).for_repositories(vec!["/work".to_string()]);
+        assert_eq!(look(&mut worked, later), None);
+        assert_eq!(
+            look(&mut worked, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // What the person trusts elsewhere is still being read: no key, and nobody is asked.
+        let (send, roots) = std::sync::mpsc::channel();
+        let mut waits = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut waits, later), None);
+        assert!(waits.engaged());
+        send.send(vec!["/work".to_string()]).unwrap();
+        assert_eq!(
+            look(&mut waits, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // Another root, or nothing at all, leaves the question to the person.
+        for found in [Some(vec!["/work/other".to_string()]), None] {
+            let (send, roots) = std::sync::mpsc::channel();
+            if let Some(found) = found {
+                send.send(found).unwrap();
+            }
+            drop(send);
+            let mut left = answerer(start).for_trusted(Some(roots));
+            assert_eq!(look(&mut left, later), None);
+            assert_eq!(left.left_to_person(), Some(LeftToPerson::OtherFolder));
+        }
+    }
+
+    #[test]
     fn nothing_is_sent_while_drawing_after_typing_or_for_another_folder() {
         let start = Instant::now();
         let modes = TermModes::default();
@@ -2849,7 +2936,7 @@ mod tests {
 
         let mut elsewhere = answerer(start);
         let mut other = question(0, 0);
-        other.folders = vec!["/work/other".to_string()];
+        other.folder = Some("/work/other".to_string());
         assert_eq!(
             elsewhere.observe(later, Some(&other), QUIET, false, &modes),
             None
@@ -2858,7 +2945,7 @@ mod tests {
 
         let mut unnamed = answerer(start);
         let mut nameless = question(0, 0);
-        nameless.folders.clear();
+        nameless.folder = None;
         assert_eq!(
             unnamed.observe(later, Some(&nameless), QUIET, false, &modes),
             None

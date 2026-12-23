@@ -21,6 +21,7 @@ pub mod codex_running;
 pub mod completed_turn;
 pub mod conversation;
 pub mod digest;
+pub mod folder_trust;
 pub mod host_identity;
 pub mod import;
 pub mod interrupted;

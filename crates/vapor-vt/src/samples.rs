@@ -336,7 +336,7 @@ mod tests {
             ),
         ] {
             let question = read_folder_question(provider, &shown(frame)).expect(frame);
-            assert_eq!(question.names_only(&[FOLDER]), Some(true), "{frame}");
+            assert_eq!(question.names_only(&[FOLDER], &[]), Some(true), "{frame}");
             assert_eq!(question.next_step(), step, "{frame}");
             // No other provider's reader takes the question for its own.
             for other in [
