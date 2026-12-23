@@ -924,7 +924,10 @@ impl Screen {
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
         let plain = key == Key::plain(key.code);
-        let enter = plain && key.code == Code::Enter;
+        // These parts also press the button on Shift+Enter. In a field it types a newline.
+        let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
+        let enter =
+            key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
