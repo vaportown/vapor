@@ -55,7 +55,7 @@
 use crate::folder_question::FolderStep;
 use crate::rows::{
     eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words, indent, reach, strip_prefix_ci,
-    strip_prefix_norm_words, strip_suffix_ci,
+    strip_prefix_norm_words, strip_suffix_ci, text_width,
 };
 use crate::screen::VtScreen;
 
@@ -162,6 +162,13 @@ fn is_full_rule(row: &str) -> bool {
     matches!(first, '▔' | '─') && row.chars().count() >= 8 && chars.all(|c| c == first)
 }
 
+/// The session's title set into a rule: `──────── A title ─`. A long title leaves only the
+/// last dash.
+fn is_title_rule(row: &str) -> bool {
+    row.strip_suffix(" ─")
+        .is_some_and(|rest| !rest.trim_matches(['─', ' ']).is_empty())
+}
+
 /// A row drawn as a rule from any column, or a pointer: neither belongs inside the dialog's
 /// text.
 fn foreign_inside(row: &str) -> bool {
@@ -181,6 +188,21 @@ fn plausible_login(login: &str) -> bool {
             .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty() && !host.contains('@'))
 }
 
+/// The email address in an account's name as the dialog prints it, without whitespace. An
+/// organization with a name of its own follows the address in parentheses.
+fn address(account: &str) -> Option<&str> {
+    let login = match account.split_once('(') {
+        Some((login, organization)) => {
+            organization
+                .strip_suffix(')')
+                .filter(|name| !name.is_empty())?;
+            login
+        }
+        None => account,
+    };
+    plausible_login(login).then_some(login)
+}
+
 /// The rows of one block, `start..end`, joined without whitespace.
 fn compact_rows(rows: &[&str], start: usize, end: usize) -> String {
     rows[start..end].iter().map(|row| compact(row)).collect()
@@ -193,7 +215,13 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
     }
     let rows: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
     let blank = |row: usize| rows[row].trim().is_empty();
-    let last = (0..rows.len()).rev().find(|row| !blank(*row))?;
+    let bottom = (0..rows.len()).rev().find(|row| !blank(*row))?;
+    // Without its fullscreen screen, Claude Code draws the session's title rule directly
+    // under the dialog.
+    let title_rule = bottom
+        .checked_sub(1)
+        .filter(|above| !blank(*above) && is_title_rule(rows[bottom]));
+    let last = title_rule.unwrap_or(bottom);
 
     // The key hint is the last block, at most a few rows that a narrow terminal wrapped.
     let hint_start = (0..last)
@@ -251,7 +279,7 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
         }
     }
     let selected_row = pointer - choices_start;
-    let (login_choice, selected, accept, choice_count) = match stage {
+    let (account_choice, selected, accept, choice_count) = match stage {
         AccountCopyStage::OtherAccount => {
             // Exit, change login, then the copy, which a long name can wrap.
             let copy_rows = labels.len().checked_sub(2)?;
@@ -264,10 +292,10 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
                 return None;
             }
             let copy: String = labels[2..].iter().map(|label| compact(label)).collect();
-            let login = strip_prefix_ci(&copy, &compact(COPY_OPENS))
+            let account = strip_prefix_ci(&copy, &compact(COPY_OPENS))
                 .and_then(|rest| strip_suffix_ci(rest, &compact(COPY_ENDS)))?
                 .to_owned();
-            (Some(login), selected_row, 2, 3)
+            (Some(account), selected_row, 2, 3)
         }
         AccountCopyStage::ConfirmCopy => {
             if labels.len() != 2
@@ -286,6 +314,10 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
         .rev()
         .find(|row| foreign_inside(rows[*row]))
         .filter(|row| is_full_rule(rows[*row]))?;
+    // Both rules span the terminal.
+    if title_rule.is_some() && text_width(rows[bottom]) != text_width(rows[rule]) {
+        return None;
+    }
     let title = rule + 1;
     if title >= choices_start || blank(title) {
         return None;
@@ -300,7 +332,7 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
     if (title..title_end).any(|row| indent(rows[row]) != pad) {
         return None;
     }
-    let login = match stage {
+    let account = match stage {
         AccountCopyStage::OtherAccount => {
             if !eq_norm_compact_rows(&rows[title..title_end], OTHER_TITLE) {
                 return None;
@@ -320,12 +352,12 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
             let value_end = (at + 1..choices_start)
                 .find(|row| blank(*row) || indent(rows[*row]) <= pad)
                 .unwrap_or(choices_start);
-            let mut login = compact(&rows[at][pad + LOGIN_LABEL.len()..]);
-            login.push_str(&compact_rows(&rows, at + 1, value_end));
-            if login_choice.as_deref() != Some(login.as_str()) {
+            let mut account = compact(&rows[at][pad + LOGIN_LABEL.len()..]);
+            account.push_str(&compact_rows(&rows, at + 1, value_end));
+            if account_choice.as_deref() != Some(account.as_str()) {
                 return None;
             }
-            login
+            account
         }
         AccountCopyStage::ConfirmCopy => {
             let heading = compact_rows(&rows, title, title_end);
@@ -334,15 +366,14 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<AccountCo
                 .to_owned()
         }
     };
-    if !plausible_login(&login)
-        || (title..choices_start).any(|row| foreign_inside(rows[row]))
+    if (title..choices_start).any(|row| foreign_inside(rows[row]))
         || columns.is_some_and(|width| (title..=last).any(|row| reach(rows[row]) >= width))
     {
         return None;
     }
     Some(AccountCopyQuestion {
         stage,
-        login,
+        login: address(&account)?.to_owned(),
         selected,
         accept,
         choice_count,
@@ -475,6 +506,106 @@ mod tests {
             reading(&second),
             Some((AccountCopyStage::ConfirmCopy, LOGIN.to_string(), 1, 0, 2))
         );
+    }
+
+    /// Both questions as the classic renderer draws them: a thin rule, and the title rule
+    /// directly under the key hint.
+    fn under_a_title(mut rows: Vec<String>, title: &str) -> Vec<String> {
+        let rule = row_with(&rows, RULE);
+        rows[rule] = "─".repeat(60);
+        let bottom = rows.iter().rposition(|row| !row.is_empty()).unwrap();
+        rows.truncate(bottom + 1);
+        let dashes = 60 - text_width(title) - 2;
+        rows.push(format!(
+            "{} {title} ─",
+            "─".repeat(dashes.saturating_sub(1))
+        ));
+        rows
+    }
+
+    #[test]
+    fn the_sessions_title_may_stand_under_the_dialog() {
+        // A long title leaves no dash before it.
+        let long = "Fix the upload test that only fails on slow machine… (Branch)";
+        let long: String = long.chars().skip(4).collect();
+        for title in ["Branched session (Branch)", long.as_str()] {
+            let first = under_a_title(other_account(2), title);
+            let second = under_a_title(confirm_copy(false), title);
+            assert_eq!(text_width(first.last().unwrap()), 60, "{title}");
+            assert_eq!(
+                reading(&first),
+                Some((AccountCopyStage::OtherAccount, LOGIN.into(), 2, 2, 3))
+            );
+            assert_eq!(
+                reading(&second),
+                Some((AccountCopyStage::ConfirmCopy, LOGIN.into(), 1, 0, 2))
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_title_rule_as_wide_as_the_dialog_may_stand_under_it() {
+        let titled = under_a_title(confirm_copy(false), "Branched session (Branch)");
+        let last = titled.len() - 1;
+        for other in [
+            // Narrower or wider than the dialog's own rule.
+            "──────── Branched session (Branch) ─".to_owned(),
+            format!("─{}", titled[last]),
+            // A rule without a title, and a title without its last dash.
+            "─".repeat(60),
+            titled[last].trim_end_matches(['─', ' ']).to_owned(),
+            // A row of text, and the editor's prompt.
+            "  Some text".to_owned(),
+            "❯".to_owned(),
+        ] {
+            let mut rows = titled.clone();
+            rows[last] = other;
+            assert_eq!(reading(&rows), None, "{:?}", rows[last]);
+        }
+        // The client leaves no row between the two, and draws nothing below.
+        let mut rows = titled.clone();
+        rows.insert(last, String::new());
+        assert_eq!(reading(&rows), None);
+        let mut rows = titled;
+        rows.push("❯".to_owned());
+        assert_eq!(reading(&rows), None);
+    }
+
+    #[test]
+    fn an_organization_after_the_address_is_not_part_of_it() {
+        let named = |rows: Vec<String>, name: &str| -> Vec<String> {
+            let account = format!("{LOGIN} ({name})");
+            rows.iter()
+                .map(|row| row.replace(LOGIN, &account))
+                .collect()
+        };
+        for name in ["Example", "Robin's Organization", "R&D (Example), Inc."] {
+            assert_eq!(
+                reading(&named(other_account(1), name)),
+                Some((AccountCopyStage::OtherAccount, LOGIN.into(), 1, 2, 3)),
+                "{name}"
+            );
+            assert_eq!(
+                reading(&named(confirm_copy(true), name)),
+                Some((AccountCopyStage::ConfirmCopy, LOGIN.into(), 0, 0, 2)),
+                "{name}"
+            );
+        }
+        // Without a name, or without its end, it isn't what the client prints.
+        for account in [format!("{LOGIN} ()"), format!("{LOGIN} (Example")] {
+            let rows = |rows: Vec<String>| -> Vec<String> {
+                rows.iter()
+                    .map(|row| row.replace(LOGIN, &account))
+                    .collect()
+            };
+            assert_eq!(reading(&rows(other_account(1))), None, "{account}");
+            assert_eq!(reading(&rows(confirm_copy(true))), None, "{account}");
+        }
+        // Both rows of the first question name the same account.
+        let mut rows = named(other_account(2), "Example");
+        let choice = row_with(&rows, "and continue");
+        rows[choice] = rows[choice].replace("(Example)", "(Another)");
+        assert_eq!(reading(&rows), None);
     }
 
     #[test]
