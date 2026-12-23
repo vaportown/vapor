@@ -18,7 +18,7 @@ pub fn capture(
 }
 
 /// Give a short private request to a helper without exposing it in argv.
-/// Reject a request that cannot fit in the socket before starting the child.
+/// Reject a request that cannot fit in a pipe before starting the child.
 pub fn capture_with_input(
     command: &mut Command,
     input: &[u8],
@@ -27,16 +27,11 @@ pub fn capture_with_input(
 ) -> io::Result<Output> {
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::{fd::OwnedFd, unix::net::UnixStream};
         use std::process::Stdio;
         let stdin = if input.is_empty() {
             Stdio::null()
         } else {
-            let (reader, mut writer) = UnixStream::pair()?;
-            writer.set_nonblocking(true)?;
-            writer.write_all(input)?;
-            Stdio::from(OwnedFd::from(reader))
+            Stdio::from(filled_pipe(input)?)
         };
         let mut child = command
             .stdin(stdin)
@@ -58,6 +53,17 @@ pub fn capture_with_input(
         let _ = (command, input, max_bytes, expired);
         Err(crate::unsupported("bounded command output"))
     }
+}
+
+/// A pipe that holds `bytes` and is closed for writing. Answers with its read end. An error
+/// when they don't fit, because a wait for a reader could last forever.
+#[cfg(unix)]
+pub(crate) fn filled_pipe(bytes: &[u8]) -> io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write;
+    let (read, mut write) = io::pipe()?;
+    rustix::fs::fcntl_setfl(&write, rustix::fs::OFlags::NONBLOCK)?;
+    write.write_all(bytes)?;
+    Ok(read.into())
 }
 
 #[cfg(unix)]

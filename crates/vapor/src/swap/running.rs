@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use vapor_core::strength;
+use vapor_core::{choice, strength};
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Client, Effort, Family};
+use vapor_proto::home::{Effort, Family};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude_running::{Aside, Running};
 use vapor_providers::model_cache::{self, Lists};
@@ -59,7 +59,13 @@ fn effort_auto(line: &str) -> Option<bool> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Kept {
     model: Option<String>,
+    /// The person wants this very release. Otherwise a newer one takes its place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    exact: bool,
     effort: Option<String>,
+    /// The level from before `ultra` or `persistent`, which Codex writes in the level's place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step: Option<String>,
     ultracode: Option<bool>,
     /// What runs in their place on a login that lacks the release or the level. The session
     /// has its own again on the next login that offers them.
@@ -172,7 +178,46 @@ impl Follower {
     }
 }
 
+/// The level with this name.
+fn level(word: &str) -> Option<Effort> {
+    Effort::ALL.into_iter().find(|level| level.name() == word)
+}
+
+/// Antigravity serves each level as a model of its own, such as `gemini-4-neon-high`.
+fn without_level(kind: ProviderKind, model: &str) -> (&str, Option<Effort>) {
+    let parts = model
+        .rsplit_once('-')
+        .filter(|_| kind == ProviderKind::Antigravity);
+    let parts = parts.and_then(|(model, end)| Some((model, Some(level(end)?))));
+    parts.unwrap_or((model, None))
+}
+
+/// The person picks a level in a client. Codex has its two switches among its levels, so
+/// there a plain one turns Ultra off.
+fn pick(wish: &mut Started, kind: ProviderKind, level: Effort) {
+    match level {
+        Effort::Ultra => {
+            wish.effort.get_or_insert(Effort::Max);
+            (wish.ultra, wish.persistent) = (Some(true), false);
+        }
+        Effort::Persistent => wish.persistent = true,
+        step => {
+            (wish.effort, wish.persistent) = (Some(step), false);
+            if kind == ProviderKind::Codex {
+                wish.ultra = Some(false);
+            }
+        }
+    }
+}
+
 impl Kept {
+    /// What the person typed for a client of `kind`.
+    pub(super) fn typed(kind: ProviderKind, args: &[String]) -> Self {
+        let mut kept = Self::of(kind, args);
+        kept.exact = kept.model.as_deref().is_some_and(choice::is_exact);
+        kept
+    }
+
     /// What a launch of `kind` with these arguments runs with.
     pub(super) fn of(kind: ProviderKind, args: &[String]) -> Self {
         let mut kept = Self::default();
@@ -190,8 +235,9 @@ impl Kept {
             }
         }
         if kind == ProviderKind::Claude {
+            // Seen in 2.1.357: this is the switch, and the level that goes with it.
             if kept.effort.as_deref() == Some("ultracode") {
-                (kept.effort, kept.ultracode) = (None, Some(true));
+                (kept.effort, kept.ultracode) = (Some("xhigh".into()), Some(true));
             }
             let set = args.windows(2).rev().find_map(|pair| {
                 let settings = serde_json::from_str::<serde_json::Value>(&pair[1]).ok();
@@ -218,8 +264,9 @@ impl Kept {
 
     /// Fills in from a record what isn't known otherwise. What Vapor gave the client is known.
     pub(super) fn fill(&mut self, found: &Running) {
-        if self.older.is_none() {
-            self.model = self.model.take().or_else(|| found.model.clone());
+        if self.older.is_none() && self.model.is_none() {
+            self.model.clone_from(&found.model);
+            self.exact = found.typed == Some(true);
         }
         if self.lower.is_none() {
             self.effort = self.effort.take().or_else(|| found.effort.clone());
@@ -229,52 +276,79 @@ impl Kept {
         }
     }
 
-    /// The client runs with ultracode, as its launch or its screen says.
-    pub(super) fn ultracode_is_on(&mut self) {
-        if self.switch != Some(true) {
-            self.ultracode = Some(true);
+    pub(super) fn named(model: &str) -> Self {
+        Self {
+            model: Some(model.to_owned()),
+            ..Self::default()
         }
     }
 
+    /// The level that this client shows while it runs.
+    pub(super) fn level(&self, kind: ProviderKind) -> Option<Effort> {
+        let end = || without_level(kind, self.model()?).1;
+        self.effort().map_or_else(end, level)
+    }
+
+    /// The person told Codex to keep its turn open.
+    pub(super) fn stays_open(&self) -> bool {
+        self.effort.as_deref() == Some(Effort::Persistent.name())
+    }
+
+    #[cfg(test)]
     pub(super) fn has_ultracode(&self) -> bool {
         self.ultracode.or(self.switch) == Some(true)
-    }
-
-    /// Claude Code gets the switch as a setting, unless the person changed it since the start.
-    /// Off is named too, because a login can have it on in its own settings.
-    pub(super) fn switch_on(kept: Option<&Self>, started: &Started, args: &mut Vec<String>) {
-        let said = kept.and_then(|kept| kept.ultracode).or(started.ultra);
-        if let Some(on) = said.filter(|_| started.family.client() == Client::Claude) {
-            ultracode(args, on);
-        }
     }
 
     /// Takes what a record says over what was known. What it doesn't say stays. What runs
     /// only because the login has no more is nobody's choice.
     pub(super) fn take_in(&mut self, found: &Running) {
-        let take = |found: &Option<String>, own: &mut Option<String>, less: &mut Option<String>| {
-            if found.is_some() && *found != *own && *found != *less {
-                own.clone_from(found);
-                *less = None;
-            }
-        };
         // A login answers a family's name with its newest release.
         if let (None, Some(name), Some(ran)) = (&self.model, &self.older, &found.model)
             && ran.split('-').any(|word| word == name)
         {
             self.older = Some(ran.clone());
         }
-        take(&found.model, &mut self.model, &mut self.older);
-        take(&found.effort, &mut self.effort, &mut self.lower);
+        if let Some(model) = &found.model {
+            let known = |own: &Option<String>| {
+                let own = own.as_deref();
+                own.is_some_and(|own| choice::same_release(own, model))
+            };
+            // Who types an exact release means it, also when it runs already.
+            let exact = found.typed == Some(true);
+            if exact || !known(&self.model) && !known(&self.older) {
+                (self.model, self.older) = (Some(model.clone()), None);
+                self.exact = exact;
+            }
+            self.exact &= found.typed != Some(false);
+        }
+        if let Some(effort) = &found.effort
+            && found.effort != self.effort
+            && found.effort != self.lower
+        {
+            let before = self.effort.replace(effort.clone());
+            self.lower = None;
+            let is_switch = |word: &String| level(word).is_some_and(|level| !level.is_step());
+            let step = self.step.take().or(before.filter(|word| !is_switch(word)));
+            self.step = step.filter(|_| is_switch(effort));
+        }
         if found.ultracode.is_some() && found.ultracode != self.switch {
             (self.ultracode, self.switch) = (found.ultracode, None);
         }
     }
 
+    /// Whether this names no other model than the exact one that was asked for.
+    fn is_still(&self, asked: Option<&str>) -> bool {
+        let model = self.model.as_deref();
+        model.is_none_or(|model| asked.is_some_and(|asked| choice::same_release(model, asked)))
+    }
+
     /// Takes the older settings where these say nothing.
     pub(super) fn or(self, older: Self) -> Self {
+        let still = self.is_still(older.model.as_deref());
         Self {
+            exact: self.exact || older.exact && still,
             model: self.model.or(older.model),
+            step: self.step.or(older.step.filter(|_| self.effort.is_none())),
             effort: self.effort.or(older.effort),
             ultracode: self.ultracode.or(older.ultracode),
             ..Self::default()
@@ -283,34 +357,145 @@ impl Kept {
 
     /// What a session is that ran with these settings in this client. A model that Vapor
     /// doesn't know counts as the client's first one, so its level still goes along.
-    pub(super) fn wish(&self, provider: ProviderKind) -> Option<Started> {
-        let first = || {
-            let first = strength::models(model_cache::client(provider)).first()?;
-            Some(first.name().to_owned())
-        };
-        let known = self.effort.is_some() || self.model.is_some() || self.ultracode.is_some();
-        self.started(provider).or_else(|| {
-            let model = first().filter(|_| known);
-            Self {
-                model,
+    pub(super) fn wish(&self, kind: ProviderKind) -> Option<Started> {
+        self.started(kind).or_else(|| {
+            let known = self.effort.is_some() || self.model.is_some() || self.ultracode.is_some();
+            let first = strength::models(model_cache::client(kind)).first();
+            let first = Self {
+                model: Some(first.filter(|_| known)?.name().to_owned()),
                 ..self.clone()
-            }
-            .started(provider)
+            };
+            let own = (self.model.as_deref()).map(|own| without_level(kind, own));
+            let wish = first.started(kind)?;
+            Some(Started {
+                release: own.map(|(model, _)| model.to_owned()),
+                // A start puts it back into the name.
+                effort: wish.effort.or(own.and_then(|(_, level)| level)),
+                ..wish
+            })
         })
     }
 
-    /// Notes what this client gets for a session that comes from another one. It's nobody's
-    /// choice in here, so the client's record doesn't make it one. What the person picked in
-    /// here before stays, as far as the login has it.
+    /// The same for a session that was started with `start`. What nobody changed is as it was.
+    pub(super) fn wish_since(&self, kind: ProviderKind, start: &Started) -> Started {
+        let model = self.model.clone();
+        let named = Self {
+            model: model.or_else(|| Some(start.family.name().to_owned())),
+            ..self.clone()
+        };
+        let Some(mut wish) = named.wish(kind) else {
+            return start.clone();
+        };
+        // Claude Code may record a release without ever writing the level.
+        if self.effort.is_none() {
+            (wish.effort, wish.persistent) = (start.effort, start.persistent);
+        }
+        if self.is_still(start.release.as_deref()) {
+            wish.release.clone_from(&start.release);
+        }
+        wish.ultra = wish.ultra.or(start.ultra);
+        wish
+    }
+
+    /// What this client says for the first time, and `was` didn't know, is nobody's choice. It
+    /// runs here in place of what the person chose elsewhere.
+    pub(super) fn news_stand_in(&mut self, was: &Self) {
+        if was.model().is_none() {
+            self.older = self.model.take();
+        }
+        if was.effort().is_none() {
+            self.lower = self.effort.take();
+        }
+        if was.ultracode.or(was.switch).is_none() {
+            self.switch = self.ultracode.take();
+        }
+    }
+
+    /// What the session's choice is after the person changed something in this client, and
+    /// whether that was the model. `was` is what the client ran with until then, and `wish`
+    /// is the choice until then.
+    pub(super) fn changed(
+        &mut self,
+        was: &Self,
+        kind: ProviderKind,
+        mut wish: Started,
+    ) -> Option<(Started, bool)> {
+        let model = self.model != was.model;
+        let effort = self.effort != was.effort;
+        let switch = self.ultracode != was.ultracode;
+        if effort && let Some(word) = &self.effort {
+            match level(word) {
+                Some(level) => pick(&mut wish, kind, level),
+                None if word == AUTO => (wish.effort, wish.persistent) = (None, false),
+                // Nobody else has a level that Vapor doesn't know.
+                None => {}
+            }
+        }
+        if switch {
+            wish.ultra = self.ultracode;
+            // Claude Code thinks this hard when the switch is all that it was told.
+            if self.ultracode == Some(true) {
+                wish.effort.get_or_insert(Effort::Xhigh);
+            }
+        }
+        if model {
+            let own = self.wish(kind)?;
+            (wish.family, wish.release) = (own.family, own.release);
+            let runs = self.effort().map(str::to_owned);
+            self.set(&wish);
+            // The level that a login lowered comes back on the next one.
+            self.lower = runs.filter(|runs| self.effort.as_ref() != Some(runs));
+        }
+        (model || effort || switch).then_some((wish, model))
+    }
+
+    /// Takes the level and Ultra of a choice, in the words of the client that has its model.
+    pub(super) fn set(&mut self, wish: &Started) {
+        let word = wish.word();
+        self.effort = Some(word.map_or(AUTO, Effort::name).to_owned());
+        let before = wish.effort.filter(|_| word != wish.effort);
+        self.step = before.map(|level| level.name().to_owned());
+        (self.ultracode, self.lower, self.switch) = (wish.ultra, None, None);
+    }
+
+    /// Whoever takes an older release from a list that has a newer one wants that very one.
+    pub(super) fn chose_from(&mut self, was: &Self, login: &AccountId, lists: &Lists) {
+        let model = self.model.as_deref().filter(|_| self.model != was.model);
+        self.exact |= model.is_some_and(|model| lists.newer(login, model));
+    }
+
+    /// The first level that a client names is what the login made of the one that it was
+    /// given. When that is less, nobody chose it.
+    pub(super) fn lowered(&mut self, runs: &Running) {
+        let steps = runs.effort.as_deref().zip(self.effort());
+        let steps = steps.and_then(|(runs, given)| level(runs).zip(level(given)));
+        if steps.is_some_and(|(runs, given)| runs < given) {
+            self.lower.clone_from(&runs.effort);
+        }
+    }
+
+    /// Notes what this login runs in place of the session's own model. It's nobody's choice in
+    /// here, so the client's record doesn't make it one. What the person picked in here before
+    /// stays, as far as the login has it.
     pub(super) fn stand_for(
         &mut self,
-        given: Self,
         kind: ProviderKind,
         login: &AccountId,
+        runs: &Started,
         lists: &Lists,
     ) {
+        let Some(args) = lists.args(login, runs) else {
+            return;
+        };
+        let mut given = Self::of(kind, &args);
+        // When nobody chose Ultra it's off, whatever the login has in its own settings.
+        given.ultracode = (kind == ProviderKind::Claude).then_some(runs.ultra == Some(true));
         self.switch = given.ultracode.filter(|_| self.ultracode.is_none());
-        let mut runs = self.clone().or(given);
+        let own = self.started(kind).map(|own| own.family);
+        let mut runs = match own.is_some_and(|own| lists.offer(login, own).is_none()) {
+            true => given,
+            false => self.clone().or(given),
+        };
         runs.fit(kind, login, lists);
         let less = |runs: Option<&str>, own: &Option<String>| {
             runs.filter(|runs| own.as_deref() != Some(*runs))
@@ -321,29 +506,26 @@ impl Kept {
     }
 
     /// The model and effort that a lease has to have room for, when the client is
-    /// `provider` and its model is of a family that Vapor knows.
-    pub(super) fn started(&self, provider: ProviderKind) -> Option<Started> {
-        let model = self.model.as_deref()?;
-        let client = model_cache::client(provider);
+    /// `kind` and its model is of a family that Vapor knows.
+    pub(super) fn started(&self, kind: ProviderKind) -> Option<Started> {
+        let (model, end) = without_level(kind, self.model.as_deref()?);
+        let client = model_cache::client(kind);
         let family = Family::ALL.into_iter().find(|family| {
             family.client() == client
                 && model
                     .split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|word| word.eq_ignore_ascii_case(family.name()))
         })?;
-        let effort = Effort::ALL
-            .into_iter()
-            .find(|effort| Some(effort.name()) == self.effort.as_deref());
-        let ultra = match provider {
-            ProviderKind::Claude => self.ultracode,
-            // Codex has the switch among its levels.
-            ProviderKind::Codex => effort.map(|level| level == Effort::Ultra),
-            ProviderKind::Antigravity => None,
+        let mut started = Started {
+            effort: self.step.as_deref().and_then(level),
+            ultra: self.ultracode,
+            release: self.exact.then(|| model.to_owned()),
+            ..Started::new(family, None)
         };
-        Some(Started {
-            ultra,
-            ..Started::new(family, effort)
-        })
+        if let Some(level) = self.effort.as_deref().map_or(end, level) {
+            pick(&mut started, kind, level);
+        }
+        Some(started)
     }
 
     /// An exact release from the conversation takes precedence over a newer release
@@ -360,23 +542,31 @@ impl Kept {
         })
     }
 
-    /// Remember a shortfall even before the first reply, which will name only what ran.
-    pub(super) fn first_fallback(
-        wanted: &Started,
-        login: &AccountRecord,
+    /// Completes these settings with the session's choice, in the words of the client that has
+    /// its model. So what a login has less of is known before the client says what it runs.
+    pub(super) fn complete(
+        &mut self,
+        kind: ProviderKind,
+        login: &AccountId,
+        wish: &Started,
         lists: &Lists,
-    ) -> Option<Self> {
-        // Antigravity encodes effort in the model ID and has no record to follow.
-        if login.provider == ProviderKind::Antigravity {
-            return None;
+    ) {
+        let newest = lists.newest(wish.family).cloned();
+        let newest = newest.or_else(|| lists.offer(login, wish.family));
+        let mut all = newest.map_or_else(Self::default, |mut offer| {
+            if let Some(exact) = &wish.release {
+                offer.release.clone_from(exact);
+            }
+            Self::of(kind, &offer.args(wish))
+        });
+        // Antigravity's models name a level also when nobody chose one.
+        let level = all.effort.take().filter(|_| self.model.is_none());
+        all.set(wish);
+        if wish.word().is_none() {
+            all.effort = level;
         }
-        let mut first = Self {
-            model: Some(lists.newest(wanted.family)?.release.clone()),
-            effort: wanted.word().map(|level| level.name().to_owned()),
-            ..Self::default()
-        };
-        first.fit(login.provider, &login.id, lists);
-        (first.older.is_some() || first.lower.is_some()).then_some(first)
+        all.exact = wish.release.is_some();
+        *self = std::mem::take(self).or(all);
     }
 
     pub(super) fn fallback(&self) -> Option<String> {
@@ -388,22 +578,31 @@ impl Kept {
         }
     }
 
-    /// Looks up what this login has in place of a release or a level that it lacks.
+    /// Looks up what this login has in place of a release or a level that it lacks. A newer
+    /// release takes the place of the one that ran, unless the person wants that very one.
     pub(super) fn fit(&mut self, kind: ProviderKind, login: &AccountId, lists: &Lists) {
         (self.older, self.lower) = (None, None);
-        let Some(own) = self.started(kind) else {
+        let (Some(mut own), Some(model)) = (self.started(kind), &self.model) else {
             return;
         };
-        let Some(offer) = lists.offer(login, own.family) else {
+        let (ran, end) = without_level(kind, model);
+        // Antigravity also takes a name such as `Gemini 4 Neon`, which stays as it is.
+        if kind == ProviderKind::Antigravity && end.is_none() {
+            return;
+        }
+        let newer = !self.exact && lists.newer(login, ran);
+        own.release = (!newer).then(|| ran.to_owned());
+        let Some(args) = lists.args(login, &own) else {
             return;
         };
-        let has = Self::of(kind, &offer.args(&own));
-        if let Some(model) = &self.model
-            && lists.lacks(login, model)
-        {
+        let has = Self::of(kind, &args);
+        if newer {
+            self.model = has.model;
+        } else if has.model != self.model {
             self.older = has.model;
         }
-        if own.word().is_some() && has.effort != self.effort {
+        let word = own.word().map(Effort::name);
+        if word.is_some() && has.effort.as_deref() != word {
             self.lower = Some(has.effort.unwrap_or_else(|| AUTO.into()));
         }
     }
@@ -422,27 +621,31 @@ impl Kept {
         self
     }
 
-    /// Puts these settings in `args`, in place of any that are there.
+    /// Puts these settings in `args`, in place of any that are there. One that says the same
+    /// already stays as the person typed it.
     pub(super) fn apply(&self, kind: ProviderKind, args: &mut Vec<String>) {
+        let there = Self::of(kind, args);
+        let model = self.model().filter(|model| there.model() != Some(*model));
+        let effort = self.effort().filter(|word| there.effort() != Some(*word));
         // A word from the record goes on a command line only if the client has that level.
-        let effort = self.effort().filter(|word| match kind {
+        let effort = effort.filter(|word| match kind {
             ProviderKind::Claude => {
                 [AUTO, "low", "medium", "high", "xhigh", "max", "ultracode"].contains(word)
             }
             _ => *word == AUTO || Effort::ALL.iter().any(|level| level.name() == *word),
         });
         for (start, words, is_model) in settings(kind, args).into_iter().rev() {
-            let kept = if is_model {
-                self.model().is_some()
+            let replaced = if is_model {
+                model.is_some()
             } else {
                 effort.is_some()
             };
-            if kept {
+            if replaced {
                 args.drain(start..start + words);
             }
         }
         let mut new = Vec::new();
-        if let Some(model) = self.model() {
+        if let Some(model) = model {
             new.extend(["--model".to_owned(), model.to_owned()]);
         }
         if let Some(effort) = effort.filter(|word| *word != AUTO) {
@@ -456,8 +659,12 @@ impl Kept {
         }
         let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
         args.splice(end..end, new);
-        let switch = self.ultracode.or(self.switch);
-        if let Some(on) = switch.filter(|_| kind == ProviderKind::Claude) {
+        let there = Self::of(kind, args).ultracode;
+        let switch = self
+            .ultracode
+            .or(self.switch)
+            .filter(|_| kind == ProviderKind::Claude);
+        if let Some(on) = switch.filter(|on| there != Some(*on)) {
             ultracode(args, on);
         }
     }
@@ -478,7 +685,8 @@ pub(super) fn border_says_ultracode(lines: &[String]) -> bool {
     })
 }
 
-/// Turns ultracode on or off by a setting, which stands beside the effort level.
+/// Turns ultracode on or off by a setting, which stands beside the effort level. Off is named
+/// too, because a login can have it on in its own settings.
 fn ultracode(args: &mut Vec<String>, on: bool) {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let Some(at) = args[..end].iter().rposition(|a| a == "--settings") else {
@@ -565,6 +773,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_model_in_antigravity_names_its_level_once() {
+        let own = kept("claude-opus-5-5-high", "high");
+        let typed = Kept::named("claude-opus-5-5-high");
+        for own in [own, typed] {
+            let wish = own.wish(ProviderKind::Antigravity).unwrap();
+            assert_eq!(wish.release.as_deref(), Some("claude-opus-5-5"));
+            assert_eq!(wish.effort, Some(Effort::High));
+        }
+    }
+
     fn words(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
     }
@@ -582,36 +801,36 @@ mod tests {
 
     #[test]
     fn a_start_with_ultra_keeps_it_until_the_person_turns_it_off() {
+        let (lists, login) = (Lists::default(), AccountId("claude:one".into()));
         let mut opus = Started::new(Family::Opus, Some(Effort::Max));
         opus.ultra = Some(true);
-        let args = |kept: Option<bool>, start: &Started, line: &str| {
-            let kept = kept.map(|on| Kept {
-                ultracode: Some(on),
-                ..Kept::default()
-            });
+        let mut own = Kept::default();
+        own.complete(ProviderKind::Claude, &login, &opus, &lists);
+        let launch = |kept: &Kept, line: &str| {
             let mut args = words(line);
-            Kept::switch_on(kept.as_ref(), start, &mut args);
+            kept.apply(ProviderKind::Claude, &mut args);
             args.join(" ")
         };
         assert_eq!(
-            args(None, &opus, "--effort max"),
-            r#"--effort max --settings {"ultracode":true}"#
+            launch(&own, "--verbose"),
+            r#"--verbose --model opus --effort max --settings {"ultracode":true}"#
         );
         // Claude Code reads one of them, so the person's own settings take it in.
         assert_eq!(
-            args(None, &opus, r#"--settings {"theme":"dark"} -- hi"#),
-            r#"--settings {"theme":"dark","ultracode":true} -- hi"#
+            launch(&own, r#"--settings {"theme":"dark"} -- hi"#),
+            r#"--settings {"theme":"dark","ultracode":true} --model opus --effort max -- hi"#
         );
+        own.take_in(&says(Some(false)));
+        own.complete(ProviderKind::Claude, &login, &opus, &lists);
         assert_eq!(
-            args(Some(false), &opus, "--effort max"),
-            r#"--effort max --settings {"ultracode":false}"#
+            launch(&own, "--effort low"),
+            r#"--model opus --effort max --settings {"ultracode":false}"#
         );
+        // Nobody chose it, so the login's own settings decide.
         opus.ultra = None;
-        assert_eq!(args(None, &opus, "--effort max"), "--effort max");
-        // Codex has a level for it, which stands among the model's own arguments.
-        let mut astra = Started::new(Family::Astra, Some(Effort::Max));
-        astra.ultra = Some(true);
-        assert_eq!(args(None, &astra, "-c x"), "-c x");
+        let mut own = Kept::default();
+        own.complete(ProviderKind::Claude, &login, &opus, &lists);
+        assert_eq!(launch(&own, "-v"), "-v --model opus --effort max");
     }
 
     fn says(ultracode: Option<bool>) -> Running {
@@ -684,11 +903,20 @@ mod tests {
             own.take_in(&says("claude-opus-5-5", "high"));
             assert_eq!(launch(&mut own, "claude:all"), all);
         }
-        // The same words are a choice when the person comes back to them.
-        launch(&mut own, "claude:less");
-        own.take_in(&says("claude-fable-5-5", "low"));
-        own.take_in(&says("claude-opus-5-5", "high"));
-        assert_eq!(launch(&mut own, "claude:all"), less);
+        // The same words are a choice when the person comes back to them. A name means the
+        // newest release, and only an ID that somebody typed means that very one.
+        for (typed, expected) in [
+            (Some(false), "--model claude-opus-5-6 --effort high"),
+            (Some(true), less),
+        ] {
+            launch(&mut own, "claude:less");
+            own.take_in(&says("claude-fable-5-5", "low"));
+            own.take_in(&Running {
+                typed,
+                ..says("claude-opus-5-5", "high")
+            });
+            assert_eq!(launch(&mut own, "claude:all"), expected);
+        }
         // Claude chooses the level after `/effort auto`, on every login.
         let mut auto = kept("claude-opus-5-6", AUTO);
         assert_eq!(launch(&mut auto, "claude:less"), "--model claude-opus-5-5");
