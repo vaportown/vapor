@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::approvals::{ApprovalMode, ApproverStep, answers::Answers};
-use vapor_notify::menu::{Answer, Menu};
+use vapor_notify::menu::Answer;
 use vapor_vt::VtScreen;
 
 const PANE: TermSize = TermSize { rows: 24, cols: 80 };
@@ -118,7 +118,7 @@ impl Session {
     fn pass(&mut self) -> ApproverStep {
         let (at, now) = (self.at(), self.now);
         let mut view = ScreenView::read(&self.pty);
-        let occasion = look::Occasion {
+        let occasion = crate::swap::look::Occasion {
             at,
             size: PANE,
             answering: self.approver.answering(at),
@@ -173,8 +173,11 @@ impl Session {
         self.written.text()
     }
 
-    fn offered(&self) -> Option<Menu> {
-        self.answers.subscribe().borrow().menu.clone()
+    /// The number and the words of the menu that the person can answer.
+    fn offered(&self) -> Option<(u64, String)> {
+        let id = self.answers.subscribe().borrow().menu.as_ref()?.id;
+        let shown = self.approver.offered_menu()?.shown.clone()?;
+        Some((id, shown.text))
     }
 
     fn pressed(&self) -> Option<bool> {
@@ -218,15 +221,15 @@ fn a_request_longer_than_its_pane_is_read_and_answered_as_a_whole() {
         session.host.clear();
         session.redraws(recorded.small, SMALL);
         assert_eq!(session.host, recorded.small, "in one piece");
-        let menu = session.offered().expect("the person can answer it");
-        assert!(has_all(&menu.text, recorded.ends), "{}", menu.text);
+        let (id, text) = session.offered().expect("the person can answer it");
+        assert!(has_all(&text, recorded.ends), "{text}");
         // Once is enough.
         session.waits(3_000);
         assert_eq!(session.size(), SMALL);
-        assert_eq!(session.offered().as_ref(), Some(&menu));
+        assert_eq!(session.offered(), Some((id, text)));
 
         // A key needs the whole menu on the client's screen.
-        let answer = Answer::new(menu.id, true, session.now);
+        let answer = Answer::new(id, true, session.now);
         session.answers.give(answer);
         session.waits(40);
         assert_eq!((session.keys().as_str(), session.pressed()), ("", None));
@@ -330,11 +333,9 @@ fn every_long_request_gets_a_look_of_its_own() {
         session.waits(40);
         session.redraws(recorded.large, LARGE);
         session.redraws(recorded.small, SMALL);
-        let menu = session.offered().unwrap();
+        let (id, _) = session.offered().unwrap();
         session.waits(1_000);
-        session
-            .answers
-            .give(Answer::new(menu.id, true, session.now));
+        session.answers.give(Answer::new(id, true, session.now));
         session.waits(40);
         session.redraws(recorded.large, LARGE);
         assert_eq!(
