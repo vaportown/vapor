@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::sample::{NOW, busy};
+use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
 use vapor_proto::settings::{Quality, Setting};
 
@@ -628,71 +628,24 @@ fn the_five_hours_alone_are_never_taken_for_the_week() {
     assert_eq!(shown.matches(" 5% ").count(), 1, "{shown}");
 }
 
-/// All logins of Claude are empty until Monday, and the other clients go on.
 // [usage.line] [usage.login]
 #[test]
 fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
-    let mut home = busy();
-    let usage = &mut home.usage;
-    usage.logins.retain(|login| login.id != "codex-d");
-    let monday = NOW + 93 * HOUR + 40 * 60;
-    let mut left = [23, 30, 17].into_iter();
-    for login in &mut usage.logins {
-        let of = match login.client {
-            Client::Claude => (LoginState::Empty, 0, 0),
-            Client::Codex => (LoginState::Ready, left.next().unwrap(), 10),
-            _ => (LoginState::Ready, 94, 0),
-        };
-        (login.state, login.windows[0].left) = (of.0, of.1);
-        (login.speed, login.usual_speed, login.sessions) = (Some(of.2), None, 0);
-        (login.week, login.day) = (None, None);
-        if login.client == Client::Claude {
-            login.windows[0].resets = Some(monday);
-        }
-    }
-    // As the daemon sums them up, and in its order.
-    usage
-        .logins
-        .sort_by_key(|login| login.client == Client::Claude);
-    let depleted = |quarters| Outlook::Depleted {
-        at: NOW + quarters * HOUR / 4,
-        resets: Some(NOW + 72 * HOUR),
-        to_claim: 0,
-    };
-    usage.outlook = depleted(59);
-    for of in &mut usage.clients {
-        (of.left, of.outlook) = match of.client {
-            Client::Claude => {
-                of.next = None;
-                let resets = Some(monday);
-                (
-                    Some(0),
-                    Outlook::Empty {
-                        resets,
-                        to_claim: 0,
-                    },
-                )
-            }
-            Client::Codex => (Some(23), depleted(93)),
-            _ => (Some(94), Outlook::OnPace { resets: monday }),
-        };
-    }
-    usage.clients.sort_by_key(|of| of.client == Client::Claude);
-    let part = Usage::default();
+    let (part, home) = (Usage::default(), evening());
     for (width, words) in [
         (
             95,
-            "Codex empty ~Fri 3pm · Antigravity 94% left · Claude back Mon 1pm",
+            "Codex empty ~10pm · Antigravity 94% left · Claude back Mon 1pm",
         ),
-        (76, "Codex ~Fri 3pm · Antigravity 94% · Claude back Mon 1pm"),
-        (50, "Cdx ~Fri · Agy 94% · Cld back Mon"),
-        (45, "Cdx ~Fri · Agy 94% · Cld 0%"),
+        (76, "Codex ~10pm · Antigravity 94% · Claude back Mon 1pm"),
+        (50, "Cdx ~10p · Agy 94% · Cld back Mon"),
+        (45, "Cdx ~10p · Agy 94% · Cld 0%"),
     ] {
         assert_eq!(heading(&part, &home, width), format!("◔ Usage  {words}"));
     }
     assert_eq!(
         forecast::for_logins(&home.usage, NOW, 0).unwrap(),
-        "Depleted Fri 6am, resets Sun 3pm"
+        "Depleted Fri 6am, resets Sun 5am"
     );
     let shown = text(&part.lines(&home, &cx(76)));
     let row = shown.lines().find(|line| line.contains("3×0")).unwrap();

@@ -45,7 +45,7 @@ use vapor_proto::home::{
 const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--state busy|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
      [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key]
@@ -326,6 +326,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (54, 15, false),
         (156, 15, false),
     ];
+    // Every login of one client is empty, first as one row and then each by itself.
+    let evening = [
+        ("evening", "evening", "", "", ""),
+        ("evening-each", "evening", "3×0", "", ""),
+    ];
+    let evenings = [
+        (36, 40, false),
+        (54, 60, false),
+        (80, 30, true),
+        (99, 82, false),
+        (200, 60, false),
+    ];
     // For the README: the list beside a request, narrow enough that people can read it there.
     let readme = [("readme", "nine", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
@@ -368,6 +380,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
         .chain(nine.iter().map(|view| (view, &usage[..])))
+        .chain(evening.iter().map(|view| (view, &evenings[..])))
         .chain(prompt.iter().map(|view| (view, &in_rex[..])))
         .chain(needs.iter().map(|view| (view, &beside[..])))
         .chain(list.iter().map(|view| (view, &real[..])))
@@ -500,6 +513,7 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
+            "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
