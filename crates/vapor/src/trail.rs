@@ -163,22 +163,6 @@ fn trail_session_for(id: &str, record: Option<Option<String>>) -> Option<String>
     }
 }
 
-pub(crate) fn mission_fuel_stop(run: &str) -> bool {
-    std::env::var_os("HOME").is_some_and(|home| {
-        vapor_providers::mission_receipts::fuel_stop_requested(
-            std::path::Path::new(&home),
-            run,
-            std::process::id(),
-        )
-    })
-}
-
-pub(crate) fn mission_checkpointed(run: &str) -> bool {
-    std::env::var_os("HOME").is_some_and(|home| {
-        vapor_providers::mission_receipts::checkpointed(std::path::Path::new(&home), run)
-    })
-}
-
 /// All paths here come from the wrapper's own child and are confined to the
 /// provider profile. Directory-wide modification time cannot identify a writer.
 #[derive(Clone)]
@@ -190,6 +174,7 @@ pub(crate) struct NativeSource {
     pub cwd: String,
     pub profile_key: String,
     pub kind: ProviderKind,
+    /// Always none. It goes when `rex/recovery/recorder.rs` stops naming it.
     pub mission_run_id: Option<String>,
     pub explicit_id: Option<String>,
 }
@@ -250,42 +235,6 @@ impl NativeSource {
             ProviderKind::Antigravity => return None,
         };
         Some(vapor_providers::trail::account_key(self.kind, &subject))
-    }
-
-    /// Records this client's transcript as the source of Mission pass segment `token`, when
-    /// the client runs a Mission pass and its transcript can be named, under `home`.
-    ///
-    /// The daemon measures a pass only when every segment has a source, so the wrapper
-    /// calls this once right after the client starts, before it can report the pass
-    /// finished. A Claude client launched with `--session-id` is named at once; other
-    /// clients may open their transcript after launch. Returns false only if
-    /// this Mission segment needs another sample.
-    pub(crate) fn record_mission_source(
-        &self,
-        home: &std::path::Path,
-        token: vapor_proto::LeaseToken,
-    ) -> bool {
-        let Some(run) = self.mission_run_id.as_deref() else {
-            return true;
-        };
-        let Some((id, path)) = self.receipt_source() else {
-            return false;
-        };
-        let harness = match self.kind {
-            ProviderKind::Codex => "codex",
-            ProviderKind::Claude => "claude",
-            ProviderKind::Antigravity => "antigravity",
-        };
-        let receipt = vapor_providers::mission_receipts::Source {
-            harness: harness.into(),
-            id,
-            path,
-        };
-        if vapor_providers::mission_receipts::observe(home, run, token, &receipt).is_err() {
-            return false;
-        }
-        let _ = vapor_providers::mission_routing::observe_route(home, run, token, &receipt);
-        true
     }
 
     /// The unique primary Codex conversation UUID currently open by this child,

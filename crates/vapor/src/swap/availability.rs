@@ -82,7 +82,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Even a pinned client can have logins with different models.
         let needs_list = (initial && self.initial_account().is_some())
             || self.config.started.is_some()
-            || self.config.mission_class.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
         if needs_list || !initial {
