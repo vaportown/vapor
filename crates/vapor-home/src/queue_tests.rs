@@ -1139,7 +1139,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
 
     // Whatever arrives and whatever the person presses, an answer goes out only by Enter or a
     // tap, for words that were all on screen and stood still, and it says what was on screen.
