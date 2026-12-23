@@ -7610,9 +7610,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let events = events.lock().unwrap();
         let told = needs_you_kinds(&events);
         assert_eq!(told.last(), Some(&AttentionKind::Limit), "{told:?}");
+        // A key before the whole menu stands takes the limit over before Vapor reports it.
         assert_eq!(
             missed(&events).last(),
-            Some(&("claude:a", SwitchMissedWhy::Person))
+            (!split).then_some(&("claude:a", SwitchMissedWhy::Person))
         );
     }
 
