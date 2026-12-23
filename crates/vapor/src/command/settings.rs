@@ -217,6 +217,28 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
 }
 
 #[test]
+fn settings_guide_explains_what_can_pass_and_when_approvals_stop() {
+    let guide = include_str!("../../../../docs/settings.md");
+    let row = guide
+        .lines()
+        .find(|line| line.starts_with('|') && line.contains(Setting::ApprovePermissions.name()))
+        .expect("missing permission setting");
+    let mut columns = row.split('|').skip(2);
+    let on = columns.next().unwrap().to_ascii_lowercase();
+    let off = columns.next().unwrap();
+    let scope = ["pushes", "deploys", "money", "secrets", "large deletions"];
+    assert!(
+        on.split('.')
+            .any(|sentence| scope.iter().all(|word| sentence.contains(*word))),
+        "{on}"
+    );
+    assert!(
+        off.contains("own reviewer") && off.contains("until the client exits"),
+        "{off}"
+    );
+}
+
+#[test]
 fn root_help_names_each_setting_and_its_values() {
     // The documentation checker needs literal names in the usage lines.
     let help = crate::embedded_text::help().unwrap();

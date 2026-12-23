@@ -32,7 +32,7 @@ After you add a login, Vapor shows **Model quality** and the first five switches
 | Setting | What Vapor does and uses | When off | Where Vapor saves it |
 | --- | --- | --- | --- |
 | **Claim usage resets** (`claim-resets`) | Claims a free reset when a limit stops work or an offer is about to expire. It never buys one. | Vapor still checks for offers and asks when you can use one. | `settings.json` |
-| **Approve routine permissions** (`approve-permissions`) | Answers the folder question at launch. Rules or a model on one of your logins can check a tool request and allow it once. In plan mode or a read-only sandbox, requests wait for you. | Vapor leaves requests to you. | `mode` in `approvals.json` |
+| **Approve routine permissions** (`approve-permissions`) | Answers the folder question at launch. The client, a fixed rule, or a model on one of your logins can approve a tool request once. Pushes and deploys for your project can go through automatically, but Vapor’s fixed rules leave money, secrets, and large deletions to you. In plan mode or a read-only sandbox, requests wait for you. | Vapor leaves requests to you. If the client already uses its own reviewer, that reviewer can still approve requests until the client exits. | `mode` in `approvals.json` |
 | **Continue incomplete turns** (`continue-turns`) | Retries after an error or limit. A model can read the request and reply and ask the agent to finish work it missed. These turns use your allowance. | Vapor sends no automatic continuation, recap, or follow-up. | `settings.json` and `auto_followup` in `approvals.json` |
 | **Switch logins at usage limits** (`switch-logins`) | Uses another login in the same pane. Vapor can copy the conversation to that login or change Antigravity’s active login. | The session waits for its own login. You can still switch by hand. | `settings.json` |
 | **Summarize sessions** (`summarize-sessions`) | Claude reads session text to write titles and [chapter summaries](prompt-history.md). If no Claude login can write, Codex or Antigravity can take its place with your permission. For a Codex login kept in the Mac's keychain, the summary process gets your home folder so that macOS can open the keychain. Every other login gets an empty one. | No new automatic summaries. Your first request still supplies a title. | `automatic_summaries` and `automatic_summary_fallbacks` in `vapor.db` |
@@ -41,7 +41,7 @@ After you add a login, Vapor shows **Model quality** and the first five switches
 
 When you turn off **Also switch to another client**, Vapor keeps a copy of that choice in `settings.json`. The switch stays off if you go back to 0.7.85 and update again, even if the older version rewrites `pool.json`.
 
-Switch changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
+Switch changes apply to Vapor’s next decision, including in open sessions. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
 
 ## What can override a setting
 
