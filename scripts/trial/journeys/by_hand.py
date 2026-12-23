@@ -58,6 +58,12 @@ def listed(me, *words):
     return [next((n for n, row in enumerate(rows) if word in row), None) for word in words]
 
 
+def closed(me, count, words):
+    """Whether so many are closed, with this one among them. While others are open, they stand under a heading."""
+    head, row = listed(me, f"Closed  {count}", words)
+    return f"{count} closed" in me.text() or None not in (head, row) and head < row
+
+
 class Wrong(list):
     """Goes on after something is wrong, so that one run tells all of it."""
 
@@ -122,13 +128,13 @@ def own_panes(home):
         types(home, "/exit")
         wrong.tries(f"{client} gives the shell back", ready, home.app)
         home.picture(f"{client}-shell", home.app.text())
-        wrong.tries(f"{client} is closed", until, lambda: listed(me, words) == [None], "it stays in the list")
-        wrong.tries(f"{client} is closed", me.sees, f"{n} closed")
+        wrong.tries(f"{client} is closed", until, lambda: closed(me, n, words), lambda: f"it isn't one of {n} under Closed")
         me.picture(f"{client}-closed")
     tree(home)
     for n, (client, (_, words)) in zip((3, 2, 1), sessions.items()):
-        wrong.tries(f"{client} comes back", me.tap, f"{n} closed")
-        wrong.tries(f"{client} comes back", me.sees, "Find in titles", words)
+        if listed(me, words) == [None]:
+            wrong.tries(f"{client} comes back", me.tap, f"{n} closed")
+            wrong.tries(f"{client} comes back", me.sees, "Find in titles", words)
         me.picture(f"{client}-under-closed")
         wrong.tries(f"{client} comes back", me.tap, words)
         ran = first[client]

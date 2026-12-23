@@ -197,7 +197,7 @@ impl FailureReader {
         let tail = tail.ok()?;
         let failure = tail
             .for_failure()
-            .and_then(|records| self.parse_failure(records))
+            .and_then(|records| self.parse_session_failure(records))
             .filter(|failure| {
                 failure.kind != FailureKind::Transient || tail.for_automation().is_some()
             });
@@ -211,11 +211,16 @@ impl FailureReader {
     }
 
     pub(super) fn parse_failure(&self, tail: &str) -> Option<TurnFailure> {
-        if self.provider == ProviderKind::Claude {
-            let (id, _) = self.claude_session()?;
-            return claude_session_failure(tail, &id);
-        }
-        let failure = parse_provider_failure(self.provider, tail)?;
+        self.parse_session_failure(tail)
+            .filter(|f| f.kind != FailureKind::Unrecognized)
+    }
+
+    fn parse_session_failure(&self, tail: &str) -> Option<TurnFailure> {
+        let session = match self.provider {
+            ProviderKind::Claude => Some(self.claude_session()?.0),
+            _ => None,
+        };
+        let failure = session_failure(self.provider, tail, session.as_deref())?;
         if self.provider == ProviderKind::Antigravity
             && failure.kind.login_blocked()
             && !tail.ends_with('\n')
@@ -223,7 +228,7 @@ impl FailureReader {
             return None;
         }
         if self.provider == ProviderKind::Codex
-            && failure.kind == FailureKind::Transient
+            && !failure.kind.can_move()
             && vapor_providers::codex::turn_status(tail).waiting()
         {
             return None;

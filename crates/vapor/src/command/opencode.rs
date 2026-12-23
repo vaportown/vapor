@@ -412,7 +412,11 @@ async fn start_cloud(
     broker::start(profile, target).await.map(Some)
 }
 
-async fn setup(root: &Path, account: &Account) -> Result<Option<Running>, String> {
+async fn setup(
+    root: &Path,
+    account: &Account,
+    conversation: Option<Conversation>,
+) -> Result<Option<Running>, String> {
     eprintln!(
         "You review tool requests in OpenCode.\nNo subscription rotation or automatic follow-ups.\n  l  Ollama · local models on this computer\n  o  OpenRouter · paid per request\n  q  Cancel"
     );
@@ -421,7 +425,7 @@ async fn setup(root: &Path, account: &Account) -> Result<Option<Running>, String
             return Ok(None);
         };
         match reply.to_ascii_lowercase().as_str() {
-            "l" => return start_local(root, None, None).await,
+            "l" => return start_local(root, None, conversation).await,
             "o" => break,
             "" | "q" => return Ok(None),
             _ => eprintln!("Choose l for Ollama, o for OpenRouter, or q to cancel."),
@@ -430,13 +434,14 @@ async fn setup(root: &Path, account: &Account) -> Result<Option<Running>, String
     let Some(login) = account.login_or_connect().await? else {
         return Ok(None);
     };
-    connected(root, account, login, checkout::open).await
+    connected(root, account, login, conversation, checkout::open).await
 }
 
 async fn connected(
     root: &Path,
     account: &Account,
     login: secrets::openrouter::Login,
+    conversation: Option<Conversation>,
     mut open: impl FnMut() -> Result<(), String>,
 ) -> Result<Option<Running>, String> {
     use account::Next;
@@ -472,7 +477,7 @@ async fn connected(
         };
         next = match reply.to_ascii_lowercase().as_str() {
             "m" if next != Next::Review => {
-                return start_cloud(root, account, login, None, None).await;
+                return start_cloud(root, account, login, None, conversation).await;
             }
             "c" if next != Next::Review => {
                 opened_checkout = true;
@@ -544,6 +549,7 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         Action::Setup(page) => return assist::setup(page),
         Action::Handoff(source) => return assist::handoff(source),
         Action::Task(id) => return task::run(&id).await,
+        Action::Start(_) | Action::Local(_) => return task::by_hand(action).await,
         Action::Install => {
             profile(&root()?, true)?;
             println!(
@@ -585,7 +591,7 @@ async fn personal(
         | Action::Task(_)
         | Action::Install => unreachable!(),
         Action::Local(id) => return start_local(root, id, conversation).await,
-        Action::Start(None) => return setup(root, &account).await,
+        Action::Start(None) => return setup(root, &account, conversation).await,
         Action::Login => {
             if let Some(login) = account.connect().await? {
                 account.status(&login).await?;
