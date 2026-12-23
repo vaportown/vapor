@@ -685,6 +685,7 @@ fn script() -> Home {
     let moments = steps.map(|(kind, text)| Moment {
         at: NOW,
         kind,
+        open: false,
         text: text.into(),
         lines: Vec::new(),
         added: None,
@@ -706,6 +707,31 @@ fn script() -> Home {
     }];
     home.sessions = vec![session];
     home
+}
+
+#[test]
+fn a_waiting_command_leaves_the_last_read_in_the_queue_preview() {
+    let mut home = script();
+    home.sessions[0].state = SessionState::NeedsYou;
+    home.needs[0].detail = None;
+    let name = key(&home.needs[0]);
+    let steps = &mut home.recent[0].moments;
+    steps.push(Moment {
+        kind: MomentKind::Ran,
+        text: "make deploy".into(),
+        open: true,
+        ..steps[1].clone()
+    });
+    for width in [40, 60, 80] {
+        let cx = Cx {
+            rows: 60,
+            ..cx(width)
+        };
+        let shown = drawn(entered(&home).preview(&name, &home, &cx));
+        assert!(shown.contains("I read how the keys are made."), "{shown}");
+        assert!(shown.contains("docs/keys.md"), "{shown}");
+        assert!(!shown.contains("make deploy"), "{shown}");
+    }
 }
 
 #[test]

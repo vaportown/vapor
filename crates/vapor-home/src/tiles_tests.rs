@@ -43,6 +43,7 @@ fn moment(kind: MomentKind, text: &str) -> Moment {
     Moment {
         at: NOW,
         kind,
+        open: false,
         text: text.into(),
         lines: Vec::new(),
         added: None,
@@ -228,19 +229,57 @@ fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
 fn a_command_that_waits_for_the_persons_leave_has_not_run() {
     let command = |state| {
         let session = session(state);
-        let recent = upload();
+        let mut recent = upload();
+        recent.moments.last_mut().unwrap().open = true;
         let tile = tile(&session, Some(&recent), &busy(), &cx(49, 15));
         let preview = preview(&session, Some(&recent), &[], &busy(), &cx(81, 90));
-        let ran = |rows: &[Line]| {
+        let running = |rows: &[Line]| {
             let rows = text(rows);
-            let ran = rows.iter().filter(|row| row.starts_with("Ran     cargo"));
-            ran.count()
+            rows.iter().any(|row| row.starts_with("Running cargo"))
         };
-        (ran(&tile), ran(&preview))
+        assert!(
+            text(&preview)
+                .iter()
+                .any(|row| row.starts_with("Ran     cargo"))
+        );
+        (running(&tile), running(&preview))
     };
-    // The record has the command twice: once with its output, and once at the end without.
-    assert_eq!(command(SessionState::Working), (1, 2));
-    assert_eq!(command(SessionState::NeedsYou), (0, 1));
+    assert_eq!(command(SessionState::Working), (true, true));
+    assert_eq!(command(SessionState::NeedsYou), (false, false));
+}
+
+#[test]
+fn a_step_that_happened_stays_while_the_next_one_waits() {
+    let home = busy();
+    let mut recent = upload();
+    recent.moments = vec![
+        moment(MomentKind::Said, "I look at the parser first."),
+        moment(MomentKind::Read, "src/parse.rs"),
+    ];
+    for width in [40, 60, 80] {
+        let cx = cx(width, 40);
+        let check = |recent: &Recent, state, editing| {
+            let session = session(state);
+            for rows in [
+                tile(&session, Some(recent), &home, &cx),
+                preview(&session, Some(recent), &[], &home, &cx),
+            ] {
+                let shown = text(&rows).join("\n");
+                assert!(shown.contains("Read    src/parse.rs"), "{shown}");
+                assert_eq!(shown.contains("src/test.rs"), editing, "{shown}");
+                if editing {
+                    assert!(shown.contains("Editing src/test.rs"), "{shown}");
+                }
+            }
+        };
+        check(&recent, SessionState::NeedsYou, false);
+        let mut edit = moment(MomentKind::Edited, "src/test.rs");
+        edit.open = true;
+        recent.moments.push(edit);
+        check(&recent, SessionState::Working, true);
+        check(&recent, SessionState::NeedsYou, false);
+        recent.moments.pop();
+    }
 }
 
 #[test]

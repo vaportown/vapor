@@ -576,6 +576,83 @@ mod unix_e2e {
         }
     }
 
+    fn real_pty_codex_starts_without_a_retired_update_question() {
+        let home = unique_temp_dir("codex-options");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let mut account = make_claude_account("codex:work", "Work", &home);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        write_executable_script(
+            &home.join("codex"),
+            r#"#!/bin/sh
+case "$*" in
+    --version) echo 'codex-cli 0.181.0'; exit 0 ;;
+    *'features list') echo "$*" >> "$0.probes" ;;
+    *'app-server'*) exit 2 ;;
+    *) echo "$*" >> "$CODEX_HOME/started" ;;
+esac
+case "$*" in
+    *'check_for_update_on_startup='*)
+        echo 'Error: unknown configuration field `check_for_update_on_startup` for -c/--config.' >&2
+        exit 1 ;;
+    *'sandbox_mode='*)
+        echo 'Error: unknown configuration field `sandbox_mode` for -c/--config.' >&2
+        exit 1 ;;
+    *'features list') exit 0 ;;
+esac
+[ -t 0 ] || exit 2
+"#,
+        );
+        let launch = |mode: &str, prompt: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_vapor"))
+                .current_dir(&*home)
+                .env_clear()
+                .env("HOME", &*home)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+                .env(
+                    "VAPOR_DAEMON_URL",
+                    format!("unix://{}/absent.sock", home.display()),
+                )
+                .args([
+                    "codex",
+                    "--no-primer",
+                    "--approvals",
+                    mode,
+                    "-c",
+                    "user.choice=true",
+                    "--",
+                    prompt,
+                ])
+                .output()
+                .unwrap()
+        };
+        // Each invocation has a fresh process cache. The second uses the saved answer.
+        for prompt in ["first", "second"] {
+            let output = launch("off", prompt);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(home.join("codex.probes")).unwrap(),
+            "-c check_for_update_on_startup=false features list\n"
+        );
+        // Automatic review needs the workspace sandbox. Never launch without it.
+        let blocked = launch("auto", "third");
+        let why = String::from_utf8_lossy(&blocked.stderr);
+        assert!(!blocked.status.success());
+        assert!(
+            why.contains("sandbox_mode") && why.contains("0.181.0"),
+            "{why}"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("started")).unwrap(),
+            "-c user.choice=true -- first\n-c user.choice=true -- second\n"
+        );
+    }
+
     // An idle session moves to a newer release in place: the same wrapper process and
     // client, the client redrawn once, keys still reaching it, and the shell's terminal
     // restored when it ends. The test names the release, so it moves exactly once.
@@ -2753,6 +2830,7 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         let draft = samples::CLAUDE_IDLE.replace("❯ ", "❯ %.38s");
         fs::write(dir.join("idle.frame"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("draft.frame"), draft).unwrap();
+        fs::write(dir.join("working.frame"), samples::CLAUDE_WORKING).unwrap();
         write_executable_script(
             &ready,
             r#"#!/usr/bin/env perl
@@ -2769,8 +2847,8 @@ $term->setlflag(0);
 $term->setcc(VMIN, 0);
 $term->setcc(VTIME, 30);
 $term->setattr(0, TCSANOW) or exit 2;
-@ARGV = ("idle.frame", "draft.frame");
-my ($idle, $draft) = do { local $/; <> };
+@ARGV = ("idle.frame", "draft.frame", "working.frame");
+my ($idle, $draft, $working) = do { local $/; <> };
 open my $out, ">", "received" or exit 6;
 my $handoff;
 print $idle;
@@ -2782,6 +2860,8 @@ for (1..3) {
     sysread(STDIN, my $key, 1) or exit 4;
     exit 4 unless $key eq "\r";
     print $out "$line\n" or exit 6;
+    print $working;
+    select undef, undef, undef, 0.20;
     print $idle;
 }
 close $out or exit 6;
@@ -3313,18 +3393,33 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         store.upsert_account(account).unwrap();
         let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        // This time Codex replaces the editor with the model offer. Check
+        // the very first byte, before allowing a new editor to appear.
+        let offer = frame_file(
+            &dir,
+            "offer",
+            &samples::CODEX_RATE_WARNING.replace(
+                "• Results available.",
+                "■ You’ve hit your usage limit. Try again at 3:13 PM.",
+            ),
+        );
         let script = dir.join("mock_codex.sh");
         write_executable_script(
             &script,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nexec 3>>'{}'\ncat '{refusal}'\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\nexec 3>>'{}'\ncat '{refusal}'\n\
                  IFS= read -r ack < reset.fifo || exit 2\n\
                  head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
-                 IFS= read -r continued || exit 5\ncase \"$continued\" in Continue*) ;; *) exit 6 ;; esac\n\
-                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\ncat '{refusal}'\n\
-                 IFS= read -r ack < reset.fifo || exit 4\nIFS= read -r continued || exit 7\n\
+                 IFS= read -r continued || exit 5\n[ \"$continued\" = '{sentence}' ] || exit 6\n\
+                 cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\n\
+                 stty raw -echo\ncat '{offer}'\n\
+                 IFS= read -r ack < reset.fifo || exit 4\n\
+                 key=$(dd bs=1 count=1 2>/dev/null)\n\
+                 [ \"$key\" = \"$(printf '\\033')\" ] || exit 9\n\
+                 stty sane -echo\ncat '{refusal}'\nIFS= read -r continued || exit 7\n[ \"$continued\" = '{sentence}' ] || exit 8\n\
                  printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n",
-                rollout.display()
+                rollout.display(),
+                sentence = vapor_providers::interrupted::CONTINUE_PROMPT,
             ),
         );
 
@@ -3710,10 +3805,10 @@ exit 0
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
             .expect("saved handoff file");
-        assert!(captured.contains(&format!(
-            "Resume from the handoff file at {}",
-            bundle.display()
-        )));
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
+            "{captured}"
+        );
         assert!(statuses.iter().all(|(_, message)| {
             !message.is_some_and(|text| text.contains(&*bundle.to_string_lossy()))
         }));
@@ -3749,103 +3844,42 @@ exit 0
         );
     }
 
-    fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
+    // [limit.wait] Three swallowed Enters must cost no extra paste or human input.
+    fn real_pty_rotation_retries_three_swallowed_enters() {
         let dir = unique_temp_dir("rotation-draft");
-        // Mark startup busy before drawing the empty editor. If the PTY
-        // splits the frame after the prompt, a later working report would
-        // be new work and would correctly cancel the switch. Only work
-        // after the person submits the draft can clear the hold.
-        let idle = frame_file(
-            &dir,
-            "idle",
-            &format!(
-                "\x1b[?2004h{}{}{}",
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, ""),
-                samples::CLAUDE_IDLE,
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "")
-            ),
-        );
-        let draft = frame_file(
-            &dir,
-            "draft",
-            &samples::CLAUDE_IDLE.replace("❯ ", "❯ You are continuing an active coding session"),
-        );
-        let working = frame_file(
-            &dir,
-            "working",
-            &format!(
-                "{}{}",
-                samples::CLAUDE_WORKING,
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
-            ),
-        );
-        let script = dir.join("mock_claude_b.sh");
-        // The first Enter leaves a visible draft. Even a full repaint cannot
-        // prove it was missed. Require exactly one Enter before the person
-        // verifies the warning, edits the draft and submits it.
-        // Draw before the first Enter. Launching a shell pipeline per key
-        // can turn this into the late first echo case on a busy runner.
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         write_executable_script(
-            &script,
+            &dir.join("mock_claude_b.sh"),
             &format!(
                 r#"#!/bin/sh
 {WATCHDOG}
 stty raw -echo
-perl -e '
-  {REPLACEMENT_FRAMES}
-  sub key {{ sysread(STDIN, my $key, 1) == 1 or exit 2; return $key }}
-  my $text = "";
-  until ($text =~ /\e\[201~\z/) {{
-    sysread(STDIN, my $chunk, 64) or exit 3;
-    $text .= $chunk;
-    exit 3 if $text =~ /\r/ || length($text) > 65536;
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  print $idle;
+  {PASTED_LINE}
+  my $draft = $idle;
+  $line =~ s/(.{{64}})/$1\r\n  /g;
+  $draft =~ s/❯ /❯ $line/;
+  print $draft;
+  for (1..4) {{
+    {SEPARATE_ENTER}
   }}
-  exit 3 unless $text =~ /\A\e\[200~You are continuing /;
-  print $draft;
-  exit 4 unless key() eq "\r";
-  print $draft;
-  exit 5 unless key() eq "r" && key() eq "\r";
-  print $working;
-  exit 6 unless key() eq "x";
-' '{idle}' '{draft}' '{working}'
+  print $working, "\r\nFOUR_ENTERS";
+' '{idle}' '{working}'
 "#
             ),
         );
-        let (tx, rx) = std::sync::mpsc::channel();
         let (events, sink) = event_log();
-        // The original client can report work before it hits its limit.
-        // A key then would count as a person taking over and cancel the swap.
-        let swapped = AtomicBool::new(false);
-        run_blocked_handoff(
-            &dir,
-            ProviderKind::Claude,
-            ANSWER_STEP,
-            Some(rx),
-            move |event| {
-                if matches!(&event, PoolEvent::HandoffCommitted(_)) {
-                    swapped.store(true, Ordering::Relaxed);
-                }
-                if let PoolEvent::SessionStatus { activity, .. } = &event
-                    && swapped.load(Ordering::Relaxed)
-                {
-                    match activity {
-                        SessionActivity::NeedsYou => {
-                            let _ = tx.send(vec![b'r', b'\r']);
-                        }
-                        SessionActivity::Working => {
-                            let _ = tx.send(vec![b'x']);
-                        }
-                        SessionActivity::Idle => {}
-                    }
-                }
-                sink(event);
-            },
-        );
-        let events = events.lock().unwrap();
-        let statuses = handoff_statuses(&events);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, QUICK_STEP, None, sink);
+        assert!(captured.contains("FOUR_ENTERS"), "{captured}");
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("check whether the handoff was submitted")),
-            "status after the swap: {statuses:?}"
+            !handoff_statuses(&events.lock().unwrap())
+                .iter()
+                .any(|(activity, _)| *activity == SessionActivity::NeedsYou)
         );
     }
 
@@ -3873,7 +3907,9 @@ perl -e '
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message))] if message.contains("redrawing")),
+            !statuses
+                .iter()
+                .any(|(activity, _)| *activity == SessionActivity::NeedsYou),
             "{statuses:?}"
         );
         assert!(captured.contains("AFTER_REDRAW=[]"), "{captured}");
@@ -3969,6 +4005,10 @@ perl -0777 -MIO::Select -e '
             None,
             sink,
         );
+        assert!(
+            captured.contains("── Continued in Antigravity, Account B ──"),
+            "{captured}"
+        );
         assert!(captured.contains("HANDOFF_ACCEPTED"), "{captured}");
     }
 
@@ -3997,10 +4037,39 @@ perl -0777 -MIO::Select -e '
     }
 
     fn real_pty_rotation_leaves_a_new_question_alone_before_first_enter() {
-        check_handoff_response(
-            ProviderKind::Claude,
-            samples::CLAUDE_FOLDER_QUESTION,
-            "editor changed",
+        let dir = unique_temp_dir("rotation-question");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let question = frame_file(&dir, "question", samples::CLAUDE_FOLDER_QUESTION);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 40
+perl -0777 -MIO::Select -e '
+    use strict;
+    $| = 1;
+    my ($idle, $question, $working) = <>;
+    print $idle;
+    {PASTED_LINE}
+    print $question;
+    exit 5 if IO::Select->new(\*STDIN)->can_read(1.3);
+    my $visible = substr($line, 0, 38);
+    $idle =~ s/❯ /❯ $visible/;
+    print $idle;
+    {SEPARATE_ENTER}
+    print $working, "\r\nSENT_AFTER_QUESTION";
+' '{idle}' '{question}' '{working}'
+"#
+            ),
+        );
+        let (_, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
+        assert!(captured.contains("SENT_AFTER_QUESTION"), "{captured}");
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
+            "{captured}"
         );
     }
 
@@ -4009,7 +4078,7 @@ perl -0777 -MIO::Select -e '
             "❯ ",
             "❯ You are continuing an active coding session\r\n  but this is a different draft",
         );
-        check_handoff_response(ProviderKind::Claude, &other, "submitted");
+        check_handoff_response(ProviderKind::Claude, &other, "editor changed");
     }
 
     fn check_handoff_response(provider: ProviderKind, response: &str, reason: &str) {
@@ -4023,15 +4092,14 @@ perl -0777 -MIO::Select -e '
                 samples::CLAUDE_IDLE
             },
         );
-        let after_enter = response != samples::CLAUDE_FOLDER_QUESTION;
-        // Vapor reports a reply it cannot read as unconfirmed, as it would a late reply.
+        // A reply Vapor cannot read may still be followed by an acknowledgement.
         let step = if reason == "submitted" {
             QUICK_STEP
         } else {
             ANSWER_STEP
         };
         let response = frame_file(&dir, "response", response);
-        let handoff = first_handoff_frame(&idle, &response, after_enter);
+        let handoff = first_handoff_frame(&idle, &response, true);
         write_executable_script(
             &dir.join("mock_claude_b.sh"),
             &format!(
@@ -4088,10 +4156,20 @@ perl -0777 -MIO::Select -e '
                 "the session did not say it waits: {captured}"
             );
         }
-        assert!(
-            matches!(statuses.first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains(reason)),
-            "{statuses:?}"
-        );
+        if limited || reason == "editor changed" {
+            assert!(
+                statuses
+                    .iter()
+                    .any(|(activity, detail)| *activity == SessionActivity::NeedsYou
+                        && detail.is_some_and(|message| message.contains(reason))),
+                "{statuses:?}"
+            );
+        } else {
+            assert!(
+                !captured.contains("Resume from the handoff file at"),
+                "{captured}"
+            );
+        }
         assert!(
             captured.contains("AFTER_RESPONSE=[]"),
             "unexpected input: {captured}"
@@ -4143,7 +4221,7 @@ perl -0777 -MIO::Select -e '
         );
         let events = events.lock().unwrap();
         assert!(
-            matches!(handoff_statuses(&events).first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains("empty prompt"))
+            matches!(handoff_statuses(&events).first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains("editor changed"))
         );
     }
 
@@ -4251,18 +4329,10 @@ perl -0777 -MIO::Select -e '
             focus: None,
             colour: None,
         };
-        let committed = std::sync::atomic::AtomicBool::new(false);
         let outcome = runner
             .with_event_callback(move |event| {
-                match &event {
-                    PoolEvent::HandoffCommitted(_) => committed.store(true, Ordering::Relaxed),
-                    PoolEvent::SessionStatus {
-                        activity: SessionActivity::NeedsYou,
-                        ..
-                    } if committed.swap(false, Ordering::Relaxed) => {
-                        (&ack).write_all(b"blocked\n").unwrap();
-                    }
-                    _ => {}
+                if matches!(&event, PoolEvent::HandoffCommitted(_)) {
+                    (&ack).write_all(b"committed\n").unwrap();
                 }
                 sink(event);
             })
@@ -4323,6 +4393,7 @@ perl -0777 -MIO::Select -e '
         [ \"$key\" = \"$(printf '\\r')\" ] || exit 4";
 
     const KEYS_AFTER_HOLD: &str = "IFS= read -r ack < hold.fifo || exit 2\n\
+        sleep 1.3\n\
         stty raw -echo min 0 time 0\n\
         more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')";
 
@@ -5866,7 +5937,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
             .iter()
@@ -5918,7 +5989,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
                  stty icanon\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  printf '\\033[2J\\033[HKEYS=%s\\r\\n' \"$keys\"\n\
                  cat '{working}'\n\
@@ -5941,10 +6012,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {copy} \"*) ;; *) printf 'C_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" ] || {{ printf 'C_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" || exit 8\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'C_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'C_RESUMED_COPY\\r\\n'\n\
                  exit 0\n"
@@ -6107,10 +6179,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         (outcome, host_out.as_string(), events, spawned)
     }
 
-    /// A mock client that resumes `--resume <id>` from its own profile, waits at an empty
-    /// prompt for the handoff, and exits, printing `done`.
+    /// On resume Claude Code updates the file time and redraws the previous
+    /// login's refusal above the empty prompt before taking the handoff.
     fn resuming_client(dir: &Path, name: &str, id: &str, slug: &str, done: &str) -> PathBuf {
-        let idle = frame_file(dir, "idle", samples::CLAUDE_IDLE);
+        let idle = frame_file(dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
         let working = frame_file(dir, "working", samples::CLAUDE_WORKING);
         let script = dir.join(format!("mock_claude_{name}.sh"));
         write_executable_script(
@@ -6121,9 +6193,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  case \" $* \" in *\" --resume {id} \"*) ;; *) printf '{name}_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  case \" $* \" in *\" --fork-session \"*) printf '{name}_FORKED\\r\\n'; exit 6;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{id}.jsonl\" ] || {{ printf '{name}_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{id}.jsonl\" || exit 8\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf '{done}\\r\\n'\n\
                  exit 0\n"
@@ -6295,6 +6368,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &format!(
                 "#!/bin/sh\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'A_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" || exit 8\n\
                  cat '{limit}'\nsleep 30\n"
             ),
         );
@@ -6482,13 +6556,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  fork=$1; shift\n\
                  case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" || exit 8\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'B_RESUMED_FORK\\r\\n'\n\
                  exit 0\n",
-                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
             ),
         );
@@ -6641,14 +6716,15 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  case \" $* \" in *\" --resume $fork \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  case \" $* \" in *\" --fork-session \"*|*\" --session-id \"*) printf 'B_FORKED\\r\\n'; exit 6;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
+                 touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork.jsonl\" || exit 8\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/$fork/{kept}\" ] || {{ printf 'B_NO_TOOL_RESULTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
                  cat '{idle}'\n\
-                 IFS= read -r line\n\
+                 IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'B_RESUMED_FORK\\r\\n'\n\
                  exit 0\n",
-                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
             ),
         );
@@ -7844,6 +7920,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
 
     /// With `named`, the session was started on Opus, as one from the prompt is.
     fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, named: bool) {
+        // [limit.other-client] Both clients can use the same address.
+        const BANNER: &str = "── Continued in Codex, demo@example.com ──";
         let dir = unique_temp_dir("cross-provider");
         let start = dir.join("redraw");
         let store = LocalPoolStore::in_memory();
@@ -7852,9 +7930,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         fs::create_dir_all(&cfg_a).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
         store
-            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .upsert_account(make_claude_account("claude:a", "demo@example.com", &cfg_a))
             .unwrap();
-        let mut codex = make_claude_account("codex:b", "Codex B", &cfg_b);
+        let mut codex = make_claude_account("codex:b", "demo@example.com", &cfg_b);
         codex.provider = ProviderKind::Codex;
         store.upsert_account(codex).unwrap();
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
@@ -8077,7 +8155,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let (tx, rx) = mpsc::channel();
         let terminal = RedrawOnSwap {
             screen: host_out.clone(),
-            banner: "Continued on Codex B",
+            banner: BANNER,
             focus: (startup == CodexStartup::Reports).then(|| tx.clone()),
             colour: (startup == CodexStartup::Reports).then_some(tx),
             start: matches!(
@@ -8103,14 +8181,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.active_provider, ProviderKind::Codex, "{captured}");
+        assert!(captured.contains(BANNER), "{captured}");
         assert_eq!(
             outcome.active_account_id,
             AccountId("codex:b".to_string()),
             "{captured}"
         );
-        assert_eq!(
-            captured.contains("Resume from the handoff file at"),
-            matches!(startup, CodexStartup::Erased | CodexStartup::PasteCount),
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
             "{captured}"
         );
         assert!(
@@ -9007,7 +9085,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         check_warning_recap(Replacement::InstantAnswer);
     }
 
-    fn real_pty_codex_warning_flags_a_cleared_editor_without_started_work() {
+    fn real_pty_codex_warning_waits_after_a_cleared_editor_without_started_work() {
         check_warning_recap(Replacement::SilentClear);
         check_warning_recap(Replacement::RepaintAfterReceipt);
         check_warning_recap(Replacement::FirstEchoAfterReceipt);
@@ -9771,7 +9849,7 @@ perl -0777 -e '
             // Exercise the ordinary idle delay with a shorter client lifetime.
             config.pace.idle_recheck = Duration::from_secs(20);
         } else if late || (silent && !logged) {
-            // Let the normal verification window close before the receipt.
+            // The receipt can arrive after the ordinary answer grace period.
             config.pace.answer_grace = Duration::from_millis(400);
             config.pace.idle_recheck = Duration::from_millis(120);
         }
@@ -9969,21 +10047,13 @@ perl -0777 -e '
                 return;
             }
             let log = events.lock().unwrap();
-            let warning = |e: &PoolEvent| {
-                matches!(
-                    e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
-                    if why.message.contains("check whether the handoff was submitted")
-                )
-            };
-            let question = log.iter().position(|e| matches!(e,
+            assert!(log.iter().any(|e| matches!(e,
                 PoolEvent::SessionStatus { activity: SessionActivity::NeedsYou, attention: Some(why), .. }
-                if why.kind == AttentionKind::Question)).expect("the live question takes precedence");
-            assert!(log[..question].iter().any(warning), "{output}");
+                if why.kind == AttentionKind::Question)), "the live question takes precedence");
             assert!(
-                log[question + 1..].iter().any(warning),
-                "an unanswered handoff still needs attention after the panel closes: {log:?}"
+                !output.contains("Resume from the handoff file at"),
+                "{output}"
             );
-            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
             return;
         }
         if partial {
@@ -9991,7 +10061,10 @@ perl -0777 -e '
             assert_eq!(bundle.recent_turns[2].text, "Read the build report.");
         }
         if late {
-            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
+            assert!(
+                !output.contains("Resume from the handoff file at"),
+                "{output}"
+            );
         }
         if over_budget || unverified || (partial && !dated) || early_refusal {
             assert!(prompts.is_empty());
@@ -10274,12 +10347,8 @@ perl -0777 -e '
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
-        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
-        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
-        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
-        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
@@ -10292,6 +10361,7 @@ perl -0777 -e '
     /// same required CI jobs, slowest first. A test listed here is a test this file has,
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
+        real_pty_codex_starts_without_a_retired_update_question,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
@@ -10329,7 +10399,7 @@ perl -0777 -e '
         real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
         real_pty_codex_warning_reviews_a_recap_written_silently_after_idle,
         real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged,
-        real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
+        real_pty_codex_warning_waits_after_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_keeps_instructions_from_before_a_correction,
@@ -10407,7 +10477,11 @@ perl -0777 -e '
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw,
-        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
+        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
+        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
+        real_pty_rotation_retries_three_swallowed_enters,
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
         real_pty_escalates_a_hard_floor_command_without_a_key,

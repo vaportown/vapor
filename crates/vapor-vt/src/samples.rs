@@ -22,6 +22,15 @@ pub const CLAUDE_WORKING: &str = "\x1b[2J\x1b[H✽ Thinking… (12s · ↓ 1.2k 
 /// `ClaudeCodeState::ClientResetWait`.
 pub const CLAUDE_LIMIT_WAIT: &str = "\x1b[2J\x1b[H⏺ Done.\r\n\r\n────────────────────────────────────────\r\n❯ \r\n────────────────────────────────────────\r\n  ⚠ Usage limit reached · limit resets 10pm\r\n    Continuing automatically at 10pm · Esc to cancel";
 
+/// A resumed Claude Code conversation can end with the previous login's
+/// refusal. The same frame on the original client is a live limit.
+pub const CLAUDE_LIMIT_HISTORY: &str = concat!(
+    "\x1b[2J\x1b[H❯ Ship the patch.\r\n",
+    "  ⎿  You've hit your weekly limit · resets 3pm\r\n\r\n",
+    "────────────────────────────────────────\r\n❯ \r\n",
+    "────────────────────────────────────────\r\n  ? for shortcuts"
+);
+
 /// Claude Code asking what to do at a model's limit: `ClaudeCodeState::LimitDialog`.
 pub const CLAUDE_LIMIT_MENU: &str = "\x1b[2J\x1b[H You've hit your limit for this model.\r\n\r\n ❯ 1. Stop and wait for limit to reset\r\n   2. Wait here, then continue automatically at 10pm\r\n   3. Switch to usage credits\r\n\r\n Enter to confirm · Esc to cancel";
 
@@ -150,7 +159,7 @@ mod tests {
         screen
     }
 
-    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 14] {
+    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 15] {
         use ScreenClassification::{Antigravity, ClaudeCode, Codex};
         [
             (
@@ -166,6 +175,11 @@ mod tests {
             (
                 ProviderKind::ClaudeCode,
                 CLAUDE_LIMIT_WAIT,
+                ClaudeCode(ClaudeCodeState::ClientResetWait),
+            ),
+            (
+                ProviderKind::ClaudeCode,
+                CLAUDE_LIMIT_HISTORY,
                 ClaudeCode(ClaudeCodeState::ClientResetWait),
             ),
             (
