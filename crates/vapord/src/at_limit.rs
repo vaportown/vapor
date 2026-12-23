@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
+use vapor_core::ranking;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, SessionId,
     TaskState,
@@ -66,9 +67,10 @@ impl DaemonState {
     /// Leases a login of the request's own client, else of another one, and of Antigravity last,
     /// because one login serves all of its sessions. Of those that can carry one more session
     /// for a while, the pool takes the one that resets first. After them, each session gets
-    /// about as much as the others. So many sessions don't crowd on one login. A session that
-    /// saw fewer than there are now at work on its login gets none. `resting` is read before the
-    /// ledger is locked, or a wait for the sessions would hold up every lease.
+    /// about as much as the others. So many sessions don't crowd on one login. A login billed per
+    /// token comes after all of these. A session that saw fewer than there are now at work on its
+    /// login gets none. `resting` is read before the ledger is locked, or a wait for the sessions
+    /// would hold up every lease.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
@@ -81,6 +83,7 @@ impl DaemonState {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
         let at_work = at_work(&leases.cloned().collect::<Vec<_>>(), resting);
         let mut places = BTreeMap::<_, Vec<AccountId>>::new();
+        let some_included = ledger.accounts().any(|row| !ranking::per_token(row));
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
@@ -95,7 +98,8 @@ impl DaemonState {
             let share = left.unwrap_or(0) / (login.at_work + 1);
             let little = (!has_room(&login, now)).then_some(Reverse(share));
             let last = row.provider == ProviderKind::Antigravity;
-            let place = (row.provider != req.provider, last, little);
+            let costs = some_included && ranking::per_token(row) && !ranking::unread(row);
+            let place = (costs, row.provider != req.provider, last, little);
             places.entry(place).or_default().push(row.id.clone());
         }
         places.values().find_map(|place| {
@@ -318,5 +322,27 @@ mod tests {
         let selection = LeaseSelection::default();
         let lease = state.lease_in_order(&mut ledger, &request, now, selection, &resting, None);
         assert_eq!(lease.unwrap().account_id, login.id);
+    }
+
+    // [limit.switch] A login that shows no limits can be billed per token.
+    #[tokio::test]
+    async fn a_start_costs_nothing_while_the_included_login_has_a_third_of_its_week_left() {
+        let state = DaemonState::new(Default::default(), None, None);
+        put(&state, "claude:included", 34, 96).await;
+        put(&state, "claude:paid", 0, 96).await;
+        {
+            let mut ledger = state.ledger().write().await;
+            let id = AccountId("claude:paid".into());
+            let mut paid = ledger.get_account(&id).unwrap().clone();
+            paid.usage = None;
+            assert!(vapor_core::ranking::per_token(&paid));
+            ledger.upsert_account(paid);
+        }
+        let mut went = Vec::new();
+        for session in 0..12 {
+            let lease = state.acquire_lease(asks(&state, session)).await.unwrap();
+            went.push(lease.unwrap().account_id.0);
+        }
+        assert_eq!(went, ["claude:included"; 12]);
     }
 }

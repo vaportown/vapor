@@ -7778,14 +7778,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // A worker starts on a login billed per token by its name. Every other session starts
-        // where the person starts it.
+        // Nobody presses Enter for what a worker costs, or a session that opens again. Where the
+        // person starts one without the name of a login, one billed per token comes last.
+        let may_cost = std::cell::Cell::new(false);
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
             if own_login.as_ref() == Some(&login.id) {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            self.config.worker && now.person_only(&self.config, login)
+            !may_cost.get() && now.person_only(&self.config, login)
                 || self.runs_less_on(login, &lists)
+                || opens.is_some() && self.opens_with_less_on(login, &lists)
         };
         loop {
             if !current() {
@@ -7865,6 +7867,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
                 }
+                if opens.is_none() && !self.config.worker && !may_cost.replace(true) {
+                    let paid = |id: &AccountId| {
+                        let mut logins = before.accounts.iter();
+                        logins.any(|l| l.id == *id && before.person_only(&self.config, l))
+                    };
+                    if before.accounts.iter().any(|login| paid(&login.id)) {
+                        (req.exclude_accounts).retain(|id| tried.contains(id) || !paid(id));
+                        continue;
+                    }
+                }
                 if at_limit || opens.is_none() {
                     return Ok(None);
                 }
@@ -7876,22 +7888,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             // A login can join after the list was read, and the daemon has just read one that
-            // nobody had read before. Nobody presses Enter for what a worker costs, so its login
-            // is looked at again in any case.
+            // nobody had read before. That of a worker is looked at again in any case.
             let unfit = || {
                 let is_it = |login: &&AccountRecord| login.id == lease.account_id;
                 let row = before.accounts.iter().find(is_it);
                 let joined = !before.accounts.is_empty() && row.is_none();
-                let unread = !initial && row.is_some_and(ranking::unread);
-                let looks = joined || self.config.worker;
-                if !(looks || unread) {
+                if !(joined || self.config.worker || row.is_some_and(ranking::unread)) {
                     return false;
                 }
                 before.again(self.transport.as_ref()).map_or(true, |now| {
-                    now.accounts.iter().find(is_it).is_some_and(|login| {
-                        looks && not_for_it(&now, login)
-                            || unread && now.person_only(&self.config, login)
-                    })
+                    let login = now.accounts.iter().find(is_it);
+                    login.is_some_and(|login| not_for_it(&now, login))
                 })
             };
             // A new login can win between listing accounts and taking the lease.
@@ -11444,6 +11451,7 @@ mod tests {
     mod reopen;
     mod replies;
     mod second_look;
+    mod second_reading;
     mod wish;
     mod worker;
 
