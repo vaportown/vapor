@@ -4790,29 +4790,35 @@ impl DaemonState {
         Ok(updated)
     }
 
-    /// Keeps a harness whose session showed a usage limit out of routing until the reset
-    /// its meters name. A provider limit never lifts an operator hold or restores a login.
+    /// Keeps the login of a session that showed a usage limit out of routing until its reset.
     pub(crate) async fn note_limit_seen(
         &self,
         session_id: &vapor_proto::SessionId,
         account_id: &AccountId,
         provider: ProviderKind,
     ) -> io::Result<()> {
-        use vapor_core::ranking::limit_seen_until;
+        let now = Self::now_secs();
+        let holds = self.inner.ledger.read().await.leases().any(|lease| {
+            &lease.session_id == session_id
+                && &lease.account_id == account_id
+                && lease.provider == provider
+                && lease.expires_at_secs > now
+        });
+        if holds {
+            self.note_login_limit(account_id).await;
+        }
+        Ok(())
+    }
+
+    /// Keeps a login that showed a usage limit out of routing until the reset its meters
+    /// name. A provider limit never lifts an operator hold or restores a login.
+    pub(crate) async fn note_login_limit(&self, account_id: &AccountId) {
         let now = Self::now_secs();
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            if !ledger.leases().any(|lease| {
-                &lease.session_id == session_id
-                    && &lease.account_id == account_id
-                    && lease.provider == provider
-                    && lease.expires_at_secs > now
-            }) {
-                return Ok(());
-            }
             let until = ledger
                 .get_account(account_id)
-                .map(|row| limit_seen_until(row, now));
+                .map(|row| vapor_core::ranking::limit_seen_until(row, now));
             until.and_then(|until| ledger.note_account_limit(account_id, until, now))
         };
         if let Some(stored) = updated {
@@ -4823,7 +4829,6 @@ impl DaemonState {
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored));
         }
-        Ok(())
     }
 
     /// Keeps usage resets and reached limits in the harness's quota history, and

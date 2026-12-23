@@ -5,9 +5,14 @@
 
 use super::{No, Reply};
 use crate::state::DaemonState;
-use vapor_core::ranking::reserve_holders;
+use vapor_core::ranking::{
+    account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
+};
 use vapor_proto::home::{Client, LoginAct, Outlook, Usage};
-use vapor_proto::{AccountId, AccountRecord};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
+    ProviderKind,
+};
 
 pub(crate) fn read(_state: &DaemonState) -> Usage {
     Usage {
@@ -42,4 +47,158 @@ pub(crate) fn reserve<'a>(
 // The lane that rebuilds missions answers this.
 fn mission_is_active(_state: &DaemonState) -> bool {
     false
+}
+
+/// Where a manager's turn may run now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ManagerRoom {
+    /// This login has room above the reserve.
+    Free(AccountId),
+    /// Only the reserve is left, and this login has it.
+    Reserve(AccountId),
+    /// Every login is empty until this time.
+    Empty { until: Option<u64> },
+}
+
+/// Finds a login for a manager's turn from what the daemon knows, without asking a provider.
+/// A login in `avoid`, whose last turn failed, comes after every other one.
+pub(crate) async fn manager_room(
+    state: &DaemonState,
+    clients: &[ProviderKind],
+    avoid: &[AccountId],
+) -> ManagerRoom {
+    let now = DaemonState::now_secs();
+    let mut rows = state.accounts().await;
+    rows.retain(|row| {
+        clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
+    });
+    room_for_manager(&rows, state.host_id(), avoid, now)
+}
+
+fn room_for_manager(
+    rows: &[AccountRecord],
+    host: &HostId,
+    avoid: &[AccountId],
+    now: u64,
+) -> ManagerRoom {
+    let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
+    let first = rows
+        .iter()
+        .filter(|row| crate::trail::local_ready(row, host, now))
+        .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
+    match first {
+        Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
+        Some(row) => ManagerRoom::Reserve(row.id.clone()),
+        None => ManagerRoom::Empty {
+            until: rows.iter().filter_map(|row| room_again(row, now)).min(),
+        },
+    }
+}
+
+/// When a login has room again by itself. `None` when that needs a person.
+fn room_again(row: &AccountRecord, now: u64) -> Option<u64> {
+    if ExclusiveSlotMeta::from_record(row)
+        .is_some_and(|slot| slot.state != ExclusiveSlotState::Active)
+    {
+        return None;
+    }
+    let limit = account_limit_until(row, now);
+    match &row.readiness {
+        AccountReadiness::Ready => limit,
+        readiness => lifts_at(readiness).map(|at| limit.map_or(at, |until| until.max(at))),
+    }
+}
+
+/// Keeps a login that stopped a manager's turn at its limit out of use until it resets.
+pub(crate) async fn manager_limit(state: &DaemonState, login: &AccountId) {
+    state.note_login_limit(login).await;
+    if let Err(error) = state.persist_reported_limits().await {
+        eprintln!("vapord: could not save that a login reached its limit: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_core::ranking::hold_readiness;
+    use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+    const NOW: u64 = 1_000_000;
+
+    fn login(id: &str, left: u16, resets_in: u64) -> AccountRecord {
+        AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider: ProviderKind::Codex,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: NOW,
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints(10_000 - left),
+                    resets_at_secs: Some(NOW + resets_in),
+                    window_secs: 604_800,
+                }),
+                ..UsageSnapshot::default()
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
+
+    fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
+        let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
+        room_for_manager(rows, &HostId("here".into()), &avoid, NOW)
+    }
+
+    #[test]
+    fn a_manager_uses_the_reserve_only_when_no_login_has_more() {
+        let free = |id: &str| ManagerRoom::Free(AccountId(id.into()));
+        let reserve = |id: &str| ManagerRoom::Reserve(AccountId(id.into()));
+        let all = [
+            login("tenth", 1_000, 90_000),
+            login("later", 5_000, 300_000),
+            login("sooner", 1_001, 200_000),
+        ];
+        assert_eq!(room(&all, &[]), free("sooner"));
+        assert_eq!(room(&all, &["sooner"]), free("later"));
+        // A login whose last turn failed waits until even the reserve is gone.
+        assert_eq!(room(&all, &["sooner", "later"]), reserve("tenth"));
+        assert_eq!(room(&all, &["sooner", "later", "tenth"]), free("sooner"));
+        assert_eq!(room(&all[..1], &[]), reserve("tenth"));
+        // What is left in the last hour before a reset would expire.
+        assert_eq!(room(&[login("soon", 200, 3_600)], &[]), free("soon"));
+    }
+
+    #[test]
+    fn a_manager_waits_for_the_first_reset_that_needs_no_person() {
+        let empty = |until: Option<u64>| ManagerRoom::Empty { until };
+        assert_eq!(room(&[], &[]), empty(None));
+        let first = login("first", 0, 500);
+        let second = login("second", 0, 900);
+        let rows = [second.clone(), first.clone()];
+        assert_eq!(room(&rows, &[]), empty(Some(NOW + 500)));
+
+        let mut signed_out = first.clone();
+        signed_out.readiness = AccountReadiness::SignedOut;
+        let rows = [second.clone(), signed_out];
+        assert_eq!(room(&rows, &[]), empty(Some(NOW + 900)));
+
+        let mut parked = first.clone();
+        parked.facets.insert(
+            vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({ "state": "parked" }),
+        );
+        let rows = [second.clone(), parked];
+        assert_eq!(room(&rows, &[]), empty(Some(NOW + 900)));
+
+        // A hold that ends before the reset doesn't bring the allowance back.
+        let mut held = first;
+        held.readiness = hold_readiness("travel".into(), Some(NOW + 100));
+        assert_eq!(room(&[held], &[]), empty(Some(NOW + 500)));
+    }
 }
