@@ -3,7 +3,7 @@
 
 //! How each tone looks: the terminal's own two colors, grays between them, and one accent.
 
-use crate::view::Tone;
+use crate::view::{Ground, Tone};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -174,53 +174,52 @@ impl Theme {
         self.colors.filter(|_| self.depth == Depth::Full)
     }
 
-    /// The colors for pictures, when there are any. Shapes take the colors of the text
-    /// around them, so nothing is drawn before those are known.
-    pub fn art(&self) -> Option<Colors> {
-        self.shades().filter(|_| self.pictures)
+    /// The terminal's own background.
+    pub fn paper(&self) -> Paper {
+        self.paper_of(|c| c.paper)
+    }
+
+    /// The shade behind the item that the preview shows.
+    pub fn shown(&self) -> Paper {
+        self.paper_of(|c| c.shade(0.09))
+    }
+
+    /// What a row brings to stand on, if it brings something.
+    pub fn ground(&self, ground: Ground) -> Option<Paper> {
+        match ground {
+            Ground::None => None,
+            Ground::Soft => Some(self.paper_of(|c| c.shade(0.045))),
+            Ground::Alarm => Some(self.paper_of(|c| c.paper.toward(c.alarm(), 0.09))),
+        }
+    }
+
+    fn paper_of(&self, shade: impl Fn(Colors) -> Rgb) -> Paper {
+        let own = self.shades();
+        let fill = own
+            .map(shade)
+            .filter(|fill| own.is_some_and(|c| c.paper != *fill));
+        let here = own.map(|c| Colors {
+            paper: fill.unwrap_or(c.paper),
+            ..c
+        });
+        Paper {
+            depth: self.depth,
+            pictures: self.pictures,
+            fill,
+            inks: here.zip(own).map(|(c, own)| Inks {
+                colors: c,
+                own: own.paper,
+                gray: c.gray(),
+                quiet: c.quiet(),
+                alarm: c.alarm(),
+                added: c.readable(GREEN),
+                removed: c.readable(RED),
+            }),
+        }
     }
 
     pub fn look(&self, tone: Tone) -> Look {
-        let plain = Look::default();
-        match tone {
-            Tone::Text | Tone::Title | Tone::Changed | Tone::Working => plain,
-            Tone::Match => Look {
-                bold: true,
-                ..plain
-            },
-            Tone::Dim | Tone::Done => match self.shades() {
-                Some(c) => ink(c.gray()),
-                None => Look {
-                    faint: true,
-                    ..plain
-                },
-            },
-            Tone::Quiet => self.shades().map_or(plain, |c| ink(c.quiet())),
-            // Without colors, the sign before the words says it.
-            Tone::Added => self.shades().map_or(plain, |c| ink(c.readable(GREEN))),
-            Tone::Removed => self.shades().map_or(plain, |c| ink(c.readable(RED))),
-            Tone::On => match self.shades() {
-                Some(c) => Look {
-                    paper: Some(Paint::Rgb(c.ink)),
-                    ..ink(c.paper)
-                },
-                None => Look {
-                    swap: true,
-                    ..plain
-                },
-            },
-            Tone::NeedsYou | Tone::Low => match (self.shades(), self.depth) {
-                (Some(c), _) => ink(c.alarm()),
-                (None, Depth::None) => Look {
-                    bold: true,
-                    ..plain
-                },
-                (None, _) => Look {
-                    ink: Some(Paint::Index(1)),
-                    ..plain
-                },
-            },
-        }
+        self.paper().look(tone)
     }
 
     /// The mark before the row that has the text cursor or the highlight.
@@ -235,26 +234,120 @@ impl Theme {
         }
     }
 
+    /// The line at the edge of a longer list. Nobody has to notice it before they look for it.
+    pub fn edge(&self) -> Look {
+        self.paper().gray(0.2)
+    }
+}
+
+/// Something that words stand on, and how they look there. The same tone is readable on each,
+/// so a gray on a shade is a little further from it. Finding those colors takes a while, so a
+/// frame does it once for each paper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Paper {
+    depth: Depth,
+    pictures: bool,
+    /// The shade, unless this is the terminal's own background.
+    fill: Option<Rgb>,
+    inks: Option<Inks>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Inks {
+    /// The terminal's text color, and this paper.
+    colors: Colors,
+    /// The terminal's own background.
+    own: Rgb,
+    gray: Rgb,
+    quiet: Rgb,
+    alarm: Rgb,
+    added: Rgb,
+    removed: Rgb,
+}
+
+impl Paper {
+    /// A cell without words, when it differs from the terminal's own.
+    pub fn fill(&self) -> Option<Look> {
+        self.fill.map(|_| self.plain())
+    }
+
+    /// The colors for pictures, when there are any. Shapes take the colors of the text
+    /// around them, so nothing is drawn before those are known.
+    pub fn art(&self) -> Option<Colors> {
+        self.inks.map(|i| i.colors).filter(|_| self.pictures)
+    }
+
+    /// The terminal's own text color.
+    pub fn plain(&self) -> Look {
+        Look {
+            paper: self.fill.map(Paint::Rgb),
+            ..Look::default()
+        }
+    }
+
+    fn ink(&self, color: Rgb) -> Look {
+        Look {
+            ink: Some(Paint::Rgb(color)),
+            ..self.plain()
+        }
+    }
+
     /// Lines that carry no words, such as the bracket that joins sessions in one tab.
     pub fn line(&self) -> Look {
         self.gray(0.3)
     }
 
-    /// The line at the edge of a longer list. Nobody has to notice it before they look for it.
-    pub fn edge(&self) -> Look {
-        self.gray(0.2)
+    fn gray(&self, part: f32) -> Look {
+        match self.inks {
+            Some(i) => self.ink(i.colors.shade(part)),
+            None => FAINT,
+        }
     }
 
-    fn gray(&self, part: f32) -> Look {
-        match self.shades() {
-            Some(c) => ink(c.shade(part)),
-            None => Look {
-                faint: true,
-                ..Look::default()
+    pub fn look(&self, tone: Tone) -> Look {
+        let plain = self.plain();
+        match (tone, self.inks) {
+            (Tone::Text | Tone::Title | Tone::Changed | Tone::Working, _) => plain,
+            (Tone::Match, _) => Look {
+                bold: true,
+                ..plain
+            },
+            (Tone::Dim | Tone::Done, Some(i)) => self.ink(i.gray),
+            (Tone::Dim | Tone::Done, None) => FAINT,
+            (Tone::Quiet, Some(i)) => self.ink(i.quiet),
+            (Tone::Added, Some(i)) => self.ink(i.added),
+            (Tone::Removed, Some(i)) => self.ink(i.removed),
+            // Without colors, the sign before the words says it.
+            (Tone::Quiet | Tone::Added | Tone::Removed, None) => plain,
+            (Tone::On, Some(i)) => Look {
+                paper: Some(Paint::Rgb(i.colors.ink)),
+                ..self.ink(i.own)
+            },
+            (Tone::On, None) => Look {
+                swap: true,
+                ..plain
+            },
+            (Tone::NeedsYou | Tone::Low, Some(i)) => self.ink(i.alarm),
+            (Tone::NeedsYou | Tone::Low, None) if self.depth == Depth::None => Look {
+                bold: true,
+                ..plain
+            },
+            (Tone::NeedsYou | Tone::Low, None) => Look {
+                ink: Some(Paint::Index(1)),
+                ..plain
             },
         }
     }
 }
+
+/// Dim words without a color of their own.
+const FAINT: Look = Look {
+    ink: None,
+    paper: None,
+    bold: false,
+    faint: true,
+    swap: false,
+};
 
 fn ink(color: Rgb) -> Look {
     Look {
@@ -326,6 +419,19 @@ mod tests {
             prop_assert!(quiet >= READABLE || colors.quiet() == ink, "{quiet}");
             for color in [colors.alarm(), colors.readable(GREEN), colors.readable(RED)] {
                 prop_assert!(color.contrast(paper) >= 4.5, "{color:?}");
+            }
+            // The same on each shade.
+            let theme = Theme { colors: Some(colors), ..Theme::default() };
+            let grounds = [Ground::Soft, Ground::Alarm].map(|g| theme.ground(g).unwrap());
+            for on in grounds.into_iter().chain([theme.shown()]) {
+                let paper = on.inks.unwrap().colors.paper;
+                let same = [Tone::Dim, Tone::Quiet, Tone::NeedsYou, Tone::Added, Tone::Removed];
+                for tone in same {
+                    let Some(Paint::Rgb(words)) = on.look(tone).ink else { panic!() };
+                    let much = words.contrast(paper);
+                    prop_assert!(much >= 4.5 || words == ink, "{tone:?} {much}");
+                    prop_assert_eq!(on.look(tone).paper, on.fill.map(Paint::Rgb));
+                }
             }
         }
     }
