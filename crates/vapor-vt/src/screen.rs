@@ -1139,7 +1139,11 @@ impl VtScreen {
     fn put_char(&mut self, ch: char) {
         let (place, slack) = self.cluster.add(ch);
         self.drift += slack;
-        if let Place::Own(columns @ 1..) | Place::Joins(columns @ 1..) = place {
+        let columns = match place {
+            Place::Own(columns) | Place::Joins(columns) => columns,
+            Place::Nowhere => 0,
+        };
+        if columns + slack > 0 {
             // The cursor can already be in the next row.
             let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
             self.lost |= self.wraps && self.drift > 0 && end + self.drift > self.cols;

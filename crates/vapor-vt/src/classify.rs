@@ -389,7 +389,7 @@ fn prompt_echo_inner(
             let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
             (
                 &lines[top + 1..bottom],
-                lines[bottom].trim_end().chars().count(),
+                crate::rows::text_width(lines[bottom].trim_end()),
                 &['❯', '>'],
             )
         }
