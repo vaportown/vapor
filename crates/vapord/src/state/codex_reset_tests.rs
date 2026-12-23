@@ -810,38 +810,111 @@ async fn with_claims_off_codex_asks_once_and_only_for_a_full_week() {
     assert!(!dir.path().join("codex-resets.json").exists());
 }
 
-// Claude's offers become a question for a login that Vapor doesn't use.
-#[tokio::test]
-async fn a_codex_reset_on_a_login_that_vapor_doesnt_use_is_asked_about() {
-    use vapor_proto::{BasisPoints, QuotaWindow};
-    let dir = tempfile::tempdir().unwrap();
-    let (state, mut account, _) = fixture(Some(dir.path().join("pool.json"))).await;
-    let id = account.id.clone();
-    let now = DaemonState::now_secs();
-    account.usage = Some(UsageSnapshot {
-        observed_at_secs: now,
-        weekly: Some(QuotaWindow {
-            used: BasisPoints::FULL,
-            resets_at_secs: Some(now + 3 * 86_400),
+/// A week that is full until then, on a login with a free reset.
+fn full_week(end: u64) -> UsageSnapshot {
+    UsageSnapshot {
+        observed_at_secs: DaemonState::now_secs(),
+        weekly: Some(vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints::FULL,
+            resets_at_secs: Some(end),
             window_secs: 604_800,
         }),
         earned_reset_available: true,
         ..Default::default()
-    });
-    state.upsert_account(account).await.unwrap();
-    let hold = state.hold_account(&id, "travel".into());
-    hold.await.unwrap();
-    let revision = state.ledger().read().await.account_revision(&id).unwrap();
+    }
+}
+
+/// What follows a pass in which Codex names a free reset of this login.
+async fn pass(state: &DaemonState, id: &AccountId) -> Vec<vapor_proto::home::Need> {
     let banked = crate::home::usage::Banked {
         ends: vec![None],
         by_vapor: true,
     };
-    state.usage_notes().bank(&id, banked);
+    state.usage_notes().bank(id, banked);
+    let revision = state.ledger().read().await.account_revision(id).unwrap();
     state
-        .auto_claim_resets(&[(id, revision)], "never-started")
+        .auto_claim_resets(&[(id.clone(), revision)], "never-started")
         .await;
+    crate::home::needs::read(state)
+}
+
+// Claude's offers become a question for a login that Vapor doesn't use.
+#[tokio::test]
+async fn a_codex_reset_on_a_login_that_vapor_doesnt_use_is_asked_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut account, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let id = account.id.clone();
+    account.usage = Some(full_week(DaemonState::now_secs() + 3 * 86_400));
+    state.upsert_account(account).await.unwrap();
+    let hold = state.hold_account(&id, "travel".into());
+    hold.await.unwrap();
+    let items = pass(&state, &id).await;
+    assert_eq!(items.len(), 1, "{items:?}");
+}
+
+// Some readings of Codex end the same week a second later than others.
+#[tokio::test]
+async fn an_answer_about_a_codex_reset_holds_for_the_whole_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut row, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let state = state.with_home_dir(dir.path().to_owned());
+    let claims_off = [(vapor_proto::settings::Setting::ClaimResets, false)].into();
+    crate::settings::set(&state, claims_off, false)
+        .await
+        .unwrap();
+    let (id, end) = (row.id.clone(), DaemonState::now_secs() + 3 * 86_400);
+    for (late, asked) in [(0, 1), (1, 0), (0, 0), (86_400, 1)] {
+        row.usage = Some(full_week(end + late));
+        state.upsert_account(row.clone()).await.unwrap();
+        let mut items = pass(&state, &id).await;
+        assert_eq!(items.len(), asked, "{late} seconds later");
+        if let Some(item) = items.pop() {
+            let dismiss = vapor_proto::home::Given::One("dismiss".into());
+            let done = crate::home::needs::answer(&state, item.id, item.seen, dismiss).await;
+            done.ok().unwrap();
+        }
+    }
+}
+
+// The question stays open while Codex doesn't answer. The claim can't start then.
+#[tokio::test(start_paused = true)]
+async fn an_approval_that_claims_nothing_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut row, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let id = row.id.clone();
+    row.usage = Some(full_week(DaemonState::now_secs() + 3 * 86_400));
+    state.upsert_account(row).await.unwrap();
+    state.hold_account(&id, "travel".into()).await.unwrap();
+    let item = pass(&state, &id).await.remove(0);
+    let trouble = [(id, "Codex did not reply".into())].into();
+    state.usage_trouble().note(trouble, None);
+    let claim = vapor_proto::home::Given::One("approve".into());
+    let done = crate::home::needs::answer(&state, item.id, item.seen, claim).await;
+    done.ok().unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     let items = crate::home::needs::read(&state);
     assert_eq!(items.len(), 1, "{items:?}");
+    assert!(items[0].text.contains("couldn't confirm"), "{items:?}");
+}
+
+// Codex can fail to start, for example while it updates itself. Nothing was sent then.
+#[tokio::test]
+async fn an_attempt_that_sent_nothing_doesnt_cost_six_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut row, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let (id, now) = (row.id.clone(), DaemonState::now_secs());
+    row.usage = Some(full_week(now + 3 * 86_400));
+    state.upsert_account(row).await.unwrap();
+    // A count alone names no reset that Vapor could claim.
+    let revision = state.ledger().read().await.account_revision(&id).unwrap();
+    state
+        .auto_claim_resets(&[(id.clone(), revision)], "never-started")
+        .await;
+    assert_eq!(state.auto_claim_after(&id), 0);
+    pass(&state, &id).await;
+    let after = state.auto_claim_after(&id);
+    assert!(after > now, "every pass starts Codex again");
+    assert!(after <= DaemonState::now_secs() + 900);
 }
 
 // A write the history drops as a repeat, such as a reset found again after a restart,

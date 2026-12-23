@@ -17,8 +17,10 @@ use std::io::Write;
 use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest, Live, SessionState};
-use vapor_proto::{PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
+use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
+use vapor_proto::home::{Live, PullState, SessionState};
+use vapor_proto::{LANDING_FACET, PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
+use vapor_store::landings::NewLanding;
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
 const OTHER: &str = "01a29d31-8d00-7000-8000-000000000002";
@@ -729,6 +731,48 @@ async fn a_new_conversation_ends_the_live_line_of_the_old_one() {
     // The old client writes on for a moment.
     bed.calls(TALK, "Bash", json!({"command": "git push"}));
     assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_goes_on_after_the_turn() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "vapor land"}));
+    let mut lands = talks("a", "claude", TALK);
+    lands.facets.insert(LANDING_FACET.into(), json!({}));
+    bed.put(lands.clone());
+    let landing = NewLanding {
+        id: "l1",
+        host: &bed.state.host_id().0,
+        repo: "o/r",
+        pr: 7,
+        url: "https://github.com/o/r/pull/7",
+        merge: false,
+        merge_method: "squash",
+        upgrade_merge: false,
+        preserve_merge: false,
+        phase: "checking",
+        state_json: r#"{"checks_passed":2,"checks_total":7}"#,
+        session: Some(("a", None)),
+    };
+    let store = bed.state.vapor_store().unwrap();
+    store.landing_register(&landing, clock()).unwrap();
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let pull = Live::Pull {
+        number: 7,
+        state: PullState::Checking,
+        passed: 2,
+        checks: 7,
+    };
+    let doing = Live::Doing("vapor land".into());
+    assert_eq!(screen.home.live("a"), [pull.clone(), doing]);
+    lands.state = TaskState::Idle;
+    bed.put(lands);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [pull]);
 }
 
 #[tokio::test(start_paused = true)]

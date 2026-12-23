@@ -88,6 +88,8 @@ USAGE:
       A Claude conversation id opens a conversation started outside Vapor in its own Rex
       pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
       its transcript last recorded. Exit any client that runs it first.
+      If Claude Code copied the conversation, for example for another login, Vapor opens the
+      copy with the newest message and names it.
       Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
       For Codex, exit the client first. Run codex resume <conversation-id> in the original
       Codex profile with the ID from Codex.

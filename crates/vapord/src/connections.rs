@@ -221,12 +221,15 @@ pub(crate) fn from_session(
 ) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
-    let own = wrapper(state, session).is_some_and(|wrapper| match peer {
-        Peer::Process(pid) => vapor_os::peer::belongs_to(pid, &[wrapper]) == Some(true),
-        Peer::Tcp { server, client } => vapor_os::peer::held_under(wrapper, client, server),
-        Peer::Unknown => false,
-    });
-    if own {
+    let look = || {
+        wrapper(state, session).is_some_and(|wrapper| match peer {
+            Peer::Process(pid) => vapor_os::peer::belongs_to(pid, &[wrapper]) == Some(true),
+            Peer::Tcp { server, client } => vapor_os::peer::held_under(wrapper, client, server),
+            Peer::Unknown => false,
+        })
+    };
+    // Programs start and end meanwhile, so one look can miss the sender.
+    if look() || look() {
         return Ok(());
     }
     Err(refuse(
