@@ -310,10 +310,10 @@ async fn a_chat_is_told_what_state_its_mission_is_in() {
 #[test]
 fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
     let (opus, sol, terra) = (Family::Opus, Family::Sol, Family::Terra);
-    assert_eq!(chat_model(&[], Some(sol)), sol);
-    assert_eq!(chat_model(&[terra, sol], Some(sol)), sol);
-    assert_eq!(chat_model(&[terra, sol], Some(opus)), terra);
-    assert_eq!(chat_model(&[], None), opus);
+    assert_eq!(model_for(&[], Some(sol)), sol);
+    assert_eq!(model_for(&[terra, sol], Some(sol)), sol);
+    assert_eq!(model_for(&[terra, sol], Some(opus)), terra);
+    assert_eq!(model_for(&[], None), opus);
 }
 
 #[test]
@@ -367,4 +367,70 @@ fn a_daemon_brings_the_old_missions_over_when_it_opens_the_database() {
     assert_eq!(news.state, MissionState::Resting);
     assert_eq!(news.next_check, Some(4_000_000_000));
     assert!(dir.path().join("missions/news/t-1.md").exists());
+}
+
+#[tokio::test]
+async fn a_mission_without_a_folder_starts_in_the_one_used_last() {
+    let (home, _) = state();
+    let state = DaemonState::new(
+        Default::default(),
+        Some(home.path().join("state.json")),
+        None,
+    )
+    .with_home_dir(home.path().to_owned());
+    new_mission(&state, "a").await;
+    start(&state, "b".into(), "Look around.".into(), None)
+        .await
+        .unwrap();
+    let missions = state.vapor_store().unwrap().mission_records().unwrap();
+    assert!(missions.iter().all(|m| m.folder == "/src/vapor"));
+    assert_eq!(missions.len(), 2);
+    assert_eq!(models::choices(&state).recent[0].target, Target::Mission);
+}
+
+#[tokio::test]
+async fn the_person_and_the_chat_start_and_stop_workers() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "a").await;
+    let (_, chat) = session(&state, "s1", Some((&id, Role::Chat))).await;
+    let (_, member) = session(&state, "s2", Some((&id, Role::Worker))).await;
+    let begin = |brief: &str, model| Request::StartWorker {
+        mission: Some(id.clone()),
+        brief: brief.into(),
+        model,
+        effort: None,
+    };
+    let named = |name: &str| Said::Worker { name: name.into() };
+    let tests = begin("Write the tests.", Some(Family::Sol));
+    assert!(refused(&ask(&state, &member, &tests).await));
+    assert_eq!(ask(&state, &chat, &tests).await, named("w1"));
+    let docs = begin("Write the docs.", None);
+    assert_eq!(ask(&state, "person", &docs).await, named("w2"));
+    assert!(refused(&ask(&state, &chat, &begin(" ", None)).await));
+
+    let tell = |worker: &str| Request::TellWorker {
+        mission: None,
+        worker: worker.into(),
+        text: "Run them too.".into(),
+    };
+    assert_eq!(ask(&state, &chat, &tell("w1")).await, named("w1"));
+    assert!(refused(&ask(&state, &chat, &tell("w9")).await));
+    let stop = Request::StopWorker {
+        mission: None,
+        worker: "w1".into(),
+    };
+    assert_eq!(ask(&state, &chat, &stop).await, named("w1"));
+
+    let written: Vec<_> = log(&state, &id)
+        .into_iter()
+        .filter(|e| e.kind == EntryKind::Decision)
+        .map(|e| (e.author, e.text))
+        .collect();
+    let expected = [
+        (Author::Chat, "w1 starts with Sol: Write the tests."),
+        (Author::Person, "w2 starts with Opus: Write the docs."),
+        (Author::Chat, "Told w1: Run them too."),
+        (Author::Chat, "Stopped w1."),
+    ];
+    assert_eq!(written, expected.map(|(who, text)| (who, text.to_owned())));
 }

@@ -19,9 +19,9 @@ impl DaemonState {
         false
     }
 
-    pub(crate) fn with_forum_quote_check<T>(
+    pub(crate) fn with_text_check<T>(
         &self,
-        work: impl FnOnce(&vapor_store::forum_quotes::TextCheck<'_>) -> Result<T, String>,
+        work: impl FnOnce(&vapor_store::session_input::TextCheck<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
         work(&|_| Ok(true))
     }

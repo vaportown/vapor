@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 pub const FORMAT: u32 = 1;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
+/// A request may name the process that sends it, so that the daemon needn't search all of
+/// them. It is a hint: the daemon checks that this process holds the connection.
+pub const PROCESS: &str = "x-vapor-process";
 
 /// Unix time in seconds.
 pub type Secs = u64;

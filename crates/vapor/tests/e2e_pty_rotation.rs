@@ -1099,6 +1099,15 @@ exec perl -e '
     }
 
     fn committed_prompt(handoff_dir: &Path, receipt: &vapor_proto::HandoffReceipt) -> String {
+        vapor_core::typed_input::join_lines(
+            &committed_bundle(handoff_dir, receipt).continuation_prompt,
+        )
+    }
+
+    fn committed_bundle(
+        handoff_dir: &Path,
+        receipt: &vapor_proto::HandoffReceipt,
+    ) -> vapor_proto::HandoffBundle {
         let json_files: Vec<PathBuf> = fs::read_dir(handoff_dir)
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -1113,7 +1122,7 @@ exec perl -e '
         assert_eq!(bundle.target_provider, receipt.to_provider);
         let prompt = vapor_core::typed_input::join_lines(&bundle.continuation_prompt);
         assert!(prompt.contains(json_files[0].to_str().unwrap()));
-        prompt
+        bundle
     }
 
     fn real_pty_claude_rechecks_a_limit_after_the_notice_disappears() {
@@ -7463,6 +7472,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         }
     }
 
+    // [limit.other-client]
     fn real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room() {
         check_cross_provider(true, CodexStartup::Ready, true);
     }
@@ -7680,7 +7690,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         config.handoff_dir = dir.join("handoffs");
         config.model = Some("opus".to_string());
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
+        // Claude prints only the limit menu. It never echoes or records the request.
+        const REQUEST: &str = "Find the failing parser test.\nExplain it before editing.";
         if named {
+            config.initial_prompt = Some(REQUEST.into());
             config.model = None;
             config.started = Some((
                 dir.to_path_buf(),
@@ -7742,6 +7755,19 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             "Claude's options reached Codex: {args:?}"
         );
         let receipt = &outcome.handoff_receipts[0];
+        if named {
+            let bundle = committed_bundle(&dir.join("handoffs"), receipt);
+            assert_eq!(bundle.active_prompt.as_deref(), Some(REQUEST));
+            assert!(
+                bundle
+                    .background_note
+                    .as_deref()
+                    .is_some_and(|note| note.contains("unanswered"))
+            );
+            assert!(bundle.recent_turns.is_empty());
+            assert!(!args.contains("parser test"));
+            assert!(!bundle.continuation_prompt.contains("parser test"));
+        }
         let clients: Vec<_> = registrations.try_iter().collect();
         assert_eq!(
             clients.first(),

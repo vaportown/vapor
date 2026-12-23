@@ -251,7 +251,6 @@ pub(crate) const REX_PREFLIGHT_FAILED: &str =
 
 enum LaunchSource<'a> {
     Direct,
-    Forum(&'a vapor_proto::ForumDispatchRequest),
     Panel(&'a str),
 }
 
@@ -355,6 +354,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    trouble: crate::probe::Trouble,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
     local_leases: LocalLeases,
@@ -364,8 +364,6 @@ struct RuntimeNotes {
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
-    /// `search.db` beside `vapor.db`, opened on first use.
-    search: std::sync::OnceLock<Arc<vapor_search::SearchHandle>>,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
@@ -440,6 +438,7 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            trouble: crate::probe::Trouble::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
@@ -452,7 +451,6 @@ impl Default for RuntimeNotes {
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
-            search: std::sync::OnceLock::new(),
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
@@ -691,24 +689,6 @@ impl DaemonState {
         } else {
             Some(legacy.with_file_name("vapor.db"))
         }
-    }
-
-    /// The search index derived from `vapor.db`. A daemon without a state file keeps
-    /// both in memory.
-    pub fn search(&self) -> Arc<vapor_search::SearchHandle> {
-        self.inner
-            .runtime
-            .search
-            .get_or_init(|| {
-                let path = self
-                    .inner
-                    .tasks_path
-                    .as_ref()
-                    .and_then(|_| self.database_path())
-                    .map(|db| db.with_file_name("search.db"));
-                Arc::new(vapor_search::SearchHandle::new(path))
-            })
-            .clone()
     }
 
     /// Returns the already-opened local store without initializing a new database.
@@ -1810,23 +1790,6 @@ impl DaemonState {
             .map_err(DispatchError::Failed)
     }
 
-    pub(crate) async fn dispatch_forum(
-        &self,
-        id: &str,
-        confirmed: vapor_proto::ForumDispatchRequest,
-    ) -> Result<DispatchResponse, DispatchError> {
-        let req = DispatchRequest {
-            prompt: format!("The person asked for this in Forum: run `vapor forum show post/{id}`"),
-            host_id: Some(confirmed.host_id.clone()),
-            cwd: Some(confirmed.cwd.clone()),
-            project: Some(confirmed.project.clone()),
-            provider: None,
-        };
-        self.dispatch_checked(req, None, None, LaunchSource::Forum(&confirmed), None)
-            .await
-            .map(|(response, _)| response)
-    }
-
     pub(crate) async fn dispatch_with_run(
         &self,
         req: DispatchRequest,
@@ -1921,10 +1884,9 @@ impl DaemonState {
             ));
         }
 
-        let (forum, mut beside) = match source {
-            LaunchSource::Direct => (None, None),
-            LaunchSource::Forum(request) => (Some(request), None),
-            LaunchSource::Panel(block) => (None, Some(block)),
+        let mut beside = match source {
+            LaunchSource::Direct => None,
+            LaunchSource::Panel(block) => Some(block),
         };
 
         let from_panel = beside.is_some();
@@ -2010,24 +1972,6 @@ impl DaemonState {
             crate::blocking::run(move || scan_src_git_repos(&home_for_scan, &host_for_scan))
                 .await
                 .unwrap_or_default();
-        if let Some(confirmed) = forum {
-            // The menu catalogue deduplicates names. Reject two places with the
-            // same name before that projection can discard one of them.
-            let name = &confirmed.project;
-            let ambiguous_scan = scanned.iter().any(|p| {
-                p.info.name.eq_ignore_ascii_case(name)
-                    && (p.info.name != *name || p.info.path != confirmed.cwd)
-            });
-            let ambiguous_session = rex_sessions.iter().any(|s| {
-                s.label.eq_ignore_ascii_case(name)
-                    && s.cwd.as_deref().is_some_and(|cwd| cwd != confirmed.cwd)
-            });
-            if ambiguous_scan || ambiguous_session {
-                return Err(DispatchError::BadRequest(
-                    "The project name resolves to more than one folder.".into(),
-                ));
-            }
-        }
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let fixed_route = keyed.is_some_and(|k| k.fixed_route);
@@ -2128,22 +2072,6 @@ impl DaemonState {
                 }
             }
         }
-        if let Some(confirmed) = forum {
-            let matches = known_projects.iter().any(|p| {
-                p.host_id.as_ref() == Some(&confirmed.host_id)
-                    && p.name == confirmed.project
-                    && p.path == confirmed.cwd
-            });
-            if !matches
-                || !Path::new(&confirmed.cwd).is_absolute()
-                || plan.project != confirmed.project
-                || plan.cwd != confirmed.cwd
-            {
-                return Err(DispatchError::BadRequest(
-                    "The project folder or its routing has changed.".into(),
-                ));
-            }
-        }
         let now = Self::now_secs();
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
@@ -2151,7 +2079,7 @@ impl DaemonState {
             (None, None) => self.new_session_record_id("task", now)?,
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
-        if mission.is_none() && keyed.is_none() && forum.is_none() {
+        if mission.is_none() && keyed.is_none() {
             facets.insert(
                 "vapor.native_auto_review".into(),
                 serde_json::Value::Bool(true),
@@ -4401,7 +4329,7 @@ impl DaemonState {
                 rotation,
             },
         );
-        let (updated, logins) = if rotation.is_some() {
+        let pass = if rotation.is_some() {
             meters.await
         } else {
             tokio::join!(
@@ -4411,6 +4339,8 @@ impl DaemonState {
             )
             .0
         };
+        self.inner.runtime.trouble.note(pass.trouble, rotation);
+        let (updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
@@ -5175,7 +5105,8 @@ impl DaemonState {
             account.config_dir.as_deref(),
             Self::now_secs(),
         )
-        .await?;
+        .await
+        .ok()?;
         let after = crate::trail::claude_status(&bin, &profile)
             .await
             .and_then(payer)?;

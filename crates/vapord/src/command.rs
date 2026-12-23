@@ -372,14 +372,6 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    #[cfg(target_os = "macos")]
-    let embedding_index = crate::spawn_background(crate::index_local_embeddings(
-        state.clone(),
-        shutdown_rx.clone(),
-    ));
-
-    let search_upkeep =
-        crate::workspace_http::spawn_search_upkeep(state.clone(), shutdown_rx.clone());
     let telemetry_sender = crate::telemetry::spawn_flusher(shutdown_rx.clone());
 
     let mut server_handles = Vec::new();
@@ -428,14 +420,11 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     eprintln!("vapord shutting down...");
     updates.abort();
     let _ = shutdown_tx.send(true);
-    #[cfg(target_os = "macos")]
-    embedding_index.abort();
     summaries.abort();
     mission_supervisor.abort();
     landing_supervisor.abort();
     shepherd_supervisor.abort();
     retention.abort();
-    search_upkeep.abort();
     if let Some(sender) = telemetry_sender {
         sender.abort();
     }

@@ -914,10 +914,7 @@ async fn meta(
             vapor_providers::rex_recovery::FEATURE,
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
-            vapor_proto::forum_claim::FEATURE,
             vapor_notify::LOCAL_ANSWER_FEATURE,
-            "local-forum-quotes-v1",
-            "local-forum-quotes-origin-session-v1",
             vapor_proto::chapters::FEATURE,
             vapor_proto::chapters::TIMELINE_FEATURE,
             vapor_proto::chapters::COMPLETION_FEATURE,
@@ -930,7 +927,6 @@ async fn meta(
             "routing-review-v1",
             vapor_proto::rex_grid::FEATURE,
             vapor_proto::rex_grid::MOVE_FEATURE,
-            vapor_proto::search::HISTORY_HYBRID_FEATURE,
         ] {
             let levels = if name == vapor_proto::session_approval::FEATURE {
                 vec![
