@@ -302,6 +302,18 @@ impl VtScreen {
         self.resize_epoch != Some(self.screen_epoch)
     }
 
+    /// Whether the child has drawn every row anew since the terminal's size last changed.
+    #[must_use]
+    pub fn redrawn(&self) -> bool {
+        self.drawn_since_resize() && self.stale_rows() == 0
+    }
+
+    /// Whether the child draws on the alternate screen, which it draws anew for each size.
+    #[must_use]
+    pub const fn alternate(&self) -> bool {
+        self.alternate
+    }
+
     /// How many rows, from the top, reach to the last one that can still contain part of a
     /// menu from a different size.
     pub(crate) fn stale_rows(&self) -> usize {

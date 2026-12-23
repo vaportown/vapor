@@ -116,6 +116,7 @@ impl LivePty {
         let due = self.redraw_restore.is_some_and(|at| Instant::now() >= at);
         if due {
             self.redraw_restore = None;
+            self.look_ends();
             self.resize(size);
         }
         due
@@ -137,6 +138,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || !client.screen.drawn_since_resize()
             || !client.output_current()
             || client.redraw_restore.is_some()
+            || client.looks.on()
         {
             return false;
         }

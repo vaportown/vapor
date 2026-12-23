@@ -730,6 +730,14 @@ impl Approver {
         })
     }
 
+    /// Whether an answer needs the whole menu on the client's screen now.
+    pub(crate) fn answering(&self, now: Instant) -> bool {
+        let phase = self.current.as_ref().map(|pending| pending.phase);
+        self.menu_takes_keys(now)
+            && (matches!(phase, Some(Phase::Approving | Phase::Pressed(_)))
+                || self.offers.answering())
+    }
+
     /// The caller wrote the keys of the last step to the client, whole. Only then does an
     /// Enter that answers the request count as pressed; keys that were withheld or failed
     /// leave the request waiting on Vapor, which reports it withdrawn if the client exits.
@@ -848,13 +856,14 @@ impl Approver {
     }
 
     /// What came of the key that [`Self::person_key`] returned. From the Enter on, the
-    /// request counts as answered by the person, as if they had used the terminal.
-    pub(crate) fn person_key_written(&mut self, written: io::Result<bool>) {
-        if self.offers.written(written)
-            && let Some(pending) = self.current.as_mut()
-        {
+    /// request counts as answered by the person, as if they had used the terminal. Returns
+    /// whether it was that Enter.
+    pub(crate) fn person_key_written(&mut self, written: io::Result<bool>) -> bool {
+        let answered = self.offers.written(written);
+        if answered && let Some(pending) = self.current.as_mut() {
             pending.phase = Phase::EscalatedAfterInput;
         }
+        answered
     }
 
     /// An unfinished redraw cannot establish either a request or an answer.
