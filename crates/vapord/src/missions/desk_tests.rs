@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use tokio::runtime::Runtime;
 use vapor_core::missions::Login;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Client, Family, MissionAct, MissionState};
+use vapor_proto::home::{Client, Family, MissionAct, MissionState, ModelRow};
 use vapor_proto::missions::{Act, Author, EntryKind, FACET, facet};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, LOST_FACET, NATIVE_SESSION_FACET,
@@ -49,6 +49,7 @@ struct World {
     /// The login of every turn that ran.
     turns: Vec<String>,
     manager_args: Vec<String>,
+    models: Vec<ModelRow>,
     refused: Vec<(AccountId, Family)>,
     /// The sessions whose pane Vapor cleared.
     cleared: Vec<String>,
@@ -133,6 +134,10 @@ impl Hands for Stand {
         };
         let known = world.logins.iter().map(record);
         known.chain(world.real.clone()).collect()
+    }
+
+    fn worker_models(&self) -> Vec<ModelRow> {
+        self.world().models.clone()
     }
 
     fn room(&self, manager: &Manager, _: u32, now: Secs) -> Room {
@@ -1962,6 +1967,120 @@ fn a_worker_waits_for_a_login_and_starts_by_itself() {
     bed.stand.world().used_up = false;
     bed.wait(30);
     assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
+}
+
+fn ready(family: Family, level: Effort) -> ModelRow {
+    ModelRow {
+        client: family.client(),
+        models: vec![vapor_proto::home::Model {
+            family,
+            name: None,
+            cost: None,
+            release: None,
+            newest: None,
+            order: vec!["one".into()],
+            by_effort: Vec::new(),
+            efforts: vec![level],
+            room: vapor_proto::home::Room::Ready,
+        }],
+    }
+}
+
+#[test]
+fn a_worker_looks_on_every_client_before_accepting_less() {
+    let opus = Started::new(Family::Opus, Some(Effort::Max));
+    let sonnet = ready(Family::Sonnet, Effort::Max);
+    let mut astra = ready(Family::Astra, Effort::Max);
+    let full = Started::new(Family::Astra, Some(Effort::Max));
+    assert_eq!(weaker_notice(&opus, Quality::Best, &full, &[]), None);
+    let reduced = Started::new(Family::Opus, Some(Effort::High));
+    let notice = weaker_notice(&opus, Quality::Best, &reduced, &[]).unwrap();
+    assert!(
+        notice.contains("high") && notice.contains("max"),
+        "{notice}"
+    );
+    let pick = |rows: &[ModelRow], allowed: &[Family]| {
+        available_worker(&opus, Quality::Best, &opus, rows, allowed).family
+    };
+    assert_eq!(pick(&[sonnet.clone(), astra.clone()], &[]), Family::Astra);
+    let neon = ready(Family::Neon, Effort::Xhigh);
+    assert_eq!(
+        pick(&[ready(Family::Opus, Effort::High), neon], &[]),
+        Family::Neon
+    );
+    astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
+    assert_eq!(pick(&[sonnet.clone(), astra], &[]), Family::Sonnet);
+    // Waiting for Opus is the only choice the person left.
+    assert_eq!(pick(&[sonnet], &[Family::Opus]), Family::Opus);
+    let excluded = [
+        ready(Family::Fable, Effort::Max),
+        ready(Family::Local, Effort::Max),
+    ];
+    assert_eq!(pick(&excluded, &[]), Family::Opus);
+}
+
+#[test]
+fn a_weaker_worker_explains_itself_in_the_list_and_once_in_chat() {
+    let mut bed = Bed::new();
+    bed.stand.world().models = vec![ready(Family::Sonnet, Effort::Max)];
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id);
+    assert_eq!(worker.model, Family::Sonnet);
+    let task = bed
+        .stand
+        .state
+        .get_task(worker.session.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(Started::of(&task).unwrap().family, Family::Sonnet);
+    let list = missions::read(&bed.stand.state, &[], &[]);
+    let line = &list.iter().find(|m| m.id == id).unwrap().status;
+    assert!(line.contains("Sonnet") && line.contains("Opus"), "{line}");
+    // Knowing the notice key cannot send a message to a worker.
+    let key = format!("mission/{id}/weaker");
+    let wrong = vapor_store::landings::InboxPut {
+        id: &key,
+        session: worker.session.as_deref().unwrap(),
+        wrapper_session: "worker-wrapper",
+        text: "Wrong recipient.",
+        source: "mission",
+    };
+    assert!(!bed.db().inbox_put(&wrong, bed.now()).unwrap());
+    // The chat had no wrapper to take the message. It gets one after a restart.
+    bed.restart();
+    let chat = format!("{id}-chat");
+    bed.stand.change(&chat, |t| {
+        t.session_id = Some(SessionId("chat-wrapper".into()))
+    });
+    bed.run();
+    let set = |act| {
+        bed.db()
+            .set_mission(&bed.desk.state.host_id().0, &id, act, bed.now())
+            .unwrap()
+    };
+    let claim = || {
+        bed.db()
+            .inbox_claim("chat-wrapper", DaemonState::now_secs())
+            .unwrap()
+    };
+    set(MissionAct::Pause);
+    assert_eq!(claim(), None);
+    set(MissionAct::Resume);
+    let (claimed, text) = claim().expect("a notice for the chat");
+    assert_eq!(claimed, key);
+    assert!(text.contains("Sonnet") && text.contains("Opus"), "{text}");
+    assert!(
+        bed.db()
+            .inbox_settle("chat-wrapper", &key, "sent", DaemonState::now_secs())
+            .unwrap()
+    );
+    bed.restart();
+    bed.run();
+    assert_eq!(
+        bed.db()
+            .inbox_claim("chat-wrapper", DaemonState::now_secs())
+            .unwrap(),
+        None
+    );
 }
 
 // A manager that names no level leaves it to the person's own one.

@@ -24,10 +24,12 @@ use crate::strength;
 use crate::typed_input::typed_line;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use vapor_proto::home::{Client, Effort, Family, MissionState, Secs, SessionState};
+use vapor_proto::dispatch::Started;
+use vapor_proto::home::{Client, Effort, Family, MissionState, ModelRow, Secs, SessionState};
 use vapor_proto::missions::{
     ANSWER, Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, NO_ANSWER, Status,
 };
+use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, MessageDeliveryMode};
 
 const MINUTE: Secs = 60;
@@ -156,6 +158,9 @@ pub struct Worker {
     pub model: Family,
     #[serde(default)]
     pub effort: Option<Effort>,
+    /// The reason shown while this worker runs below the mission's choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weaker: Option<String>,
     pub brief: String,
     /// The schedule started it. Its result needs no turn of the manager.
     #[serde(default)]
@@ -268,6 +273,9 @@ pub struct Tell {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chat {
+    /// The first fallback waits here until the chat has a wrapper.
+    pub weaker: Option<String>,
+    pub weaker_queued: bool,
     pub opening: Option<ChatPane>,
     pub panes: u32,
     /// How often it was opened again since it last finished a turn.
@@ -750,6 +758,107 @@ pub fn may_hire(allowed: &[Family], usual: Family, model: Family) -> bool {
     matches!((rank(model), rank(wanted)), (Some(a), Some(b)) if a < b)
 }
 
+/// Compare with the person's choice, even if the manager asked for more.
+fn weaker(wish: &Started, quality: Quality, start: &Started, allowed: &[Family]) -> bool {
+    if !may_hire(allowed, wish.family, start.family) {
+        return true;
+    }
+    let floor = worker_start(wish, quality, start.family, None);
+    start.effort.is_some() && start.effort < floor.effort
+}
+
+/// Only a new worker may move to another model. Check all the clients before
+/// settling for less, and leave the original request waiting if all are full.
+pub fn available_worker(
+    wish: &Started,
+    quality: Quality,
+    wanted: &Started,
+    rows: &[ModelRow],
+    allowed: &[Family],
+) -> Started {
+    let candidates = rows.iter().flat_map(|row| &row.models).filter_map(|model| {
+        let family = model.family;
+        if model.room != vapor_proto::home::Room::Ready
+            || (!allowed.is_empty() && !allowed.contains(&family))
+        {
+            return None;
+        }
+        let other = family != wanted.family;
+        let order = strength::models(family.client());
+        // Fable and OpenCode are never automatic replacements.
+        let rank = if other {
+            order.iter().position(|f| *f == family)?
+        } else {
+            0
+        };
+        let mut start = worker_start(wish, quality, family, wanted.effort);
+        if let Some(level) = start.effort {
+            let enough = model
+                .efforts
+                .iter()
+                .copied()
+                .filter(|e| e.is_step() && *e >= level);
+            start.effort = enough
+                .min()
+                .or_else(|| strength::level(level, &model.efforts));
+        }
+        let less = weaker(wish, quality, &start, allowed);
+        let elsewhere = family.client() != wanted.family.client();
+        Some(((less, other, rank, elsewhere), start))
+    });
+    candidates
+        .min_by_key(|(order, _)| *order)
+        .map_or_else(|| wanted.clone(), |(_, start)| start)
+}
+
+/// Record what the worker should ask for before a particular login's limits
+/// are applied. A move can then recover the full level on another login.
+pub fn worker_start(
+    wish: &Started,
+    quality: Quality,
+    family: Family,
+    named: Option<Effort>,
+) -> Started {
+    let client = family.client();
+    let level = named.filter(|e| e.is_step());
+    let target = strength::counterpart(wish, client, quality, |model| {
+        (model == family && client != Client::OpenCode).then(|| Effort::ALL.to_vec())
+    });
+    let Some(target) = target else {
+        // OpenCode has no automatic counterpart.
+        return Started::new(family, level);
+    };
+    let highest = strength::usual(client, Quality::Best);
+    let mut start = Started::new(
+        family,
+        target.runs.effort.max(level.map(|e| e.min(highest))),
+    );
+    start.ultra = target.runs.ultra;
+    start
+}
+
+/// Use the session's saved start as proof, including after a lost reply.
+pub fn weaker_notice(
+    wish: &Started,
+    quality: Quality,
+    start: &Started,
+    allowed: &[Family],
+) -> Option<String> {
+    if !weaker(wish, quality, start, allowed) {
+        return None;
+    }
+    let wanted = worker_start(wish, quality, wish.family, None);
+    let describe = |s: &Started| match s.effort {
+        Some(level) => format!("{} at {}", s.family.name(), level.name()),
+        None => s.family.name().to_owned(),
+    };
+    Some(format!(
+        "uses {}. No login had room for {} or an equally strong choice.",
+        describe(start),
+        describe(&wanted)
+    ))
+}
+
 /// Repairs can raise the effort, but never change which model's quota counts.
 pub fn manager_model(client: Client, _repairs: u32) -> Option<Family> {
     match client {
@@ -840,6 +949,13 @@ impl<'a> View<'a> {
             let selected: [&str; 2] = serde_json::from_str(entry.key.as_deref()?).ok()?;
             (selected == [key, choice]).then_some(entry.seq)
         })
+    }
+
+    /// The inbox keeps the same key if the daemon stopped before saving this.
+    pub fn weaker_queued(self) -> Step {
+        let mut step = unchanged(self);
+        step.manager.chat.weaker_queued = true;
+        step
     }
 
     /// A look when a new turn can start immediately, as in the simulation.
@@ -1725,6 +1841,7 @@ impl<'a> Work<'a> {
             name: name.clone(),
             model,
             effort: effort.filter(|e| e.is_step()),
+            weaker: None,
             brief: brief.into(),
             scheduled,
             stage: Stage::Queued,

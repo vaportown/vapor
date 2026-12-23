@@ -137,6 +137,8 @@ impl Bench {
         ];
         let model = |family, room| Model {
             family,
+            name: None,
+            cost: None,
             release: None,
             newest: None,
             by_effort: Vec::new(),
