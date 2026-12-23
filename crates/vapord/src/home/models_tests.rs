@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::home::carry_out;
 use crate::home::sessions::tests::task;
 use serde_json::{Value, json};
-use vapor_proto::home::Effort;
+use vapor_proto::home::{Effort, HomeRequest};
 use vapor_proto::{
     AccountReadiness, BasisPoints, ProviderKind, QuotaWindow, TaskOrigin, TaskState, UsageSnapshot,
 };
@@ -107,6 +108,7 @@ fn choice(family: Family, effort: Effort, folder: &str) -> Choice {
     }
 }
 
+// [prompt.newest]
 #[tokio::test]
 async fn a_row_has_what_some_login_offers_at_its_newest_release() {
     let place = Place::new();
@@ -226,6 +228,7 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
     );
 }
 
+// [prompt.default]
 #[tokio::test]
 async fn the_default_follows_the_logins_until_the_person_sets_one() {
     let place = Place::new();
@@ -274,6 +277,55 @@ async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     let want = [Target::Model(Family::Opus), Target::Model(Family::Sol)];
     assert_eq!(recent, want);
     assert_eq!(again.folders, ["/src/site", "/src/api", "/src/old"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_screen_hears_in_which_folder_vapor_was_typed_also_without_rex() {
+    let place = Place::new();
+    started(&place.1, &choice(Family::Opus, Effort::High, "/src/api"));
+    let mut changes = place.1.home_signal().subscribe();
+    let typed = |folder: Option<&str>| HomeRequest::Show {
+        from: None,
+        folder: folder.map(str::to_owned),
+    };
+    // Rex isn't there, and the screen in another terminal takes the folder all the same.
+    let reply = carry_out(&place.1, typed(Some("/src/site"))).await;
+    assert!(matches!(reply, HomeReply::Refused { .. }), "{reply:?}");
+    assert!(changes.has_changed().unwrap());
+    let now = choices(&place.1);
+    assert_eq!(now.typed.as_ref().unwrap().folder, "/src/site");
+    // Nothing was started there, so the last folder is the same.
+    assert_eq!(now.folders, ["/src/api"]);
+
+    // Rex's own key brings the screen forward and names no folder.
+    changes.mark_unchanged();
+    carry_out(&place.1, typed(None)).await;
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(choices(&place.1).typed, now.typed);
+}
+
+// [prompt.mission]
+#[tokio::test(start_paused = true)]
+async fn a_prompt_for_a_mission_becomes_its_brief() {
+    let place = Place::new();
+    let prompt = "Keep the tests green.\nAsk before a release.";
+    let start = HomeRequest::Start {
+        key: "one".into(),
+        prompt: prompt.into(),
+        choice: Choice {
+            target: Target::Mission,
+            effort: None,
+            folder: Some("/src/api".into()),
+        },
+    };
+    let reply = carry_out(&place.1, start).await;
+    let missions = place.1.vapor_store().unwrap().mission_records().unwrap();
+    let [mission] = &missions[..] else {
+        panic!("{reply:?} left {} missions", missions.len());
+    };
+    assert_eq!((&*mission.brief, &*mission.folder), (prompt, "/src/api"));
+    let id = mission.id.clone();
+    assert_eq!(reply, HomeReply::Started { id });
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@
 //! screen's thread never waits.
 
 use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc::Sender};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -39,9 +40,13 @@ const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 pub(crate) async fn run(here: bool) -> Result<(), String> {
     let daemon = Daemon::local()?;
     daemon.renew().await?;
+    // After an update the screen starts itself again, and nobody typed `vapor`.
+    let typed = !daemon.restarted;
+    let folder = std::env::current_dir().ok().filter(|_| typed);
+    let folder = folder.and_then(|f| work_folder(f, vapor_os::paths::local_client_home()));
     let pane = rex_pane(|name| std::env::var(name).ok());
-    if let Some(pane) = pane.filter(|_| !here && !daemon.restarted)
-        && let Ok((_, say)) = daemon.show(Some(pane)).await
+    if let Some(pane) = pane.filter(|_| typed && !here)
+        && let Ok((_, say)) = daemon.show(Some(pane), folder.clone()).await
     {
         say.iter().for_each(|say| println!("{say}"));
         return Ok(());
@@ -50,6 +55,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
+        folder,
         ..Options::from_env()
     };
     match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
@@ -64,9 +70,19 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
 /// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
 /// the ID of its group. The key itself goes there.
 pub(crate) async fn open_in_rex() -> Result<(), String> {
-    let (group, _) = Daemon::local()?.show(None).await?;
+    let (group, _) = Daemon::local()?.show(None, None).await?;
     println!("{group}");
     Ok(())
+}
+
+/// The folder in which the person typed `vapor`, for the next prompt. Their whole home folder
+/// is none, because every new shell starts there.
+fn work_folder(folder: PathBuf, home: Option<PathBuf>) -> Option<String> {
+    let is_home = |home: PathBuf| home.canonicalize().ok() == folder.canonicalize().ok();
+    if home.is_some_and(is_home) {
+        return None;
+    }
+    folder.into_os_string().into_string().ok()
 }
 
 /// The Rex pane that this program runs in. A program that was started from a pane, such as an
@@ -149,10 +165,15 @@ impl Daemon {
         Version::parse(&health.version)
     }
 
-    /// Makes sure that the screen is open in Rex, and goes there from the pane `from`. Returns
-    /// the ID of its group, and words when Rex still shows another one.
-    async fn show(&self, from: Option<String>) -> Result<(String, Option<String>), String> {
-        match self.act(&HomeRequest::Show { from }).await? {
+    /// Makes sure that the screen is open in Rex, and goes there from the pane `from`, where the
+    /// person typed `vapor` in `folder`. Returns the ID of its group, and words when Rex still
+    /// shows another one.
+    async fn show(
+        &self,
+        from: Option<String>,
+        folder: Option<String>,
+    ) -> Result<(String, Option<String>), String> {
+        match self.act(&HomeRequest::Show { from, folder }).await? {
             HomeReply::Shown { group, say } => Ok((group, say)),
             HomeReply::Refused { say, .. } => Err(say),
             _ => Err("The daemon answered something else. Run `vapor daemon restart`.".into()),
