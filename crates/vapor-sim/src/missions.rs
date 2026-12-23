@@ -165,6 +165,18 @@ impl Mission {
         self.log.last_mut().expect("the entry")
     }
 
+    fn permission(&mut self, at: Secs, session: &str) {
+        let key = format!("permission/{}", self.record.revision);
+        let entry = self.write(
+            at,
+            Author::Person,
+            EntryKind::Decision,
+            "The person allowed the permission request.".into(),
+        );
+        entry.session = Some(session.into());
+        entry.key = Some(key);
+    }
+
     /// A rule waits for a minute or two to go by.
     fn soon(&self) -> bool {
         let opens = |stage: &Stage| matches!(stage, Stage::Opening { asked: true, .. });
@@ -1313,10 +1325,15 @@ fn moving_a_mission_leaves_its_first_worker_in_the_original_folder() -> Result<(
 fn a_permission_decision_invalidates_a_pending_stop() -> Result<(), String> {
     let mut week = Week::new(0, true);
     week.faults = false;
+    week.keeps()?; // Set the first scheduled check before the chat hires a worker.
     week.asks(0, &start());
     week.keeps()?;
     week.now += 5;
     week.happens()?;
+    week.missions[0].permission(week.now, "m-0-w1");
+    week.now += 31;
+    week.keeps()?;
+    assert!(week.missions[0].run.is_none());
     week.sessions
         .get_mut("m-0-w1")
         .unwrap()
@@ -1335,14 +1352,7 @@ fn a_permission_decision_invalidates_a_pending_stop() -> Result<(), String> {
     let answer = week.answer(vec![Act::Stop {
         session: "w1".into(),
     }]);
-    week.missions[0]
-        .write(
-            week.now,
-            Author::Person,
-            EntryKind::Decision,
-            "The person allowed the permission request from w1.".into(),
-        )
-        .session = Some("m-0-w1".into());
+    week.missions[0].permission(week.now, "m-0-w1");
     week.look(0, |view| view.ended(turn, answer))?;
     assert_eq!(week.missions[0].manager.workers[0].stage, Stage::Open);
     week.keeps()?;

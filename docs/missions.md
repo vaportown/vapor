@@ -33,6 +33,8 @@ Claude Code can also open files in the mission's folder and its copies in the wo
 
 After six turns in an hour, the manager waits before starting another automatic turn. The mission shows the hourly limit. You can still answer a question or send a note with `vapor mission log "Check the links first." --to "Tutorial"`. Vapor waits 30 seconds for you to finish writing, then starts one turn for your new messages if a login has room. That turn also counts toward the hourly limit.
 
+When you allow or deny a permission request, Vapor logs your choice. The choice starts no turn of its own. If the manager was already working on an answer, Vapor discards that answer and tries again with your decision in the log.
+
 - Vapor retries a worker once if it fails to start, fails to resume, or crashes mid-turn. A reopened worker keeps its conversation. After two failures without a completed turn, **Needs you** shows the error and asks what to try next. The wait before another attempt starts at 30 seconds and doubles with each failure, up to six hours.
 - If the mission chat fails, Vapor tries to reopen it. If that fails, Vapor waits 30 seconds and starts a new chat. After a third failure, **Needs you** asks what to try next. The mission continues without the chat.
 - In a Git repository, each worker gets a branch of its own and a worktree in `~/.local/state/vapor/worktrees`. If Git can't create one, the log shows Git's message, and Vapor tries again every minute. In any other folder, one worker works at a time.
