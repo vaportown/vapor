@@ -1805,15 +1805,14 @@ async fn a_finished_turn_gets_a_chapter_with_a_summary() {
 set -eu
 case "$1" in
     forecast)
-        case "$7" in
-            claude-sonnet-5-6) priced=false ;;
-            claude-sonnet-5-5) priced=true ;;
-            *) exit 1 ;;
-        esac
-        printf '{"account":"login","has_reference_price":%s}\n' "$priced" ;;
+        test "$7" = claude-sonnet-5-5
+        echo '{"account":"login","has_reference_price":true}' ;;
     helper-receipt)
-        grep -Fq '"model":"claude-sonnet-5-5"' || exit 1
-        echo '{"microfuel":123456,"basis":"fixture"}' ;;
+        case "$(cat)" in
+            *'"model":"claude-sonnet-5-6"'*) echo '{"microfuel":null,"reason":"unpriced_call"}' ;;
+            *'"model":"claude-sonnet-5-5"'*) echo '{"microfuel":123456,"basis":"fixture"}' ;;
+            *) exit 1 ;;
+        esac ;;
     *) exit 1 ;;
 esac
 "#,
