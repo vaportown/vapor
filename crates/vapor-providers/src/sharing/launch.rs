@@ -38,7 +38,7 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
         return;
     };
     let login = Login::new(account.provider, Path::new(folder), Path::new(from));
-    if login.is_same() || !login.from.is_dir() || !login.shares() {
+    if login.is_same() || !login.from.is_dir() || !is_shared(login.folder) {
         return;
     }
     let _ = refresh(login.client, login.folder, login.from);
