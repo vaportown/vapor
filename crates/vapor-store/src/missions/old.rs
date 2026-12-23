@@ -726,7 +726,7 @@ fn in_forum(row: &SqlRow) -> Asked {
         id: row.get_string(0),
         question: row.get_string(1),
         disputed: answer.is_none() && row.get_i64(4) != 0,
-        answer: answer.map(|a| (Author::Person, EntryKind::Answer, format!("Answer: {a}"))),
+        answer: answer.map(|a| (Author::Person, EntryKind::Answer, format!("{ANSWER}{a}"))),
         at: row.get_u64(3),
     }
 }
@@ -819,7 +819,7 @@ fn move_forum_answers(conn: &SqliteConn, host: &str, now: Secs) -> Result<(), St
             let entry = NewEntry {
                 author: Author::Person,
                 kind: EntryKind::Answer,
-                text: format!("{}\n\nAnswer: {}", row.text(0), row.text(1)),
+                text: format!("{}\n\n{ANSWER}{}", row.text(0), row.text(1)),
                 session: None,
                 key: Some(id.to_owned()),
             };
