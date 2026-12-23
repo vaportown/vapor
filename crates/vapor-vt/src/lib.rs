@@ -20,6 +20,7 @@ mod rows;
 pub mod samples;
 pub mod screen;
 mod terminal_input;
+mod undrawn;
 
 pub use account_copy::{
     AccountCopyQuestion, AccountCopyStage, read_account_copy_question,
@@ -60,3 +61,4 @@ pub use osc7501::{
 pub use resume_question::{ResumeQuestion, read_resume_question};
 pub use screen::{UnreadControl, VtScreen};
 pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};
+pub use undrawn::Undrawn;

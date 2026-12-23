@@ -13,6 +13,7 @@ const CONVERSATION: &str = "01a29d9f-6a00-7222-8333-444455556666";
 fn full_and_free(client: ProviderKind, dir: &Path) -> [AccountRecord; 2] {
     [("full", "parked"), ("free", "active")].map(|(name, slot)| {
         let mut login = codex_account(name, name, &dir.join(name), false);
+        login.usage.as_mut().unwrap().weekly = Some(window(0, None));
         login.provider = client;
         if name == "full" {
             login.readiness = AccountReadiness::Limited {

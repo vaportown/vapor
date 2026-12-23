@@ -1,0 +1,55 @@
+[?2026h[23A[J[33m●[m [33;1mRan[m [37m(wc -w menu/part-1.txt menu/part-2.txt menu/part...)[m [37m(ctrl+o to expand)[m
+
+[33;1mCommand[m
+[90m────────────────────────────────────────────────────────────────────────────────[m
+
+[37;1mRequesting permission for:[m
+[37m   wc -w menu/part-1.txt menu/part-2.txt menu/part-3.txt menu/part-4.txt[m
+[37mmenu/part-5.txt menu/part-6.txt menu/part-7.txt menu/part-8.txt[m
+[37mmenu/part-9.txt menu/part-10.txt menu/part-11.txt menu/part-12.txt[m
+[37mmenu/part-13.txt menu/part-14.txt menu/part-15.txt menu/part-16.txt[m
+[37mmenu/part-17.txt menu/part-18.txt menu/part-19.txt menu/part-20.txt[m
+[37mmenu/part-21.txt menu/part-22.txt menu/part-23.txt menu/part-24.txt[m
+[37mmenu/part-25.txt menu/part-26.txt menu/part-27.txt menu/part-28.txt...[m
+
+[1mRun this command?[m
+[94m> 1. Yes, run command[59X[m
+  2. Yes, and always allow in this conversation for commands that start with 'wc
+-w menu/part-1.txt menu/part-2.txt menu/part-3.txt menu/part-4.txt menu/part-
+...'
+3. Yes, and always allow for commands that start with 'wc -w menu/part-1.txt
+menu/part-2.txt menu/part-3.txt menu/part-4.txt menu/part-...' (Persist to
+settings.json)
+  4. No, cancel
+
+  [94;1m↑/↓[90;22m Navigate · [94;1mtab[90;22m Amend · [94;1mctrl+g[90;22m edit/expand command[m
+[90mesc to cancel[m             [2mGemini 3.8 Flash · high · [33;22m⚑ 1 needs you[39;2m · alt+[ agents[m[?2026l[?2026h[24A[J[A[90mesc to cancel[m[173X[173C[2mGemini 3.8 Flash · high · [33;22m⚑ 1 needs you[39;2m · alt+[ agents[m[?2026l[2J[3J[H[?2026h]2;⚑ 1 needs you · Antigravity CLI[>4;2m[=5;1u[?u[J
+[6C[38;5;179m▄[38;5;208;48;5;208m▀[38;5;203;48;5;209m▀[49m▄[m        [94;1mAntigravity CLI 1.6.3[m
+[34D[38;5;149;48;5;113m▀[38;5;143;48;5;107m▀[38;5;173;48;5;173m▀[38;5;209;48;5;209m▀[38;5;203;48;5;167m▀▀[m       [90mrobin@example.test (Google AI Pro)[m
+[48D[38;5;107;48;5;113m▀[38;5;71;48;5;72m▀[38;5;72;48;5;68m▀[38;5;67;49m▀[38;5;103m▀[38;5;98;48;5;68m▀[38;5;97;48;5;62m▀[38;5;132;48;5;97m▀[m      [90mGemini 3.8 Flash (High)[m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[m    [38;5;68;48;5;69m▀▀[49m▄[m     [90m/projects/menu-menu-menu-menu-menu-menu-menu-menu-menu-menu-menu-menu-menu-menu-menu-[m
+  [38;5;75m▄[38;5;79;48;5;75m▀[38;5;75;49m▀[m      [38;5;69m▀[48;5;69m▀[49m▄[m
+
+[90m────────────────────────────────────────────────────────────[m
+[34;1m> Sort the menu.[m
+
+[33m●[m [33;1mRan[m [37m(wc -w menu/part-1.txt menu/part-2.txt menu/part-3.txt menu/part-4.txt menu/part-5.txt menu/part-6.txt menu/part-7.txt menu/part-8.txt menu/part-9.txt menu/part-10.txt menu/part-11.txt menu/part-12.txt menu/p...)[m [37m(ctrl+o to expand)[m
+
+[33;1mCommand[m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+
+[37;1mRequesting permission for:[m
+[37m   wc -w menu/part-1.txt menu/part-2.txt menu/part-3.txt menu/part-4.txt menu/part-5.txt menu/part-6.txt menu/part-7.txt menu/part-8.txt menu/part-9.txt menu/part-10.txt menu/part-11.txt menu/part-12.txt menu/part-13.txt[m
+[37mmenu/part-14.txt menu/part-15.txt menu/part-16.txt menu/part-17.txt menu/part-18.txt menu/part-19.txt menu/part-20.txt menu/part-21.txt menu/part-22.txt menu/part-23.txt menu/part-24.txt menu/part-25.txt menu/part-26.txt[m
+[37mmenu/part-27.txt menu/part-28.txt menu/part-29.txt menu/part-30.txt menu/part-31.txt menu/part-32.txt menu/part-33.txt menu/part-34.txt menu/part-35.txt menu/part-36.txt menu/part-37.txt menu/part-38.txt menu/part-39.txt[m
+[37mmenu/part-40.txt menu/part-41.txt menu/part-42.txt menu/part-43.txt menu/part-44.txt menu/part-45.txt menu/part-46.txt menu/part-47.txt menu/part-48.txt menu/part-49.txt menu/part-50.txt menu/part-51.txt menu/part-52.txt[m
+[37mmenu/part-53.txt menu/part-54.txt menu/part-55.txt menu/part-56.txt menu/part-57.txt menu/part-58.txt menu/part-59.txt > made-up.txt[m
+
+[1mRun this command?[m
+[94m> 1. Yes, run command[K[m
+  2. Yes, and always allow in this conversation for commands that start with 'wc -w menu/part-1.txt menu/part-2.txt menu/part-3.txt menu/part-4.txt menu/part-...'
+  3. Yes, and always allow for commands that start with 'wc -w menu/part-1.txt menu/part-2.txt menu/part-3.txt menu/part-4.txt menu/part-...' (Persist to settings.json)
+  4. No, cancel
+
+  [94;1m↑/↓[90;22m Navigate · [94;1mtab[90;22m Amend · [94;1mctrl+g[90;22m edit/expand command[m
+[90mesc to cancel[m[173X[173C[2mGemini 3.8 Flash · high · [33;22m⚑ 1 needs you[39;2m · alt+[ agents[m[?2026l
