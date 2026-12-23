@@ -94,3 +94,189 @@ fn a_session_opened_again_later_runs_what_it_ran_last() {
     }
     assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
+
+const CONVERSATION: &str = "01a29d9f-6a00-7222-8333-444455556666";
+
+/// The two logins of one client that a session opens on: the one it ran on is at its weekly
+/// limit, and the other has room.
+fn full_and_free(client: ProviderKind, dir: &Path) -> [AccountRecord; 2] {
+    [("full", true), ("free", false)].map(|(name, full)| {
+        let mut login = codex_account(name, name, &dir.join(name), false);
+        login.provider = client;
+        if full {
+            login.readiness = AccountReadiness::Limited {
+                resets_at_secs: Some(now_secs() + 86_400),
+                reason: "weekly".into(),
+            };
+        }
+        login
+    })
+}
+
+// [sessions.reopen] [limit.switch]
+/// A session comes back after a restart, or somebody opens it days later. By then its login has
+/// no room, and another login of its client has some. The session goes on there.
+#[test]
+fn a_session_opens_again_on_a_login_that_has_room() {
+    let dir = unique_temp_dir("reopened-on-a-full-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    let mut stuck = Vec::new();
+    for (client, by) in [
+        (ProviderKind::Codex, "Vapor"),
+        (ProviderKind::Codex, "Rex"),
+        (ProviderKind::Claude, "Rex"),
+    ] {
+        let store = LocalPoolStore::in_memory();
+        for login in full_and_free(client, &dir) {
+            store.upsert_account(login).unwrap();
+        }
+        let mut config = RunnerConfig::new(client, cwd.as_str());
+        config.allow_cross_provider = false;
+        let restored = (by == "Rex").then(|| {
+            serde_json::from_value(serde_json::json!({
+                "generation": "1", "host": config.host_id, "session": "before", "block": "b-2",
+                "server": null, "wrapper": 1, "wrapper_birth": "1", "child": 1,
+                "child_birth": "1", "saved": 1, "cwd": cwd, "cwd_key": "", "account": "full",
+                "provider": client, "profile_key": "", "conversation": CONVERSATION,
+                "relative_file": "", "working": true, "options": {
+                    "mode": null, "permissions": "off", "native_review": false,
+                    "launch_questions": false, "retries": true, "followup": true, "primer": true,
+                },
+            }))
+            .unwrap()
+        });
+        if restored.is_none() {
+            config.resume = Some(ResumeConversation {
+                id: CONVERSATION.into(),
+                account: AccountId("full".into()),
+            });
+        }
+        let request = AcquireLeaseRequest {
+            session_id: config.session_id.clone(),
+            host_id: config.host_id.clone(),
+            provider: client,
+            tier: config.tier,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: true,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let runner = PtySessionRunner::new(config, store)
+            .with_claude_auth_check(|_| Some(true))
+            .with_rex_recovery(true, restored.map(Box::new), None);
+        let lease = runner.acquire(request, None).unwrap();
+        let login = lease.map(|lease| lease.account_id.0);
+        if login.as_deref() != Some("free") {
+            stuck.push(format!("{client:?}, opened by {by}: {login:?}"));
+        }
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        stuck.is_empty(),
+        "these stay on the full login or don't open:\n{}",
+        stuck.join("\n")
+    );
+}
+
+/// A pool without room. After it said so, it has some again a few looks later.
+struct RoomLater {
+    store: LocalPoolStore,
+    free: AccountRecord,
+    looks: Mutex<Option<u32>>,
+}
+
+impl RoomLater {
+    fn look(&self) -> Result<(), String> {
+        let mut looks = self.looks.lock().unwrap();
+        if let Some(looks) = &mut *looks {
+            *looks += 1;
+            if *looks == 4 {
+                self.store.upsert_account(self.free.clone())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PoolTransport for RoomLater {
+    fn acquire_lease(
+        &self,
+        req: AcquireLeaseRequest,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        self.look()?;
+        let lease = self.store.acquire_lease(req)?;
+        if lease.is_none() {
+            self.looks.lock().unwrap().get_or_insert(0);
+        }
+        Ok(lease)
+    }
+    fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        self.store.renew_lease(token, ttl_secs)
+    }
+    fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+        self.store.release_lease(token)
+    }
+    fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        self.look()?;
+        self.store.list_accounts()
+    }
+}
+
+// [sessions.reopen] [limit.wait]
+/// Vapor opens a session again after a restart while every login is full. Nobody sits at its
+/// pane. It waits there until a login has room, and then its conversation opens.
+#[test]
+fn a_session_that_opens_again_without_room_waits_for_some() {
+    let dir = unique_temp_dir("reopened-without-room");
+    let cwd = dir.to_string_lossy().into_owned();
+    let [full, free] = full_and_free(ProviderKind::Claude, &dir);
+    let home = PathBuf::from(full.config_dir.as_deref().unwrap());
+    let record = vapor_providers::claude::conversation_path(&home, &cwd, CONVERSATION);
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    fs::write(&record, "{\"type\":\"user\"}\n").unwrap();
+    let store = LocalPoolStore::in_memory();
+    let mut later = free.clone();
+    later.readiness = full.readiness.clone();
+    for login in [full.clone(), later] {
+        store.upsert_account(login).unwrap();
+    }
+    let client = dir.join("client");
+    write_script(
+        &client,
+        "#!/bin/sh\nstty -echo\nprintf 'OPENED:%s\\r\\n' \"$*\"\nexit 0\n",
+    );
+    let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.as_str());
+    let soon = Duration::from_millis(20);
+    config.pace = Pace {
+        idle_recheck: soon,
+        rewalk_floor: soon,
+        rewalk_unknown: soon,
+        rewalk_ceiling: soon,
+        ..Pace::default().faster(100)
+    };
+    config.allow_cross_provider = false;
+    config.resume = Some(ResumeConversation {
+        id: CONVERSATION.into(),
+        account: full.id,
+    });
+    let pool = RoomLater {
+        store,
+        free,
+        looks: Mutex::default(),
+    };
+    let screen = BufWriter::default();
+    let ended = PtySessionRunner::new(config, pool)
+        .with_spawn_customizer(move |_, mut spec| {
+            spec.program = client.to_string_lossy().into_owned();
+            spec.env.clear();
+            spec
+        })
+        .run_with_writer(screen.clone(), None);
+    let screen = screen.text();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        screen.contains(&format!("--resume {CONVERSATION}")),
+        "{ended:?}\n{screen}"
+    );
+}

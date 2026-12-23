@@ -893,6 +893,67 @@ mod tests {
         assert_eq!(task.facets[RESUME_FACET], resume);
     }
 
+    // [limit.wait] A session at its limit has a turn to finish as soon as there is room. Rex or
+    // the whole Mac can restart while it waits.
+    #[tokio::test]
+    async fn a_session_that_waited_at_its_limit_goes_on_after_a_restart() {
+        // The wrapper saves that nothing works, because the client stands at its limit.
+        let wait = |state: &DaemonState| {
+            let mut run = lose(state);
+            run.working = false;
+            let files = Recovery::new(&state.effective_home_dir());
+            files.save(&run).unwrap();
+            let mut task = state.get_task("original").unwrap();
+            task.state = TaskState::Waiting;
+            task.attention = Some(vapor_proto::TaskAttention {
+                kind: vapor_proto::AttentionKind::Limit,
+                message: "No login has room.".into(),
+                since_secs: 5,
+            });
+            state.hold_tasks().upsert(task);
+            run
+        };
+
+        // Vapor opens the pane again.
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let shell = seen(&server("local", "first"), Some(true));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        wait(&state);
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        let resume = state.get_task("original").unwrap().facets[RESUME_FACET].clone();
+
+        // Rex brings the pane back by itself.
+        let mut wrapper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut pane = seen(&server("local", "second"), Some(false));
+        pane["pane"]["foreground"] = wrapper.id().into();
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let state = linked.clone().with_rex_client(Arc::new(Says(pane)));
+        let run = wait(&state);
+        let claim = Claim {
+            reference: reference(&run.session),
+            session: SessionId("after".into()),
+            block: run.block.clone(),
+            pid: wrapper.id(),
+            digest: run.digest(),
+        };
+        let restored = state.claim_rex_restore(claim).await;
+        wrapper.kill().unwrap();
+        wrapper.wait().unwrap();
+        assert_eq!(
+            (resume["prompt"] == CONTINUE_PROMPT, restored.unwrap()),
+            (true, true),
+            "goes on when Vapor opens it, and when Rex restores it"
+        );
+    }
+
     // [sessions.reopen] Recovery hands a refused session back to the person.
     #[tokio::test]
     async fn a_lost_session_that_rex_refuses_to_open_is_not_forgotten() {

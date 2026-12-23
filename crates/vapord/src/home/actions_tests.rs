@@ -1139,6 +1139,37 @@ async fn the_old_id_of_a_copy_leads_to_the_session_that_goes_on() {
     assert_ne!(other, "one");
 }
 
+/// A move to another client leaves the first conversation behind in the middle of its work. Its
+/// ID is the one that somebody has in their notes, days later.
+#[tokio::test]
+async fn the_first_id_of_a_session_that_went_to_another_client_leads_to_that_session() {
+    const NOW: &str = "01a29d9f-6a00-7222-8333-444455556666";
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let (_folder, _copy) = conversation(&state);
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let db = state.vapor_store().unwrap();
+    for (client, id) in [
+        (ProviderKind::Claude, CONVERSATION),
+        (ProviderKind::Codex, NOW),
+    ] {
+        let login = format!("{}:a", client.as_str());
+        let mut task = working(&state);
+        task.provider = client;
+        let native = json!({"provider": client, "id": id, "account_id": login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        task.account_id = Some(AccountId(login));
+        state.hold_tasks().upsert(task.clone());
+        db.upsert_task(&task).unwrap();
+        let sid = trail_session_id(client.as_str(), id).unwrap();
+        db.remember_chapter_source(&state.host_id().0, &task, "birth", &sid)
+            .unwrap();
+    }
+    assert_eq!(resume(&state, NOW).await, Ok(Some("one".into())));
+    assert_eq!(resume(&state, CONVERSATION).await, Ok(Some("one".into())));
+}
+
 #[tokio::test]
 async fn a_conversation_that_rex_refused_leaves_nothing_behind() {
     let fake = FakeRex::new();

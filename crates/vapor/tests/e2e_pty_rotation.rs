@@ -11517,6 +11517,222 @@ exit 8
         fs::read(dir.join("starts")).unwrap().len()
     }
 
+    /// At a used-up allowance Codex goes on with its reserve model by itself, and sends the
+    /// waiting request on it. Another login has room for the model that the person chose. The
+    /// session goes there, as at any other limit, and runs that model again.
+    fn real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room() {
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let dir = unique_temp_dir("codex-reserve-model");
+        let cwd = dir.to_string_lossy().into_owned();
+        let message = |role: &str, kind: &str, text: &str| {
+            serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"response_item",
+                "payload":{"type":"message","role":role,"content":[{"type":kind,"text":text}]}})
+        };
+        let turn = |id: &str, model: &str, effort: &str, request: &str, answer: &str| {
+            let event = |kind: &str| {
+                serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"event_msg",
+                    "payload":{"type":kind,"turn_id":id}})
+            };
+            vec![
+                event("task_started"),
+                serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"turn_context",
+                    "payload":{"turn_id":id,"cwd":cwd,"model":model,"effort":effort}}),
+                message("user", "input_text", request),
+                message("assistant", "output_text", answer),
+                event("task_complete"),
+            ]
+        };
+        let mut rows = vec![
+            serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":ID,"cwd":cwd,"source":"cli","model_provider":"openai"}}),
+        ];
+        rows.extend(turn(
+            "turn-1",
+            "gpt-6.3-astra",
+            "ultra",
+            "Move the export to the new interface.",
+            "Done.",
+        ));
+        rows.extend(turn(
+            "turn-2",
+            "gpt-reserve",
+            "medium",
+            "Now update its tests.",
+            "The tests are updated.",
+        ));
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(dir.join("rows"), rows).unwrap();
+        let shown = samples::CODEX_IDLE
+            .replace(
+                "• Done.",
+                "› Now update its tests.\r\n\r\n• Automatically switched to Luna Reserve medium due to usage limits.\r\n\r\n• The tests are updated.",
+            )
+            .replace("GPT-6.2-Astra high", "Luna Reserve medium");
+        assert!(shown.contains("switched to Luna") && shown.contains("Luna Reserve medium ·"));
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nday=\"$CODEX_HOME/sessions/2026/12/22\"\nmkdir -p \"$day\"\n\
+                 exec 3>>\"$day/rollout-2026-12-22T12-00-00-{ID}.jsonl\"\ncat rows >&3\n\
+                 stty raw -echo min 0 time 50\ncat '{}'\n\
+                 dd bs=1 count=1 of=typed-first 2>/dev/null\nexit 8\n",
+                frame_file(&dir, "reserve", &shown)
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nprintf '%s\\n' \"$@\" > options\n\
+                 stty raw -echo min 0 time 20\ncat '{}'\n\
+                 dd bs=65536 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "idle", samples::CODEX_IDLE)
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        // The first login is used first: its week ends sooner. Vapor's reading of it is an hour
+        // old and still shows room.
+        for (id, age_secs) in [("codex:a", 3_600), ("codex:b", 0)] {
+            let profile = dir.join(id.replace(':', "-"));
+            fs::create_dir_all(&profile).unwrap();
+            let mut account = make_claude_account(id, id, &profile);
+            account.provider = ProviderKind::Codex;
+            account.usage = Some(claude_reading(age_secs, 50, 50));
+            store.upsert_account(account).unwrap();
+        }
+        let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.extra_args = [
+            "--model",
+            "gpt-6.3-astra",
+            "-c",
+            r#"model_reasoning_effort="ultra""#,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "codex:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        assert_eq!(
+            outcome.active_account_id.0,
+            "codex:b",
+            "the session stayed on the weaker model:\n{}",
+            screen.as_string()
+        );
+        let options = fs::read_to_string(dir.join("options")).unwrap();
+        assert!(
+            missing_in_codex(&options, &["ultra"]).is_empty(),
+            "{options}"
+        );
+    }
+
+    /// A sign-in can run out in the middle of a turn, or end because the person signed in
+    /// somewhere else. Claude Code then ends the turn with a row of its own and stands at its
+    /// empty prompt. Another login has room: the session goes on there, or it asks for the
+    /// sign-in. It never stands there as if its work were done.
+    fn real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone() {
+        const LOST: &str = "Login expired · Please run /login";
+        let dir = unique_temp_dir("lost-sign-in");
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(cfg_a.join("projects").join(&slug)).unwrap();
+        fs::create_dir_all(cfg_a.join("sessions")).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let history: String = claude_turn("Move the export to the new interface.", 1)
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect();
+        fs::write(dir.join("history"), history).unwrap();
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let shown = samples::CLAUDE_IDLE.replace(
+            "⏺ Done.",
+            &format!("❯ Move the export to the new interface.\r\n  ⎿  {LOST}"),
+        );
+        assert!(shown.contains(LOST));
+        let shown = frame_file(&dir, "lost", &shown);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+[ "$1" = "--session-id" ] || exit 7
+id=$2
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+cat history > "$log"
+now=$({STAMP})
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"authentication_failed","apiErrorStatus":401,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"{LOST}"}}]}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+stty raw -echo min 0 time 60
+cat '{shown}'
+: > lost
+dd bs=1 count=1 of=typed-first 2>/dev/null
+exit 8
+"#
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{idle}'\n\
+                 IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        let mut a = make_claude_account("claude:a", "Account A", &cfg_a);
+        // The first login is used first: its week ends sooner.
+        a.usage = Some(claude_reading(0, 50, 50));
+        store.upsert_account(a.clone()).unwrap();
+        a.readiness = AccountReadiness::SignedOut;
+        store
+            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let pool = ChangingPool::new(store, dir.join("lost"), a);
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.id.0 == "claude:a" {
+                    &first
+                } else {
+                    &second
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        assert!(dir.join("lost").exists(), "{}", screen.as_string());
+        let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+        let goes_on = outcome.active_account_id.0 == "claude:b"
+            && received.contains("Resume only the interrupted request");
+        let asks = needs_you_kinds(&events.lock().unwrap()).contains(&AttentionKind::Auth);
+        assert!(
+            goes_on || asks,
+            "the turn ended unfinished, and nobody hears of it; login {}, typed there: {received:?}\n{}",
+            outcome.active_account_id.0,
+            screen.as_string()
+        );
+    }
+
     /// Every `real_pty_` test belongs here or in `LONG_RUN`. The runner checks both lists.
     /// Start the longest waits first so the shorter cases can fill slots as they open.
     /// When adding a case, compare `--report-time` across several runs to place it.
@@ -11549,6 +11765,8 @@ exit 8
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_idle_session_leaves_a_login_that_another_session_filled,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
+        real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
+        real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_moving_the_mouse_over_the_pane_during_a_move_changes_nothing,

@@ -2183,6 +2183,25 @@ mod tests {
         assert_eq!(above(&shown, RULED), Reading::UsageLimit);
     }
 
+    /// At a used-up allowance Codex 0.179 goes on with a weaker model by itself, after the
+    /// refusal or without one. The row in the history is worded as in its source, and the
+    /// picker is a snapshot of its own tests. The picker's first choice buys credits.
+    #[test]
+    fn the_clients_own_step_down_is_a_usage_limit() {
+        const PICKER: &str = "  You’re now using Luna, a faster model for simpler tasks.\n  Add credits or upgrade to continue using the most advanced models.\n\n\n› 1. Add credits\n  2. Upgrade\n  3. Continue with Luna Reserve\n\n  Press enter to confirm or esc to continue working";
+        let switched = "• Automatically switched to Luna Reserve medium due to usage limits.";
+        let editor = PLAIN.replace("GPT-6.2-Astra ultra", "Luna Reserve medium");
+        assert_ne!(editor, PLAIN);
+        for bottom in [PICKER, &editor] {
+            for history in [switched.to_string(), format!("{NOTICE}\n\n{switched}")] {
+                let shown = format!("{history}\n\n{bottom}");
+                assert_eq!(read(&lines(&shown)), Reading::UsageLimit, "{shown}");
+            }
+        }
+        let back = "• Automatically switched back to GPT-6.2-Astra ultra because ordinary usage is available again.";
+        assert_eq!(above(back, PLAIN), Reading::Idle);
+    }
+
     #[test]
     fn only_a_pinned_weekly_meter_can_sit_between_the_refusal_and_editor() {
         for editor in [RULED, PLAIN] {

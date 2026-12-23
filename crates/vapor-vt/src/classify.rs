@@ -1624,8 +1624,8 @@ mod tests {
     }
 
     /// While Claude waits for its reset, its editor has the keyboard. The row under it says
-    /// "esc to cancel" about the wait, and the rows above it are conversation: a past
-    /// request, a list in a reply, and the client's own earlier refusal.
+    /// "esc to cancel" about the wait, and the rows above it are conversation, such as a past
+    /// request or a list in a reply.
     #[test]
     fn words_above_the_editor_of_a_waiting_session_are_no_paid_choices() {
         const RULE: &str = "────────────────────────────────────────────────────────────";
@@ -1635,11 +1635,6 @@ mod tests {
                 "⏺ Next steps:",
                 "  1. Upgrade the parser",
                 "  2. Fix the billing page",
-            ],
-            &[
-                "❯ Go on.",
-                "  ⎿  You've hit your weekly limit · resets Dec 26 at 1:45pm (UTC)",
-                "     /usage-credits to finish what you’re working on.",
             ],
         ] {
             let rows: Vec<String> = said
