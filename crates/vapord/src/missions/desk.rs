@@ -19,11 +19,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::missions::{
     Do, Doing, Folder, How, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage,
-    Step, Turn, View, Worker, group,
+    Step, Turn, View, Worker, available_worker, group, weaker_notice, worker_start,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Choices, Effort, Family, Refusal, Role, Secs, Session};
+use vapor_proto::home::{Choices, Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, TaskRecord, TaskState};
@@ -212,6 +212,7 @@ impl Desk {
                     continue;
                 }
             };
+            self.tell_chat(&known, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
             let todo = known.view(clock).todo();
@@ -294,6 +295,31 @@ impl Desk {
             }
         }
         Err("The missions don't come to rest.".into())
+    }
+
+    /// The chat may have no wrapper yet. Keep the first notice until the
+    /// inbox accepts it, using one durable key even across a lost reply.
+    fn tell_chat(&self, known: &Known, clock: Clock) {
+        use vapor_store::landings::Queued;
+        let mission = &known.managed.mission;
+        let chat = &known.manager.chat;
+        if mission.status != Status::Active || chat.weaker_queued {
+            return;
+        }
+        let (Some(id), Some(text)) = (&mission.chat, &chat.weaker) else {
+            return;
+        };
+        let key = format!("mission/{}/weaker", mission.id);
+        match self.state.queue_session_message(id, &key, text) {
+            Ok(Queued::Queued | Queued::AlreadyQueued) => {
+                let step = known.view(clock).weaker_queued();
+                if let Err(why) = self.store(known, step, clock) {
+                    eprintln!("vapord: mission {}: {why}", mission.id);
+                }
+            }
+            Ok(Queued::NoSession) => {}
+            Err(why) => eprintln!("vapord: mission {}: {why}", mission.id),
+        }
     }
 
     /// Changes a mission by a rule. Says whether anything changed.
@@ -763,7 +789,9 @@ impl Desk {
         }
         let choices = models::choices(&self.state);
         let wish = self.wish(mission, &choices);
-        let start = worker_start(&wish, choices.quality, worker.model, worker.effort);
+        let wanted = worker_start(&wish, choices.quality, worker.model, worker.effort);
+        let rows = self.hands.worker_models();
+        let start = available_worker(&wish, choices.quality, &wanted, &rows, &mission.models);
         let title = title_from_intent(&worker.brief).unwrap_or_default();
         self.hands.begin(NewSession {
             key: worker.key.clone(),
@@ -929,6 +957,18 @@ impl Desk {
                         && let Some(task) = self.state.get_task(id)
                         && let Some(start) = Started::of(&task)
                     {
+                        if worker.weaker.is_none() {
+                            let choices = models::choices(&self.state);
+                            let wish = self.wish(view.mission, &choices);
+                            if let Some(why) =
+                                weaker_notice(&wish, choices.quality, &start, &view.mission.models)
+                            {
+                                let line = format!("{} {why}", worker.name);
+                                step.manager.chat.weaker.get_or_insert_with(|| line.clone());
+                                worker.weaker = Some(line);
+                            }
+                        }
+                        worker.model = start.family;
                         worker.effort = start.effort;
                     }
                     Some(step)
@@ -1048,33 +1088,6 @@ impl Desk {
         let row = db.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
         crate::landing::merged_head(&row, session, &landing).map(git::Merge::GitHub)
     }
-}
-
-/// Record what the worker should ask for before a particular login's limits
-/// are applied. A move can then recover the full level on another login.
-fn worker_start(
-    wish: &Started,
-    quality: Quality,
-    family: Family,
-    named: Option<Effort>,
-) -> Started {
-    let client = family.client();
-    let level = named.filter(|e| e.is_step());
-    let target = vapor_core::strength::counterpart(wish, client, quality, |model| {
-        (model == family && client != vapor_proto::home::Client::OpenCode)
-            .then(|| Effort::ALL.to_vec())
-    });
-    let Some(target) = target else {
-        // OpenCode has no automatic counterpart.
-        return Started::new(family, level);
-    };
-    let highest = vapor_core::strength::usual(client, Quality::Best);
-    let mut start = Started::new(
-        family,
-        target.runs.effort.max(level.map(|e| e.min(highest))),
-    );
-    start.ultra = target.runs.ultra;
-    start
 }
 
 /// Only the level travels to the manager. It never asks for helpers or an open turn.
