@@ -201,6 +201,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     ];
     let real = [
         (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
         (54, 44, false),
         (54, 45, true),
         (99, 82, false),

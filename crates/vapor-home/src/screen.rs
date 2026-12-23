@@ -58,6 +58,9 @@ const LOOK: u64 = 100;
 const FOOT: [u16; 2] = [12, 6];
 /// From this height on, headings take three rows.
 const TALL: u16 = 38;
+/// Rows of the sessions that the empty rows of a small pane make way for: four of them, and
+/// the count of the others.
+const SOME: usize = 5;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
 const END_PASTE: &str = "end-paste";
@@ -941,15 +944,22 @@ impl Screen {
         };
         let room = |rows: usize| u16::try_from(rows).ok();
         let (first, above) = rows(self, Which::Queue);
+        let short = REST.map(|which| rows(self, which));
+        let least: usize = short.iter().map(|(rows, _)| rows).sum();
         let kept = match large {
             true => (all / 5).max(7).max(first),
             false => first + more,
         };
-        let short = REST.map(|which| rows(self, which));
-        let least: usize = short.iter().map(|(rows, _)| rows).sum();
-        let Some(mut spare) = all.checked_sub(kept + least) else {
+        // A few sessions matter more than the empty rows between the parts of a small pane.
+        let parts = short.iter().filter(|(rows, _)| *rows > 0).count();
+        let gaps = match large || !tall || self.columns.main.cols <= 50 {
+            true => 0,
+            false => parts,
+        };
+        let Some(free) = (all + gaps).checked_sub(kept + least) else {
             return;
         };
+        let mut spare = free.saturating_sub(gaps).max(free.min(SOME));
         for (which, (short, above)) in REST.into_iter().zip(short) {
             if short > 0 {
                 let had = short + spare;
