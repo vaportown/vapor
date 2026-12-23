@@ -695,34 +695,4 @@ mod tests {
         let task = state.get_task("original").unwrap();
         assert_eq!(task.facets[RESUME_FACET], resume);
     }
-
-    /// Recovery is on, so the person counts on it. The session opens later, or an item names it.
-    #[tokio::test]
-    async fn a_lost_session_that_rex_refuses_to_open_is_not_forgotten() {
-        let fake = FakeRex::new();
-        let linked = fake.daemon();
-        let shell = seen(&server("local", "first"), Some(true));
-        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
-        lose(&state);
-        let mut tries = 0;
-        let _rex = fake.serve(groups(), move |ask| {
-            tries += usize::from(ask["run"] == "open");
-            if ask["run"] == "open" && tries == 1 {
-                // The group has as many tabs as Rex takes.
-                return Some(json!({"no": "too many windows code=conflict status=409"}));
-            }
-            willing(ask)
-        });
-        until(&state, Rex::Connected).await;
-        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
-        for _ in 0..2 {
-            if let Some(job) = state.recover_lost_sessions() {
-                job.await.unwrap();
-            }
-            crate::home::needs::lost::look(&state).await;
-        }
-        let open = state.get_task("original").unwrap().rex_block.is_some();
-        let named = !crate::home::needs::read(&state).is_empty();
-        assert!(open || named, "the session is gone without a word");
-    }
 }

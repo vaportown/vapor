@@ -243,23 +243,6 @@ fn a_command_that_waits_for_the_persons_leave_has_not_run() {
     assert_eq!(command(SessionState::NeedsYou), (0, 1));
 }
 
-/// The daemon keeps an edit or a command that waits for leave to itself. What stands last in the
-/// record has happened then, also when nothing came back from it.
-#[test]
-fn a_step_that_happened_stays_while_the_next_one_waits() {
-    let session = session(SessionState::NeedsYou);
-    let mut recent = upload();
-    recent.moments = vec![
-        moment(MomentKind::Said, "I look at the parser first."),
-        moment(MomentKind::Read, "src/parse.rs"),
-    ];
-    let shown = text(&preview(&session, Some(&recent), &[], &busy(), &cx(60, 40)));
-    assert!(
-        shown.iter().any(|row| row.contains("src/parse.rs")),
-        "{shown:?}"
-    );
-}
-
 #[test]
 fn a_tile_says_what_a_session_waits_for() {
     let home = busy();

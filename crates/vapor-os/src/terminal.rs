@@ -645,7 +645,7 @@ mod tests {
             .custom_flags(libc::O_NOCTTY)
             .open(&name)
             .unwrap();
-        std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o000)).unwrap();
         let terminal = Terminal::on(tty).unwrap();
         terminal.write(b"Vapor").unwrap();
     }
