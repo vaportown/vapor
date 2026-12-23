@@ -667,7 +667,8 @@ async fn a_session_reads_no_password_that_a_worker_saw() {
     assert_eq!(seen, only);
 }
 
-/// The store writes a question and its answer into the log as one entry, in the person's name.
+/// The store writes a question and its answer into the log as one entry, in the person's name. The
+/// worker wrote the options too, and it gets the answer itself.
 #[tokio::test]
 async fn a_session_reads_no_password_that_a_worker_asked_about() {
     use vapor_proto::home::{Given, HomeRequest};
@@ -675,24 +676,39 @@ async fn a_session_reads_no_password_that_a_worker_asked_about() {
     let id = new_mission(&state, "k").await;
     let (_, worker) = session(&state, "s1", Some((&id, Role::Worker))).await;
     let (_, stranger) = session(&state, "s2", None).await;
-    let question = json!({"request_id": "a", "title": "The log shows TOKEN=hunter2. Use it?"});
-    let request = axum::http::Request::post("/v2/notifications")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {worker}"))
-        .body(Body::from(question.to_string()))
-        .unwrap();
-    let app = crate::http::router(state.clone());
-    assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
-    let needs = crate::home::needs::read(&state);
-    let asks = |need: &vapor_proto::home::Need| need.text.contains("hunter2");
-    let need = needs.into_iter().find(asks).unwrap();
-    let answer = HomeRequest::Answer {
-        need: need.id,
-        seen: need.seen,
-        given: Given::Text("No. Use TOKEN=theirs.".into()),
-    };
-    let reply = crate::home::carry_out(&state, answer).await;
-    assert_eq!(reply, HomeReply::Done);
+    // The screen puts what the person ticked before their own words.
+    let typed = Given::Text("TOKEN=hunter2\nNot TOKEN=hunter2.".into());
+    let answers = [
+        ("choice", "choose", Given::One("0".into())),
+        ("multi", "choose_many", Given::Several(vec!["0".into()])),
+        ("multi", "choose_many", typed),
+    ];
+    for (n, (kind, choose, given)) in answers.into_iter().enumerate() {
+        let title = format!("Log {n} shows TOKEN=hunter2. Use it?");
+        // What `vapor ask --choice` sends.
+        let question = json!({"request_id": format!("a{n}"), "title": title, "request": {
+            "answer": {"kind": kind, "options": ["TOKEN=hunter2", "A new one"]},
+            "answer_path": "mailbox",
+            "actions": ([choose, "reply", "dismiss", "open"].map(|id| json!({"id": id, "label": id}))),
+        }});
+        let request = axum::http::Request::post("/v2/notifications")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {worker}"))
+            .body(Body::from(question.to_string()))
+            .unwrap();
+        let app = crate::http::router(state.clone());
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+        let needs = crate::home::needs::read(&state);
+        let need = needs.into_iter().find(|need| need.text.contains(&title));
+        let need = need.unwrap();
+        let answer = HomeRequest::Answer {
+            need: need.id,
+            seen: need.seen,
+            given,
+        };
+        let reply = crate::home::carry_out(&state, answer).await;
+        assert_eq!(reply, HomeReply::Done);
+    }
 
     let show = Request::Show {
         mission: Some(id.clone()),
@@ -701,11 +717,11 @@ async fn a_session_reads_no_password_that_a_worker_asked_about() {
     let shown = serde_json::to_string(&ask(&state, &stranger, &show).await).unwrap();
     let db = state.vapor_store().unwrap();
     let chat = chat_prompt(&db.mission_record(&id).unwrap().unwrap(), &log(&state, &id));
-    let seen = [("another session", shown), ("the chat", chat)].map(|(who, text)| {
-        assert!(text.contains("TOKEN=theirs"), "{text}");
-        (who, text.contains("hunter2"))
+    let read = [("another session", shown), ("the chat", chat)].map(|(who, text)| {
+        assert_eq!(text.matches("Use it?").count(), 3, "{who}: {text}");
+        (who, text.matches("hunter2").count())
     });
-    assert_eq!(seen, [("another session", false), ("the chat", false)]);
+    assert_eq!(read, [("another session", 0), ("the chat", 0)]);
 }
 
 #[test]
