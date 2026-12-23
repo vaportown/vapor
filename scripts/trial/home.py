@@ -146,7 +146,7 @@ class Home:
 
     def login(self, client, email="ana@example.com", folder=None, **more):
         """Signs somebody in to a client, which is installed if it wasn't. `five` and `week` are what they used in percent,
-        and `five_resets` and `week_resets` the hours until the resets."""
+        `five_resets` and `week_resets` the hours until the resets, and `models` which release a name of Claude's stands for."""
         if not (self.bin / client).exists():
             self.install(client)
         folder = self.root / (folder or FOLDERS[client])

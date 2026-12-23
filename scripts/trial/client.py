@@ -72,7 +72,7 @@ def out(o):
 
 
 MODELS = {
-    "claude": [("default", "claude-opus-5-6"), ("fable", "claude-fable-5-3"), ("opus", "claude-opus-5-6[1m]"), ("sonnet", "claude-sonnet-5-2")],
+    "claude": {"default": "claude-opus-5-6", "fable": "claude-fable-5-2", "opus": "claude-opus-5-6[1m]", "sonnet": "claude-sonnet-5-6", **LOGIN.get("models", {})},
     "codex": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-terra"],
     "agy": ["gemini-4-carbon", "gemini-4-neon", "gemini-helium"],
 }
@@ -133,7 +133,7 @@ def claude_quiet():
             if q.get("type") == "control_request":
                 out({"type": "control_response", "response": {"subtype": "success", "request_id": q["request_id"], "response": {
                     "models": [{"value": v, "resolvedModel": m, "displayName": v.title(), "supportedEffortLevels": LEVELS["claude"]}
-                               for v, m in MODELS["claude"]]}}})
+                               for v, m in MODELS["claude"].items()]}}})
                 return 0
         return 0
     if opt("--input-format") == "stream-json":
@@ -398,7 +398,7 @@ class Client:
             row = {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id,
                    "version": "2.1.206", "gitBranch": "", "type": who, "uuid": str(uuid.uuid4()), "timestamp": stamp()}
             row["message"] = {"role": "user", "content": text} if who == "user" else {
-                "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": dict(MODELS["claude"]).get(self.model, self.model).replace("[1m]", ""),
+                "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
                 "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
             rows = [row]
@@ -495,7 +495,7 @@ class Client:
             }[what]()
             first = str(uuid.uuid4())
             rows = [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": dict(MODELS["claude"]).get(self.model, self.model).replace("[1m]", ""),
+                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
                         "content": [{"type": "tool_use", "id": call, "name": name, "input": given}], "stop_reason": "tool_use",
                         "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}},
                     {**both, "parentUuid": first, "type": "user", "uuid": str(uuid.uuid4()), "timestamp": stamp(), "toolUseResult": full,
@@ -532,7 +532,7 @@ class Client:
         self.called = {**both, "parentUuid": first}
         given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
         self.keep(self.record(), [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": dict(MODELS["claude"]).get(self.model, self.model).replace("[1m]", ""),
+            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
             "content": [{"type": "tool_use", "id": self.call, "name": "Bash", "input": given}], "stop_reason": "tool_use",
             "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}}])
 

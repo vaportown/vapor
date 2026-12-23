@@ -50,7 +50,8 @@ def in_the_list(home):
 @journey("sessions.chapters", limit=200)
 def chapters(home):
     """With summaries on, the client writes a title and a chapter for the work, and the screen shows them."""
-    home.login("claude")
+    # Sonnet 5.6 is what the name stands for, and Trail has no price for it yet, so this client is an older one.
+    home.login("claude", models={"sonnet": "claude-sonnet-5-5"})
     home.begin()
     home.act(do="summaries", on=True)
     time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
@@ -59,14 +60,15 @@ def chapters(home):
     me.size(156, 60)
     home.start_session("Fix the upload", "opus")
     me.sees("1 done")
+    trail = str(next(home.bin.glob("vapor-trail*")))
+    key = hashlib.sha256(b"anthropic:" + json.dumps(["org-ana@example.com", "ana@example.com"], separators=(",", ":")).encode()).hexdigest()
+    price = {v: home.run(trail, "forecast", "--account", key, "--fuel", "1", "--model", f"claude-sonnet-{v}").stdout for v in ("5-5", "5-6")}
+    home.check(json.loads(price["5-6"])["has_reference_price"], "Trail has no price for Sonnet 5.6, and without one Vapor writes no summary", finding=77)
     if not comes(lambda: home.calls("summary"), 90):
         # The daemon keeps its reason in its own store. Trail says what it knows of the login and the model's price.
         with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as store:
             rows = {t: store.execute(f"SELECT * FROM {t}").fetchall() for t in ("automatic_summaries", "automatic_summary_options", "automatic_summary_queue")}
-        trail = str(next(home.bin.glob("vapor-trail*")))
-        key = hashlib.sha256(b"anthropic:" + json.dumps(["org-ana@example.com", "ana@example.com"], separators=(",", ":")).encode()).hexdigest()
-        told = [home.run(trail, *args) for args in (["list"], ["forecast", "--account", key, "--fuel", "1", "--model", "claude-sonnet-5-2"])]
-        home.picture("why-not", json.dumps(rows) + "".join(f"\n\n{t.args}\n{t.stdout}{t.stderr}" for t in told))
+        home.picture("why-not", f"{json.dumps(rows)}\n\n{price['5-5']}\n{home.run(trail, 'list').stdout}")
         raise Miss(f"nobody asks for a summary: {rows['automatic_summary_options']}")
     home.say("summary", home.calls("summary")[-1]["answer"])
     me.sees("Work on", within=40)
