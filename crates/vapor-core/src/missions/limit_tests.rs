@@ -483,7 +483,6 @@ impl Bed {
 fn a_mission_that_nobody_can_count_says_so_once_and_the_person_lets_it_go_on() {
     let mut bed = Bed::limited();
     bed.act(Author::Chat, start("Do more.")).unwrap();
-    bed.act(Author::Chat, tell("w2", "Go on.")).unwrap();
     let mut bed = bed.uncounted();
     let [question] = &bed.asks[..] else {
         panic!("{:?}", bed.asks);
@@ -495,6 +494,7 @@ fn a_mission_that_nobody_can_count_says_so_once_and_the_person_lets_it_go_on() {
          gets more work until Vapor can count again. Go on without the count, wait, or pause?"
     );
     assert_eq!(question.choices, [GO_ON, "Wait", "Pause the mission"]);
+    bed.act(Author::Chat, tell("w2", "Go on.")).unwrap();
     bed.wait(HOUR);
     assert_eq!((bed.asks.len(), bed.starts("w3")), (1, false));
     assert!(!bed.types_into(W2));

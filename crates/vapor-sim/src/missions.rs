@@ -10,8 +10,8 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vapor_core::missions::{
-    self, Do, Doing, FUEL, Folder, How, Login, Manager, Outcome, Pane, Room, Seen, SeenSession,
-    Stage, Step, Tell, View, Worker, group,
+    self, Count, Do, Doing, FUEL, Folder, How, Login, Manager, Outcome, Pane, Room, Seen,
+    SeenSession, Stage, Step, Tell, View, Worker, group,
 };
 use vapor_proto::AccountId;
 use vapor_proto::home::{Client, Family, Secs};
@@ -88,6 +88,8 @@ struct Week {
     /// Rex and the daemon are away until then.
     rex: Secs,
     daemon: Secs,
+    /// From when to when nobody can count what the missions used.
+    blind: (Secs, Secs),
     /// When something goes wrong again.
     trouble: Secs,
     faults: bool,
@@ -232,6 +234,7 @@ impl Week {
             logins: logins.map(|l| (login(l), Level::Free)).collect(),
             rex: T0,
             daemon: T0,
+            blind: (T0, T0),
             trouble: T0 + HOUR,
             faults: true,
             gate,
@@ -573,6 +576,12 @@ impl Week {
     fn stops(&mut self) {
         self.happened("daemon stops");
         self.daemon = self.now + self.within(1, 600);
+        if self.faults {
+            // The next one has to count first, and now and then it can't for hours.
+            let hours = self.daemon.is_multiple_of(4);
+            let counted = self.daemon + if hours { 20 * HOUR } else { MINUTE };
+            self.blind = (self.daemon, counted);
+        }
         for mission in &mut self.missions {
             if mission.run.take().is_some() {
                 self.kinds.insert("daemon stops in a turn");
@@ -596,10 +605,19 @@ impl Week {
             mission.run = mission.run.map(|(id, ends)| (id, ends + long));
         }
         (self.rex, self.daemon) = (self.rex + long, self.daemon + long);
+        self.blind = (self.blind.0 + long, self.blind.1 + long);
+    }
+
+    /// Whether nobody can count now, and whether that has lasted for minutes.
+    fn blind(&self) -> (bool, bool) {
+        let (from, until) = self.blind;
+        let blind = (from..until).contains(&self.now);
+        (blind, blind && self.now >= from + 2 * MINUTE)
     }
 
     /// The chat asks for something. The daemon answers without a look at the sessions.
     fn asks(&mut self, i: usize, act: &Act) {
+        let (blind, count_fails) = self.blind();
         let seen = Seen {
             sessions: BTreeMap::new(),
             turn: None,
@@ -607,8 +625,8 @@ impl Week {
             rex: false,
             folder: Folder::Own,
             usual: Family::Opus,
-            week: Some(self.missions[i].week(self.now)),
-            count_fails: false,
+            week: (!blind).then(|| self.missions[i].week(self.now)),
+            count_fails,
         };
         let step = self.missions[i].view(&seen, self.now);
         if let Ok((step, _)) = step.act(&Author::Chat, act) {
@@ -657,6 +675,7 @@ impl Week {
                 }
             }
         }
+        let (blind, count_fails) = self.blind();
         Seen {
             sessions: seen,
             turn: mission.run.map(|(id, _)| id),
@@ -670,8 +689,8 @@ impl Week {
                 }
             },
             usual: Family::Opus,
-            week: Some(mission.week(self.now)),
-            count_fails: false,
+            week: (!blind).then(|| mission.week(self.now)),
+            count_fails,
         }
     }
 
@@ -732,8 +751,14 @@ impl Week {
                     if tried.contains(&what) {
                         continue;
                     }
-                    if self.missions[i].at_limit(self.now) && self.is_work(&what) {
-                        return Err(format!("m-{i} is at its limit, and wants {what:?}"));
+                    let mission = &self.missions[i];
+                    let waived = mission.manager.limit.count == Count::Waived;
+                    let held = match self.blind().0 {
+                        true => mission.record.limit.is_some() && !waived,
+                        false => mission.at_limit(self.now),
+                    };
+                    if held && self.is_work(&what) {
+                        return Err(format!("m-{i} may be at its limit, and wants {what:?}"));
                     }
                     tried.push(what.clone());
                     rests = false;
@@ -831,6 +856,11 @@ impl Week {
             }
             _ => false,
         };
+        match (mission.manager.limit.count, manager.limit.count) {
+            (Count::Works, Count::Fails) => self.kinds.insert("nobody can count"),
+            (Count::Fails, Count::Waived) => self.kinds.insert("goes on without a count"),
+            _ => false,
+        };
         mission.manager = manager;
         for line in step.lines {
             if line.key.is_some() && mission.log.iter().any(|e| e.key == line.key) {
@@ -852,10 +882,10 @@ impl Week {
             mission.questions.remove(&key);
         }
         for question in step.asks {
-            let limit = question.key == "fuel-limit";
+            let vapors = question.key.starts_with("fuel-");
             let open = mission.questions.insert(question.key, question.choices);
-            if limit && open.is_some() {
-                return Err("it asked about its limit twice".into());
+            if vapors && open.is_some() {
+                return Err("it asked about its limit or its count twice".into());
             }
         }
         let turn = mission.manager.turn.as_ref();
@@ -1102,6 +1132,7 @@ impl Week {
     fn check(&mut self, since: Secs) -> Result<(), String> {
         let now = self.now;
         let free = self.logins.iter().any(|(_, level)| *level == Level::Free);
+        let (blind, fails) = self.blind();
         let works = |id: &&String| {
             let doing = self.sessions.get(*id).filter(|s| s.alive).map(|s| &s.doing);
             matches!(
@@ -1134,8 +1165,19 @@ impl Week {
             }
             let full = m.manager.limit.full;
             let past = full.is_some_and(|full| full.until <= now);
-            if active && (past || full.is_some() != m.at_limit(now)) {
+            let wrong = match blind {
+                true => fails && past,
+                false => past || full.is_some() != m.at_limit(now),
+            };
+            if active && wrong {
                 return Err(format!("{id} is wrong about its limit: {full:?}"));
+            }
+            // One that is done has nothing to ask for.
+            let count = m.manager.limit.count;
+            let limited = blind && m.record.limit.is_some();
+            let silent = fails && full.is_none() && !m.record.done && count == Count::Works;
+            if active && (limited && silent || !limited && count != Count::Works) {
+                return Err(format!("{id} is wrong about its count: {count:?}"));
             }
             let next = m.record.check_at.is_some_and(|at| at > now);
             if active && !next && turn.is_none() {
@@ -1144,8 +1186,8 @@ impl Week {
             let unread = &m.log[m.record.read_to as usize..];
             let sessions = &self.sessions;
             let news = |e: &Entry| match e.kind {
-                // The rules carry out what the person answers about the limit.
-                EntryKind::Answer => !e.text.starts_with("fuel-limit?"),
+                // The rules carry out what the person answers about the limit and the count.
+                EntryKind::Answer => !e.text.starts_with("fuel-"),
                 EntryKind::Problem => true,
                 EntryKind::Result => {
                     let its = e.session.as_ref().and_then(|id| sessions.get(id));
@@ -1253,6 +1295,7 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     week.run(7).map_err(|why| say(&week, why))?;
     week.faults = false;
     (week.rex, week.daemon) = (week.now, week.now);
+    week.blind = (week.now, week.now);
     week.logins.iter_mut().for_each(|(_, l)| *l = Level::Free);
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
@@ -1599,10 +1642,12 @@ fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
         "daemon stops in a turn",
         "exit",
         "failing Git",
+        "goes on without a count",
         "late pane",
         "limit in a turn",
         "limit raised",
         "limit reached",
+        "nobody can count",
         "pane given up",
         "pause or reopening",
         "Rex goes away",
