@@ -2,9 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
-import json
-import sqlite3
-import time
+import hashlib, json, sqlite3, time
 
 from home import Miss, comes
 from journeys import journey
@@ -66,7 +64,8 @@ def chapters(home):
         with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as store:
             rows = {t: store.execute(f"SELECT * FROM {t}").fetchall() for t in ("automatic_summaries", "automatic_summary_options", "automatic_summary_queue")}
         trail = str(next(home.bin.glob("vapor-trail*")))
-        told = [home.run(trail, *args) for args in (["list"], ["forecast", "--fuel", "1", "--model", "claude-sonnet-5-2"])]
+        key = hashlib.sha256(b"anthropic:" + json.dumps(["org-ana@example.com", "ana@example.com"], separators=(",", ":")).encode()).hexdigest()
+        told = [home.run(trail, *args) for args in (["list"], ["forecast", "--account", key, "--fuel", "1", "--model", "claude-sonnet-5-2"])]
         home.picture("why-not", json.dumps(rows) + "".join(f"\n\n{t.args}\n{t.stdout}{t.stderr}" for t in told))
         raise Miss(f"nobody asks for a summary: {rows['automatic_summary_options']}")
     home.say("summary", home.calls("summary")[-1]["answer"])

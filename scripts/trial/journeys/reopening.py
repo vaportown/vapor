@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Closed sessions, and sessions that ended with Rex, come back with their conversations."""
-import time
+import re, time
 
 from home import choice, comes, until
 from journeys import journey

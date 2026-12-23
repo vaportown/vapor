@@ -48,6 +48,6 @@ def from_brief_to_archive(home):
     me.sees("1 mission archived")
     me.picture("archived")
     me.key("esc")
-    me.misses("Keep the suite green")
+    me.misses("Keep the suite green", cols=52)
     home.check(not comes(lambda: len(home.calls("manager turn")) > turns, 5), "a manager works for an archived mission")
     home.check(len([r for r in home.calls("prompt") if "Fix the screen test" in r["prompt"]]) == 1, "the worker's brief was sent more than once")

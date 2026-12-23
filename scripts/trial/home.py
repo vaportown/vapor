@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import http.client, json, math, os, platform, re, shutil, signal, socket, subprocess, sys, time, uuid
+import http.client, json, math, os, platform, re, shutil, signal, socket, sqlite3, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -128,6 +128,9 @@ class Home:
                         text = self.app.text({"session_id": group, "block_id": block})
                         (self.out / f"last-pane-{re.sub(r'[^A-Za-z0-9]+', '-', label or tab)[:40]}-{block[-4:]}.txt").write_text(text)
             (self.out / "last-sessions.txt").write_text(self.run("vapor", "sessions").stdout)
+            with sqlite3.connect(self.root / ".local/share/vapor/vapor.db") as store:
+                rows = store.execute("SELECT record_json, facets_json FROM core_tasks").fetchall()
+            (self.out / "last-records.txt").write_text("\n\n".join(f"{record}\n{facets}" for record, facets in rows))
             files = (str(f.relative_to(self.root)) for f in self.root.rglob("*") if f.is_file() and "/work/" not in str(f))
             (self.out / "last-files.txt").write_text("\n".join(sorted(files)))
         except Exception as e:
@@ -348,9 +351,9 @@ class Screen:
         self.tab = home.app.open(name, [sys.executable, str(HERE / "tap.py"), str(self.tape.path), *command], home.root / folder)
         self.last = time.monotonic_ns()
 
-    def text(self):
-        """Everything on the screen in one line, with one space between words."""
-        return " ".join(self.tape.read().text().split())
+    def text(self, cols=None):
+        """Everything on the screen, or in its first `cols` columns, in one line, with one space between words."""
+        return " ".join(" ".join(row[:cols] for row in self.rows()).split())
 
     def rows(self):
         return self.tape.read().text().splitlines()
@@ -362,10 +365,10 @@ class Screen:
         self.home.say("sees", *words)
         return (self.tape.changed - self.last) / 1e6
 
-    def misses(self, *words, within=20):
-        """Waits until none of these words is on the screen."""
-        until(lambda: not any(w in self.text() for w in words),
-              lambda: "still " + " and ".join(f"“{w}”" for w in words if w in self.text()) + f" on the {self.name}", within)
+    def misses(self, *words, within=20, cols=None):
+        """Waits until none of these words is on the screen, or in its first `cols` columns."""
+        until(lambda: not any(w in self.text(cols) for w in words),
+              lambda: "still " + " and ".join(f"“{w}”" for w in words if w in self.text(cols)) + f" on the {self.name}", within)
 
     def act(self, what):
         """Before each step of a person: this tab is in front, and nothing has moved for a moment, because Vapor ignores

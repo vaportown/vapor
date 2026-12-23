@@ -138,7 +138,7 @@ def no_login(home):
     row = text.split("Sessions Fix the upload", 1)[-1][:160]
     home.check(first_reset in row, f"the session doesn't name the first reset, {first_reset}: {row}", finding=62)
     me.tap("Fix the upload")
-    shown = home.front("again", picture="pane")
+    shown = home.front("automatically at", picture="pane")
     home.check("mission reserve" not in shown, "the pane offers the reserve for missions, and there is none", finding=67)
     home.check("harness" not in shown, "the pane says “harness” where the screen says “login”", finding=67)
 
