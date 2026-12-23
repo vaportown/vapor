@@ -369,7 +369,7 @@ impl Kind {
             Self::Reply
         } else if turn.text.starts_with(STOPPED) {
             Self::Stop
-        } else if is_recap_prompt(&turn.text) && !vapor_proto::off("recap") {
+        } else if is_recap_prompt(&turn.text) {
             Self::Recap
         } else if is_notice(&turn.text) {
             Self::News
@@ -398,10 +398,7 @@ impl HandoffHistory {
         // Vapor's word to go on belongs to the request before it, and takes up
         // again what a client noted as stopped when it was closed.
         let go_on = crate::interrupted::CONTINUE_PROMPT;
-        if turn.role == "user"
-            && turn.text.trim_start().starts_with(go_on)
-            && !vapor_proto::off("go-on")
-        {
+        if turn.role == "user" && turn.text.trim_start().starts_with(go_on) {
             self.turns.pop_if(|(_, last)| *last == Kind::Stop);
             // What came in meanwhile can stand after it. That is part of the work too.
             if turn.text.trim() == go_on {
@@ -430,7 +427,6 @@ impl HandoffHistory {
         // even when the form cannot fit.
         let asked = self.asked();
         let first = self.open().first().copied().or(asked);
-        let first = first.filter(|_| !vapor_proto::off("first-last"));
         let keep = [first, asked, self.newest(&[Kind::Answer])];
         let last = self.turns.len() - 1;
         let oldest = (0..=last)
@@ -503,9 +499,6 @@ impl HandoffHistory {
     /// The agent ran a tool. When nothing was left open before the news it was
     /// told, that news has become its task. Returns whether this tool made it one.
     pub fn ran_tool(&mut self) -> bool {
-        if vapor_proto::off("ran-tool") {
-            return false;
-        }
         let ended = self.ended();
         match self.newest(&[Kind::News]) {
             Some(i) if self.asked() <= ended && Some(i) > ended => {
@@ -555,7 +548,6 @@ impl HandoffHistory {
     /// request that was answered last.
     pub fn last_request(&self) -> Option<String> {
         self.join(&self.open())
-            .filter(|_| !vapor_proto::off("everything-asked"))
             .or_else(|| self.join(&[self.asked()?]))
     }
 
@@ -601,9 +593,7 @@ impl HandoffHistory {
             }
             return None;
         };
-        let later: Vec<_> = (open.into_iter())
-            .filter(|i| *i > at && !vapor_proto::off("later"))
-            .collect();
+        let later: Vec<_> = open.into_iter().filter(|i| *i > at).collect();
         *request = if self.turns[at].1 == Kind::Recap && !recap {
             // The recap is overtaken. Only what was asked after it is left to do.
             self.join(&later)
@@ -671,7 +661,7 @@ impl HandoffSource<'_> {
     /// person. The line that an earlier handoff typed into the conversation is still known, and
     /// with it what the work was. Returns what the next agent is told about it.
     pub(crate) fn unread(&mut self, same_client: bool, history: &mut HandoffHistory) -> String {
-        if !same_client && !vapor_proto::off("unread") {
+        if !same_client {
             self.action = HandoffAction::Recap;
         }
         if let Some(previous) = self.previous {

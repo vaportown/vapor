@@ -56,7 +56,7 @@ impl KeptRows for Steps {
             Some("PLANNER_RESPONSE") => !agy_has_tool_calls(&row),
             _ => false,
         };
-        if whole || vapor_proto::off("agy-slim") {
+        if whole {
             line.clone_into(&mut step.line);
         }
         let failed = row["type"] == "ERROR_MESSAGE";
@@ -79,7 +79,6 @@ impl Steps {
             self.earlier.push_back(step.line);
         }
         while self.bytes > MAX_EARLIER
-            && !vapor_proto::off("agy-earlier")
             && let Some(line) = self.earlier.pop_front()
         {
             self.bytes -= line.len();
@@ -108,7 +107,7 @@ impl Step {
     /// A step without what it says, except for the work beside the agent that it names. Its
     /// kind is everything that a reader asks about, apart from its place and time.
     fn slim(row: &Value) -> Self {
-        if !row.is_object() && !vapor_proto::off("agy-damaged") {
+        if !row.is_object() {
             // A reader has to see that a step is damaged. It can have been a question.
             return Self {
                 kind: String::new(),
@@ -132,7 +131,7 @@ impl Step {
         for key in ["error", "step_index", "created_at"] {
             slim[key] = row[key].clone();
         }
-        if let Some(beside) = beside.filter(|_| !vapor_proto::off("agy-kept")) {
+        if let Some(beside) = beside {
             slim["content"] = beside.head.into();
         }
         Self {

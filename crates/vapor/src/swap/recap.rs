@@ -125,11 +125,7 @@ impl PendingHandoff {
         };
         match progress {
             HandoffProgress::Advanced => None,
-            _ if self.action == stage::HandoffAction::Resume
-                && !vapor_proto::off("second-limit") =>
-            {
-                original()
-            }
+            _ if self.action == stage::HandoffAction::Resume => original(),
             HandoffProgress::PromptOnly if refused() => original(),
             _ => Some((stage::HandoffAction::Recap, None)),
         }

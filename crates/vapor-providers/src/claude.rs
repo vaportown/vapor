@@ -903,7 +903,6 @@ impl BackgroundTracker {
         // Some work ends without a notice of its own: the agent stopped it, or the client
         // lists it as done after it compacted the conversation.
         if let Some(id) = stopped["task_id"].as_str()
-            && !vapor_proto::off("job-ends")
             && !stopped["task_type"].is_null()
         {
             self.end(id);
@@ -1283,7 +1282,7 @@ impl PublicHistoryTracker {
         let idle = !self.turns.has_open_request();
         for given in self.inbox.observe(val) {
             // Where nothing was left to do, what the agent was given is its task.
-            if idle && !vapor_proto::off("arrived-work") {
+            if idle {
                 self.asked(given);
             }
         }
@@ -1769,13 +1768,7 @@ fn scan_and_stage_transcript(
                     break;
                 }
                 // One damaged letter must not cost the conversation around it.
-                let text = if vapor_proto::off("damaged-letter") {
-                    std::str::from_utf8(&line)
-                        .map_err(|error| error.to_string())?
-                        .into()
-                } else {
-                    String::from_utf8_lossy(&line)
-                };
+                let text = String::from_utf8_lossy(&line);
                 let trimmed = text.trim_end_matches(['\r', '\n']);
                 if trimmed.trim().is_empty() {
                     continue;
@@ -1870,7 +1863,6 @@ impl ClaudeAdapter {
                 match copied {
                     Some((scanned, copy)) => Some((mark, scanned, Some(copy))),
                     // A disk without room for the copy can still hold the last turns.
-                    None if vapor_proto::off("full-disk") => None,
                     None => Some((mark, scan(None)?, None)),
                 }
             });

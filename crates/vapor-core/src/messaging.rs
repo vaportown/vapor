@@ -27,12 +27,6 @@ pub const SENDERS: [&str; 9] = [
 /// piece of news that asks for nothing.
 #[must_use]
 pub fn is_notice(prompt: &str) -> bool {
-    if vapor_proto::off("news") {
-        return false;
-    }
-    if vapor_proto::off("work-lines") {
-        return prompt.trim().starts_with(PREFIX);
-    }
     prompt
         .trim()
         .strip_prefix(PREFIX)
