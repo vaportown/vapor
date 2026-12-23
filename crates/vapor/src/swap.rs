@@ -89,6 +89,7 @@ use crate::autopilot::{
 use crate::followup::{AutoFollowup, FollowupAction, FollowupFrame, TurnRead, TurnSnapshot};
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::session_approval::{Policy as SessionPolicy, ReviewRoute, SessionApproval};
+use crate::shared::label;
 use crate::title::TitleWatch;
 
 /// A judge's verdict and who gave it, or why nobody could.
@@ -4601,10 +4602,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(resp) = resp
                         && resp.status == ClaimResetStatus::Restored
                     {
-                        let banner = format!(
-                            "\r\n── Earned reset redeemed on {} ──\r\n",
-                            active.account.label
-                        );
+                        let banner = login_banner("Earned reset redeemed on", &active.account);
                         host_out
                             .write_all(banner.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -6202,7 +6200,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::ShowInlineNotice { text } => {
-                    let notice = format!("\r\n[vapor] {text}\r\n");
+                    let notice = format!("\r\n[vapor] {}\r\n", label(&text));
                     host_out
                         .write_all(notice.as_bytes())
                         .and_then(|()| host_out.flush())
@@ -6678,8 +6676,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The banner goes onto the primary screen so it lands in host scrollback;
                     // restoring Child B's modes afterward re-enters alternate screen (if Child
                     // B uses it) before painting Child B's frame.
-                    let banner_line =
-                        format!("\r\n── Continued on {} ──\r\n", active.account.label);
+                    let banner_line = login_banner("Continued on", &active.account);
                     host_out
                         .write_all(banner_line.as_bytes())
                         .and_then(|()| host_out.write_all(&active.modes.restore_bytes()))
@@ -9241,9 +9238,15 @@ fn reset_not_redeemed_notice(resp: &ClaimResetResponse, account: &AccountRecord)
             "\r\n[vapor] No earned reset was redeemed on {}: one was redeemed for this limit \
              window already. To redeem another, run `vapor harness claim-reset {}` in your own \
              terminal, outside this session.\r\n",
-            account.label, account.id.0
+            label(&account.label),
+            label(&account.id.0)
         )
     })
+}
+
+/// A line of Vapor's own between the client's screens.
+fn login_banner(says: &str, account: &AccountRecord) -> String {
+    format!("\r\n── {says} {} ──\r\n", label(&account.label))
 }
 
 /// Whether the screen shows a turn at work. No part of a limit screen reads as one.
@@ -10314,6 +10317,31 @@ mod tests {
         assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
         resp.status = ClaimResetStatus::Restored;
         assert_eq!(reset_not_redeemed_notice(&resp, &account), None);
+    }
+
+    #[test]
+    fn a_logins_name_is_text_in_vapors_own_lines() {
+        let name = "A\u{1b}[2J\u{202e}\r\nB";
+        let account = codex_account("codex:a\u{7}", name, Path::new("/tmp"), true);
+        assert_eq!(
+            login_banner("Continued on", &account),
+            "\r\n── Continued on A [2J   B ──\r\n"
+        );
+        let refused = ClaimResetResponse {
+            account_id: account.id.clone(),
+            provider: ProviderKind::Codex,
+            status: ClaimResetStatus::NotClaimed,
+            reason: None,
+            reason_code: Some(vapor_proto::ClaimResetReason::SpentOnThisWindow),
+            claim_url: None,
+            source: "native:codex".into(),
+        };
+        let notice = reset_not_redeemed_notice(&refused, &account).unwrap();
+        let said = notice.trim_matches(['\r', '\n']);
+        assert!(
+            !said.contains(|c: char| c.is_control() || c == '\u{202e}'),
+            "{notice:?}"
+        );
     }
 
     /// Every state a screen can read as, but a turn at work.

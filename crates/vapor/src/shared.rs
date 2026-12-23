@@ -238,8 +238,9 @@ pub(crate) fn account_runway(account: &AccountRecord) -> String {
     }
 }
 
-/// One line of text with control and direction characters blanked.
-fn label(text: &str) -> String {
+/// One line of text with control and direction characters blanked. What another program chose,
+/// such as the name of a folder, is printed through this, so that it stays text in its own row.
+pub(crate) fn label(text: &str) -> String {
     let unsafe_char = |c: char| {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
