@@ -291,6 +291,7 @@ fn at_least(fuel: u32) -> MissionFuel {
     }
 }
 
+// [missions.fuel]
 #[test]
 fn a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client() {
     let mut bed = Bed::whole();
@@ -298,6 +299,7 @@ fn a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client() {
     assert_eq!(bed.fuel(), exactly(ALL), "nothing counts again");
 }
 
+// [missions.fuel]
 #[test]
 fn a_conversation_on_another_login_adds_only_what_is_new() {
     let mut bed = Bed::whole();
@@ -322,6 +324,7 @@ fn a_conversation_on_another_login_adds_only_what_is_new() {
     assert_eq!(bed.fuel(), exactly(ALL + 30));
 }
 
+// [missions.fuel]
 #[test]
 fn what_has_no_price_or_no_numbers_makes_the_sum_at_least() {
     // Codex reviews with a model that has no price.
