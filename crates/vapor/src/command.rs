@@ -3149,6 +3149,7 @@ mod tests {
         let task = |provider: &str| -> vapor_proto::TaskRecord {
             serde_json::from_value(serde_json::json!({
                 "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": provider,
+                "project": "w", "rex_session": "w", "headline": "",
                 "state": "exited", "created_at_secs": 1, "updated_at_secs": 1,
                 "facets": { "vapor.choice": { "family": "opus" } },
             }))
