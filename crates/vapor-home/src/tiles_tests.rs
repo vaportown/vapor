@@ -340,6 +340,16 @@ fn the_signs_of_markdown_go_and_everything_else_stays() {
             "Run:\n```sh\n# twice\nls `pwd`\n```\nDone.",
             "Run:\n# twice\nls `pwd`\nDone.",
         ),
+        (
+            "See [**the plan**](docs/plan.md) and [#41](https://example.com/41).",
+            "See the plan and #41.",
+        ),
+        (
+            "handlers[0](event) and [a](b c)",
+            "handlers[0](event) and [a](b c)",
+        ),
+        ("| a | b |\n|---|:-:|\n| 1 | 2 |", "| a | b |\n| 1 | 2 |"),
+        ("One\n\n---\n\nTwo -- three", "One\n\nTwo -- three"),
     ] {
         assert_eq!(plain(text), shown, "{text}");
     }
@@ -442,4 +452,58 @@ fn a_folder_of_the_person_starts_with_a_tilde() {
     let home = vapor_os::paths::local_client_home().unwrap();
     assert_eq!(folder(home.join("src").to_str().unwrap()), "~/src");
     assert_eq!(folder("/src/api"), "/src/api");
+}
+
+#[test]
+fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
+    let title = "Find out why the nightly export of the customer list stops after the first \
+                 thousand rows, and add a test that covers more than one page";
+    let new = Session {
+        title: title.into(),
+        summary: String::new(),
+        ..session(SessionState::Working)
+    };
+    let rows = text(&preview(&new, None, &[], &busy(), &cx(60, 40)));
+    assert_eq!(
+        rows,
+        [
+            "● Find out why the nightly export of the customer  2m",
+            "list stops after the first thousand rows, and add",
+            "a test that covers more than one page",
+            "Opus high   /src/vapor",
+        ]
+    );
+    let silent = Recent {
+        session: "s0".into(),
+        seq: 1,
+        moments: Vec::new(),
+    };
+    let same = preview(&new, Some(&silent), &[], &busy(), &cx(60, 40));
+    assert_eq!(text(&same), rows);
+}
+
+#[test]
+fn wide_letters_stay_inside() {
+    let long = "アップロードのテストが失敗する原因を見つけました。再試行がロックの解放より先に始まります 🚀";
+    let session = Session {
+        title: long.into(),
+        summary: long.into(),
+        ..session(SessionState::NeedsYou)
+    };
+    let mut recent = upload();
+    recent.moments.push(moment(MomentKind::Said, long));
+    let mut home = busy();
+    home.needs.clear();
+    let widest = |rows: Vec<Line>| {
+        let rows = rows.into_iter().filter(|row| row.right.is_empty());
+        let wide = rows.map(|row| usize::from(row.indent) + row.text().width());
+        wide.max().unwrap()
+    };
+    let tile = tile(&session, Some(&recent), &home, &cx(49, 15));
+    assert!(text(&tile)[1].starts_with("アップロード"));
+    assert_eq!(widest(tile), 48);
+    let preview = preview(&session, Some(&recent), &[], &home, &cx(60, 40));
+    let grounded = preview.iter().filter(|row| row.ground == Ground::Soft);
+    assert_eq!(widest(grounded.cloned().collect()), 58);
+    assert_eq!(widest(preview), 60);
 }
