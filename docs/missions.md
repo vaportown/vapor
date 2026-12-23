@@ -1,6 +1,6 @@
 # Follow a mission
 
-At the Vapor prompt, press Tab and choose **Mission**. Check the folder, write the brief, and press Enter. For example, ask the manager to keep a tutorial’s first example runnable and report any change that needs a decision.
+Run `vapor` in a Rex pane to open the Vapor screen. At the prompt, press Tab and choose **Mission**. Check the folder, write the brief, and press Enter. For example, ask the manager to keep a tutorial’s first example runnable and report any change that needs a decision.
 
 ```sh
 vapor mission list

@@ -1050,9 +1050,9 @@ pub const NATIVE_SESSION_FACET: &str = "vapor.native_session";
 /// time of its last word, is in it until Vapor knows whether to offer to open it again.
 pub const LOST_FACET: &str = "vapor.lost";
 
-/// The facet of a session record launched to resume another: `{"from", "id",
-/// "account_id"}`. Its wrapper resumes conversation `id`, last run on `account_id`,
-/// instead of typing a prompt.
+/// The wrapper resumes conversation `id` from `account_id`, then sends the facet's
+/// optional `prompt` to the client. It ignores the task's original prompt.
+/// When present, `from` names the original session.
 pub const RESUME_FACET: &str = "vapor.resume";
 
 /// Response payload for `POST /v1/tasks/{id}/resume`.
