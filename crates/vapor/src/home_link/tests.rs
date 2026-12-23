@@ -379,6 +379,7 @@ async fn a_look_from_before_the_first_snapshot_stays_off_the_new_feed() {
             number,
             request: HomeRequest::Look {
                 sessions: vec!["a".into()],
+                rows: Vec::new(),
             },
             into: into.clone(),
         })
@@ -424,6 +425,7 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
 
     let look = HomeRequest::Look {
         sessions: vec!["a".into()],
+        rows: Vec::new(),
     };
     daemon.ask(7, look.clone(), into.clone());
     let (lost, head, body) = accept(&listener);
@@ -435,6 +437,7 @@ fn a_lost_look_is_retried_and_a_newer_one_supersedes_it() {
 
     let empty = HomeRequest::Look {
         sessions: Vec::new(),
+        rows: Vec::new(),
     };
     daemon.ask(8, empty.clone(), into);
     let (mut reply, head, body) = accept(&listener);
@@ -460,6 +463,7 @@ fn a_failed_look_is_retried_but_a_denied_look_stops() {
 
     let look = HomeRequest::Look {
         sessions: Vec::new(),
+        rows: Vec::new(),
     };
     daemon.ask(7, look, into);
     let server = std::thread::spawn(move || {
@@ -489,6 +493,7 @@ fn an_earlier_daemon_gets_only_the_latest_look_after_a_failure() {
     assert!(is_all(next(&from)));
     let look = |id: &str| HomeRequest::Look {
         sessions: vec![id.to_owned()],
+        rows: Vec::new(),
     };
     daemon.ask(1, look("a"), into.clone());
     let (mut first, head, _) = accept(&listener);
