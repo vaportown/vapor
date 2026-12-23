@@ -16,6 +16,10 @@ use vapor_providers::rex_recovery::PreviousLabel;
 
 #[derive(Default)]
 pub(super) struct Presentation {
+    link: crate::rex_link::Link,
+    /// Held from the look at a session's record until Rex answers, so that the same key never
+    /// opens two panes and two starts never make two groups.
+    turn: tokio::sync::Mutex<()>,
     pub(super) wake: Notify,
     order: Mutex<Arrangement>,
     labels: Mutex<HashMap<Cell, Label>>,
@@ -149,6 +153,71 @@ async fn project(
 }
 
 impl DaemonState {
+    pub(crate) fn rex_link(&self) -> &crate::rex_link::Link {
+        &self.inner.runtime.panes.link
+    }
+
+    pub(crate) fn session_turn(&self) -> &tokio::sync::Mutex<()> {
+        &self.inner.runtime.panes.turn
+    }
+
+    pub(crate) fn rex_client(&self) -> &dyn crate::rex_client::RexClient {
+        &*self.inner.rex_client
+    }
+
+    /// For a thread that must not keep the daemon's state alive.
+    pub(crate) fn weak(&self) -> impl Fn() -> Option<Self> + Send + use<> {
+        let inner = std::sync::Arc::downgrade(&self.inner);
+        move || inner.upgrade().map(|inner| Self { inner })
+    }
+
+    /// Writes the record of a new session before anything can run.
+    pub(crate) async fn add_session(&self, record: vapor_proto::TaskRecord) -> std::io::Result<()> {
+        let state = self.clone();
+        let row = record.clone();
+        crate::blocking::run(move || {
+            let db = state.vapor_store()?;
+            db.create_local_session_task(&state.host_id().0, &row)
+                .map_err(std::io::Error::other)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        if let Ok(mut tasks) = self.inner.tasks.write() {
+            tasks.refresh_synced(&record.id, Some(record.clone()));
+        }
+        self.publish_if_present(record);
+        crate::home::touch(self);
+        Ok(())
+    }
+
+    /// Changes a session's record and tells every reader.
+    pub(crate) async fn change_session(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut vapor_proto::TaskRecord),
+    ) {
+        let changed = {
+            let Ok(mut tasks) = self.inner.tasks.write() else {
+                return;
+            };
+            let Some(before) = tasks.get(id) else {
+                return;
+            };
+            let mut task = before.clone();
+            change(&mut task);
+            if task == before {
+                return;
+            }
+            tasks.upsert(task.clone());
+            task
+        };
+        self.publish_if_present(changed);
+        crate::home::touch(self);
+        if let Err(error) = self.persist_tasks().await {
+            eprintln!("vapord: could not save session {id}: {error}");
+        }
+    }
+
     pub(super) fn previous_label(
         &self,
         task: &vapor_proto::TaskRecord,
@@ -305,6 +374,7 @@ impl DaemonState {
     /// Coalesce bursts on one writer. A restart, a delayed wrapper registration,
     /// or an unavailable server needs no further rename to repair its labels.
     pub fn spawn_pane_sync(&self) -> tokio::task::JoinHandle<()> {
+        crate::rex_link::keep_open(self);
         let state = self.clone();
         crate::spawn_background(async move {
             loop {

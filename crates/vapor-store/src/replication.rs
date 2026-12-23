@@ -1,315 +1,292 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Bounded sync batches shared by the desktop daemon and paired-device replicas.
-//! Callers commit pulled changes before advancing the SQLite watermark.
-use crate::VaporStore;
+//! Cloud sync is gone. What is left opens a database that earlier releases
+//! wrote, reads its local outbox, and names the types other code still uses.
+use crate::{SqliteConn, hex_encode, sqlite_ffi::SqlRow};
 use serde::{Deserialize, Serialize};
-use vapor_proto::{SyncChange, SyncPullResponse, SyncPushRequest, SyncPushResponse};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use vapor_proto::{HlcStamp, SyncOp};
 
-#[cfg(test)]
-mod icon_tests;
-#[cfg(test)]
-mod recovery_tests;
-
-/// A credentialed transport bound to one configured relay origin.
-pub trait ReplicaTransport: Sync {
-    fn call(
-        &self,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-        mime: &str,
-    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncQueueStatus {
+    pub pending: usize,
+    pub deferred: usize,
+    pub conflicts: usize,
+    #[serde(default)]
+    pub pending_icons: usize,
+    pub oldest_pending_ms: Option<u64>,
+    pub cursor: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ExchangePage {
-    pub device: String,
-    pub changes: Vec<SyncChange>,
-    pub more: bool,
-    pub write_error: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncIssue {
+    pub local_seq: i64,
+    pub namespace: String,
+    pub table: String,
+    pub pk: String,
+    pub reason: String,
+    pub retryable: bool,
 }
 
-mod icons;
-mod push;
-mod queue;
-mod receipts;
-pub(crate) mod uploads;
-pub(crate) use icons::prepare_icon_recovery;
-#[cfg(test)]
-use push::{MAX_PUSH, make_push, pack_push};
-use push::{icon_digest, push, verify_bytes};
-pub(crate) use queue::queued_op;
-pub use queue::{SyncIssue, SyncQueueStatus};
-pub use uploads::{
-    UPLOADS_CHANGED, UPLOADS_ENCRYPTED, UPLOADS_MOVED, UPLOADS_UNLINKED, UploadCategory,
-    UploadKind, UploadPreview,
-};
-
-/// Desktop account sync. A fresh or upgraded store can pull before the
-/// person approves any uploads, including edits queued by older clients.
-pub async fn exchange_reviewed(
-    client: &impl ReplicaTransport,
-    db: &VaporStore,
-    device: &str,
-    pull: bool,
-    send: bool,
-) -> Result<ExchangePage, String> {
-    db.require_upload_review()?;
-    exchange(client, db, device, pull, send).await
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum UploadKind {
+    Sessions = 1,
+    Forum = 2,
+    Plugins = 4,
 }
 
-/// Paired replica sync. A desktop's choices and any end to legacy writes
-/// apply through both entry points.
-pub async fn exchange(
-    client: &impl ReplicaTransport,
-    db: &VaporStore,
-    device: &str,
-    pull: bool,
-    send: bool,
-) -> Result<ExchangePage, String> {
-    let cursor = db.sync_watermark_seq()?;
-    let write_error = if send {
-        push(client, db, device, cursor).await.err()
-    } else {
-        None
-    };
-    if pull {
-        let scope = icons::Scope::read(db)?;
-        let mut limit = 40usize;
-        let page: SyncPullResponse = loop {
-            match client
-                .call(
-                    "GET",
-                    &format!("/api/relay/v1/sync/pull?sinceSeq={cursor}&limit={limit}"),
-                    Vec::new(),
-                    "application/json",
-                )
-                .await
-            {
-                Ok(data) => break serde_json::from_slice(&data).map_err(|e| e.to_string())?,
-                Err(message) if message == "sync response exceeded limit" && limit > 1 => {
-                    limit = limit.div_ceil(2);
-                }
-                Err(message) => return Err(message),
-            }
-        };
-        if page.head_seq < cursor
-            || page.watermark_seq > page.head_seq
-            || page.changes.len() > limit
-            || (page.changes.is_empty() && page.head_seq > cursor)
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadCategory {
+    pub category: UploadKind,
+    /// Includes deferred edits, which require a separate retry.
+    pub queued: u64,
+    /// Stored UTF-8 envelope bytes. Excludes detached objects and framing.
+    pub bytes: u64,
+    pub deferred: u64,
+    /// Includes any approved edits waiting for a retry.
+    pub approved: u64,
+    pub future: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadPreview {
+    pub origin: Option<String>,
+    pub account: Option<String>,
+    pub legacy_off: bool,
+    /// An opaque, local comparison value. A choice covers the edits this view
+    /// counted. Edits queued afterward follow the future set alone.
+    pub revision: String,
+    pub categories: Vec<UploadCategory>,
+    pub unclassified: u64,
+}
+
+const INVALID_KEY: &str = "invalid queued key";
+
+fn facet_key(pk: &str) -> bool {
+    serde_json::from_str::<[String; 3]>(pk).is_ok_and(|[kind, id, name]| {
+        crate::facets::validate_key(&kind, &id, &name).is_ok()
+            && serde_json::to_string(&[&kind, &id, &name]).is_ok_and(|canonical| canonical == pk)
+    })
+}
+
+pub(crate) fn queued_op(row: &SqlRow) -> Result<SyncOp, &'static str> {
+    let columns: Vec<String> = row.json(7).map_err(|_| "invalid queued columns")?;
+    let mut envelope: Value = row.json(8).map_err(|_| "invalid queued envelope")?;
+    if !envelope.is_object() {
+        return Err("invalid queued envelope");
+    }
+    let namespace = row.get_string(1);
+    let table = row.get_string(2);
+    let pk = row.get_string(3);
+    let op = row.get_string(4);
+    // A key is sent as written. Rows queued before facet keys were checked
+    // can hold a local path where an identifier belongs.
+    if namespace == "core" && table == "core_record_facets" && !facet_key(&pk) {
+        return Err(INVALID_KEY);
+    }
+    let hlc = HlcStamp(row.get_string(5));
+    if namespace == "plugin:forum" && op == "upsert" {
+        // Some v1 triggers encoded the per-field clock object as JSON text.
+        if let Some(clocks) = envelope.get_mut("_col_hlcs")
+            && let Some(raw) = clocks.as_str()
+            && let Ok(Value::Object(fields)) = serde_json::from_str(raw)
+            && fields.values().all(Value::is_string)
         {
-            return Err("invalid sync page bounds".into());
-        }
-        let mut seq = cursor;
-        for ch in &page.changes {
-            if ch.server_seq <= seq
-                || ch.server_seq > page.head_seq
-                || ch.hlc.parse_parts().is_none()
-            {
-                return Err("invalid ordered sync page".into());
-            }
-            seq = ch.server_seq;
-            for reference in crate::sync_blobs::column_refs(&ch.envelope)? {
-                let sha = reference.sha256;
-                if let Some(blob) = db.get_blob(&sha)? {
-                    verify_bytes(&sha, Some(reference.bytes), &blob.data)?;
-                    continue;
-                }
-                let bytes = client
-                    .call(
-                        "GET",
-                        &format!("/api/relay/v1/blobs/{sha}"),
-                        Vec::new(),
-                        "application/octet-stream",
-                    )
-                    .await?;
-                verify_bytes(&sha, Some(reference.bytes), &bytes)?;
-                db.put_blob(&reference.mime, &bytes, crate::now_ms_system() / 1000)?;
-            }
-        }
-        // An icon is optional. A JSON column with the same digest is not.
-        icons::receive(client, db, &scope, &page.changes, crate::now_ms_system()).await?;
-        if !page.changes.is_empty() {
-            return Ok(ExchangePage {
-                device: device.to_owned(),
-                more: seq < page.head_seq,
-                changes: page.changes,
-                write_error,
-            });
+            *clocks = Value::Object(fields);
         }
     }
-    Ok(ExchangePage {
-        device: device.to_owned(),
-        more: false,
-        changes: vec![],
-        write_error,
+    if namespace == "core" && table == "core_tasks" && op == "upsert" {
+        crate::scrub::scrub_task_envelope(&pk, &mut envelope);
+    } else {
+        crate::scrub_secrets(&mut envelope);
+    }
+    crate::blank_sent_envelope(&namespace, &table, &pk, &mut envelope);
+    if namespace == "core"
+        && table == "core_plugins"
+        && op == "upsert"
+        && (columns != ["package"] || !crate::offers::sendable(&pk, &envelope))
+    {
+        return Err("package needs review");
+    }
+    let mut changed_cols = columns
+        .into_iter()
+        .filter(|key| key != "pid")
+        .map(|key| {
+            let value = envelope.get(&key).cloned().unwrap_or(Value::Null);
+            (key, value)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if namespace == "plugin:forum" && op == "upsert" {
+        let release = table == "tasks"
+            && envelope.get("assignee").is_none()
+            && matches!(
+                envelope["status"].as_str(),
+                Some("ready" | "released" | "open" | "todo" | "done")
+            );
+        // An omitted optional field means "no change" to a v1 relay. A release
+        // and an answer without a promotion both require an explicit clear.
+        if release || (table == "questions" && envelope["answer"].is_string()) {
+            if !envelope["_col_hlcs"].is_object() {
+                envelope["_col_hlcs"] = serde_json::json!({});
+            }
+            let fields: &[&str] = if release {
+                &["assignee"]
+            } else {
+                crate::forum_answers::ANSWER_FIELDS
+            };
+            let stamp = if release {
+                hlc.as_str()
+            } else {
+                envelope["_col_hlcs"]["answer"]
+                    .as_str()
+                    .unwrap_or(hlc.as_str())
+            }
+            .to_owned();
+            for &key in fields {
+                let value = envelope[key].clone();
+                envelope[key] = value.clone();
+                envelope["_col_hlcs"][key] = Value::String(stamp.clone());
+                changed_cols.insert(key.to_owned(), value);
+            }
+        }
+    }
+    Ok(SyncOp {
+        local_seq: row.get_i64(0),
+        namespace,
+        table,
+        pk,
+        op,
+        hlc,
+        fence: row.get_i64(6),
+        changed_cols,
+        envelope,
     })
 }
 
-impl VaporStore {
-    /// Last successful authenticated sync and local pending edits, including deferred writes.
-    pub fn paired_replica_status(&self) -> Result<(u64, usize), String> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let rows = guard.conn.query(
-            "SELECT COALESCE((SELECT value FROM _vapor_meta WHERE key='paired_last_sync'), '0'),
-                    (SELECT COUNT(*) FROM _vapor_outbox)",
-            &[],
-        )?;
-        let row = rows.first().ok_or("missing paired replica status")?;
-        let confirmed = row
-            .get_string(0)
-            .parse()
-            .map_err(|_| "invalid last sync timestamp")?;
-        let active = confirmed != 0 && crate::session_views::checked_epoch(&guard.conn)?;
-        Ok((if active { confirmed } else { 0 }, row.get_i64(1) as usize))
-    }
-
-    pub fn paired_generation(&self) -> Result<i64, String> {
-        let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let _snapshot = db.conn.read_snapshot()?;
-        current_generation(&db.conn)
-    }
-
-    pub fn suspend_paired_sync(&self) -> Result<(), String> {
-        self.withdraw_paired(None)
-    }
-
-    /// A delayed account change or denial can only withdraw its own sign-in.
-    pub fn suspend_paired_sync_if_current(&self, generation: i64) -> Result<(), String> {
-        self.withdraw_paired(Some(generation))
-    }
-
-    fn withdraw_paired(&self, expected: Option<i64>) -> Result<(), String> {
-        let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        db.conn.with_tx(|conn| {
-            let current = current_generation(conn)?;
-            if expected.is_some_and(|generation| generation != current) {
-                return Err("Paired access changed during sync".into());
-            }
-            suspend_paired(conn)
-        })
-    }
-
-    /// Setting the receipt is conditional across every connection to this SQLite file.
-    pub fn confirm_paired_sync(&self, generation: i64, time: u64) -> Result<(), String> {
-        let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        db.conn.with_tx(|conn| {
-            if current_generation(conn)? != generation {
-                return Err("Paired access changed during sync".into());
-            }
-            conn.execute(
-                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('paired_last_sync',?1)",
-                &[crate::SqlVal::from(time.to_string())],
-            )?;
-            Ok(())
-        })
-    }
+fn source_id(key: &str) -> String {
+    hex_encode(&Sha256::digest(key.as_bytes()))
 }
 
-// A restored primary may contain a positive receipt and an earlier counter.
-// Remember the largest withdrawn generation outside it. A repair must also
-// retire confirmations in flight when the other file was replaced.
-pub(super) fn suspend_paired(conn: &crate::SqliteConn) -> Result<(), String> {
-    conn.exec_batch(
-        "CREATE TABLE IF NOT EXISTS view_witness.paired_generation_v1(
-            slot INTEGER PRIMARY KEY CHECK(slot=1),
-            generation INTEGER NOT NULL CHECK(typeof(generation)='integer' AND generation>0)
-        );",
-    )?;
-    let last = conn
-        .query(
-            "SELECT generation FROM view_witness.paired_generation_v1 WHERE slot=1",
-            &[],
-        )?
-        .first()
-        .map_or(0, |row| row.get_i64(0));
-    let next = read_generation(conn)?
-        .max(last)
-        .checked_add(1)
-        .ok_or("paired generation exhausted")?;
-    conn.execute(
-        "INSERT OR REPLACE INTO view_witness.paired_generation_v1 VALUES(1,?1)",
-        &[next.into()],
-    )?;
-    conn.execute(
-        "INSERT OR REPLACE INTO _vapor_meta(key,value)
-         VALUES('paired_generation',?1),('paired_last_sync','0')",
-        &[next.to_string().into()],
-    )?;
-    conn.exec_batch("UPDATE _vapor_view_epoch SET stamp=lower(hex(randomblob(16))) WHERE slot=1;")
-}
-
-fn current_generation(conn: &crate::SqliteConn) -> Result<i64, String> {
-    if !crate::session_views::checked_epoch(conn)? {
-        return Err("Paired access changed during sync".into());
-    }
-    read_generation(conn)
-}
-
-fn read_generation(conn: &crate::SqliteConn) -> Result<i64, String> {
-    conn.query(
-        "SELECT value FROM _vapor_meta WHERE key='paired_generation'",
+// Only look for earlier downloads on a bound store with an applied page.
+// Freeze that binding at migration. An empty value marks a completed scan.
+pub(crate) fn prepare_icon_recovery(conn: &SqliteConn) -> Result<(), String> {
+    let row = conn.query(
+        "SELECT (SELECT value FROM _vapor_meta WHERE key='sync_account'
+            AND (SELECT CAST(value AS INTEGER) FROM _vapor_meta WHERE key='sync_watermark_seq')>0)
+         WHERE NOT EXISTS (SELECT 1 FROM _vapor_meta WHERE key='legacy_icon_scan')",
         &[],
-    )?
-    .first()
-    .map(|row| {
-        row.get_string(0)
-            .parse()
-            .map_err(|_| "invalid paired generation".to_string())
-    })
-    .transpose()
-    .map(|value| value.unwrap_or(0))
+    )?;
+    if let Some(row) = row.first() {
+        let start = row
+            .get_opt_string(0)
+            .map(|key| serde_json::json!([source_id(&key), "", ""]).to_string())
+            .unwrap_or_default();
+        conn.execute(
+            "INSERT INTO _vapor_meta(key,value) VALUES('legacy_icon_scan',?1)",
+            &[start.into()],
+        )?;
+    }
+    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn pack_actual_bytes_and_externalize_large_fields() {
-        let db = VaporStore::open_in_memory("pack").unwrap();
-        // Populate ordinary SQLite/outbox rows, then exercise the byte packer with synthetic
-        // transport-sized envelopes. Full-text indexing is covered by the store suite.
-        for i in 0..20 {
-            db.forum_post("p", None, "topic", "author", &i.to_string(), 1)
-                .unwrap();
-        }
-        let mut ops = db.pending_outbox_ops(40).unwrap();
-        assert_eq!(ops.len(), 40);
-        let part = json!("x".repeat(7800));
-        for op in &mut ops {
-            // Clocks take request bytes even though the relay stores them
-            // separately. Keep this test large enough to exercise the 1 MiB cap.
-            for i in 0..520 {
-                op.envelope["_col_hlcs"][format!("extra_clock_{i}")] = json!(op.hlc);
-            }
-            for field in ["project", "body", "summary", "title"] {
-                op.envelope[field] = part.clone();
-                op.changed_cols.insert(field.into(), part.clone());
-            }
-        }
-        let req = pack_push(&db, "test", 0, ops).unwrap();
-        assert!(serde_json::to_vec(&req).unwrap().len() <= MAX_PUSH);
-        assert!(!req.ops.is_empty() && req.ops.len() < 40);
-        db.ack_pushed_ops(req.ops.last().unwrap().local_seq)
-            .unwrap();
-        assert!(db.outbox_len().unwrap() > 0);
-        let tiny = VaporStore::open_in_memory("blob").unwrap();
-        let body = "large JSON ".repeat(2000);
-        tiny.forum_post("p", None, "topic", "author", &body, 1)
-            .unwrap();
-        let req = make_push(&tiny, "device", 0).unwrap();
-        let post = req.ops.iter().find(|op| op.table == "posts").unwrap();
-        let reference = crate::sync_blobs::JsonBlob::from_value(&post.envelope["body"])
-            .unwrap()
-            .unwrap();
-        let blob = tiny.get_blob(&reference.sha256).unwrap().unwrap();
-        assert_eq!(serde_json::from_slice::<String>(&blob.data).unwrap(), body);
-        assert_eq!(post.changed_cols["body"], post.envelope["body"]);
+pub(crate) mod uploads {
+    //! The upload review tables, which stay for one release.
+    use crate::{SqliteConn, hex_encode};
+    use sha2::{Digest, Sha256};
+
+    /// The account identifiers an upload review can name. Binding refuses any
+    /// other, so a store never holds a pin that leaves uploads off for good.
+    pub(crate) fn account_id(account: &str) -> bool {
+        (1..=256).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_graphic())
     }
+
+    /// Nothing is under review without sync.
+    pub(crate) fn keep_thread(_conn: &SqliteConn, _id: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    // SQLite compiles an outbox trigger for every writer, even when its WHEN
+    // clause is false. Install the upload rules when this store adopts review.
+    const READY: &str =
+        "CREATE TRIGGER IF NOT EXISTS trg_upload_ready AFTER INSERT ON _vapor_outbox
+     WHEN EXISTS(SELECT 1 FROM _vapor_upload_grant WHERE NEW.local_seq>through AND future<>0)
+     BEGIN
+        INSERT OR IGNORE INTO _vapor_upload_ready
+            SELECT local_seq FROM _vapor_upload_selection
+            WHERE local_seq=NEW.local_seq AND approved;
+     END;";
+
+    /// `CREATE ... IF NOT EXISTS` keeps the body a store was created with. Replace
+    /// the compiled views and triggers whenever their text changes, so a later
+    /// category or a corrected rule reaches every store at its next open.
+    ///
+    /// `fresh` marks a database this open created: its bodies are this build's.
+    pub(crate) fn migrate(conn: &SqliteConn, fresh: bool) -> Result<(), String> {
+        let [queue, answers, review] = crate::schema::upload_scripts()?;
+        static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let version = VERSION
+            .get_or_init(|| hex_encode(&Sha256::digest([queue, answers, review, READY].concat())));
+        let record = |conn: &SqliteConn| {
+            conn.execute_cached(
+                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('upload_schema',?1)",
+                &[version.as_str().into()],
+            )
+            .map(drop)
+        };
+        if fresh {
+            return record(conn);
+        }
+        let stored = conn.query_cached(
+            "SELECT 1 FROM _vapor_meta WHERE key='upload_schema' AND value=?1",
+            &[version.as_str().into()],
+        )?;
+        if !stored.is_empty() {
+            return Ok(());
+        }
+        // Every view and trigger the scripts define, so none keeps an earlier body.
+        let mut drops = String::new();
+        for line in [queue, answers, review, READY]
+            .into_iter()
+            .flat_map(|sql| sql.lines())
+        {
+            let mut words = line.split_whitespace();
+            if let (Some("CREATE"), Some(kind @ ("VIEW" | "TRIGGER")), Some(name)) =
+                (words.next(), words.next(), words.nth(3))
+            {
+                drops.push_str(&format!("DROP {kind} IF EXISTS {name};"));
+            }
+        }
+        conn.exec_batch(&drops)?;
+        if conn
+            .query(
+                "SELECT 1 FROM pragma_table_info('_vapor_upload_grant') WHERE name='seen'",
+                &[],
+            )?
+            .is_empty()
+        {
+            conn.exec_batch(&format!(
+                "ALTER TABLE _vapor_upload_grant ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+             UPDATE _vapor_upload_grant SET seen=max(through,{HIGH});"
+            ))?;
+        }
+        for sql in [queue, answers] {
+            conn.exec_batch(sql)?;
+        }
+        if let Some(grant) = conn
+            .query("SELECT future FROM _vapor_upload_grant", &[])?
+            .first()
+        {
+            conn.exec_batch(review)?;
+            if grant.get_i64(0) != 0 {
+                conn.exec_batch(READY)?;
+            }
+        }
+        record(conn)
+    }
+
+    const HIGH: &str = "coalesce((SELECT seq FROM sqlite_sequence WHERE name='_vapor_outbox'),0)";
 }

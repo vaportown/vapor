@@ -259,10 +259,7 @@ impl Stage {
     }
 
     fn text(&mut self) -> Vec<String> {
-        let theme = crate::theme::Theme {
-            colors: None,
-            depth: crate::theme::Depth::Full,
-        };
+        let theme = crate::theme::Theme::default();
         let rows = self.screen.rows;
         crate::paint::Canvas::new(self.screen.frame(), rows, &theme)
             .grid
