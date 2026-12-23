@@ -3,8 +3,8 @@
 
 use crate::autopilot::Status;
 use std::collections::VecDeque;
-use vapor_proto::SessionActivity;
-use vapor_vt::{ProgramStatus, StatusReport};
+use vapor_proto::{AttentionKind, SessionActivity};
+use vapor_vt::{BlockedKind, ProgramStatus, StatusReport};
 
 /// Whether `report` is Claude Code's top-level untyped `blocked` notice for an open modal
 /// dialog (`state=blocked`, `app=claude-code`, no `id`, no `kind`, no `title`, and message
@@ -21,6 +21,14 @@ pub(super) fn is_modal_dialog_report(report: &StatusReport) -> bool {
             .is_some_and(|msg| msg.trim().eq_ignore_ascii_case("dialog open"))
 }
 
+/// Whether the client says about itself that its sign-in is gone. Claude Code does so when a
+/// request failed for that reason.
+fn is_sign_in_report(report: &StatusReport) -> bool {
+    report.state == ProgramStatus::Blocked
+        && report.id.is_none()
+        && report.kind == Some(BlockedKind::Auth)
+}
+
 struct ReportedRecord {
     id: Option<String>,
     status: Status,
@@ -31,6 +39,11 @@ impl ReportedRecord {
     /// Whether the client itself waits for the person, not its background work.
     fn asks(&self) -> bool {
         own(self.id.as_deref()) && self.status.activity == SessionActivity::NeedsYou
+    }
+
+    /// What [`is_sign_in_report`] left.
+    fn signed_out(&self) -> bool {
+        self.id.is_none() && matches!(self.status.attention, Some((AttentionKind::Auth, _)))
     }
 }
 
@@ -47,6 +60,8 @@ pub(super) struct ReportedStatuses {
     pub(super) changes: u64,
     /// How often the client itself said that it waits for the person.
     asked: u64,
+    /// Whether the client itself has worked.
+    worked: bool,
 }
 
 impl ReportedStatuses {
@@ -63,6 +78,7 @@ impl ReportedStatuses {
         if own(report.id.as_deref()) && status.activity == SessionActivity::NeedsYou {
             self.asked += 1;
         }
+        self.worked |= report.id.is_none() && status.activity == SessionActivity::Working;
         if let Some(index) = known {
             self.records.remove(index);
         } else if self.records.len() == Self::MAX_RECORDS {
@@ -121,6 +137,20 @@ impl ReportedStatuses {
         self.records
             .iter()
             .all(|record| record.status.activity != SessionActivity::NeedsYou)
+    }
+
+    /// Whether `report` says that a turn lost its sign-in. The turn is over then, and the
+    /// client takes the next message.
+    pub(super) fn lost_sign_in(&self, report: &StatusReport) -> bool {
+        self.worked && is_sign_in_report(report)
+    }
+
+    /// Whether nothing runs and no question waits. A turn that lost its sign-in is over too:
+    /// it goes on at another login, or here once the person has signed in.
+    pub(super) fn turn_over(&self) -> bool {
+        self.records.iter().all(|record| {
+            record.status.activity == SessionActivity::Idle || self.worked && record.signed_out()
+        })
     }
 
     /// While the client itself waits for the person: how often it has said so.
@@ -182,7 +212,6 @@ impl ReportedStatuses {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_vt::BlockedKind;
 
     #[test]
     fn replay_keeps_the_same_question_visible_until_its_owner_clears_it() {
@@ -206,6 +235,35 @@ mod tests {
         pane.clear(None);
         assert_eq!(pane.current(), Status::idle());
         assert_eq!(other_pane.current(), first_status);
+    }
+
+    #[test]
+    fn a_lost_sign_in_ends_the_turn_and_a_question_or_other_work_does_not() {
+        use BlockedKind::{Auth, Permission, Question};
+        use ProgramStatus::{Blocked, Error, Working};
+        let mut pane = ReportedStatuses::default();
+        assert!(pane.turn_over());
+        for (state, kind, id, over) in [
+            // A client that starts without a sign-in can't take a message.
+            (Blocked, Some(Auth), None, false),
+            (Working, None, None, false),
+            (Blocked, Some(Auth), None, true),
+            (Blocked, Some(Permission), None, false),
+            (Blocked, Some(Question), None, false),
+            (Blocked, None, None, false),
+            (Error, None, None, true),
+            (Blocked, Some(Auth), None, true),
+            // A helper goes on, or asks for a sign-in of its own.
+            (Working, None, Some("a1"), false),
+            (Blocked, Some(Auth), Some("a1"), false),
+        ] {
+            let mut report = StatusReport::from_vapor(state, "Please run /login");
+            (report.kind, report.id) = (kind, id.map(str::to_owned));
+            pane.update(report);
+            assert_eq!(pane.turn_over(), over, "{state:?} {kind:?} {id:?}");
+        }
+        pane.clear(Some("a1"));
+        assert!(pane.turn_over());
     }
 
     /// The IDs have the forms that Claude Code 2.1.357 gives them.

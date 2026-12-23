@@ -1666,7 +1666,10 @@ impl LivePty {
                     } else if matches!(
                         report.state,
                         ProgramStatus::Working | ProgramStatus::Blocked
-                    ) {
+                    )
+                        // The turn is over, and its record said so first.
+                        && !(self.reported.as_ref()).is_some_and(|r| r.lost_sign_in(&report))
+                    {
                         self.progress_seq = self.progress_seq.wrapping_add(1);
                         self.native_progress = Some(NativeProgress {
                             screen_epoch: self.screen.screen_epoch(),
@@ -2009,12 +2012,18 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
+    /// [`ReportedStatuses::turn_over`], and nothing is known of a client that doesn't report.
+    fn turn_over(&self) -> bool {
+        (self.reported.as_ref()).is_none_or(ReportedStatuses::turn_over)
+    }
+
     /// What the client reports about its turn. Background agents, shells, and workflows
     /// report work too. Once the client refused a turn, only its screen shows that another
     /// one runs.
     fn turn_activity(&self) -> SessionActivity {
         match self.native_activity() {
             SessionActivity::Working if self.refused.get() => SessionActivity::Idle,
+            SessionActivity::NeedsYou if self.turn_over() => SessionActivity::Idle,
             activity => activity,
         }
     }
@@ -2107,7 +2116,7 @@ impl LivePty {
     // refusal may fall between erase and repaint. Wait for visible text
     // because the next rows may ask the person a question.
     fn transcript_limit_frame(&self) -> bool {
-        self.native_activity() == SessionActivity::Idle && self.has_text()
+        self.turn_over() && self.has_text()
     }
 
     fn has_text(&self) -> bool {
@@ -4485,7 +4494,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let transcript_failure = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
-                && active.native_activity() == SessionActivity::Idle
+                && active.turn_over()
                 && rotation.phase() == RotationPhase::Running
                 && !limit.redeemed
                 && !limit.walked
