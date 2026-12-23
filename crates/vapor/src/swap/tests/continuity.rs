@@ -2857,9 +2857,10 @@ fn a_hidden_client_keeps_its_question_while_the_service_is_away() {
         for (away_from, allowed) in [(1, true), (2, true), (2, false)] {
             let (mut pty, reader, written, _) = idle_handoff_client();
             let gate = SessionApproval::new(true);
-            // The eight looks take as long as the machine needs. Only the other waits are short.
+            // The eight looks take as long as the machine needs. A question from before the
+            // service went away has no time left then, and gets it anew.
             let (now, mut pace) = (Instant::now(), Pace::default().faster(20));
-            pace.deadline = Duration::from_secs(30);
+            pace.deadline = Duration::from_secs(if away_from == 1 { 30 } else { 0 });
             pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
             let project = vec!["/tmp/vapor-fixture/project".to_owned()];
             let mut looks = 0;
