@@ -82,7 +82,6 @@ fn restricted(c: &Value) -> bool {
     c["model_provider"] == "openai"
         && c["forced_login_method"] == "chatgpt"
         && c["chatgpt_base_url"] == "https://chatgpt.com/backend-api/"
-        && c["cli_auth_credentials_store"] == "file"
         && c["openai_base_url"].is_null()
         && c["model_providers"]
             .as_object()
