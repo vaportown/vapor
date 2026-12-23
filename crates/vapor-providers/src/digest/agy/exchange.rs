@@ -164,7 +164,13 @@ impl Helper {
         let program = PathBuf::from(self.command.get_program());
         let version = program_version(&program.metadata().ok()?)?;
         let mut conversation = None;
-        let began = SystemTime::now();
+        // The workspace is fresh for each turn. Use its filesystem timestamp
+        // so rounding doesn't require a grace period for older conversations.
+        let began = self
+            .work
+            .metadata()
+            .and_then(|at| at.created().or_else(|_| at.modified()))
+            .unwrap_or_else(|_| SystemTime::now());
         let start = Instant::now();
         let (mut child, mut handshake) = Handshake::spawn(&mut self.command).ok()?;
         drop(self.command);

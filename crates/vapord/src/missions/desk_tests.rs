@@ -1787,6 +1787,29 @@ fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
     assert!(copy != app && copy.join(".git").is_file());
 }
 
+// [missions.reads-only]
+#[test]
+fn narrowing_the_mission_does_not_give_the_manager_the_workers_old_root() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let web = app.join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(web.join("index"), "Page").unwrap();
+    git(&app, &["add", "web"]);
+    git(&app, &["commit", "-qm", "Add a page"]);
+    let id = bed.works("Uploads");
+    let edit = vapor_proto::missions::Edit {
+        folder: Some(web.to_string_lossy().into()),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.wait(60);
+    assert_eq!(bed.turns().len(), 2);
+    assert_eq!(bed.stand.world().open, [web]);
+}
+
 #[test]
 fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where() {
     let bed = Bed::new();

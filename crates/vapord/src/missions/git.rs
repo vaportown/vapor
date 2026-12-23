@@ -368,6 +368,18 @@ fn holds(folder: &Path) -> String {
     }
 }
 
+/// A worker can outlive a change of mission folder. Its copy must still
+/// name the same directory in the same repository before a manager reads it.
+pub(super) fn can_read(folder: &Path, place: &Path) -> bool {
+    fn location(at: &Path) -> Option<(PathBuf, PathBuf)> {
+        let at = at.canonicalize().ok()?;
+        let dot = dot_git(&at).ok()??;
+        let inside = at.strip_prefix(dot.parent()?).ok()?;
+        Some((repository(&at)?, inside.to_owned()))
+    }
+    location(folder).is_some_and(|ours| location(place) == Some(ours))
+}
+
 /// What a manager has to know about the repository. `workers` has the folder of each worker,
 /// by its name.
 pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> String {
@@ -388,7 +400,14 @@ pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> Str
         }
         text.push('\n');
     };
-    let log = ["log", "-10", "--date=iso-strict", "--format=%h %ad %an: %s"];
+    let log = [
+        "log",
+        "-10",
+        "--date=iso-strict",
+        "--format=%h %ad %an: %s",
+        "--",
+        ".",
+    ];
     let status = ["status", "--short", "--branch"];
     show("What isn't committed in it:", folder, &status, 40);
     show("Its newest commits:", folder, &log, 10);
@@ -401,26 +420,51 @@ pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> Str
     let places = workers.iter().map(|(name, place)| (name, Path::new(place)));
     let copies: Vec<_> = places
         .filter(|(_, place)| *place != folder && place.is_dir())
+        .map(|(name, place)| (name, place, can_read(folder, place)))
         .collect();
-    for (name, place) in &copies {
+    for (name, place, readable) in &copies {
         show(
             &format!("{name}, what isn't committed:"),
             place,
             &status,
             30,
         );
-        let new = ["log", "-20", "--format=%h %s", &since];
-        show(&format!("{name}, its new commits:"), place, &new, 20);
-        let files = ["diff", "--stat=100", &changed];
+        if *readable {
+            let new = ["log", "-20", "--format=%h %s", &since, "--", "."];
+            show(&format!("{name}, its new commits:"), place, &new, 20);
+        }
+        // Report names and counts across the repository, even when the
+        // person's Git settings would hide changes in sibling folders.
+        let files = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--numstat",
+            &changed,
+        ];
         show(
-            &format!("{name}, the files they change:"),
+            &format!("{name}, lines added, lines removed, and file:"),
             place,
             &files,
             40,
         );
     }
-    for (name, place) in copies {
-        let diff = ["diff", "--no-ext-diff", "--no-textconv", &changed];
+    for (name, place, readable) in copies {
+        if !readable {
+            continue;
+        }
+        // Limit the patch at the source. A rename across the boundary
+        // must not bring the old file's contents into the patch.
+        let diff = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            &changed,
+            "--",
+            ".",
+        ];
         show(&format!("{name}, the changes:"), place, &diff, 200);
     }
     text
@@ -795,6 +839,60 @@ mod tests {
         }
         // The random name of the temporary folder is in the text too.
         assert!(!text.contains("w2, "), "{text}");
+    }
+
+    // [missions.reads-only]
+    #[test]
+    fn a_manager_gets_only_names_and_counts_outside_its_folder() {
+        let (_dir, app, state) = bench();
+        let web = app.join("web");
+        std::fs::create_dir(app.join("private")).unwrap();
+        std::fs::write(app.join("private/list"), "old sibling line\n").unwrap();
+        let page = "A page that can now be published.\n".repeat(4);
+        std::fs::write(
+            app.join("private/draft"),
+            format!("{page}private footnote\n"),
+        )
+        .unwrap();
+        commit(&app, "Outside the mission");
+        let work = copy(&state, &web, "m-1", "w1").unwrap().folder;
+        let top = work.parent().unwrap();
+        std::fs::write(top.join("private/list"), "new sibling line\nanother line\n").unwrap();
+        commit(top, "Update the private list");
+        std::fs::write(work.join("a.txt"), "public change\n").unwrap();
+        // Moving a page into the mission must not show what was cut from it.
+        std::fs::remove_file(top.join("private/draft")).unwrap();
+        std::fs::write(work.join("page"), page).unwrap();
+        std::fs::create_dir(top.join("web-old")).unwrap();
+        std::fs::write(top.join("web-old/a.txt"), "other folder\n").unwrap();
+        commit(top, "Update both pages");
+        let workers = BTreeMap::from([("w1".into(), work.to_string_lossy().into_owned())]);
+        for relative in ["false", "true"] {
+            run(top, &["config", "diff.relative", relative]);
+            let text = describe(&web, &workers);
+            assert!(text.contains("+public change"), "{text}");
+            assert!(
+                text.contains("+A page that can now be published."),
+                "{text}"
+            );
+            assert!(text.contains("2\t1\tprivate/list"), "{text}");
+            assert!(text.contains("1\t0\tweb-old/a.txt"), "{text}");
+            for outside in [
+                "sibling line",
+                "another line",
+                "other folder",
+                "private footnote",
+                "Update the private list",
+                "Outside the mission",
+            ] {
+                assert!(!text.contains(outside), "{text}");
+            }
+        }
+        // An older worker may have started before the mission moved into web.
+        let root = BTreeMap::from([("w1".into(), top.to_string_lossy().into_owned())]);
+        let text = describe(&web, &root);
+        assert!(text.contains("2\t1\tprivate/list"), "{text}");
+        assert!(!text.contains("sibling line"), "{text}");
     }
 
     #[test]
