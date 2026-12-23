@@ -11988,6 +11988,10 @@ mod tests {
                 let router = InputRouter::new(Arc::clone(&pty.writer));
                 let free = limit::nothing_typed(&pty, &view, &router, None);
                 assert_eq!(free, nothing, "{at}, {read} bytes at a time");
+                // An empty editor without these words: the draft is gone.
+                pty.draw(vapor_vt::samples::CLAUDE_LIMIT_WAIT.as_bytes());
+                let view = ScreenView::read(&pty);
+                assert!(limit::nothing_typed(&pty, &view, &router, None), "{at}");
             }
         }
     }
