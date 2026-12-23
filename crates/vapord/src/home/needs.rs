@@ -10,6 +10,7 @@
 mod held;
 pub(crate) mod lost;
 mod menus;
+mod steps;
 
 pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
 
@@ -187,6 +188,7 @@ fn need(
     if ended && row.has_question_deadline() {
         need.text.insert_str(0, "The session ended. ");
     }
+    steps::offer(state, row, task.as_ref(), &mut need);
     if row.key == "rex/ended-sessions" {
         describe_interruptions(state, &mut need.text);
     }
@@ -296,6 +298,7 @@ fn say(id: &str, label: &str) -> Answer {
         id: id.into(),
         label: label.into(),
         covers: None,
+        opens: false,
     }
 }
 
@@ -394,6 +397,9 @@ pub(crate) async fn answer(
     }
     let row = find(state, need.clone()).await?;
     let Some(session) = prompt(&row) else {
+        if let Some(opened) = steps::start(state, &row, &seen, &answer).await {
+            return opened;
+        }
         lost::check(state, &row.key, &answer).await?;
         let step = move |_: &VaporStore, row: &NotificationRow| {
             let request = row.content.request.as_ref().ok_or_else(changed)?;
