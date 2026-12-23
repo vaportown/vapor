@@ -4080,7 +4080,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             // A single Enter can retry a parked refusal. All other input
-            // leaves the original client in charge.
+            // leaves the original client in charge until the person has left.
             if let Some(waiting) = &mut park
                 && input.current()
             {
@@ -4091,8 +4091,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 let changed = waiting.watch.changed(now, &self, &active.account);
                 if !reserve && waiting.generation != input.generation {
-                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
-                    self.own_wait.take();
+                    limit.walked = false;
                     attempts = Default::default();
                     park = None;
                 } else if !reserve && self.own_ready(now) {
@@ -4142,15 +4141,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 {
                     if reserve {
                         limit.reserve_at = Some((input.generation, view.classification));
-                        if let Some(first) = &mut limit_input {
-                            first.selection = input.generation;
-                        }
-                        if let Some(first) = &mut limit.codex_limit {
-                            first.generation = input.generation;
-                        }
-                        if active.provider == ProviderKind::Antigravity {
-                            agy_limit.generation = Some(input.generation);
-                        }
+                        limit::set_aside_keys(
+                            input.generation,
+                            active.provider,
+                            &mut limit_input,
+                            &mut limit,
+                            &mut agy_limit,
+                        );
                     }
                     park = None;
                     limit.walked = false;
@@ -4301,21 +4298,48 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None => transcript_limit.map(|failure| (failure.summary, Some(failure.id))),
                 Some(_) => None,
             };
-            // Vapor leaves a limit to the person who types at it. Once they stop, nothing goes on
-            // without them, so say that the session waits.
-            let typing = router
-                .since_last_typed()
-                .is_some_and(|ago| ago < self.config.pace.idle_settle);
-            if let Some(reason) = screen_limit.filter(|_| !untouched && !typing && !warning)
+            // Vapor leaves a limit to the person who types at it. When they have left and the
+            // editor is empty, the session goes on by itself again.
+            if let Some(quiet) = router.since_last_typed()
+                && !warning
+                && park.is_none()
                 && rotation.phase() == RotationPhase::Running
-                && !limit.walked
-                && !limit.redeemed
-                && tracker.hold_kind().is_none()
+                && (!untouched || parked_transcript_failure.is_some())
+                && active.screen.frame_complete()
+                && active.screen.drawn_since_resize()
+                && active.output_current()
             {
-                tracker.set_hold(Some(Status::needs_you(
-                    AttentionKind::Limit,
-                    format!("{reason}. Vapor keeps this login, because you typed in the session."),
-                )));
+                let free = limit::nothing_typed(&active, &view, &router);
+                if free && quiet >= self.config.pace.person_left {
+                    limit::set_aside_keys(
+                        input_at_detection,
+                        active.provider,
+                        &mut limit_input,
+                        &mut limit,
+                        &mut agy_limit,
+                    );
+                    router.forget_draft_at(input_at_detection);
+                    parked_transcript_failure = None;
+                    suppressed_limit_epoch = None;
+                } else if let Some(reason) = screen_limit
+                    && quiet >= self.config.pace.idle_settle
+                    && !limit.walked
+                    && !limit.redeemed
+                    && tracker
+                        .hold_kind()
+                        .is_none_or(|kind| kind == AttentionKind::Limit)
+                {
+                    let next = if free {
+                        "Vapor goes on by itself a minute after your last key."
+                    } else {
+                        self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
+                        "Vapor keeps this login, because you typed in the session."
+                    };
+                    tracker.set_hold(Some(Status::needs_you(
+                        AttentionKind::Limit,
+                        format!("{reason}. {next}"),
+                    )));
+                }
             }
             if rotation.phase() == RotationPhase::Running
                 && !limit.redeemed
@@ -4965,9 +4989,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.provider == ProviderKind::Antigravity {
                         if matches!(delivery, SwitchDelivery::RecheckLog) {
                             agy_limit.writer_seen = true;
-                        } else {
+                        } else if selection.current() {
                             // An identical redraw, even split by a resize,
-                            // cannot undo input or recorded progress.
+                            // cannot undo recorded progress.
                             agy_limit.generation = None;
                         }
                     }
@@ -6715,7 +6739,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && let Some(file) = self.turns.clone()
                         && router
                             .since_last_typed()
-                            .is_none_or(|ago| ago >= turn::AT_THE_PANE)
+                            .is_none_or(|ago| ago >= self.config.pace.person_left)
                     {
                         turn = active.ask_at_limit(
                             host_out,
