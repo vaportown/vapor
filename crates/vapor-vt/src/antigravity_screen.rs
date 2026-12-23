@@ -10,8 +10,8 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses, hint_starts_with_clauses,
-    rsplit_once_hint_sep, starts_with_ci, strip_prefix_norm_words,
+    contains_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
+    hint_starts_with_clauses, is_hint_separator, reach, starts_with_ci, strip_prefix_norm_words,
 };
 
 /// Rows of the screen's tail a control is read from.
@@ -25,10 +25,6 @@ const TRUST: &str = "Do you trust the contents of this project?";
 const LOCATION: &str = "Accessing workspace:";
 const RUN: &str = "Yes, run command";
 const CANCEL: &str = "No, cancel";
-
-const EFFORTS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
 
 /// The last `N` rows with text, trimmed, top to bottom, and where they start in the array: a
 /// screen with fewer rows leaves the front unused.
@@ -53,44 +49,49 @@ fn tail(lines: &[String]) -> ([&str; TAIL_ROWS], usize) {
     tail_n::<TAIL_ROWS>(lines)
 }
 
-/// `auto · Gemini 4 Carbon · medium`: the mode, the model and its effort, right-aligned on
-/// the footer row.
+/// Whether `row` names the client's model, as its last row does.
 pub(crate) fn model_footer(row: &str) -> bool {
     footer_model(row).is_some()
 }
 
-fn footer_model(row: &str) -> Option<(&str, bool)> {
-    let (prefix, last) = rsplit_once_hint_sep(row)?;
-    let (prefix, last) = (prefix.trim(), last.trim());
-    let (mode, model) = if EFFORTS
-        .iter()
-        .any(|effort| last.eq_ignore_ascii_case(effort))
-    {
-        let (mode, model) = rsplit_once_hint_sep(prefix)?;
-        (mode.trim(), model.trim())
-    } else {
-        (prefix, last)
-    };
-    let native_mode = mode.split_whitespace().next_back().is_some_and(|word| {
-        word.eq_ignore_ascii_case("auto")
-            || word.eq_ignore_ascii_case("plan")
-            || word.eq_ignore_ascii_case("accept-edits")
-    });
-    (!model.is_empty()
-        && (native_mode
-            || starts_with_ci(model, "Gemini ")
-            || starts_with_ci(model, "Claude ")
-            || starts_with_ci(model, "GPT ")))
-    .then_some((model, native_mode))
+/// Whether `row` is the client's last row with something before the model. A choice of models
+/// has rows that start with one.
+pub(crate) fn mode_footer(row: &str) -> bool {
+    footer_model(row).is_some_and(|(before, _)| !before.is_empty())
 }
 
-/// The model and its effort alone, as the client draws them under a picker of its own.
-pub(crate) fn only_model(row: &str) -> bool {
-    rsplit_once_hint_sep(row.trim()).is_some_and(|(model, effort)| {
-        ["Claude ", "Gemini ", "GPT "]
+/// What stands before the model in the client's last row, and the model:
+/// `auto · Gemini 4 Carbon · medium`. The mode can be missing. The level, the quota, and other
+/// agents can follow.
+fn footer_model(row: &str) -> Option<(&str, &str)> {
+    let mut before = "";
+    row.split(is_hint_separator)
+        .map(str::trim)
+        .find_map(|part| {
+            let named = ends_in_mode(before)
+                || ["Gemini ", "Claude ", "GPT ", "GPT-OSS "]
+                    .iter()
+                    .any(|name| starts_with_ci(part, name));
+            let found = (named && !part.is_empty()).then_some((before, part));
+            before = part;
+            found
+        })
+}
+
+/// Whether the client's last row names the key that stops a turn. With a message in its queue
+/// it names the key that edits the message instead, while the turn goes on.
+fn works(footer: &str) -> bool {
+    strip_prefix_norm_words(footer, "esc to cancel").is_some()
+        || strip_prefix_norm_words(footer, "press")
+            .is_some_and(|rest| contains_ci(rest, "to edit queued"))
+}
+
+/// The client's keys can stand to the left of the mode.
+fn ends_in_mode(text: &str) -> bool {
+    text.split_whitespace().next_back().is_some_and(|word| {
+        ["auto", "plan", "accept-edits"]
             .iter()
-            .any(|name| model.starts_with(name))
-            && EFFORTS.contains(&effort.trim())
+            .any(|mode| word.eq_ignore_ascii_case(mode))
     })
 }
 
@@ -98,8 +99,8 @@ pub(crate) fn only_model(row: &str) -> bool {
 /// replaces the empty prompt. Text in the draft cannot supply the error ID.
 pub(crate) fn gemini_editor(lines: &[String]) -> Option<String> {
     let footer = lines.iter().rev().find(|line| !line.trim().is_empty())?;
-    let (model, native) = footer_model(footer)?;
-    if !native
+    let (before, model) = footer_model(footer)?;
+    if !ends_in_mode(before)
         || !starts_with_ci(model, "Gemini ")
         || command_approval(lines)
         || subagent_approval_cue(lines).is_some()
@@ -250,7 +251,7 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     let (tail, from) = tail_n::<COMPOSER_TAIL_ROWS>(lines);
     let rows = &tail[from..];
     let footer = *rows.last()?;
-    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
+    let working = works(footer);
     let has_client_footer = strip_prefix_norm_words(footer, "? for shortcuts").is_some()
         || working
         || model_footer(footer);
@@ -259,7 +260,7 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
     }
     // Require a composer bottom rule so ordinary terminal scrollback cannot pose as the
     // Antigravity status chrome.
-    let bottom_rule = rows.iter().rposition(|row| rule(row))?;
+    let bottom_rule = rows.iter().rposition(|row| lower_rule(row))?;
     // 1. Check rows below the bottom composer rule (footer / status bar).
     let footer_region = &rows[bottom_rule + 1..];
     if footer_region.iter().any(|row| contains_ctrl_k(row))
@@ -283,11 +284,10 @@ pub(crate) fn subagent_approval_cue(lines: &[String]) -> Option<&str> {
 }
 
 fn contains_ctrl_k(row: &str) -> bool {
-    crate::rows::contains_ci(row, "ctrl+k") || crate::rows::contains_ci(row, "ctrl-k")
+    contains_ci(row, "ctrl+k") || contains_ci(row, "ctrl-k")
 }
 
 fn has_inline_ctrl_k_cue(row: &str) -> bool {
-    use crate::rows::contains_ci;
     contains_ci(row, "· ctrl+k")
         || contains_ci(row, "· ctrl-k")
         || contains_ci(row, "ctrl+k approve")
@@ -299,7 +299,6 @@ fn has_inline_ctrl_k_cue(row: &str) -> bool {
 }
 
 fn is_subagent_approval_text(row: &str) -> bool {
-    use crate::rows::contains_ci;
     contains_ci(row, "needs approval")
         || contains_ci(row, "waiting for approval")
         || contains_ci(row, "pending approval")
@@ -318,6 +317,15 @@ pub(crate) enum Composer {
 
 fn rule(row: &str) -> bool {
     row.chars().take(12).count() == 12 && row.chars().all(|c| c == '─')
+}
+
+/// The rule under the editor. In Antigravity's settings the person can let it say how full the
+/// context is: `──────────────────── ctx 42% ──`.
+fn lower_rule(row: &str) -> bool {
+    rule(row)
+        || row
+            .split_once(" ctx ")
+            .is_some_and(|(left, right)| rule(left) && right.ends_with('─'))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -654,10 +662,11 @@ fn menu_confirms_limit(lines: &[String]) -> bool {
     let Some(reset) = wait.trim().strip_prefix("Wait until quota resets ") else {
         return false;
     };
-    only_model(footer)
+    model_footer(footer)
         && rule(top.trim())
         && input.trim() == ">"
-        && top.trim() == bottom.trim()
+        && lower_rule(bottom.trim())
+        && reach(top.trim()) == reach(bottom.trim())
         && quota_refusal(before, Some((plan, reset))).is_some()
 }
 
@@ -720,18 +729,27 @@ pub(crate) fn ends_in_editor(lines: &[String]) -> bool {
     read_composer_rows(lines, false).is_some()
 }
 
+/// Whether the last row stands right under the editor and ends where the editor's rule ends.
+/// The client aligns its model to that edge. Beside a draft the keys are gone, and the mode
+/// can be missing, too.
+fn ends_with_the_rule(rows: &[String]) -> bool {
+    matches!(rows, [.., end, last]
+        if lower_rule(end.trim()) && reach(end.trim_end()) == reach(last.trim_end()))
+}
+
 fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<ComposerRows<'_>> {
     let end = lines.iter().rposition(|row| !row.trim().is_empty())? + 1;
     let start = end.saturating_sub(COMPOSER_TAIL_ROWS);
     let rows = &lines[start..end];
     let footer = rows.last()?.trim();
     let shortcuts = strip_prefix_norm_words(footer, "? for shortcuts").is_some();
-    let working = strip_prefix_norm_words(footer, "esc to cancel").is_some();
-    let shown_footer = shortcuts || working || model_footer(footer);
+    let working = works(footer);
+    let known_footer = shortcuts || working || mode_footer(footer);
+    let shown_footer = known_footer || ends_with_the_rule(rows);
     let [body @ .., end] = &rows[..rows.len() - usize::from(shown_footer)] else {
         return None;
     };
-    if !rule(end.trim()) {
+    if !lower_rule(end.trim()) {
         return None;
     }
     let top = body.iter().rposition(|row| rule(row.trim()))?;
@@ -767,7 +785,8 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
             Composer::WorkingDraft
         }));
     }
-    if is_empty && !shown_footer && require_idle_footer {
+    // The client draws the model first and the mode a frame later.
+    if is_empty && !known_footer && require_idle_footer {
         return None;
     }
     let mut rows = with_rows(if is_empty {
@@ -965,10 +984,16 @@ mod tests {
             folder(&live),
             Some(("/tmp/vapor-fixture/project".to_string(), 0))
         );
-        // The model footer can be drawn under it.
-        let mut footed = live.clone();
-        footed.push("                          auto · Gemini 4 Carbon · medium");
-        assert!(folder(&footed).is_some());
+        // The client's last row can be drawn under it, with or without a mode.
+        for footer in [
+            "                          auto · Gemini 4 Carbon · medium",
+            "                                 Gemini 4 Carbon · medium",
+            "                                   Claude Opus 5.5 (High)",
+        ] {
+            let mut footed = live.clone();
+            footed.push(footer);
+            assert!(folder(&footed).is_some(), "{footer}");
+        }
         let mut moved = live.clone();
         moved[8] = "  Yes, I trust this folder";
         moved[9] = "> No, exit";
@@ -1202,6 +1227,20 @@ mod tests {
             read(&["⣷  Generating...", RULE, "> /btw Vapor: hi", RULE, WORKING]),
             Some(Composer::WorkingDraft)
         );
+        // A narrow terminal has room for the keys only, or for the start of them.
+        for queued in [
+            "  Press up to edit queued messages     auto · Gemini 4 Carbon · medium",
+            "  Press up to edit queued messages            Gemini 4 Carbon · medium",
+            "  Press ctrl+e to edit queued messages",
+            "  Press up to edit queued mess",
+        ] {
+            for (draft, state) in [
+                (">", Composer::WorkingEmpty),
+                ("> And one more.", Composer::WorkingDraft),
+            ] {
+                assert_eq!(read(&[RULE, draft, RULE, queued]), Some(state), "{queued}");
+            }
+        }
         for draft in [
             &[RULE, "> fix the build", RULE, FOOTER][..],
             &[RULE, ">", "", RULE, FOOTER],
@@ -1253,21 +1292,120 @@ mod tests {
         }
     }
 
+    /// The client's last row: `keys` at the left, `model` at the edge where the rule ends.
+    fn last_row(keys: &str, model: &str) -> String {
+        let gap = reach(RULE) - reach(keys);
+        format!("{keys}{model:>gap$}")
+    }
+
+    /// No mode stands there on an account without auto mode, or when the person wants to be
+    /// asked. The keys leave with the first letter, so only the model stays.
     #[test]
-    fn the_footer_names_the_mode_or_a_known_model() {
-        for row in [
-            "auto · Gemini 4 Carbon · medium",
-            "plan · Gemini 4 Hydrogen",
-            "esc to cancel     accept-edits · Claude Opus · high",
+    fn a_draft_needs_no_mode_and_no_known_model_under_it() {
+        for (keys, model) in [
+            ("", "Gemini 4 Carbon · high"),
+            ("", "Claude Opus 5.5 (High)"),
+            ("", "Another model · high"),
+            ("", "Gemini 4 Carbon · high · ▅ 60%(4d)"),
+            ("", "plan · Claude Opus 5.5 (High) · ▅ 60%(4d)"),
+            ("", "Claude Opus 5.5 (High) · ⚑ 1 needs you · alt+[ agents"),
+            ("press ctrl+c again to exit", "Gemini 4 Carbon · high"),
         ] {
-            assert!(model_footer(row), "{row}");
+            let last = last_row(keys, model);
+            for draft in [
+                &[RULE, "> Do the small task.", RULE, &last][..],
+                &[RULE, "> One line", "  and another", RULE, &last],
+            ] {
+                assert_eq!(composer(&screen(draft)), Some(Composer::Draft), "{draft:?}");
+            }
         }
-        // The client draws the model first and the mode a frame later.
+        // A row that ends somewhere else belongs to a list under the editor.
+        for other in ["/model  Set a model", "Gemini 4 Carbon · high"] {
+            let rows = screen(&[RULE, "> /mod", RULE, other]);
+            assert_eq!(composer(&rows), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_rule_under_the_editor_can_say_how_full_the_context_is() {
+        for context in ["ctx 0%", "ctx 100%", "ctx 420k/1M"] {
+            let left = "─".repeat(reach(RULE) - reach(context) - 4);
+            let under = format!("{left} {context} ──");
+            let model = last_row("", "A model · high");
+            for (draft, last, state) in [
+                (">", FOOTER, Composer::Empty),
+                (">", WORKING, Composer::WorkingEmpty),
+                ("> fix the build", FOOTER, Composer::Draft),
+                ("> fix the build", &model, Composer::Draft),
+            ] {
+                let rows = screen(&[RULE, draft, &under, last]);
+                assert_eq!(composer(&rows), Some(state), "{rows:?}");
+            }
+            // The upper rule says nothing.
+            assert_eq!(composer(&screen(&[&under, ">", RULE, FOOTER])), None);
+        }
+        // A draft that names the key is no request.
+        let cue = "Subagent needs approval · ctrl+k approve";
+        let under = format!("{} ctx 3% ──", "─".repeat(40));
+        let draft = format!("> {cue}");
+        let rows = screen(&[RULE, &draft, &under, WORKING]);
+        assert_eq!(subagent_approval_cue(&rows), None);
+        let rows = screen(&[RULE, ">", &under, cue, WORKING]);
+        assert_eq!(subagent_approval_cue(&rows), Some(cue));
+    }
+
+    /// The client draws the model first and the mode a frame later.
+    #[test]
+    fn an_empty_editor_needs_the_keys_or_a_mode_under_it() {
+        for model in ["Gemini 4 Carbon · high", "Claude Opus 5.5 (High)"] {
+            let empty = |last: String| composer(&screen(&[RULE, ">", RULE, &last]));
+            assert_eq!(empty(last_row("", model)), None);
+            assert_eq!(empty(last_row("press ctrl+c again to exit", model)), None);
+            assert_eq!(
+                empty(last_row("? for shortcuts", model)),
+                Some(Composer::Empty)
+            );
+            assert_eq!(
+                empty(last_row("", &format!("accept-edits · {model}"))),
+                Some(Composer::Empty)
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_row_names_a_model_after_a_mode_or_a_known_one() {
+        for (row, before, model) in [
+            ("auto · Gemini 4 Carbon · medium", "auto", "Gemini 4 Carbon"),
+            ("plan · Another model", "plan", "Another model"),
+            (
+                "esc to cancel     accept-edits · Claude Opus · high",
+                "esc to cancel     accept-edits",
+                "Claude Opus",
+            ),
+            (
+                "auto · Another model · high · ▅ 60%(4d)",
+                "auto",
+                "Another model",
+            ),
+            ("Gemini 4 Hydrogen · low", "", "Gemini 4 Hydrogen"),
+            ("Claude Opus 5.5 (High)", "", "Claude Opus 5.5 (High)"),
+            ("GPT-OSS 120B (Medium)", "", "GPT-OSS 120B (Medium)"),
+            (
+                "Gemini 4 Carbon · high · ⚑ 1 needs you · alt+[ agents",
+                "",
+                "Gemini 4 Carbon",
+            ),
+        ] {
+            assert_eq!(footer_model(row), Some((before, model)), "{row}");
+            assert_eq!(mode_footer(row), !before.is_empty(), "{row}");
+        }
         for row in [
-            "Gemini 4 Hydrogen · low",
             "one · two",
             "medium",
             "auto ·  · medium",
+            "The Gemini models",
+            // Codex's last row.
+            "GPT-6.2-Astra high · ~/work",
             "",
         ] {
             assert!(!model_footer(row), "{row}");

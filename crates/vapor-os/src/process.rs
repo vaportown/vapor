@@ -426,19 +426,54 @@ impl WriterScan {
     }
 }
 
+/// The files that a client writes. Its login's data is in `folder`. Vapor starts the client, or
+/// a launcher that starts it, so the client is the first program from `root_pid` down that
+/// writes there. What runs below it says nothing about the conversation: a server, a browser, a
+/// build, or another client. When no program writes there, these are the files of all of them.
+pub fn client_writer_scan(
+    root_pid: u32,
+    folder: &std::path::Path,
+    deadline: Instant,
+) -> WriterScan {
+    let mut level: Vec<u32> = (root_pid != 0).then_some(root_pid).into_iter().collect();
+    while !level.is_empty() {
+        let mut unread = None;
+        for &pid in &level {
+            match writer_scan(pid, false, deadline) {
+                WriterScan::Complete(files) if files.iter().any(|f| f.starts_with(folder)) => {
+                    return WriterScan::Complete(files);
+                }
+                WriterScan::Complete(_) => {}
+                other => unread = Some(other),
+            }
+        }
+        // That one can be the client, and then nothing below it is.
+        if let Some(unread) = unread {
+            return unread;
+        }
+        let below = level.into_iter().flat_map(children);
+        level = below.filter_map(|pid| pid.try_into().ok()).collect();
+    }
+    tree_writer_scan(root_pid, deadline)
+}
+
 /// Inspect a tree before the caller's retry deadline. macOS bounds the wait
 /// for native queries by that same deadline, including any time in the queue.
 pub fn tree_writer_scan(root_pid: u32, deadline: Instant) -> WriterScan {
+    writer_scan(root_pid, true, deadline)
+}
+
+fn writer_scan(root_pid: u32, descendants: bool, deadline: Instant) -> WriterScan {
     if Instant::now() >= deadline {
         return WriterScan::Incomplete;
     }
     #[cfg(target_os = "macos")]
     {
-        macos_writers::scan(root_pid, true, deadline)
+        macos_writers::scan(root_pid, descendants, deadline)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        writable_paths(root_pid, true).map_or(WriterScan::Incomplete, WriterScan::Complete)
+        writable_paths(root_pid, descendants).map_or(WriterScan::Incomplete, WriterScan::Complete)
     }
 }
 
@@ -601,41 +636,39 @@ pub fn clear_orphans(clients: &[u32]) {
 
 /// Whether a program that `pid` started still runs.
 pub fn has_children(pid: u32) -> bool {
+    !children(pid).is_empty()
+}
+
+/// The programs that `pid` started, with those that ended and that it hasn't cleared away.
+fn children(pid: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
-        !children(pid).is_empty()
+        let mut found = Vec::new();
+        let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+        for thread in threads.into_iter().flatten().flatten() {
+            let children = std::fs::read_to_string(thread.path().join("children"));
+            let children = children.unwrap_or_default();
+            found.extend(children.split_whitespace().flat_map(str::parse::<i32>));
+        }
+        found
     }
     #[cfg(target_os = "macos")]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return false;
+            return Vec::new();
         };
-        let mut child: libc::pid_t = 0;
-        let size = std::mem::size_of::<libc::pid_t>() as libc::c_int;
-        // SAFETY: the buffer holds the one process ID that this asks for.
-        unsafe { libc::proc_listchildpids(pid, (&raw mut child).cast(), size) > 0 }
+        let mut found: Vec<libc::pid_t> = vec![0; 1024];
+        let size = std::mem::size_of_val(found.as_slice()) as libc::c_int;
+        // SAFETY: the system writes no more process IDs than the buffer holds.
+        let count = unsafe { libc::proc_listchildpids(pid, found.as_mut_ptr().cast(), size) };
+        found.truncate(count.try_into().unwrap_or(0));
+        found
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = pid;
-        false
+        Vec::new()
     }
-}
-
-#[cfg(target_os = "linux")]
-fn children(pid: u32) -> Vec<libc::pid_t> {
-    let mut found = Vec::new();
-    let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
-    for thread in threads.into_iter().flatten().flatten() {
-        let children = std::fs::read_to_string(thread.path().join("children"));
-        let children = children.unwrap_or_default();
-        found.extend(
-            children
-                .split_whitespace()
-                .flat_map(str::parse::<libc::pid_t>),
-        );
-    }
-    found
 }
 
 #[cfg(target_os = "macos")]
@@ -754,6 +787,41 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert!(hang_up(pid).is_err());
         }
+    }
+
+    /// A Codex session can run a server, a browser, a build, and `codex exec`. Its launcher can
+    /// be the program that Vapor started.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_client_is_the_first_program_that_writes_in_its_logins_folder() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let script = r#"/bin/sh -c '
+            exec 5<&0; i=0
+            while [ $i -lt 70 ]; do cat <&5 >/dev/null & i=$((i+1)); done
+            exec 3>>own
+            /bin/sh -c "exec 3>&- 4>>other; printf .; read -r line"; :'; :"#;
+        let piped = std::process::Stdio::piped;
+        let mut launcher = Command::new("/bin/sh")
+            .current_dir(&folder)
+            .args(["-c", script])
+            .stdin(piped())
+            .stdout(piped())
+            .spawn()
+            .unwrap();
+        let mut ready = launcher.stdout.take().unwrap();
+        ready.read_exact(&mut [0]).unwrap();
+        let later = || Instant::now() + Duration::from_secs(5);
+        let files = client_writer_scan(launcher.id(), &folder, later()).into_files();
+        let files = files.expect("the client answers");
+        assert!(files.contains(&folder.join("own")), "{files:?}");
+        assert!(!files.contains(&folder.join("other")), "{files:?}");
+        // The whole tree is too large for a look at each program.
+        assert_eq!(tree_writer_scan(launcher.id(), later()).into_files(), None);
+        // Every program ends with its input.
+        drop(launcher.stdin.take());
+        launcher.wait().unwrap();
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

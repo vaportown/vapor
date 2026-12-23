@@ -18,7 +18,7 @@ use vapor_notify::{
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
 use vapor_proto::missions::{
-    ANSWER, Author, Edit, Entry, EntryKind, MissionRecord, NO_ANSWER, Schedule, Status,
+    ANSWER, Author, Edit, Entry, EntryKind, Limit, MissionRecord, NO_ANSWER, Schedule, Status,
 };
 
 /// The chat can improve the brief before the manager looks at it for the first time.
@@ -57,7 +57,8 @@ const COLUMNS: &str = concat!(
     "='chat' AND t.deleted=0 ORDER BY t.rowid DESC LIMIT 1),
      max_workers,models,read_to,revision,brief_revision,created,updated,
      (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),
-     CAST(manager AS BLOB)"
+     CAST(manager AS BLOB),
+     (SELECT fuel FROM mission_limits WHERE mission_id=missions.id)"
 );
 
 // Read bytes so that even invalid UTF-8 only stops its own mission. An empty
@@ -161,6 +162,8 @@ pub struct MissionStep {
     pub asks: Vec<NewQuestion>,
     /// The keys of open questions to take back.
     pub withdraw: Vec<String>,
+    /// The person chose another limit.
+    pub limit: Option<Limit>,
 }
 
 fn word<T: serde::Serialize>(value: &T) -> Result<String, String> {
@@ -217,6 +220,7 @@ fn record(row: &SqlRow, status: Status) -> MissionRecord {
             .into_iter()
             .filter_map(|m| serde_json::from_value(m).ok())
             .collect(),
+        limit: number(row, 20).map(|fuel| u32::try_from(fuel).unwrap_or(u32::MAX)),
         read_to: row.get_u64(13),
         revision: row.get_u64(14),
         brief_revision: row.get_u64(15),
@@ -337,17 +341,21 @@ fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<
 
 fn unread(conn: &SqliteConn, mission: &MissionRecord, through: u64) -> Result<Vec<Entry>, String> {
     // The log keeps the notification ID for deduplication. Only the rules get the
-    // question key and selected option in its place. Typed replies have no choice.
+    // question key and selected option in its place. Typed replies have no choice. They
+    // come third, so nothing takes them for one.
     let rows = conn.query_cached(
         "SELECT seq,at,author,kind,text,session_id,
            CASE WHEN kind='answer' THEN (
-             SELECT json_array(substr(n.key,length(?5)+1),json_extract(n.resolution,'$.value'))
+             SELECT CASE json_extract(n.resolution,'$.action')
+               WHEN 'choose' THEN json_array(substr(n.key,length(?5)+1),
+                 json_extract(n.resolution,'$.value'))
+               WHEN 'reply' THEN json_array(substr(n.key,length(?5)+1),NULL,
+                 json_extract(n.resolution,'$.text')) END
              FROM notifications n
              WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
                AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
                AND n.state='resolved' AND CASE WHEN json_valid(n.resolution) THEN
-                 json_extract(n.resolution,'$.reason')='answered'
-                 AND json_extract(n.resolution,'$.action')='choose' END
+                 json_extract(n.resolution,'$.reason')='answered' END
            ) ELSE request_id END
          FROM mission_log l
          WHERE mission_id=?1 AND seq>?2 AND seq<=?3
@@ -700,6 +708,20 @@ fn words(end: &Resolution) -> String {
     }
 }
 
+fn set_limit(conn: &SqliteConn, id: &str, fuel: Option<u32>) -> Result<(), String> {
+    match fuel {
+        Some(fuel) => conn.execute_cached(
+            "INSERT OR REPLACE INTO mission_limits(mission_id,fuel) VALUES(?1,?2)",
+            &[id.into(), u64::from(fuel).into()],
+        ),
+        None => conn.execute_cached(
+            "DELETE FROM mission_limits WHERE mission_id=?1",
+            &[id.into()],
+        ),
+    }
+    .map(drop)
+}
+
 /// Takes back every open question of a mission, whoever asked it.
 fn withdraw_all(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result<(), String> {
     for row in conn.query_cached(
@@ -920,6 +942,9 @@ impl VaporStore {
         if edit.max_workers.is_some_and(|n| !(1..=16).contains(&n)) {
             return Err("A mission has 1 to 16 workers.".into());
         }
+        if edit.limit == Some(Limit::Fuel(0)) {
+            return Err("A limit is at least 1 fuel. To stop a mission, pause it.".into());
+        }
         if let Some(Schedule::Every { secs, next }) = edit.schedule
             && (!(60..=366 * 86_400).contains(&secs) || next <= now)
         {
@@ -933,6 +958,10 @@ impl VaporStore {
             let folder = edit.folder.as_deref().unwrap_or(&old.folder);
             let max_workers = edit.max_workers.unwrap_or(old.max_workers);
             let models = edit.models.as_ref().unwrap_or(&old.models);
+            let limit = edit.limit.map_or(old.limit, Limit::fuel);
+            if by != Author::Person && edit.limit.is_some_and(|new| new.raises(old.limit)) {
+                return Err("Only the person can raise a mission's limit or take it away.".into());
+            }
             let brief = edit.brief.as_ref().filter(|b| **b != old.brief);
             let (every, run_at) = match edit.schedule {
                 Some(Schedule::Every { secs, next }) => (Some(secs), Some(next)),
@@ -957,6 +986,12 @@ impl VaporStore {
             }
             if models != &old.models {
                 changes.push("Changed the allowed models.");
+            }
+            let words;
+            if limit != old.limit {
+                words = limit.map(|fuel| format!("Set the limit to {fuel} fuel in seven days."));
+                changes.push(words.as_deref().unwrap_or("Took the limit away."));
+                set_limit(conn, id, limit)?;
             }
             if changes.is_empty() && brief.is_none() {
                 return Ok(old);
@@ -1248,7 +1283,7 @@ impl VaporStore {
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
                     manager: manager_text(row, 19).to_owned(),
-                    busy: row.get_u64(20) != 0,
+                    busy: row.get_u64(21) != 0,
                     mission,
                     unread,
                 });
@@ -1335,6 +1370,9 @@ impl VaporStore {
             }
             for (to, text) in &step.messages {
                 send(conn, &step.id, to, text, now)?;
+            }
+            if let Some(limit) = step.limit {
+                set_limit(conn, &step.id, limit.fuel())?;
             }
             Ok(true)
         })

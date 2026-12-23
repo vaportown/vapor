@@ -80,13 +80,18 @@ pub(crate) fn compact(text: &str) -> Option<String> {
 
 /// Whether `rows` hold a request, an answer, or something that can't be read. The client also
 /// writes rows of its own between turns: a title, a mode, or the result of background work
-/// that it holds for the next request.
+/// that it holds for the next request. It draws a refusal before it saves it, so that row can
+/// come late too.
 pub(crate) fn has_turn(rows: &str) -> bool {
     let Some(rows) = rows.strip_suffix('\n') else {
         return true;
     };
+    let refused = |line: &&str| {
+        !is_bookkeeping(line) && serde_json::from_str(line).is_ok_and(|row| claude_refused(&row))
+    };
     let mut fold = Fold::default();
-    rows.split('\n').for_each(|line| fold.push(line));
+    let rows = rows.split('\n').filter(|line| !refused(line));
+    rows.for_each(|line| fold.push(line));
     fold.last.is_some() || !fold.newest.is_empty()
 }
 
