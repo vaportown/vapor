@@ -6,7 +6,7 @@ use crate::http::Peer;
 use axum::{Extension, extract::ConnectInfo};
 use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
-use vapor_proto::home::{Effort, Home, Login};
+use vapor_proto::home::Effort;
 use vapor_proto::{
     AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionId, SwapEpoch, TaskAttention,
     missions,
@@ -1000,61 +1000,17 @@ async fn a_title_that_changed_meanwhile_stays() {
     assert_eq!((task.title.as_str(), task.updated_at_secs), ("New", 20));
 }
 
-// ---- The question about summaries ----
-
-fn login(client: Client, state: LoginState) -> Usage {
-    let mut usage = Home::empty().usage;
-    usage.logins.push(Login {
-        id: "one".into(),
-        client,
-        name: "one".into(),
-        plan: None,
-        state,
-        windows: Vec::new(),
-        speed: None,
-        usual_speed: None,
-        sessions: 0,
-        read: None,
-        trouble: None,
-        to_claim: 0,
-        claim_by: None,
-        claims_itself: false,
-        sign_in_expires: None,
-        changed: None,
-        week: None,
-        day: None,
-    });
-    usage
-}
+// ---- The answer about summaries ----
 
 #[tokio::test]
-async fn people_are_asked_about_summaries_until_they_answer() {
+async fn a_no_to_summaries_is_an_answer_and_a_yes_has_a_daily_limit() {
     let state = daemon();
-    let claude = login(Client::Claude, LoginState::Ready);
-
-    // Without a Claude login there is nobody to ask.
-    for nobody in [
-        Home::empty().usage,
-        login(Client::Codex, LoginState::Ready),
-        login(Client::Claude, LoginState::SignedOut),
-        login(
-            Client::Claude,
-            LoginState::OnHold {
-                until: None,
-                reason: "resting".into(),
-            },
-        ),
-    ] {
-        assert_eq!(summaries(&state, &nobody), Summaries::Off);
-    }
-    assert_eq!(summaries(&state, &claude), Summaries::NotAsked);
-
-    // A no is an answer, so the question doesn't come back.
+    assert_eq!(summary_choice(&state), Ok(None));
     assert_eq!(set_summaries(&state, false).await, Ok(HomeReply::Done));
-    assert_eq!(summaries(&state, &claude), Summaries::Off);
+    assert_eq!(summary_choice(&state), Ok(Some(false)));
 
     assert_eq!(set_summaries(&state, true).await, Ok(HomeReply::Done));
-    assert_eq!(summaries(&state, &claude), Summaries::On);
+    assert_eq!(summary_choice(&state), Ok(Some(true)));
     let db = state.vapor_store().unwrap();
     let stored = db.auto_summary_status(&state.host_id().0, 0).unwrap();
     assert_eq!(stored.source, "all");

@@ -142,8 +142,9 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             }
         }
         Action::Show(setting) | Action::Switch(setting, _) => {
-            switch(settings.row(setting).ok_or(OLD)?);
-            if matches!(action, Action::Show(_)) {
+            let row = settings.row(setting).ok_or(OLD)?;
+            switch(row);
+            if matches!(action, Action::Show(_)) && row.note.is_none() {
                 println!("{}", setting.says());
             }
         }

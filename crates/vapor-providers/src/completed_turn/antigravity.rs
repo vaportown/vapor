@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
 use super::{CompletedTurn, EXPANDED_TAIL_BYTES, MAX_PRIOR_TURNS, read_turn_tail, turn_id};
-use crate::interrupted::{agy_checkpoint, agy_quota, read_tail, record_latest_ms, record_ms};
+use crate::interrupted::{agy_checkpoint, agy_refusal, read_tail, record_latest_ms, record_ms};
 
 pub(crate) fn agy_has_tool_calls(step: &Value) -> bool {
     for key in ["tool_calls", "function_calls"] {
@@ -110,8 +110,8 @@ fn latest_step<'a>(
 ) -> serde_json::Result<Option<(&'a str, Value)>> {
     for line in lines.filter(|line| !line.trim().is_empty()) {
         let step: Value = serde_json::from_str(line)?;
-        // Only the replay check can look past the service's own quota error.
-        if agy_checkpoint(&step) || (at_limit && agy_quota(&step)) {
+        // Only the replay check can look past the service's own refusal.
+        if agy_checkpoint(&step) || (at_limit && agy_refusal(&step)) {
             continue;
         }
         return Ok(Some((line, step)));
@@ -186,8 +186,7 @@ fn reconcile_latest<'a>(
     Err(())
 }
 
-/// A transient error in the preview can authorize a retry only while the
-/// full log has no newer step. A quota error here also supersedes the retry.
+/// A preview error can authorize recovery only while the full log has no newer step.
 /// The caller has verified the preview error at this exact revision.
 #[must_use]
 pub fn antigravity_retry_current(primary: &TranscriptRevision) -> bool {

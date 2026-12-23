@@ -108,9 +108,53 @@ pub fn opencode(home: &Path) -> Vec<Family> {
     families
 }
 
+/// Without a newer reading, a refusal lasts as long as an undated full meter.
+pub(crate) const FRESH_SECS: Secs = 15 * 60;
+
+fn refusal_key(provider: ProviderKind) -> &'static str {
+    match provider {
+        // Existing pools already keep Claude session reports here.
+        ProviderKind::Claude => "vapor.claude.refused",
+        ProviderKind::Codex | ProviderKind::Antigravity => "vapor.model.refused",
+    }
+}
+
+/// A manager knows which family ran even when the client only reports a limit.
+pub fn note_refusal(login: &mut AccountRecord, family: Family, now: Secs) -> bool {
+    family.client() == client(login.provider)
+        && record_refusal(login, &family.name().to_ascii_lowercase(), now)
+}
+
+pub(crate) fn record_refusal(login: &mut AccountRecord, name: &str, now: Secs) -> bool {
+    let reports = login
+        .facets
+        .entry(refusal_key(login.provider).into())
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(reports) = reports.as_object_mut() else {
+        return false;
+    };
+    reports.insert(name.into(), Value::from(now));
+    true
+}
+
+pub(crate) fn refused(login: &AccountRecord, name: &str, now: Secs) -> bool {
+    login
+        .facets
+        .get(refusal_key(login.provider))
+        .and_then(|reports| reports[name].as_u64())
+        .is_some_and(|at| {
+            now.checked_sub(at).is_some_and(|age| age <= FRESH_SECS)
+                && login
+                    .usage
+                    .as_ref()
+                    .is_none_or(|usage| usage.observed_at_secs <= at)
+        })
+}
+
 /// Whether a login has room for a family, and when it returns if not.
 pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
-    let full = full(login, family, now);
+    let name = family.name().to_ascii_lowercase();
+    let full = full(login, &name, now);
     let mut ends: Vec<_> = full.iter().map(|window| window.resets_at_secs).collect();
     match &login.readiness {
         AccountReadiness::Ready => {}
@@ -118,6 +162,9 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
         AccountReadiness::Held { .. } => ends.push(None),
         AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => ends.push(None),
         AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
+    }
+    if ends.is_empty() && refused(login, &name, now) {
+        return Room::UsedUp { until: None };
     }
     if ends.is_empty() {
         return Room::Ready;
@@ -130,7 +177,7 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
 }
 
 /// The full meters that stop a family on this login.
-fn full(login: &AccountRecord, family: Family, now: Secs) -> Vec<&QuotaWindow> {
+fn full<'a>(login: &'a AccountRecord, name: &str, now: Secs) -> Vec<&'a QuotaWindow> {
     let Some(usage) = &login.usage else {
         return Vec::new();
     };
@@ -143,11 +190,10 @@ fn full(login: &AccountRecord, family: Family, now: Secs) -> Vec<&QuotaWindow> {
     // for other companies' models.
     let own = login.provider != ProviderKind::Antigravity || usage.groups.is_empty();
     let shared = usage.five_hour.iter().chain(&usage.weekly).filter(|_| own);
-    let name = family.name().to_ascii_lowercase();
     shared
         .chain(gemini)
         .filter(|window| window_limited(window, usage.observed_at_secs, now))
-        .chain(claude_usage::model_limit_window(login, Some(&name), now))
+        .chain(claude_usage::model_limit_window(login, Some(name), now))
         .collect()
 }
 
@@ -921,6 +967,17 @@ mod tests {
 
         let mut login = Place::new().login("a");
         assert_eq!(room(&login, Family::Fable, NOW), Room::Ready, "no reading");
+        let reason = claude_usage::model_limit_reason("Fable 5.2").unwrap();
+        assert!(claude_usage::note_model_refusal(
+            &mut login,
+            reason,
+            NOW - 1
+        ));
+        assert_eq!(room(&login, Family::Fable, NOW), until(None));
+        assert_eq!(room(&login, Family::Opus, NOW), Room::Ready);
+        assert_eq!(room(&login, Family::Fable, NOW + 900), Room::Ready);
+        login.usage = Some(usage(window(4_000, Some(NOW + 900)), Vec::new()));
+        assert_eq!(room(&login, Family::Fable, NOW), Room::Ready);
         let fable = group("fable", &["fable"], window(10_000, Some(NOW + 500)));
         login.usage = Some(usage(window(4_000, Some(NOW + 900)), vec![fable.clone()]));
         assert_eq!(room(&login, Family::Fable, NOW), until(Some(NOW + 500)));

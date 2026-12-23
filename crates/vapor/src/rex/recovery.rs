@@ -198,7 +198,7 @@ pub(crate) async fn claim(
         // daemons can adopt an ordinary session in its original pane.
         None => restore_with_earlier_host(client, &claim, item, config).await?,
     };
-    Ok(may_continue && item.working && config.auto_continue)
+    Ok(may_continue && config.auto_continue)
 }
 
 async fn restore_with_earlier_host(
@@ -261,7 +261,8 @@ async fn restore_with_earlier_host(
             },
         )
         .await?;
-    Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
+    let working = task.state == TaskState::Working && task.attention.is_none();
+    Ok(settings.continue_work && item.working && working)
 }
 
 /// Registration and the Rex recorder both save the session's launch choices.

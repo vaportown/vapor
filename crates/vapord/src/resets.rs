@@ -7,8 +7,7 @@
 //! logins, Vapor looks after one login at a time. It claims a reset just before the login
 //! reaches its limit, or before the offer ends, and reads the login again to see what came of
 //! it. What Vapor can't or may not claim becomes one item in the person's queue, with the
-//! address. So does a page that has changed, when a login is about to run out. Vapor doesn't
-//! come back to an offer that it couldn't find there.
+//! address. A temporary block gets another look in 15 minutes or at the last call.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,14 +19,17 @@ use vapor_core::usage_outlook::{day, day_and_time};
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
-    PoolEvent, ProviderKind, QuotaWindow, UsageSnapshot,
+    PoolEvent, ProviderKind, UsageSnapshot,
 };
 use vapor_providers::claude_auth;
-use vapor_providers::claude_reset::{Offer, Problem, Seats, USAGE_PAGE, Visit, tried};
+use vapor_providers::claude_reset::{
+    Offer, Problem, Seats, USAGE_PAGE, Visit, needs_reading, tried,
+};
 use vapor_providers::claude_usage::ClaudeUsageReport;
 use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
+use vapor_providers::reset_eligibility::{MeterChange, ResetScope, reset_evidence};
 
 use crate::auto_claim::unattended_allowed;
 use crate::claude_login::{BrowserFactory, default_browser, local_profile, settle, tell};
@@ -80,10 +82,29 @@ struct Seen {
     awaiting_week: bool,
     /// The end of the offer that the person has answered about, if it has one.
     answered: Option<Option<u64>>,
-    /// The end of the offer that Vapor couldn't claim, because the page has changed.
-    left: Option<Option<u64>>,
     /// Why the last look can't tell whether there is an offer.
     unread: Option<Problem>,
+}
+
+impl Seen {
+    fn blocked_end(self) -> Option<u64> {
+        match self.unread {
+            Some(Problem::Blocked(end)) => end,
+            _ => None,
+        }
+    }
+
+    /// The button may lose its date when Claude disables it, even between a look and a press.
+    fn retry_page(self, problem: Problem, ends: Option<u64>, now: u64) -> (u64, Option<Problem>) {
+        match problem {
+            Problem::Blocked(at) => {
+                let end = at.or(self.blocked_end().filter(|end| *end > now)).or(ends);
+                (retry_at(now, end, TRY_AGAIN), Some(Problem::Blocked(end)))
+            }
+            Problem::OtherWords => (check_words_again(now, ends), Some(problem)),
+            _ => (retry_at(now, ends, TRY_AGAIN), Some(problem)),
+        }
+    }
 }
 
 fn lock<T>(notes: &StdMutex<T>) -> MutexGuard<'_, T> {
@@ -99,12 +120,14 @@ impl Notes {
         change(lock(&self.logins).entry(id.clone()).or_default());
     }
 
-    /// Vapor looks at every login and every profile again after the next pass, because the
-    /// person may have signed in somewhere.
+    /// The person may have signed in somewhere. A refresh cannot shorten
+    /// the wait for a disabled or unfamiliar button.
     pub(crate) fn look_again(&self) {
         lock(&self.seats).clear();
         for seen in lock(&self.logins).values_mut() {
-            (seen.look, seen.claim) = (0, 0);
+            if !matches!(seen.unread, Some(Problem::Blocked(_) | Problem::OtherWords)) {
+                (seen.look, seen.claim) = (0, 0);
+            }
         }
     }
 }
@@ -156,51 +179,6 @@ struct Attempt {
     confirmed_at: Option<u64>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Change {
-    Reset,
-    SmallDrop,
-    NoDrop,
-}
-
-/// Claude can keep the same end after a reset. An idle meter that stays idle
-/// proves nothing, even when its end changes with every reading.
-pub(crate) fn meter_change(before: &QuotaWindow, after: &QuotaWindow) -> Change {
-    if after.used >= before.used {
-        Change::NoDrop
-    } else if after.used == BasisPoints::ZERO
-        || before.used.0 - after.used.0 >= vapor_core::quota_history::RESET_DROP
-    {
-        Change::Reset
-    } else {
-        Change::SmallDrop
-    }
-}
-
-/// Compare the same meter on both sides of the claim. The five-hour meter
-/// can be the one that ran out while there was still plenty of week left.
-pub(crate) fn reset_evidence(
-    before: &UsageSnapshot,
-    after: &UsageSnapshot,
-    now: u64,
-) -> Option<Change> {
-    let (old, new) = [
-        (before.five_hour.as_ref(), after.five_hour.as_ref()),
-        (before.weekly.as_ref(), after.weekly.as_ref()),
-    ]
-    .into_iter()
-    .filter_map(|(old, new)| Some((old?, new)))
-    .max_by_key(|(old, _)| old.used)?;
-    let new = new?;
-    if old.used == BasisPoints::ZERO
-        || old.window_secs != new.window_secs
-        || new.resets_at_secs.is_some_and(|at| at <= now)
-    {
-        return None;
-    }
-    Some(meter_change(old, new))
-}
-
 /// Several sessions use a few percent between two readings.
 fn nearly_empty(used: BasisPoints, sessions: u32) -> bool {
     used.0 >= if sessions > 1 { 9_700 } else { 9_900 }
@@ -230,6 +208,23 @@ fn last_call(ends: u64, utc_offset: fn(u64) -> i32) -> u64 {
         22.. => at.saturating_sub(time - 21 * HOUR),
         _ => at,
     }
+}
+
+/// A pause before a press must never skip the last call for that offer.
+fn retry_at(now: u64, ends: Option<u64>, wait: u64) -> u64 {
+    let next = now.saturating_add(wait);
+    ends.map(|end| last_call(end, utc_offset))
+        .filter(|at| *at > now)
+        .map_or(next, |at| at.min(next))
+}
+
+fn check_words_again(now: u64, ends: Option<u64>) -> u64 {
+    // If the words are still unfamiliar at the last call, leave this offer to the person.
+    retry_at(
+        now,
+        ends,
+        ends.map_or(LOOK_EVERY, |end| end.saturating_sub(now)),
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -315,6 +310,12 @@ fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
             format!("{why}."),
             Some("Claim it"),
         ),
+        Stop::Page(Problem::Blocked(_)) => item(
+            Some(&row.id),
+            title,
+            format!("{why}. Check {USAGE_PAGE}."),
+            None,
+        ),
         _ => {
             let body = format!("{why}. You can claim it on {USAGE_PAGE}.");
             item(Some(&row.id), title, body, None)
@@ -393,19 +394,29 @@ impl DaemonState {
             notes.note(id, |seen| seen.awaiting_week = false);
         }
         let nearly_empty = nearly_empty(week.0, row.active_sessions);
-        if !at_limit && (seen.look <= now || (nearly_empty && !seen.nearly_empty)) {
+        if (seen.look <= now && (!at_limit || seen.unread.is_some()))
+            || (!at_limit && nearly_empty && !seen.nearly_empty && seen.unread.is_none())
+        {
+            let ends = self.usage_notes().offer(id, now).and_then(|(ends, _)| ends);
             let found = self.look(&row, bin).await;
-            let (wait, unread) = match &found {
-                Ok(_) => (LOOK_EVERY, None),
-                // The person has to do something first.
-                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => (HOUR, None),
-                // A page that has changed stays like that.
-                Err(Stop::Page(Problem::OtherWords)) => (LOOK_EVERY, Some(Problem::OtherWords)),
-                Err(Stop::Page(problem)) => (TRY_AGAIN, Some(*problem)),
-                Err(_) => (TRY_AGAIN, seen.unread),
+            let (look, unread) = match &found {
+                Ok(offers) => match offers.first() {
+                    Some(offer) if !offer.known => {
+                        seen.retry_page(Problem::OtherWords, offer.ends, now)
+                    }
+                    _ => (now + LOOK_EVERY, None),
+                },
+                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
+                    (retry_at(now, ends, HOUR), None)
+                }
+                Err(Stop::Page(problem)) => {
+                    self.usage_notes().leave(id);
+                    seen.retry_page(*problem, ends, now)
+                }
+                Err(_) => (retry_at(now, ends, TRY_AGAIN), seen.unread),
             };
             notes.note(id, |seen| {
-                (seen.look, seen.nearly_empty) = (now + wait, nearly_empty);
+                (seen.look, seen.nearly_empty) = (look, nearly_empty);
                 seen.unread = unread;
             });
             if let Ok(offers) = found {
@@ -413,6 +424,9 @@ impl DaemonState {
             }
         }
         let seen = notes.seen(id);
+        if matches!(seen.unread, Some(Problem::Blocked(_))) {
+            return self.remind_blocked(&row, now);
+        }
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
             if has_week && week.0.0 < 5_000 {
                 settle(self, &key(RESULT, id));
@@ -430,7 +444,9 @@ impl DaemonState {
         if !due || self.has_tried(id, ends, now) {
             return settle(self, &key(ASK, id));
         }
-        let why = if !by_vapor {
+        let why = if let Some(problem) = seen.unread {
+            Stop::Page(problem)
+        } else if !by_vapor {
             Stop::Page(Problem::OtherWords)
         } else if let Err(why) = self.may_claim(&row) {
             why
@@ -438,14 +454,14 @@ impl DaemonState {
             return;
         } else {
             match self.claim(&row, ClaimRequester::Unattended, bin).await {
-                Ok(()) | Err(Stop::NotDue | Stop::Page(Problem::NoOffer | Problem::Tried)) => {
-                    return;
-                }
+                Ok(())
+                | Err(
+                    Stop::NotDue
+                    | Stop::Page(Problem::NoOffer | Problem::Tried | Problem::Blocked(_)),
+                ) => return,
                 Err(why) => {
-                    notes.note(id, |seen| seen.claim = now + TRY_AGAIN);
-                    if why == Stop::Page(Problem::OtherWords) {
-                        notes.note(id, |seen| seen.left = Some(ends));
-                        self.usage_notes().leave(id);
+                    if !matches!(why, Stop::Page(_)) {
+                        notes.note(id, |seen| seen.claim = retry_at(now, ends, TRY_AGAIN));
                     }
                     why
                 }
@@ -453,6 +469,23 @@ impl DaemonState {
         };
         if seen.answered != Some(ends) {
             tell(self, &key(ASK, id), ask(&row, ends, why, now));
+        }
+    }
+
+    /// A disabled reset may never have appeared among the offers Vapor can claim.
+    fn remind_blocked(&self, row: &AccountRecord, now: u64) {
+        let id = &row.id;
+        let seen = self.resets().seen(id);
+        let key = key(ASK, id);
+        let Some(end) = seen.blocked_end() else {
+            return settle(self, &key);
+        };
+        if now < last_call(end, utc_offset) || now >= end || self.has_tried(id, Some(end), now) {
+            return settle(self, &key);
+        }
+        if seen.answered != Some(Some(end)) {
+            let why = Stop::Page(Problem::Blocked(Some(end)));
+            tell(self, &key, ask(row, Some(end), why, now));
         }
     }
 
@@ -467,10 +500,8 @@ impl DaemonState {
     async fn show_offers(&self, id: &AccountId, offers: Vec<Offer>) {
         let now = Self::now_secs();
         let first = offers.first();
-        let left = self.resets().seen(id).left;
-        let by_vapor = first.is_some_and(|offer| {
-            offer.known && left != Some(offer.ends) && !self.has_tried(id, offer.ends, now)
-        });
+        let by_vapor =
+            first.is_some_and(|offer| offer.known && !self.has_tried(id, offer.ends, now));
         let ends: Vec<_> = offers.into_iter().map(|offer| offer.ends).collect();
         let some = !ends.is_empty();
         self.usage_notes().bank(id, Banked { ends, by_vapor });
@@ -554,13 +585,24 @@ impl DaemonState {
         };
         let row = &enrolled;
         let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
-        let (login, before, within) = if by == ClaimRequester::Person {
+        let journal = self.reset_journal();
+        let person = by == ClaimRequester::Person;
+        let within = if person { PERSON_WITHIN } else { VISIT_WITHIN };
+        let (login, before, verified_at) = if person && !needs_reading(&journal, &id.0) {
             let login = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
-            let before = row.usage.clone();
-            (login, before, PERSON_WITHIN)
+            (login, row.usage.clone(), None)
         } else {
-            self.may_claim(row)?;
-            let ends = ends.ok_or(Stop::Page(Problem::NoOffer))?;
+            if !person {
+                self.may_claim(row)?;
+                if ends.is_none() {
+                    return Err(Stop::Page(Problem::NoOffer));
+                }
+                // A session can ask between two scheduled looks.
+                let seen = self.resets().seen(id);
+                if let Some(problem) = seen.unread.filter(|_| seen.look > now) {
+                    return Err(Stop::Page(problem));
+                }
+            }
             // The pool's numbers can be minutes old, and a reset can't be taken back.
             let (login, report) = self.read_login(row, bin).await.ok_or(Stop::NoAnswer)?;
             let now = Self::now_secs();
@@ -572,21 +614,23 @@ impl DaemonState {
                     report.reset_meter_verified && week.resets_at_secs.is_none_or(|at| at > now)
                 })
                 .ok_or(Stop::NoAnswer)?;
-            if !due(
-                (week.used, week.resets_at_secs),
-                row.active_sessions,
-                ends,
-                now,
-                utc_offset,
-            ) {
-                return Err(Stop::NotDue);
+            if !person {
+                if !due(
+                    (week.used, week.resets_at_secs),
+                    row.active_sessions,
+                    ends.flatten(),
+                    now,
+                    utc_offset,
+                ) {
+                    return Err(Stop::NotDue);
+                }
+                // The person may have turned claims off during the usage check.
+                self.may_claim(row)?;
             }
-            // The person may have turned claims off during the usage check.
-            self.may_claim(row)?;
-            (login, Some(report.snapshot), VISIT_WITHIN)
+            let verified_at = report.snapshot.observed_at_secs;
+            (login, Some(report.snapshot), Some(verified_at))
         };
-        let journal = self.reset_journal();
-        let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by);
+        let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by, verified_at);
         let pressed = self.visit(id, login.org.clone(), within, press).await;
         let pressed_at = Self::now_secs();
         let confirmed_at = match pressed {
@@ -595,6 +639,15 @@ impl DaemonState {
                 if problem == Problem::NoOffer {
                     self.show_offers(id, Vec::new()).await;
                     self.resets().note(id, |seen| seen.look = 0);
+                } else if !person && problem != Problem::Tried {
+                    self.usage_notes().leave(id);
+                    self.resets().note(id, |seen| {
+                        (seen.look, seen.unread) =
+                            seen.retry_page(problem, ends.flatten(), pressed_at);
+                    });
+                    if matches!(problem, Problem::Blocked(_)) {
+                        self.remind_blocked(row, pressed_at);
+                    }
                 }
                 return Err(Stop::Page(problem));
             }
@@ -623,12 +676,17 @@ impl DaemonState {
     /// Claude Code can still show the old week for a while after a successful press.
     async fn confirm(&self, row: &AccountRecord, attempt: &Attempt, bin: &str) {
         let result = key(RESULT, &row.id);
+        let scope = if attempt.confirmed_at.is_some() {
+            ResetScope::Both
+        } else {
+            ResetScope::Weekly
+        };
         let mut evidence = None;
         let mut reading = None;
         for wait in READ_AFTER {
-            // A receipt releases waiters when no reading is available. A
-            // readable meter can still lag the press, so give it time.
-            if wait > 0 && attempt.confirmed_at.is_some() && evidence.is_none() {
+            // With a receipt, take the first reading but don't make sessions
+            // wait for Claude Code to catch up with the page.
+            if wait > 0 && attempt.confirmed_at.is_some() {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -648,12 +706,12 @@ impl DaemonState {
             let Some(change) = attempt
                 .before
                 .as_ref()
-                .and_then(|before| reset_evidence(before, &after, Self::now_secs()))
+                .and_then(|before| reset_evidence(before, &after, Self::now_secs(), scope))
             else {
                 continue;
             };
             evidence = Some(change);
-            if change == Change::Reset {
+            if change == MeterChange::Reset {
                 reading = Some(after);
                 break;
             }
@@ -661,16 +719,10 @@ impl DaemonState {
         if !self.claim_current(row, attempt.revision).await {
             return;
         }
+        let missing = reading.is_none();
         let mut usage = if let Some(reading) = reading {
             reading
-        } else if evidence == Some(Change::NoDrop) {
-            let title = format!("The free reset of {} did nothing", name(row));
-            let body = format!(
-                "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
-                 Look at {USAGE_PAGE}."
-            );
-            return tell(self, &result, item(Some(&row.id), title, body, None));
-        } else if let Some(observed_at_secs) = attempt.confirmed_at.filter(|_| evidence.is_none()) {
+        } else if let Some(observed_at_secs) = attempt.confirmed_at {
             if self
                 .signed_in(row, bin)
                 .await
@@ -684,12 +736,18 @@ impl DaemonState {
                 observed_at_secs,
                 ..Default::default()
             }
+        } else if evidence == Some(MeterChange::NoDrop) {
+            let title = format!("The free reset of {} did nothing", name(row));
+            let body = format!(
+                "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
+                 Look at {USAGE_PAGE}."
+            );
+            return tell(self, &result, item(Some(&row.id), title, body, None));
         } else {
             let title = format!("Vapor couldn't verify the free reset of {}", name(row));
             let body = format!("Check {USAGE_PAGE}.");
             return tell(self, &result, item(Some(&row.id), title, body, None));
         };
-        let missing = evidence.is_none();
         usage.earned_reset_available = self
             .usage_notes()
             .offer(&row.id, Self::now_secs())
@@ -799,7 +857,9 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     let id = AccountId(id.into());
     let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
     let ends = offer.and_then(|(ends, _)| ends);
-    state.resets().note(&id, |seen| seen.answered = Some(ends));
+    state.resets().note(&id, |seen| {
+        seen.answered = Some(seen.blocked_end().or(ends));
+    });
     if action != YES {
         return;
     }

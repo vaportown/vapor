@@ -3,14 +3,17 @@
 set -euo pipefail
 out="${RUNNER_TEMP:?}/result.txt" part=${1:-} failed=0
 
+# Cargo.toml optimizes these for their own tests. Where only others are tested, that takes longer than it saves.
+plain=(--config=profile.test.package.{vapor-core,vapor-home,vapor-providers,vapor-search}.opt-level=0)
+
 # Cargo's options for the packages that a part tests. The parts take about equally long.
 packages() { # part
   case "$1" in
-    test-vapor) echo --package={vapor,vapor-runtime,vapor-os} --features=vapor-os/sqlite-backup ;;
-    test-vapord) echo --package={vapord,vapor-store} ;;
+    test-vapor) echo --package={vapor,vapor-runtime,vapor-os} --features=vapor-os/sqlite-backup "${plain[@]}" ;;
+    test-vapord) echo --package={vapord,vapor-store} "${plain[@]}" ;;
     test-providers) echo --package={vapor-providers,vapor-core} ;;
     test-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-providers,vapor-core} ;;
-    programs | mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} ;;
+    mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} "${plain[@]}" ;;
     mac-core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
     mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
     *) echo --workspace ;;
@@ -85,7 +88,7 @@ pack() {
   fi
   git rev-parse HEAD > target/.lane-base
   rm -rf target/release # Only some runs build it.
-  rm -f target/debug/{vapor,vapord,vapor-plugin-host} # Nobody should try old programs under a new commit's name.
+  rm -f target/debug/{vapor,vapord,vapor-runtime,vapor-plugin-host} # Nobody should try old programs under a new commit's name.
   # Test programs hold much of the same code. A window of 128 MB finds it, and every zstd can read that.
   tar -cf - -C "$HOME" "${PWD#"$HOME"/}/target" .cargo/registry/cache .cargo/registry/index |
     zstd -T0 -3 --long=27 -q -o "$RUNNER_TEMP/base.tar.zst"
@@ -94,9 +97,9 @@ pack() {
 
 # Says what failed, and keeps the whole log of the step beside the result.
 report() { # name, exit code, log
-  if [[ "$2" == 0 ]]; then echo "$1: passed" >> "$out"; return; fi
-  echo "$1: FAILED" >> "$out"
-  python3 -I - "$3" "$RUNNER_TEMP/logs/$1.log" >> "$out" <<'PY' || true
+  if [[ "$2" == 0 ]]; then echo "$1: passed"; return; fi
+  echo "$1: FAILED"
+  python3 -I - "$3" "$RUNNER_TEMP/logs/$1.log" <<'PY' || true
 import re, sys
 from pathlib import Path
 
@@ -129,7 +132,7 @@ if len(shown) > 300:
 sys.stdout.reconfigure(encoding="utf-8")
 print(*shown, sep="\n")
 PY
-  echo "The whole log: notes/ci/${GITHUB_RUN_ID:-}/result-$part/logs/$1.log" >> "$out"
+  echo "The whole log: notes/ci/${GITHUB_RUN_ID:-}/result-$part/logs/$1.log"
 }
 
 step() { # name, command...
@@ -151,12 +154,14 @@ step() { # name, command...
       # Without the program that it waits for, it may still say what went wrong. If not, Python says where it was.
       pkill -P "$pid" || true
       sleep 3
+      pkill -P "$pid" || true # Cargo has gone on with the next one.
       kill -ABRT "$pid" || true
     fi
   done
   wait "$pid" || code=$?
   tail -n 400 "$log"
-  report "$name" "$code" "$log"
+  report "$name" "$code" "$log" > "$log.report"
+  cat "$log.report" >> "$out" # In one piece, because a step can run beside another.
   return "$code"
 }
 
@@ -169,18 +174,14 @@ speed() {
   return "$code"
 }
 
-# Builds and tests the packages of this part, and keeps the programs for the trial.
-tests() {
-  local name=${part#test-} program
+# Builds the tests of this part.
+build() {
   read -ra which <<< "$(packages "$part")"
-  step "build-$name" cargo test "${which[@]}" --no-run --message-format=short
+  step "build-${part#test-}" cargo test "${which[@]}" --no-run --message-format=short
   ((failed)) || complete
-  mkdir -p "$RUNNER_TEMP/bin"
-  for program in vapor vapord vapor-plugin-host; do
-    [[ ! -f "target/debug/$program" ]] || cp "target/debug/$program" "$RUNNER_TEMP/bin/"
-  done
-  step "tests-$name" cargo test "${which[@]}" --no-fail-fast || failed=1
 }
+
+tests() { step "tests-${part#test-}" cargo test "${which[@]}" --no-fail-fast || failed=1; }
 
 # The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
 long() { # options for the test programs...
@@ -198,19 +199,7 @@ every_ignored_test() {
       /: test$/ && !screen { print "error: no part of scripts/lane.sh runs this ignored test: " $1; lost = 1 } END { exit lost }'
 }
 
-# Uses the programs that the other parts have left, as a person would.
-trial() { # shard, as in 1/2
-  local bins="$RUNNER_TEMP/bins"
-  if [[ ! -f scripts/trial/run.py ]]; then echo "This commit has no trial yet."; return; fi
-  if [[ ! -f "$bins/vapor" || ! -f "$bins/vapord" ]]; then
-    mkdir -p "$RUNNER_TEMP/out"; echo "FAIL: this commit's programs are missing. Did they compile?" | tee "$RUNNER_TEMP/out/result.txt"; return 1
-  fi
-  chmod 755 "$bins"/*
-  bash scripts/stage-trail.sh "$bins"
-  python3 scripts/trial/run.py --bins "$bins" --shard "$1" --out "$RUNNER_TEMP/out"
-}
-
-case "$part" in restore | pack | trial) "$@"; exit ;; esac
+case "$part" in restore | pack) "$@"; exit ;; esac
 : > "$out"
 case "$part" in
   lint)
@@ -223,34 +212,49 @@ case "$part" in
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1 ;;
   mac-core)
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings || failed=1
-    tests ;;
+    build; tests ;;
   test-vapor)
-    tests
+    build; tests
     # It needs a real client.
     long --skip command::opencode::broker::tests::standalone_openrouter ;;
   test-vapord)
-    tests
+    build; tests
     # These need Rex and a real login.
     long --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
       --skip missions::desk::tests::a_real_client_takes_a_turn ;;
   test-providers)
-    tests
+    build; tests
     long ;;
   test-rest)
-    tests
+    build; tests
     step every-ignored-test every_ignored_test || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
     speed || failed=1 ;;
-  programs) tests ;;
   mac-programs)
+    build
+    # These two mostly wait, so they run beside the tests.
+    step restart-guard python3 -X faulthandler scripts/test-daemon-restart-guard.py target/debug/vapor & guard=$!
+    step restart python3 -X faulthandler scripts/test-daemon-restart.py target/debug & restart=$!
     tests
-    step restart-guard python3 -X faulthandler scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
-    step restart python3 -X faulthandler scripts/test-daemon-restart.py target/debug || failed=1 ;;
+    wait "$guard" || failed=1
+    wait "$restart" || failed=1 ;;
   mac-rest)
-    tests
+    build; tests
     speed || failed=1 ;;
+  trial-*)
+    # The parts above build for their tests: such programs open no password store, and a session never moves into an
+    # update. These are like a release's, only not optimized.
+    step build-programs env CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
+      cargo build --locked --bin vapor-runtime --bin vapor-plugin-host --message-format=short
+    complete
+    sh scripts/stage-runtime.sh target/debug "$RUNNER_TEMP/bin"
+    sh scripts/stage-trail.sh "$RUNNER_TEMP/bin"
+    # Uses them as a person would. The saved build keeps what the journeys fetch.
+    step journeys env VAPOR_TRIAL_ASSERTIONS=off VAPOR_TRIAL_CACHE="$PWD/target/trial-cache" \
+      python3 scripts/trial/run.py --bins "$RUNNER_TEMP/bin" --out "$RUNNER_TEMP/look" || failed=1
+    cat "$RUNNER_TEMP/look/result.txt" >> "$out" ;;
   lean)
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
     export PATH="$HOME/.elan/bin:$PATH"

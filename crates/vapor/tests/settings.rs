@@ -25,6 +25,33 @@ fn command(dir: &tempfile::TempDir, daemon: SocketAddr, args: &str) -> Command {
 }
 
 #[test]
+fn the_saved_summary_notice_replaces_the_default_without_changing_anything() {
+    use vapor_proto::settings::SummaryReaders;
+    let dir = tempfile::tempdir().unwrap();
+    let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+    let at = stand_in::serve(move |asked| {
+        assert_eq!(
+            asked.what,
+            format!("GET {}?format={}", wire::FEED, wire::FORMAT)
+        );
+        let mut home = Home::empty();
+        home.settings.rows.push(Row {
+            setting: Setting::SummarizeSessions,
+            on: true,
+            fixed: None,
+            note: Some(notice.into()),
+        });
+        let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+        asked.answer(200, &format!("{line}\n"));
+    });
+    let out = command(&dir, at, "summarize-sessions").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(text.lines().nth(1).unwrap().trim(), notice);
+}
+
+#[test]
 fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
     let dir = tempfile::tempdir().unwrap();
     let writes = Arc::new(Mutex::new(Vec::new()));
@@ -82,7 +109,9 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
     assert!(list.contains("renew-sign-ins") && list.contains("VAPOR_AUTO_RENEW_SIGN_IN"));
     let note = "Trail has no price. Vapor retries every minute.";
     assert!(list.contains(note));
-    assert_eq!(run("summarize-sessions").matches(note).count(), 1);
+    let delayed = run("summarize-sessions");
+    assert_eq!(delayed.matches(note).count(), 1);
+    assert!(!delayed.contains(Setting::SummarizeSessions.says()));
     let one = run("claim-resets");
     assert!(one.contains(Setting::ClaimResets.says()));
     assert!(!one.contains("renew-sign-ins"));
