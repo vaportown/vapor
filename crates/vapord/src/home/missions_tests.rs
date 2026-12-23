@@ -257,7 +257,7 @@ async fn a_chat_that_wants_a_higher_limit_asks_the_person_and_changes_nothing() 
             panic!("{need:?}")
         };
         let answers: Vec<_> = answers.iter().map(|a| a.label.as_str()).collect();
-        assert_eq!(answers, [choice, "Keep 400"]);
+        assert_eq!(answers, [choice, "Keep 400", "Other…"]);
     }
     assert!(!refused(&ask(&state, "person", &set(Limit::Off)).await));
     assert_eq!(limit(), None);

@@ -1165,7 +1165,9 @@ fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
         panic!("{asked:?}");
     };
     let answers: Vec<_> = answers.into_iter().map(|answer| answer.label).collect();
-    assert_eq!(answers, ["Raise it to 1,000", "Wait", "Pause the mission"]);
+    // With the last one, the person types another number.
+    let [raise, wait, pause, other] = ["Raise it to 1,000", "Wait", "Pause the mission", "Other…"];
+    assert_eq!(answers, [raise, wait, pause, other]);
     // The manager says what is left to do, and what it starts waits.
     let (mission, manager) = bed.mission(&id);
     assert_eq!(mission.status_line, "Two tests are left.");
@@ -1179,7 +1181,7 @@ fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
     bed.restart();
     bed.wait(60);
     assert_eq!((bed.panes().len(), bed.asks().is_some()), (1, true));
-    bed.chooses("Raise it to 1,000");
+    bed.chooses(raise);
     bed.uses(&id, 512);
     bed.run();
     assert_eq!(bed.mission(&id).0.limit, Some(1_000));

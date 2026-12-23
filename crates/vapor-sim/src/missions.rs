@@ -1141,7 +1141,9 @@ impl Week {
             let unread = &m.log[m.record.read_to as usize..];
             let sessions = &self.sessions;
             let news = |e: &Entry| match e.kind {
-                EntryKind::Answer | EntryKind::Problem => true,
+                // The rules carry out what the person answers about the limit.
+                EntryKind::Answer => !e.text.starts_with("fuel-limit?"),
+                EntryKind::Problem => true,
                 EntryKind::Result => {
                     let its = e.session.as_ref().and_then(|id| sessions.get(id));
                     m.record.every_secs.is_none() && its.is_some_and(|s| s.doing != Doing::Working)

@@ -81,6 +81,14 @@ Press → on a mission to see how much fuel it used in the last seven days and i
 
 The details say “at least” when Vapor can’t price a part of the work. Codex’s automatic review has no price, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 
+A mission has no limit until you set one. Tell its chat “at most 500 fuel a week,” or set it from your own terminal:
+
+```sh
+vapor mission edit "Tutorial" --limit 500
+```
+
+The limit is for the last seven days. At the limit, no worker starts or gets more work, and workers finish the turn they are in. The manager still tells you what is left to do, and **Needs you** asks once whether to raise the limit, wait, or pause. The mission goes on by itself on the first day that leaves room, and the list names that day. The chat can lower a limit. When it wants a higher one, Vapor asks you. Work without a price doesn’t count toward the limit. `--limit off` takes the limit away.
+
 ## Report from a worker
 
 Inside the mission, leave its ID out. Record the result and use a separate question for any decision you need.

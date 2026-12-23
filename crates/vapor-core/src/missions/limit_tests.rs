@@ -132,7 +132,7 @@ fn a_mission_at_its_limit_starts_nothing_and_asks_the_person_once() {
     bed.act(Author::Person, start("And this.")).unwrap();
     // The worker that runs comes to the end of its turn, and no further.
     bed.finishes(W1, "t1", "Done.");
-    bed.wait(REST);
+    bed.wait(WRITING);
     assert_eq!(bed.last().text, "Done.");
     bed.answer(T0 + 2 * DAY, false, vec![tell("w1", "Go on.")]);
     for _ in 0..5 {
@@ -143,12 +143,13 @@ fn a_mission_at_its_limit_starts_nothing_and_asks_the_person_once() {
     assert!(bed.withdrawn.is_empty());
     let idle = SessionState::Done;
     assert_eq!(bed.shown(true, idle), MissionState::NeedsYou);
-    let until = Some((T0 / DAY + 1) * DAY);
+    let midnight = (T0 / DAY + 1) * DAY;
+    let until = Some(midnight);
     let waits = MissionState::WaitingForUsage { until };
     assert_eq!(bed.shown(false, idle), waits);
 
     // On Saturday, the oldest of the seven days no longer counts.
-    bed.now = until.unwrap();
+    bed.now = midnight;
     bed.uses([0, 112, 0, 0, 0, 0, 0]);
     assert_eq!(bed.withdrawn, [LIMIT]);
     assert!(bed.starts("w3") && bed.starts("w4"));
@@ -281,6 +282,7 @@ fn a_chat_that_wants_more_asks_the_person() {
     // That says nothing about the day on which the mission is at its limit.
     bed.uses([112, 0, 0, 0, 0, 0, 400]);
     assert_eq!(bed.asks.len(), 2);
+    bed.wait(WRITING);
     bed.answer(T0 + 2 * DAY, false, Vec::new());
 
     // Under the same key, this one takes the place of the question about the limit.
@@ -491,7 +493,7 @@ proptest! {
     ) {
         let used = limit + over;
         let more = more(limit, used);
-        prop_assert!(more % limit == 0);
+        prop_assert!(more.is_multiple_of(limit));
         prop_assert!((used + limit / 2..=used + 2 * limit).contains(&more));
     }
 
