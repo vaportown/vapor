@@ -226,7 +226,9 @@ impl Recorder {
 }
 
 /// Keeps the record of the session. It goes when the session ended in order. In every other case
-/// the daemon opens the session again from it, unless the person closed the pane.
+/// the daemon opens the session again from it, unless the person closed the pane. When a newer
+/// one can't be written, for example on a full disk, the last one stays, unless the person has
+/// switched Vapor's approvals off since.
 fn record(
     mut owner: Owner,
     store: Recovery,
@@ -241,8 +243,9 @@ fn record(
     // activity update must neither defer the retry nor cause a probe per event.
     let mut probed = Instant::now();
     let mut retry = Duration::from_secs(2);
+    let mut unwritten = Duration::ZERO;
     loop {
-        let mut delay = Duration::from_secs(if last.is_some() { 15 } else { 2 });
+        let mut delay = Duration::from_secs(if last.is_some() { 15 } else { 2 }).max(unwritten);
         if active.is_some() && owner.server.is_none() {
             delay = delay.min(retry.saturating_sub(probed.elapsed()));
         }
@@ -288,8 +291,17 @@ fn record(
             continue;
         }
         if store.save(&next).is_err() {
-            break;
+            if store.revoked(&next.generation) {
+                break;
+            }
+            let wider = |last: &mut Checkpoint| !state.approved && last.options != next.options;
+            if last.take_if(wider).is_some() {
+                clear(&store, &owner.session);
+            }
+            unwritten = (unwritten * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
+            continue;
         }
+        unwritten = Duration::ZERO;
         let id = next.conversation.clone();
         if ready.send((generation, client.child, id)).is_err() {
             return;
@@ -365,6 +377,9 @@ mod tests {
             ("the client is gone, and the wrapper fails", true),
             ("nobody can read the client's conversation", true),
             ("a signal ends the client and the wrapper", true),
+            ("the disk is full, and the wrapper fails", true),
+            ("approvals end on a full disk, and the wrapper fails", false),
+            ("recovery is off, and the wrapper fails", false),
             ("the person ends the client", false),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -403,10 +418,39 @@ mod tests {
             let recorder = std::thread::spawn(move || record(owner, files, rx, notify));
             tx.send(Change::Client(1, Some(Box::new(client)))).unwrap();
             assert_eq!(ready.recv(), Ok((1, child.id(), ID.to_owned())));
-            let saved = store.get(&reference(&session));
+            let mut saved = store.get(&reference(&session));
             assert!(saved.is_some());
+            let earlier = |task_id: &str| {
+                let subject = vapor_proto::session_approval::Subject {
+                    host_id: "here".into(),
+                    task_id: task_id.into(),
+                    created_at_secs: 1,
+                    session_id: session.0.clone(),
+                };
+                tx.send(Change::Registered(subject)).unwrap();
+            };
             if case.starts_with("nobody") {
                 std::fs::remove_file(&file).unwrap();
+            } else if case.starts_with("recovery is off") {
+                store.configure(None).unwrap();
+                earlier("session-earlier");
+            } else if case.starts_with("approvals end") {
+                let approved = Activity {
+                    working: false,
+                    approved: true,
+                };
+                tx.send(Change::Activity(approved)).unwrap();
+                assert!(ready.recv().is_ok(), "{case}");
+                earlier(&"x".repeat(20_000));
+            } else if case.starts_with("the disk") {
+                // A record is never this long, so it fails as on a full disk. The next one fits.
+                earlier(&"x".repeat(20_000));
+                earlier("session-earlier");
+                assert!(ready.recv().is_ok(), "{case}");
+                saved = store.get(&reference(&session));
+                let terminal = saved.as_ref().and_then(|it| it.earlier_terminal.as_deref());
+                assert_eq!(terminal, Some("session-earlier"));
+                earlier(&"x".repeat(20_000));
             } else {
                 child.kill().unwrap();
                 child.wait().unwrap();
@@ -420,14 +464,18 @@ mod tests {
                 working: true,
                 approved: false,
             };
-            tx.send(Change::Activity(activity)).unwrap();
-            if case.starts_with("a signal") || !kept {
+            // Without recovery it has stopped by itself.
+            let _ = tx.send(Change::Activity(activity));
+            if case.starts_with("a signal") || case.starts_with("the person") {
                 tx.send(Change::Over).unwrap();
             }
             drop(tx);
             recorder.join().unwrap();
             let left = store.get(&reference(&session));
             assert_eq!(left, saved.filter(|_| kept), "{case}");
+            let files = home.path().join(".local/state/vapor/rex-recovery");
+            let on_disk = files.join(reference(&session)).exists();
+            assert_eq!(on_disk, kept, "{case}");
             let _ = child.kill();
             let _ = child.wait();
         }
