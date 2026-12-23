@@ -728,7 +728,7 @@ mod tests {
         let misses = |kinds: &[SwitchMiss]| {
             kinds
                 .iter()
-                .map(|&kind| ("b".into(), kind))
+                .map(|kind| ("b".into(), kind.clone()))
                 .collect::<Vec<_>>()
         };
         for ineligible in [
