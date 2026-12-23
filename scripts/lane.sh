@@ -169,7 +169,7 @@ step() { # name, command...
 speed() {
   [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
   local code=0
-  step speed cargo test --release -p vapor-home -- --ignored --nocapture || code=1
+  step speed cargo test --release -p vapor-providers --test measure_long -- --ignored --nocapture || code=1
   grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out" || true
   return "$code"
 }
