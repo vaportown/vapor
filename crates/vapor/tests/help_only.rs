@@ -1,0 +1,280 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Somebody who asks for help or for a version gets a text. Vapor asks no daemon for it, takes
+//! no login, starts no other program, and writes no file. A word that a command doesn't know is
+//! an error.
+
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use vapor::completions::COMMANDS;
+use vapor_test_support::write_executable;
+
+const CLIENTS: [&str; 3] = ["claude", "codex", "agy"];
+
+struct Ran {
+    typed: String,
+    output: Output,
+    /// Somebody connected to the daemon's address.
+    asked: bool,
+    /// What is in the home folder afterwards. It was empty.
+    left: Vec<String>,
+}
+
+impl Ran {
+    fn said(&self) -> String {
+        String::from_utf8_lossy(&self.output.stdout).into_owned()
+    }
+
+    fn complained(&self) -> String {
+        String::from_utf8_lossy(&self.output.stderr).into_owned()
+    }
+
+    fn exit(&self) -> Option<i32> {
+        self.output.status.code()
+    }
+
+    fn touched_nothing(&self) -> bool {
+        !self.asked && self.left.is_empty()
+    }
+}
+
+/// `vapor` beside stand-ins for each program that it could start. A client and Vapor Trail print
+/// how they were started. Each other one leaves a file in the home folder.
+fn programs() -> TempDir {
+    let vapor = Path::new(env!("CARGO_BIN_EXE_vapor"));
+    let dir = tempfile::tempdir_in(vapor.parent().unwrap()).unwrap();
+    std::fs::hard_link(vapor, dir.path().join("vapor")).unwrap();
+    let speaks = "#!/bin/sh\necho \"${0##*/} $*\"\n";
+    for name in CLIENTS.iter().chain([&vapor_providers::trail::EXECUTABLE]) {
+        write_executable(dir.path().join(name), speaks, 0o755);
+    }
+    let leaves = "#!/bin/sh\necho \"$0 $*\" >> \"$HOME/started\"\n";
+    for name in [
+        "launchctl",
+        "systemctl",
+        "rex",
+        "opencode",
+        "ollama",
+        "vapord",
+    ] {
+        write_executable(dir.path().join(name), leaves, 0o755);
+    }
+    dir
+}
+
+async fn run(programs: &Path, typed: String) -> Ran {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", daemon.local_addr().unwrap());
+    let mut vapor = Command::new(programs.join("vapor"));
+    vapor
+        .args(typed.split(' '))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", programs)
+        .env("VAPOR_DAEMON_URL", url)
+        .current_dir(home.path())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(20), vapor.output());
+    tokio::pin!(output);
+    let mut asked = false;
+    let output = loop {
+        tokio::select! {
+            biased;
+            // The connection closes at once, so the command doesn't wait for an answer.
+            _ = daemon.accept() => asked = true,
+            output = &mut output => break output,
+        }
+    };
+    let output = output.unwrap_or_else(|_| panic!("`vapor {typed}` didn't end"));
+    let left = std::fs::read_dir(home.path()).unwrap();
+    Ran {
+        typed,
+        output: output.unwrap(),
+        asked,
+        left: left
+            .map(|file| file.unwrap().file_name().to_string_lossy().into_owned())
+            .collect(),
+    }
+}
+
+/// Runs each command with a home folder and a daemon's address of its own.
+async fn run_all(typed: impl IntoIterator<Item = String>) -> Vec<Ran> {
+    let programs = Arc::new(programs());
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let turns = Arc::new(Semaphore::new(cpus));
+    let mut runs = JoinSet::new();
+    for typed in typed {
+        let (programs, turns) = (Arc::clone(&programs), Arc::clone(&turns));
+        runs.spawn(async move {
+            let _turn = turns.acquire().await.unwrap();
+            run(programs.path(), typed).await
+        });
+    }
+    runs.join_all().await
+}
+
+/// Every command of Vapor's own with each of its parts, as somebody types it.
+fn commands() -> Vec<String> {
+    let mut all = Vec::new();
+    for command in COMMANDS.iter().filter(|c| !CLIENTS.contains(&c.name)) {
+        all.push(command.name.to_owned());
+        let parts = command.subcommands.iter();
+        all.extend(parts.map(|part| format!("{} {part}", command.name)));
+    }
+    // The completions leave these out.
+    all.extend(
+        [
+            "--here",
+            "home",
+            "tui",
+            "sessions input",
+            "rex recovery on",
+            "rex recovery off",
+            "rex restore",
+            "opencode setup login",
+            "history auto-summaries check",
+            "history auto-summaries on",
+            "mission worker start",
+            "mission worker stop",
+            "notification show",
+            "notification answer",
+            "presence set",
+            "attention take",
+            "approve-hook",
+            "native-resume-wrapper",
+        ]
+        .map(String::from),
+    );
+    all
+}
+
+#[tokio::test]
+async fn every_command_prints_its_help_and_does_nothing_else() {
+    let typed = commands().into_iter().map(|command| command + " --help");
+    let typed = typed.chain(
+        [
+            "--help",
+            "-h",
+            "help",
+            // Nothing else in the command counts, also not a mistake or a flag without its value.
+            "harness import foo --help",
+            "harness hold claude:work --reason --help",
+            "daemon install --listen -h",
+            "event ls --after --help",
+            "history forget --help",
+            "search -h words",
+            "dispatch fix the build --help",
+            "ask which one -h",
+        ]
+        .map(String::from),
+    );
+    let mut wrong = Vec::new();
+    for ran in run_all(typed).await {
+        let words = ran.said();
+        // Vapor Trail prints its own.
+        let help = words.contains("vapor ") || words.contains(vapor_providers::trail::EXECUTABLE);
+        if ran.exit() != Some(0) || !help || !ran.touched_nothing() {
+            let (typed, asked, left, output) = (&ran.typed, ran.asked, &ran.left, &ran.output);
+            let error = String::from_utf8_lossy(&output.stderr);
+            wrong.push(format!(
+                "vapor {typed}: {}, asked the daemon: {asked}, left {left:?}, {error}",
+                output.status
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_client_prints_its_own_help_and_version() {
+    let expected = [
+        ("claude --help", "claude --help"),
+        ("claude -h", "claude -h"),
+        ("claude --version", "claude --version"),
+        ("claude -v", "claude -v"),
+        ("claude mcp add --help", "claude mcp add --help"),
+        ("claude --here --no-primer --help", "claude --help"),
+        ("claude --approvals off --session s-1 -v", "claude -v"),
+        ("codex --help", "codex --help"),
+        ("codex exec --help", "codex exec --help"),
+        ("codex -V", "codex -V"),
+        ("agy --help", "agy --help"),
+        ("agy --version", "agy --version"),
+        ("antigravity -h", "agy -h"),
+    ];
+    for ran in run_all(expected.map(|(typed, _)| typed.to_owned())).await {
+        let (_, client) = expected
+            .iter()
+            .find(|(typed, _)| *typed == ran.typed)
+            .unwrap();
+        assert_eq!(ran.said(), format!("{client}\n"), "{:?}", ran.output);
+        assert!(ran.touched_nothing(), "vapor {}", ran.typed);
+    }
+}
+
+#[tokio::test]
+async fn a_word_that_a_command_does_not_know_is_an_error_that_says_what_it_takes() {
+    let expected = [
+        (
+            "harness import foo",
+            "error: unexpected argument `foo` for `vapor harness import`\n\
+             usage: vapor harness import\n",
+        ),
+        (
+            "harness hold claude:work --for 2h",
+            "error: unknown flag `--for` for `vapor harness hold`\n\
+             usage: vapor harness hold <harness-id> [--reason <reason>] [--until <time>]\n",
+        ),
+        (
+            "daemon stop --force",
+            "error: unexpected argument `--force` for `vapor daemon stop`\n\
+             usage: vapor daemon start | restart [--force] | stop | uninstall | status\n",
+        ),
+        (
+            "doctor --fix",
+            "error: unknown flag `--fix` for `vapor doctor`\n\
+             usage: vapor doctor [--json]\n",
+        ),
+        // It says so itself.
+        (
+            "search --all words",
+            "error: usage: vapor search <query> [--project <name>]\n",
+        ),
+    ];
+    for ran in run_all(expected.map(|(typed, _)| typed.to_owned())).await {
+        let (_, error) = expected
+            .iter()
+            .find(|(typed, _)| *typed == ran.typed)
+            .unwrap();
+        assert_eq!(ran.complained(), *error, "vapor {}", ran.typed);
+        assert_eq!(ran.exit(), Some(2), "vapor {}", ran.typed);
+        assert!(!ran.asked && ran.said().is_empty(), "vapor {}", ran.typed);
+    }
+    // Whatever the command, it does nothing with a flag that nobody knows.
+    let typed = commands().into_iter().filter(|command| {
+        // Vapor Trail reads its own flags, and only programs type the next two. `help` answers
+        // with everything.
+        let first = command.split(' ').next().unwrap();
+        !["trail", "approve-hook", "native-resume-wrapper", "help"].contains(&first)
+            // Older versions of clients and of Vapor still start these with more words.
+            && !["presence", "attention"].contains(&first)
+    });
+    let typed = typed.map(|command| format!("{command} --no-such-flag"));
+    let ignored: Vec<_> = run_all(typed)
+        .await
+        .into_iter()
+        .filter(|ran| ran.exit() == Some(0) || ran.asked || ran.complained().is_empty())
+        .map(|ran| format!("vapor {}: {:?}", ran.typed, ran.output))
+        .collect();
+    assert!(ignored.is_empty(), "{}", ignored.join("\n"));
+}
