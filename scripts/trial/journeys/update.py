@@ -39,14 +39,16 @@ def second_login(home):
 
 
 def goes_on(home, session, request, login="bea@example.com"):
-    """The session in its pane with the other login. Its new client is told to read a file that holds the last request."""
+    """The session in its pane with the other login. Its new client has the last request: in the same conversation, or in a file that it is
+    told to read."""
     def found():
         its = [c for c in home.clients() if c["session"] == session.id]
         return its[0] if len(its) == 1 and its[0]["pid"] != session.pid else None
     client = until(found, lambda: f"{session.name} doesn't go on: {(session.tab or home.app).text()[-300:]}", 90)
     told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
     file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
-    home.check(file and request in Path(file[0]).read_text(), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
+    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{home.client(str(client['pid']))['id']}.jsonl")
+    home.check(any(request in f.read_text() for f in files), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
     home.check(client["login"] == login, f"{session.name} goes on as {client['login']}")
     if session.tab:
         session.tab.picture(f"goes-on-{session.name}")
