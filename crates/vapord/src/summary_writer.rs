@@ -396,7 +396,12 @@ pub(crate) async fn qualified_helper(
         candidates.push(account.clone());
     }
     if fallback && candidates.is_empty() {
-        return Err("capacity");
+        // A missing, signed-out, or paused backup must not replace the
+        // reason Claude couldn't write with a wait for capacity.
+        let busy = accounts.iter().any(|account| {
+            fallback::capacity_may_return(account, state.host_id(), &[family.provider()])
+        });
+        return Err(if busy { "capacity" } else { "unqualified" });
     }
     let waiting = if candidates
         .iter()
