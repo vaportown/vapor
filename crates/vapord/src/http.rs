@@ -67,8 +67,8 @@ struct AcquireLease {
     /// The session opens again while no login has room.
     #[serde(default)]
     at_limit: bool,
-    /// The session moves to the one login that it leaves in, and saw so many at work there.
-    /// Another computer doesn't hear how many there are.
+    /// The session moves to the one login with room that it leaves in, and saw so many at work
+    /// there. Another computer doesn't hear how many there are.
     #[serde(default)]
     at_work: Option<u32>,
 }

@@ -17,8 +17,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
@@ -32,6 +32,7 @@ use vapor_proto::{NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
+use vapor_store::locks::{Mutex, MutexGuard};
 
 /// The group of every session in Rex until Rex reports its layout.
 const SOMEWHERE: &str = "";

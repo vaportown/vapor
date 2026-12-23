@@ -632,6 +632,8 @@ pub struct LaunchAnswerer<Q> {
     first_seen: Option<Instant>,
     left: Option<LeftToPerson>,
     acted_on: Option<Q>,
+    /// The moves, `acted_on`, and `last_sent` from before the last key.
+    undo: Option<(u32, Option<Q>, Option<Instant>)>,
     pace: Pace,
 }
 
@@ -654,6 +656,7 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             reading: None,
             reading_since: started,
             acted_on: None,
+            undo: None,
             last_sent: None,
             moves: 0,
             answered: false,
@@ -793,6 +796,7 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             }
         }
         let step = question.next_step();
+        let before = (self.moves, self.acted_on.clone(), self.last_sent);
         if step == FolderStep::Confirm {
             self.answered = true;
         } else {
@@ -802,9 +806,19 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             }
             self.moves += 1;
         }
+        self.undo = Some(before);
         self.acted_on = Some(question.clone());
         self.last_sent = Some(now);
         Some(modes.key_for(step))
+    }
+
+    /// The client wrote something before the key could go out, so it never got the key. The
+    /// next pass reads that and decides again, until the same deadline.
+    pub(crate) fn key_deferred_for_output(&mut self) {
+        if let Some((moves, acted_on, last_sent)) = self.undo.take() {
+            self.answered = false;
+            (self.moves, self.acted_on, self.last_sent) = (moves, acted_on, last_sent);
+        }
     }
 
     /// A withheld or failed key cannot confirm the displayed choice. The
@@ -915,6 +929,14 @@ impl AccountCopier {
             self.copied_at = Some(SystemTime::now());
         }
         Some(key)
+    }
+
+    pub(crate) fn key_deferred_for_output(&mut self, stage: AccountCopyStage) {
+        match stage {
+            AccountCopyStage::OtherAccount => self.other.key_deferred_for_output(),
+            AccountCopyStage::ConfirmCopy => self.confirm.key_deferred_for_output(),
+        }
+        self.copied_at = None;
     }
 
     pub(crate) fn key_withheld(&mut self, stage: AccountCopyStage) {

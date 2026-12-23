@@ -14,8 +14,8 @@ use crate::home::{No, missions, models, usage};
 use crate::state::DaemonState;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::missions::{
     Do, Doing, Folder, How, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage,
@@ -31,6 +31,7 @@ use vapor_proto::{AccountId, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
 use vapor_store::VaporStore;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_store::missions::{Managed, MissionStep, NewEntry, NewQuestion};
 
 /// How many entries of the log a turn reads at least.
@@ -428,6 +429,7 @@ impl Desk {
             folder,
             usual: missions::mission_choice(&self.state, mission).family,
             week: self.state.used().of(&mission.id).week,
+            count_fails: self.state.used().fails(),
         };
         // Settle a paused opening like a lost reply. Even after a restart,
         // a fence tells us it was cancelled and costs no worker retry.

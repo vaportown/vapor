@@ -1012,7 +1012,7 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientUse {
     pub client: Client,
-    /// The same forecast as for all logins, from this client's alone.
+    /// The forecast for the logins of this client, with the work that moves there.
     pub outlook: Outlook,
     /// Percent left. 100 is a full week on every login that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]

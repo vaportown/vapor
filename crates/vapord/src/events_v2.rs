@@ -5,8 +5,8 @@
 //! retention, and the `/v2` routes that serve the log, behind the page guard.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -24,6 +24,7 @@ use vapor_events::{
     StreamFrame, Timestamp, reconcile,
 };
 use vapor_proto::{AccountId, PoolEvent};
+use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::{Deadline, EventFilter, SystemClock, WaitClock};
 
 use crate::http::Peer;

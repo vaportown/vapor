@@ -13,7 +13,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::order::{self, Offered, Step};
@@ -35,6 +34,7 @@ use vapor_providers::at_limit::describe;
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
 use vapor_providers::opencode::routing::REVIEWED;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_telemetry::fsutil::write_private_atomic;
 
 /// OpenCode has no login record. Its wrapper uses this name too.

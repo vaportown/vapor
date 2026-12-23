@@ -148,10 +148,10 @@ pub enum Renewal {
 /// Abstract pool transport implemented by HTTP/UDS client and by `SimNet` in DST.
 pub trait PoolTransport: Send + Sync {
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String>;
-    /// For a move to the one login that the request leaves in. `at_work` sessions worked there
-    /// when this one looked. With more by now another one was faster, and this one gets none and
-    /// looks again. So sessions that look at once don't crowd on one login. With `use_reserve`
-    /// the person lets it use what is left for mission managers.
+    /// For a move to the one login with room that the request leaves in. `at_work` sessions
+    /// worked there when this one looked. With more by now another one was faster, and this one
+    /// gets none and looks again. So sessions that look at once don't crowd on one login. With
+    /// `use_reserve` the person lets it use what is left for mission managers.
     fn acquire_next(
         &self,
         req: AcquireLeaseRequest,

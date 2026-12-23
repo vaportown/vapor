@@ -26,6 +26,12 @@ EXPECTED = {
     "screen::kani_proofs::proof_escaped_byte_invariants": (
         "escape moves the rows down",
     ),
+    "screen::kani_proofs::proof_character_of_several_bytes_invariants": (
+        "the last byte makes a character",
+    ),
+    "screen::kani_proofs::proof_character_of_any_width_invariants": (
+        "a wide character begins in the next row", "a mark joins the character before it",
+    ),
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
     ),
@@ -42,6 +48,7 @@ EXPECTED = {
 SCREEN_ASSERTIONS = {
     "screen.rows() == rows", "screen.cols() == cols", "screen.grid().len() == rows",
     "row.len() == cols", "screen.scrollback_len() <= max_scrollback", "r < rows", "c < cols",
+    "row[0] != WIDE_END", "state.marks.iter().all(|(col, _)| *col < cols)",
 }
 
 

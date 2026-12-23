@@ -18,13 +18,14 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 use tokio::time;
 use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
+use vapor_store::locks::{Mutex, MutexGuard};
 
 mod screen;
 mod shell;

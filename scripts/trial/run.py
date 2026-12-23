@@ -27,6 +27,7 @@ def alone(name, root, programs, out):
         JOURNEYS[name](home)
         if not name.startswith("update"):  # The version before this one did that, and there its programs still run.
             home.none_killed()
+            home.none_panicked()
     except Skip as e:
         home.end()
         print(e, flush=True)

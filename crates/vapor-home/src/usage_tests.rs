@@ -1065,7 +1065,7 @@ fn an_open_login_says_everything_about_it() {
         Signed in   2d ago, by you
 
         ● Fix the flaky upload test  Opus high   2m
-        ! Add rate limits to the public API  Opus high   3m
+        ? Add rate limits to the public API  Opus high   3m
 
   Add a login…    Settings"
     );
@@ -1902,7 +1902,7 @@ fn the_preview_shows_both_limits_with_their_curves_and_the_sessions() {
             " Signed in   2d ago, by you",
             "",
             " ● Fix the flaky upload test  Opus high   2m",
-            " ! Add rate limits to the public API  Opus high   3m",
+            " ? Add rate limits to the public API  Opus high   3m",
         ]
     );
     assert!(lines.iter().all(|line| line.key == "claude-b"));

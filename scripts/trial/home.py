@@ -379,6 +379,12 @@ class Home:
             self.picture(picture, self.app.text())
         return text
 
+    def none_panicked(self):
+        """A thread that panics ends only its own work, so the journey may not have noticed."""
+        for file in (self.x / "logs").glob("*.log"):
+            text = file.read_text("utf-8", "replace")
+            self.check("panicked at" not in text, f"{file.name}: {' '.join(text[text.find('panicked at'):].split())[:400]}")
+
     def none_killed(self):
         """A Claude that is killed within ten seconds of its start leaves a mark, and draws another screen the next time."""
         for file in self.root.rglob(".claude.json"):

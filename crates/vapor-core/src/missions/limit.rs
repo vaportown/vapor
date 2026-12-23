@@ -7,15 +7,21 @@
 //! their end. The chat goes on, and so does the manager, which can say what is left to do. The
 //! person is asked once whether to raise the limit, wait, or pause. When enough of the seven
 //! days is over, the mission goes on by itself.
+//!
+//! Without a count, a mission may be at its limit, so nothing new starts. When Vapor can't count
+//! at all, the person is asked once whether to go on without it.
 
 use super::*;
 
 /// The key of the question about the limit.
 pub(super) const LIMIT: &str = "fuel-limit";
+/// The key of the question that Vapor asks when it can't count.
+pub(super) const COUNT: &str = "fuel-count";
 const RAISE: &str = "Raise it to ";
 const TAKE_AWAY: &str = "Take the limit away";
 const KEEP: &str = "Keep ";
 const WAIT: &str = "Wait";
+const GO_ON: &str = "Go on without the count";
 
 /// One fuel in the parts that [`Week`] counts. No price of a token is finer than one of them.
 pub const FUEL: u128 = 100_000_000_000;
@@ -74,6 +80,30 @@ pub struct Held {
     pub waits_at: Option<u32>,
     /// The newest answer that was carried out.
     pub heard: u64,
+    pub count: Count,
+}
+
+/// Whether anybody can say what the mission used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Count {
+    #[default]
+    Works,
+    /// Vapor can't count, and has asked the person about it.
+    Fails,
+    /// The person lets the mission go on all the same.
+    Waived,
+}
+
+impl Count {
+    /// What the list says before the manager's own words.
+    pub fn words(self) -> Option<&'static str> {
+        match self {
+            Self::Works => None,
+            Self::Fails => Some("Vapor can't count its fuel, so nothing new starts."),
+            Self::Waived => Some("Goes on without a count of its fuel."),
+        }
+    }
 }
 
 /// The mission is at its limit.
@@ -125,7 +155,7 @@ pub fn weekday(at: Secs, now: Secs, utc_offset: i32) -> String {
     DAYS[(number(at) % 7) as usize].into()
 }
 
-/// The person's answer to the question about the limit.
+/// The person's answer to a question about the limit or the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reply {
     Raise(Limit),
@@ -134,6 +164,7 @@ pub(super) enum Reply {
     Pause,
     /// A number that the person typed.
     Set(u32),
+    GoOn,
 }
 
 /// Reads an answer. The rules get a choice as [`raise`] and [`keep`] write it.
@@ -155,6 +186,12 @@ pub(super) fn reply(entry: &Entry) -> Option<Reply> {
         [Some(key), None, Some(typed)] if key == LIMIT => {
             Limit::read(amount(typed)).map(Reply::Set)
         }
+        [Some(key), Some(choice)] if key == COUNT => match choice.as_str() {
+            GO_ON => Some(Reply::GoOn),
+            WAIT => Some(Reply::Keep),
+            PAUSE => Some(Reply::Pause),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -164,9 +201,12 @@ fn amount(typed: &str) -> &str {
     typed.strip_suffix("fuel").unwrap_or(typed).trim()
 }
 
-/// What to say when the person answers the question with a number that isn't clear. The manager
-/// reads an answer in words.
+/// What to say when nobody could carry out what the person typed. The manager reads any other
+/// answer in words.
 pub fn unclear(question: &str, answer: &str) -> Option<&'static str> {
+    if question.rsplit('/').next() == Some(COUNT) {
+        return Some("Choose one of the three answers.");
+    }
     let typed = amount(answer);
     let is_number = typed.contains(|c: char| c.is_ascii_digit())
         && !typed.contains(|c: char| c.is_alphabetic());
@@ -206,9 +246,11 @@ pub(super) fn more(limit: u32, used: u32) -> u32 {
 }
 
 impl View<'_> {
-    /// Nobody has counted since Vapor started, so the mission may be at its limit.
-    pub(super) fn uncounted(&self) -> bool {
-        self.mission.limit.is_some() && self.seen.week.is_none()
+    /// Nobody can say now whether the mission is at its limit, and the person hasn't let it go
+    /// on all the same.
+    pub(super) fn uncounted(&self, manager: &Manager) -> bool {
+        let waived = manager.limit.count == Count::Waived;
+        self.mission.limit.is_some() && self.seen.week.is_none() && !waived
     }
 
     /// A session asks for more than the person allows. Only the person can say yes.
@@ -250,21 +292,27 @@ impl Work<'_> {
     pub(super) fn limit(&mut self) {
         let limit = self.answers();
         let active = self.active();
+        let limited = limit.filter(|_| active);
         let held = &mut self.step.manager.limit;
         if held.asked.is_some_and(|asked| limit != Some(asked)) {
             held.asked = None;
             self.step.withdraw.push(LIMIT.into());
         }
         held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
-        let full = match (limit.filter(|_| active), self.view.seen.week) {
-            // Vapor started a moment ago, and still counts. Nothing new starts until then.
-            (Some(_), None) => return self.hold_openings(),
+        if (limited.is_none() || self.view.seen.week.is_some())
+            && std::mem::take(&mut held.count) != Count::Works
+        {
+            self.step.withdraw.push(COUNT.into());
+        }
+        // Without a count or prices, what held the mission back still does, unless its time is
+        // over or somebody has raised the limit.
+        let now = self.view.now;
+        let holds = |full: Full| limited.is_some_and(|its| its <= full.limit) && now < full.until;
+        let stays = held.full.is_some_and(holds);
+        let full = match (limited, self.view.seen.week) {
+            (Some(_), None) => return self.without_a_count(stays),
             (Some(limit), Some(week)) => {
-                // Without prices, what held the mission back still does, unless its time is
-                // over or somebody has raised the limit.
-                let now = self.view.now;
-                let stays = |full: Full| limit <= full.limit && now < full.until;
-                if week.unsure && held.full.is_some_and(stays) {
+                if week.unsure && stays {
                     return;
                 }
                 let until = week.until(limit);
@@ -294,6 +342,32 @@ impl Work<'_> {
         self.ask_for_more(full, &week, &text);
     }
 
+    /// After a start, Vapor still counts for a moment. When it can't, the person may let the
+    /// mission go on. Until then, nothing new starts.
+    fn without_a_count(&mut self, stays: bool) {
+        let held = &mut self.step.manager.limit;
+        if held.count == Count::Waived {
+            return;
+        }
+        if self.view.seen.count_fails && !stays {
+            if held.full.take().is_some() && held.asked.take().is_some() {
+                self.step.withdraw.push(LIMIT.into());
+            }
+            if held.count == Count::Works && !self.step.done {
+                held.count = Count::Fails;
+                self.step.asks.push(Question {
+                    key: COUNT.into(),
+                    question: "Vapor can't count what this mission used, so it may be at its \
+                               limit. No worker starts or gets more work until Vapor can count \
+                               again. Go on without the count, wait, or pause?"
+                        .into(),
+                    choices: vec![GO_ON.into(), WAIT.into(), PAUSE.into()],
+                });
+            }
+        }
+        self.hold_openings();
+    }
+
     /// Takes over what the person answered, and says which limit counts from here on.
     fn answers(&mut self) -> Option<u32> {
         let old = self.view.mission.limit;
@@ -308,6 +382,7 @@ impl Work<'_> {
             self.step.manager.limit.heard = entry.seq;
             match reply {
                 Reply::Pause if self.active() => self.step.status = Status::Paused,
+                Reply::GoOn => self.step.manager.limit.count = Count::Waived,
                 // Somebody has set another limit since, and that one counts.
                 _ if entry.seq < edited => {}
                 Reply::Raise(new) if new.raises(limit) => limit = new.fuel(),

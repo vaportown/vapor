@@ -66,6 +66,8 @@ pub struct Prompt {
     voice: Dictation,
     /// A start that no key asks for, because the last words came after Enter.
     wish: Option<HomeRequest>,
+    /// The effort in the heading has just changed in a way that is worth a short light.
+    flash: bool,
     /// Words came that nobody may send unread. The screen asks for it once.
     unread: bool,
     /// When the last key came.
@@ -257,6 +259,7 @@ impl Default for Prompt {
             files: None,
             voice: Dictation::default(),
             wish: None,
+            flash: false,
             unread: false,
             now: 0,
             came_from: None,
@@ -445,8 +448,11 @@ impl Prompt {
 
     /// The names and commands that fit the word at the cursor.
     fn matches(&self, home: &Home) -> Vec<Word> {
-        let mut names = names::matches(self.word(), home);
-        names.retain(|name| self.voice.hears() || *name != Word::Command(Command::Voice));
+        let typed = self.word();
+        let mut names = names::matches(typed, home);
+        // Where nobody is heard, only somebody who writes it out finds it, and it says why.
+        let voice = self.voice.hears() || self.voice.answers() && typed == "/voice";
+        names.retain(|name| voice || *name != Word::Command(Command::Voice));
         names
     }
 
@@ -910,6 +916,75 @@ impl Prompt {
 
     // ---- Keys ----
 
+    /// Does what a key or a tap asks for, and notes whether it switched Ultra for the model that
+    /// was chosen already.
+    fn noting_ultra(&mut self, home: &Home, does: impl FnOnce(&mut Self) -> Did) -> Did {
+        let now = |prompt: &Self| {
+            let choice = prompt.pick.choice(home);
+            ((choice.target, prompt.asks.len()), choice.ultra)
+        };
+        let (before, ultra) = now(self);
+        let did = does(self);
+        let (after, other) = now(self);
+        self.flash |= before == after && ultra != other;
+        did
+    }
+
+    fn touch(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        self.unsay(cx);
+        self.now = cx.now;
+        let hit = Hit::read(tap);
+        // These three stand for their keys, whatever those do at the moment.
+        let key = match hit {
+            Some(Hit::Speak) => Some(Code::F2),
+            Some(Hit::Undo) => Some(Code::Esc),
+            Some(Hit::Start) => Some(Code::Enter),
+            _ => None,
+        };
+        if let Some(code) = key.filter(|_| ready(home)) {
+            self.started = None;
+            return self.press(Key::plain(code), home, cx);
+        }
+        self.hear(home, cx);
+        if self.voice.sends() {
+            return Did::Done;
+        }
+        self.let_voice(Dictation::stop);
+        if self.field.tap(tap, cell, cx) {
+            self.started = None;
+            self.under = Under::Nothing;
+            return Did::Done;
+        }
+        // Without a login, the row that was tapped is gone.
+        let Some(hit) = hit.filter(|_| ready(home)) else {
+            return Did::Pass;
+        };
+        if hit == Hit::Open {
+            return self.open_started(home);
+        }
+        self.started = None;
+        match &hit {
+            Hit::Pick(word) => return self.choose(word, home),
+            Hit::Login(login) => return self.start_on(login, home),
+            _ => {}
+        }
+        self.accept(home);
+        match hit {
+            Hit::Models => match mem::take(&mut self.under) {
+                Under::Models(_) => {}
+                Under::Folders(_, models) => self.under = Under::back_to(models),
+                _ => self.open_models(home),
+            },
+            Hit::Raise => self.pick.raise(home),
+            Hit::Ultra => self.pick.switch_ultra(home),
+            Hit::Folders => self.open_folders(),
+            Hit::MakeDefault => return self.make_default(home),
+            Hit::Keys => return Did::And(Then::Keys),
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
+        }
+        Did::Done
+    }
+
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         // The words came with this key, so nobody has read them yet.
         if self.hear(home, cx) && key == Key::plain(Code::Enter) {
@@ -1368,7 +1443,7 @@ impl Part for Prompt {
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         self.unsay(cx);
         self.now = cx.now;
-        let did = self.press(key, home, cx);
+        let did = self.noting_ultra(home, |prompt| prompt.press(key, home, cx));
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
             self.started = None;
@@ -1394,58 +1469,11 @@ impl Part for Prompt {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        self.unsay(cx);
-        self.now = cx.now;
-        let hit = Hit::read(tap);
-        // These three stand for their keys, whatever those do at the moment.
-        let key = match hit {
-            Some(Hit::Speak) => Some(Code::F2),
-            Some(Hit::Undo) => Some(Code::Esc),
-            Some(Hit::Start) => Some(Code::Enter),
-            _ => None,
-        };
-        if let Some(code) = key.filter(|_| ready(home)) {
-            self.started = None;
-            return self.press(Key::plain(code), home, cx);
-        }
-        self.hear(home, cx);
-        if self.voice.sends() {
-            return Did::Done;
-        }
-        self.let_voice(Dictation::stop);
-        if self.field.tap(tap, cell, cx) {
-            self.started = None;
-            self.under = Under::Nothing;
-            return Did::Done;
-        }
-        // Without a login, the row that was tapped is gone.
-        let Some(hit) = hit.filter(|_| ready(home)) else {
-            return Did::Pass;
-        };
-        if hit == Hit::Open {
-            return self.open_started(home);
-        }
-        self.started = None;
-        match &hit {
-            Hit::Pick(word) => return self.choose(word, home),
-            Hit::Login(login) => return self.start_on(login, home),
-            _ => {}
-        }
-        self.accept(home);
-        match hit {
-            Hit::Models => match mem::take(&mut self.under) {
-                Under::Models(_) => {}
-                Under::Folders(_, models) => self.under = Under::back_to(models),
-                _ => self.open_models(home),
-            },
-            Hit::Raise => self.pick.raise(home),
-            Hit::Ultra => self.pick.switch_ultra(home),
-            Hit::Folders => self.open_folders(),
-            Hit::MakeDefault => return self.make_default(home),
-            Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
-        }
-        Did::Done
+        self.noting_ultra(home, |prompt| prompt.touch(tap, cell, home, cx))
+    }
+
+    fn flashes(&mut self) -> Option<Tap> {
+        mem::take(&mut self.flash).then(|| Tap(Hit::Raise.tap()))
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
@@ -1603,6 +1631,7 @@ impl Part for Prompt {
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
                 let words = format!("{} is the default.", named(&choice));
                 self.say(Tone::Done, words, until);
+                self.flash = true;
             }
             (Some(Ask::Open(_)), HomeReply::Done) => self.started = None,
             (_, HomeReply::Refused { say, .. }) => self.say(Tone::Low, say, until),
@@ -1620,9 +1649,10 @@ impl Part for Prompt {
                 _ => None,
             })
             .collect();
+        let field = self.voice.kept(&self.field);
         json!({
             "from": self.from,
-            "field": self.field.save(),
+            "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
             "pick": self.pick,
             "unsent": self.unsent,
@@ -1666,6 +1696,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod flash;
     mod instead;
     mod limits;
     mod spoken;
