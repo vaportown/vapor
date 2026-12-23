@@ -16,6 +16,8 @@ pub(crate) type Asked = Arc<Mutex<Vec<Value>>>;
 /// Rex as a test plays it.
 pub(crate) struct FakeRex {
     home: tempfile::TempDir,
+    /// When it says that it started.
+    pub(crate) started: &'static str,
 }
 
 impl Drop for FakeRex {
@@ -29,7 +31,9 @@ impl Drop for FakeRex {
 impl FakeRex {
     pub(crate) fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let rex = Self { home };
+        // This is `STARTED`.
+        let started = "2001-09-09T01:46:40Z";
+        let rex = Self { home, started };
         let made = Command::new("mkfifo").arg(rex.out()).status().unwrap();
         assert!(made.success());
         let folder = rex.home.path().display();
@@ -38,6 +42,15 @@ impl FakeRex {
         let version = concat!("#!/bin/sh\necho vapor ", env!("CARGO_PKG_VERSION"), "\n");
         vapor_test_support::write_executable(rex.home.path().join("vapor"), version, 0o755);
         rex
+    }
+
+    /// The Rex of the next daemon, which reads what the last one wrote down.
+    pub(crate) fn after_restart(&self) -> Self {
+        let later = Self::new();
+        let marks = |fake: &Self| marks_file(fake.home.path());
+        fs::create_dir_all(marks(&later).parent().unwrap()).unwrap();
+        fs::copy(marks(self), marks(&later)).unwrap();
+        later
     }
 
     fn out(&self) -> PathBuf {
@@ -74,14 +87,13 @@ impl FakeRex {
         mut answer: impl FnMut(&Value) -> Option<Value> + Send + 'static,
     ) -> Asked {
         let (home, out) = (self.home.path().to_owned(), self.out());
+        let up = json!({"up": {"started": self.started}});
         let asked = Asked::default();
         let log = Arc::clone(&asked);
         std::thread::spawn(move || {
             // This waits for the daemon to start the program.
             let mut out = OpenOptions::new().write(true).open(out).unwrap();
             let pipe = File::open(home.join(".local/state/vapor/rex.pipe")).unwrap();
-            // This is `STARTED`.
-            let up = json!({"up": {"started": "2001-09-09T01:46:40Z"}});
             writeln!(out, "{up}").unwrap();
             writeln!(out, "{}", json!({"layout": {"groups": groups}})).unwrap();
             for line in BufReader::new(pipe).lines() {
@@ -144,11 +156,11 @@ pub(crate) fn willing(ask: &Value) -> Option<Value> {
     })
 }
 
-pub(super) fn runs(asked: &[Value]) -> Vec<&str> {
+pub(crate) fn runs(asked: &[Value]) -> Vec<&str> {
     asked.iter().filter_map(|ask| ask["run"].as_str()).collect()
 }
 
-pub(super) fn list(asked: &Asked) -> Vec<Value> {
+pub(crate) fn list(asked: &Asked) -> Vec<Value> {
     asked.lock().unwrap().clone()
 }
 
@@ -422,10 +434,7 @@ async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
     assert_eq!(asked[1]["title"], "Fix the build");
 
     // The person renamed it, and made a group of their own with the old name.
-    let later = FakeRex::new();
-    let marks = |fake: &FakeRex| marks_file(fake.home.path());
-    fs::create_dir_all(marks(&later).parent().unwrap()).unwrap();
-    fs::write(marks(&later), fs::read(marks(&fake)).unwrap()).unwrap();
+    let later = fake.after_restart();
     let state = later.daemon();
     let rex = later.serve(
         json!([{"id": "s-9", "name": "Sessions"}, {"id": "made-Sessions", "name": "Agents"}]),
