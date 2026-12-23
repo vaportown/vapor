@@ -2777,8 +2777,19 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     words.flatten().map(str::to_owned).collect()
 }
 
-/// Follows a person through these steps. The error says which rule an answer broke.
-fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
+/// What the screen asks for next. As in the loop of the program, what is on screen can call for
+/// something, too.
+fn next(screen: &mut Screen, asked_for: &mut VecDeque<Effect>) -> Option<Effect> {
+    if asked_for.is_empty() {
+        screen.frame();
+        asked_for.extend(screen.effects());
+    }
+    asked_for.pop_front()
+}
+
+/// Follows a person through these steps, and says which items they answered. The error says which
+/// rule an answer broke.
+fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String> {
     let voice = Voice::pretend();
     let mut parts = screen::parts();
     parts[Which::Queue as usize] = Box::new(Queue::default().with_voice(voice.clone(), true));
@@ -2787,6 +2798,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
     screen.clock(NOW, 0);
     let mut ms = 1_000;
     let mut queue: Vec<Need> = Vec::new();
+    let mut answered = Vec::new();
     // When Enter was pressed for spoken words, and what was there then. They go out later.
     let mut spoken: Option<(u64, HashMap<String, u64>)> = None;
     // Every word that was on screen for a moment, and since when those have been there that are
@@ -2795,15 +2807,15 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
     let start = Act::Feed(vec![(0, 0), (1, 0)]);
     for act in std::iter::once(&start).chain(acts) {
         let pressed = |code| matches!(act, Act::Key(key) if *key == Key::plain(code));
-        let was = voice.now().state;
+        let open = |state| matches!(state, State::Starting | State::Listening | State::Paused);
+        let was = open(voice.now().state);
         match act {
             Act::Key(key) => screen.input(Input::Key(*key), ms),
             Act::Hear(line) => {
-                // The program says nothing when it doesn't run.
-                if voice.now().state != State::Off {
-                    voice.say(line);
-                    screen.learned(ms);
-                }
+                // Nothing hears it unless the voice is on. The screen looks in any case, as it
+                // does when a voice has just ended by a key.
+                voice.say(line);
+                screen.learned(ms);
             }
             Act::Tap(n) | Act::Point(n) => {
                 let rows = screen.frame().rows.iter();
@@ -2836,13 +2848,15 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
                 screen.settle(ms);
             }
         }
-        let sends = voice.now().state == State::Finishing && was != State::Finishing;
-        if pressed(Code::Enter) && sends {
+        let is = open(voice.now().state);
+        if pressed(Code::Enter) && was && !is {
             spoken = Some((ms, there.clone()));
-        } else if pressed(Code::Esc) {
+        } else if pressed(Code::Esc) || is && !was {
+            // The next words need an Enter of their own.
             spoken = None;
         }
-        for effect in screen.effects() {
+        let mut asked_for = VecDeque::new();
+        while let Some(effect) = next(&mut screen, &mut asked_for) {
             let Effect::Ask(number, HomeRequest::Answer { need, seen, given }) = effect else {
                 continue;
             };
@@ -2867,6 +2881,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
             if !by_hand {
                 spoken = None;
             }
+            answered.push(need.clone());
             let labels = match given {
                 Given::One(answer) => vec![answer],
                 Given::Several(answers) => answers,
@@ -2895,8 +2910,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
             }
         }
         let now = on_screen(screen.frame());
-        let open = [State::Starting, State::Listening, State::Paused];
-        if open.contains(&voice.now().state) && !now.contains("Voice") {
+        if open(voice.now().state) && !now.contains("Voice") {
             return Err(format!("nobody sees that it listens after {act:?}"));
         }
         let since = |word: String| {
@@ -2905,7 +2919,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<(), String> {
         };
         there = now.into_iter().map(since).collect();
     }
-    Ok(())
+    Ok(answered)
 }
 
 /// Whatever arrives and whatever the person presses, an answer goes out only by Enter or a tap,
@@ -2923,6 +2937,36 @@ fn only_what_was_on_screen_is_answered_in_thousands_of_walks() {
     walk(3_000);
 }
 
+/// Enter ends a voice that has only just started without a word from its program. The answer goes
+/// out when the screen looks next, and another key can come before that.
+// [queue.show-all] [queue.answer-once]
+#[test]
+fn an_answer_counts_from_the_enter_that_was_pressed_for_it() {
+    let key = |code| Act::Key(Key::plain(code));
+    let ctrl = Act::Key(Key {
+        ctrl: true,
+        ..Key::plain(Code::Enter)
+    });
+    let until = |wait, last: &[Act]| {
+        let first = [
+            Act::Feed(vec![(1, 0)]),
+            key(Code::Down),
+            Act::Wait(400),
+            Act::Feed(vec![(2, 1)]),
+            Act::Wait(wait),
+            key(Code::F2),
+            Act::Hear(DRAFT),
+            key(Code::Enter),
+        ];
+        follow((80, 24), &[&first[..], last].concat())
+    };
+    let once = Ok(vec!["n2".to_owned()]);
+    assert_eq!(until(400, &[ctrl, key(Code::Enter)]), once);
+    assert_eq!(until(400, &[Act::Hear(OVER), key(Code::Enter)]), once);
+    // Nobody has read the request yet, so this Enter confirms nothing.
+    assert_eq!(until(300, &[Act::Wait(900)]), Ok(Vec::new()));
+}
+
 fn walk(cases: u32) {
     let config = ProptestConfig {
         cases,
@@ -2933,7 +2977,7 @@ fn walk(cases: u32) {
         size in proptest::sample::select(vec![(80, 24), (160, 50)]),
         acts in proptest::collection::vec(act(), 1..60),
     )| {
-        let followed = follow(size, &acts);
+        let followed = follow(size, &acts).map(drop);
         prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
     });
 }
