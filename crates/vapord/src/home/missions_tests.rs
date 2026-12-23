@@ -1074,3 +1074,39 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
     let words = waits(&queued, &mission, &full, |_| None);
     assert_eq!(words.as_deref(), Some("waits for the limit"));
 }
+
+// Temporary: it fails on purpose and prints which tests notice when a rule is off.
+#[test]
+fn every_rule_off() {
+    const RULES: &[&str] = &["", "chat asks", "words", "feed", "waits"];
+    let tests: &[(&str, fn())] = &[
+        (
+            "a_chat_that_wants_a_higher_limit_asks_the_person_and_changes_nothing",
+            a_chat_that_wants_a_higher_limit_asks_the_person_and_changes_nothing,
+        ),
+        (
+            "a_mission_at_its_limit_says_until_when",
+            a_mission_at_its_limit_says_until_when,
+        ),
+        (
+            "a_worker_that_isnt_open_says_what_it_waits_for",
+            a_worker_that_isnt_open_says_what_it_waits_for,
+        ),
+    ];
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut said = String::new();
+    for rule in RULES {
+        vapor_proto::home::OFF.with(|off| off.set(rule));
+        let failed = tests
+            .iter()
+            .filter(|(_, test)| std::panic::catch_unwind(test).is_err());
+        let failed: Vec<_> = failed
+            .map(|(name, _)| &name[..name.len().min(48)])
+            .collect();
+        said += &format!("rule {rule:?}: {} {}\n", failed.len(), failed.join(", "));
+    }
+    vapor_proto::home::OFF.with(|off| off.set(""));
+    std::panic::set_hook(hook);
+    panic!("no failure, only the table:\n{said}");
+}

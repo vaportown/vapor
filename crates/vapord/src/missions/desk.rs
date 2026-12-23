@@ -426,7 +426,12 @@ impl Desk {
             rex: self.hands.rex(),
             folder,
             usual: missions::mission_choice(&self.state, mission).family,
-            week: self.state.used().of(&mission.id).week,
+            week: self
+                .state
+                .used()
+                .of(&mission.id)
+                .week
+                .filter(|_| !vapor_proto::home::off("the desk sees it")),
         };
         // Settle a paused opening like a lost reply. Even after a restart,
         // a fence tells us it was cancelled and costs no worker retry.
@@ -1147,7 +1152,9 @@ pub(super) fn stored(mission: &MissionRecord, step: Step) -> MissionStep {
         messages: step.messages,
         asks: step.asks.into_iter().map(new_question).collect(),
         withdraw: step.withdraw,
-        limit: step.limit,
+        limit: step
+            .limit
+            .filter(|_| !vapor_proto::home::off("the desk stores it")),
     }
 }
 

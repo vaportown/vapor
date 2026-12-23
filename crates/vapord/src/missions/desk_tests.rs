@@ -3087,3 +3087,41 @@ fn a_real_client_takes_a_turn() {
     });
     println!("{}", serde_json::to_string_pretty(&shown).unwrap());
 }
+
+// Temporary: it fails on purpose and prints which tests notice when a rule is off.
+#[test]
+fn every_rule_off() {
+    const RULES: &[&str] = &[
+        "",
+        "starts",
+        "openings",
+        "the desk sees it",
+        "the desk stores it",
+    ];
+    let tests: &[(&str, fn())] = &[
+        (
+            "a_mission_at_its_limit_waits_until_the_person_raises_it",
+            a_mission_at_its_limit_waits_until_the_person_raises_it,
+        ),
+        (
+            "the_limit_cancels_a_start_that_is_already_planned",
+            the_limit_cancels_a_start_that_is_already_planned,
+        ),
+    ];
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut said = String::new();
+    for rule in RULES {
+        vapor_proto::home::OFF.with(|off| off.set(rule));
+        let failed = tests
+            .iter()
+            .filter(|(_, test)| std::panic::catch_unwind(test).is_err());
+        let failed: Vec<_> = failed
+            .map(|(name, _)| &name[..name.len().min(48)])
+            .collect();
+        said += &format!("rule {rule:?}: {} {}\n", failed.len(), failed.join(", "));
+    }
+    vapor_proto::home::OFF.with(|off| off.set(""));
+    std::panic::set_hook(hook);
+    panic!("no failure, only the table:\n{said}");
+}

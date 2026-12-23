@@ -1085,3 +1085,29 @@ fn a_conversation_is_found_by_its_id() {
     let login = login(ProviderKind::Claude, Some(&home.join("own")));
     assert_eq!(transcript(&login, &home, "/work", id), Some(path));
 }
+
+// Temporary: it fails on purpose and prints which tests notice when a rule is off.
+#[test]
+fn every_rule_off() {
+    const RULES: &[&str] = &["", "at its limit", "waits"];
+    let tests: &[(&str, fn())] = &[(
+        "the_manager_knows_the_limit_and_what_waits_for_it",
+        the_manager_knows_the_limit_and_what_waits_for_it,
+    )];
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut said = String::new();
+    for rule in RULES {
+        vapor_proto::home::OFF.with(|off| off.set(rule));
+        let failed = tests
+            .iter()
+            .filter(|(_, test)| std::panic::catch_unwind(test).is_err());
+        let failed: Vec<_> = failed
+            .map(|(name, _)| &name[..name.len().min(48)])
+            .collect();
+        said += &format!("rule {rule:?}: {} {}\n", failed.len(), failed.join(", "));
+    }
+    vapor_proto::home::OFF.with(|off| off.set(""));
+    std::panic::set_hook(hook);
+    panic!("no failure, only the table:\n{said}");
+}

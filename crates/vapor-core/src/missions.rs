@@ -933,7 +933,11 @@ pub fn shown(
         MissionState::WaitingForUsage { until }
     } else if mission.done {
         MissionState::Done
-    } else if let Some(full) = manager.limit.full {
+    } else if let Some(full) = manager
+        .limit
+        .full
+        .filter(|_| !vapor_proto::home::off("shown"))
+    {
         MissionState::WaitingForUsage {
             until: Some(full.until),
         }
@@ -1085,7 +1089,9 @@ impl<'a> View<'a> {
                 work.cant_start(i, &why);
             }
             // The mission came to its limit while Rex opened this pane. Its worker has it.
-            (Pane::Asked(session), stage @ Stage::Queued) => {
+            (Pane::Asked(session), stage @ Stage::Queued)
+                if !vapor_proto::home::off("on its way") =>
+            {
                 *stage = Stage::Opening {
                     since: self.now,
                     asked: true,
@@ -1225,7 +1231,7 @@ impl<'a> View<'a> {
                 }),
                 Stage::Open
                     if mission.status == Status::Active
-                        && manager.limit.full.is_none()
+                        && (manager.limit.full.is_none() || vapor_proto::home::off("types"))
                         && worker.owes =>
                 {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
@@ -1697,7 +1703,7 @@ impl<'a> Work<'a> {
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
         let ready = self.active() && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
-        let ready = ready && manager.limit.full.is_none();
+        let ready = ready && (manager.limit.full.is_none() || vapor_proto::home::off("tells"));
         let worker = &mut manager.workers[i];
         let ready = ready && now >= worker.retry_at;
         let Some(tell) = &mut worker.tell else {
@@ -1911,7 +1917,9 @@ impl<'a> Work<'a> {
 
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
-        if !self.view.seen.rex || self.step.manager.limit.full.is_some() {
+        if !self.view.seen.rex
+            || (self.step.manager.limit.full.is_some() && !vapor_proto::home::off("starts"))
+        {
             return;
         }
         loop {
@@ -1967,7 +1975,7 @@ impl<'a> Work<'a> {
         match e.kind {
             // The first check is for the first brief.
             EntryKind::Brief => e.seq > 1,
-            EntryKind::Answer if limit::settles(e) => false,
+            EntryKind::Answer if limit::settles(e) && !vapor_proto::home::off("settles") => false,
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
@@ -2334,7 +2342,8 @@ impl<'a> Work<'a> {
             }
             // Only the rules that asked these questions can take them back.
             Act::Ask { key, .. } | Act::Withdraw { key }
-                if [FAILING, GROUP, limit::LIMIT].contains(&key.as_str())
+                if [FAILING, GROUP].contains(&key.as_str())
+                    || (key == limit::LIMIT && !vapor_proto::home::off("reserved"))
                     || key.starts_with(SESSION_FAILURE) =>
             {
                 return Err(format!("Use another key than {key}."));
