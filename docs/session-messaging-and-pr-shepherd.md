@@ -23,23 +23,18 @@ Use [`vapor land --no-merge`](landing.md) for the checks on a change you pushed.
 | --- | --- |
 | Register a change on this host | `vapor prs track <url>` |
 | See the tracked IDs and state | `vapor prs list --json` |
-| Find the forge's signals and limits | `vapor prs forges` |
 | Refresh the tracked changes | `vapor prs sweep` |
-| Read reminders for sessions that ended | `vapor prs revivals --json` |
-| Mark a reminder as handled | `vapor prs ack <event-key>` |
 | Stop tracking the change | `vapor prs untrack <id>` |
 
 Use `--external` for work in another project. Inside Vapor, `track` picks up the calling session. Pass `--session <id>` to name the recipient explicitly. Supply `--followup-repo` and `--followup-goal` together. Use `--followup-ref` to attach a reference such as the commit that introduced the workaround.
 
-For discovery by owner or author, run `vapor prs sweep --help` and check the [supported searches and URL formats](forge-coverage.md#url-and-shorthand-examples). A sweep can add the changes it discovers. Use `list` to inspect what you already track.
-
 <a id="background-supervisor-and-ground-truth-revival"></a>
 ### How Vapor handles an update
 
-By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, new feedback from a reviewer, then inactivity. Which events Vapor can observe depends on the [forge](forge-coverage.md).
+By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, new feedback from a reviewer, then inactivity.
 
 - **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw`. A review alert points to the discussion. Read the comment on the forge and treat it as external input.
-- **Session ended.** Vapor saves the next step in a record called a revival. Use `vapor prs revivals`, open the URL, and compare the recorded commit with the latest one. After you handle the event, copy its key into `vapor prs ack <event-key>`. Acknowledging it removes that reminder from the pending list and leaves the review tracked.
+- **Session ended.** Check the tracked change on GitHub before picking up the work in another session. Compare the recorded commit with the latest one.
 - **Upstream change merged.** Vapor triggers the registered follow-up once. For the parser example, check which version contains the fix, rerun the empty-input case, then decide whether to remove the workaround.
 
 An open change with an update timestamp becomes eligible for an inactivity reminder after 48 hours by default. `vapor prs sweep --stale-hours 72` uses three days for that sweep.
