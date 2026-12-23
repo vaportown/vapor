@@ -932,10 +932,10 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
             .rows
             .iter()
             .filter(main)
-            .any(|r| r.which == Which::Usage && r.key == "usage")
+            .any(|r| r.which == Which::Usage && r.key == "claude-b")
     );
     let text = Canvas::new(after, 60, &Theme::default()).grid.text();
-    for words in ["Pause", "Archive", "Claude B"] {
+    for words in ["Pause", "Archive", " clb "] {
         assert!(text.contains(words), "{words} missing\n{text}");
     }
 }

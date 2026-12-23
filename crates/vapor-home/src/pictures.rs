@@ -482,7 +482,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_image_comes_back_from_its_png() {
-        let image = bar(40, Some(60)).draw((9, 19));
+        let image = bar(40).draw((9, 19));
         assert_eq!(Image::read(&image.png()), Some(image));
     }
 
@@ -575,7 +575,7 @@ pub(crate) mod tests {
         let at = |y, left| Shown {
             x: 3,
             y,
-            picture: bar(left, None),
+            picture: bar(left),
         };
         let (_, sent, copies) = show(&[at(1, 50), at(2, 50), at(3, 9)]);
         assert_eq!((sent, copies), (2, 3));
@@ -624,7 +624,7 @@ pub(crate) mod tests {
             for frame in frames {
                 let wanted: Vec<Shown> = frame
                     .iter()
-                    .map(|&(x, y, left)| Shown { x, y, picture: bar(left, None) })
+                    .map(|&(x, y, left)| Shown { x, y, picture: bar(left) })
                     .collect();
                 let mut out = String::new();
                 album.changes(&wanted, (2, 4), &mut out);

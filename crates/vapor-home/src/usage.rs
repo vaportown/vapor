@@ -993,7 +993,7 @@ impl Usage {
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let items = self.items(home);
         let rows = settings::lines(&items, cx.width);
-        let used = rows.len() + rows.iter().map(Vec::len).sum::<usize>();
+        let used = rows.len().saturating_sub(1) + rows.iter().map(Vec::len).sum::<usize>();
         let airy = cx.narrow() || used <= usize::from(cx.room.unwrap_or(cx.rows));
         let mut lines = Vec::new();
         for (n, mut rows) in rows.into_iter().enumerate() {
@@ -1173,7 +1173,8 @@ impl Part for Usage {
                 // So nothing moves by itself. Two rows stay free for a tight five hours, and
                 // two are for the days and the empty row.
                 let offers = usage.logins.iter().filter(|of| offer(of, 0, cx).is_some());
-                let high = most.saturating_sub(usage.logins.len() + offers.count() + 4);
+                let rows = usage.logins.len() + offers.count() + 2;
+                let high = most.saturating_sub(rows.max(lines.len()) + 2);
                 if high >= CURVE.0 {
                     lines.splice(0..0, above(curve, high.min(CURVE.1), home, cx));
                 }
@@ -1408,9 +1409,11 @@ fn the_weekly_line_keeps_the_same_points_at_every_width() {
         several: false,
     };
     let part = Usage::default();
+    home.usage.clients.clear();
     for width in [40, 60, 80] {
-        let lines = part.lines(&home, &usage_pane(width, thursday - 30 * HOUR));
-        assert_eq!(lines[0].text(), "21% expires Thu 3pm");
+        let head = part.head(&home, &usage_pane(width, thursday - 30 * HOUR));
+        let says = head.unwrap().rows(width, false, false)[0].text();
+        assert_eq!(says, "◔ Usage  21% expires Thu 3pm");
     }
 }
 
@@ -1420,6 +1423,7 @@ fn a_single_reading_shows_its_age_without_claiming_inactivity() {
     let mut home = crate::sample::quiet();
     home.usage.logins.truncate(1);
     home.usage.curve = None;
+    home.usage.clients.clear();
     home.usage.outlook = Outlook::TooSoon { left: 59 };
     let login = &mut home.usage.logins[0];
     (login.week, login.day, login.speed, login.usual_speed) = (None, None, None, None);
@@ -1428,9 +1432,11 @@ fn a_single_reading_shows_its_age_without_claiming_inactivity() {
     let part = Usage::default();
     for width in [40, 60, 80] {
         let cx = usage_pane(width, now);
-        let lines = part.lines(&home, &cx);
-        assert_eq!(lines[0].text(), "Usage last read 2m ago");
-        assert!(lines[2].text().contains("2m ago"));
+        let head = part.head(&home, &cx).unwrap();
+        let says = head.rows(width, false, false)[0].text();
+        assert_eq!(says, "◔ Usage  Usage last read 2m ago");
+        let row = part.lines(&home, &cx)[0].text();
+        assert!(row.contains("59%") && !row.contains("%/h"), "{row}");
         let preview = part.preview(&home.usage.logins[0].id, &home, &cx);
         assert!(preview.iter().any(|line| line.text().contains("2m ago")));
         assert!(!preview.iter().any(|line| line.text().contains("Speed")));
@@ -1448,6 +1454,7 @@ fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
     login.read = Some(noon - LATE - 1);
     login.windows[0].left = 5;
     login.windows[0].resets = Some(noon + 4 * HOUR);
+    home.usage.clients.clear();
     home.usage.outlook = Outlook::Depleted {
         at: noon,
         resets: Some(noon + 3 * HOUR),
@@ -1455,10 +1462,11 @@ fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
     };
     for width in [40, 60, 80] {
         let cx = usage_pane(width, noon);
-        let lines = Usage::default().lines(&home, &cx);
-        assert_eq!(lines[0].text(), "Sessions paused until 3pm");
-        assert!(lines[2].text().contains("5%"));
-        assert!(lines[2].text().contains("for missions"));
+        let part = Usage::default();
+        let says = part.head(&home, &cx).unwrap().rows(width, false, false);
+        assert_eq!(says[0].text(), "◔ Usage  Sessions paused until 3pm");
+        let row = part.lines(&home, &cx)[0].text();
+        assert!(row.contains("5%") && row.contains("missions"), "{row}");
     }
     home.usage.logins[0].state = LoginState::Ready;
     home.usage.logins[0].windows[0].left = 12;
