@@ -631,8 +631,8 @@ pub enum TaskOrigin {
     /// Created by `POST /v1/dispatch`; `vapord` opened the terminal for it.
     #[default]
     Dispatch,
-    /// A person ran `vapor <provider>` in their own terminal and the wrapper registered it.
-    /// Such a task lives exactly as long as its session.
+    /// A person ran `vapor <provider>` in a terminal and the wrapper registered it. When it
+    /// ends, its record stays only if its conversation can be opened again.
     Terminal,
 }
 

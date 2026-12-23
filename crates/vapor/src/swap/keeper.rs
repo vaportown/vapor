@@ -124,6 +124,11 @@ impl Keeper {
             && current.byte_len > first.byte_len
     }
 
+    /// Whether [`Self::waiting`] would hand out a prompt.
+    pub(super) fn waits(&self) -> bool {
+        !self.rest.is_empty() || (!self.entered && self.queued.is_some())
+    }
+
     pub(super) fn waiting(mut self) -> VecDeque<QueuedPrompt> {
         if !self.entered
             && let Some(current) = self.queued

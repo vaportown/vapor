@@ -191,6 +191,43 @@ fn a_conflicting_directory_added_in_the_same_import_cannot_claim_a_codex_login()
 }
 
 #[test]
+fn a_duplicate_profile_cannot_bypass_a_codex_account_hold() {
+    let mut ledger = PoolLedger::new();
+    let other = profile("other");
+    let held = AccountRecord {
+        readiness: AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account has been deactivated.".into(),
+        },
+        ..local()
+    };
+    ledger.upsert_account(other.clone());
+    ledger.upsert_account(held.clone());
+    let compare = |ledger: &mut PoolLedger, key: &str| {
+        let mut inventory = LocalAccountInventory::default();
+        inventory.add_native(other.clone(), Some("a".repeat(64)), true);
+        inventory.add_native(local(), Some(key.repeat(64)), false);
+        inventory.apply(ledger, 0);
+    };
+    compare(&mut ledger, "a");
+    assert_eq!(ledger.get_account(&held.id), Some(&held));
+    assert!(vapor_providers::onboarding::duplicate_readiness(
+        &ledger.get_account(&other.id).unwrap().readiness
+    ));
+
+    // Identity alone cannot clear the hold. A successful request can
+    // put the login back through the normal seat check.
+    compare(&mut ledger, "b");
+    assert_eq!(ledger.get_account(&held.id), Some(&held));
+    assert_eq!(ledger.get_account(&other.id), Some(&other));
+    ledger
+        .observe_account_readiness(&held.id, vapor_providers::onboarding::checking_codex_seat())
+        .unwrap();
+    compare(&mut ledger, "b");
+    assert_eq!(ledger.get_account(&held.id), Some(&local()));
+}
+
+#[test]
 fn previously_enrolled_native_alias_stays_unroutable_until_new_identity_proof() {
     let mut original = local();
     original.id = AccountId("primary".into());

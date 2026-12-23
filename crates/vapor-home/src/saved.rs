@@ -80,6 +80,29 @@ impl Saved {
         format!("home-screen.restart-{}.json", std::process::id())
     }
 
+    /// Moving the cursor into an empty field leaves nothing to lose.
+    pub(crate) fn has_draft(&self) -> bool {
+        use serde_json::Value;
+        let has_words = |field: &Value| field["text"].as_str().is_some_and(|s| !s.is_empty());
+        let any = |list: &Value| list.as_array().is_some_and(|v| !v.is_empty());
+        let prompt = self.parts.get("prompt").unwrap_or(&Value::Null);
+        let queue = self.parts.get("queue").unwrap_or(&Value::Null);
+        // Without a selection the queue saves just the map of nonempty answers.
+        let written = queue
+            .get("written")
+            .filter(|w| w.is_object())
+            .unwrap_or(queue);
+        has_words(&prompt["field"])
+            || any(&prompt["unsent"])
+            || written.as_object().is_some_and(|v| !v.is_empty())
+            || queue["finished"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|pair| has_words(&pair[1])))
+            || queue["ticked"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|pair| any(&pair[1])))
+    }
+
     pub(crate) fn write_restart(&self, path: &Path) -> io::Result<()> {
         let path = path.with_file_name(Self::restart_name());
         if let Some(folder) = path.parent().filter(|f| !f.exists()) {

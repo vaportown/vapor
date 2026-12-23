@@ -1389,6 +1389,12 @@ fn an_antigravity_sign_in_error_needs_a_complete_current_record() {
     let error = serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
         "step_index":2,"created_at":"2026-12-13T01:00:02Z","error":"authentication expired; please sign in again"});
     assert!(reader.parse_failure(&error.to_string()).is_none());
+    let mut held = error.clone();
+    held["error"] =
+        serde_json::json!("Your account is blocked due to a Terms of Service violation.");
+    assert!(reader.parse_failure(&held.to_string()).is_none());
+    let block = reader.parse_failure(&format!("{held}\n")).unwrap();
+    assert_eq!(block.kind, FailureKind::AccountHeld);
     let row = format!("{error}\n");
     let failure = reader.parse_failure(&row).unwrap();
     fs::write(&primary, &row).unwrap();
@@ -1719,6 +1725,58 @@ fn a_late_write_to_a_verified_log_after_close_wakes_once_without_new_input() {
 }
 
 #[test]
+fn an_unfamiliar_failure_reports_one_error_without_a_switch_and_clears_on_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rollout.jsonl");
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let mut reader = FailureReader::new(&pty, "/work");
+    let now = Instant::now();
+    reader.started_at = UNIX_EPOCH;
+    reader.child_pid = Some(42);
+    reader.probed_output = Some(now);
+    reader.tree_path = Some(log.clone());
+    let error = r#"{"type":"event_msg","timestamp":"2026-12-12T01:00:12.000Z","payload":{"type":"task_complete","error":{"message":"Request rejected\nby workspace","codex_error_info":"other"}}}"#;
+    fs::write(&log, format!("{error}\n")).unwrap();
+    let mut tracker = StatusTracker::new(SessionId("session".into()), now, Pace::default());
+    let failure = reader.read_fresh_failure(now).unwrap();
+    assert!(reader.read_fresh_usage_limit(now).is_none());
+    assert!(!reader.verifies(Some(&log), &failure.id));
+    let (limit, notice) = split_failure(Some(failure.clone()));
+    assert!(limit.is_none());
+    tracker.set_base(notice.unwrap());
+    assert!(tracker.poll(now, 1, false).is_none());
+    assert!(
+        matches!(tracker.poll(now + Duration::from_secs(1), 2, false),
+        Some(PoolEvent::SessionStatus { attention: Some(a), .. })
+            if a.kind == AttentionKind::Error && a.message == "Request rejected by workspace")
+    );
+    assert!(
+        tracker
+            .poll(now + Duration::from_secs(2), 3, false)
+            .is_none()
+    );
+    reader.started_at = UNIX_EPOCH + Duration::from_millis(failure.at_ms);
+    assert!(reader.read_fresh_failure(now).is_none());
+    reader.started_at = UNIX_EPOCH;
+    fs::write(
+        &log,
+        format!("{error}\n{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\"}}}}\n"),
+    )
+    .unwrap();
+    assert!(reader.read_fresh_failure(now).is_none());
+    tracker.set_base(Status::working());
+    assert!(matches!(
+        tracker.poll(now + Duration::from_secs(3), 4, false),
+        Some(PoolEvent::SessionStatus {
+            attention: None,
+            ..
+        })
+    ));
+    assert!(written.text().is_empty());
+}
+
+#[test]
 fn a_same_length_replacement_with_the_same_timestamp_invalidates_failure_cache() {
     let dir = unique_temp_dir("refusal-cache");
     let log = dir.join("rollout.jsonl");
@@ -1985,7 +2043,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
     )
     .unwrap();
     let initial_tail = read_tail(&rollout, DEFAULT_TAIL_BYTES).unwrap();
-    let initial_failure = parse_provider_failure(ProviderKind::Codex, &initial_tail).unwrap();
+    let initial_failure = codex_turn_failure(&initial_tail).unwrap();
     let started_after = UNIX_EPOCH + Duration::from_millis(initial_failure.at_ms + 1_000);
     let (wake_tx, _wake_rx) = mpsc::channel();
     let mut reader = FailureReader {

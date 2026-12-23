@@ -43,7 +43,7 @@ In a spawned subagent or outside a wrapped session, run `vapor land --no-merge -
 
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
 
-- `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out.
+- `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out. `[redacted]` in a log stands for a password, key, or token that Vapor left out.
 - In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file, name the file in the entry, and say there what matters in it, because not every manager can open files. `vapor mission log "<text>"` adds a note.
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
 - Workers only write to the log. A mission's chat changes the mission when the person asks: `vapor mission edit`, `worker start|tell|stop`, and `pause|resume|archive|reopen`. `vapor mission --help` gives the forms. To start a mission, the person runs `vapor` and chooses Mission beside the prompt.
@@ -66,6 +66,8 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 ## Text Vapor types into this session
 
 Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. With summaries on, `vapor settings summarize-sessions` names the clients that may read session text and their shared daily limit. If sessions wait an hour without a new summary, it explains why and when Vapor will try again.
+
+Turning summaries on from the command line lets Claude read new sessions. If the person accepts the choice on the screen that names Claude, Codex, and Antigravity, Codex or Antigravity can write when Claude cannot. The three clients share the same 20 cents a day.
 
 With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
 

@@ -459,6 +459,55 @@ mod tests {
         state
     }
 
+    #[tokio::test]
+    async fn an_unrecognized_error_opens_one_session_item_until_work_resumes() {
+        use vapor_proto::{AttentionKind, SessionActivity, TaskAttention};
+        use vapor_store::notifications::ListQuery;
+
+        let state = adopted().await;
+        let db = state.vapor_store().unwrap();
+        let report = |id, activity, attention| {
+            let event = PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity,
+                attention,
+                detail: None,
+            };
+            accepted(
+                &state,
+                &Writer::Person,
+                &body(id, "session.activity.changed", &event),
+            );
+        };
+        let message = "Request rejected by workspace";
+        for id in ["error-1", "error-2"] {
+            report(
+                id,
+                SessionActivity::NeedsYou,
+                Some(TaskAttention {
+                    kind: AttentionKind::Error,
+                    message: message.into(),
+                    since_secs: 1,
+                }),
+            );
+        }
+        let items = db
+            .notifications(&ListQuery {
+                limit: 10,
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content.need, vapor_notify::Need::Error);
+        assert_eq!(items[0].content.body.as_deref(), Some(message));
+        assert_eq!(items[0].life.count, 1);
+        let actions = &items[0].content.request.as_ref().unwrap().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "open");
+        report("recovered", SessionActivity::Working, None);
+        assert_eq!(db.needs_you_count().unwrap(), 0);
+    }
+
     fn broadcasts(rx: &mut tokio::sync::broadcast::Receiver<PoolEvent>) -> usize {
         std::iter::from_fn(|| rx.try_recv().ok()).count()
     }
@@ -971,8 +1020,41 @@ mod tests {
         let mut back = state.account(&leased).await.unwrap();
         back.readiness = vapor_proto::AccountReadiness::Ready;
         state.upsert_account(back).await.unwrap();
-        state.note_claude_logins(vec![(leased, None)]).await;
+        state.note_claude_logins(vec![(leased.clone(), None)]).await;
         assert!(db.unresolved_notification(&key).unwrap().is_none());
+
+        // A provider hold outlasts a stale renewal or sign-out report.
+        let hold = vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD;
+        let appeal = format!("usage-provider-hold:{}", leased.0);
+        let prior = state.account(&leased).await.unwrap();
+        let history = state.quota_history(Some(&leased), 0).unwrap().marks;
+        for message in [hold, hold, reason] {
+            state
+                .note_limit_seen(&owner, &leased, provider, message)
+                .await
+                .unwrap();
+            state
+                .note_claude_logins(vec![(leased.clone(), Some(DaemonState::now_secs()))])
+                .await;
+            let row = state.account(&leased).await.unwrap();
+            assert!(vapor_providers::interrupted::account_held(&row));
+            assert!(!crate::auto_claim::unattended_allowed(&row));
+            assert_eq!(row.usage, prior.usage);
+            assert_eq!(
+                state.quota_history(Some(&leased), 0).unwrap().marks,
+                history
+            );
+            assert!(db.unresolved_notification(&key).unwrap().is_none());
+            let item = db.unresolved_notification(&appeal).unwrap().unwrap();
+            assert_eq!(item.content.need, vapor_notify::Need::Error);
+            assert_eq!(item.content.body.as_deref(), Some(hold));
+            let actions = item.content.request.unwrap().actions;
+            assert_eq!(actions.len(), 1);
+            assert_eq!(actions[0].label, "Dismiss");
+        }
+        state.upsert_account(prior).await.unwrap();
+        let row = state.unhold_account(&leased).await.unwrap().unwrap();
+        assert!(vapor_providers::interrupted::account_held(&row));
     }
 
     fn accepted(state: &DaemonState, writer: &Writer, report: &[u8]) -> Value {

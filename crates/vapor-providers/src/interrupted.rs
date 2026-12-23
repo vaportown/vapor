@@ -10,9 +10,9 @@
 //!
 //! Only failures that asking again can get past count as [`FailureKind::Transient`]: a lost
 //! or timed-out connection, a failing or overloaded server, a server that held requests back
-//! for a moment, a computer that slept. Usage limits and expired sign-ins go to the
-//! wrapper to find another login. A rejected request, blocked network or cancelled turn
-//! is not reported at all.
+//! for a moment, a computer that slept. Usage limits, account holds, and expired sign-ins go to the
+//! wrapper to find another login. Only [`session_failure`] also reports unfamiliar
+//! errors for the person to review.
 //! A failure also stops being reported the moment anything follows it in the conversation,
 //! so an interrupt, a typed message or a queued one always wins.
 //!
@@ -34,8 +34,7 @@
 //! was recorded settles it, and `decide` leaves it to the person from then on. A caller that
 //! could not type anything simply records nothing and is asked again on its next read.
 //!
-//! Nothing here reads credentials, and no message text leaves a parser: a failure's
-//! [`TurnFailure::summary`] is built from the record's classified fields only.
+//! Unfamiliar errors are redacted before shortening them for the queue.
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use serde_json::Value;
@@ -68,12 +67,117 @@ pub enum FailureKind {
     UsageLimit,
     /// This login cannot continue until the person signs in again.
     SignInExpired,
+    /// The provider stopped serving this account. Signing in again cannot fix it.
+    AccountHeld,
+    /// The client reported an error that only the person can assess.
+    Unrecognized,
+}
+
+impl FailureKind {
+    /// Whether the wrapper can look for another login for this turn.
+    pub fn can_move(self) -> bool {
+        self == Self::UsageLimit || self.login_blocked()
+    }
+
+    /// Neither a quota reset nor a different model can restore this login.
+    pub fn login_blocked(self) -> bool {
+        matches!(self, Self::SignInExpired | Self::AccountHeld)
+    }
 }
 
 /// The wrapper and daemon use this reason to keep sign-ins out of quota history.
 pub const CLAUDE_SIGN_IN_EXPIRED: &str = "Claude sign-in expired";
 pub const CODEX_SIGN_IN_EXPIRED: &str = "Codex sign-in expired";
 pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
+
+/// Claude Code's notice, without the optional private reference number.
+pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
+
+const CODEX_WORKSPACE_ACCESS: &str =
+    "This account is not currently authorized to use Codex in this workspace.";
+const CODEX_HOLDS: &[&str] = &[
+    CODEX_WORKSPACE_ACCESS,
+    "Your account has been deactivated.",
+    "Your OpenAI account has been deactivated.",
+    "Your account has been suspended.",
+    "Your account has been disabled.",
+    "Your account has been closed.",
+    "Your workspace has been deactivated.",
+    "You do not have an account because it has been deleted or deactivated.",
+];
+const CODEX_HOLD_CODES: &[&str] = &[
+    "account_deactivated",
+    "account_suspended",
+    "account_disabled",
+    "organization_deactivated",
+    "workspace_deactivated",
+];
+
+// Only carry a public help link the service supplied. Never forward
+// request IDs, sign-in links, or arbitrary text from an HTTP response.
+fn codex_help_link(word: &str) -> bool {
+    matches!(
+        word,
+        "help.openai.com"
+            | "https://help.openai.com"
+            | "https://help.openai.com/"
+            | "https://openai.com/form/appeal/"
+            | "https://openai.com/form/appeal"
+    )
+}
+
+const AGY_BLOCKED: &str = "Your account is blocked due to a Terms of Service violation.";
+const AGY_APPEAL: &str = "Submit an appeal";
+
+fn agy_appeal_link(link: &str) -> bool {
+    // Never copy a query, fragment, or sign-in URL from a service error.
+    if link.len() + AGY_APPEAL.len() + 1 > 120 {
+        return false;
+    }
+    let Some((host, path)) = link
+        .strip_prefix("https://")
+        .and_then(|url| url.split_once('/'))
+    else {
+        return false;
+    };
+    let public = match host {
+        "forms.gle" | "goo.gle" => !path.contains('/'),
+        "docs.google.com" => path.starts_with("forms/") && path.ends_with("/viewform"),
+        "support.google.com" | "antigravity.google" => true,
+        _ => false,
+    };
+    public
+        && !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
+}
+
+pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
+    match provider {
+        vapor_proto::ProviderKind::Claude => reason == CLAUDE_ACCOUNT_HELD,
+        vapor_proto::ProviderKind::Codex => {
+            let notice = reason
+                .rsplit_once(' ')
+                .filter(|(_, link)| codex_help_link(link))
+                .map_or(reason, |(text, _)| text);
+            CODEX_HOLDS.contains(&notice) || CODEX_HOLD_CODES.contains(&notice)
+        }
+        vapor_proto::ProviderKind::Antigravity => {
+            reason == AGY_BLOCKED
+                || reason.rsplit_once(' ').is_some_and(|(text, link)| {
+                    matches!(text, AGY_BLOCKED | AGY_APPEAL) && agy_appeal_link(link)
+                })
+        }
+    }
+}
+
+/// A provider refusal has no deadline and can sit under a temporary operator hold.
+pub fn account_held(account: &vapor_proto::AccountRecord) -> bool {
+    matches!(vapor_core::lease::provider_readiness(account).as_ref(),
+        vapor_proto::AccountReadiness::Limited { resets_at_secs: None, reason }
+            if provider_hold(account.provider, reason))
+}
 
 /// The failure a conversation's latest turn ended on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,12 +187,37 @@ pub struct TurnFailure {
     pub kind: FailureKind,
     /// When the failure was recorded, epoch milliseconds (0 if the record has no timestamp).
     pub at_ms: u64,
-    /// Short human-readable cause for UI/logs, e.g. "API overloaded (529)". Built from the
-    /// record's classified fields, never its message text: single line, at most 120 chars.
+    /// Short human-readable cause for UI and logs, e.g. "API overloaded (529)".
+    /// Unrecognized errors carry one redacted line of at most 120 characters.
     pub summary: String,
     /// The transient failures the transcript text holds in the six hours up to this one,
     /// this one included. Always 1 for a Claude or Codex usage limit.
     pub recent: u32,
+}
+
+/// Include errors that belong only in the session's queue item. Readers for
+/// automatic actions continue to return only failures they understand.
+pub fn session_failure(
+    provider: vapor_proto::ProviderKind,
+    tail: &str,
+    claude_session: Option<&str>,
+) -> Option<TurnFailure> {
+    use vapor_proto::ProviderKind;
+    match provider {
+        ProviderKind::Claude => claude_failure(tail, Some(claude_session?)),
+        ProviderKind::Codex => codex_failure(tail),
+        ProviderKind::Antigravity => agy_failure(tail),
+    }
+}
+
+fn unrecognized(words: &str) -> Option<String> {
+    if matches!(words.trim(), "Canceled by user" | "Cancelled by user") {
+        return None;
+    }
+    let clean = vapor_core::secrets::redact_secrets(words);
+    let line = clean.replace(char::is_control, " ");
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| line.chars().take(120).collect())
 }
 
 /// A record's time in epoch milliseconds, from its RFC 3339 timestamp.
@@ -272,6 +401,30 @@ pub(crate) fn claude_usage_limit(row: &Value) -> bool {
         && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
 }
 
+fn claude_error_text(row: &Value) -> Option<&str> {
+    let content = &row["message"]["content"];
+    match content.as_array().map(Vec::as_slice) {
+        Some([block]) if block["type"] == "text" => block["text"].as_str(),
+        _ => content.as_str(),
+    }
+}
+
+fn claude_account_held(row: &Value) -> bool {
+    if !claude_failed(row) {
+        return false;
+    }
+    let Some(text) = claude_error_text(row).map(str::trim) else {
+        return false;
+    };
+    let notice = text
+        .split_once(" (Reference: ")
+        .map_or(text, |(notice, _)| notice);
+    matches!(
+        notice,
+        CLAUDE_ACCOUNT_HELD | "Your account is on hold and can't use Claude Code."
+    )
+}
+
 fn claude_sign_in_expired(row: &Value) -> bool {
     claude_failed(row)
         && row["error"] == "authentication_failed"
@@ -279,6 +432,9 @@ fn claude_sign_in_expired(row: &Value) -> bool {
 }
 
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
+    if kind == FailureKind::AccountHeld {
+        return CLAUDE_ACCOUNT_HELD.to_owned();
+    }
     if kind == FailureKind::SignInExpired {
         return CLAUDE_SIGN_IN_EXPIRED.to_owned();
     }
@@ -324,7 +480,7 @@ pub fn claude_turn_failure(transcript_tail: &str) -> Option<TurnFailure> {
 /// As for [`claude_turn_failure`], with the session id required on a login or usage
 /// refusal. A fork may include another conversation's error.
 pub fn claude_session_failure(transcript_tail: &str, session: &str) -> Option<TurnFailure> {
-    claude_failure(transcript_tail, Some(session))
+    claude_failure(transcript_tail, Some(session)).filter(|f| f.kind != FailureKind::Unrecognized)
 }
 
 fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFailure> {
@@ -348,29 +504,38 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
         }
         match row["type"].as_str() {
             Some("assistant") if claude_failed(&row) || claude_usage_limit(&row) => {
-                let kind = if claude_transient(&row) {
+                let held = claude_account_held(&row);
+                let kind = if !held && claude_transient(&row) {
                     FailureKind::Transient
                 } else if session.is_some_and(|id| row["sessionId"] != id) {
                     return None;
+                } else if held {
+                    FailureKind::AccountHeld
                 } else if claude_sign_in_expired(&row) {
                     FailureKind::SignInExpired
                 } else if claude_usage_limit(&row) {
                     FailureKind::UsageLimit
+                } else if session.is_some() {
+                    FailureKind::Unrecognized
                 } else {
                     return None;
                 };
                 // A rewritten row at the same instant cannot turn a quota report
                 // into a sign-out, or the other way around, during a switch.
-                let cause: &[u8] = if kind == FailureKind::SignInExpired {
-                    b"auth"
-                } else {
-                    &[]
+                let cause: &[u8] = match kind {
+                    FailureKind::AccountHeld => b"held",
+                    FailureKind::SignInExpired => b"auth",
+                    _ => &[],
                 };
                 let failure = TurnFailure {
                     id: failure_id("claude", &row["timestamp"], cause, line),
                     kind,
                     at_ms: record_ms(&row["timestamp"]).unwrap_or(0),
-                    summary: claude_summary(&row, kind),
+                    summary: if kind == FailureKind::Unrecognized {
+                        unrecognized(claude_error_text(&row)?)?
+                    } else {
+                        claude_summary(&row, kind)
+                    },
                     recent: 1,
                 };
                 if kind != FailureKind::Transient {
@@ -447,15 +612,81 @@ fn codex_usage_limit(error: &Value) -> bool {
     }
 }
 
+fn codex_hold(error: &Value) -> Option<String> {
+    let info = &error["codex_error_info"];
+    let code = info.as_str().filter(|code| CODEX_HOLD_CODES.contains(code));
+    if code.is_none()
+        && !info.is_null()
+        && info != "other"
+        && info != "unauthorized"
+        && !codex_http_status(info).is_some_and(|status| status == 401 || status == 403)
+    {
+        return None;
+    }
+    let message = error["message"].as_str().unwrap_or_default().trim();
+    let message = message
+        .strip_prefix("stream disconnected before completion: ")
+        .unwrap_or(message);
+    let message = message
+        .strip_prefix("unexpected status 401 Unauthorized: ")
+        .or_else(|| message.strip_prefix("unexpected status 403 Forbidden: "))
+        .unwrap_or(message);
+    // Codex appends connection details after the JSON response body.
+    let response = if message.starts_with('{') {
+        serde_json::Deserializer::from_str(message)
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    } else {
+        None
+    };
+    let (body, words) = match &response {
+        Some(value) => {
+            let body = value
+                .get("error")
+                .or_else(|| value.get("detail"))
+                .unwrap_or(value);
+            (body, body["message"].as_str().unwrap_or_default())
+        }
+        None => (error, message),
+    };
+    let sentence = CODEX_HOLDS.iter().copied().find(|sentence| {
+        words
+            .strip_prefix(*sentence)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    });
+    let notice = sentence.or(code).or_else(|| {
+        ["code", "type"]
+            .into_iter()
+            .filter_map(|field| body[field].as_str())
+            .find(|value| CODEX_HOLD_CODES.contains(value))
+    })?;
+    let link = words
+        .split_whitespace()
+        .map(|s| s.trim_end_matches('.'))
+        .find(|s| codex_help_link(s));
+    Some(match link {
+        Some(link) => format!("{notice} {link}"),
+        None => notice.to_owned(),
+    })
+}
+
 /// A failed refresh can arrive as "other". Only the client's complete
 /// instruction to sign back in counts, and only on a terminal error.
-fn codex_refusal(error: &Value) -> Option<FailureKind> {
+fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     if codex_usage_limit(error) {
-        return Some(FailureKind::UsageLimit);
+        return Some((
+            FailureKind::UsageLimit,
+            "Codex usage limit reached".to_owned(),
+        ));
     }
+    if let Some(notice) = codex_hold(error) {
+        return Some((FailureKind::AccountHeld, notice));
+    }
+    let expired = || (FailureKind::SignInExpired, CODEX_SIGN_IN_EXPIRED.to_owned());
     let info = &error["codex_error_info"];
     if info == "unauthorized" || codex_http_status(info).is_some_and(|status| status == 401) {
-        return Some(FailureKind::SignInExpired);
+        return Some(expired());
     }
     if !info.is_null() && info != "other" {
         return None;
@@ -466,7 +697,7 @@ fn codex_refusal(error: &Value) -> Option<FailureKind> {
     if rest
         == " because you have since logged out or signed in to another account. Please sign in again."
     {
-        return Some(FailureKind::SignInExpired);
+        return Some(expired());
     }
     let why = rest.strip_suffix(". Please log out and sign in again.")?;
     matches!(
@@ -475,15 +706,10 @@ fn codex_refusal(error: &Value) -> Option<FailureKind> {
             | " because your refresh token was already used"
             | " because your refresh token was revoked"
     )
-    .then_some(FailureKind::SignInExpired)
+    .then(expired)
 }
 
-fn codex_summary(error: &Value, kind: FailureKind) -> String {
-    match kind {
-        FailureKind::UsageLimit => return "Codex usage limit reached".to_owned(),
-        FailureKind::SignInExpired => return CODEX_SIGN_IN_EXPIRED.to_owned(),
-        FailureKind::Transient => {}
-    }
+fn codex_transient_summary(error: &Value) -> String {
     match &error["codex_error_info"] {
         Value::String(kind) => match kind.as_str() {
             "server_overloaded" => "Codex server overloaded",
@@ -588,10 +814,14 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// activity, or completion that replied answers it. A `stream_error` is
 /// Codex reconnecting, not a failed turn.
 ///
-/// A usage limit or expired sign-in also counts when its bare `error` event
+/// A usage limit, account hold, or expired sign-in also counts when its bare `error` event
 /// is the last word so far. The tail may begin mid-file. An incomplete
 /// last line postpones the decision.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
+    codex_failure(rollout_tail).filter(|f| f.kind != FailureKind::Unrecognized)
+}
+
+fn codex_failure(rollout_tail: &str) -> Option<TurnFailure> {
     let raw = scan_codex_failure(rollout_tail, false);
     if raw.is_none()
         && !(rollout_tail.contains("\"turn_id\"") && codex_failure_candidate(rollout_tail))
@@ -742,23 +972,32 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
         bare_completion = false;
         let at_ms = record_ms(&row["timestamp"]);
         let Some(latest) = &mut latest else {
-            let kind = if codex_transient(error) {
-                FailureKind::Transient
-            } else if loose_error {
+            let (kind, summary) = if let Some(refusal) = codex_refusal(error) {
+                if loose_error {
+                    return None;
+                }
+                refusal
+            } else if codex_transient(error) {
+                (FailureKind::Transient, codex_transient_summary(error))
+            } else if !loose_error {
+                let message = error["message"]
+                    .as_str()
+                    .or_else(|| error.as_str())
+                    .or_else(|| error["codex_error_info"].as_str())?;
+                (FailureKind::Unrecognized, unrecognized(message)?)
+            } else {
                 return None;
-            } else {
-                codex_refusal(error)?
             };
-            let cause: &[u8] = if kind == FailureKind::SignInExpired {
-                b"auth"
-            } else {
-                &[]
+            let cause: &[u8] = match kind {
+                FailureKind::AccountHeld => summary.as_bytes(),
+                FailureKind::SignInExpired => b"auth",
+                _ => &[],
             };
             let failure = TurnFailure {
                 id: failure_id("codex", &row["timestamp"], cause, line),
                 kind,
                 at_ms: at_ms.unwrap_or(0),
-                summary: codex_summary(error, kind),
+                summary,
                 recent: 1,
             };
             if kind != FailureKind::Transient {
@@ -1097,7 +1336,11 @@ pub fn handoff_progress(
                     .first()
                     .filter(|t| t.role == "user")
                     .map_or(Unknown, |t| request(&t.text)),
-                Some("assistant") if claude_usage_limit(&row) || claude_sign_in_expired(&row) => {
+                Some("assistant")
+                    if claude_usage_limit(&row)
+                        || claude_sign_in_expired(&row)
+                        || claude_account_held(&row) =>
+                {
                     continue;
                 }
                 Some("assistant") => progress,
@@ -1198,13 +1441,86 @@ pub(crate) fn agy_refusal(step: &Value) -> bool {
     agy_cause(step).is_some_and(|(kind, _)| kind != FailureKind::Transient)
 }
 
+fn agy_block_code(value: &str) -> bool {
+    matches!(
+        value,
+        "TOS_VIOLATION"
+            | "TOS_VIOLATION_CONTACT_SUPPORT"
+            | "WORKSPACE_TOS_VIOLATION_CONTACT_SUPPORT"
+    )
+}
+
+fn agy_appeal(item: &Value) -> Option<&str> {
+    ["appeal_url", "appealUrl"]
+        .into_iter()
+        .find_map(|key| item[key].as_str().filter(|link| agy_appeal_link(link)))
+}
+
+/// A billing or verification request can also be a 403 with an action link.
+/// Only an explicit account block authorizes a switch.
+fn agy_hold(step: &Value) -> Option<String> {
+    let error = &step["error"];
+    let raw = error.as_str().unwrap_or_default().trim();
+    let raw = raw
+        .strip_prefix("Service error: ")
+        .or_else(|| raw.strip_prefix("Model error: "))
+        .unwrap_or(raw);
+    let raw = raw
+        .strip_prefix("PERMISSION_DENIED (code 403): ")
+        .unwrap_or(raw);
+    let decoded = if raw.starts_with('{') {
+        serde_json::from_str::<Value>(raw).ok()
+    } else {
+        None
+    };
+    let body = decoded.as_ref().unwrap_or(error);
+    let body = body.get("error").unwrap_or(body);
+    let words = body["message"].as_str().unwrap_or(raw);
+    let details = body["details"].as_array().into_iter().flatten();
+    let blocked = std::iter::once(body).chain(details).find(|item| {
+        ["reason", "code"]
+            .iter()
+            .any(|field| item[*field].as_str().is_some_and(agy_block_code))
+    });
+    let code = words.split_once(": ").map_or(words, |(code, _)| code);
+    if blocked.is_none()
+        && !agy_block_code(code)
+        && !words
+            .strip_prefix(AGY_BLOCKED)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return None;
+    }
+    let link = blocked
+        .and_then(|detail| agy_appeal(&detail["metadata"]).or_else(|| agy_appeal(detail)))
+        .or_else(|| agy_appeal(body))
+        .or_else(|| agy_appeal(step))
+        .or_else(|| words.split_whitespace().find(|word| agy_appeal_link(word)));
+    let Some(link) = link else {
+        return Some(AGY_BLOCKED.to_owned());
+    };
+    let text = if AGY_BLOCKED.len() + 1 + link.len() <= 120 {
+        AGY_BLOCKED
+    } else {
+        AGY_APPEAL
+    };
+    Some(format!("{text} {link}"))
+}
+
+fn agy_error(step: &Value) -> bool {
+    step["type"] == "ERROR_MESSAGE" && step["source"] == "SYSTEM" && step["status"] == "DONE"
+}
+
 /// What an Antigravity step says went wrong, when it is the service's own finished error.
-fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {
-    if step["type"] != "ERROR_MESSAGE" || step["source"] != "SYSTEM" || step["status"] != "DONE" {
+fn agy_cause(step: &Value) -> Option<(FailureKind, String)> {
+    if !agy_error(step) {
         return None;
     }
     // The error field belongs to the provider. Planner, tool and command output and echoed
     // prompts may contain any of the same words and never take part.
+    if let Some(notice) = agy_hold(step) {
+        return Some((FailureKind::AccountHeld, notice));
+    }
     let message = step["error"].as_str()?.to_ascii_lowercase();
     let cause = message
         .strip_prefix("service error: ")
@@ -1219,18 +1535,27 @@ fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {
     ) || cause.starts_with("unauthenticated (code 401): ")
         || cause.starts_with("stored credentials are expired or revoked: ")
     {
-        return Some((FailureKind::SignInExpired, ANTIGRAVITY_SIGN_IN_EXPIRED));
+        return Some((
+            FailureKind::SignInExpired,
+            ANTIGRAVITY_SIGN_IN_EXPIRED.to_owned(),
+        ));
     }
     if QUOTA_ERROR_PATTERNS.iter().any(|s| message.contains(s)) {
-        return Some((FailureKind::UsageLimit, "Antigravity usage limit reached"));
+        return Some((
+            FailureKind::UsageLimit,
+            "Antigravity usage limit reached".to_owned(),
+        ));
     }
     if message.starts_with(AGY_STREAM_INTERRUPTED) {
-        return Some((FailureKind::Transient, "Antigravity stream interrupted"));
+        return Some((
+            FailureKind::Transient,
+            "Antigravity stream interrupted".to_owned(),
+        ));
     }
     AGY_TRANSIENT_CAUSES
         .iter()
         .find(|(words, _)| message.contains(words))
-        .map(|(_, summary)| (FailureKind::Transient, *summary))
+        .map(|(_, summary)| (FailureKind::Transient, (*summary).to_owned()))
 }
 
 /// Latest unresolved failure at the end of an Antigravity steps file, if the turn ended on
@@ -1240,13 +1565,17 @@ fn agy_cause(step: &Value) -> Option<(FailureKind, &'static str)> {
 /// error (`type` `ERROR_MESSAGE`, `source` `SYSTEM`, `status` `DONE`) and its `error` names
 /// a cause: a dropped stream, an unavailable or failing service, a deadline or an idle
 /// stream is [`FailureKind::Transient`], a used-up quota is [`FailureKind::UsageLimit`],
-/// and expired credentials are [`FailureKind::SignInExpired`]. Any other error (access
-/// denied, a cancelled turn) and any other later step, an unrecognized one included, means
-/// nothing is reported.
+/// expired credentials are [`FailureKind::SignInExpired`], and a provider block is
+/// [`FailureKind::AccountHeld`]. Any other error or later step, including an
+/// unrecognized one, means nothing is reported.
 ///
 /// `steps_text` is the end of the conversation's `transcript.jsonl`. Its timestamps can have
 /// only second resolution, so the step's index is part of the failure's identity.
 pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
+    agy_failure(steps_text).filter(|f| f.kind != FailureKind::Unrecognized)
+}
+
+fn agy_failure(steps_text: &str) -> Option<TurnFailure> {
     let mut lines = steps_text
         .lines()
         .rev()
@@ -1260,19 +1589,27 @@ pub fn antigravity_turn_failure(steps_text: &str) -> Option<TurnFailure> {
         if agy_checkpoint(&step) {
             continue;
         }
-        let (kind, summary) = agy_cause(&step)?;
+        let (kind, summary) = if let Some(cause) = agy_cause(&step) {
+            cause
+        } else if agy_error(&step) && steps_text.ends_with('\n') {
+            let error = &step["error"];
+            let words = error.as_str().or_else(|| error["message"].as_str())?;
+            (FailureKind::Unrecognized, unrecognized(words)?)
+        } else {
+            return None;
+        };
         let index = step["step_index"].as_u64().map(u64::to_be_bytes);
         let index = index.as_ref().map_or(&[][..], |index| &index[..]);
-        let identity = if kind == FailureKind::SignInExpired {
-            "antigravity-auth"
-        } else {
-            "antigravity"
+        let identity = match kind {
+            FailureKind::SignInExpired => "antigravity-auth",
+            FailureKind::AccountHeld => "antigravity-held",
+            _ => "antigravity",
         };
         break TurnFailure {
             id: failure_id(identity, &step["created_at"], index, line),
             kind,
             at_ms: record_ms(&step["created_at"]).unwrap_or(0),
-            summary: summary.to_owned(),
+            summary,
             recent: 1,
         };
     };
@@ -1409,6 +1746,10 @@ impl ContinuationPolicy {
         use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};
         let at_ms = failure.at_ms;
         match failure.kind {
+            FailureKind::Unrecognized => return LeaveToPerson("Unrecognized client error"),
+            FailureKind::AccountHeld => {
+                return LeaveToPerson("The provider put this account on hold.");
+            }
             FailureKind::SignInExpired => return LeaveToPerson(SIGN_IN_EXPIRED),
             FailureKind::UsageLimit => return LeaveToPerson(USAGE_LIMIT),
             FailureKind::Transient => {}
