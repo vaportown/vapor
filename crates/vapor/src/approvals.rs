@@ -43,62 +43,6 @@ use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 use crate::autopilot::{Pace, TermModes};
 use crate::session_approval::{Policy, ReviewRoute, SessionApproval};
 
-pub(crate) use vapor_providers::mode::{CLAUDE_AUTO_REVIEW_ARGS, CODEX_AUTO_REVIEW_ARGS};
-
-/// Whether the person's options leave permissions to Vapor. Use the same decision before
-/// starting the watch and when building the client's arguments.
-pub(crate) fn leaves_permissions(provider: ProviderKind, args: &[String]) -> bool {
-    let mut own = args.iter().take_while(|arg| arg.as_str() != "--");
-    if provider == ProviderKind::Codex {
-        return !own.enumerate().any(|(index, arg)| {
-            let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
-            if matches!(
-                name,
-                "--sandbox"
-                    | "--ask-for-approval"
-                    | "--profile"
-                    | "--approve-for-me"
-                    | "--not-so-yolo"
-                    | "--full-auto"
-                    | "--yolo"
-                    | "--dangerously-bypass-approvals-and-sandbox"
-            ) || ["-s", "-a", "-p"].iter().any(|flag| name.starts_with(flag))
-            {
-                return true;
-            }
-            // Only an override following a config flag has policy meaning.
-            // A bare prompt can itself start with "sandbox_mode=".
-            let setting = match name {
-                "-c" | "--config" if arg == name => args.get(index + 1).map(String::as_str),
-                "-c" | "--config" => Some(value),
-                _ => arg.strip_prefix("-c"),
-            };
-            setting
-                .and_then(|override_| override_.split_once('='))
-                .is_some_and(|(key, _)| {
-                    matches!(
-                        key.trim().trim_matches(['"', '\'']),
-                        "approval_policy" | "sandbox_mode" | "approvals_reviewer"
-                    )
-                })
-        });
-    }
-    let set: &[&str] = match provider {
-        ProviderKind::Claude => &[
-            "--permission-mode",
-            "--dangerously-skip-permissions",
-            "--allow-dangerously-skip-permissions",
-            "--safe-mode",
-            "--restricted",
-        ],
-        _ => &["--mode", "--dangerously-skip-permissions"],
-    };
-    !own.any(|arg| {
-        let name = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        set.contains(&name)
-    })
-}
-
 /// How long a request may stand on screen after Vapor stopped acting on it, or while Vapor
 /// still waits to answer it, before it is left to the person.
 pub const LEFT_STANDING: Duration = vapor_providers::judge::REVIEW_LIMIT;
@@ -1892,31 +1836,6 @@ mod tests {
 
     use vapor_proto::ApprovalJudge;
     use vapor_vt::ProviderKind as VtProvider;
-
-    #[test]
-    fn codex_defaults_set_the_sandbox_without_the_launch_flag() {
-        // Regression: Codex refuses to fork a thread started with `--sandbox`, so side
-        // chats in every Vapor Codex session failed with "The server did not confirm the
-        // requested fork permissions or directories". The config override keeps the
-        // same workspace sandbox and lets the fork through.
-        assert!(leaves_permissions(ProviderKind::Codex, &[]));
-        let options = CODEX_AUTO_REVIEW_ARGS;
-        assert!(
-            !options
-                .iter()
-                .any(|arg| *arg == "-s" || arg.starts_with("--sandbox")),
-            "{options:?}"
-        );
-        assert!(
-            options
-                .windows(2)
-                .any(|pair| pair == ["-c", r#"sandbox_mode="workspace-write""#]),
-            "{options:?}"
-        );
-        // A later launch that already carries the defaults keeps them as they are.
-        let args = options.map(str::to_owned);
-        assert!(!leaves_permissions(ProviderKind::Codex, &args));
-    }
 
     fn request(summary: &str, selected: usize) -> ApprovalRequest {
         ApprovalRequest {

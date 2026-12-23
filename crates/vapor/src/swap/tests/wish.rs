@@ -141,18 +141,21 @@ fn a_session_that_only_plans_never_gets_a_client_that_edits() {
 }
 
 /// A session, and the options of each client that it starts.
+#[derive(Default)]
 struct Session {
     held: super::mode::Held,
+    named: Option<Mode>,
 }
 
 impl Session {
-    fn next(&self, kind: ProviderKind, own: bool, args: &str) -> String {
+    fn next(&mut self, kind: ProviderKind, own: bool, args: &str) -> String {
         let mut args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
-        let reviewed = crate::approvals::leaves_permissions(kind, &args);
+        let reviewed = vapor_providers::mode::left_open(kind, &args);
         let start = super::mode::Start {
             kind,
             own,
             typed: &[],
+            named: self.named,
             reviewed,
         };
         self.held.settle(&start, &mut args);
@@ -177,29 +180,27 @@ const CODEX_READS: &str =
 #[test]
 fn the_mode_that_the_person_picks_inside_a_client_goes_along() {
     use ProviderKind::{Claude, Codex};
-    let mut session = Session {
-        held: Default::default(),
-    };
+    let mut session = Session::default();
     // A new session gets Vapor's own mode, and so does the other client.
     assert_eq!(session.starts(Claude, true, ""), CLAUDE_AUTO);
-    session.held.is(Mode::Auto);
+    session.held.shown(Mode::Auto);
     assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
     // The conversation brings its mode back by itself.
     assert_eq!(session.next(Claude, true, "--resume x"), "--resume x");
     assert!(!session.held.only_reads());
 
-    session.held.is(Mode::Plan);
+    session.held.shown(Mode::Plan);
     assert!(session.held.only_reads());
     let resumed = format!("{CLAUDE_PLAN} --resume x");
     assert_eq!(session.next(Claude, true, "--resume x"), resumed);
     assert_eq!(session.starts(Codex, false, ""), CODEX_READS);
     // Codex says in its own words what it was given. That is no choice.
-    session.held.is(Mode::Read);
+    session.held.shown(Mode::Read);
     assert_eq!(session.starts(Claude, true, "--resume x"), resumed);
-    session.held.is(Mode::Plan);
+    session.held.shown(Mode::Plan);
 
     // The plan is approved.
-    session.held.is(Mode::Edit);
+    session.held.shown(Mode::Edit);
     assert!(!session.held.only_reads());
     assert_eq!(
         session.next(Claude, true, "--resume x"),
@@ -215,27 +216,23 @@ fn the_mode_that_the_person_picks_inside_a_client_goes_along() {
 #[test]
 fn a_later_choice_replaces_the_mode_that_the_session_was_started_with() {
     use ProviderKind::{Claude, Codex};
-    let mut session = Session {
-        held: Default::default(),
-    };
+    let mut session = Session::default();
     let typed = "--dangerously-skip-permissions --verbose";
     assert_eq!(session.starts(Claude, true, typed), typed);
-    session.held.is(Mode::Free);
+    session.held.shown(Mode::Free);
     assert_eq!(session.next(Claude, true, typed), typed);
     // Seen in 2.1.357: `--dangerously-skip-permissions` beats a mode that stands beside it.
-    session.held.is(Mode::Plan);
+    session.held.shown(Mode::Plan);
     assert_eq!(
         session.next(Claude, true, typed),
         format!("{CLAUDE_PLAN} --allow-dangerously-skip-permissions --verbose")
     );
 
-    let mut session = Session {
-        held: Default::default(),
-    };
+    let mut session = Session::default();
     let typed = "--sandbox read-only -c model_reasoning_effort=high";
     assert_eq!(session.starts(Codex, true, typed), typed);
-    session.held.is(Mode::Read);
-    session.held.is(Mode::Auto);
+    session.held.shown(Mode::Read);
+    session.held.shown(Mode::Auto);
     assert_eq!(
         session.next(Codex, true, typed),
         format!("{CODEX_AUTO} -c model_reasoning_effort=high")
@@ -250,16 +247,14 @@ fn a_later_choice_replaces_the_mode_that_the_session_was_started_with() {
 /// Claude Code shows manual mode on a login that may not use automatic mode.
 #[test]
 fn a_login_without_automatic_mode_does_not_end_it_for_the_next_one() {
-    let mut session = Session {
-        held: Default::default(),
-    };
+    let mut session = Session::default();
     session.starts(ProviderKind::Claude, true, "");
-    session.held.is(Mode::Ask);
+    session.held.shown(Mode::Ask);
     let next = format!("{CLAUDE_AUTO} --resume x");
     assert_eq!(session.next(ProviderKind::Claude, true, "--resume x"), next);
     // The same mode is a choice when the person comes back to it.
-    session.held.is(Mode::Plan);
-    session.held.is(Mode::Ask);
+    session.held.shown(Mode::Plan);
+    session.held.shown(Mode::Ask);
     assert_eq!(
         session.next(ProviderKind::Claude, true, "--resume x"),
         "--permission-mode default --resume x"
@@ -269,10 +264,10 @@ fn a_login_without_automatic_mode_does_not_end_it_for_the_next_one() {
 /// Seen in 2.1.357: a fork of a conversation in plan mode starts in automatic mode.
 #[test]
 fn a_fork_of_a_plan_plans() {
-    let mut session = Session {
-        held: Default::default(),
-    };
-    session.held.was(Some(Mode::Plan));
+    let mut session = Session::default();
+    session
+        .held
+        .recorded(ProviderKind::Claude, Some(Mode::Plan), None);
     let args = "--resume x --fork-session";
     assert_eq!(
         session.next(ProviderKind::Claude, true, args),
@@ -336,4 +331,58 @@ fn the_foot_of_the_screen_names_the_mode() {
     // A dialog hides the prompt.
     let dialog = ["\u{276f} 1. Yes", "  2. No", "\u{23f8} plan mode on"].map(str::to_owned);
     assert_eq!(super::mode::on_screen(Claude, &dialog), None);
+}
+
+/// The first login has no room, or the client goes before it has said a word.
+#[test]
+fn a_move_before_the_first_word_keeps_what_was_typed() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session {
+        named: Some(Mode::Plan),
+        ..Session::default()
+    };
+    assert_eq!(session.next(Codex, false, ""), CODEX_READS);
+    let mut session = Session::default();
+    assert_eq!(session.starts(Claude, true, CLAUDE_PLAN), CLAUDE_PLAN);
+    assert!(session.held.only_reads());
+    assert_eq!(session.next(Codex, false, ""), CODEX_READS);
+}
+
+/// Codex has no manual mode. The nearest only reads, and the session isn't in that one.
+#[test]
+fn a_mode_that_one_client_lacks_comes_back_in_the_next() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let mut session = Session::default();
+    session.starts(Claude, true, "");
+    session.held.shown(Mode::Auto);
+    session.held.shown(Mode::Ask);
+    assert_eq!(session.starts(Codex, false, ""), CODEX_READS);
+    session.held.recorded(Codex, Some(Mode::Read), None);
+    assert!(!session.held.only_reads());
+    assert_eq!(session.next(Claude, true, ""), "--permission-mode default");
+    assert_eq!(session.next(Antigravity, false, ""), "");
+}
+
+/// The record names the mode of the last turn. The screen names the one that the person has
+/// switched to since.
+#[test]
+fn the_screen_outranks_the_record_of_claude_code() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session::default();
+    session.starts(Claude, true, "--resume x");
+    session.held.recorded(Claude, Some(Mode::Auto), None);
+    session.held.shown(Mode::Auto);
+    session.held.shown(Mode::Plan);
+    session.held.recorded(Claude, None, Some(Mode::Auto));
+    assert!(session.held.only_reads());
+    // A mode that was typed for a conversation outranks what the conversation had before.
+    let mut session = Session::default();
+    session.starts(Codex, true, "--sandbox read-only resume x");
+    session.held.recorded(Codex, Some(Mode::Auto), None);
+    assert!(session.held.only_reads());
+    // In a new conversation the first row can already be the person's choice.
+    let mut session = Session::default();
+    session.starts(Codex, true, "");
+    session.held.recorded(Codex, Some(Mode::Read), None);
+    assert_eq!(session.next(Claude, false, ""), CLAUDE_PLAN);
 }

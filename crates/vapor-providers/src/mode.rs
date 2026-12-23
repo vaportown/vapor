@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ops::Range;
 use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex};
 
 /// Codex's bounded native reviewer launch options.
@@ -41,8 +42,8 @@ const CODEX_READS: [&str; 6] = codex(READ_ONLY, "on-request", PERSON);
 const CODEX_REFUSES: [&str; 6] = codex(READ_ONLY, "never", PERSON);
 const CODEX_EDITS: [&str; 6] = codex(WORKSPACE, "on-request", PERSON);
 
-/// A permission mode that at least one client has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A permission mode that at least one client has. A later one may do more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Plans, and changes nothing.
@@ -128,7 +129,7 @@ impl Mode {
     /// The mode that these arguments name. Codex's sandbox alone says it there.
     pub fn of(kind: ProviderKind, args: &[String]) -> Option<Self> {
         let (mut mode, mut free, mut auto) = (None, false, false);
-        for (_, _, name, value) in options(kind, args) {
+        for (_, name, value) in options(kind, args) {
             let value = value.trim().trim_matches(['"', '\'']);
             match (kind, name) {
                 (Claude, "--permission-mode") => mode = Self::claude(value),
@@ -183,46 +184,79 @@ impl Mode {
 pub fn without(kind: ProviderKind, args: &mut Vec<String>) {
     let found: Vec<_> = options(kind, args)
         .into_iter()
-        .map(|(at, words, name, _)| (at, words, name == "--dangerously-skip-permissions"))
+        .map(|(place, name, _)| (place, name == "--dangerously-skip-permissions"))
         .collect();
-    for (at, words, skips) in found.into_iter().rev() {
+    for (place, skips) in found.into_iter().rev() {
         let left =
             (skips && kind == Claude).then(|| "--allow-dangerously-skip-permissions".to_owned());
-        args.splice(at..at + words, left);
+        args.splice(place, left);
     }
 }
 
-/// Where `args` say something about the mode: the first word, how many words, and the name
-/// and the value of the option or of Codex's setting.
-fn options(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, &str, &str)> {
-    let end = args
+/// Where `args` say something about the mode.
+pub fn places<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<Range<usize>> {
+    options(kind, args)
+        .into_iter()
+        .map(|(place, ..)| place)
+        .collect()
+}
+
+/// Whether the person's options leave permissions to Vapor.
+pub fn left_open(kind: ProviderKind, args: &[String]) -> bool {
+    let other: &[&str] = match kind {
+        Claude => &[
+            "--allow-dangerously-skip-permissions",
+            "--safe-mode",
+            "--restricted",
+        ],
+        Codex => &["--profile", "-p"],
+        Antigravity => &[],
+    };
+    let mut own = args.iter().take_while(|arg| arg.as_str() != "--");
+    options(kind, args).is_empty()
+        && !own.any(|arg| {
+            other.iter().any(|name| {
+                let rest = arg.strip_prefix(name);
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('=') || *name == "-p")
+            })
+        })
+}
+
+/// What `args` say about the mode: where, and the name and the value of the option or of
+/// Codex's setting.
+fn options<S: AsRef<str>>(kind: ProviderKind, args: &[S]) -> Vec<(Range<usize>, &str, &str)> {
+    let args: Vec<_> = args
         .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
+        .map(AsRef::as_ref)
+        .take_while(|arg| *arg != "--")
+        .collect();
     let mut found = Vec::new();
     let mut at = 0;
-    while at < end {
-        let (name, joined) = match args[at].split_once('=') {
+    while let Some(&arg) = args.get(at) {
+        // `--name value`, `--name=value`, and Codex's short `-nvalue`.
+        let (name, joined) = match arg.split_once('=') {
             Some((name, value)) if name.starts_with("--") => (name, Some(value)),
-            _ => (args[at].as_str(), None),
+            _ if kind == Codex
+                && arg.len() > 2
+                && ["-c", "-s", "-a"].iter().any(|name| arg.starts_with(name)) =>
+            {
+                let (name, value) = arg.split_at(2);
+                (name, Some(value.strip_prefix('=').unwrap_or(value)))
+            }
+            _ => (arg, None),
         };
-        let next = || args[..end].get(at + 1).map_or("", String::as_str);
         let words = if joined.is_some() { 1 } else { 2 };
-        let value = joined.unwrap_or_else(next);
-        let option = match (kind, name) {
-            (Claude, "--permission-mode") | (Antigravity, "--mode") => Some((words, name, value)),
-            (Codex, "--sandbox" | "-s") => Some((words, "sandbox_mode", value)),
-            (Codex, "--ask-for-approval" | "-a") => Some((words, "approval_policy", value)),
-            (Codex, "-c" | "--config") => match value.split_once('=') {
-                Some((key, value)) if CODEX_SETTINGS.contains(&key.trim()) => {
-                    Some((words, key.trim(), value))
-                }
-                // The value of another setting is no option of its own.
-                _ => {
-                    at += words;
-                    continue;
-                }
-            },
+        let value = joined.unwrap_or_else(|| args.get(at + 1).copied().unwrap_or_default());
+        let (words, option) = match (kind, name) {
+            (Claude, "--permission-mode") | (Antigravity, "--mode") => (words, Some((name, value))),
+            (Codex, "--sandbox" | "-s") => (words, Some(("sandbox_mode", value))),
+            (Codex, "--ask-for-approval" | "-a") => (words, Some(("approval_policy", value))),
+            (Codex, "-c" | "--config") => {
+                let (key, value) = value.split_once('=').unwrap_or_default();
+                let key = key.trim().trim_matches(['"', '\'']);
+                let known = ["sandbox_mode", "approval_policy", "approvals_reviewer"];
+                (words, known.contains(&key).then_some((key, value)))
+            }
             (Claude | Antigravity, "--dangerously-skip-permissions")
             | (
                 Codex,
@@ -231,23 +265,17 @@ fn options(kind: ProviderKind, args: &[String]) -> Vec<(usize, usize, &str, &str
                 | "--full-auto"
                 | "--yolo"
                 | "--dangerously-bypass-approvals-and-sandbox",
-            ) => Some((1, name, "")),
-            _ => None,
+            ) => (1, Some((name, ""))),
+            _ => (1, None),
         };
-        let words = match option {
-            Some((words, name, value)) => {
-                let words = words.min(end - at);
-                found.push((at, words, name, value));
-                words
-            }
-            None => 1,
-        };
-        at += words;
+        let end = args.len().min(at + words);
+        if let Some((name, value)) = option {
+            found.push((at..end, name, value));
+        }
+        at = end;
     }
     found
 }
-
-const CODEX_SETTINGS: [&str; 3] = ["sandbox_mode", "approval_policy", "approvals_reviewer"];
 
 #[cfg(test)]
 mod tests {
@@ -331,6 +359,12 @@ mod tests {
                 "",
             ),
             (Codex, "--approve-for-me", Some(Mode::Auto), ""),
+            (
+                Codex,
+                "-c=sandbox_mode=read-only -auntrusted -cmodel=x",
+                Some(Mode::Read),
+                "-cmodel=x",
+            ),
             (Codex, "--ask-for-approval untrusted", None, ""),
             (Codex, "--yolo", Some(Mode::Free), ""),
             (
@@ -350,6 +384,21 @@ mod tests {
             assert_eq!(Mode::of(kind, &args), mode, "{line}");
             without(kind, &mut args);
             assert_eq!(args, words(rest), "{line}");
+        }
+    }
+
+    /// Regression: Codex refuses to fork a thread started with `--sandbox`, so side chats in
+    /// every Vapor Codex session failed with "The server did not confirm the requested fork
+    /// permissions or directories". The setting keeps the same sandbox and lets the fork through.
+    #[test]
+    fn vapor_names_codex_s_sandbox_without_the_option() {
+        assert!(left_open(Codex, &[]));
+        for mode in ALL {
+            let args: Vec<_> = mode.args(Codex).iter().map(|s| s.to_string()).collect();
+            assert!(!args.iter().any(|arg| arg.starts_with("-s")), "{args:?}");
+            assert!(!args.iter().any(|arg| arg.starts_with("--sandbox")));
+            // A later start that already has them keeps them as they are.
+            assert_eq!(left_open(Codex, &args), mode == Mode::Free);
         }
     }
 

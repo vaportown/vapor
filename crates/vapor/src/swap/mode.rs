@@ -15,24 +15,32 @@ use vapor_providers::mode::{self, Mode};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Held {
-    /// What the person chose inside a client, or found there and may not lose: a mode that
-    /// only reads.
+    /// What the person picked inside a client. A mode that only reads counts as picked
+    /// wherever it is found.
     chosen: Option<Mode>,
     /// What a client of this session was last in.
     last: Option<Mode>,
-    /// The client was started in this mode and has yet to say its own.
+    /// The options that the running client was started with name this one.
     given: Option<Mode>,
-    starting: bool,
+    /// They do so for a conversation that it goes on with, so the record's rows from before
+    /// the start don't say what it is in.
+    replaced: bool,
+    /// It has said its own mode since the start,
+    said: bool,
+    /// and on its screen. The record of Claude Code has the mode of the last turn.
+    seen: bool,
 }
 
 /// How the next client starts.
 pub(super) struct Start<'a> {
     pub(super) kind: ProviderKind,
-    /// It is the client that the session was opened with, so `args` hold the session's options.
+    /// It is the client that the session was opened with, so the arguments are the session's.
     pub(super) own: bool,
     /// What the person typed with this very command.
     pub(super) typed: &'a [String],
-    /// The options leave permissions to Vapor, and its own review is on.
+    /// The mode that the session's own options name, whichever client starts.
+    pub(super) named: Option<Mode>,
+    /// The arguments leave permissions to Vapor, and its own review is on.
     pub(super) reviewed: bool,
 }
 
@@ -40,114 +48,110 @@ impl Held {
     /// A client starts with these arguments.
     pub(super) fn starts(&mut self, kind: ProviderKind, args: &[String]) {
         self.given = Mode::of(kind, args);
-        self.starting = true;
+        self.replaced = self.given.is_some() && resumes(kind, args);
+        (self.said, self.seen) = (false, false);
     }
 
-    /// What the conversation's record said before this session's first client.
-    pub(super) fn was(&mut self, mode: Option<Mode>) {
-        if self.last.is_none() && !self.starting {
-            self.last = mode;
-            self.chosen = self.chosen.or(mode.filter(|mode| mode.only_reads()));
+    /// The conversation's record says this, in the rows that stood there at the first look and
+    /// in later ones.
+    pub(super) fn recorded(&mut self, kind: ProviderKind, old: Option<Mode>, new: Option<Mode>) {
+        let old = old.filter(|_| !self.replaced);
+        for mode in old.into_iter().chain(new) {
+            if kind == ProviderKind::Codex || !self.seen {
+                self.is(mode);
+            }
         }
     }
 
-    /// The running client is in this mode.
-    pub(super) fn is(&mut self, mode: Mode) {
-        let first = std::mem::take(&mut self.starting);
+    /// The client's screen says this.
+    pub(super) fn shown(&mut self, mode: Mode) {
+        self.seen = true;
+        self.is(mode);
+    }
+
+    fn is(&mut self, mode: Mode) {
+        let first = !std::mem::replace(&mut self.said, true);
         let before = self.last.replace(mode);
-        if !first {
-            if before != Some(mode) {
-                self.chosen = Some(mode);
-            }
-            return;
-        }
-        match self.given {
-            Some(given) if given == mode => {}
-            // This login doesn't have it, and the next one can.
-            Some(Mode::Auto | Mode::Free) if mode == Mode::Ask => {
-                self.chosen = self.chosen.or(self.given);
-            }
-            None if !mode.only_reads() => {}
-            _ => self.chosen = Some(mode),
-        }
-    }
-
-    /// The client's record speaks for it only until its screen does: a mode that is changed
-    /// between two turns stands on the screen alone.
-    pub(super) fn is_by_record(&mut self, kind: ProviderKind, mode: Option<Mode>) {
-        if let Some(mode) = mode
-            && (kind == ProviderKind::Codex || self.starting)
-        {
-            self.is(mode);
-        }
-    }
-
-    /// Whether the running client may change nothing without the person.
-    pub(super) fn only_reads(&self) -> bool {
-        let now = if self.starting {
-            self.given.or(self.last)
-        } else {
-            self.last
+        let picked = match self.given {
+            _ if !first => before != Some(mode),
+            // This login can't run what it was given, and the next one may.
+            Some(given) => mode > given || mode < given && mode.only_reads(),
+            None => mode.only_reads(),
         };
-        now.is_some_and(Mode::only_reads)
+        if picked {
+            self.chosen = Some(mode);
+        }
+    }
+
+    /// The mode of the session as long as the person hasn't picked another.
+    fn found(&self) -> Option<Mode> {
+        match self.said {
+            true => self.last.max(self.given),
+            false => self.given.or(self.last),
+        }
+    }
+
+    /// Whether only the person may allow a change.
+    pub(super) fn only_reads(&self) -> bool {
+        self.chosen.or(self.found()).is_some_and(Mode::only_reads)
     }
 
     /// Settles the mode among the arguments of the next client, once they name its
     /// conversation. Answers with the options that were added.
-    pub(super) fn settle(&self, start: &Start, args: &mut Vec<String>) -> &'static [&'static str] {
+    pub(super) fn settle(
+        &mut self,
+        start: &Start,
+        args: &mut Vec<String>,
+    ) -> &'static [&'static str] {
         let kind = start.kind;
-        if Mode::of(kind, start.typed).is_some() {
+        let named = Mode::of(kind, args);
+        let resumes = start.own && resumes(kind, args);
+        // Vapor's own default is decided anew at each start.
+        let found = self.found().filter(|mode| *mode != Mode::Auto);
+        let known = if resumes && kind != ProviderKind::Antigravity
+            || start.own && !mode::left_open(kind, args)
+        {
+            self.chosen
+        } else {
+            self.chosen.or(found).or(start.named)
+        };
+        if Mode::of(kind, start.typed).is_some() || known.is_some() && known == named {
             return &[];
         }
-        let named = Mode::of(kind, args);
-        let goes_on = start.own && goes_on(kind, args);
-        // Antigravity's record has no mode, so what its screen said is all there is.
-        let known = match start.own && kind != ProviderKind::Antigravity {
-            true => self.chosen,
-            false => self.chosen.or(self.last),
-        };
-        let add = |options: &'static [&'static str], args: &mut Vec<String>| {
-            args.splice(0..0, options.iter().map(|word| (*word).to_owned()));
-            options
-        };
-        match known {
-            Some(_) if named == known => &[],
-            Some(mode) if mode != Mode::Free => {
-                mode::without(kind, args);
-                // Codex brings back more than options can say.
-                if goes_on && kind == ProviderKind::Codex && !forks(args) {
-                    return &[];
-                }
-                add(mode.args(kind), args)
+        // A login that couldn't run what it was given left less in the record.
+        let fell_short = self.said && self.last < self.given;
+        let add = match known.filter(|mode| *mode != Mode::Free) {
+            // Codex brings back more than options can say.
+            Some(_) if resumes && kind == ProviderKind::Codex => &[],
+            Some(mode) => {
+                // A client without this mode gets the nearest. The session keeps its own.
+                self.chosen = known;
+                mode.args(kind)
             }
-            _ if goes_on => {
-                if self.last.is_some() && named != self.last {
-                    mode::without(kind, args);
-                }
-                &[]
-            }
-            _ if start.reviewed => add(Mode::Auto.args(kind), args),
-            _ => &[],
+            None if start.reviewed && (!resumes || fell_short) => Mode::Auto.args(kind),
+            // The record is newer than an option from an earlier start.
+            None if resumes && self.found().is_some_and(|found| Some(found) != named) => &[],
+            None => return &[],
+        };
+        if named.is_some() {
+            mode::without(kind, args);
         }
+        args.splice(0..0, add.iter().map(|word| (*word).to_owned()));
+        add
     }
 }
 
-/// Whether the client goes on with a conversation, which brings its mode back.
-fn goes_on(kind: ProviderKind, args: &[String]) -> bool {
+/// Whether the client goes on with a conversation, which brings its mode back. A fork starts
+/// like a new one.
+fn resumes(kind: ProviderKind, args: &[String]) -> bool {
     let flags: &[&str] = match kind {
         ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
-        ProviderKind::Codex => &["resume", "fork"],
+        ProviderKind::Codex => &["resume"],
         ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
     };
-    args.iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| flags.contains(&arg.split_once('=').map_or(arg.as_str(), |(name, _)| name)))
-}
-
-fn forks(args: &[String]) -> bool {
-    args.iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "fork")
+    let own = || args.iter().take_while(|arg| *arg != "--");
+    own().any(|arg| flags.contains(&arg.split_once('=').map_or(arg.as_str(), |(name, _)| name)))
+        && !own().any(|arg| arg == "--fork-session")
 }
 
 /// The mode that a client's screen names below its prompt. Without the prompt it says

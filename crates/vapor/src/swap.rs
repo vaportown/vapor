@@ -71,6 +71,7 @@ use vapor_providers::interrupted::{
     session_failure,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
+use vapor_providers::mode::Mode;
 use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stage};
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
@@ -1088,7 +1089,7 @@ impl RunnerConfig {
     pub(crate) fn wants_approval_hook(&self) -> bool {
         self.defaults_to_auto_review()
             && self.provider != ProviderKind::Codex
-            && crate::approvals::leaves_permissions(self.provider, &self.extra_args)
+            && vapor_providers::mode::left_open(self.provider, &self.extra_args)
     }
 
     /// Creates a sensible default configuration for `provider` in `cwd`.
@@ -3745,8 +3746,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             kept.fill(&old);
             kept.take_in(&new);
             let mut held = self.held.borrow_mut();
-            held.was(old.mode);
-            held.is_by_record(login.provider, new.mode);
+            held.recorded(login.provider, old.mode, new.mode);
         }
     }
 
@@ -3763,7 +3763,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn note_the_screen(&self, active: &LivePty) {
         let lines = active.screen.visible_lines();
         if let Some(mode) = mode::on_screen(active.provider, &lines) {
-            self.held.borrow_mut().is(mode);
+            self.held.borrow_mut().shown(mode);
         }
         if active.provider == ProviderKind::Claude && running::border_says_ultracode(&lines) {
             let mut kept = self.kept.borrow_mut();
@@ -5747,7 +5747,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             self.follow_running(&active, now);
             if let Some(mode) = view.mode {
-                self.held.borrow_mut().is(mode);
+                self.held.borrow_mut().shown(mode);
             }
             approver.set_only_reads(self.held.borrow().only_reads());
             let current_resets = router.conversation_resets(active.provider);
@@ -8289,7 +8289,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.extra_args.clone()
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
-            && crate::approvals::leaves_permissions(account.provider, &extra);
+            && vapor_providers::mode::left_open(account.provider, &extra);
         self.placed.replace(None);
         self.pending_carries.borrow_mut().clear();
         // A later launch gets the conversation from the switch. What Claude resumes without
@@ -8450,9 +8450,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             kind: account.provider,
             own: !foreign,
             typed,
+            named: Mode::of(self.config.provider, &self.config.extra_args),
             reviewed: owned_auto_review,
         };
-        let permissions = self.held.borrow().settle(&start, &mut extra);
+        let permissions = self.held.borrow_mut().settle(&start, &mut extra);
         let model = self
             .config
             .model
@@ -8748,7 +8749,7 @@ struct ScreenView {
     at_empty_working_composer: bool,
     working_session: Option<String>,
     /// The permission mode that the client names below its prompt.
-    mode: Option<vapor_providers::mode::Mode>,
+    mode: Option<Mode>,
 }
 
 impl Default for ScreenView {
@@ -16625,8 +16626,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(replacement.unwrap(), Vec::<String>::new());
         let (initial, replacement) =
             build(&["resume", "conversation-id"], ApprovalMode::Auto, true);
-        let expected_initial = [permissions.as_slice(), &["resume", "conversation-id"]].concat();
-        assert_eq!(initial, expected_initial);
+        // Codex brings the permissions of the conversation back.
+        assert_eq!(initial, ["resume", "conversation-id"]);
         assert_eq!(replacement.unwrap(), permissions);
         let (initial, replacement) = build(
             &["resume", "-s", "read-only", "conversation-id"],
