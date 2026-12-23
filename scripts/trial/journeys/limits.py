@@ -162,3 +162,46 @@ def free_reset(home):
     me.misses("No login has room", "free reset")
     me.picture("after")
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
+
+
+def reset_elsewhere(home, client, model, login, key, hours, **claimed):
+    """The person claims a reset at the maker, and Vapor sees it in its next reading. The session that waited goes on, hours before the old reset."""
+    home.login(client, **{key: 90, key + "_resets": hours})
+    home.begin()
+    home.plan(**{"Fix the upload": [["work", 1], ["limit", key]]})
+    me = home.screen()
+    home.start_session("Fix the upload", model)
+    until(lambda: home.client("Fix the upload")["state"] == "limit", "it reaches no limit")
+    home.act(do="login", id=login, act="read_again")
+    me.sees("No login has room until")
+    if client == "agy":  # The person puts a login on hold that is used up, so Vapor asks before it uses it again.
+        home.act(do="login", id=login, act={"hold": {"until": None}})
+        me.sees("on hold")
+    home.meter(client, **claimed)
+    home.act(do="login", id=login, act="read_again")
+    if client == "agy":
+        me.sees("Antigravity ana has room again. Take it off hold?")
+        me.picture("room-again")
+        me.tap("Take it off hold", row=1)
+    since = time.time()
+    until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
+    home.say(f"it went on after {time.time() - since:.0f} s")
+    me.sees("1 done", f"{100 - claimed[key]}%")
+    me.misses("No login has room", "at limit")
+    me.picture("after")
+    home.check(len(home.calls("prompt")) == 2, "it was told to go on more than once")
+
+
+@journey("limit.wait", limit=150)
+def claude_reset_elsewhere(home):
+    reset_elsewhere(home, "claude", "opus", "claude:ana-example", "week", 60, week=0)  # Claude's week keeps its end.
+
+
+@journey("limit.wait", limit=150)
+def codex_reset_elsewhere(home):
+    reset_elsewhere(home, "codex", "sol", "codex:ana-example", "five", 4, five=8, five_resets=5)
+
+
+@journey("limit.wait", "usage.actions", limit=150)
+def held_login(home):
+    reset_elsewhere(home, "agy", "neon", "antigravity:ana-example", "five", 4, five=8, five_resets=5)
