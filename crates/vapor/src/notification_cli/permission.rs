@@ -11,8 +11,8 @@ use serde_json::json;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vapor_events::Timestamp;
 use vapor_notify::{
-    Answer, AnswerKind, AnswerPath, Content, DECISIONS_FEATURE, How, Kind, Need, Origin, Reason,
-    Refs, Request, RequestAction, Resolution, State, Urgency,
+    Answer, AnswerKind, AnswerPath, Content, DECISIONS_FEATURE, How, Need, Origin, Reason, Refs,
+    Request, RequestAction, Resolution, State, Urgency,
 };
 
 const USAGE: &str =
@@ -62,8 +62,7 @@ impl Ask {
 
     fn declaration(&self, expires: Timestamp) -> Content {
         Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Permission),
+            need: Need::Permission,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
@@ -81,8 +80,6 @@ impl Ask {
                 }),
                 answer_path: AnswerPath::Mailbox,
                 expires: Some(expires),
-                purpose: None,
-                answer_action: None,
                 actions: [("allow_once", "Allow once"), ("reject_once", "Reject")]
                     .into_iter()
                     .map(|(id, label)| RequestAction {

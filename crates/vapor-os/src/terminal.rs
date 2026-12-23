@@ -280,6 +280,37 @@ mod device {
         }
     }
 
+    // On macOS the session leader can wait for terminal output at exit even when
+    // every write was nonblocking. Give the reader time to take the reset commands.
+    // If it stopped reading, discard what is left before closing the terminal.
+    #[cfg(target_os = "macos")]
+    impl Drop for Terminal {
+        fn drop(&mut self) {
+            use std::os::fd::AsRawFd;
+            use std::time::{Duration, Instant};
+
+            if self.signal().is_none() {
+                return;
+            }
+            let until = Instant::now() + Duration::from_millis(200);
+            loop {
+                let mut queued: libc::c_int = 0;
+                // SAFETY: TIOCOUTQ writes one int and the descriptor is still open.
+                let result = unsafe {
+                    libc::ioctl(self.output.as_raw_fd(), libc::TIOCOUTQ, &raw mut queued)
+                };
+                if result == 0 && queued == 0 {
+                    return;
+                }
+                if Instant::now() >= until {
+                    let _ = termios::tcflush(&self.output, termios::QueueSelector::OFlush);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
     /// Whether the ending signals do what they usually do. A handler stays in place once it
     /// is registered, so without this nothing could end the program after its screen closed.
     fn usual() -> io::Result<&'static Arc<AtomicBool>> {
