@@ -13,6 +13,7 @@ const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
 
 pub(super) enum AdmissionResult {
     Admitted,
+    SwitchingOff,
     ModelChange,
     Limited(String),
     TimedOut,
@@ -34,11 +35,19 @@ pub(super) fn wait_for_replacement_admission(
     let admitted_policy = gate.current();
     let mut starting = true;
     let mut pending_output = None;
+    let mut switching = settings::Watch::default();
     let mut recap_escapes = 0u8;
     let mut last_recap_escape: Option<Instant> = None;
 
     loop {
         let now = Instant::now();
+        if let Some(reader) = &rep.settings
+            && switching
+                .poll(reader, now)
+                .is_some_and(|s| !s.switch_logins)
+        {
+            return AdmissionResult::SwitchingOff;
+        }
         // The time spent looking up the login the copy question may be answered for is
         // not the client's: the deadline moves by it. The lookup ends on its own timeout.
         if rep.copier.awaits_login() {

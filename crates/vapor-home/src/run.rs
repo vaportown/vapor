@@ -1373,6 +1373,30 @@ mod tests {
 
     // [screen.letters]
     #[test]
+    fn a_bracket_after_the_escape_key_shows_without_another_key() {
+        let day = |more: &[(u64, &str)]| {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::bytes(b"list\x1b")),
+                (600, Event::bytes(b"[")),
+            ];
+            events.extend(more.iter().map(|&(ms, text)| (ms, Event::bytes(text))));
+            play(events, 700)
+        };
+        let typed = day(&[]);
+        assert!(typed.shown.contains("list["), "{}", typed.shown);
+        // The same two bytes can begin a paste. Even a second pause cannot
+        // turn a carriage return inside it into Enter.
+        for at in [600 + ESC - 1, 600 + ESC + 1] {
+            let paste = day(&[(at, "200~one\rtwo\x1b[201~")]);
+            assert!(paste.requests.is_empty(), "{:?}", paste.requests);
+            assert!(paste.shown.contains("two"), "{}", paste.shown);
+        }
+    }
+
+    // [screen.letters]
+    #[test]
     fn no_pause_in_a_paste_marker_can_press_enter() {
         let paste = b"\x1b[200~hello\rworld\x1b[201~";
         for cut in 1..paste.len() {
