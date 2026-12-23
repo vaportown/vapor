@@ -43,8 +43,8 @@ pub fn which_one(places: &[Place], command: &str, now_secs: u64) -> String {
         let at = at.and_then(|(at, _)| parse_rfc3339_to_unix_secs(at));
         let ago = now_secs.saturating_sub(at.unwrap_or(0));
         let ago = match ago {
-            ..3_600 => format!("{}m ago", ago / 60),
-            ..86_400 => format!("{}h ago", ago / 3_600),
+            0..3_600 => format!("{}m ago", ago / 60),
+            3_600..86_400 => format!("{}h ago", ago / 3_600),
             _ => format!("{}d ago", ago / 86_400),
         };
         say += &format!("\n  {ago:<8}  {command} {}", place.id());
