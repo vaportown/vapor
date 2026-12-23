@@ -131,6 +131,9 @@ pub struct Line {
     /// ID. Rows of one item share it. The loop uses it to notice an item that moved, so that
     /// a tap never lands on the wrong one, and to scroll a whole item into view.
     pub key: String,
+    /// An answer is about the words on this row. Enter and taps on its item wait until the
+    /// words have been on screen for a moment.
+    pub asks: bool,
     pub stick: Stick,
     /// Drawn in the margin where the mark goes, such as the bracket that joins sessions in
     /// one tab. The mark covers it.
