@@ -354,7 +354,7 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
     }
 }
 
-// [missions.next-check]
+// [missions.wait]
 #[tokio::test]
 async fn asking_twice_for_a_check_is_one_check() {
     let (_home, state) = state();
@@ -408,7 +408,7 @@ async fn asking_twice_for_a_check_is_one_check() {
     assert_eq!(look(&db, &id, run, None), 4);
 }
 
-// [missions.next-check]
+// [missions.wait]
 #[tokio::test]
 async fn only_the_person_asks_for_a_check_and_only_while_the_mission_is_active() {
     let (_home, state) = state();
