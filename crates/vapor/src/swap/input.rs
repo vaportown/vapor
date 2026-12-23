@@ -75,6 +75,13 @@ impl InputCounts {
         input.count(&mut self.read);
         input
     }
+
+    /// What waited for its rest was a key, such as Escape. The client has got that already.
+    fn give_up(&mut self) -> HostInput {
+        let input = HostInput::new(Vec::new(), self.joiner.give_up());
+        input.count(&mut self.read);
+        input
+    }
 }
 
 impl InputProgress {
@@ -86,7 +93,9 @@ impl InputProgress {
     /// sequence before it has that half. False once nobody takes reads any more.
     fn queue(&self, bytes: &[u8], queue: &mpsc::Sender<HostInput>) -> bool {
         let mut counts = self.counts();
-        let queued = queue.send(counts.take(bytes)).is_ok();
+        let key = (!counts.joiner.goes_on(bytes)).then(|| counts.give_up());
+        let mut inputs = key.into_iter().chain([counts.take(bytes)]);
+        let queued = inputs.all(|input| queue.send(input).is_ok());
         self.arrived.notify_all();
         queued
     }
@@ -104,13 +113,11 @@ impl InputProgress {
         self.counts().last_ms = [0; 3];
     }
 
-    /// The rest of the sequence that came at `split` never arrived, so its start was a key,
-    /// such as Escape. The client has got that already.
+    /// The rest of the sequence that came at `split` never arrived.
     fn give_up(&self, split: Instant) -> Option<HostInput> {
         let mut counts = self.counts();
         counts.split_at.take_if(|at| *at == split)?;
-        let input = HostInput::new(Vec::new(), counts.joiner.give_up());
-        input.count(&mut counts.read);
+        let input = counts.give_up();
         self.arrived.notify_all();
         Some(input)
     }
@@ -274,24 +281,27 @@ impl TurnKeys {
     /// turn or an in-place conversation reset (`/new` or `/clear`). A digit that answers a
     /// question of the client never reaches the editor, so it drafts nothing.
     pub(super) fn read(&mut self, input: &[u8], at_limit: bool, asks: bool) -> TurnKeysRead {
-        let keys: Vec<&[u8]> = terminal_inputs(input)
-            .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part))
-            .collect();
-        let alone: &[u8] = match &keys[..] {
-            [key] if !self.drafted && !self.in_paste => key,
-            _ => &[],
-        };
-        self.lone_enter = matches!(alone, b"\r" | b"\n");
-        self.lone_letter = match alone {
-            [key @ b'a'..=b'z'] if !self.line_dirty => Some(*key),
-            _ => None,
-        };
+        let mut keys = terminal_inputs(input)
+            .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part));
         let mut out = TurnKeysRead::default();
-        if asks && matches!(alone, [b'0'..=b'9']) {
-            return out;
+        // The mouse alone doesn't take back the key before it.
+        if let Some(key) = keys.next() {
+            let alone = keys.next().is_none() && !self.drafted && !self.in_paste;
+            self.lone_enter = alone && matches!(key, b"\r" | b"\n");
+            self.lone_letter = match key {
+                [key @ b'a'..=b'z'] if alone && !self.line_dirty => Some(*key),
+                _ => None,
+            };
+            if asks && alone && matches!(key, [b'0'..=b'9']) {
+                return out;
+            }
         }
-        for key in keys {
-            match key {
+        for (kind, part) in terminal_inputs(input) {
+            match part {
+                _ if kind == TerminalInput::Report => {}
+                // Moving the mouse or its wheel leaves the cursor where it is in the draft.
+                // A click can move it.
+                [0x1b, b'[', b'<', b'3'..=b'9', b'0'..=b'9', ..] => {}
                 b"\x1b[200~" => {
                     self.in_paste = true;
                     self.line_dirty = true;
@@ -458,9 +468,7 @@ impl InputRouter {
 
     pub(super) fn forward_observed(&self, input: HostInput) {
         let mut submitted = false;
-        if input.kind == TerminalInput::Keys
-            && let Ok(mut keys) = self.keys.lock()
-        {
+        if let Ok(mut keys) = self.keys.lock() {
             let at_limit = self.at_limit.load(Ordering::Relaxed);
             let read = keys.read(&input.whole, at_limit, self.asks.load(Ordering::Relaxed));
             submitted = read.submits > 0 && matches!(input.whole.last(), Some(b'\r' | b'\n'));
@@ -651,17 +659,40 @@ mod tests {
 
     #[test]
     fn a_key_in_two_reads_is_one_key() {
-        let router = router();
-        router.forward(b"\x1b");
-        router.forward(b"2\r");
-        assert_eq!(router.enters(), 1, "a draft after an Escape");
-        for part in [&b"\x1b"[..], b"[B\r"] {
-            router.forward_observed(router.input.observe(part));
+        for (reads, enters) in [
+            (vec![&b"\x1b"[..], b"2\r"], 1),  // Escape, and then a draft
+            (vec![&b"\x1b2\r"[..]], 0),       // Alt and a digit
+            (vec![&b"\x1b"[..], b"[B\r"], 0), // an arrow
+            (vec![&b"\x1b[200~two\r\x1b"[..], b"[201~\r"], 1), // a paste
+        ] {
+            let sent = reads.clone();
+            let queue = HostInputQueue::read_from(move |read| {
+                assert!(sent.iter().all(|bytes| read(bytes)));
+            });
+            let router = InputRouter {
+                input: Arc::clone(&queue.progress),
+                ..router()
+            };
+            while let Some(read) = queue.next() {
+                router.forward_observed(read);
+            }
+            assert_eq!(router.enters(), enters, "{reads:?}");
         }
-        assert_eq!(router.enters(), 1, "an arrow drafts nothing");
-        for part in [&b"\x1b[200~two\r\x1b"[..], b"[201~\r"] {
-            router.forward_observed(router.input.observe(part));
+    }
+
+    #[test]
+    fn only_a_click_can_move_the_cursor_in_a_draft() {
+        for (pointer, drafted) in [
+            (&b"\x1b[<35;10;5M"[..], false),
+            (b"\x1b[<64;10;5M", false),
+            (b"\x1b[<0;9;8M", true),
+            (b"\x1b[M !\xf0", true),
+        ] {
+            let router = router();
+            router.forward(b"x");
+            router.forward(pointer);
+            router.forward(b"\x7f");
+            assert_eq!(router.has_draft(), drafted, "{pointer:?}");
         }
-        assert_eq!(router.enters(), 2, "one Enter after the paste");
     }
 }

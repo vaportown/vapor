@@ -121,6 +121,13 @@ impl InputJoiner {
         !self.unfinished.is_empty()
     }
 
+    /// Whether `read` can be the rest of what waits. A letter in the same read as Escape is
+    /// one key with Alt. In a read of its own it is the next key.
+    #[must_use]
+    pub fn goes_on(&self, read: &[u8]) -> bool {
+        self.unfinished != [0x1b] || matches!(read, [b'[' | b'O' | b'P' | b']' | b'_', ..])
+    }
+
     /// The rest never came. What there is was a key, such as Escape.
     pub fn give_up(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.unfinished)

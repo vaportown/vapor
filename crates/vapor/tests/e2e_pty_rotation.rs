@@ -8084,7 +8084,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             }
             wait("ENTER_PROMPT");
             if dismiss {
-                // Until the session has read the editor, Escape and the next key are one Alt key.
+                // Until the session has read the editor, Enter still answers the menu.
                 wait("\x1b]7501;state=idle");
             }
             tx.send(format!("{request}\r").into_bytes()).unwrap();

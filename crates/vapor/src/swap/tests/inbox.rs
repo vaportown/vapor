@@ -618,7 +618,8 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     router.forward(b"\x1b[I");
     assert!(ask().is_none());
     router.forward(b"\r");
-    assert_eq!(written.text(), "\x1b[I\r");
+    router.forward(b"\x1b[<35;9;8M");
+    assert_eq!(written.text(), "\x1b[I\r\x1b[<35;9;8M");
     assert!(!lost.reserve_enter(&view, &pty, router.typing()));
     assert_eq!(ask().unwrap().token, LeaseToken(7));
     router.forward(b"x");
