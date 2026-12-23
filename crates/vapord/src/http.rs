@@ -1473,7 +1473,7 @@ mod tests {
         }
 
         let here = HostRule::Loopback(7845);
-        let page: [&[(&str, &str)]; 5] = [
+        let page: [&[(&str, &str)]; 6] = [
             &[
                 ("host", "127.0.0.1:7845"),
                 ("origin", "https://page.example"),
@@ -1481,6 +1481,7 @@ mod tests {
             &[("host", "127.0.0.1:7845"), ("origin", "null")],
             &[("host", "127.0.0.1:7845"), ("sec-fetch-site", "cross-site")],
             &[("host", "page.example:7845")],
+            &[("host", "127.0.0.1.page.example:7845")],
             &[
                 ("host", "page.example:7845"),
                 ("origin", "http://page.example:7845"),
@@ -1508,6 +1509,7 @@ mod tests {
             "127.0.0.1:7845",
             "localhost:7845",
             "[::1]:7845",
+            "127.0.0.2:7845",
             "127.0.0.1:17845",
         ] {
             let got = status(here, "GET /v1/snapshot", &[("host", host)]).await;

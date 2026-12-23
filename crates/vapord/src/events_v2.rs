@@ -655,8 +655,14 @@ pub(crate) struct Guard {
     auth_token: Option<Arc<String>>,
 }
 
+/// `localhost`, or a loopback address in numbers. A page that reaches this machine through
+/// a name of its own still sends that name.
 fn loopback_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "[::1]"
+    let address = name.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Splits `Host` into a name and an optional port.
