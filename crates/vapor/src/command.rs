@@ -2274,13 +2274,15 @@ async fn run_provider(
     let mut native_resume = false;
     let mut recoverable = task_id.is_none();
     if let Some(tid) = task_id {
+        use vapor_providers::mission_receipts;
+
         // An error goes to task_launch_failed. A duplicate pane must leave
         // the session that won the claim alone.
         let home = vapor_os::paths::local_client_home()
             .filter(|path| path.is_absolute())
             .ok_or("Set HOME to an absolute path before starting this session.")?;
-        let claimed = vapor_providers::mission_receipts::try_claim(&home, tid, std::process::id())
-            .map_err(|e| format!("Vapor couldn't record the session start ({e}). Try again when the home folder is writable."))?;
+        let claimed = mission_receipts::try_claim(&home, tid, std::process::id())
+            .map_err(|error| mission_receipts::start_error(&error))?;
         if !claimed {
             eprintln!("This session was closed or is already running.");
             return Ok(1);

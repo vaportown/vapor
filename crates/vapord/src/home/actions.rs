@@ -506,11 +506,18 @@ async fn runs(state: &DaemonState, id: &str) -> bool {
 async fn allow(state: &DaemonState, id: &str) -> Result<(), No> {
     let (home, id) = (state.effective_home_dir(), id.to_owned());
     let allowed = crate::blocking::run(move || mission_receipts::allow(&home, &id)).await;
-    if matches!(allowed, Ok(Ok(false))) {
-        let say = "This session is still closing. Try again in a minute.";
-        return Err(No::new(Refusal::Failed, say));
+    match allowed {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(No::new(
+            Refusal::Failed,
+            "This session is still closing. Try again in a minute.",
+        )),
+        Ok(Err(error)) => Err(No::new(
+            Refusal::Failed,
+            mission_receipts::start_error(&error),
+        )),
+        Err(_) => Err(unsaved()),
     }
-    Ok(())
 }
 
 /// Waits a moment for the wrapper of a session that ended, and says what its pane holds then.

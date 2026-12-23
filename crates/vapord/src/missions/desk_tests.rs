@@ -1058,6 +1058,34 @@ fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {
     }
 }
 
+#[tokio::test]
+async fn reopening_waits_for_a_writable_receipt_before_asking_rex() {
+    use crate::home::actions::{reopen, tests::opens};
+    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use vapor_proto::home::Rex;
+
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let mut session = task("docs");
+    closed(&mut session);
+    state.add_session(session).await.unwrap();
+
+    let home = state.effective_home_dir();
+    let receipt = folder_of(&state).join("starts/docs");
+    std::fs::create_dir_all(&receipt).unwrap();
+    let error = mission_receipts::allow(&home, "docs").unwrap_err();
+    let no = reopen(&state, "docs", "again", None).await.unwrap_err();
+    assert_eq!(no.1, mission_receipts::start_error(&error));
+    assert!(ended(&state.get_task("docs").unwrap()).is_some());
+    assert!(opens(&rex.lock().unwrap()).is_empty());
+
+    std::fs::remove_dir(receipt).unwrap();
+    reopen(&state, "docs", "again", None).await.unwrap();
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
 #[test]
 fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     let bed = Bed::new();
@@ -1065,9 +1093,11 @@ fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     let start = bed.pending_start();
     let receipt = folder_of(&bed.desk.state).join("starts").join(start.key());
     std::fs::create_dir_all(&receipt).unwrap();
+    let error = mission_receipts::prepare(bed.home.path(), &start.key()).unwrap_err();
+    let reason = mission_receipts::start_error(&error);
     for _ in 0..2 {
         let news = bed.desk.carry_out(&start, bed.clock());
-        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if !why.is_empty()));
+        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if why == &reason));
         bed.desk.hear(news, bed.clock());
     }
     assert!(bed.panes().is_empty());
