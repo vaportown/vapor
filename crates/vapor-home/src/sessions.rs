@@ -175,17 +175,6 @@ fn place<'a>(home: &Home, session: &'a Session) -> (usize, bool, u32, &'a str, &
     )
 }
 
-/// The mark before a title. Only one that works moves.
-fn mark(state: SessionState) -> Piece {
-    match state {
-        SessionState::Working => Piece::new(Tone::Working, "●"),
-        SessionState::NeedsYou => Piece::new(Tone::NeedsYou, "◆"),
-        SessionState::WaitingForUsage { .. } => Piece::new(Tone::Low, "◆"),
-        SessionState::Done => Piece::new(Tone::Done, "○"),
-        SessionState::Closed => Piece::new(Tone::Text, " "),
-    }
-}
-
 fn model(session: &Session) -> String {
     match (session.family, session.effort) {
         (Some(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
@@ -452,7 +441,7 @@ impl Sessions {
     fn session(&self, draw: &Draw, session: &Session, edges: (bool, bool), rows: &mut Vec<Row>) {
         let id = &*session.id;
         let tap = Some(Tap(format!("open {id}")));
-        let mut title = vec![mark(session.state), Piece::new(Tone::Text, " ")];
+        let mut title = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
         title.extend(
             self.searched(Marked::default(), session, &session.title, Text::Title)
                 .pieces(Tone::Title, usize::MAX),
