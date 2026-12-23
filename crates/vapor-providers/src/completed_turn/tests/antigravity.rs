@@ -465,6 +465,8 @@ fn a_short_antigravity_preview_cannot_authorize_work_or_hide_a_question() {
         ("truncated_fields", json!(["content"])),
         ("content", json!(" ")),
         ("content", json!("A different answer.")),
+        // The same start and end around more than was taken out.
+        ("content", json!("Build passed. When may I publish?")),
     ] {
         let mut altered = answer.clone();
         altered[key] = value;

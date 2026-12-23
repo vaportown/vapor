@@ -7392,6 +7392,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             let mut account = make_claude_account(id, &format!("Account {id}"), cfg);
             if id.starts_with("codex") {
                 account.provider = ProviderKind::Codex;
+            } else if id.starts_with("antigravity") {
+                account.provider = ProviderKind::Antigravity;
             }
             store.upsert_account(account).unwrap();
             scripts.push((id.to_string(), script.to_string_lossy().into_owned()));
@@ -11770,6 +11772,8 @@ perl -0777 -e '
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
+        /// What Antigravity does when its login comes first, until it reaches a limit of its own.
+        between: Option<&'a str>,
         /// The next login.
         next: &'a str,
         /// What the next client does. It writes what it reads to the file `received`.
@@ -11786,6 +11790,7 @@ perl -0777 -e '
                 screen: samples::CLAUDE_IDLE,
                 recorded: true,
                 refused: false,
+                between: None,
                 next: "claude:b",
                 takes: "stty -echo\ncat idle\nIFS= read -r line || exit 3\n\
                         printf '%s' \"$line\" > received\n",
@@ -11805,6 +11810,8 @@ perl -0777 -e '
             fs::create_dir_all(a.join("sessions")).unwrap();
             fs::create_dir_all(&b).unwrap();
             fs::create_dir_all(&c).unwrap();
+            let antigravity = dir.join(".gemini/antigravity-cli");
+            fs::create_dir_all(&antigravity).unwrap();
             let before = dir.join("history.jsonl");
             let rows: String = (self.history.iter())
                 .map(|row| format!("{row}\n"))
@@ -11819,6 +11826,9 @@ perl -0777 -e '
                 ("history-end", samples::CLAUDE_LIMIT_HISTORY),
                 ("codex-idle", samples::CODEX_IDLE),
                 ("codex-working", samples::CODEX_WORKING),
+                ("agy-idle", samples::ANTIGRAVITY_IDLE),
+                ("agy-working", samples::ANTIGRAVITY_WORKING),
+                ("agy-limit", samples::ANTIGRAVITY_USAGE_LIMIT),
             ] {
                 fs::write(dir.join(name), frame).unwrap();
             }
@@ -11869,6 +11879,14 @@ exit 8
             if self.refused {
                 pool.push(("claude:c", c.as_path(), last));
             }
+            let script = dir.join("between");
+            if let Some(does) = self.between {
+                write_executable_script(&script, &format!("#!/bin/sh\n{WATCHDOG}\n{does}"));
+                pool.insert(
+                    1,
+                    ("antigravity:a", antigravity.as_path(), script.as_path()),
+                );
+            }
             let ended = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&ended);
             let (result, output, events, _) =
@@ -11879,7 +11897,10 @@ exit 8
             let moves = SwapEpoch(pool.len() as u64 - 1);
             assert_eq!(outcome.swap_epoch, moves, "{output}");
             assert_eq!(outcome.exit_code, 0, "{output}");
-            assert_eq!(ended.load(Ordering::SeqCst), self.ends, "{output}");
+            // Whether Vapor sees an answer of the client between depends on when it looks.
+            if self.between.is_none() {
+                assert_eq!(ended.load(Ordering::SeqCst), self.ends, "{output}");
+            }
             let limits = events
                 .into_iter()
                 .filter_map(|event| match event {
@@ -12054,8 +12075,17 @@ cat handoffs/* >> received 2>/dev/null || :
             screen: samples::CLAUDE_LIMIT_MENU,
             recorded: false,
             next: "codex:b",
-            // It reads a pasted line, and then its Enter.
-            takes: r#"stty raw -echo min 0 time 50
+            takes: CODEX_TAKES,
+            ..AtLimit::after(&history)
+        };
+        let (received, _) = session.run("claude-waits-for-agents");
+        let (typed, _) = received.split_once('\n').unwrap();
+        assert!(typed.starts_with("You are continuing "), "{typed}");
+        assert!(!vapor_providers::stage::is_recap_prompt(typed), "{typed}");
+    }
+
+    /// Codex reads a pasted line, and then its Enter. The handoffs stand behind that line.
+    const CODEX_TAKES: &str = r#"stty raw -echo min 0 time 50
 perl -0777 -e '
   use strict;
   $| = 1;
@@ -12063,17 +12093,73 @@ perl -0777 -e '
   open my $received, ">", "received" or die;
   print $idle;
   sysread(STDIN, my $line, 65536) or exit 4;
-  print $received $line;
+  print $received "$line\n";
   sysread(STDIN, my $enter, 1) or exit 4;
   print $working;
 ' codex-idle codex-working
+cat handoffs/*.json >> received
 sleep 0.2
-"#,
+"#;
+
+    /// The next client only recaps a finished answer. What it is asked for after that is work:
+    /// when it reaches its own limit there, the third one goes on with it.
+    fn real_pty_antigravity_quota_after_a_recap_continues_what_was_asked_since() {
+        const MORE: &str = "Vapor follow-up: Tell the readers.";
+        let mut history = claude_turn("Publish the notes.", 1);
+        history.push(serde_json::json!({"type":"assistant","message":{
+            "id":"msg_done","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"The notes are out."}]
+        }}));
+        let asked_for_more = r#"stty raw -echo min 0 time 50
+logs=.gemini/antigravity-cli/brain/12345678-1234-1234-1234-123456789012/.system_generated/logs
+mkdir -p "$logs"
+perl -MIO::Handle -MPOSIX=strftime -e '
+  use strict;
+  binmode STDOUT, ":utf8";
+  $| = 1;
+  sub frame { open my $f, "<:utf8", shift or die; local $/; return scalar <$f> }
+  my ($log, $more, $idle, $working, $limit) = (shift, shift, map { frame($_) } @ARGV);
+  print $idle;
+  sysread(STDIN, my $line, 65536) or exit 4;
+  my $rule = "\x{2500}" x 60;
+  (my $draft = $line) =~ s/(.{56})/$1\r\n  /g;
+  print "\e[2J\e[H$rule\r\n> $draft\r\n$rule\r\n? for shortcuts       auto \x{b7} Gemini Neon \x{b7} high";
+  sysread(STDIN, my $enter, 1) or exit 4;
+  open my $rows, ">>", $log or die;
+  my $step = 0;
+  sub row {
+    my ($type, $source, $text) = @_;
+    $text =~ s/(["\\])/\\$1/g;
+    $text =~ s/\n/\\n/g;
+    printf $rows qq({"step_index":%d,"created_at":"%s","type":"%s","source":"%s","status":"DONE","content":"%s"}\n),
+      $step++, strftime("%Y-%m-%dT%H:%M:%SZ", gmtime), $type, $source, $text;
+  }
+  row("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>\n$line\n</USER_REQUEST>");
+  row("PLANNER_RESPONSE", "MODEL", "The notes are out.");
+  row("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>\n$more\n</USER_REQUEST>");
+  row("GENERIC", "MODEL", "Edited readers.txt");
+  $rows->flush;
+  print $working;
+  select undef, undef, undef, 0.3;
+  print $limit;
+  sleep 30;
+' "$logs/transcript.jsonl" "$more" agy-idle agy-working agy-limit
+"#;
+        let between = format!("more='{MORE}'\n{asked_for_more}");
+        let session = AtLimit {
+            screen: samples::CLAUDE_LIMIT_MENU,
+            recorded: false,
+            between: Some(&between),
+            next: "codex:b",
+            takes: CODEX_TAKES,
             ..AtLimit::after(&history)
         };
-        let (typed, _) = session.run("claude-waits-for-agents");
+        let (received, limits) = session.run("antigravity-after-a-recap");
+        let (typed, handoffs) = received.split_once('\n').unwrap();
         assert!(typed.starts_with("You are continuing "), "{typed}");
-        assert!(!vapor_providers::stage::is_recap_prompt(&typed), "{typed}");
+        assert!(!vapor_providers::stage::is_recap_prompt(typed), "{typed}");
+        assert!(handoffs.contains(MORE), "{handoffs}");
+        assert_eq!(limits, ["claude:a", "antigravity:a"]);
     }
 
     /// No client can know a conversation that nobody could read, also not another Claude. The next
@@ -13075,6 +13161,7 @@ exit 8
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
+        real_pty_antigravity_quota_after_a_recap_continues_what_was_asked_since,
         real_pty_work_that_nobody_could_read_waits_for_the_person,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
