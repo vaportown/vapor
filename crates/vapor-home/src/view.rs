@@ -710,7 +710,7 @@ pub trait Part {
     }
 
     /// A word that has just changed by a key, once. A short light stands behind it.
-    fn flashes(&mut self) -> Option<Tap> {
+    fn flashes(&mut self, _home: &Home) -> Option<Tap> {
         None
     }
 
