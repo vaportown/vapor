@@ -968,7 +968,7 @@ fn a_call_without_a_result_ends_with_the_next_message_or_request() {
         let mut bench = Bench::new(ProviderKind::Claude);
         bench.add(&lines(&[message("m1", call.clone())]));
         assert_eq!(does(&mut bench).unwrap().0, "cargo test");
-        bench.add(&lines(&[next.clone()]));
+        bench.add(&lines(std::slice::from_ref(&next)));
         assert_eq!(does(&mut bench).is_some(), runs, "{next}");
     }
 }

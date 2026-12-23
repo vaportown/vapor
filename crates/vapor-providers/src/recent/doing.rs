@@ -123,7 +123,7 @@ fn short(text: &str) -> String {
     if text.chars().map(wide).sum::<usize>() <= CELLS {
         return text;
     }
-    let mut room = CELLS - 1;
+    let mut room = CELLS - wide('…');
     let fits = |c: &char| {
         let fits = wide(*c) <= room;
         room = room.saturating_sub(wide(*c));
