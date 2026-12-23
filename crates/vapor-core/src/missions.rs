@@ -188,6 +188,9 @@ pub struct Worker {
     /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
+    /// It can't start because no login has room for it.
+    #[serde(default)]
+    pub no_usage: bool,
     /// The newest failed check or merge that is in the log.
     #[serde(default)]
     pub landing: Option<String>,
@@ -432,6 +435,8 @@ pub enum Pane {
     Never(String),
     /// No login has room for its model at the moment. Ask again later, under the same key.
     Later(String),
+    /// This computer is in the way, such as a failing Git or a full disk. Nobody asked Rex.
+    Stuck(String),
 }
 
 /// How a turn of the manager ended.
@@ -666,7 +671,7 @@ pub fn shown(
         SessionState::WaitingForUsage { until } => Some(*until),
         _ => None,
     });
-    let later = |w: &Worker| w.silent && matches!(w.stage, Stage::Opening { asked: false, .. });
+    let later = |w: &Worker| w.no_usage && matches!(w.stage, Stage::Opening { asked: false, .. });
     let waits = waits.or_else(|| manager.workers.iter().any(later).then_some(None));
     if asked || states.contains(&SessionState::NeedsYou) {
         MissionState::NeedsYou
@@ -730,6 +735,7 @@ impl<'a> View<'a> {
                 }
                 Pane::Started(_) => chat.opening = None,
                 Pane::Later(_) => {}
+                Pane::Stuck(_) => opening.since = self.now + MINUTE,
                 Pane::Never(why) => work.chat_failed(&why),
             }
             return work.finish();
@@ -752,12 +758,16 @@ impl<'a> View<'a> {
                 worker.stage = Stage::Queued;
             }
             (Pane::Never(why), Stage::Opening { .. }) => work.failed(i, &why),
-            // The manager hears of it once, and may choose another model.
-            (Pane::Later(why), Stage::Opening { .. }) if !worker.silent => {
-                worker.silent = true;
-                let (name, why) = (&worker.name, why.trim_end_matches('.'));
-                let text = format!("{name} can't start yet: {why}. Vapor keeps trying.");
-                work.vapor(EntryKind::Problem, i, text);
+            (Pane::Later(why), Stage::Opening { .. }) => {
+                worker.no_usage = true;
+                work.cant_start(i, &why);
+            }
+            // The next try has the same key, and begins with a new look at the folder.
+            (Pane::Stuck(why), stage @ Stage::Opening { asked: false, .. }) => {
+                *stage = Stage::Queued;
+                worker.panes -= 1;
+                worker.retry_at = self.now + MINUTE;
+                work.cant_start(i, &why);
             }
             // It was stopped while its pane opened. That pane has to close.
             (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
@@ -1368,6 +1378,17 @@ impl<'a> Work<'a> {
         }
     }
 
+    /// The manager hears of it once, and may choose another model or another way.
+    fn cant_start(&mut self, i: usize, why: &str) {
+        let worker = &mut self.step.manager.workers[i];
+        if std::mem::replace(&mut worker.silent, true) {
+            return;
+        }
+        let (name, why) = (&worker.name, why.trim_end_matches('.'));
+        let text = format!("{name} can't start yet: {why}. Vapor keeps trying.");
+        self.vapor(EntryKind::Problem, i, text);
+    }
+
     /// Retry once, then ask the person and let the manager plan the next attempt.
     fn failed(&mut self, i: usize, why: &str) {
         let when = if self.active() {
@@ -1472,6 +1493,7 @@ impl<'a> Work<'a> {
             result_after: 0,
             wrote_result: false,
             silent: false,
+            no_usage: false,
             landing: None,
         });
         name
@@ -1483,7 +1505,9 @@ impl<'a> Work<'a> {
         (worker.tell, worker.owes) = (None, false);
         worker.stage = Stage::Ended {
             why,
-            closing: worker.holds_place(),
+            // The daemon may have asked for the pane of one that can't start, and stopped before
+            // it could note that.
+            closing: worker.holds_place() || worker.silent,
         };
     }
 
@@ -1527,6 +1551,7 @@ impl<'a> Work<'a> {
                 worker.key += &format!("-{}", worker.panes);
             }
             worker.owes = true;
+            worker.no_usage = false;
             worker.expect_result(self.view.mission.last_line);
             worker.stage = Stage::Opening {
                 since: self.view.now,

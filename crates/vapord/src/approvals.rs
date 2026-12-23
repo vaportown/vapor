@@ -494,9 +494,14 @@ pub(crate) fn checked_out_branch(folder: &std::path::Path) -> Option<String> {
 }
 
 // A hook may run in another checkout, even inside the session workspace.
-fn hook_prompt(context: &ApprovalContext<'_>, effective_cwd: &str) -> String {
-    let branch = checked_out_branch(std::path::Path::new(effective_cwd));
-    judge_prompt_with_branch(context, branch.as_deref())
+fn hook_branches(task_cwd: &str, effective_cwd: &str) -> (Option<String>, Option<String>) {
+    let effective = checked_out_branch(std::path::Path::new(effective_cwd));
+    let task = if task_cwd == effective_cwd {
+        effective.clone()
+    } else {
+        checked_out_branch(std::path::Path::new(task_cwd))
+    };
+    (task, effective)
 }
 
 fn ask_response(
@@ -776,15 +781,17 @@ async fn review_hook(
         .saturating_mul(1_000_000)
         .saturating_add(HOOK_APPROVAL_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000_000);
     let approval_id = format!("{wrapper_session}/{seq}");
+    let (task_branch, effective_branch) = hook_branches(task_cwd, &effective_cwd);
     let disk = vapor_providers::links::Disk::default();
     let effective_facts = FloorFacts {
         cwd: &effective_cwd,
         home: home_str,
-        branch: None,
+        branch: effective_branch.as_deref(),
         links: Some(&disk),
     };
     let task_facts = FloorFacts {
         cwd: task_cwd,
+        branch: task_branch.as_deref(),
         ..effective_facts
     };
 
@@ -847,7 +854,7 @@ async fn review_hook(
         (None, Some(input)) => Some(input.to_owned()),
         (None, None) => None,
     };
-    let prompt = hook_prompt(
+    let prompt = judge_prompt_with_branch(
         &ApprovalContext {
             client: req.provider.as_str(),
             kind,
@@ -857,7 +864,7 @@ async fn review_hook(
             task: task_desc.as_deref(),
             screen_tail: "",
         },
-        &effective_cwd,
+        effective_facts.branch,
     );
     let accounts = state.accounts().await;
     let config = settings.judges.effective_for(oversight);
@@ -942,7 +949,9 @@ mod tests {
             task: None,
             screen_tail: "",
         };
-        let prompt = hook_prompt(&context, nested.to_str().unwrap());
+        let (task, effective) = hook_branches(context.cwd, nested.to_str().unwrap());
+        assert_eq!(task.as_deref(), Some("main"));
+        let prompt = judge_prompt_with_branch(&context, effective.as_deref());
         let data: serde_json::Value =
             serde_json::from_str(prompt.split_once("DATA:\n").unwrap().1).unwrap();
         assert_eq!(data["checked_out_branch"], "topic");

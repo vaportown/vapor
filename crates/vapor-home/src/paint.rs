@@ -9,7 +9,7 @@ use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Depth, Paper, Rgb, Theme};
-use crate::view::{Ground, Tone};
+use crate::view::{CellWidth, Ground, Tone};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
@@ -33,7 +33,9 @@ impl Canvas {
         };
         for (x, rows) in &frame.thumbs {
             for y in rows.clone() {
-                canvas.grid.put(*x, y, &Safe::new("▕"), theme.edge());
+                canvas
+                    .grid
+                    .put_in(*x..x.saturating_add(1), y, &Safe::new("▕"), theme.edge());
             }
         }
         let papers = Papers::new(theme);
@@ -54,7 +56,8 @@ impl Canvas {
             };
             if let Some((c, look)) = mark {
                 let mark = Safe::new(&c.to_string());
-                canvas.grid.put(row.margins.mark(), y, &mark, look);
+                let x = row.margins.mark();
+                canvas.grid.put_in(x..x + 1, y, &mark, look);
             }
             if let Some(look) = own.fill() {
                 canvas.grid.fill(row.around(), y, look);
@@ -63,30 +66,42 @@ impl Canvas {
                 canvas.grid.fill(row.on_ground(), y, look);
             }
             for spot in &row.spots {
-                canvas.put(spot, y, ground.unwrap_or(own), theme.motion);
+                canvas.put(spot, row, ground.unwrap_or(own), theme.motion);
             }
         }
         canvas
     }
 
-    fn put(&mut self, spot: &Spot, y: u16, paper: &Paper, motion: bool) {
+    fn put(&mut self, spot: &Spot, row: &Row, paper: &Paper, motion: bool) {
+        let y = row.y;
         let art = paper.art();
-        let mut show = |x, picture| self.pictures.push(Shown { x, y, picture });
+        let end = spot.x.saturating_add(spot.width).min(row.margins.end());
+        let mut put = |offset: u16, text: &Safe, look| {
+            self.grid
+                .put_in(spot.x.saturating_add(offset)..end, y, text, look);
+        };
+        // A glow extends one cell on either side of its dot, within the column.
+        let mut show = |x: u16, picture: Picture| {
+            if x >= row.margins.from && picture.cells() <= row.margins.end().saturating_sub(x) {
+                self.pictures.push(Shown { x, y, picture });
+            }
+        };
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                self.grid.put(spot.x, y, text, paper.look(*tone));
+                put(0, text, paper.look(*tone));
                 let Some(colors) = art else { return };
                 if *tone == Tone::On && is_pill(text) && spot.width > 2 {
                     // Round ends take the place of the space on both sides.
-                    for (x, right) in [(spot.x, false), (spot.x + spot.width - 1, true)] {
-                        self.grid.put(x, y, &Safe::new(" "), paper.plain());
+                    for (offset, right) in [(0, false), (spot.width - 1, true)] {
+                        put(offset, &Safe::new(" "), paper.plain());
                         let color = colors.ink;
-                        show(x, Picture::Cap { right, color });
+                        show(spot.x + offset, Picture::Cap { right, color });
                     }
                 }
                 let word = text.as_str().trim_start();
                 if *tone == Tone::Working && word.trim_end() == "●" && motion {
-                    let dot = spot.x + (text.as_str().len() - word.len()) as u16;
+                    let before = &text.as_str()[..text.as_str().len() - word.len()];
+                    let dot = spot.x + before.width() as u16;
                     if let Some(x) = dot.checked_sub(1) {
                         show(x, Picture::Glow { color: colors.ink });
                     }
@@ -97,7 +112,7 @@ impl Canvas {
             }
             (What::Bar { left, pace }, _) => {
                 for (x, text, look) in bar::cells(*left, *pace, spot.width, paper) {
-                    self.grid.put(spot.x + x, y, &text, look);
+                    put(x, &text, look);
                 }
             }
             (What::Curve(slice), art) => {
@@ -106,12 +121,12 @@ impl Canvas {
                     show(spot.x, Picture::Curve { slice, ink });
                 } else {
                     for (x, text, look) in slice.cells(paper) {
-                        self.grid.put(spot.x + x, y, &text, look);
+                        put(x, &text, look);
                     }
                 }
                 if let Some((x, words)) = slice.label() {
                     let look = paper.look(Tone::Text);
-                    self.grid.put(spot.x + x, y, &Safe::new(&words), look);
+                    put(x, &Safe::new(&words), look);
                 }
             }
             (What::Mark(client), Some(colors)) => {
@@ -348,6 +363,69 @@ mod tests {
             ..Stack::default()
         }
         .place(30, 6, &mut Scroll::default())
+    }
+
+    #[test]
+    fn a_session_title_and_its_tap_end_in_the_same_column() {
+        use crate::columns::Columns;
+        use crate::targets::hit;
+
+        for cols in [40, 60, 80, 100] {
+            let main = Columns::of(cols).main;
+            for word in [
+                "لا",
+                "א\u{200d}ל",
+                "น้ำ",
+                "नमस्ते",
+                "👍🏽",
+                "👩🏽‍🚀",
+                "🇧🇷",
+                "e\u{301}",
+            ] {
+                // Thirty lam-alef pairs used to spill into the preview at 100 columns.
+                let title = word.repeat(if cols == 100 && word == "لا" {
+                    30
+                } else {
+                    80
+                });
+                // A search match has its own run of cells in the grid.
+                let piece = Piece::tap(Tone::Match, title, "open");
+                let line = Line::new("session", vec![piece]);
+                let mut frame = Stack {
+                    parts: vec![(Which::Sessions, vec![line])],
+                    ..Stack::default()
+                }
+                .place_in(main, 8, &mut Scroll::default());
+                frame.cols = cols;
+                let row = frame.rows.iter().find(|r| r.key == "session").unwrap();
+                let spot = &row.spots[0];
+                let What::Words(text, _) = &spot.what else {
+                    unreachable!()
+                };
+                let canvas = Canvas::new(&frame, 8, &theme());
+                let title = canvas
+                    .grid
+                    .runs()
+                    .into_iter()
+                    .find(|run| run.y == row.y && run.x == spot.x)
+                    .unwrap();
+                assert!(title.text.ends_with('…'), "{cols} {word}");
+                assert_eq!(title.text, text.as_str());
+                assert_eq!(title.width, spot.width);
+                let end = title.x + title.width;
+                assert!(end <= main.left + main.width);
+                assert_eq!(hit(&frame, end - 1, row.y).unwrap().tap.0, "open");
+                assert!(hit(&frame, main.end(), row.y).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_spot_stops_before_a_wide_letter_that_would_cross_its_edge() {
+        let mut frame = frame("ab👍🏽next", false);
+        frame.rows[1].spots[0].width = 3;
+        let canvas = Canvas::new(&frame, 6, &theme());
+        assert_eq!(canvas.grid.text().lines().nth(1), Some("  ab"));
     }
 
     #[test]
