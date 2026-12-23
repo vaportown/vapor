@@ -285,18 +285,21 @@ pub(crate) async fn open_sign_in(
     mut pane: NewPane,
 ) -> Result<String, No> {
     ready(state).await?;
-    pane.instead = state.rex_link().now().sign_ins.get(&login).cloned();
-    if let Some(block) = &pane.instead
+    let link = state.rex_link();
+    let server = started(state);
+    let earlier = link.now().marks.sign_ins.get(&login).cloned();
+    // A sign-in ends with its Rex. What runs in that pane later is the person's.
+    if let Some((rex, block)) = &earlier
+        && *rex == server
         && shell::runs_vapor(state, block).await?
     {
         return Ok(block.clone());
     }
-    let server = started(state);
+    pane.instead = earlier.map(|(_, block)| block);
     let block = match open(state, pane.clone()).await? {
         Opened::Pane { block, .. } => Some(block),
         Opened::Unsure => {
             let retry = async {
-                let link = state.rex_link();
                 let mut rex = link.rex.subscribe();
                 // A lost reply can wake us before the old connection reports its end.
                 rex.wait_for(|status| *status == Rex::Connected && link.now().commands.is_some())
@@ -314,8 +317,10 @@ pub(crate) async fn open_sign_in(
         }
     };
     let block = block.ok_or_else(uncertain_sign_in)?;
-    let link = state.rex_link();
-    link.now().sign_ins.insert(login, block.clone());
+    let file = marks_file(&state.effective_home_dir());
+    link.mark(&file, |marks| {
+        marks.sign_ins.insert(login, (server, block.clone()));
+    });
     Ok(block)
 }
 
@@ -588,8 +593,6 @@ struct Now {
     started: Option<u64>,
     /// The pane in which Vapor's screen runs.
     screen: Option<String>,
-    /// The pane of the last sign-in for each login.
-    sign_ins: HashMap<String, String>,
     /// What the file for Rex's key says. Absent before the first report.
     noted: Option<String>,
     /// The person knows that Rex's app doesn't take requests.
@@ -734,7 +737,7 @@ pub(crate) fn random() -> String {
 }
 
 /// Rex keeps nothing of ours with a group, and the person may rename it or have one with the
-/// same name. So Vapor writes down the IDs of the groups it made.
+/// same name. So Vapor writes down the IDs of the groups it made, and of a few panes.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Marks {
@@ -743,6 +746,8 @@ struct Marks {
     missions: Made,
     /// The pane of Vapor's screen.
     pane: Made,
+    /// The pane of the last sign-in for each login, after the start of the Rex that has it.
+    sign_ins: HashMap<String, (Option<u64>, String)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
