@@ -567,6 +567,19 @@ fn cases() -> Vec<Case> {
             ),
             &[("B", 0)],
         ),
+        lacking(
+            open(
+                "the same, and the free reset of the one that offers less ends today",
+                "A",
+                vec![
+                    week("A", 50.0, 72.0).door(Door::Shut),
+                    week("B", 0.0, 80.0).offer_for(10.0),
+                    week("X", 70.0, 90.0),
+                ],
+                "5 go to X",
+            ),
+            &[("B", 0)],
+        ),
         open(
             "34: the running model's week is full, and another login has room for it",
             "A",
