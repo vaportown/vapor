@@ -98,9 +98,17 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let channel = opts.channel.unwrap_or(ctx.settings.channel);
     if opts.rollback {
         let blocked = blocked_releases(&ctx, channel).await;
-        let (from, to) = blocking(ctx.clone(), move |u| u.rollback(&blocked)).await?;
+        let (from, to, paused) =
+            blocking(ctx.clone(), move |u| u.manual_rollback(&blocked)).await?;
         record_switch(&from, &to, UpdateMethod::Manual);
-        println!("Rolled back from Vapor {from} to {to}.");
+        if paused {
+            println!("Vapor stays at {to} until you run `vapor update`.");
+        } else {
+            eprintln!(
+                "Vapor returned to {to} but couldn't pause automatic updates. Set `mode = \"notify\"` under `[update]` in {} and run `vapor daemon restart`.",
+                ctx.config_dir.join("config.toml").display()
+            );
+        }
         report_daemon(&to).await;
         return Ok(0);
     }
