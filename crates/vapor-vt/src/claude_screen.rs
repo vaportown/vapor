@@ -591,6 +591,23 @@ impl crate::VtScreen {
                     && (editor.empty || editor.placeholder == Some(self.cursor()))
             })
     }
+
+    /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
+    /// back into the editor after the next prompt, and a menu can hide it there. So only an empty
+    /// editor without the client's words says that it is gone. `None` when the screen doesn't tell.
+    #[must_use]
+    pub fn claude_draft_put_aside(&self) -> Option<bool> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = self.visible_lines();
+        let (top, bottom, _) = composer_bounds(&lines)?;
+        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside) {
+            return Some(true);
+        }
+        let editor = composer(&lines)?;
+        (editor.empty || editor.placeholder == Some(self.cursor())).then_some(false)
+    }
 }
 
 /// How Claude Code says that it goes on with credits.
@@ -603,16 +620,26 @@ const PAYS: [&str; 6] = [
     "You're now using extra usage",
 ];
 
-/// Claude Code 2.1.357 says it at the right end of the row above the editor, two columns
-/// before the edge, and cuts it off where the terminal is narrow. No row of a conversation
-/// stands there.
-fn pays_above(row: &str, columns: usize) -> bool {
-    const SHORTEST: usize = "You're now using".len();
-    let row = row.trim_end();
-    if row.chars().count() + 2 != columns {
-        return false;
+/// What Claude Code 2.1.357 says at the right end of the row above the editor, two columns
+/// before the edge, and whether it says last that a draft is put aside:
+/// `Now using usage credits · draft stashed`. No row of a conversation stands there.
+fn above_editor(lines: &[String], top: usize, bottom: usize) -> Option<(&str, bool)> {
+    let row = lines.get(top.checked_sub(1)?)?.trim_end();
+    if row.chars().count() + 2 != lines[bottom].trim_end().chars().count() {
+        return None;
     }
-    let notice = row.trim_start();
+    let says = row.trim_start();
+    let before =
+        strip_suffix_norm(says, "draft stashed").and_then(|before| match before.trim_end() {
+            "" => Some(""),
+            before => before.strip_suffix(is_hint_separator),
+        });
+    Some(before.map_or((says, false), |before| (before.trim_end(), true)))
+}
+
+/// Whether that is the notice that the client pays. A narrow terminal cuts it off.
+fn pays_above(notice: &str) -> bool {
+    const SHORTEST: usize = "You're now using".len();
     using_credits(notice, None)
         || notice.strip_suffix('…').is_some_and(|cut| {
             PAYS.iter().any(|pays| {
@@ -666,9 +693,8 @@ fn status_notice(status: &[String]) -> Option<ClaudeLimitNotice> {
 /// What the client says about itself around the editor, whatever its conversation says.
 fn live_notice(lines: &[String], top: usize, bottom: usize) -> Option<ClaudeLimitNotice> {
     status_notice(&lines[bottom + 1..]).or_else(|| {
-        let above = lines.get(top.checked_sub(1)?)?;
-        pays_above(above, lines[bottom].trim_end().chars().count())
-            .then_some(ClaudeLimitNotice::UsageCredits)
+        let (notice, _) = above_editor(lines, top, bottom)?;
+        pays_above(notice).then_some(ClaudeLimitNotice::UsageCredits)
     })
 }
 

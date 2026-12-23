@@ -732,6 +732,7 @@ fn a_daemon_restart_after_accepting_a_start_gets_the_same_key_and_words() {
         key: "first".into(),
         prompt: "finish this".into(),
         choice: Home::empty().choices.default,
+        instead_of: None,
     };
     link(at).ask(7, start.clone(), into);
     let (socket, _, first) = accept(&listener);
