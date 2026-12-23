@@ -253,7 +253,7 @@ fn the_feed_carries_the_person_token_and_each_event() {
     daemon.listen(into);
     let (mut socket, head, _) = accept(&listener);
     assert!(
-        head.starts_with("GET /v1/home/feed?format=1 HTTP/1.0\r\n"),
+        head.starts_with(&format!("{} HTTP/1.0\r\n", feed_request())),
         "{head}"
     );
     is_from_this_screen(&head);

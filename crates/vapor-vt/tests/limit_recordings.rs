@@ -370,6 +370,92 @@ fn claude_says_above_the_editor_that_it_pays() {
     }
 }
 
+/// In its classic renderer Claude Code 2.1.357 says it below the editor: at the right end of its
+/// row of modes and keys, or under that row in a terminal without room for both.
+#[test]
+fn claude_says_below_the_editor_that_it_pays_in_its_classic_renderer() {
+    const SAYS: &str = "Now using usage credits";
+    const MODE: &str = "  ⏵⏵ auto mode on (shift+tab to cycle)";
+    let long = "You're now using usage credits · Your weekly limit resets Dec 24 at 10:44pm (UTC)";
+    let cut = "You're now using usage credits · Your weekly limit resets Dec 24 at 10:47pm…";
+    let until = |left: &str, right: &str, column: usize| {
+        format!("{left}{right:>0$}", column - left.chars().count())
+    };
+    let screen = |cols: usize, turn: &str, draft: &str, below: &[String]| {
+        let (rule, below) = ("─".repeat(cols), below.join("\r\n"));
+        let mut screen = VtScreen::new(18, cols, 0);
+        screen.feed(format!("{turn}\r\n\r\n{rule}\r\n❯ {draft}\r\n{rule}\r\n{below}").as_bytes());
+        screen
+    };
+    let pays = |screen: &VtScreen| {
+        let notice = screen.claude_limit_notice();
+        notice.is_some_and(ClaudeLimitNotice::using_credits)
+    };
+    let turn = "⏺ Bash(sleep 7; echo step)\r\n✶ Architecting… (3s · ↓ 15 tokens)";
+    let done = "⏺ The work is finished.";
+    let works = format!("{MODE} · esc to interrupt");
+    for (cols, working, resting) in [
+        (
+            156,
+            vec![until(&works, SAYS, 154), until("", long, 154)],
+            vec![until(MODE, SAYS, 154)],
+        ),
+        (
+            80,
+            vec![works.clone(), until("", SAYS, 78), until("", cut, 78)],
+            vec![until(MODE, SAYS, 78)],
+        ),
+        // One column lies between the two.
+        (
+            83,
+            vec![until(&works, SAYS, 81)],
+            vec![until(MODE, SAYS, 81)],
+        ),
+        // The person's own status line stands above the modes.
+        (
+            60,
+            vec!["  main".to_owned(), works.clone(), until("", SAYS, 58)],
+            vec!["  main".to_owned(), MODE.to_owned(), until("", SAYS, 58)],
+        ),
+    ] {
+        let working = screen(cols, turn, "", &working);
+        assert!(pays(&working), "{cols}");
+        assert_eq!(classify_claude_code(&working), ClaudeCodeState::Working);
+        assert!(!working.claude_rests_on_credits(), "{cols}");
+        let resting = screen(cols, done, "", &resting);
+        assert!(resting.claude_rests_on_credits(), "{cols}");
+    }
+
+    // Everywhere else the same words are somebody's text: in a file that the agent shows, also one
+    // with the picture of such a client, in a draft, and in the person's own status line.
+    let row = until(&works, SAYS, 154);
+    let rule = "─".repeat(156);
+    let picture = format!("  ⎿  \r\n{rule}\r\n❯ \r\n{rule}\r\n{row}");
+    let client = [works.clone()];
+    for (turn, draft, below) in [
+        (format!("⏺ {SAYS}\r\n{turn}"), "", &client[..]),
+        (format!("⏺ Read(notes.txt)\r\n{row}"), "", &client),
+        (format!("⏺ Read(notes.txt)\r\n{picture}"), "", &client),
+        (turn.to_owned(), SAYS, &client),
+        (turn.to_owned(), &until("", SAYS, 152), &client),
+        (
+            turn.to_owned(),
+            "",
+            &[works.clone(), format!("  main · {SAYS}")],
+        ),
+        (turn.to_owned(), "", &[until(&works, SAYS, 150)]),
+        (
+            turn.to_owned(),
+            "",
+            &[until(&works, "Now using usage credits?", 154)],
+        ),
+    ] {
+        let screen = screen(156, &turn, draft, below);
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Working);
+        assert!(!pays(&screen), "{turn} | {draft} | {below:?}");
+    }
+}
+
 /// Ctrl+S puts a draft aside. The next prompt brings it back into the editor, and the menu of a
 /// limit can hide it there.
 #[test]

@@ -2784,6 +2784,73 @@ fn send_waits_for_the_last_words_as_enter_does() {
     assert!(queue.misheard());
 }
 
+/// Also when the highlight has gone to another item or back to the prompt, and when the words
+/// come in the same moment.
+// [queue.person-answers]
+#[test]
+fn ctrl_c_takes_back_an_answer_that_waits_for_its_last_words() {
+    let ways = [None, Some(Code::Down), Some(Code::Up)];
+    for (moves, first) in ways.into_iter().flat_map(|way| [(way, false), (way, true)]) {
+        let voice = Voice::pretend();
+        let mut parts = screen::parts();
+        parts[Which::Queue as usize] = Box::new(Queue::default().with_voice(voice.clone(), true));
+        let mut screen = Screen::new(parts, None, None);
+        screen.resize(80, 40);
+        screen.clock(NOW, 0);
+        let asks = need("page", "Settings", "What is its name?", Reply::Text);
+        screen.daemon(feed([asks, keys()]), 500);
+        screen.input(Input::Paste("Write the notes".into()), 600);
+        let mut ms = 1_000;
+        let mut press = |screen: &mut Screen, key: Key| {
+            screen.frame();
+            screen.settle(ms);
+            screen.input(Input::Key(key), ms);
+            ms += 1_000;
+        };
+        press(&mut screen, Key::plain(Code::Down));
+        press(&mut screen, Key::plain(Code::F2));
+        voice.say(LISTENS);
+        voice.say(DRAFT);
+        screen.learned(2_500);
+        press(&mut screen, Key::plain(Code::Enter));
+        assert_eq!(voice.now().state, State::Finishing);
+        if let Some(code) = moves {
+            press(&mut screen, Key::plain(code));
+        }
+        let last_words = || {
+            voice.say(WORDS);
+            voice.say(OVER);
+        };
+        if first {
+            last_words();
+        }
+        let ctrl_c = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('c'))
+        };
+        press(&mut screen, ctrl_c);
+        if !first {
+            last_words();
+        }
+        screen.learned(5_000);
+        let sent = asked(&mut screen);
+        let answered = |request: &HomeRequest| matches!(request, HomeRequest::Answer { .. });
+        assert!(!sent.iter().any(answered), "{moves:?} {first}: {sent:?}");
+
+        // The words are still in that item.
+        match moves {
+            Some(Code::Down) => press(&mut screen, Key::plain(Code::Up)),
+            Some(_) => press(&mut screen, Key::plain(Code::Down)),
+            None => {}
+        }
+        let canvas = crate::paint::Canvas::new(screen.frame(), 40, &crate::theme::Theme::default());
+        let shown = canvas.grid.text();
+        assert!(shown.contains("Settings and themes."), "{shown}");
+        let saved = screen.saved_parts();
+        assert_eq!(saved["prompt"]["field"]["text"], "Write the notes");
+    }
+}
+
 /// ↓ and a tap can come together, and the tap is for what the person still sees.
 // [queue.person-answers]
 #[test]
@@ -2858,16 +2925,28 @@ fn nobody_speaks_into_a_queue_without_the_highlight() {
 /// In a low pane the heading is out of view, and the last row says that somebody listens.
 #[test]
 fn a_low_pane_shows_that_the_voice_is_on() {
-    let down = || Act::Key(Key::plain(Code::Down));
-    let acts = [
+    let key = |code| Act::Key(Key::plain(code));
+    let taps = [
         Act::Resize(34, 9),
         Act::Feed(vec![(0, 0), (2, 1)]),
-        down(),
-        down(),
+        key(Code::Down),
+        key(Code::Down),
         Act::Wait(400),
         Act::Tap(0),
     ];
-    assert_eq!(follow((80, 24), &acts), Ok(Vec::new()));
+    assert_eq!(follow((80, 24), &taps), Ok(Vec::new()));
+    let presses = [
+        key(Code::Enter),
+        Act::Feed(vec![(2, 1)]),
+        Act::Wait(400),
+        Act::Resize(24, 9),
+        key(Code::Down),
+        key(Code::Enter),
+        key(Code::Down),
+        key(Code::Up),
+        key(Code::F2),
+    ];
+    assert_eq!(follow((80, 24), &presses), Ok(Vec::new()));
 }
 
 #[test]
@@ -3151,7 +3230,12 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             What::Bar { .. } | What::Curve(_) | What::Mark(_) => false,
         };
         if open(voice.now().state) && !spots.any(|spot| sign(&spot.what)) {
-            return Err(format!("nobody sees that it listens after {act:?}"));
+            let rows = screen.frame().rows.iter().map(|row| format!("{row:?}"));
+            let rows: Vec<_> = rows.collect();
+            return Err(format!(
+                "nobody sees that it listens after {act:?} in\n{}",
+                rows.join("\n")
+            ));
         }
         let since = |word: String| {
             let at = there.get(&word).copied().unwrap_or(ms);

@@ -147,8 +147,9 @@ fn a_wrong_command_says_what_to_write() {
         (&["worker"], "worker start"),
         (&["edit"], "Say what to change"),
         (&["edit", "--every", "daily"], "30m, 12h, 1d"),
-        (&["edit", "--limit", "$5"], "a number of fuel"),
-        (&["edit", "--limit", "-5"], "a number of fuel"),
+        (&["edit", "--limit", "$5"], "a whole number of fuel"),
+        (&["edit", "--limit", "-5"], "a whole number of fuel"),
+        (&["edit", "--limit", "10,5"], "a whole number of fuel"),
         (&["edit", "--every", "1d", "--next", "9am"], "2026-12-24T"),
         (
             &["edit", "--next", "2026-12-24T06:00:00Z"],

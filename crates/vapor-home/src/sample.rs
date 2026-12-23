@@ -61,8 +61,7 @@ pub fn busy() -> Home {
 pub fn nine() -> Home {
     use Client::{Antigravity, Claude, Codex};
     use LoginState::{Empty, Parked, Ready, SignedOut};
-    let mut home = busy();
-    let logins = made([
+    let mut home = with_logins([
         (Claude, "alex", Ready, 21, (4, 23), (38, 100), 120, 4),
         (Claude, "kim", Ready, 100, (4, 13), (100, 0), 0, 0),
         (Claude, "sam", Empty, 0, (2, 8), (100, 0), 0, 0),
@@ -73,16 +72,7 @@ pub fn nine() -> Home {
         (Antigravity, "mia", Ready, 96, (2, 19), (90, 130), 4, 1),
         (Antigravity, "noa", Parked, 87, (6, 9), (100, 0), 0, 0),
     ]);
-    let logins = logins.into_iter().map(|login| Login {
-        name: format!(
-            "{}@example.com",
-            login.id.rsplit('-').next().unwrap_or_default()
-        ),
-        ..login
-    });
     let usage = &mut home.usage;
-    usage.logins = with_codes(logins.collect());
-    usage.clients = clients(&usage.logins);
     usage.clients[0].outlook = Outlook::Depleted {
         at: on(0, 22),
         resets: Some(on(2, 8)),
@@ -95,6 +85,59 @@ pub fn nine() -> Home {
         expires: on(2, 19),
         several: false,
     };
+    home
+}
+
+/// An evening on which all logins of one client are empty until Monday, and the others do the
+/// work.
+pub fn evening() -> Home {
+    use Client::{Antigravity, Claude, Codex};
+    use LoginState::{Empty, Ready};
+    let mut home = with_logins([
+        (Codex, "ana", Ready, 23, (3, 5), (48, 80), 10, 2),
+        (Codex, "ben", Ready, 30, (5, 10), (92, 230), 0, 0),
+        (Codex, "joe", Ready, 17, (5, 22), (70, 130), 20, 1),
+        (Antigravity, "mia", Ready, 94, (6, 19), (100, 0), 0, 0),
+        (Claude, "alex", Empty, 0, (4, 13), (100, 0), 0, 0),
+        (Claude, "kim", Empty, 0, (4, 13), (100, 0), 0, 0),
+        (Claude, "sam", Empty, 0, (4, 13), (100, 0), 0, 0),
+    ]);
+    let depleted = |at| Outlook::Depleted {
+        at,
+        resets: Some(on(3, 5)),
+        to_claim: 0,
+    };
+    let usage = &mut home.usage;
+    usage.outlook = depleted(on(1, 6));
+    // The work of the empty ones goes there first.
+    usage.clients[0].outlook = depleted(on(0, 22));
+    usage.clients[0].next = Some("codex-ben".into());
+    usage.clients[1].outlook = Outlook::Depleted {
+        at: on(1, 6),
+        resets: Some(on(6, 19)),
+        to_claim: 0,
+    };
+    usage.clients[2].next = None;
+    usage.clients[2].outlook = Outlook::Empty {
+        resets: Some(on(4, 13)),
+        to_claim: 0,
+    };
+    home
+}
+
+/// The busy day on these logins, each named by an address.
+fn with_logins(rows: impl IntoIterator<Item = Made>) -> Home {
+    let mut home = busy();
+    let logins = made(rows).into_iter().map(|login| Login {
+        name: format!(
+            "{}@example.com",
+            login.id.rsplit('-').next().unwrap_or_default()
+        ),
+        ..login
+    });
+    let usage = &mut home.usage;
+    usage.logins = with_codes(logins.collect());
+    usage.clients = clients(&usage.logins);
     usage.curve = Some(all_of(&usage.logins));
     for session in &mut home.sessions {
         let on = home
