@@ -78,8 +78,10 @@ impl DaemonState {
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
-            let wanted = !req.exclude_accounts.contains(&row.id);
-            if wanted && saw.is_some_and(|saw| login.at_work > saw) {
+            // The session wants to leave its client if it allows another one.
+            let named = (row.provider != req.provider) == req.allow_cross_provider
+                && !req.exclude_accounts.contains(&row.id);
+            if named && saw.is_some_and(|saw| login.at_work > saw) {
                 return None;
             }
             let limits = login.five_hour.iter().chain(&login.week);

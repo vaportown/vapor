@@ -4217,8 +4217,8 @@ impl DaemonState {
         self.acquire_next(req, local, use_reserve, None).await
     }
 
-    /// Grants nothing when more than `at_work` sessions work on a login that the request leaves
-    /// in. Another one was faster then, and the session has to look again.
+    /// For a move. Grants nothing when more than `at_work` sessions work on the login that it
+    /// goes to. Another one was faster then, and the session has to look again.
     pub(crate) async fn acquire_next(
         &self,
         req: AcquireLeaseRequest,
