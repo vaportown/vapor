@@ -656,7 +656,7 @@ def last_tenth(home):
     late = me.session("late", "Paint the door")  # It looks for a new program after a minute, so the rest happens within that.
     me.update()
     home.check(now_missions(me)["cake"][0] == "resting", f"the mission isn't active: {now_missions(me)['cake']}")
-    until(lambda: '"used": 9300' in json.dumps(me.get("/v1/accounts")), lambda: f"the login has more left: {me.get('/v1/accounts')}")
+    until(lambda: [a["usage"]["weekly"]["used"] for a in me.get("/v1/snapshot")["accounts"]] == [9300], "the new daemon doesn't know what is left")
     home.vapor("msg", "send", late.id, "Paint it blue", "--mode", "main")
     home.check(not comes(lambda: prompts(home, late)[1:], 12), f"a message started a turn on the last tenth: {prompts(home, late)[1:]}")
     home.check(program(late.wrapper) == me.old, "the session moved before this was over, so nothing is proven about its old program")
