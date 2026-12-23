@@ -441,6 +441,7 @@ fn finished_work_has_a_sign_of_its_own_until_someone_has_looked_at_it() {
     assert!(foot.starts_with("done, not looked at · "), "{foot}");
 }
 
+// [screen.foot]
 #[test]
 fn the_last_row_names_the_release_that_runs() {
     let mut home = busy();
