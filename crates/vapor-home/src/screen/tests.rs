@@ -852,7 +852,7 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     }
     let away = away("The daemon isn't installed.", true);
     stage.screen.daemon(away, 5);
-    let words = "▎ text   Claude  Opus   The daemon isn't installed.";
+    let words = "▎ text   The daemon isn't installed.";
     assert_eq!(stage.text().concat().trim(), words);
 
     // The daemon never ran, but setup knows this computer and says what to do.
