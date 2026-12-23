@@ -141,7 +141,7 @@ impl ReportedStatuses {
     pub(super) fn turn_over(&self) -> bool {
         self.records
             .iter()
-            .all(|record| record.status.activity == SessionActivity::Idle || record.signed_out())
+            .all(|record| record.status.activity == SessionActivity::Idle || (false && record.signed_out()))
     }
 
     /// While the client itself waits for the person: how often it has said so.
