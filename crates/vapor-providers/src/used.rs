@@ -182,7 +182,11 @@ fn short(bytes: &[u8]) -> u64 {
 /// What has another form than today is as good as absent, so the rest of its line still counts.
 fn or_none<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
     let value = serde_json::Value::deserialize(from)?;
-    Ok(serde_json::from_value(value).ok())
+    let its = serde_json::from_value(value);
+    if vapor_proto::home::off("another form") && its.is_err() {
+        return Err(serde::de::Error::custom("another form"));
+    }
+    Ok(its.ok())
 }
 
 #[derive(Deserialize)]
@@ -383,7 +387,11 @@ fn claude_call(line: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
     };
     // Without a request there was no answer, and an error costs nothing. A call that was
     // stopped may have cost something, also when its numbers never came.
-    let request = came.request.filter(|_| came.status.is_none())?;
+    let request = came.request;
+    let request = request.filter(|_| came.status.is_none() || vapor_proto::home::off("errors"))?;
+    if came.usage.is_none() && vapor_proto::home::off("stopped") {
+        return None;
+    }
     let usage = came.usage.unwrap_or_default();
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     let model = asked(memory).unwrap_or_default();
@@ -507,7 +515,8 @@ fn antigravity(line: &str, own: &str) -> Option<Answer> {
         ..Tokens::default()
     });
     // Most other steps have no numbers because no model took part in them.
-    if tokens.is_none() && row.kind != "PLANNER_RESPONSE" {
+    if tokens.is_none() && row.kind != "PLANNER_RESPONSE" && !vapor_proto::home::off("other steps")
+    {
         return None;
     }
     Some(Answer {
