@@ -197,7 +197,7 @@ impl QualityRow {
 pub struct Row {
     pub setting: Setting,
     pub on: bool,
-    /// A temporary explanation. The switch stays editable.
+    /// What the saved choice allows, or why it is waiting. The switch stays editable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Why the person can't change it here, in words for them. A variable that Vapor's service

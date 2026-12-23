@@ -316,18 +316,17 @@ impl Approval {
 }
 
 impl VaporStore {
-    /// Read the switch and any delay from the same queue without taking work.
+    /// Read the approved writers, limits, and any delay together without taking work.
     pub fn summary_setting(
         &self,
         host: &str,
         now: u64,
-    ) -> Result<(Option<bool>, Option<String>), String> {
+    ) -> Result<(Policy, Option<String>), String> {
         let inner = self.lock();
         let db = &inner.conn;
         let p = policy(db, host, now)?;
-        let on = (p.revision() != 0).then_some(p.enabled);
         let Some(cutoff) = now.checked_sub(3600) else {
-            return Ok((on, None));
+            return Ok((p, None));
         };
         if !p.enabled
             || p.since.max(p.last_generated_at_secs) > cutoff
@@ -338,7 +337,7 @@ impl VaporStore {
                 )?
                 .is_empty()
         {
-            return Ok((on, None));
+            return Ok((p, None));
         }
         // The allowance can stop the worker before it records an attempt.
         let issue = if p.over_turn_limit {
@@ -346,9 +345,9 @@ impl VaporStore {
         } else if !p.covers_turn() {
             "budget".into()
         } else {
-            p.last_issue
+            p.last_issue.clone()
         };
-        Ok((on, Some(issue)))
+        Ok((p, Some(issue)))
     }
 
     pub fn auto_summary_status(&self, host: &str, now: u64) -> Result<Policy, String> {
@@ -815,7 +814,8 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     let db = open();
     let host = "fixture";
     db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
-    assert_eq!(db.summary_setting(host, 5000).unwrap(), (Some(true), None));
+    let (policy, issue) = db.summary_setting(host, 5000).unwrap();
+    assert!(policy.enabled && issue.is_none());
     session_event(&db, host, "session.updated", "idle", 5000);
     let job = db.next_summary(host, 5000).unwrap().unwrap();
     db.note_summary(&job, SummaryResult::Price, 5000).unwrap();
@@ -844,10 +844,8 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     db.finish_summary(&job, Progress::Done, 12202).unwrap();
     assert_eq!(delay(12202), None);
     db.set_auto_summary(host, "off", 0, 0, 12203).unwrap();
-    assert_eq!(
-        db.summary_setting(host, 16000).unwrap(),
-        (Some(false), None)
-    );
+    let (policy, issue) = db.summary_setting(host, 16000).unwrap();
+    assert!(!policy.enabled && issue.is_none());
 }
 
 /// A session in the middle of a long turn has nothing to summarize yet. Its events keep it in the
@@ -862,7 +860,8 @@ fn second_look_a_long_turn_is_no_summary_that_waits() {
         let job = db.next_summary(host, at).unwrap().unwrap();
         db.finish_summary(&job, Progress::Pending, at).unwrap();
     }
-    assert_eq!(db.summary_setting(host, 9000).unwrap(), (Some(true), None));
+    let (policy, issue) = db.summary_setting(host, 9000).unwrap();
+    assert!(policy.enabled && issue.is_none());
 }
 
 #[test]

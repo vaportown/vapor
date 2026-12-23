@@ -191,10 +191,15 @@ impl<'a> Current<'a> {
                 let state = self.state;
                 let unreadable = "Vapor couldn't read the summary setting in vapor.db.";
                 let db = state.vapor_store().map_err(|_| unreadable)?;
-                let (on, issue) = db
+                let (policy, issue) = db
                     .summary_setting(&state.host_id().0, DaemonState::now_secs())
                     .map_err(|_| unreadable)?;
-                return Ok((on, issue.as_deref().map(summary_note)));
+                let on = (policy.revision() != 0).then_some(policy.enabled);
+                let note = policy.enabled.then(|| match issue {
+                    Some(reason) => summary_note(&reason),
+                    None => summary_notice(&policy),
+                });
+                return Ok((on, note));
             }
             Setting::OtherClients if !self.state.policy().allow_cross_provider => {
                 return Err("The Vapor service only allows the same client.".into());
@@ -204,6 +209,39 @@ impl<'a> Current<'a> {
         };
         Ok((Some(on), None))
     }
+}
+
+fn summary_notice(policy: &vapor_store::summaries::automatic::Policy) -> String {
+    use vapor_store::summaries::automatic::Fallback;
+    let cents = policy.daily_microfuel / 1_000_000;
+    if cents == u64::from(vapor_proto::home::SUMMARY_FUEL) {
+        if policy.fallbacks.is_empty() {
+            return SummaryReaders::Claude.notice().into();
+        }
+        if policy.fallbacks == Fallback::SESSION_WRITERS {
+            return SummaryReaders::ClaudeCodexAntigravity.notice().into();
+        }
+    }
+
+    // Earlier versions let the person choose individual backups and a budget.
+    let mut readers = String::from("Claude");
+    for (index, fallback) in policy.fallbacks.iter().enumerate() {
+        if policy.fallbacks.len() > 1 {
+            readers.push(',');
+        }
+        readers.push_str(if index + 1 == policy.fallbacks.len() {
+            " or "
+        } else {
+            " "
+        });
+        readers.push_str(match fallback {
+            Fallback::Codex => "Codex",
+            Fallback::Agy | Fallback::Helium => "Antigravity",
+            Fallback::Opencode => "local OpenCode",
+        });
+    }
+    let unit = if cents == 1 { "cent" } else { "cents" };
+    format!("Session text goes to {readers}, at most {cents} {unit} a day.")
 }
 
 fn summary_note(issue: &str) -> String {
@@ -508,9 +546,17 @@ mod tests {
         };
         let choices = Setting::FIRST_RUN.map(|setting| (setting, true));
         let readers = SummaryReaders::ClaudeCodexAntigravity;
+        let notice = |state: &DaemonState| {
+            read(state)
+                .row(SummarizeSessions)
+                .unwrap()
+                .says()
+                .to_owned()
+        };
         // An older screen also confirms the whole list.
         set(&state, choices.into(), true).await.unwrap();
         assert_eq!(policy(&state).vendors(), [Claude]);
+        assert_eq!(notice(&state), SummaryReaders::Claude.notice());
         set_with_readers(&state, [(ClaimResets, false)].into(), None, false, readers)
             .await
             .unwrap();
@@ -521,6 +567,7 @@ mod tests {
             .unwrap();
         let approved = policy(&state);
         assert_eq!(approved.vendors(), [Claude, Codex, Antigravity]);
+        assert_eq!(notice(&state), readers.notice());
         assert_eq!(
             (approved.daily_microfuel, approved.per_turn_microfuel),
             (20_000_000, 2_000_000)
@@ -532,6 +579,7 @@ mod tests {
             .unwrap();
         set(&state, choices.into(), true).await.unwrap();
         assert_eq!(policy(&state).revision(), approved.revision());
+        assert_eq!(notice(&state), readers.notice());
         set_with_readers(
             &state,
             [(SummarizeSessions, false)].into(),
@@ -556,6 +604,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(policy(&state).revision(), custom.revision());
+        assert_eq!(
+            notice(&state),
+            "Session text goes to Claude, at most 10 cents a day."
+        );
+        use vapor_store::summaries::automatic::{Fallback, Settings};
+        db.configure_summary_destinations(
+            &state.host_id().0,
+            Settings {
+                source: "all",
+                daily: 1,
+                turn: 1,
+                choice: Default::default(),
+                expected_revision: Some(custom.revision()),
+            },
+            Some(&[Fallback::Codex]),
+            DaemonState::now_secs(),
+        )
+        .unwrap();
+        assert_eq!(
+            notice(&state),
+            "Session text goes to Claude or Codex, at most 1 cent a day."
+        );
     }
 
     #[test]
@@ -592,6 +662,12 @@ mod tests {
         assert_eq!(
             row.says(),
             "Trail has no price for this model family. Vapor retries every minute."
+        );
+        raw.execute_batch("DELETE FROM automatic_summary_queue")
+            .unwrap();
+        assert_eq!(
+            read(&state).row(SummarizeSessions).unwrap().says(),
+            SummaryReaders::Claude.notice()
         );
         set(&state, [(SummarizeSessions, false)].into(), false)
             .await
