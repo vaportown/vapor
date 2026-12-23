@@ -207,7 +207,7 @@ mod tests {
         screen
     }
 
-    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 15] {
+    fn samples() -> [(ProviderKind, &'static str, ScreenClassification); 16] {
         use ScreenClassification::{Antigravity, ClaudeCode, Codex};
         [
             (
