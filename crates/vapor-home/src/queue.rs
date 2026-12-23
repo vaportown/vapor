@@ -11,13 +11,13 @@
 use crate::cursor::{Field, Typed};
 use crate::tiles;
 use crate::view::{
-    Code, Cx, Did, From, Ground, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap,
+    CellWidth, Code, Cx, Did, From, Ground, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age,
+    wrap,
 };
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use unicode_width::UnicodeWidthStr;
 use vapor_proto::home::{
     Given, Home, HomeReply, HomeRequest, Moment, Need, NeedKind, Reply, Secs, SessionState,
 };

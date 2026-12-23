@@ -6,7 +6,7 @@
 //! A run-out is an estimate, so it shows the hour. A reset is scheduled, so it keeps its
 //! minutes within a day.
 
-use unicode_width::UnicodeWidthStr;
+use crate::view::CellWidth;
 pub use vapor_core::usage_outlook::{about, day, until, when};
 use vapor_proto::home::{Outlook, Secs};
 

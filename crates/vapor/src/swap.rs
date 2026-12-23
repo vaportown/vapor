@@ -6060,6 +6060,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The client has exited, and Vapor has seen it exit: no key is written from here
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
+        host_tty::wait_if_ending();
         if let Some(recorder) = recovery {
             recorder.finish(&mut host_out);
         }
