@@ -211,7 +211,8 @@ proptest! {
         word in "zz[a-z0-9.:/@_-]{0,20}",
     ) {
         for script in [format!("{program} {word}"), format!("{program} {word} test")] {
-            prop_assert_eq!(super::label(&script).as_deref(), Some(program), "{}", script);
+            let label = super::label(&script);
+            prop_assert_eq!(label.as_deref(), Some(program), "{}", script);
         }
         let label = super::label(&format!("{program} run {word}")).unwrap();
         prop_assert!(!label.contains("zz"), "{}", label);
