@@ -828,6 +828,99 @@ fn a_handoff_echo_queued_at_the_deadline_still_needs_a_matching_editor() {
     }
 }
 
+/// A text that a client draws as a label. Real paths of folders make the first one after a move this
+/// long.
+fn long_text() -> String {
+    format!("Go on in `/work/{}`.", "a-long-name/".repeat(73))
+}
+
+#[test]
+fn a_long_handoff_that_the_client_folds_gets_its_enter() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CODEX_IDLE};
+    let line = long_text();
+    let count = line.chars().count();
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    for (provider, label, person, enters) in [
+        (claude, "[Pasted text #1]".to_owned(), false, 1),
+        (claude, "[Pasted text #1]".to_owned(), true, 0),
+        (claude, "[Pasted text #1 +2 lines]".to_owned(), false, 0),
+        (claude, "[Pasted text #1] and more".to_owned(), false, 0),
+        (codex, format!("[Pasted Content {count} chars]"), false, 1),
+        (codex, format!("[Pasted Content {count} chars]"), true, 0),
+        (
+            codex,
+            format!("[Pasted Content {} chars]", count + 1),
+            false,
+            0,
+        ),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = provider;
+        let (idle, editor, drawn) = match provider {
+            ProviderKind::Claude => (CLAUDE_IDLE, "❯ ", format!("❯ {label}")),
+            _ => (CODEX_IDLE, "Ask Codex to do anything", label.clone()),
+        };
+        pty.draw(idle.as_bytes());
+        let frame = idle.replace(editor, &drawn);
+        let queued = Cell::new(false);
+        let outcome = pty
+            .deliver_prompt_with_timing(
+                &line,
+                &mut Vec::new(),
+                pace.enter_delay,
+                Duration::ZERO,
+                false,
+                || {
+                    let typed = !written.text().is_empty();
+                    if typed && !queued.replace(true) {
+                        tx.send(PtyEvent::Output(frame.clone().into_bytes()))
+                            .unwrap();
+                    }
+                    typed && person
+                },
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), enters, "{outcome:?} {label}");
+        let end = if enters == 1 { "\r" } else { "" };
+        assert_eq!(written.text(), format!("{line}{end}"));
+    }
+}
+
+#[test]
+fn a_fold_that_waits_gets_enter_again_until_the_person_types() {
+    use vapor_vt::samples::CLAUDE_IDLE;
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Own, &long_text(), 0, now);
+    keep.wrote(Some(pty.last_change), false, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.typing(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    pty.draw(CLAUDE_IDLE.replace("❯ ", "❯ [Pasted text #1]").as_bytes());
+    for (at, count) in [(1, 1), (2, 2), (4, 2), (5, 3)] {
+        tick(&mut pty, at);
+        assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+        assert!(pty.blocked_handoff.is_none());
+    }
+    router.forward(b"\x1b[200~A text of the person\x1b[201~");
+    let typed = written.text();
+    tick(&mut pty, 60);
+    assert_eq!(written.text(), typed);
+}
+
 #[test]
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
@@ -2668,6 +2761,124 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
         ));
         assert!(written.0.lock().unwrap().is_empty());
         assert!(matches!(pty.rx.try_recv(), Ok(PtyEvent::Wake)));
+    }
+}
+
+/// The client can write something at the very moment when Vapor has a key for its question. The key
+/// stays back then. Nobody else can answer a hidden client, so Vapor reads and decides again.
+#[test]
+fn a_hidden_client_gets_every_key_although_it_writes_at_the_same_moment() {
+    use vapor_vt::samples::{
+        CLAUDE_ACCOUNT_COPY_CONFIRM as CONFIRM, CLAUDE_ACCOUNT_COPY_QUESTION as COPY,
+        CLAUDE_FOLDER_QUESTION as FOLDER, CLAUDE_IDLE as IDLE,
+    };
+    const DOWN: &str = "\x1b[B";
+    const UP: &str = "\x1b[A";
+    let point = |frame: &str, to: &str| {
+        let frame = frame.replace('❯', " ");
+        frame.replace(&format!("  {to}"), &format!("❯ {to}"))
+    };
+    let copy = [
+        (COPY.to_owned(), DOWN),
+        (point(COPY, "Change login"), DOWN),
+        (point(COPY, "Copy to"), "\r"),
+        (CONFIRM.to_owned(), UP),
+        (point(CONFIRM, "Continue\r"), "\r"),
+    ];
+    let folder = [
+        (FOLDER.to_owned(), DOWN),
+        (point(FOLDER, "Yes, I trust"), "\r"),
+    ];
+    let pace = Pace {
+        deadline: Duration::from_secs(30),
+        ..Pace::default().faster(20)
+    };
+    for pictures in [&copy[..], &folder] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let now = Instant::now();
+        let login = Some("user@example.com".to_owned());
+        pty.copier = AccountCopier::new(true, login, now, pace);
+        let project = vec!["/tmp/vapor-fixture/project".to_owned()];
+        let answerer = FolderAnswerer::new(true, project, now, pace);
+        let mut next = pictures.iter();
+        let (mut got, mut needs) = (String::new(), "");
+        // How often Vapor has looked at this picture. A key is due after the third time.
+        let mut looks = 0;
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(30),
+            &SessionApproval::new(true),
+            answerer,
+            |_, _| {
+                looks += 1;
+                if !needs.is_empty() && written.text() == got {
+                    if looks == 5 {
+                        let title = PtyEvent::Output(b"\x1b]0;made up\x07".to_vec());
+                        reader.tx.send(title).unwrap();
+                    }
+                    return true;
+                }
+                got.push_str(needs);
+                assert_eq!(written.text(), got);
+                looks = 0;
+                if let Some((picture, key)) = next.next() {
+                    needs = key;
+                    reader
+                        .send(PtyEvent::Output(picture.clone().into()))
+                        .unwrap();
+                    // It has written more, and that is still on its way.
+                    reader.reads.fetch_add(1, Ordering::Release);
+                } else {
+                    needs = "";
+                    reader.send(PtyEvent::Output(IDLE.into())).unwrap();
+                }
+                true
+            },
+        );
+        assert!(matches!(result, AdmissionResult::Admitted), "{got:?}");
+        assert_eq!(written.text(), got);
+        assert!(next.next().is_none());
+    }
+}
+
+/// In a pane that the person sees, a key that stayed back goes out only if they haven't typed.
+#[test]
+fn a_key_that_stayed_back_waits_for_the_output_and_never_follows_the_person() {
+    use crate::autopilot::LeftToPerson::{Stuck, Typed};
+    for (types, arrives, secs, sent, left) in [
+        ("", true, 2, "\r", None),
+        ("x", true, 2, "x", Some(Typed)),
+        ("", false, 7, "", None),
+        // The time for a question is over.
+        ("", false, 20, "", Some(Stuck)),
+    ] {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        let now = Instant::now();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+        let question = AccountCopyQuestion {
+            stage: vapor_vt::AccountCopyStage::OtherAccount,
+            login: "user@example.com".into(),
+            selected: 2,
+            accept: 2,
+            choice_count: 3,
+        };
+        let look = |pty: &mut LivePty, secs| {
+            let at = now + Duration::from_secs(secs);
+            pty.answer_copy(at, Some(&question), Some(router.selection()));
+        };
+        look(&mut pty, 0);
+        reader.reads.fetch_add(1, Ordering::Release);
+        look(&mut pty, 1);
+        assert_eq!(written.text(), "");
+        assert_eq!(pty.copier.left_to_person(), None);
+        if !types.is_empty() {
+            router.forward(types.as_bytes());
+        }
+        pty.absorbed_reads += u64::from(arrives);
+        look(&mut pty, secs);
+        assert_eq!(written.text(), sent);
+        assert_eq!(pty.copier.left_to_person(), left);
     }
 }
 

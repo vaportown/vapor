@@ -3,9 +3,10 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::osc7501::{StatusFrame, parse_osc_7501_payload};
-use crate::rows::one_column;
+use crate::rows::{Cluster, Place};
 
 const MAX_CSI_PARAMS: usize = 16;
 
@@ -107,22 +108,54 @@ impl CsiAccumulator {
     }
 }
 
+/// The name of a control that this model doesn't know, such as `CSI ?6h`. Of its parameters it
+/// has only the number of a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadControl {
+    mark: Option<u8>,
+    mode: Option<u16>,
+    last: u8,
+}
+
+impl std::fmt::Display for UnreadControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CSI ")?;
+        if let Some(mark) = self.mark {
+            write!(f, "{}", char::from(mark))?;
+        }
+        if let Some(mode) = self.mode {
+            write!(f, "{mode}")?;
+        }
+        write!(f, "{}", char::from(self.last))
+    }
+}
+
+/// The second cell of a wide character. No program can draw this one.
+const WIDE_END: char = '\0';
+
 /// What `ESC 7` keeps for `ESC 8`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SavedCursor {
     row: usize,
     col: usize,
     wrap_pending: bool,
+    drift: usize,
+    lost: bool,
 }
 
 /// What a row's cells don't say. Erasing the whole row, or scrolling it away, starts it anew.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RowState {
     /// It can still contain part of a menu from a different size.
     stale: bool,
-    /// It has or had a character that takes two columns or none on a terminal. Here each one
-    /// takes one cell, so what the program drew after it can be in another place there.
+    /// Its text can be another one on a terminal, or for the program that drew it. They can
+    /// differ in how wide a character is, and in what is left of one that was cut in half.
     uneven: bool,
+    /// It has or had a character with two cells or none.
+    mixed: bool,
+    /// The marks of its characters, and what else has no cell. Each has the column of the
+    /// character that it follows, and they are in the order of the text.
+    marks: Vec<(usize, char)>,
 }
 
 /// The one of a terminal's two screens that isn't shown now.
@@ -147,7 +180,16 @@ pub struct VtScreen {
     cursor_col: usize,
     /// Controls that move the cursor or the rows and that this model doesn't know.
     unread_moves: u64,
+    /// The last one of them.
+    unread_control: Option<UnreadControl>,
     wrap_pending: bool,
+    /// How many columns away from `cursor_col` a terminal can have its cursor. It starts anew
+    /// where the program names a column.
+    drift: usize,
+    /// A terminal can have its cursor in another row, until the program names one.
+    lost: bool,
+    /// The character before the cursor, unless something else than text came after it.
+    cluster: Cluster,
     saved: SavedCursor,
     /// The first and the last row that scrolling moves (`CSI top ; bottom r`).
     margins: (usize, usize),
@@ -196,7 +238,11 @@ impl VtScreen {
             cursor_row: 0,
             cursor_col: 0,
             unread_moves: 0,
+            unread_control: None,
             wrap_pending: false,
+            drift: 0,
+            lost: false,
+            cluster: Cluster::default(),
             saved: SavedCursor::default(),
             margins: (0, rows - 1),
             wraps: true,
@@ -242,8 +288,9 @@ impl VtScreen {
         let undrawn = new_width || !self.drawn_since_resize();
 
         if new_width {
-            for row in &mut self.grid {
+            for (row, state) in self.grid.iter_mut().zip(&mut self.states) {
                 row.resize(cols, ' ');
+                state.marks.retain(|(col, _)| *col < cols);
             }
             self.cols = cols;
         }
@@ -255,8 +302,7 @@ impl VtScreen {
                 self.grid.pop();
                 self.states.pop();
             } else {
-                let scrolled = self.grid.remove(0);
-                self.states.remove(0);
+                let scrolled = readable(self.grid.remove(0), &self.states.remove(0));
                 if self.hidden.is_none() {
                     self.push_scrollback(scrolled);
                 }
@@ -270,8 +316,9 @@ impl VtScreen {
         self.states.resize(rows, RowState::default());
         self.margins = (0, rows - 1);
         if let Some(hidden) = &mut self.hidden {
-            for row in &mut hidden.grid {
+            for (row, state) in hidden.grid.iter_mut().zip(&mut hidden.states) {
                 row.resize(cols, ' ');
+                state.marks.retain(|(col, _)| *col < cols);
             }
             hidden.grid.resize(rows, vec![' '; cols]);
             hidden.states.resize(rows, RowState::default());
@@ -283,6 +330,7 @@ impl VtScreen {
         self.cursor_row = self.cursor_row.min(self.rows - 1);
         self.cursor_col = self.cursor_col.min(self.cols - 1);
         self.wrap_pending = false;
+        self.cluster = Cluster::default();
         self.bump_epoch();
         if undrawn {
             self.resize_epoch = Some(self.screen_epoch);
@@ -294,6 +342,12 @@ impl VtScreen {
     #[must_use]
     pub const fn unread_moves(&self) -> u64 {
         self.unread_moves
+    }
+
+    /// The last of the controls that [`Self::unread_moves`] counts.
+    #[must_use]
+    pub const fn unread_control(&self) -> Option<UnreadControl> {
+        self.unread_control
     }
 
     /// Whether the child has changed the visible screen since the terminal's width last
@@ -430,6 +484,9 @@ impl VtScreen {
             && self.utf8_len == 0
             && !self.wrap_pending
             && !self.inserts
+            && !self.states[self.cursor_row].mixed
+            && self.drift == 0
+            && !self.lost
             && (0x20..=0x7e).contains(&first)
         {
             let row = &mut self.grid[self.cursor_row][self.cursor_col..];
@@ -445,6 +502,7 @@ impl VtScreen {
                 self.last_char = Some(ch);
                 written += 1;
             }
+            self.cluster = Cluster::ascii(self.last_char);
             self.screen_epoch = self.screen_epoch.saturating_add(changes);
             if written == row.len() {
                 self.cursor_col = self.cols - 1;
@@ -497,7 +555,8 @@ impl VtScreen {
     pub fn visible_lines(&self) -> Vec<String> {
         self.grid
             .iter()
-            .map(|row| row_to_trimmed_string(row))
+            .zip(&self.states)
+            .map(|(row, state)| row_to_trimmed_string(row, &state.marks))
             .collect()
     }
 
@@ -511,11 +570,9 @@ impl VtScreen {
 
         let mut lines: Vec<String> = Vec::with_capacity(self.scrollback.len() + self.grid.len());
         for row in &self.scrollback {
-            lines.push(row_to_trimmed_string(row));
+            lines.push(row_to_trimmed_string(row, &[]));
         }
-        for row in &self.grid {
-            lines.push(row_to_trimmed_string(row));
-        }
+        lines.extend(self.visible_lines());
 
         while lines.last().is_some_and(String::is_empty) {
             lines.pop();
@@ -532,19 +589,7 @@ impl VtScreen {
     fn handle_ground(&mut self, byte: u8) {
         if self.utf8_len > 0 {
             if byte & 0xC0 == 0x80 {
-                let idx = usize::from(self.utf8_len);
-                if idx < self.utf8_buf.len() {
-                    self.utf8_buf[idx] = byte;
-                    self.utf8_len += 1;
-                }
-                if self.utf8_len >= self.utf8_expected {
-                    let len = usize::from(self.utf8_len).min(self.utf8_buf.len());
-                    let ch = std::str::from_utf8(&self.utf8_buf[..len])
-                        .ok()
-                        .and_then(|s| s.chars().next())
-                        .unwrap_or('\u{FFFD}');
-                    self.utf8_len = 0;
-                    self.utf8_expected = 0;
+                if let Some(ch) = self.continue_char(byte) {
                     self.put_char(ch);
                 }
                 return;
@@ -552,17 +597,17 @@ impl VtScreen {
             // Broken UTF-8 sequence: emit replacement and fall through to process `byte`.
             self.utf8_len = 0;
             self.utf8_expected = 0;
-            self.put_char('\u{FFFD}');
+            self.put_plain('\u{FFFD}');
         }
 
+        if byte < 0x20 {
+            self.cluster = Cluster::default();
+        }
         match byte {
             0x1B => {
                 self.state = ParserState::Escape;
             }
-            0x0D => {
-                self.cursor_col = 0;
-                self.wrap_pending = false;
-            }
+            0x0D => self.go_to_column(0),
             0x0A..=0x0C => {
                 self.line_feed();
             }
@@ -570,14 +615,10 @@ impl VtScreen {
                 self.cursor_col = self.cursor_col.saturating_sub(1);
                 self.wrap_pending = false;
             }
-            0x09 => {
-                let next_tab = ((self.cursor_col / 8) + 1) * 8;
-                self.cursor_col = next_tab.min(self.cols - 1);
-                self.wrap_pending = false;
-            }
+            0x09 => self.go_to_tab(self.cursor_col / 8 + 1),
             0x00..=0x1F | 0x7F => {}
             0x20..=0x7E => {
-                self.put_char(char::from(byte));
+                self.put_plain(char::from(byte));
             }
             _ => {
                 if byte & 0xE0 == 0xC0 {
@@ -593,10 +634,27 @@ impl VtScreen {
                     self.utf8_len = 1;
                     self.utf8_expected = 4;
                 } else {
-                    self.put_char('\u{FFFD}');
+                    self.put_plain('\u{FFFD}');
                 }
             }
         }
+    }
+
+    /// Takes the next byte of a character that has several. The last one gives the character.
+    fn continue_char(&mut self, byte: u8) -> Option<char> {
+        let idx = usize::from(self.utf8_len);
+        if idx < self.utf8_buf.len() {
+            self.utf8_buf[idx] = byte;
+            self.utf8_len += 1;
+        }
+        if self.utf8_len < self.utf8_expected {
+            return None;
+        }
+        let len = usize::from(self.utf8_len).min(self.utf8_buf.len());
+        self.utf8_len = 0;
+        self.utf8_expected = 0;
+        let text = std::str::from_utf8(&self.utf8_buf[..len]).ok();
+        Some(text.and_then(|s| s.chars().next()).unwrap_or('\u{FFFD}'))
     }
 
     fn handle_escape(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
@@ -621,12 +679,12 @@ impl VtScreen {
             b'c' => {
                 self.show_alternate(false);
                 self.hidden = None;
-                self.erase_in_display(3);
+                self.scrollback.clear();
+                self.blank_rows(0..self.rows);
                 self.soft_reset();
                 self.restore_cursor();
                 self.synchronized_since = None;
                 self.resize_epoch = None;
-                self.states.fill(RowState::default());
                 self.state = ParserState::Ground;
                 return Some(TerminalStatusEvent::FullReset);
             }
@@ -637,7 +695,7 @@ impl VtScreen {
                     b'8' => self.restore_cursor(),
                     b'D' => self.line_feed(),
                     b'E' => {
-                        self.cursor_col = 0;
+                        self.go_to_column(0);
                         self.line_feed();
                     }
                     b'M' => {
@@ -647,6 +705,7 @@ impl VtScreen {
                         } else {
                             self.cursor_row = self.cursor_row.saturating_sub(1);
                         }
+                        self.doubt_rows();
                     }
                     _ => {}
                 }
@@ -766,7 +825,18 @@ impl VtScreen {
     /// like or how keys arrive. The others can move or erase something.
     fn note_unread(&mut self, final_byte: u8) {
         let quiet = matches!(final_byte, b'W' | b'c' | b'g'..=b'i' | b'l'..=b'n' | b'p'..=b'u');
-        self.unread_moves += u64::from(!quiet);
+        if !quiet {
+            self.count_unread(None, final_byte);
+        }
+    }
+
+    fn count_unread(&mut self, mode: Option<u16>, last: u8) {
+        self.unread_moves += 1;
+        self.unread_control = Some(UnreadControl {
+            mark: self.csi.private_prefix,
+            mode,
+            last,
+        });
     }
 
     fn set_private_mode(&mut self, mode: u16, on: bool) {
@@ -797,6 +867,10 @@ impl VtScreen {
                 self.synchronized_since.get_or_insert(self.screen_epoch);
             }
             2026 => self.synchronized_since = None,
+            // The first one sends the cursor home and counts rows from the margin. The others
+            // clear the screen for another width, and give columns margins.
+            6 => self.count_unread(Some(mode), if on { b'h' } else { b'l' }),
+            3 | 69 if on => self.count_unread(Some(mode), b'h'),
             _ => {}
         }
     }
@@ -809,10 +883,10 @@ impl VtScreen {
                 // The cursor stops at a margin that it doesn't stand beyond.
                 let first = if self.cursor_row >= top { top } else { 0 };
                 self.cursor_row = self.cursor_row.saturating_sub(n).max(first);
-                if final_byte == b'F' {
-                    self.cursor_col = 0;
-                }
                 self.wrap_pending = false;
+                if final_byte == b'F' {
+                    self.go_to_column(0);
+                }
             }
             b'B' | b'E' | b'e' => {
                 let last = if self.cursor_row <= bottom {
@@ -821,10 +895,10 @@ impl VtScreen {
                     self.rows - 1
                 };
                 self.cursor_row = self.cursor_row.saturating_add(n).min(last);
-                if final_byte == b'E' {
-                    self.cursor_col = 0;
-                }
                 self.wrap_pending = false;
+                if final_byte == b'E' {
+                    self.go_to_column(0);
+                }
             }
             b'C' | b'a' => {
                 self.cursor_col = self.cursor_col.saturating_add(n).min(self.cols - 1);
@@ -834,19 +908,11 @@ impl VtScreen {
                 self.cursor_col = self.cursor_col.saturating_sub(n);
                 self.wrap_pending = false;
             }
-            b'G' | b'`' => {
-                self.cursor_col = (n - 1).min(self.cols - 1);
-                self.wrap_pending = false;
-            }
-            b'd' => {
-                self.cursor_row = (n - 1).min(self.rows - 1);
-                self.wrap_pending = false;
-            }
+            b'G' | b'`' => self.go_to_column(n - 1),
+            b'd' => self.go_to_row(n - 1),
             b'H' | b'f' => {
-                let col = usize::from(self.csi.param(1).max(1)) - 1;
-                self.cursor_row = (n - 1).min(self.rows - 1);
-                self.cursor_col = col.min(self.cols - 1);
-                self.wrap_pending = false;
+                self.go_to_row(n - 1);
+                self.go_to_column(usize::from(self.csi.param(1).max(1)) - 1);
             }
             b'J' => {
                 self.erase_in_display(self.csi.param(0));
@@ -858,6 +924,8 @@ impl VtScreen {
             b'L' | b'M' => {
                 self.wrap_pending = false;
                 if (top..=bottom).contains(&self.cursor_row) {
+                    // Some terminals leave the cursor in its column.
+                    self.drift += self.cursor_col;
                     self.cursor_col = 0;
                     if final_byte == b'L' {
                         self.insert_rows(self.cursor_row, n);
@@ -865,6 +933,7 @@ impl VtScreen {
                         self.delete_rows(self.cursor_row, n);
                     }
                 }
+                self.doubt_rows();
             }
             b'S' => self.scroll_up(n),
             b'T' if self.csi.param_count <= 1 => self.insert_rows(top, n),
@@ -875,24 +944,21 @@ impl VtScreen {
                 };
                 if n < last {
                     self.margins = (n - 1, last - 1);
-                    self.cursor_row = 0;
-                    self.cursor_col = 0;
-                    self.wrap_pending = false;
+                    self.go_to_row(0);
+                    self.go_to_column(0);
                 }
             }
             b's' if self.csi.param_count == 0 => self.save_cursor(),
             b'u' => self.restore_cursor(),
             b'h' | b'l' if self.csi.param(0) == 4 => self.inserts = final_byte == b'h',
-            b'I' => {
-                self.cursor_col = ((self.cursor_col / 8 + n) * 8).min(self.cols - 1);
-                self.wrap_pending = false;
-            }
-            b'Z' => {
-                self.cursor_col = self.cursor_col.div_ceil(8).saturating_sub(n) * 8;
-                self.wrap_pending = false;
-            }
+            b'I' => self.go_to_tab(self.cursor_col / 8 + n),
+            b'Z' => self.go_to_tab(self.cursor_col.div_ceil(8).saturating_sub(n)),
             b'b' => {
                 if let Some(ch) = self.last_char {
+                    // One terminal stops at the end of the row, and another goes on below it.
+                    if n + self.cursor_col + usize::from(self.wrap_pending) > self.cols {
+                        self.lose_cursor();
+                    }
                     for _ in 0..n.min(self.rows * self.cols) {
                         self.put_char(ch);
                     }
@@ -902,11 +968,55 @@ impl VtScreen {
         }
     }
 
+    fn go_to_column(&mut self, col: usize) {
+        self.cursor_col = col.min(self.cols - 1);
+        self.wrap_pending = false;
+        self.drift = 0;
+    }
+
+    /// The cursor can stand in any column, and in another row where the terminal wraps.
+    fn lose_cursor(&mut self) {
+        self.drift = self.cols;
+        self.lost |= self.wraps;
+    }
+
+    fn go_to_row(&mut self, row: usize) {
+        self.cursor_row = row.min(self.rows - 1);
+        self.wrap_pending = false;
+        self.lost = false;
+    }
+
+    fn go_to_tab(&mut self, tab: usize) {
+        self.cursor_col = (tab * 8).min(self.cols - 1);
+        self.wrap_pending = false;
+        if self.drift > 0 {
+            // From the next column it can be the next tab.
+            self.drift += 7;
+        }
+    }
+
+    /// Marks the rows that can have another text on a terminal after a change at the cursor.
+    fn doubt(&mut self) {
+        if self.drift > 0 {
+            self.states[self.cursor_row].uneven = true;
+        }
+        self.doubt_rows();
+    }
+
+    /// The same after a change of whole rows, for which the cursor's column doesn't matter.
+    fn doubt_rows(&mut self) {
+        if self.lost {
+            self.states.iter_mut().for_each(|row| row.uneven = true);
+        }
+    }
+
     fn save_cursor(&mut self) {
         self.saved = SavedCursor {
             row: self.cursor_row,
             col: self.cursor_col,
             wrap_pending: self.wrap_pending,
+            drift: self.drift,
+            lost: self.lost,
         };
     }
 
@@ -914,6 +1024,7 @@ impl VtScreen {
         self.cursor_row = self.saved.row.min(self.rows - 1);
         self.cursor_col = self.saved.col.min(self.cols - 1);
         self.wrap_pending = self.saved.wrap_pending && self.cursor_col + 1 == self.cols;
+        (self.drift, self.lost) = (self.saved.drift, self.saved.lost);
     }
 
     /// What `CSI ! p` sets back. The text and the cursor stay.
@@ -950,104 +1061,45 @@ impl VtScreen {
     }
 
     fn erase_in_display(&mut self, mode: u16) {
-        let mut changed = false;
-        match mode {
-            0 => {
-                let first_whole = self.cursor_row + usize::from(self.cursor_col != 0);
-                self.states[first_whole..].fill(RowState::default());
-                for col in self.cursor_col..self.cols {
-                    if self.grid[self.cursor_row][col] != ' ' {
-                        self.grid[self.cursor_row][col] = ' ';
-                        changed = true;
-                    }
-                }
-                for row in (self.cursor_row + 1)..self.rows {
-                    for cell in &mut self.grid[row] {
-                        if *cell != ' ' {
-                            *cell = ' ';
-                            changed = true;
-                        }
-                    }
-                }
+        let (row, col) = (self.cursor_row, self.cursor_col);
+        let (cells, rows) = match mode {
+            0 => (col..self.cols, row + 1..self.rows),
+            1 => (0..col + 1, 0..row),
+            2 => (0..self.cols, 0..self.rows),
+            // The screen stays, and what scrolled off it goes.
+            3 if !self.scrollback.is_empty() => {
+                self.scrollback.clear();
+                self.bump_epoch();
+                return;
             }
-            1 => {
-                for row in 0..self.cursor_row {
-                    for cell in &mut self.grid[row] {
-                        if *cell != ' ' {
-                            *cell = ' ';
-                            changed = true;
-                        }
-                    }
-                }
-                for col in 0..=self.cursor_col {
-                    if self.grid[self.cursor_row][col] != ' ' {
-                        self.grid[self.cursor_row][col] = ' ';
-                        changed = true;
-                    }
-                }
-            }
-            2 | 3 => {
-                // ED 3 can clear just the scrollback on the host.
-                if mode == 2 {
-                    self.states.fill(RowState::default());
-                }
-                for row in 0..self.rows {
-                    for cell in &mut self.grid[row] {
-                        if *cell != ' ' {
-                            *cell = ' ';
-                            changed = true;
-                        }
-                    }
-                }
-                if mode == 3 && !self.scrollback.is_empty() {
-                    self.scrollback.clear();
-                    changed = true;
-                }
-            }
-            _ => {}
+            _ => return,
+        };
+        let mut changed = self.blank_cells(row, cells);
+        for row in rows {
+            changed |= self.blank_cells(row, 0..self.cols);
         }
-
         if changed {
             self.bump_epoch();
+        }
+        if mode != 2 {
+            self.doubt();
         }
     }
 
     fn erase_in_line(&mut self, mode: u16) {
-        let mut changed = false;
-        if mode == 2 || (mode == 0 && self.cursor_col == 0) {
-            self.states[self.cursor_row] = RowState::default();
-        }
-        let row = &mut self.grid[self.cursor_row];
-        match mode {
-            0 => {
-                for cell in &mut row[self.cursor_col..self.cols] {
-                    if *cell != ' ' {
-                        *cell = ' ';
-                        changed = true;
-                    }
-                }
-            }
-            1 => {
-                for cell in &mut row[0..=self.cursor_col] {
-                    if *cell != ' ' {
-                        *cell = ' ';
-                        changed = true;
-                    }
-                }
-            }
-            2 => {
-                for cell in row.iter_mut() {
-                    if *cell != ' ' {
-                        *cell = ' ';
-                        changed = true;
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        if changed {
+        let cells = match mode {
+            0 => self.cursor_col..self.cols,
+            1 => 0..self.cursor_col + 1,
+            2 => 0..self.cols,
+            _ => return,
+        };
+        if self.blank_cells(self.cursor_row, cells) {
             self.bump_epoch();
+        }
+        if mode == 2 {
+            self.doubt_rows();
+        } else {
+            self.doubt();
         }
     }
 
@@ -1055,21 +1107,71 @@ impl VtScreen {
     /// the row moves for the last two.
     fn edit_row(&mut self, final_byte: u8, n: usize) {
         self.wrap_pending = false;
-        let row = &mut self.grid[self.cursor_row][self.cursor_col..];
-        let n = n.min(row.len());
-        let blank = match final_byte {
+        let (row, col) = (self.cursor_row, self.cursor_col);
+        let n = n.min(self.cols - col);
+        if final_byte == b'@' {
+            self.states[row].uneven |= self.split(row, col);
+            self.blank_cells(row, self.cols - n..self.cols);
+        } else {
+            self.blank_cells(row, col..col + n);
+        }
+        let marks = self.states[row].marks.iter_mut();
+        let marks = marks.filter(|(at, _)| *at >= col);
+        let cells = &mut self.grid[row][col..];
+        match final_byte {
             b'P' => {
-                row.rotate_left(n);
-                row.len() - n..row.len()
+                cells.rotate_left(n);
+                marks.for_each(|(at, _)| *at -= n);
             }
             b'@' => {
-                row.rotate_right(n);
-                0..n
+                cells.rotate_right(n);
+                marks.for_each(|(at, _)| *at += n);
             }
-            _ => 0..n,
-        };
-        row[blank].fill(' ');
+            _ => {}
+        }
         self.bump_epoch();
+        self.doubt();
+    }
+
+    /// Blanks cells of one row, and tells whether that changed it.
+    fn blank_cells(&mut self, row: usize, cells: Range<usize>) -> bool {
+        if cells == (0..self.cols) {
+            let state = std::mem::take(&mut self.states[row]);
+            let line = &mut self.grid[row];
+            let changed = !state.marks.is_empty() || line.iter().any(|cell| *cell != ' ');
+            line.fill(' ');
+            return changed;
+        }
+        // Terminals differ in what they leave of a wide character when half of it goes.
+        let cut = self.split(row, cells.start) | self.split(row, cells.end);
+        self.states[row].uneven |= cut;
+        let mut changed = cut | self.drop_marks(row, &cells);
+        for cell in &mut self.grid[row][cells] {
+            changed |= *cell != ' ';
+            *cell = ' ';
+        }
+        changed
+    }
+
+    /// Tells whether the characters in these cells had marks.
+    fn drop_marks(&mut self, row: usize, cells: &Range<usize>) -> bool {
+        let marks = &mut self.states[row].marks;
+        let before = marks.len();
+        // The proofs hold for more marks, too, and dropping one takes the verifier minutes.
+        if cfg!(not(kani)) {
+            marks.retain(|(col, _)| !cells.contains(col));
+        }
+        marks.len() < before
+    }
+
+    /// Blanks a wide character that begins before column `at` and ends in it.
+    fn split(&mut self, row: usize, at: usize) -> bool {
+        let wide = self.grid[row].get(at) == Some(&WIDE_END);
+        if wide {
+            self.grid[row][at - 1..=at].fill(' ');
+            self.drop_marks(row, &(at - 1..at));
+        }
+        wide
     }
 
     /// Puts `n` blank rows at `at`. The rows from there to the lower margin move down, and the
@@ -1099,7 +1201,7 @@ impl VtScreen {
         self.states.swap(a, b);
     }
 
-    fn blank_rows(&mut self, rows: std::ops::Range<usize>) {
+    fn blank_rows(&mut self, rows: Range<usize>) {
         self.states[rows.clone()].fill(RowState::default());
         for row in &mut self.grid[rows] {
             row.fill(' ');
@@ -1107,34 +1209,111 @@ impl VtScreen {
         self.bump_epoch();
     }
 
+    /// ASCII, or the sign for bytes that are no text. Everybody gives it one column.
+    fn put_plain(&mut self, ch: char) {
+        self.cluster = Cluster::ascii(Some(ch));
+        self.put(ch, Place::Own(1), 0);
+    }
+
     fn put_char(&mut self, ch: char) {
-        self.last_char = Some(ch);
-        if std::mem::take(&mut self.wrap_pending) && self.wraps {
-            if self.states[self.cursor_row].uneven {
-                // A terminal can have room for more of this row, and then draws the next one
-                // where this one ends.
-                self.states.iter_mut().for_each(|row| row.uneven = true);
+        let (place, slack) = self.cluster.add(ch);
+        self.put(ch, place, slack);
+    }
+
+    fn put(&mut self, ch: char, place: Place, slack: usize) {
+        self.drift += slack;
+        let columns = match place {
+            Place::Own(columns) | Place::Joins(columns) => columns,
+            Place::Nowhere => 0,
+        };
+        let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
+        if columns + slack > 0 && self.drift > 0 && end + self.drift > self.cols {
+            self.lose_cursor();
+        }
+        match place {
+            Place::Own(columns) => {
+                self.last_char = Some(ch);
+                let columns = columns.min(self.cols);
+                self.make_room(columns);
+                self.write(&[ch, WIDE_END][..columns]);
             }
+            Place::Joins(more) => {
+                self.add_mark(ch);
+                if more > 0 && self.wrap_pending {
+                    // The program counts on a column that isn't there.
+                    self.lose_cursor();
+                } else {
+                    self.write(&[WIDE_END][..more]);
+                }
+            }
+            Place::Nowhere => {}
+        }
+        // Some terminals take one of these for the beginning of a control.
+        self.states[self.cursor_row].uneven |= matches!(ch, '\u{80}'..='\u{9f}');
+        self.doubt();
+    }
+
+    /// Moves the cursor to where the next character fits: into the next row, or back from the
+    /// edge while the terminal doesn't wrap.
+    fn make_room(&mut self, columns: usize) {
+        let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
+        if end <= self.cols {
+            return;
+        }
+        // Terminals differ in what a wide character does where one column is left, and in
+        // what stays in that one.
+        let last = self.cols - 1;
+        let state = &mut self.states[self.cursor_row];
+        let filled = self.grid[self.cursor_row][last] != ' '
+            || state.marks.last().is_some_and(|(col, _)| *col == last);
+        state.uneven |= columns > 1 && (!self.wraps || (filled && !self.wrap_pending));
+        if self.wraps {
             self.cursor_col = 0;
             self.line_feed();
-        }
-        if !one_column(ch) {
-            self.states[self.cursor_row].uneven = true;
-        }
-
-        if self.inserts {
-            self.edit_row(b'@', 1);
-        }
-        let cell = &mut self.grid[self.cursor_row][self.cursor_col];
-        if *cell != ch {
-            *cell = ch;
-            self.bump_epoch();
-        }
-
-        if self.cursor_col + 1 < self.cols {
-            self.cursor_col += 1;
         } else {
-            self.wrap_pending = true;
+            self.cursor_col = self.cols - columns;
+            self.wrap_pending = false;
+            // One terminal leaves a wide character out here, and its cursor stays.
+            self.drift += usize::from(columns > 1);
+        }
+    }
+
+    /// Writes into the cells at the cursor, and moves it behind them.
+    fn write(&mut self, text: &[char]) {
+        if text.is_empty() {
+            return;
+        }
+        if self.inserts {
+            self.edit_row(b'@', text.len());
+        }
+        let row = self.cursor_row;
+        let cells = self.cursor_col..self.cursor_col + text.len();
+        let halves = self.split(row, cells.start) | self.split(row, cells.end);
+        let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
+        self.states[row].mixed |= text.len() > 1;
+        for (cell, ch) in self.grid[row][cells.clone()].iter_mut().zip(text) {
+            changes += u64::from(*cell != *ch);
+            *cell = *ch;
+        }
+        self.screen_epoch = self.screen_epoch.saturating_add(changes);
+        self.wrap_pending = cells.end == self.cols;
+        self.cursor_col = cells.end - usize::from(self.wrap_pending);
+    }
+
+    /// Keeps a mark with the character before the cursor.
+    fn add_mark(&mut self, ch: char) {
+        let mut col = self.cursor_col - usize::from(!self.wrap_pending);
+        if self.grid[self.cursor_row][col] == WIDE_END {
+            col -= 1;
+        }
+        let state = &mut self.states[self.cursor_row];
+        state.mixed = true;
+        if state.marks.len() < self.cols.max(256) {
+            let at = state.marks.partition_point(|(other, _)| *other <= col);
+            state.marks.insert(at, (col, ch));
+            self.bump_epoch();
+        } else {
+            state.uneven = true;
         }
     }
 
@@ -1145,6 +1324,7 @@ impl VtScreen {
         } else if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
         }
+        self.doubt_rows();
     }
 
     /// Moves the rows between the margins up. Those that leave the top of the screen go to the
@@ -1155,7 +1335,7 @@ impl VtScreen {
             for row in top..bottom {
                 self.swap_rows(row, row + 1);
             }
-            self.states[bottom] = RowState::default();
+            let state = std::mem::take(&mut self.states[bottom]);
             let last = &mut self.grid[bottom];
             if self.max_scrollback == 0 || top > 0 {
                 last.fill(' ');
@@ -1168,7 +1348,8 @@ impl VtScreen {
                 // Scrollback rows may still have the width that preceded a resize.
                 blank.clear();
                 blank.resize(self.cols, ' ');
-                self.scrollback.push_back(std::mem::replace(last, blank));
+                let row = std::mem::replace(last, blank);
+                self.scrollback.push_back(readable(row, &state));
             }
         }
         self.bump_epoch();
@@ -1185,9 +1366,33 @@ impl VtScreen {
     }
 }
 
-fn row_to_trimmed_string(row: &[char]) -> String {
-    let end = row.iter().rposition(|&c| c != ' ').map_or(0, |idx| idx + 1);
-    row[..end].iter().collect()
+fn row_to_trimmed_string(row: &[char], marks: &[(usize, char)]) -> String {
+    let last = row.iter().rposition(|&c| c != ' ');
+    let end = last
+        .max(marks.last().map(|(col, _)| *col))
+        .map_or(0, |idx| idx + 1);
+    let mut marks = marks.iter().peekable();
+    let mut text = String::with_capacity(end);
+    for (at, &ch) in row[..end].iter().enumerate() {
+        if ch != WIDE_END {
+            text.push(ch);
+        }
+        while let Some((_, mark)) = marks.next_if(|(col, _)| *col == at) {
+            text.push(*mark);
+        }
+    }
+    text
+}
+
+/// A row as its text, one character after the other.
+fn readable(row: Vec<char>, state: &RowState) -> Vec<char> {
+    // The verifier can't follow the text. It proves what the text relies on: every mark has its
+    // column in the row.
+    if state.mixed && cfg!(not(kani)) {
+        row_to_trimmed_string(&row, &state.marks).chars().collect()
+    } else {
+        row
+    }
 }
 
 #[cfg(test)]
@@ -1204,6 +1409,11 @@ mod kani_proofs {
         assert_eq!(screen.states.len(), rows);
         for row in screen.grid() {
             assert_eq!(row.len(), cols);
+            // A wide character's end has its beginning before it.
+            assert!(row[0] != WIDE_END);
+        }
+        for state in &screen.states {
+            assert!(state.marks.iter().all(|(col, _)| *col < cols));
         }
         assert!(screen.scrollback_len() <= max_scrollback);
         let (r, c) = screen.cursor();
@@ -1223,8 +1433,8 @@ mod kani_proofs {
         };
     }
 
-    // The next two hold together for any two bytes. A parser state that is a constant keeps
-    // the verifier away from the controls that two bytes can't finish.
+    // The next three hold together for any two bytes. A parser state that is a constant keeps
+    // the verifier away from what two bytes can't finish.
     // [terminal.safe]
     #[kani::proof]
     #[kani::unwind(5)]
@@ -1238,8 +1448,8 @@ mod kani_proofs {
         let mut rest = &bytes[..];
         let prev_epoch = screen.screen_epoch;
         screen.feed_next(&mut rest);
-        kani::assume(screen.state == ParserState::Ground);
-        screen.state = ParserState::Ground;
+        kani::assume(screen.state == ParserState::Ground && screen.utf8_len == 0);
+        (screen.state, screen.utf8_len) = (ParserState::Ground, 0);
         screen.feed_next(&mut rest);
         kani::cover!(
             screen.screen_epoch > prev_epoch,
@@ -1267,6 +1477,77 @@ mod kani_proofs {
         kani::cover!(
             byte == b'M' && screen.grid[1][0] == 'X',
             "escape moves the rows down"
+        );
+
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// A character that goes on, comes to its end, or breaks off. The next proof has what the
+    /// screen does with it.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_character_of_several_bytes_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.utf8_buf = kani::any();
+        screen.utf8_len = kani::any_where(|len| (1..=3).contains(len));
+        screen.utf8_expected = kani::any_where(|bytes| (2..=4).contains(bytes));
+        kani::assume(screen.utf8_buf[0] >= 0xC0 && screen.utf8_len < screen.utf8_expected);
+        let ch = screen.continue_char(kani::any());
+        assert!(ch.is_some() == (screen.utf8_len == 0));
+        if let Some(ch) = ch {
+            kani::cover!(ch == '日', "the last byte makes a character");
+            assert!(ch != WIDE_END);
+        } else {
+            assert!(screen.utf8_len < screen.utf8_expected);
+        }
+
+        (screen.utf8_len, screen.utf8_expected) = (1, 4);
+        let prev_epoch = screen.screen_epoch;
+        screen.feed_byte(kani::any());
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// Any character with any width, behind another one at the end of the last row.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_character_of_any_width_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.cursor_row = 1;
+        screen.put_plain('X');
+        screen.wraps = kani::any();
+        screen.wrap_pending = kani::any();
+        let prev_epoch = screen.screen_epoch;
+        // As in `put_char`. Each place has a branch of its own, so that the verifier knows how
+        // long the texts are.
+        let ch = kani::any_where(|ch| *ch != WIDE_END);
+        let (place, slack) = screen.cluster.add(ch);
+        match place {
+            Place::Own(1) => screen.put(ch, Place::Own(1), slack),
+            Place::Own(2) => screen.put(ch, Place::Own(2), slack),
+            Place::Joins(0) => screen.put(ch, Place::Joins(0), slack),
+            Place::Joins(1) => screen.put(ch, Place::Joins(1), slack),
+            Place::Nowhere => screen.put(ch, Place::Nowhere, slack),
+            _ => unreachable!(),
+        }
+        kani::cover!(
+            screen.grid[0][0] == 'X' && screen.grid[1][1] == WIDE_END,
+            "a wide character begins in the next row"
+        );
+        kani::cover!(
+            !screen.states[1].marks.is_empty(),
+            "a mark joins the character before it"
         );
 
         assert!(screen.screen_epoch >= prev_epoch);
@@ -1310,11 +1591,9 @@ mod kani_proofs {
         let max_scrollback = 2;
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
-        let steps: u8 = kani::any();
-        kani::assume(steps <= 4);
-
         let mut prev_epoch = screen.screen_epoch;
-        for _ in 0..steps {
+        // Fewer line feeds are the beginning of these, and each one is checked.
+        for _ in 0..4 {
             screen.put_char('A');
             screen.line_feed();
             assert!(screen.screen_epoch >= prev_epoch);
@@ -1322,7 +1601,7 @@ mod kani_proofs {
             assert_invariants(&screen, rows, cols, max_scrollback);
         }
         kani::cover!(
-            steps == 4 && screen.scrollback_len() == max_scrollback,
+            screen.scrollback_len() == max_scrollback,
             "scrollback cap reached"
         );
     }
@@ -1550,30 +1829,122 @@ mod tests {
         s.states.iter().map(|row| row.stale).collect()
     }
 
-    // The model gives each character one cell. Marks, joiners, and emoji have another width.
+    fn uneven(s: &VtScreen) -> Vec<bool> {
+        s.states.iter().map(|row| row.uneven).collect()
+    }
+
+    // Recorded at 156x82. Codex names the column after each of these, and steps over blanks.
+    // Antigravity prints the whole row, and names the column where it ends.
     #[test]
-    fn a_row_with_a_character_of_another_width_stays_marked_until_it_is_erased() {
-        let uneven = |s: &VtScreen| s.states.iter().map(|row| row.uneven).collect::<Vec<_>>();
-        for text in ["✅", "日", "e\u{301}", "❤\u{fe0f}", "\u{ad}", "\u{1f971}"] {
-            let mut s = VtScreen::new(3, 10, 0);
-            s.feed(format!("“✓” → … ·\r\n{text} 1\r\n⏺ ❯ ─ 1").as_bytes());
-            assert_eq!(uneven(&s), [false, true, false], "{text:?}");
-            // No such character is left, but what follows it can be in another column.
-            s.feed(b"\x1b[2;1H12\x1b[1;1H\x1bM");
-            assert_eq!(uneven(&s), [false, false, true], "{text:?}");
-            assert_eq!(s.uneven_rows(2), 0);
-            assert_eq!(s.uneven_rows(3), 3);
-            s.resize(4, 12);
-            assert_eq!(uneven(&s), [false, false, true, false], "{text:?}");
-            s.feed(b"\x1b[3;2H\x1b[K");
-            assert_eq!(s.uneven_rows(4), 3);
-            s.feed(b"\r\x1b[K");
-            assert_eq!(s.uneven_rows(4), 0);
+    fn rows_with_wide_characters_read_as_the_clients_drew_them() {
+        let mut s = VtScreen::new(2, 80, 0);
+        s.feed(
+            "\x1b[1;3H26. Wide\x1b[1;12Hand\x1b[1;16Hjoined:\x1b[1;24H日\x1b[1;26H本".as_bytes(),
+        );
+        s.feed("\x1b[1;28H語\x1b[1;31H❤\u{fe0f}\x1b[1;34H1\u{fe0f}\u{20e3}\x1b[1;37H🇯🇵".as_bytes());
+        s.feed("\x1b[1;40H👨\u{200d}👩\u{200d}👧\x1b[1;43H👍🏽\x1b[1;46Hé\x1b[1;48Hend".as_bytes());
+        s.feed(b"\r\n  ");
+        let row = "26. Wide and joined: 日本語 ❤ 1\u{20e3} 🇯🇵 👨\u{200d}\u{200b}👩\u{200d}\u{200b}👧 👍\u{200b}🏽 é end of item 26";
+        s.feed(row.as_bytes());
+        assert_eq!(s.cursor(), (1, 65));
+        let codex = "  26. Wide and joined: 日本語 ❤\u{fe0f} 1\u{fe0f}\u{20e3} 🇯🇵 👨\u{200d}👩\u{200d}👧 👍🏽 é end";
+        assert_eq!(s.visible_lines(), [codex.to_owned(), format!("  {row}")]);
+        assert_eq!(uneven(&s), [false, false]);
+    }
+
+    #[test]
+    fn a_wide_character_moves_and_goes_as_one() {
+        for (bytes, rows, marked) in [
+            ("日本\x1b[1;1Hab", ["ab本", ""], [false, false]),
+            ("日本\x1b[1;2Hx", [" x本", ""], [false, false]),
+            ("日本\x1b[1;1H\x1b[4hx", ["x日本", ""], [false, false]),
+            ("日本\x1b[1;1H\x1b[2P", ["本", ""], [false, false]),
+            ("日本\x1b[1;3H\x1b[K", ["日", ""], [false, false]),
+            (
+                "e\u{301}é日\u{302}\x1b[1;1H\x1b[2@",
+                ["  e\u{301}é日\u{302}", ""],
+                [false, false],
+            ),
+            (
+                "e\u{301}é日\u{302}\x1b[1;1H\x1b[P",
+                ["é日\u{302}", ""],
+                [false, false],
+            ),
+            (
+                "e\u{301}é日\u{302}\x1b[1;1He",
+                ["eé日\u{302}", ""],
+                [false, false],
+            ),
+            // It needs both of its columns, and is drawn again as often as any other.
+            ("\x1b[1;6H日", ["     日", ""], [false, false]),
+            ("\x1b[1;7H日", ["", "日"], [false, false]),
+            ("日\x1b[2b", ["日日日", ""], [false, false]),
+            // Terminals differ in what is left of it, and in what it does at the edge.
+            ("日本\x1b[1;2H\x1b[X", ["  本", ""], [true, false]),
+            ("日本\x1b[1;4H\x1b[K", ["日", ""], [true, false]),
+            ("日本\x1b[1;2H\x1b[@", ["   本", ""], [true, false]),
+            ("123456日\x1b[1;7H日", ["123456", "日"], [false, false]),
+            ("1234567\x1b[1;7H日", ["1234567", "日"], [true, false]),
+            ("\x1b[?7l123456日", ["12345日", ""], [true, false]),
+        ] {
+            let mut s = VtScreen::new(2, 7, 0);
+            s.feed(bytes.as_bytes());
+            assert_eq!(s.visible_lines(), rows, "{bytes:?}");
+            assert_eq!(uneven(&s), marked, "{bytes:?}");
         }
-        // Seven columns on a terminal, and ten cells here. The rows below can be shifted.
-        let mut s = VtScreen::new(4, 9, 0);
-        s.feed("e\u{301}e\u{301}e\u{301}1234\r\n2\r\n3\x1b[2;1H\x1b[2K".as_bytes());
-        assert_eq!(uneven(&s), [true, false, true, true]);
+        let mut s = VtScreen::new(1, 9, 2);
+        s.feed("日e\u{301}本\r\n❤\u{fe0f}!\r\n".as_bytes());
+        assert_eq!(s.tail_text(3), "日e\u{301}本\n❤\u{fe0f}!");
+    }
+
+    // Terminals and clients give some characters another width. After one of them, the cursor
+    // can be in another column on a terminal, and at the edge even in another row.
+    #[test]
+    fn a_row_drawn_at_an_unsure_cursor_stays_marked() {
+        const TOP: [bool; 3] = [true, false, false];
+        const NEXT: [bool; 3] = [false, true, false];
+        const BOTH: [bool; 3] = [true, true, false];
+        for (bytes, marked) in [
+            ("🫩ab", TOP),
+            ("\u{ad}", TOP),
+            ("\u{301}", TOP),
+            ("क\u{94d}ष", TOP),
+            ("\u{17d8}", TOP),
+            // The cursor stays unsure wherever it moves to from there.
+            ("\x1b[2;1H🫩ab\x1b[A\x1b[2DX", BOTH),
+            ("\x1b[2;1H🫩ab\x1b[A\x08\x08X", BOTH),
+            ("🫩\n\t\x1b[9DX", BOTH),
+            ("🫩xy\x1b[3D\x1b[K", TOP),
+            ("🫩xy\x1b[3D\x1b[J", TOP),
+            ("🫩\x1b7\r\x1b[K\x1b8X", TOP),
+            ("1234\x1b[LX", TOP),
+            // Naming a column ends it.
+            ("🫩\r\x1b[K", [false; 3]),
+            ("🫩\x1b[2K", [false; 3]),
+            ("🫩\x1b[2J", [false; 3]),
+            ("🫩\x1b[2GX\x1b[BX", TOP),
+            ("🫩\x1bEX", TOP),
+            ("\x1b[2;1H🫩\x1b[FX", NEXT),
+            ("1234\x1b[L\rX", [false; 3]),
+            // It can be the last one that fits in the row.
+            ("\x1b[1;8H🫩", TOP),
+            ("\x1b[1;9H🫩", [true; 3]),
+            ("\x1b[?7l\x1b[1;9H🫩", TOP),
+            ("-\x1b[8b", [false; 3]),
+            ("-\x1b[9b", [true; 3]),
+            ("\x1b[1;9H🫩\x1b[2J\rX\x1b[2K", [true; 3]),
+            ("\x1b[1;9H🫩\x1b[2J\x1b[2;1HX", [false; 3]),
+        ] {
+            let mut s = VtScreen::new(3, 9, 0);
+            s.feed(bytes.as_bytes());
+            assert_eq!(uneven(&s), marked, "{bytes:?}");
+        }
+        // The mark moves with its row, and stays there through a new size.
+        let mut s = VtScreen::new(3, 9, 0);
+        s.feed("\x1b[2;1H🫩\x1b[1;1H\x1bM".as_bytes());
+        assert_eq!((s.uneven_rows(2), s.uneven_rows(3)), (0, 3));
+        s.resize(4, 12);
+        assert_eq!(uneven(&s), [false, false, true, false]);
     }
 
     #[test]
@@ -1593,23 +1964,29 @@ mod tests {
 
     #[test]
     fn a_control_that_moves_something_and_isnt_known_is_counted() {
-        for (bytes, unread) in [
+        for (bytes, unread, last) in [
             // Back by columns and rows, and parts of the screen erased.
-            ("\x1b[3j\x1b[2k", 2),
-            ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3),
+            ("\x1b[3j\x1b[2k", 2, "CSI k"),
+            ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3, "CSI $z"),
+            ("\x1b[?6h\x1b[?3;69h\x1b[?3;69l", 3, "CSI ?69h"),
+            ("\x1b[?3h\x1b[?6l", 2, "CSI ?6l"),
             // These are known, or belong to the keyboard, colours, and modes.
             (
                 "\x1b[2;3r\x1b7one\x1b8\x1bD\x1bE\x1b[3a\x1b[s\x1b[u\x1b[2L\x1b[2M",
                 0,
+                "",
             ),
             (
                 "\x1b[>1u\x1b[<u\x1b[?u\x1b[1m\x1b[?25l\x1b[6n\x1b[2 q\x1b[22;0t\x1b[?5W",
                 0,
+                "",
             ),
         ] {
             let mut s = VtScreen::new(3, 10, 0);
             s.feed(bytes.as_bytes());
             assert_eq!(s.unread_moves(), unread, "{bytes:?}");
+            let name = s.unread_control().map(|control| control.to_string());
+            assert_eq!(name.unwrap_or_default(), last, "{bytes:?}");
         }
     }
 

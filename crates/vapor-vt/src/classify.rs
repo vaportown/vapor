@@ -389,7 +389,7 @@ fn prompt_echo_inner(
             let (top, bottom, _) = claude_screen::composer_bounds(&lines)?;
             (
                 &lines[top + 1..bottom],
-                lines[bottom].trim_end().chars().count(),
+                crate::rows::text_width(lines[bottom].trim_end()),
                 &['❯', '>'],
             )
         }
@@ -418,6 +418,29 @@ fn prompt_echo_inner(
     prompt_rows(rows, marks, prompt, width.min(screen.cols()))
 }
 
+/// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
+/// with a paste of more than 800 characters, Codex with one of more than 1,000, and Antigravity has
+/// such a label, too. None shows a word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
+/// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
+fn folded(label: &str, prompt: &str) -> bool {
+    // Half of what a client folds today. A short text is always drawn in its own words.
+    const LONG: usize = 400;
+    let long = prompt.chars().count();
+    let between = |start: &str, end: &str| label.strip_prefix(start)?.strip_suffix(end);
+    let number = |text: &str| text.parse::<u32>().is_ok();
+    // Antigravity counts, too. Whether it counts letters or bytes isn't documented.
+    let counted = |text: &str| {
+        text.split_once(' ').is_some_and(|(pasted, count)| {
+            number(pasted) && (count.parse() == Ok(long) || count.parse() == Ok(prompt.len()))
+        })
+    };
+    long > LONG
+        && (between("[Pasted text #", "]").is_some_and(number)
+            || between("[Pasted text #", " chars]").is_some_and(counted)
+            || between("[Pasted Content ", " chars]")
+                .is_some_and(|count| count.parse::<usize>() == Ok(long)))
+}
+
 fn prompt_rows(
     rows: &[String],
     marks: &[char],
@@ -426,6 +449,14 @@ fn prompt_rows(
 ) -> Option<PromptProgress> {
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
+    let drawn = std::iter::once(first).chain(rest.iter().map(String::as_str));
+    let label: Vec<&str> = drawn.flat_map(str::split_whitespace).collect();
+    if folded(&label.join(" "), prompt) {
+        return Some(PromptProgress {
+            visible: prompt.chars().filter(|c| !c.is_whitespace()).count(),
+            echo: Some(PromptEcho::Complete),
+        });
+    }
     let mut remaining = prompt;
     let mut visible = 0;
     // A wrapped row can break a word. Within a row, spaces separate words
@@ -450,12 +481,7 @@ fn prompt_rows(
     }
     // An arbitrary prefix can be a different message, even when long. For
     // clients that clip a paste, the last draft row must run to the edge.
-    let used: usize = rows
-        .last()?
-        .trim_end()
-        .chars()
-        .map(crate::rows::display_width)
-        .sum();
+    let used = crate::rows::text_width(rows.last()?.trim_end());
     Some(PromptProgress {
         visible,
         echo: (visible >= 24 && used >= width).then_some(PromptEcho::AtEdge),
@@ -634,34 +660,27 @@ pub fn classify_antigravity(screen: &VtScreen) -> AntigravityState {
 /// only marks when the person could have responded, never a reason to switch.
 #[must_use]
 pub fn antigravity_limit_started(screen: &VtScreen, previous: Option<&str>) -> bool {
-    let Some((start, _)) = screen
-        .grid()
+    let lines = screen.visible_lines();
+    let Some((start, _)) = lines
         .iter()
         .enumerate()
         .rev()
-        .skip_while(|(_, row)| row.iter().all(|cell| *cell == ' '))
+        .skip_while(|(_, row)| row.is_empty())
         .take(32)
         .find(|(_, row)| {
-            if row.first() != Some(&'⚠') {
-                return false;
-            }
-            let text = &row[..=row.iter().rposition(|c| *c != ' ').unwrap_or(0)];
-            antigravity_screen::limit_openings().any(|prefix| {
-                text.iter()
-                    .copied()
-                    .map(crate::rows::norm_char)
-                    .zip(prefix.chars().map(crate::rows::norm_char))
-                    .all(|(cell, expected)| cell == expected)
-            })
+            row.starts_with('⚠')
+                && antigravity_screen::limit_openings().any(|prefix| {
+                    let expected = prefix.chars().map(crate::rows::norm_char);
+                    let mut both = row.chars().map(crate::rows::norm_char).zip(expected);
+                    both.all(|(ch, expected)| ch == expected)
+                })
         })
     else {
         return false;
     };
     // A completed refusal can stay above the next draft or working footer.
     // Its ID precedes a new partial notice, so search only below the marker.
-    previous.is_none_or(|id| {
-        antigravity_screen::quota_id(&screen.visible_lines()[start..]).as_deref() != Some(id)
-    })
+    previous.is_none_or(|id| antigravity_screen::quota_id(&lines[start..]).as_deref() != Some(id))
 }
 
 /// The validated refusal identity survives a redraw or a rewrapped ID.
@@ -1577,6 +1596,66 @@ mod tests {
         }
         screen.feed(b"!");
         assert!(prompt_progress(provider, &screen, line).is_none());
+    }
+
+    #[test]
+    fn a_label_counts_as_the_long_text_that_a_client_folded_into_it() {
+        use crate::samples::{CLAUDE_IDLE, CODEX_IDLE};
+        let long = format!("Go on in `/work/{}`.", "a-long-name/".repeat(73));
+        let count = long.chars().count();
+        let echo = |provider, editor: &str, prompt: &str| {
+            let frame = match provider {
+                ProviderKind::ClaudeCode => CLAUDE_IDLE.replace("❯ ", &format!("❯ {editor}")),
+                _ => CODEX_IDLE.replace("Ask Codex to do anything", editor),
+            };
+            prompt_echo(provider, &feed_screen(12, 80, &frame), prompt)
+        };
+        let claude = |editor, prompt| echo(ProviderKind::ClaudeCode, editor, prompt);
+        for label in ["[Pasted text #1]", "[Pasted text #12]"] {
+            assert_eq!(claude(label, &long), Some(PromptEcho::Complete), "{label}");
+            assert_eq!(claude(label, "Go on."), None, "{label}");
+        }
+        for other in [
+            // Vapor pastes one line, so somebody else pasted these.
+            "[Pasted text #1 +2 lines]",
+            "[Pasted text #1] and more",
+            "[Pasted text #1]\r\n  and more",
+            "Look at [Pasted text #1]",
+            "[Pasted text #1][Pasted text #2]",
+            "[Pasted text #1] [Pasted text #2]",
+            "[Pasted text #]",
+            "[Pasted text #1",
+            "[Image #1]",
+        ] {
+            assert_eq!(claude(other, &long), None, "{other}");
+        }
+        let wide = "é".repeat(500);
+        for (label, prompt, ours) in [
+            (format!("[Pasted text #1 {count} chars]"), &long, true),
+            (
+                format!("[Pasted text #1 {} chars]", count + 1),
+                &long,
+                false,
+            ),
+            (format!("[Pasted text #1 +{count} lines]"), &long, false),
+            (format!("[Pasted text #a {count} chars]"), &long, false),
+            ("[Pasted text #1 chars]".into(), &long, false),
+            ("[Pasted text #2 500 chars]".into(), &wide, true),
+            ("[Pasted text #2 1000 chars]".into(), &wide, true),
+        ] {
+            assert_eq!(folded(&label, prompt), ours, "{label}");
+        }
+        let codex = |editor: String| echo(ProviderKind::Codex, &editor, &long);
+        let label = |count: usize| format!("[Pasted Content {count} chars]");
+        assert_eq!(codex(label(count)), Some(PromptEcho::Complete));
+        for other in [
+            label(count - 1),
+            label(count + 1),
+            format!("{} and more", label(count)),
+            format!("{}{}", label(count), label(count)),
+        ] {
+            assert_eq!(codex(other.clone()), None, "{other}");
+        }
     }
 
     #[test]

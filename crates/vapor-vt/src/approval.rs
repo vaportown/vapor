@@ -772,8 +772,9 @@ const WRAP_SLACK: usize = 8;
 /// A partial set cannot establish what the command does.
 fn row_readings(rows: &[&str], cols: usize, drawn: &[&str]) -> Result<Vec<String>, &'static str> {
     // An earlier row may wrap. Nothing follows the final row to show whether
-    // the client cut it at the edge. Count the prompt and indentation too.
-    if drawn.last().is_some_and(|row| reach(row) >= cols)
+    // the client cut it at the edge. Count the prompt and indentation too. A wide
+    // character that doesn't fit leaves the last column empty.
+    if drawn.last().is_some_and(|row| reach(row) + 1 >= cols)
         || drawn.iter().any(|row| cut_short(row, cols))
     {
         return Err(SPREAD);
