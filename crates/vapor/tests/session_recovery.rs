@@ -111,6 +111,8 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
         (&["native-resume-wrapper", id], false),
         (&["codex", "--task", id], false),
     ] {
+        // The daemon does this before it asks Rex for a pane. One opening starts once.
+        assert!(vapor_providers::mission_receipts::allow(home.path(), id).unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
         command
             .env_clear()
