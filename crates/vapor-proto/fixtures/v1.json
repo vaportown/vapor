@@ -522,34 +522,5 @@
         "earned_reset_available": true
       }
     }
-  },
-  "plugin_infos": [
-    {
-      "name": "builtin:session-namer",
-      "mode": "builtin",
-      "events": [],
-      "capabilities": [
-        "name_task"
-      ],
-      "command": [],
-      "manifest_path": "",
-      "enabled": true,
-      "builtin": true
-    },
-    {
-      "name": "notify",
-      "mode": "hook",
-      "events": [
-        "task_lifecycle"
-      ],
-      "capabilities": [],
-      "command": [
-        "./notify.sh"
-      ],
-      "manifest_path": "/Users/dev/.config/vapor/plugins/notify/plugin.toml",
-      "enabled": true,
-      "last_error": "plugin 'notify' exited with exit status: 1",
-      "last_run_secs": 1765000130
-    }
-  ]
+  }
 }
