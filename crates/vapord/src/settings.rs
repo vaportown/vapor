@@ -14,7 +14,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use vapor_notify::{Need, Reason};
 use vapor_proto::home::{HomeReply, Refusal};
-use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings};
+use vapor_proto::settings::{Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders};
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 
 #[derive(Debug, Default)]
@@ -383,8 +383,13 @@ async fn change(
     to: BTreeMap<Setting, bool>,
     quality: Option<Quality>,
     confirm: bool,
+    readers: SummaryReaders,
 ) -> Reply {
     let _writer = state.usage_notes().settings.writer.lock().await;
+    // Keeping summaries on can change which clients may read them. The
+    // first-run confirmation alone never grants that permission.
+    let approved = readers == SummaryReaders::ClaudeCodexAntigravity
+        && to.get(&Setting::SummarizeSessions) == Some(&true);
     let reader = state.clone();
     let changes =
         crate::blocking::run(move || prepare(&Current::new(&reader), to, quality, confirm))
@@ -393,7 +398,9 @@ async fn change(
     if let Some(on) = changes.other_clients {
         usage::set_same_client(state, !on).await?;
     }
-    if let Some(on) = changes.summaries {
+    if approved {
+        sessions::save_summaries(state, Some(readers)).await?;
+    } else if let Some(on) = changes.summaries {
         sessions::set_summaries(state, on).await?;
     }
     // If anything failed, ask again on the next visit.
@@ -417,12 +424,22 @@ pub(crate) async fn set_choices(
     quality: Option<Quality>,
     confirm: bool,
 ) -> Reply {
+    set_with_readers(state, to, quality, confirm, SummaryReaders::default()).await
+}
+
+async fn set_with_readers(
+    state: &DaemonState,
+    to: BTreeMap<Setting, bool>,
+    quality: Option<Quality>,
+    confirm: bool,
+    readers: SummaryReaders,
+) -> Reply {
     #[cfg(test)]
     assert_ne!(state.effective_home_dir(), crate::state::default_home_dir());
     // A dropped connection must not release the lock while a file is still being written.
     let state = state.clone();
     crate::spawn_background(async move {
-        let result = change(&state, to, quality, confirm).await;
+        let result = change(&state, to, quality, confirm, readers).await;
         home::touch(&state);
         result
     })
@@ -464,6 +481,81 @@ mod tests {
         assert!(!ApprovalSettings::path(&dir).exists());
         let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
+    }
+
+    #[test]
+    fn the_summary_notice_names_the_readers_and_the_shared_limit() {
+        let notice = SummaryReaders::ClaudeCodexAntigravity.notice();
+        assert!(notice.is_ascii() && notice.len() <= 80);
+        for reader in ["Claude", "Codex", "Antigravity"] {
+            assert!(notice.contains(reader));
+        }
+        let cents = vapor_proto::home::SUMMARY_FUEL;
+        assert!(notice.contains(&format!("at most {cents} cents a day")));
+    }
+
+    #[tokio::test]
+    async fn only_an_answer_to_the_new_notice_allows_another_summary_reader() {
+        use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+        let dir = crate::TempDir::new("summary-readers");
+        let state = daemon(&dir);
+        let policy = |state: &DaemonState| {
+            state
+                .vapor_store()
+                .unwrap()
+                .auto_summary_status(&state.host_id().0, DaemonState::now_secs())
+                .unwrap()
+        };
+        let choices = Setting::FIRST_RUN.map(|setting| (setting, true));
+        let readers = SummaryReaders::ClaudeCodexAntigravity;
+        // An older screen also confirms the whole list.
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+        set_with_readers(&state, [(ClaimResets, false)].into(), None, false, readers)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        let approved = policy(&state);
+        assert_eq!(approved.vendors(), [Claude, Codex, Antigravity]);
+        assert_eq!(
+            (approved.daily_microfuel, approved.per_turn_microfuel),
+            (20_000_000, 2_000_000)
+        );
+        drop(state);
+        let state = daemon(&dir);
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        set(&state, choices.into(), true).await.unwrap();
+        assert_eq!(policy(&state).revision(), approved.revision());
+        set_with_readers(
+            &state,
+            [(SummarizeSessions, false)].into(),
+            None,
+            false,
+            readers,
+        )
+        .await
+        .unwrap();
+        assert!(!policy(&state).enabled);
+        assert!(policy(&state).fallbacks.is_empty());
+        set(&state, [(SummarizeSessions, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).vendors(), [Claude]);
+
+        let db = state.vapor_store().unwrap();
+        let custom = db
+            .set_auto_summary(&state.host_id().0, "claude", 10, 1, 1)
+            .unwrap();
+        set_with_readers(&state, choices.into(), None, true, readers)
+            .await
+            .unwrap();
+        assert_eq!(policy(&state).revision(), custom.revision());
     }
 
     #[test]

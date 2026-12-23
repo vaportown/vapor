@@ -27,6 +27,7 @@ use vapor_proto::home::{
     SUMMARY_FUEL, Secs, Session, SessionState, Summaries, Usage,
 };
 use vapor_proto::missions::mission_of;
+use vapor_proto::settings::SummaryReaders;
 use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::model_cache;
 use vapor_search::SearchIndex;
@@ -1040,19 +1041,53 @@ pub(crate) fn summary_choice(state: &DaemonState) -> Result<Option<bool>, String
 
 /// Stores the person's yes or no.
 pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
+    save_summaries(state, on.then_some(SummaryReaders::Claude)).await
+}
+
+pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryReaders>) -> Reply {
+    use vapor_store::summaries::automatic::{Choice, Fallback, Settings};
+
     let writer = state.clone();
     let stored = crate::blocking::run(move || {
         let db = writer.vapor_store().ok()?;
         let (host, now) = (&writer.host_id().0, DaemonState::now_secs());
-        // A repeated answer keeps the limits and model the person chose before.
-        if summary_choice(&writer).ok()? == Some(on) {
+        let on = readers.is_some();
+        let backups = readers == Some(SummaryReaders::ClaudeCodexAntigravity);
+        if !backups && summary_choice(&writer).ok()? == Some(on) {
             return Some(());
         }
         let (source, daily, turn) = match on {
             true => ("all", u64::from(SUMMARY_FUEL), 2),
             false => ("off", 0, 0),
         };
-        let stored = db.set_auto_summary(host, source, daily, turn, now);
+        let stored = if backups {
+            let previous = db.auto_summary_status(host, now).ok()?;
+            // Keep a narrower source, a custom model or limit, and any
+            // destinations the person explicitly selected before.
+            if previous.enabled
+                && (previous.source != source
+                    || previous.choice != Choice::default()
+                    || previous.daily_microfuel != daily * 1_000_000
+                    || previous.per_turn_microfuel != turn * 1_000_000
+                    || !previous.fallbacks.is_empty())
+            {
+                return Some(());
+            }
+            db.configure_summary_destinations(
+                host,
+                Settings {
+                    source,
+                    daily,
+                    turn,
+                    choice: Choice::default(),
+                    expected_revision: Some(previous.revision()),
+                },
+                Some(&Fallback::SESSION_WRITERS),
+                now,
+            )
+        } else {
+            db.set_auto_summary(host, source, daily, turn, now)
+        };
         stored.ok().map(drop)
     });
     if let Ok(Some(())) = stored.await {

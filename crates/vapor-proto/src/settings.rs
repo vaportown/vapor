@@ -9,6 +9,27 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Which readers the person saw named when accepting summaries. Older
+/// screens can confirm the whole list without ever naming another client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SummaryReaders {
+    #[default]
+    Claude,
+    ClaudeCodexAntigravity,
+}
+
+impl SummaryReaders {
+    pub const fn notice(self) -> &'static str {
+        match self {
+            Self::Claude => "Session text goes to Claude, at most 20 cents a day.",
+            Self::ClaudeCodexAntigravity => {
+                "Session text goes to Claude, Codex, or Antigravity, at most 20 cents a day."
+            }
+        }
+    }
+}
+
 /// Each one is a single promise, so that one sentence can explain it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
