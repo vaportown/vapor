@@ -2432,7 +2432,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             assert_eq!(t.text(), "fix it");
         }
         // It keeps a model that the login runs.
-        t.prompt.pick.target = Some(Target::Model(Family::Sonnet));
+        t.prompt.pick = t.prompt.pick.with(Target::Model(Family::Sonnet));
         t.prompt.start_on("claude-b", &t.home);
         let choice = t.prompt.pick.choice(&t.home);
         assert_eq!(choice.target, Target::Model(Family::Sonnet));
