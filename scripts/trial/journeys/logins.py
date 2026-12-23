@@ -68,7 +68,7 @@ def shared(home):
     keep_separate(me)
     reads(me, "its own instructions and tools once no session runs here")
     home.check((ben / "CLAUDE.md").read_text() == RULES, "the instructions changed under a running session")
-    home.tell("Fix the upload", "steps", steps=[["end", 0]])
+    home.tell(new["pid"], "steps", steps=[["end", 0]])
     until(lambda: (ben / "CLAUDE.md").read_text() == WORK_RULES, "the login doesn't get its own instructions back")
     me.picture("after")
 
