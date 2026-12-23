@@ -7,6 +7,7 @@
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde_json::Value;
 use std::{fmt::Write, path::Path, time::Duration};
+use tokio::time::{Instant, timeout_at};
 use vapor_proto::{
     AccountRecord, TaskRecord, TaskState,
     missions::{MissionList, MissionStatus, local::KeptPage},
@@ -59,10 +60,71 @@ pub(crate) fn write_token(
         })
 }
 
-///
+/// How long a command waits for its session to get a new token.
+const REJOIN: Duration = Duration::from_secs(3);
+/// In a session. The daemon's own words for this are for the person.
+const NO_ACCESS: &str =
+    "Vapor restarted, and this session has no access yet. Run the command again in a few seconds.";
+
+/// Sends a request to this machine's daemon, and returns the status and the body. A change needs
+/// the newest [`token`].
+pub(crate) async fn send(
+    client: &VaporClient,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    wait: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    if method == "GET" {
+        let token = client.bearer_token();
+        return client.v2_send(method, path, body, token, wait).await;
+    }
+    let newest = || token(client);
+    let send = |token: String| async move {
+        let token = Some(token.as_str());
+        client.v2_send(method, path, body, token, wait).await
+    };
+    if crate::client::has_session_credential_env() {
+        send_with_newest(newest, send).await
+    } else {
+        send(newest().await?).await
+    }
+}
+
+/// A daemon that restarted refuses the tokens it gave out before, and a session's wrapper needs
+/// about a second to get another one. The refused request did nothing, so it is sent again.
+async fn send_with_newest<T, S>(
+    newest: impl Fn() -> T,
+    send: impl Fn(String) -> S,
+) -> Result<(u16, Vec<u8>), String>
+where
+    T: Future<Output = Result<String, String>>,
+    S: Future<Output = Result<(u16, Vec<u8>), String>>,
+{
+    let until = Instant::now() + REJOIN;
+    let mut token = newest().await?;
+    loop {
+        let (status, reply) = send(token.clone()).await?;
+        if status != 401 {
+            return Ok((status, reply));
+        }
+        let other = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Ok(other) = newest().await
+                    && other != token
+                {
+                    return other;
+                }
+            }
+        };
+        token = timeout_at(until, other).await.map_err(|_| NO_ACCESS)?;
+    }
+}
+
 /// A daemon restart forgets the token a running session started with, and a
 /// child's environment can't change, so ask the wrapper for its newest one first.
-pub(crate) async fn token(client: &VaporClient) -> Result<String, String> {
+async fn token(client: &VaporClient) -> Result<String, String> {
     use crate::client::session_access::{LINK_ENV, for_delivery};
     let endpoint = client.endpoint().filter(|e| e.is_local());
     if let Some(endpoint) = endpoint
@@ -366,7 +428,32 @@ pub(crate) async fn print_sessions(client: &VaporClient, personal: bool) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use vapor_proto::missions::local::KeptMission;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_in_a_session_waits_until_a_restarted_daemon_knows_the_session() {
+        let began = Instant::now();
+        let newest = || async move {
+            let new = began.elapsed() > Duration::from_secs(1);
+            Ok(if new { "new" } else { "old" }.to_owned())
+        };
+        let sent = RefCell::new(Vec::new());
+        let send = |token: String| {
+            let status = if token == "new" { 200 } else { 401 };
+            sent.borrow_mut().push(token);
+            async move { Ok((status, Vec::new())) }
+        };
+        let done = send_with_newest(newest, send).await;
+        assert_eq!(done, Ok((200, Vec::new())));
+        assert_eq!(*sent.borrow(), ["old", "new"]);
+
+        // The daemon's own words are for the person.
+        let never = || async { Ok("old".to_owned()) };
+        let refuses = |_| async { Ok((401, b"send the local token".to_vec())) };
+        let words = send_with_newest(never, refuses).await;
+        assert_eq!(words, Err(NO_ACCESS.to_owned()));
+    }
 
     #[tokio::test]
     async fn after_a_daemon_restart_a_session_writes_with_its_wrappers_new_token() {

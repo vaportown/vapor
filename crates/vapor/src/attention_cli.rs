@@ -157,22 +157,20 @@ fn refusal(status: u16, body: &[u8]) -> String {
 }
 
 /// One `POST /v2/attention`. `Ok(None)` when the daemon has no such route.
-pub(crate) async fn ask_once(
-    client: &VaporClient,
-    token: &str,
-    ask: &Ask,
-) -> Result<Option<Answer>, String> {
+async fn ask_once(client: &VaporClient, ask: &Ask) -> Result<Option<Answer>, String> {
     let body = serde_json::to_vec(ask).map_err(|e| e.to_string())?;
-    let wait = ask.wait_secs.unwrap_or(0);
-    let (status, reply) = client
-        .v2_send(
-            "POST",
-            "/v2/attention",
-            Some(&body),
-            Some(token),
-            Duration::from_secs(wait + 10),
-        )
-        .await?;
+    let wait = Duration::from_secs(ask.wait_secs.unwrap_or(0) + 10);
+    post(client, "/v2/attention", &body, wait).await
+}
+
+async fn post(
+    client: &VaporClient,
+    path: &str,
+    body: &[u8],
+    wait: Duration,
+) -> Result<Option<Answer>, String> {
+    let sent = crate::shared::send(client, "POST", path, Some(body), wait);
+    let (status, reply) = sent.await?;
     if (200..300).contains(&status) {
         return serde_json::from_slice(&reply)
             .map(Some)
@@ -184,37 +182,15 @@ pub(crate) async fn ask_once(
     Err(refusal(status, &reply))
 }
 
-/// Releases a request. Errors are reported, not fatal, to callers that clean up.
-pub(crate) async fn release(
-    client: &VaporClient,
-    token: &str,
-    id: &str,
-) -> Result<Option<Answer>, String> {
-    let (status, reply) = client
-        .v2_send(
-            "POST",
-            &format!("/v2/attention/{id}/release"),
-            Some(b"{}"),
-            Some(token),
-            Duration::from_secs(10),
-        )
-        .await?;
-    if (200..300).contains(&status) {
-        return serde_json::from_slice(&reply)
-            .map(Some)
-            .map_err(|e| format!("The daemon returned an unreadable attention answer: {e}."));
-    }
-    if missing(status, &reply) {
-        return Ok(None);
-    }
-    Err(refusal(status, &reply))
+async fn release(client: &VaporClient, id: &str) -> Result<Option<Answer>, String> {
+    let path = format!("/v2/attention/{id}/release");
+    post(client, &path, b"{}", Duration::from_secs(10)).await
 }
 
 /// Waits for the turn up to `timeout`. Returns the last answer, or `None` when the
 /// daemon has no attention routes. `waits` sees each answer that says to wait on.
-pub(crate) async fn take(
+async fn take(
     client: &VaporClient,
-    token: &str,
     mut ask: Ask,
     timeout: Duration,
     mut waits: impl FnMut(&Answer),
@@ -223,7 +199,7 @@ pub(crate) async fn take(
     loop {
         let left = timeout.saturating_sub(started.elapsed()).as_secs();
         ask.wait_secs = Some(left.min(MAX_WAIT_SECS));
-        let Some(answer) = ask_once(client, token, &ask).await? else {
+        let Some(answer) = ask_once(client, &ask).await? else {
             return Ok(None);
         };
         if answer.state != Standing::Waiting {
@@ -336,15 +312,13 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Command::Release { id, json } => {
-            let token = crate::shared::token(&client).await?;
-            let answer = release(&client, &token, &id).await?.ok_or(NO_ROUTE)?;
+            let answer = release(&client, &id).await?.ok_or(NO_ROUTE)?;
             print(&answer, line(&answer), json)?;
             Ok(0)
         }
         Command::Take { ask, timeout, json } => {
-            let token = crate::shared::token(&client).await?;
             let mut told = false;
-            let answer = take(&client, &token, ask, timeout, |waiting| {
+            let answer = take(&client, ask, timeout, |waiting| {
                 if !json && !told {
                     eprintln!("Waiting for the person's attention: {}", line(waiting));
                     told = true;
@@ -359,7 +333,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                 }
                 Standing::Waiting => {
                     // Leave the line rather than hold a place nobody watches.
-                    let ended = release(&client, &token, &answer.id)
+                    let ended = release(&client, &answer.id)
                         .await
                         .ok()
                         .flatten()
