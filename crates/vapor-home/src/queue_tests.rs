@@ -925,19 +925,14 @@ fn a_long_request_stands_beside_its_answers() {
     let small = |rows| Cx { rows, ..cx(width) };
     let lines = queue.preview(&key(need), &home, &small(rows));
     assert!(lines.iter().all(|line| line.key == key(need)));
-    let words = [need.from.as_str(), "Every", "set -eu", "host-1", "host-11"];
-    for words in words {
+    for words in ["Every", "set -eu", "host-1", "host-11"] {
         let line = lines.iter().find(|line| line.text().contains(words));
         assert!(line.unwrap().asks, "{words}");
     }
     let whole = drawn(lines);
+    assert!(!whole.contains(&need.from), "its heading has the title");
     let mut blocks = whole.split("\n\n");
-    assert!(
-        blocks
-            .next()
-            .unwrap()
-            .starts_with(" ! Rotate the signing keys |4m")
-    );
+    assert!(blocks.next().unwrap().contains("% left"));
     assert_eq!(blocks.next(), Some("   Every host needs the new key."));
     let hosts = (1..=11).map(|n| format!("!    ./deploy.sh host-{n}\n"));
     let request = format!("!\n!  set -eu\n{}!", hosts.collect::<String>());
@@ -1000,10 +995,16 @@ fn a_title_that_the_queue_cuts_is_read_in_the_preview() {
         ..self::cx(width)
     };
     let name = key(&home.needs[0]);
+    let head = |now| {
+        let head = queue.preview_head(&name, &home, &at(now)).unwrap();
+        drawn(head.rows(width, false, false))
+    };
+    let title = " ! Rotate the signing keys on every host that uses the… |4m";
+    assert_eq!(head(NOW), title);
     let lines = queue.preview(&name, &home, &at(NOW));
-    let title = " ! Rotate the signing keys on every host that uses the old |4m
-   ones, tell the teams that sign with them, and remove
-   the old keys from the vault afterwards, together with…
+    let title = "   Rotate the signing keys on every host that uses the old
+   ones, tell the teams that sign with them, and remove the old
+   keys from the vault afterwards, together with every copy of…
 ";
     assert!(drawn(lines.clone()).starts_with(title));
     // Someone who answers has seen all of it, and a longer wait moves none of it.

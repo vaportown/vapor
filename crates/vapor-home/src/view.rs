@@ -639,7 +639,7 @@ pub trait Part {
     }
 
     /// The heading above the preview, such as the title of a session. It is always quiet,
-    /// because the highlight stays in the list.
+    /// because the highlight stays in the list, and it stays while the preview scrolls.
     fn preview_head(&self, _key: &str, _home: &Home, _cx: &Cx) -> Option<Head> {
         None
     }

@@ -586,29 +586,24 @@ fn held(need: &Need, cx: &Cx) -> Vec<Line> {
         .collect()
 }
 
-/// An item in the preview: everything that stands above its answers, what happened before it, and
-/// whether the answers fit under all of it.
+/// The cells for a title in the heading above a preview of this width, however long the wait
+/// gets.
+fn headroom(need: &Need, width: u16, now: Secs) -> usize {
+    usize::from(Head::room(width)).saturating_sub(wait(need, now).1 + 2)
+}
+
+/// An item in the preview: everything that stands between its heading and its answers, what
+/// happened before it, and whether the answers fit under all of it.
 fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
     let width = usize::from(cx.width);
-    // The queue cuts a long title, so here is the place to read it.
-    let names = tiles::start(
-        &need.from,
-        width.saturating_sub(wait(need, cx.now).1 + 2),
-        3,
-    );
     let mut lines = Vec::new();
-    for (n, name) in names.into_iter().enumerate() {
-        let name = Piece::new(Tone::Title, name);
-        let line = if n == 0 {
-            title(need, vec![Token::of(name).gap(" ")], Token::none(), cx)
-        } else {
-            row(need, name)
-        };
-        lines.push(Line {
-            asks: true,
+    // The queue and the heading cut a long title, so here is the place to read it.
+    if need.from.width() > headroom(need, cx.width + INDENT, cx.now) {
+        let names = tiles::start(&need.from, width, 3).into_iter();
+        lines.extend(names.map(|name| Line {
             stick: Stick::Top,
-            ..line
-        });
+            ..row(need, Piece::new(Tone::Title, name))
+        }));
     }
     let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
@@ -616,7 +611,9 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
         lines.extend(tiles::facts(session, home, width));
         past = tiles::past(session, home.recent(&session.id));
     }
-    lines.push(Line::blank());
+    if !lines.is_empty() {
+        lines.push(Line::blank());
+    }
     let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
     let about = about.map(|text| row(need, Piece::new(Tone::Text, text)));
     let mut why: Vec<_> = about.collect();
@@ -1256,6 +1253,15 @@ impl Part for Queue {
         need.and_then(|need| need.session.clone())
             .into_iter()
             .collect()
+    }
+
+    fn preview_head(&self, name: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        let need = home.needs.iter().find(|need| has(need, name))?;
+        let least = need.from.width().min(headroom(need, cx.width, cx.now));
+        let title = Token::title(Tone::Title, &need.from, least);
+        let wait = Token::of(wait(need, cx.now).0);
+        let head = Head::about(sign(need), vec![title]);
+        Some(head.right(vec![who(need, home), wait]))
     }
 
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {

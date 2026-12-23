@@ -503,7 +503,11 @@ impl Screen {
             room: self.rooms[which as usize],
             tall: self.tall,
             tiles: tiles.is_some(),
-            beside: side.map(|side| (side.width, self.high().saturating_sub(2))),
+            beside: side.map(|side| {
+                // Its heading stands above it, and an empty row under it.
+                let head = if self.tall { 3 } else { 1 };
+                (side.width, self.high().saturating_sub(head + 1))
+            }),
             focused: self.focus == which,
             now: self.now,
             utc_offset: self.utc_offset,
@@ -1198,6 +1202,9 @@ impl Screen {
             .as_ref()
             .map_or(Which::Prompt, |item| item.0);
         let (lines, scroll) = (lines.unwrap_or_default(), &mut self.side.scroll);
+        // All headings begin in the first row. Without one, that row stays empty.
+        let top = u16::from(lines.first().is_none_or(|line| line.form != Form::Rule));
+        let rows = top..rows.saturating_sub(1);
         self.frame.beside(margins, rows, which, lines, scroll);
         if let Some(title) = hidden {
             let words = Piece::new(Tone::Dim, format!("Enter: show {title}"));
@@ -1276,7 +1283,18 @@ impl Screen {
             focused: false,
             ..cx
         };
-        self.parts[*which as usize].preview(key, &self.home, &cx)
+        let part = &self.parts[*which as usize];
+        let lines = part.preview(key, &self.home, &cx);
+        let head = part.preview_head(key, &self.home, &cx);
+        let Some(head) = head.filter(|_| !lines.is_empty()) else {
+            return lines;
+        };
+        let head = head.rows(width, self.tall, false).into_iter();
+        let head = head.map(|line| Line {
+            key: key.clone(),
+            ..line
+        });
+        head.chain(lines).collect()
     }
 
     // ---- What the daemon sends only when it is asked ----

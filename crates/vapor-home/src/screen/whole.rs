@@ -1138,6 +1138,38 @@ fn requests_stand_on_rows_that_nothing_else_needs() {
     }
 }
 
+// [screen.rows]
+#[test]
+fn the_heading_of_the_preview_stands_beside_that_of_the_prompt() {
+    // The row and the form of its words, and the first row under it.
+    let low = ((0, Form::Rule), 1);
+    let tall = ((1, Form::Title), 3);
+    for (cols, rows, (heading, under)) in [(104, 39, low), (156, 82, tall), (219, 60, tall)] {
+        let mut home = sample::busy();
+        home.needs[0].text = "./step\n".repeat(200);
+        let mut screen = on_a_day(home, cols, rows);
+        let seen = |screen: &mut Screen| {
+            let side = |row: &&Row| row.region == Region::Side;
+            let side: Vec<_> = screen.frame().rows.iter().filter(side).cloned().collect();
+            let title = |spot: &Spot| {
+                matches!(&spot.what, What::Words(text, Tone::Title)
+                    if text.as_str() == "Rotate the signing keys")
+            };
+            let head = side.iter().find(|row| row.spots.iter().any(title));
+            let first = side.iter().find(|row| row.form == Form::Row);
+            let first = first.map(|row| (row.y, row.spots.clone())).unwrap();
+            (head.map(|row| (row.y, row.form)), first)
+        };
+        let (head, first) = seen(&mut screen);
+        assert_eq!((head, first.0), (Some(heading), under), "{cols}x{rows}");
+        let col = screen.columns.side.unwrap().left;
+        screen.input(Input::Wheel { by: 40, col }, 1_000);
+        let (head, later) = seen(&mut screen);
+        assert_eq!((head, later.0), (Some(heading), under), "it stays");
+        assert_ne!(later.1, first.1, "what is under it scrolls");
+    }
+}
+
 // [queue.show-all] [queue.unsure]
 #[test]
 fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
