@@ -710,10 +710,12 @@ async fn advance(
         Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
         Ok(outcome) => (Progress::CaughtUp, outcome),
         Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
-        Err(QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
+        Err("price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
             (Progress::Capacity, SummaryObservation::Unavailable)
         }
-        Err("capacity") => (Progress::Capacity, SummaryObservation::WaitingForCapacity),
+        Err("login" | "capacity" | "meter") => {
+            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
+        }
         Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
         Err("source" | "predecessor") => return None,
         Err(_) => (Progress::Done, SummaryObservation::Unavailable),
