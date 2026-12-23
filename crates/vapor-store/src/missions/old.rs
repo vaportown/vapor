@@ -97,6 +97,11 @@ impl VaporStore {
         now: Secs,
     ) -> Result<Vec<String>, String> {
         self.write_missions(|conn| {
+            // A database that never had Forum has no old Missions either.
+            let forum = "SELECT 1 FROM sqlite_schema WHERE name='plugin_forum__questions'";
+            if conn.query(forum, &[])?.is_empty() {
+                return Ok(Vec::new());
+            }
             let (mut waiting, mut unread) = (Vec::new(), Vec::new());
             for row in conn.query(
                 "SELECT id,data FROM mission_records o
