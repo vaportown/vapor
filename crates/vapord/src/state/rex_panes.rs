@@ -14,6 +14,9 @@ use tokio::sync::Notify;
 use vapor_proto::rex_grid::{Cell, Grid, MAX_BYTES, Movement, PATH};
 use vapor_providers::rex_recovery::PreviousLabel;
 
+/// The facet with the last labels that Vapor gave a session's pane, newest first.
+pub(crate) const LABEL: &str = "vapor.label";
+
 #[derive(Default)]
 pub(super) struct Presentation {
     link: crate::rex_link::Link,
@@ -216,6 +219,91 @@ impl DaemonState {
         if let Err(error) = self.persist_tasks().await {
             eprintln!("vapord: could not save session {id}: {error}");
         }
+    }
+
+    /// The labels that Vapor gave each pane, and those that it would give now.
+    pub(crate) fn pane_labels(&self) -> HashMap<String, Vec<String>> {
+        let mut given: HashMap<String, Vec<String>> = HashMap::new();
+        self.with_tasks(|tasks| {
+            for task in tasks.records() {
+                if let Some(block) = &task.rex_block {
+                    let labels = given.entry(block.clone()).or_default();
+                    labels.push(crate::rex_link::label(&session_label(task)));
+                    let known = task.facets.get(LABEL).and_then(|known| known.as_array());
+                    let known = known.into_iter().flatten().filter_map(|one| one.as_str());
+                    labels.extend(known.map(str::to_owned));
+                }
+            }
+        });
+        given
+    }
+
+    /// Rex reported its panes. Marks the sessions whose pane the person closed, and those
+    /// whose pane is back.
+    pub(crate) fn note_panes(
+        &self,
+        before: Option<&crate::rex_link::Layout>,
+        now: &crate::rex_link::Layout,
+    ) {
+        use crate::home::actions::{ENDED, Ended};
+        let gone = |block: &str| {
+            let before = before?;
+            let group = &before.pane(block)?.group;
+            let others = before.panes.iter().filter(|pane| pane.group == *group);
+            let whole = others.count() > 1 && now.groups.iter().all(|g| g.id != *group);
+            Some(if whole {
+                Ended::GroupClosed
+            } else {
+                Ended::Closed
+            })
+        };
+        let mut changed = Vec::new();
+        if let Ok(mut tasks) = self.inner.tasks.write() {
+            for task in tasks.records() {
+                let Some(block) = task.rex_block.as_deref() else {
+                    continue;
+                };
+                if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+                    continue;
+                }
+                let noted = task.facets.contains_key(ENDED);
+                let ended = match (now.pane(block), noted) {
+                    // The person took the close back.
+                    (Some(_), true) => None,
+                    (None, false) => match gone(block) {
+                        Some(ended) => Some(ended),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                let mut task = task.clone();
+                match ended {
+                    Some(ended) => {
+                        let facets = &mut task.facets;
+                        facets.insert(ENDED.into(), serde_json::json!(ended));
+                    }
+                    None => {
+                        task.facets.remove(ENDED);
+                    }
+                }
+                changed.push(task);
+            }
+            for task in &changed {
+                tasks.upsert(task.clone());
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        for task in changed {
+            self.publish_if_present(task);
+        }
+        let state = self.clone();
+        crate::spawn_background(async move {
+            if let Err(error) = state.persist_tasks().await {
+                eprintln!("vapord: could not save which sessions were closed: {error}");
+            }
+        });
     }
 
     pub(super) fn previous_label(
