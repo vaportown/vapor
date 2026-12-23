@@ -504,7 +504,7 @@ fn local_is_the_default_when_it_is_the_only_model() {
     let default = choices(&place.1).default;
     assert_eq!(default.target, Target::Model(Family::Local));
     assert_eq!(default.effort, None);
-    launch(&place.1, Family::Local).unwrap();
+    launch(&place.1, Family::Local, None).unwrap();
 }
 
 // [prompt.default]
