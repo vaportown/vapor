@@ -489,7 +489,7 @@ impl Desk {
             let home = self.state.effective_home_dir();
             let id = session.clone().unwrap_or_else(|| session_id(key));
             if let Err(error) = mission_receipts::prepare(&home, &id) {
-                return news(key, Pane::Later(mission_receipts::start_error(&error)));
+                return news(key, Pane::Stuck(mission_receipts::start_error(&error)));
             }
         }
         let asked = |key: &str, asked: Result<String, No>| match asked {
@@ -520,7 +520,7 @@ impl Desk {
                             let at = Path::new(&mission.folder);
                             match git::copy(&state, at, &mission.id, &worker.name) {
                                 Ok(copy) => Some(copy),
-                                Err(why) => return news(key, Pane::Later(why)),
+                                Err(why) => return news(key, Pane::Stuck(why)),
                             }
                         }
                     };

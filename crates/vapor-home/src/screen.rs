@@ -416,8 +416,20 @@ impl Screen {
         };
     }
 
-    /// Lays out what is on screen. Taps and Enter are judged by the newest frame.
+    /// A host that shows the frame immediately.
     pub fn frame(&mut self) -> &Frame {
+        self.prepare();
+        self.shown(self.ms);
+        &self.frame
+    }
+
+    /// The terminal has taken the complete frame.
+    pub(crate) fn shown(&mut self, ms: u64) {
+        self.targets.shown(ms);
+    }
+
+    /// Lays out the next frame. More keys may come before the terminal sees it.
+    pub(crate) fn prepare(&mut self) -> &Frame {
         if !std::mem::take(&mut self.stale) {
             return &self.frame;
         }
@@ -501,16 +513,15 @@ impl Screen {
         self.frame.cols = self.cols;
         self.wall();
         self.beside();
-        self.tell_in_view();
-        self.targets.note(&self.frame, self.ms, self.by_daemon);
+        self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         self.want();
         &self.frame
     }
 
     /// Tells the parts which words that ask for an answer someone can have read.
-    fn tell_in_view(&mut self) {
-        for (which, key, nth) in self.targets.in_view(self.ms) {
+    fn tell_in_view(&mut self, arrived: u64) {
+        for (which, key, nth) in self.targets.in_view(arrived) {
             self.parts[which as usize].was_in_view(key, nth);
         }
     }
@@ -769,19 +780,25 @@ impl Screen {
     // ---- What the person does ----
 
     pub fn input(&mut self, input: Input, ms: u64) {
+        self.input_at(input, ms, ms);
+        self.shown(ms);
+    }
+
+    /// Only the guard uses the arrival time. Timers keep running while input waits.
+    pub(crate) fn input_at(&mut self, input: Input, ms: u64, arrived: u64) {
         self.ms = ms;
+        self.tell_in_view(arrived);
         // Keys that arrive together each act on what the one before them did.
-        self.frame();
-        self.tell_in_view();
+        self.prepare();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
         match input {
-            Input::Key(key) => self.key(key),
+            Input::Key(key) => self.key(key, arrived),
             Input::Paste(text) => self.paste(&text),
-            Input::Tap { col, row } => self.tap(col, row),
+            Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
                 self.still_until = ms + HOLD;
@@ -825,17 +842,17 @@ impl Screen {
         }
     }
 
-    fn key(&mut self, key: Key) {
+    fn key(&mut self, key: Key, arrived: u64) {
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
         let plain = key == Key::plain(key.code);
         let enter = plain && key.code == Code::Enter;
-        let again = self.pressed.is_some_and(|at| self.ms < at + HOLD);
-        self.pressed = enter.then_some(self.ms);
+        let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
+        self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
-        if enter && (again || hidden || !self.can_enter(free != [false; 2])) {
+        if enter && (again || hidden || !self.can_enter(free != [false; 2], arrived)) {
             return;
         }
         self.hush();
@@ -940,10 +957,10 @@ impl Screen {
 
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
-    fn can_enter(&self, scrolled: bool) -> bool {
+    fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
         let target = self.frame.target().map(|i| self.frame.rows[i].cut);
         self.focus == Which::Prompt
-            || target.is_some_and(|cut| !(scrolled && cut.hides())) && self.targets.steady(self.ms)
+            || target.is_some_and(|cut| !(scrolled && cut.hides())) && self.targets.steady(arrived)
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
@@ -973,24 +990,24 @@ impl Screen {
         self.done(self.focus, did);
     }
 
-    fn tap(&mut self, col: u16, row: u16) {
+    fn tap(&mut self, col: u16, row: u16, arrived: u64) {
         self.still_until = self.ms + HOLD;
         self.touched = true;
-        self.pressed = Some(self.ms);
+        self.pressed = Some(arrived);
         self.quitting = false;
         let Some(hit) = targets::hit(&self.frame, col, row) else {
             return;
         };
         let again = self
             .tapped
-            .replace((self.ms, hit.clone()))
+            .replace((arrived, hit.clone()))
             .is_some_and(|(at, last)| {
-                self.ms < at + HOLD
+                arrived < at + HOLD
                     && (last.which, last.row, last.tap) == (hit.which, hit.row, hit.tap.clone())
             });
         // Typing and the board never wait. Elsewhere a double tap is one tap, and a row that
         // has just moved under the finger is not what the person aimed at.
-        if hit.which != Which::Prompt && (again || !self.targets.settled(hit.row, self.ms)) {
+        if hit.which != Which::Prompt && (again || !self.targets.settled(hit.row, arrived)) {
             return;
         }
         let row = &self.frame.rows[hit.row];
@@ -1003,7 +1020,7 @@ impl Screen {
         });
         // Until all words of a request have been in the preview, a tap on an answer only brings
         // them there, as one on the row does.
-        let read = self.targets.has_read(hit.row, self.ms);
+        let read = self.targets.has_read(hit.row, arrived);
         let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };

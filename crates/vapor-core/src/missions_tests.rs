@@ -910,6 +910,64 @@ fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
 }
 
 #[test]
+fn workers_that_git_holds_up_try_again_each_minute_and_look_at_the_folder_first() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.act(Author::Chat, start("Test it.")).unwrap();
+    let both = [open(W1, "w1", None), open("m-1-w2", "w2", None)];
+    let stuck = |bed: &mut Bed| {
+        for key in [W1, "m-1-w2"] {
+            bed.opened(key, Pane::Stuck("git worktree: fatal: it failed".into()));
+        }
+    };
+    assert_eq!(bed.todo(), both);
+    stuck(&mut bed);
+    bed.wait(30);
+    assert_eq!(bed.turn().why, "Something went wrong.");
+    bed.answer(bed.now + DAY, false, Vec::new());
+    for _ in 0..20 {
+        // They don't lack usage, so the mission doesn't say that.
+        let idle = SessionState::Done;
+        assert_eq!(bed.shown(false, idle), MissionState::Resting);
+        assert!(bed.todo().is_empty());
+        bed.wait(60);
+        assert_eq!(bed.todo(), both);
+        stuck(&mut bed);
+    }
+    let problems = bed.count(EntryKind::Problem);
+    assert_eq!((problems, &bed.manager.turn), (2, &None));
+    assert_eq!(bed.worker("w1").failed, 0);
+
+    // Git works again, and there is no commit that a copy could start from.
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.wait(60);
+    assert_eq!(bed.todo(), both[..1]);
+
+    // A daemon that stopped since then may have opened a pane for the other one.
+    let stop = Act::Stop {
+        session: "w2".into(),
+    };
+    bed.act(Author::Chat, stop).unwrap();
+    assert!(bed.todo().contains(&settle("m-1-w2", None)));
+    bed.does("m-1-w2", Doing::Working);
+    bed.opened("m-1-w2", Pane::Started("m-1-w2".into()));
+    assert!(bed.todo().contains(&close("m-1-w2")));
+}
+
+#[test]
+fn a_chat_that_this_computer_holds_up_opens_a_minute_later() {
+    let mut bed = Bed::checked();
+    bed.does(CHAT, crashed());
+    bed.look();
+    let again = [open_chat("m-1-chat-2", Some(CHAT))];
+    assert_eq!(bed.todo(), again);
+    bed.opened("m-1-chat-2", Pane::Stuck("The disk is full".into()));
+    assert!(bed.todo().is_empty());
+    bed.wait(60);
+    assert_eq!(bed.todo(), again);
+}
+
+#[test]
 fn a_late_worker_that_runs_after_all_is_left_alone() {
     let mut bed = Bed::checked();
     bed.act(Author::Chat, start("Fix it.")).unwrap();
