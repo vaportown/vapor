@@ -483,7 +483,7 @@ impl Second {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(60_000))]
 
     /// Both models show the same after every control, however the bytes arrive. Only a row
     /// that is marked can differ, and none is marked before something happens that terminals
