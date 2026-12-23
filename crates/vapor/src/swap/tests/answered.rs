@@ -134,3 +134,32 @@ fn a_newer_report_counts_from_the_first_moment() {
     assert!(!pty.end_answered_question(Instant::now()));
     assert!(pty.answered.get().is_none());
 }
+
+/// The settings are read on a thread of their own. While that one is slow, or when the client
+/// writes something first, nobody has said that Vapor may not press a key.
+#[test]
+fn settings_that_come_late_refuse_nothing() {
+    let (mut pty, _tx) = client(ProviderKind::Codex);
+    let (reader, unanswered) = settings::Reader::unanswered();
+    pty.settings = Some(reader);
+    pty.draw(samples::CODEX_FOLDER_QUESTION.as_bytes());
+    let view = ScreenView::read(&pty);
+    let folder = vec![samples::FOLDER.into()];
+    let mut answerer = FolderAnswerer::new(true, folder, Instant::now(), Pace::default());
+
+    let mut output = None;
+    assert_eq!(pty.allows(&mut output, |_| true), None);
+    assert!(output.is_none());
+    assert!(!pty.check_launch_settings(&view, &mut answerer, &mut output));
+    pty.wake_tx.send(PtyEvent::Output(b"x".to_vec())).unwrap();
+    assert_eq!(pty.allows(&mut output, |_| true), None);
+    assert!(output.is_some());
+    assert!(!pty.check_launch_settings(&view, &mut answerer, &mut output));
+    assert_eq!(answerer.left_to_person(), None);
+
+    // Nobody reads them any more, so the person decides.
+    drop(unanswered);
+    assert_eq!(pty.allows(&mut None, |_| true), Some(false));
+    assert!(pty.check_launch_settings(&view, &mut answerer, &mut None));
+    assert!(answerer.left_to_person().is_some());
+}

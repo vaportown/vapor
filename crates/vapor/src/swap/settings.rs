@@ -59,6 +59,16 @@ struct Request {
     wake: Option<mpsc::Sender<PtyEvent>>,
 }
 
+/// Why the settings aren't known right before a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unread {
+    /// The client wrote something first, or this computer is busy. Nobody said no, so the
+    /// next pass asks again.
+    Later,
+    /// Nobody reads them any more.
+    Gone,
+}
+
 impl Reader {
     pub(crate) fn start(
         config: &RunnerConfig,
@@ -262,10 +272,11 @@ impl Watch {
         pending: &mut Option<PtyEvent>,
     ) -> Option<ApprovalMode> {
         self.pending = None;
-        let fresh = pty.read_settings(pending);
-        pending
-            .is_none()
-            .then(|| fresh.map_or(ApprovalMode::Off, |s| s.approvals.mode))
+        match pty.read_settings(pending) {
+            Ok(fresh) => Some(fresh.approvals.mode),
+            Err(Unread::Later) => None,
+            Err(Unread::Gone) => Some(ApprovalMode::Off),
+        }
     }
 
     pub(super) fn poll(&mut self, reader: &Reader, now: Instant) -> Option<SessionSettings> {
@@ -283,36 +294,47 @@ impl Watch {
 
 impl LivePty {
     /// While checking a proposed key, give any new output back to the main loop.
-    /// A late reply cannot approve another key or delay terminal output.
+    /// A late reply cannot approve another key or delay terminal output. `None` is no
+    /// answer yet, and whoever gives up for it gives up for good.
     pub(super) fn allows(
         &self,
         pending: &mut Option<PtyEvent>,
         permitted: impl FnOnce(&SessionSettings) -> bool,
-    ) -> bool {
-        self.settings.is_none() || self.read_settings(pending).as_ref().is_some_and(permitted)
+    ) -> Option<bool> {
+        if self.settings.is_none() {
+            return Some(true);
+        }
+        match self.read_settings(pending) {
+            Ok(settings) => Some(permitted(&settings)),
+            Err(Unread::Later) => None,
+            Err(Unread::Gone) => Some(false),
+        }
     }
 
-    pub(super) fn read_settings(&self, pending: &mut Option<PtyEvent>) -> Option<SessionSettings> {
-        let reader = self.settings.as_ref()?;
+    pub(super) fn read_settings(
+        &self,
+        pending: &mut Option<PtyEvent>,
+    ) -> Result<SessionSettings, Unread> {
+        let reader = self.settings.as_ref().ok_or(Unread::Gone)?;
         if pending.is_some() {
-            return None;
+            return Err(Unread::Later);
         }
         let mut answer = reader.read(Some(self.wake_tx.clone()));
         let deadline = Instant::now() + POLL_INTERVAL;
         loop {
             match answer.try_recv() {
-                Ok((settings, _)) => return Some(settings),
-                Err(oneshot::error::TryRecvError::Closed) => return None,
+                Ok((settings, _)) => return Ok(settings),
+                Err(oneshot::error::TryRecvError::Closed) => return Err(Unread::Gone),
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
-            let wait = deadline.checked_duration_since(Instant::now())?;
-            match self.rx.recv_timeout(wait) {
+            let left = deadline.checked_duration_since(Instant::now());
+            match self.rx.recv_timeout(left.ok_or(Unread::Later)?) {
                 Ok(PtyEvent::Wake) => {}
                 Ok(event) => {
                     *pending = Some(event);
-                    return None;
+                    return Err(Unread::Later);
                 }
-                Err(_) => return None,
+                Err(_) => return Err(Unread::Later),
             }
         }
     }
@@ -407,6 +429,20 @@ impl<T> Cached<T> {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+impl Reader {
+    /// One that nobody answers as long as the test keeps the other end.
+    pub(super) fn unanswered() -> (Self, impl Sized) {
+        let (requests, taken) = mpsc::channel();
+        let reader = Self {
+            requests,
+            permissions: Permissions::default(),
+            limit: ApprovalMode::Auto,
+        };
+        (reader, taken)
     }
 }
 
