@@ -26,8 +26,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<(), String> {
         // Sample before asking for a lease. An arrival between a failed
         // request and the wait notice must be new to the next check.
-        // Reuse the same list for Mission and Claude routing.
-        let needs_list = self.config.mission_class.is_some()
+        // Even a pinned client can have logins with different models.
+        let needs_list = self.config.started.is_some()
+            || self.config.mission_class.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
         if needs_list || !initial {

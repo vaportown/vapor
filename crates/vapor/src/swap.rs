@@ -7126,6 +7126,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         mut req: AcquireLeaseRequest,
         replacement: Option<&mut availability::Snapshot>,
     ) -> Result<Option<vapor_proto::Lease>, String> {
+        // The pool keeps the requested tier across clients. A switch can also
+        // bring us back to the client that will run the picked model.
+        let picked = self
+            .config
+            .started
+            .as_ref()
+            .filter(|_| self.config.mission_class.is_none());
+        if let Some((_, started)) = picked {
+            use vapor_proto::home::Family;
+            req.tier = match started.family {
+                Family::Fable | Family::Astra | Family::Carbon => ModelTier::Frontier,
+                Family::Opus | Family::Sol | Family::Neon => ModelTier::Standard,
+                Family::Sonnet | Family::Terra | Family::Helium => ModelTier::Hydrogen,
+                // OpenCode runs outside the pool.
+                Family::Kimi | Family::DeepSeek | Family::Mistral | Family::Local => {
+                    return Ok(None);
+                }
+            };
+            req.allow_model_fallback = false;
+        }
         let initial = replacement.is_none();
         let mut launch = availability::Snapshot::default();
         let before = replacement.unwrap_or(&mut launch);
@@ -7136,6 +7156,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let Some(lease) = self.acquire_once(req.clone(), &before.accounts)? else {
                 return Ok(None);
             };
+            // An older daemon can return a smaller lease. Do not stage a
+            // handoff or start the picked model against the wrong count.
+            if picked.is_some() && lease.provider == self.config.provider && lease.tier != req.tier
+            {
+                self.transport.release_lease(lease.token)?;
+                return Ok(None);
+            }
             if lease.provider != ProviderKind::Claude {
                 return Ok(Some(lease));
             }
@@ -7283,13 +7310,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The session's model binds its own client: a login of it that doesn't offer the
         // model can't take the session. Another client's login still can, at a limit.
         if let Some((home, started)) = &self.config.started {
+            let lists = vapor_providers::model_cache::Lists::read(home);
             req.exclude_accounts.extend(
                 accounts
                     .iter()
                     .filter(|a| {
                         a.provider == self.config.provider
-                            && vapor_providers::model_cache::offer(home, &a.id, started.family)
-                                .is_none()
+                            && lists.offer(&a.id, started.family).is_none()
                     })
                     .map(|a| a.id.clone()),
             );
@@ -15457,40 +15484,44 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(runner.transport.snapshot().unwrap().leases.len(), 1);
     }
 
+    // A pool that returns the same login and tier regardless of the request.
+    struct StickyTransport {
+        account: AccountRecord,
+        tier: ModelTier,
+        requests: Mutex<Vec<AcquireLeaseRequest>>,
+        released: Mutex<Vec<LeaseToken>>,
+    }
+    impl PoolTransport for StickyTransport {
+        fn acquire_lease(
+            &self,
+            req: AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.requests.lock().unwrap().push(req.clone());
+            Ok(Some(vapor_proto::Lease {
+                token: LeaseToken(7),
+                session_id: req.session_id,
+                host_id: req.host_id,
+                account_id: self.account.id.clone(),
+                provider: self.account.provider,
+                tier: self.tier,
+                acquired_at_secs: 1,
+                expires_at_secs: 60,
+            }))
+        }
+        fn renew_lease(&self, _token: LeaseToken, _ttl_secs: u64) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+            self.released.lock().unwrap().push(token);
+            Ok(())
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            Ok(vec![self.account.clone()])
+        }
+    }
+
     #[test]
     fn claude_launch_guard_terminates_if_transport_ignores_exclusions() {
-        struct StickyTransport {
-            account: AccountRecord,
-            released: Mutex<Vec<LeaseToken>>,
-        }
-        impl PoolTransport for StickyTransport {
-            fn acquire_lease(
-                &self,
-                req: AcquireLeaseRequest,
-            ) -> Result<Option<vapor_proto::Lease>, String> {
-                Ok(Some(vapor_proto::Lease {
-                    token: LeaseToken(7),
-                    session_id: req.session_id,
-                    host_id: req.host_id,
-                    account_id: self.account.id.clone(),
-                    provider: ProviderKind::Claude,
-                    tier: req.tier,
-                    acquired_at_secs: 1,
-                    expires_at_secs: 60,
-                }))
-            }
-            fn renew_lease(&self, _token: LeaseToken, _ttl_secs: u64) -> Result<bool, String> {
-                Ok(true)
-            }
-            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
-                self.released.lock().unwrap().push(token);
-                Ok(())
-            }
-            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
-                Ok(vec![self.account.clone()])
-            }
-        }
-
         let mut account =
             codex_account("claude:stuck", "stuck", Path::new("/fixture/claude"), false);
         account.provider = ProviderKind::Claude;
@@ -15508,6 +15539,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         };
         let transport = StickyTransport {
             account,
+            tier: config.tier,
+            requests: Mutex::default(),
             released: Mutex::new(Vec::new()),
         };
         let runner =
@@ -15738,6 +15771,131 @@ exit 1
             matches!(events.as_slice(), [PoolEvent::SessionStarted { .. }]),
             "{events:?}"
         );
+    }
+
+    fn picked_codex(home: &Path, family: vapor_proto::home::Family) -> RunnerConfig {
+        let mut config = RunnerConfig::new(ProviderKind::Codex, home.to_string_lossy());
+        config.pin_initial_provider = true;
+        config.primer = false;
+        config.started = Some((
+            home.to_owned(),
+            vapor_proto::dispatch::Started {
+                family,
+                effort: None,
+            },
+        ));
+        config
+    }
+
+    #[test]
+    fn a_pinned_codex_launch_skips_the_first_login_when_only_the_second_offers_terra() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        let cache = home.path().join(".cache/vapor");
+        fs::create_dir_all(&cache).unwrap();
+        let store = LocalPoolStore::in_memory();
+        let mut lists = serde_json::json!({});
+        for (id, family, release) in [
+            ("codex:a", Family::Sol, "gpt-6.2-sol"),
+            ("codex:b", Family::Terra, "gpt-6.1-terra"),
+        ] {
+            store
+                .upsert_account(codex_account(id, id, home.path(), false))
+                .unwrap();
+            lists[id] = serde_json::json!({
+                "folder": "", "program": "", "asked": 1, "read": 1,
+                "offers": [{"login": id, "family": family, "release": release, "efforts": []}]
+            });
+        }
+        fs::write(cache.join("models.json"), lists.to_string()).unwrap();
+        let client = home.path().join("client");
+        write_script(&client, "#!/bin/sh\nexit 0\n");
+        let config = picked_codex(home.path(), Family::Terra);
+        let runner =
+            PtySessionRunner::new(config, store).with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            });
+        let (lease, mut active) = runner.lease_and_spawn().unwrap();
+        active.child.wait().unwrap();
+        runner.transport.release_lease(lease.token).unwrap();
+        assert_eq!(lease.account_id.0, "codex:b");
+        assert_eq!(active.launch.model.as_deref(), Some("gpt-6.1-terra"));
+        assert!(runner.transport.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn the_picked_model_gets_its_own_tier_even_after_a_switch() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        for (family, tier) in [
+            (Family::Astra, ModelTier::Frontier),
+            (Family::Sol, ModelTier::Standard),
+            (Family::Terra, ModelTier::Hydrogen),
+        ] {
+            let store = LocalPoolStore::in_memory();
+            let codex = codex_account("codex:a", "A", home.path(), false);
+            let claude = claude_account("claude:b", home.path(), AccountReadiness::Ready);
+            store.upsert_account(codex.clone()).unwrap();
+            store.upsert_account(claude.clone()).unwrap();
+            let config = picked_codex(home.path(), family);
+            let mut req = AcquireLeaseRequest {
+                session_id: config.session_id.clone(),
+                host_id: config.host_id.clone(),
+                provider: config.provider,
+                tier: config.tier,
+                exclude_accounts: vec![],
+                allow_model_fallback: true,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            };
+            let runner =
+                PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(true));
+            let first = runner.acquire(req.clone(), None).unwrap().unwrap();
+            assert_eq!(first.tier, tier);
+            let login = runner.find_account(&codex.id).unwrap();
+            assert_eq!(
+                login.active_frontier_sessions,
+                u32::from(tier == ModelTier::Frontier)
+            );
+            runner.transport.release_lease(first.token).unwrap();
+
+            req.allow_cross_provider = true;
+            req.exclude_accounts.push(codex.id.clone());
+            let mut before = availability::Snapshot::default();
+            let away = runner
+                .acquire(req.clone(), Some(&mut before))
+                .unwrap()
+                .unwrap();
+            assert_eq!(away.account_id, claude.id);
+            runner.transport.release_lease(away.token).unwrap();
+            req.provider = ProviderKind::Claude;
+            req.exclude_accounts = vec![claude.id];
+            let back = runner.acquire(req, Some(&mut before)).unwrap().unwrap();
+            assert_eq!(back.account_id, codex.id);
+            assert_eq!(back.tier, tier);
+            runner.transport.release_lease(back.token).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_smaller_lease_is_returned_before_astra_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let config = picked_codex(home.path(), vapor_proto::home::Family::Astra);
+        let transport = StickyTransport {
+            account: codex_account("codex:a", "A", home.path(), false),
+            tier: ModelTier::Standard,
+            requests: Mutex::default(),
+            released: Mutex::default(),
+        };
+        let runner = PtySessionRunner::new(config, transport)
+            .with_spawn_customizer(|_, _| panic!("Astra cannot use a Standard lease"));
+        assert!(runner.lease_and_spawn().is_err());
+        let requests = runner.transport.requests.lock().unwrap();
+        assert_eq!(requests[0].tier, ModelTier::Frontier);
+        assert!(!requests[0].allow_model_fallback);
+        assert_eq!(*runner.transport.released.lock().unwrap(), [LeaseToken(7)]);
     }
 
     #[test]
