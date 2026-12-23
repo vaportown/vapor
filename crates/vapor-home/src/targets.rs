@@ -521,7 +521,7 @@ mod tests {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 0);
         screen.daemon(all(home.clone()), 0);
-        let (col, row) = button(screen.frame(), "1 mission active");
+        let (col, row) = button(screen.frame(), "1 active");
         screen.input(Input::Tap { col, row }, 500);
         // Show the actions, then move from Open to Pause.
         screen.input(Input::Key(Key::plain(Code::Right)), 600);

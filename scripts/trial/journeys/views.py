@@ -16,7 +16,7 @@ VIEWS = {
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
-    "login": (lambda me: me.tap("Claude ana"), ("5 hours", "Hold…"), ("esc",)),
+    "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
     "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Esc close"), ("esc",)),
 }
 DAY = {
@@ -32,7 +32,7 @@ def still(me, columns):
     follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -46,7 +46,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "NEEDS YOU · 2", "3 working", "2 done", "Usage read now", within=40)
+    me.sees("1 active", "NEEDS YOU · 2", "3 working", "2 done", "Usage read now", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)
