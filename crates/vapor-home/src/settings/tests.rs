@@ -52,6 +52,7 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: 0,
         utc_offset: 0,
+        pictures: false,
     }
 }
 
@@ -302,23 +303,27 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
         foot(item(&list, what).foot(short, &cx(width)), width)
     };
     let of = |setting, short, width| said(What::Switch(setting), short, width);
-    // Whatever the list shows, both together have every word about a switch.
+    // Whatever the list shows, both together have every word about a switch. Where the list has
+    // them all, the row has the name.
     for setting in ALL {
         let item = item(&list, What::Switch(setting));
-        for width in [50, 75, 100] {
-            let row = of(setting, false, width);
-            assert!(row.starts_with(&item.more), "{row} at {width}");
-            let does = if width == 50 {
-                "↵ off"
-            } else {
-                "Enter turn off"
-            };
-            assert!(row.ends_with(does), "{row} at {width}");
-            // It stays one row, with space between the two.
-            assert_eq!(row.len(), row.trim().len());
-            let apart = item.more.is_empty() || row.contains(&format!("{}  ", item.more));
-            assert!(apart, "{row}");
+        let says = match item.more.as_str() {
+            "" => setting.label(),
+            more => more,
+        };
+        for (width, does) in [
+            (50, "↵ off"),
+            (75, "Enter turn off"),
+            (100, "Enter turn off"),
+        ] {
+            assert_eq!(of(setting, false, width), format!("{says}  {does}"));
         }
+        // A phone has no room for the words. Its list has those that nobody may miss, like every
+        // other.
+        assert_eq!(
+            of(setting, false, 37),
+            format!("{}  ↵ off", setting.label())
+        );
     }
     let turns = Setting::ContinueTurns;
     let stop = "Not when you stop it yourself.";
@@ -326,16 +331,13 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
     // The shortest list doesn't have the first sentence.
     let after = "After errors, limits, or missed work.";
     assert_eq!(of(turns, true, 50), format!("{after}  ↵ off"));
-    // A phone has no room for the words. Its list has those that nobody may miss, like every
-    // other.
-    assert_eq!(of(turns, false, 37), "↵ off");
     let approve = Setting::ApprovePermissions;
     for width in [37, 50, 75] {
         let shown = lines(&list, width, What::Switch(approve));
         let shown = shown.iter().map(Line::text).collect::<Vec<_>>().join(" ");
         let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(shown.ends_with(approve.says()), "{shown}");
-        assert!(["↵ off", "Enter turn off"].contains(&of(approve, true, width).as_str()));
+        assert!(of(approve, true, width).starts_with(approve.label()));
     }
     let off = all(&with(|settings| set(settings, approve, false, None)));
     for short in [true, false] {
@@ -350,10 +352,32 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
     );
     let chosen = "The models think as long as they can.";
     assert_eq!(said(best, false, 75), chosen);
-    // Enter does nothing there. Without any words, the prompt's would stand in the row.
-    let phone = item(&list, best).foot(false, &cx(37));
-    assert_eq!(foot(phone.clone(), 37), "");
-    assert_ne!(phone, Foot::default());
+    // Enter does nothing there.
+    assert_eq!(said(best, false, 37), "Best");
+}
+
+#[test]
+fn the_last_row_never_leaves_an_end_to_the_screen() {
+    // The screen fills an empty end from the item, and a dim one has its mark first.
+    let fixed = with(|settings| {
+        for setting in ALL {
+            set(settings, setting, false, Some(FIXED));
+        }
+    });
+    let idle = with(|settings| set(settings, Setting::SwitchLogins, false, None));
+    for settings in [sample::quiet().settings, idle, fixed] {
+        for item in all(&settings).items {
+            for (width, short) in (27..=100).flat_map(|width| [(width, true), (width, false)]) {
+                let ends = item.foot(short, &cx(width));
+                assert!(!ends.left.is_empty() && !ends.right.is_empty());
+                let row = foot(ends, width);
+                assert!(row.starts_with(char::is_alphabetic), "{row} at {width}");
+                if item.fixed {
+                    assert_eq!(row, super::FIXED);
+                }
+            }
+        }
+    }
 }
 
 #[test]

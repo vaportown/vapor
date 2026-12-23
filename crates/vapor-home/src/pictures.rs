@@ -1,15 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars,
-//! clients' marks, and the glow around a working dot.
+//! Pictures through the Kitty graphics protocol: the round ends of a pill, usage bars, and the
+//! marks of Vapor and of the clients.
 //!
 //! A picture lies under the text and never says something that the text doesn't. It is drawn
 //! at the terminal's own cell size, sent once, and after that only moved.
 
 use crate::curve::Slice;
-use crate::motion;
 use crate::theme::Rgb;
+use crate::view::Mark;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use std::fmt::Write;
@@ -27,22 +27,17 @@ pub enum Picture {
     Bar {
         cells: u16,
         left: u8,
-        pace: Option<u8>,
         fill: Rgb,
         rest: Rgb,
     },
     Mark {
-        client: Client,
+        mark: Mark,
         color: Rgb,
     },
     /// One row of a curve.
     Curve {
         slice: Slice,
         ink: Rgb,
-    },
-    /// Breathes behind the dot of something that works.
-    Glow {
-        color: Rgb,
     },
 }
 
@@ -63,8 +58,11 @@ impl Picture {
             Self::Cap { .. } => 1,
             Self::Bar { cells, .. } => *cells,
             Self::Curve { slice, .. } => slice.cells,
-            Self::Mark { .. } => crate::view::MARK as u16,
-            Self::Glow { .. } => 3,
+            // Vapor's own mark is wider than its cell, and reaches into the spaces beside it.
+            Self::Mark {
+                mark: Mark::Vapor, ..
+            } => 3,
+            Self::Mark { mark, .. } => mark.cells(),
         }
     }
 
@@ -88,11 +86,7 @@ impl Picture {
                 })
             }
             Self::Bar {
-                left,
-                pace,
-                fill,
-                rest,
-                ..
+                left, fill, rest, ..
             } => {
                 let thick = (height * 0.2).round().max(2.0);
                 let round = thick / 2.0;
@@ -104,29 +98,14 @@ impl Picture {
                     1..=99 => share(left).min(width - 2.0).max(thick),
                     100.. => width,
                 };
-                let wide = (height * 0.08).round().max(2.0);
-                let tall = (height * 0.5).round();
-                let tick = pace.map(|pace| {
-                    let at = (share(pace) - wide / 2.0).round();
-                    at.min(width - wide).max(0.0)
-                });
                 Image::paint(size, |x, y| {
-                    let mark = |grow: f32| {
-                        tick.map_or(0.0, |at| {
-                            cover((at - grow - x).max(x - at - wide - grow))
-                                * cover((y - middle).abs() - tall / 2.0)
-                        })
-                    };
-                    // The mark stands free of the bar, so it can be seen on either half.
-                    let apart = 1.0 - mark(wide);
                     vec![
-                        (rest, pill((x, y), width, middle, round) * apart),
-                        (fill, pill((x, y), end, middle, round) * apart),
-                        (fill, mark(0.0)),
+                        (rest, pill((x, y), width, middle, round)),
+                        (fill, pill((x, y), end, middle, round)),
                     ]
                 })
             }
-            Self::Mark { client, color } => match mask(client) {
+            Self::Mark { mark, color } => match mask(mark) {
                 Some(mask) => {
                     // About as high as a capital letter with its line.
                     let side = (height * 0.72).min(width * 0.86);
@@ -139,31 +118,23 @@ impl Picture {
                 }
                 None => Image::empty(size),
             },
-            // Halfway through a breath, for a drawing that doesn't move.
-            Self::Glow { color } => {
-                let mut frames = motion::glow(color, cell).frames;
-                frames.swap_remove(frames.len() / 2)
-            }
         }
     }
 
     /// Writes the commands that give the terminal this picture under a number.
     fn send(&self, id: u32, cell: (u16, u16), out: &mut String) {
-        if let Self::Glow { color } = self {
-            motion::play(out, id, motion::Times::Forever, &motion::glow(*color, cell));
-        } else {
-            transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
-        }
+        transmit(out, "a=t", &format!("i={id}"), &self.draw(cell));
     }
 }
 
-/// A client's mark. Only how solid each pixel is counts.
-fn mask(client: Client) -> Option<Image> {
-    let png: &[u8] = match client {
-        Client::Claude => include_bytes!("marks/claude.png"),
-        Client::Codex => include_bytes!("marks/codex.png"),
-        Client::Antigravity => include_bytes!("marks/antigravity.png"),
-        Client::OpenCode => return None,
+/// The pixels of a mark. Only how solid each one is counts.
+fn mask(mark: Mark) -> Option<Image> {
+    let png: &[u8] = match mark {
+        Mark::Vapor => include_bytes!("marks/vapor.png"),
+        Mark::Client(Client::Claude) => include_bytes!("marks/claude.png"),
+        Mark::Client(Client::Codex) => include_bytes!("marks/codex.png"),
+        Mark::Client(Client::Antigravity) => include_bytes!("marks/antigravity.png"),
+        Mark::Client(Client::OpenCode) => include_bytes!("marks/opencode.png"),
     };
     Image::read(png)
 }
@@ -436,11 +407,10 @@ pub(crate) mod tests {
     const INK: Rgb = Rgb([20; 3]);
     const REST: Rgb = Rgb([220; 3]);
 
-    fn bar(left: u8, pace: Option<u8>) -> Picture {
+    fn bar(left: u8) -> Picture {
         Picture::Bar {
             cells: 8,
             left,
-            pace,
             fill: INK,
             rest: REST,
         }
@@ -462,14 +432,11 @@ pub(crate) mod tests {
     #[test]
     fn a_bar_is_exact_to_the_pixel() {
         let line = |full: usize, rest: usize| format!("{}{}", "#".repeat(full), "-".repeat(rest));
-        assert_eq!(middle(bar(100, None)), line(40, 0));
-        assert_eq!(middle(bar(0, None)), line(0, 40));
-        assert_eq!(middle(bar(50, None)), line(20, 20));
-        assert_eq!(middle(bar(1, None)), line(4, 36), "a dot, not nothing");
-        assert_eq!(middle(bar(99, None)), line(38, 2), "nearly full isn't full");
-        // The mark has a gap on both sides.
-        let marked = format!("{}..##..{}", line(20, 7), line(0, 7));
-        assert_eq!(middle(bar(50, Some(75))), marked);
+        assert_eq!(middle(bar(100)), line(40, 0));
+        assert_eq!(middle(bar(0)), line(0, 40));
+        assert_eq!(middle(bar(50)), line(20, 20));
+        assert_eq!(middle(bar(1)), line(4, 36), "a dot, not nothing");
+        assert_eq!(middle(bar(99)), line(38, 2), "nearly full isn't full");
     }
 
     #[test]
@@ -490,23 +457,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_client_but_one_has_a_mark() {
-        for client in Client::ALL {
-            let mark = Picture::Mark { client, color: INK }.draw((10, 20));
-            let pixels = mark.bytes.as_chunks::<4>().0;
+    fn every_mark_can_be_seen_in_a_small_cell() {
+        let clients = Client::ALL.into_iter().map(Mark::Client);
+        for mark in clients.chain([Mark::Vapor]) {
+            let image = Picture::Mark { mark, color: INK }.draw((10, 20));
+            let pixels = image.bytes.as_chunks::<4>().0;
             let all = pixels.len();
             let solid = pixels.iter().filter(|p| p[3] > 200).count();
-            if client == Client::OpenCode {
-                assert_eq!(solid, 0);
-            } else {
-                assert!((20..all * 3 / 4).contains(&solid), "{client:?}: {solid}");
-            }
+            assert!((20..all * 3 / 4).contains(&solid), "{mark:?}: {solid}");
         }
     }
 
     #[test]
     fn an_image_comes_back_from_its_png() {
-        let image = bar(40, Some(60)).draw((9, 19));
+        let image = bar(40).draw((9, 19));
         assert_eq!(Image::read(&image.png()), Some(image));
     }
 
@@ -599,7 +563,7 @@ pub(crate) mod tests {
         let at = |y, left| Shown {
             x: 3,
             y,
-            picture: bar(left, None),
+            picture: bar(left),
         };
         let (_, sent, copies) = show(&[at(1, 50), at(2, 50), at(3, 9)]);
         assert_eq!((sent, copies), (2, 3));
@@ -648,7 +612,7 @@ pub(crate) mod tests {
             for frame in frames {
                 let wanted: Vec<Shown> = frame
                     .iter()
-                    .map(|&(x, y, left)| Shown { x, y, picture: bar(left, None) })
+                    .map(|&(x, y, left)| Shown { x, y, picture: bar(left) })
                     .collect();
                 let mut out = String::new();
                 album.changes(&wanted, (2, 4), &mut out);
@@ -664,11 +628,10 @@ pub(crate) mod tests {
         fn any_cell_size_and_share_can_be_drawn(
             cell in (1_u16..40, 1_u16..60),
             left in 0_u8..=255,
-            pace in proptest::option::of(0_u8..=255),
         ) {
-            let mark = Picture::Mark { client: Client::Codex, color: INK };
+            let mark = Picture::Mark { mark: Mark::Client(Client::Codex), color: INK };
             let cap = Picture::Cap { right: true, color: INK };
-            for picture in [bar(left, pace), cap, mark] {
+            for picture in [bar(left), cap, mark] {
                 let size = (u32::from(cell.0 * picture.cells()), u32::from(cell.1));
                 let image = picture.draw(cell);
                 prop_assert_eq!(image.size, size);

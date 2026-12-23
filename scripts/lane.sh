@@ -13,9 +13,7 @@ packages() { # part
     test-vapord) echo --package={vapord,vapor-store} "${plain[@]}" ;;
     test-providers) echo --package={vapor-providers,vapor-core} ;;
     test-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-providers,vapor-core} ;;
-    mac-programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} "${plain[@]}" ;;
-    mac-core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
-    mac-rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
+    mac-*) bash scripts/ci.sh packages "${1#mac-}" ;;
     *) echo --workspace ;;
   esac
 }
@@ -207,7 +205,7 @@ case "$part" in
     # The release builds use --locked, and the steps below would change the file without a word.
     step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
     step every-test every_test test-vapor test-vapord test-providers test-rest || failed=1
-    step every-test-mac every_test mac-core mac-programs mac-rest || failed=1
+    step every-test-mac bash scripts/ci.sh every_test core programs rest || failed=1
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1 ;;
   mac-core)
@@ -224,7 +222,10 @@ case "$part" in
       --skip missions::desk::tests::a_real_client_takes_a_turn ;;
   test-providers)
     build; tests
-    long ;;
+    long
+    # It has no ignored tests. It tries more random cases.
+    [[ "${GITHUB_REF:-}" != refs/heads/rex-first && "${MESSAGE:-}" != *"[long]"* ]] ||
+      step tests-long-core env TESTED="${which[*]}" bash scripts/long-tests.sh core || failed=1 ;;
   test-rest)
     build; tests
     step every-ignored-test every_ignored_test || failed=1
@@ -241,6 +242,8 @@ case "$part" in
     wait "$guard" || failed=1
     wait "$restart" || failed=1 ;;
   mac-rest)
+    # With it inside, the tests hear a recorded prompt.
+    step voice sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice" && export VAPOR_VOICE="$RUNNER_TEMP/vapor-voice" || failed=1
     build; tests
     speed || failed=1 ;;
   trial-*)

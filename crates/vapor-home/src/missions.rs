@@ -19,7 +19,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
     age, cut, wrap,
 };
-use vapor_core::usage_outlook::{clock, day, short, until, when};
+use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Secs, Session,
     SessionState,
@@ -35,8 +35,9 @@ const NEWEST: usize = 6;
 
 /// Cells of the bar, and in a narrow row.
 const BAR: [u16; 2] = [12, 6];
-/// Cells that a title leaves for what the mission does, in the first of two rows.
-const DOES: usize = 14;
+/// Cells that a title leaves for a gap and the shortest words for what the mission does, such as
+/// `Thu 12:47a`.
+const DOES: usize = 12;
 /// Cells for what a mission does, enough for `needs you`. The column never gets narrower, so
 /// nothing beside it moves when a mission begins to wait.
 const STATE: usize = 9;
@@ -177,15 +178,15 @@ fn sign(state: MissionState) -> Piece {
     Piece::new(tone, sign)
 }
 
-/// What a mission does, such as `2 workers`, `no usage until 3pm`, or `paused`. Absent while
-/// it waits for its next check.
+/// What a mission does, such as `2 workers`, `waits until 3pm`, or `paused`. Absent while it
+/// waits for its next check.
 pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) -> Option<String> {
     Some(match state {
         MissionState::NeedsYou => "needs you".into(),
         MissionState::WaitingForUsage { until: Some(at) } => {
-            format!("no usage {}", until(at, now, utc_offset))
+            format!("waits {}", until(at, now, utc_offset))
         }
-        MissionState::WaitingForUsage { until: None } => "no usage".into(),
+        MissionState::WaitingForUsage { until: None } => "waits for usage".into(),
         MissionState::Working => match workers {
             0 => "working".into(),
             1 => "1 worker".into(),
@@ -204,9 +205,9 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
         return None;
     }
     let at = mission.next_check?;
-    // The row has the minute, so this has it, too. `when` rounds to hours after `in 59m`.
+    // The row has the minute, so this has it, too. `when` rounds to hours from a day on.
     let words = match at.saturating_sub(cx.now) {
-        3_570.. => clock(at, cx.now, cx.utc_offset),
+        86_400.. => clock(at, cx.now, cx.utc_offset),
         _ => when(at, cx.now, cx.utc_offset),
     };
     Some(format!("check {words}"))
@@ -215,7 +216,7 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
 /// What it used in the last seven days. Vapor may not know.
 fn week(mission: &Mission) -> Option<u32> {
     let fuel = mission.fuel?;
-    (fuel.week > 0 || !fuel.week_at_least).then_some(fuel.week)
+    (fuel.week > 0 || !fuel.week_at_least()).then_some(fuel.week)
 }
 
 /// How much of its limit it used, in percent, once that is worth a word.
@@ -252,19 +253,15 @@ fn exact(n: u32) -> String {
 }
 
 /// `118 fuel in 7 days`, and `940 in all`.
-fn used(mission: &Mission, cx: &Cx) -> Option<(String, String)> {
+fn used(mission: &Mission) -> Option<(String, String)> {
     let (week, fuel) = (week(mission)?, mission.fuel?);
     let least = |more| if more { "at least " } else { "" };
     let week = format!(
         "{}{} fuel in 7 days",
-        least(fuel.week_at_least),
+        least(fuel.week_at_least()),
         exact(week)
     );
-    let since = fuel
-        .since
-        .map(|at| format!("since {}", day(at, cx.utc_offset)));
-    let since = since.unwrap_or_else(|| "in all".into());
-    let all = format!("{}{} {since}", least(fuel.all_at_least), exact(fuel.all));
+    let all = format!("{}{} in all", least(fuel.all_at_least()), exact(fuel.all));
     Some((week, all))
 }
 
@@ -301,7 +298,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         false => short(at, cx.now, cx.utc_offset),
     };
     let dim = |words: String| Token::new(Tone::Dim, words);
-    let token = match (mission.state, close(mission)) {
+    match (mission.state, close(mission)) {
         (MissionState::NeedsYou, _) => Token::new(Tone::NeedsYou, "needs you"),
         (MissionState::WaitingForUsage { until: Some(at) }, _) if at > cx.now => {
             let at = time(at);
@@ -320,8 +317,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         (MissionState::Resting, _) => mission
             .next_check
             .map_or_else(Token::none, |at| dim(time(at))),
-    };
-    token.cells(STATE).ends()
+    }
 }
 
 /// What the rows of a list have in common.
@@ -353,11 +349,8 @@ impl Scale {
 }
 
 const fn bar(left: u8, cells: u16) -> Piece {
-    Piece::Bar {
-        left,
-        cells,
-        pace: None,
-    }
+    let tone = Tone::Text;
+    Piece::Bar { left, cells, tone }
 }
 
 /// The tone of what a mission used. It warns before the limit.
@@ -397,23 +390,21 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
             fuel.unwrap_or_else(Token::none)
                 .gap(scale.most.map_or("  ", |_| " ")),
         ];
-        (left, vec![state(mission, cx)])
+        (left, vec![state(mission, cx).cells(STATE).ends()])
     };
     fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
 }
 
-/// The first of two rows for each of these: the title, and what the mission does. That has
-/// shorter words before a title is cut.
-fn titles(missions: &[&Mission], cx: &Cx) -> Vec<Line> {
-    let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
-    let least = usize::from(cx.width).saturating_sub(DOES);
-    let least = least.min(longest.unwrap_or(0));
-    let row = |mission: &&Mission| {
-        let title = Token::title(Tone::Title, one_line(&mission.title), least);
-        let left = vec![Token::of(sign(mission.state)), title];
-        (left, vec![state(mission, cx)])
-    };
-    fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
+/// The first of two rows: the title, and what the mission does. That has shorter words before
+/// the title is cut. Nothing stands in columns here, so the title gets all the other cells.
+fn titled(mission: &Mission, cx: &Cx) -> Line {
+    let title = one_line(&mission.title);
+    // The sign and the cell after it have theirs already.
+    let least = usize::from(cx.width).saturating_sub(2 + DOES);
+    let least = title.width().min(least);
+    let title = Token::title(Tone::Title, title, least).gap(" ");
+    let left = vec![Token::of(sign(mission.state)), title];
+    fit::line(left, vec![state(mission, cx)], cx.width)
 }
 
 /// The second row: where it works, what it used, and these words, as many as fit.
@@ -455,13 +446,8 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
     let often = often(mission, cx).into_iter().flatten();
     let facts = [folder].into_iter().chain(often);
     let mut lines = tiles::in_rows(facts.chain([models(mission)]), width);
-    let Some((week, all)) = used(mission, cx) else {
+    let Some((week, all)) = used(mission) else {
         return lines;
-    };
-    let share = mission.fuel.and_then(|fuel| fuel.share);
-    let week = match share {
-        Some(share) => format!("{week}, {share}% of all use"),
-        None => week,
     };
     lines.extend(tiles::in_rows([week, all], width));
     if let Some((used, limit)) = close(mission).zip(mission.limit) {
@@ -484,13 +470,6 @@ fn under(left: Vec<Piece>) -> Line {
 fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
     let words = move |row| under(vec![Piece::new(tone, row)]);
     rows.into_iter().map(words)
-}
-
-/// Its mark and its title, or as much of the title as fits in the first row.
-fn title(mission: &Mission, title: &str) -> Line {
-    let words = Piece::new(Tone::Title, title);
-    let left = vec![sign(mission.state), Piece::new(Tone::Text, " "), words];
-    Line::new(&*mission.id, left)
 }
 
 /// The person finds their own words in a log.
@@ -703,11 +682,11 @@ impl Missions {
     }
 
     /// With two rows, a title has nearly the whole width, and nobody needs to read it twice.
-    fn is_whole(&self, title: &str, home: &Home, cx: &Cx) -> bool {
-        let missions = in_order(home, false);
-        let title = Piece::new(Tone::Title, title);
-        let has = |row: &Line| row.left.contains(&title);
-        self.shown(&missions, cx).0 == 2 && titles(&missions, cx).iter().any(has)
+    fn is_whole(&self, mission: &Mission, home: &Home, cx: &Cx) -> bool {
+        let title = Piece::new(Tone::Title, one_line(&mission.title));
+        mission.state != MissionState::Archived
+            && self.shown(&in_order(home, false), cx).0 == 2
+            && titled(mission, cx).left.contains(&title)
     }
 
     /// All rows of a mission. `scale` is there when each one takes two.
@@ -865,7 +844,10 @@ impl Part for Missions {
         // All of them make the columns, so nothing moves when the list opens.
         let scale = Scale::of(&missions);
         let (mut rows, two) = match each {
-            2 => (titles(&missions, cx), Some(scale)),
+            2 => (
+                missions.iter().map(|m| titled(m, cx)).collect(),
+                Some(scale),
+            ),
             _ => (table(&missions, scale, cx), None),
         };
         let mut lines = Vec::new();
@@ -922,7 +904,7 @@ impl Part for Missions {
         };
         let mut left = Vec::new();
         let title = one_line(&mission.title);
-        if !self.is_whole(&title, home, cx) {
+        if !self.is_whole(mission, home, cx) {
             // Everything else gives way before a cell of it does.
             let least = title.width().min(usize::from(cx.width).saturating_sub(3));
             left.push(Token::title(Tone::Text, title, least));
@@ -935,7 +917,7 @@ impl Part for Missions {
                 .map(|words| Token::new(Tone::Dim, words).or(40, "")),
         );
         left.push(Token::new(Tone::Dim, models(mission)).or(10, ""));
-        left.extend(used(mission, cx).map(|(week, all)| {
+        left.extend(used(mission).map(|(week, all)| {
             let words = Token::new(Tone::Dim, format!("{week}, {all}"));
             words.or(20, week).or(30, "")
         }));
@@ -1036,24 +1018,33 @@ impl Part for Missions {
         self.open || self.more
     }
 
+    /// The title, and what the mission does, as in its row.
+    fn preview_head(&self, key: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        let mission = by_id(home, key)?;
+        let title = one_line(&mission.title);
+        let least = usize::from(Head::room(cx.width)).saturating_sub(DOES);
+        let title = Token::title(Tone::Title, &title, title.width().min(least));
+        let head = Head::about(sign(mission.state), vec![title]).tap(format!("open {key}"));
+        Some(head.right(vec![state(mission, cx)]))
+    }
+
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         let Some(mission) = by_id(home, key) else {
             return Vec::new();
         };
         let width = usize::from(cx.width).saturating_sub(2);
         let workers = open_workers(mission, home);
-        let doing = doing(mission.state, workers.len(), cx.now, cx.utc_offset);
-        let next = doing.or_else(|| check(mission, cx));
-        let taken = next.as_ref().map_or(0, |next| next.width() + 2);
-        // In the list a long title is cut, so here is the place to read it.
-        let mut name = tiles::start(&mission.title, width.saturating_sub(taken), 3).into_iter();
-        let mut lines = vec![title(mission, &name.next().unwrap_or_default())];
-        lines[0].right = next
-            .map(|next| Piece::new(Tone::Dim, next))
-            .into_iter()
-            .collect();
-        lines[0].tap = Some(Tap(format!("open {key}")));
-        lines.extend(words_in(Tone::Title, name.collect()));
+        let mut lines = Vec::new();
+        // The list and the heading cut a long title, so here is the place to read it.
+        let title = Piece::new(Tone::Title, one_line(&mission.title));
+        let head = self.preview_head(key, home, cx);
+        let head = head.map(|head| head.rows(cx.width, false, false));
+        if head.is_some_and(|rows| !rows[0].left.contains(&title)) {
+            lines.extend(words_in(
+                Tone::Title,
+                tiles::start(&mission.title, width, 3),
+            ));
+        }
         lines.extend(facts(mission, width, cx));
         lines.push(Line::blank());
         let brief = tiles::start(&brief(mission), width, usize::from(cx.rows / 3));

@@ -177,7 +177,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     // editor can be choices, even if the conversation contains a numbered list.
     let lines = match claude_screen::composer_with_status(lines) {
         Some((editor, status)) if editor.limit_notice.is_some() => status,
-        _ => lines,
+        _ => crate::rows::above_title_rule(lines),
     };
     let Some(last) = lines.iter().rposition(|l| !l.trim().is_empty()) else {
         return false;
@@ -206,7 +206,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     let hint = |row: &str| MENU_HINTS.iter().any(|h| crate::rows::contains_ci(row, h));
 
-    if antigravity_screen::pro_menu(&rows) {
+    if antigravity_screen::limit_menu(&rows) {
         return true;
     }
     let pointed_number = rows.iter().any(|row| marked(row).is_some_and(&numbered));
@@ -725,7 +725,7 @@ pub fn classify_antigravity_lines(lines: &[String]) -> AntigravityState {
 ///   ([`crate::read_folder_question`]).
 /// - `CommandApprovalPrompt`: the screen ends in the client's own four-choice command menu.
 /// - `Working`: the composer sits above the `esc to cancel` footer.
-/// - `UsageLimitRefusal`: the individual or Google AI Pro quota notice and error ID sit above an empty editor.
+/// - `UsageLimitRefusal`: a complete quota notice and its error ID sit above an empty editor.
 /// - `EmptyInputBox`: the composer is empty, or shows the client's mode hint, above the
 ///   client's footer.
 /// - `Unknown`: anything else, a typed draft included.
@@ -1256,8 +1256,24 @@ mod tests {
     fn a_matching_pro_picker_confirms_the_refusal_but_never_accepts_input() {
         let frame = crate::samples::antigravity_pro_picker();
         let id = "11111111-2222-4333-8444-555555555555-1234";
-        for text in [&frame, &frame.replace("Claude Opus 5.5", "Gemini 4 Carbon")] {
-            let screen = feed_screen(32, 54, text);
+        for text in [
+            frame.clone(),
+            frame.replace("Claude Opus 5.5", "Gemini 4 Carbon"),
+            frame.replace(
+                "Claude Opus 5.5 · medium",
+                "auto · Claude Opus 5.5 · medium",
+            ),
+            // The rule under the editor can say how full the context is.
+            frame.replace(
+                "──────────\r\nAntigravity CLI",
+                " ctx 3% ──\r\nAntigravity CLI",
+            ),
+            // Another plan, with another offer.
+            frame
+                .replace("Google AI Pro", "Google AI Plus")
+                .replace("AI Ultra", "Google AI Pro"),
+        ] {
+            let screen = feed_screen(32, 54, &text);
             assert_eq!(antigravity_limit_id(&screen).as_deref(), Some(id));
             assert!(antigravity_limit_started(&screen, None));
             assert!(!antigravity_limit_started(&screen, Some(id)));
@@ -1269,6 +1285,8 @@ mod tests {
             frame.replace("resets 9:05", "resets 9:06"),
             frame.replace("9:05 PM.", "9:05 AM."),
             frame.replace("(Google AI Pro)", "(Other)"),
+            frame.replace("(Google AI Pro)", "Google AI Pro"),
+            frame.replace("> Upgrade to AI Ultra", "> Upgrade"),
             frame.replace("Upgrade to AI Ultra:\r\n", ""),
             frame.replace("Error ID:", "Request:"),
             frame.replace("\r\n>\r\n", "\r\n> keep my draft\r\n"),
@@ -1328,6 +1346,7 @@ mod tests {
             "⚠ You have exhausted your capacity on this model. Your quota will reset after 44s.",
             "⚠ Your AI credits balance is too low to continue.",
             "⚠ You’ve reached your Google AI Ultra quota limit.",
+            "⚠ You’ve reached your Team Premium quota limit.",
         ] {
             let (opening, rest) = notice.split_at(notice.char_indices().nth(12).unwrap().0);
             let mut screen = feed_screen(16, 160, &format!("\x1b[?2026h{opening}"));

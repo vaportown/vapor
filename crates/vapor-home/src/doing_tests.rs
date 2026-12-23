@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::sample;
+use crate::view::Piece;
 use vapor_proto::home::Now;
 
 fn cx(width: u16) -> Cx {
@@ -16,6 +17,7 @@ fn cx(width: u16) -> Cx {
         focused: false,
         now: sample::NOW,
         utc_offset: 0,
+        pictures: false,
     }
 }
 
@@ -28,6 +30,35 @@ fn shown(live: Vec<Live>, width: u16) -> String {
         live,
     }];
     line(&session, &home, &cx(width), width).text()
+}
+
+// [sessions.live]
+#[test]
+fn a_pull_request_with_conflicts_stands_out() {
+    let mut home = sample::busy();
+    let session = home.sessions[0].clone();
+    let mut row = |state, width| {
+        let pull = Live::Pull {
+            number: 418,
+            state,
+            passed: 2,
+            checks: 7,
+        };
+        home.live = vec![Now {
+            id: session.id.clone(),
+            live: vec![pull],
+        }];
+        let row = line(&session, &home, &cx(width), width);
+        let amber = row
+            .left
+            .iter()
+            .any(|piece| matches!(piece, Piece::Text { tone, .. } if *tone == Tone::Caution));
+        (row.text(), amber)
+    };
+    let conflicts = PullState::Conflicting;
+    assert_eq!(row(conflicts, 25), ("PR #418 has conflicts".into(), true));
+    assert_eq!(row(conflicts, 9), ("#418 ✗".into(), true));
+    assert_eq!(row(PullState::Failed, 9), ("#418 ✗".into(), false));
 }
 
 #[test]
@@ -64,6 +95,7 @@ fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
     );
 }
 
+// [sessions.live]
 #[test]
 fn a_change_of_the_session_itself_stands_alone_in_every_state() {
     let mut home = sample::busy();
@@ -76,7 +108,8 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
     ];
     for (change, words) in [
         (Changing::Compacting, "Compacting its conversation"),
-        (Changing::Login("claude-b".into()), "Switching to Claude B"),
+        (Changing::Login("claude-b".into()), "Moving to Claude clb"),
+        (Changing::Login("gone".into()), "Moving to another login"),
     ] {
         home.live = vec![Now {
             id: session.id.clone(),
@@ -94,6 +127,7 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
     }
 }
 
+// [sessions.live]
 #[test]
 fn a_session_that_works_always_has_something_to_say() {
     // An earlier daemon never sends what goes on.

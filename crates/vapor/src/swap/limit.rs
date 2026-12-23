@@ -22,8 +22,9 @@ pub(super) struct CodexLimit {
 pub(super) struct LimitLatch {
     /// Only the next walk for this refusal and this input may use the reserve.
     pub(super) reserve_at: Option<(u64, ScreenClassification)>,
-    pub(super) checkpoint: Option<stage::SwitchCheckpoint>,
     pub(super) startup_retry: StartupRetry,
+    /// The line about the wait that Vapor wrote last into the pane.
+    pub(super) said: String,
     /// A person who takes over a limit screen keeps the original editor.
     pub(super) codex_limit: Option<CodexLimit>,
     /// Staging again for the same refusal must not report or claim twice.
@@ -62,6 +63,42 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             why,
             at_secs: now_secs(),
         }));
+    }
+}
+
+/// Whether the person left nothing in the editor, and no draft beside it. Claude's menu hides
+/// the editor and takes every key, so only what was typed before the menu came can stand there.
+pub(super) fn nothing_typed(
+    active: &LivePty,
+    view: &ScreenView,
+    router: &InputRouter,
+    first: Option<LimitInput>,
+) -> bool {
+    !active.draft_aside
+        && match view.classification {
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
+                !router.has_draft() || first.is_some_and(|first| !first.drafted)
+            }
+            _ => active.editor_is_free(view),
+        }
+}
+
+/// The keys up to `generation` don't leave the limit to the person any more.
+pub(super) fn set_aside_keys(
+    generation: u64,
+    provider: ProviderKind,
+    first: &mut Option<LimitInput>,
+    limit: &mut LimitLatch,
+    agy: &mut AntigravityLimit,
+) {
+    if let Some(first) = first {
+        first.selection = generation;
+    }
+    if let Some(first) = &mut limit.codex_limit {
+        first.generation = generation;
+    }
+    if provider == ProviderKind::Antigravity {
+        agy.generation = Some(generation);
     }
 }
 
@@ -137,23 +174,6 @@ pub(super) enum LimitHold {
 }
 
 impl LimitLatch {
-    // A redraw, failed start or parked pool can all cause another walk
-    // for this same refusal. Keep its original evidence until new work.
-    pub(super) fn check_request(&mut self, revision: Option<&stage::TranscriptRevision>) -> bool {
-        if let Some(before) = &self.checkpoint {
-            let Some(current) = revision else {
-                return false;
-            };
-            match before.compare(current) {
-                stage::TranscriptChange::Unchanged => return true,
-                stage::TranscriptChange::Appended => {}
-                stage::TranscriptChange::Rewritten => return false,
-            }
-        }
-        self.checkpoint = revision.map(stage::TranscriptRevision::for_switch);
-        true
-    }
-
     pub(super) fn stop_switch(
         &mut self,
         notice: &str,
@@ -163,7 +183,8 @@ impl LimitLatch {
         out: &mut impl Write,
     ) -> Result<(), String> {
         self.set_walked(enters, warning);
-        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
+        // Room on a login doesn't end this wait, so it isn't one for usage.
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Error, notice)));
         write!(out, "\r\n[vapor] {notice}\r\n")
             .and_then(|()| out.flush())
             .map_err(|e| format!("failed to write wait notice: {e}"))

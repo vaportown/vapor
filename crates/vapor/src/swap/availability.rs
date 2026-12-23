@@ -6,8 +6,11 @@
 //! to run the normal selection again, never permission to launch or type.
 
 use super::*;
+use vapor_core::strength::{self, Fit};
+use vapor_proto::settings::Quality;
 use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
 use vapor_providers::host_identity;
+use vapor_providers::model_cache::Lists;
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
 
@@ -173,6 +176,20 @@ impl Snapshot {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
+    /// Whether this login is left to the person. Nobody presses Enter for a mission's worker, so
+    /// it costs money only where no other login could take it, not even a full one.
+    pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
+        let could = |other: &&AccountRecord| {
+            let pin = other.pinned_host.as_ref();
+            pin.is_none_or(|pin| pin == &config.host_id)
+                && (other.provider == config.provider
+                    || config.allow_cross_provider && !self.same_client)
+        };
+        config.worker
+            && ranking::per_token(login)
+            && !self.accounts.iter().filter(could).all(ranking::per_token)
+    }
+
     // Use the pool reading that prompted this decision, both while watching
     // for room and when the worker actually requests a lease.
     fn still_limited<T: PoolTransport>(&self, runner: &PtySessionRunner<T>) -> Vec<AccountId> {
@@ -220,6 +237,24 @@ fn saved_same_client(path: &Path) -> Option<bool> {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// Whether the session would go on with less on this login of another client: with a
+    /// smaller model than the client's first one, or at a lower level. Nobody chose that, so
+    /// the session goes to the next login, or waits.
+    pub(super) fn runs_less_on(&self, login: &AccountRecord, lists: &Lists) -> bool {
+        let home = self.config.provider;
+        if login.provider == home {
+            return false;
+        }
+        let ran = || self.kept.borrow().get(&home)?.started(home);
+        let best = || strength::start(model_cache::client(home), Quality::Best);
+        let found = self.picked().or_else(ran).or_else(best).and_then(|wish| {
+            let offered = |family| lists.offer(&login.id, family).map(|offer| offer.efforts);
+            let client = model_cache::client(login.provider);
+            strength::counterpart(&wish, client, Quality::Best, offered)
+        });
+        found.is_none_or(|found| found.fit == Fit::Weaker)
+    }
+
     fn policy_file(&self) -> Option<PathBuf> {
         if !self.config.allow_cross_provider {
             return None;
@@ -243,9 +278,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Sample before asking for a lease. An arrival between a failed
         // request and the wait notice must be new to the next check.
         // Even a pinned client can have logins with different models.
-        let opens = initial && self.opens().is_some();
+        let opens = initial && self.starts_from().is_some();
         let needs_list = opens
             || (initial && self.config.first_login.is_some())
+            || self.config.worker
             || self.config.started.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
@@ -457,6 +493,7 @@ fn eligible<T: PoolTransport + 'static>(
     let mut reserve = false;
     for login in &sample.accounts {
         if login.id == current.id
+            || sample.person_only(&runner.config, login)
             || !sample.allows_switch(&runner.config, current.provider != login.provider)
             || !vapor_core::ranking::is_account_eligible(
                 login,
@@ -521,6 +558,35 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
         config.allow_cross_provider = false;
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
+    }
+
+    // [missions.wait]
+    #[test]
+    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+        let now = 1_800_000_000;
+        let mut full = account("codex:full");
+        full.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 300_000),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        let sample = Snapshot {
+            accounts: vec![full.clone(), account("codex:paid")],
+            at: now,
+            ..Default::default()
+        };
+        let mut runner = runner();
+        let ready = |runner: &PtySessionRunner<LocalPoolStore>| {
+            let (ready, _) = eligible(runner, &full, false, &sample, &[]);
+            ready.len()
+        };
+        assert_eq!(ready(&runner), 1);
+        runner.config.worker = true;
+        assert_eq!(ready(&runner), 0);
     }
 
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
@@ -1361,46 +1427,47 @@ mod tests {
         assert!(watch.update(ready(1, 0)));
     }
 
+    /// Whoever had room and did not take over is tried again, and each time later. A login at its
+    /// limit waits for its reset.
     #[test]
-    fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
-        use SwitchMiss::{Asks, DidNotStart, Limited, StartupFailed};
-        let asks = Asks(StartQuestion::Hooks, "codex".into());
-        let runner = runner();
-        let a = account("a");
-        let (mut park, _) = runner.park_at_limit(&a, false, 7, &Snapshot::default());
-        let normal = park.rewalk_at;
-        let mut launch = StartupRetry::default();
-        let misses = |kinds: &[SwitchMiss]| {
-            kinds
-                .iter()
-                .map(|kind| ("b".into(), kind.clone()))
-                .collect::<Vec<_>>()
+    fn a_login_with_room_is_tried_again_after_ever_longer_waits() {
+        use SwitchMiss::{
+            Asks, Changed, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed,
         };
-        for ineligible in [
-            vec![],
-            vec![Limited],
+        let asks = Asks(StartQuestion::Hooks, "codex".into());
+        let pace = Pace::default();
+        let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
+            let named = kinds.iter().map(|kind| ("b".into(), kind.clone()));
+            named.collect()
+        };
+        let mut retry = StartupRetry::default();
+        assert_eq!(retry.after(&[], pace), None);
+        assert_eq!(retry.after(&misses(&[Limited, Limited]), pace), None);
+        // A client that ended by itself, a pool that did not answer, or a conversation that
+        // changed gets one try at once.
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
+        let ended = misses(&[Limited, StartupFailed]);
+        for quick in [&ended, &misses(&[NoAnswer]), &misses(&[Limited, Changed])] {
+            let mut retry = StartupRetry::default();
+            assert_eq!(retry.after(quick, pace), Some(StartupRetry::QUICK));
+            assert_eq!(retry.after(quick, pace), minutes(2));
+        }
+        for late in [
             vec![DidNotStart],
             vec![asks.clone()],
+            vec![CodexRefused("why".into())],
             vec![StartupFailed, DidNotStart],
             vec![asks, StartupFailed],
         ] {
-            assert!(!launch.schedule(&mut park, &misses(&ineligible)));
-            assert_eq!(park.rewalk_at, normal);
+            let mut retry = StartupRetry::default();
+            let waits = [1, 2, 4, 8, 16, 30, 30].map(minutes);
+            assert_eq!(waits.map(|_| retry.after(&misses(&late), pace)), waits);
         }
-        let transient = misses(&[Limited, StartupFailed]);
-        let now = Instant::now();
-        assert!(launch.schedule(&mut park, &transient));
-        assert!(park.rewalk_at >= now + Duration::from_secs(3));
-        assert!(park.rewalk_at < normal);
-        assert!(!launch.schedule(&mut park, &transient));
-        park.rewalk_at = normal;
-        assert!(!launch.schedule(&mut park, &transient));
-        assert_eq!(park.rewalk_at, normal);
-
-        let earlier = Instant::now() + Duration::from_secs(1);
-        park.rewalk_at = earlier;
-        assert!(StartupRetry::default().schedule(&mut park, &transient));
-        assert_eq!(park.rewalk_at, earlier);
+        let mut long_ago = StartupRetry::default();
+        for _ in 0..100 {
+            long_ago.after(&ended, pace);
+        }
+        assert_eq!(long_ago.after(&ended, pace), minutes(30));
     }
 
     #[test]

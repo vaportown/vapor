@@ -100,7 +100,7 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
                 Duration::from_secs(1),
                 &SessionApproval::new(false),
                 FolderAnswerer::finished(Instant::now()),
-                || true,
+                |_, _| true,
             );
             assert_eq!(
                 matches!(result, AdmissionResult::Exited),
@@ -898,6 +898,7 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     let now = Instant::now();
     let mut keep = keeper::Keeper::new(keeper::Kind::Own, CONTINUE_PROMPT, 0, now);
     keep.wrote(Some(pty.last_change), false, now);
+    keep.rest = [waiting_message()].into();
     pty.keeper = Some(Box::new(keep));
     let mut tick = |pty: &mut LivePty, seconds| {
         pty.keep_prompt(
@@ -939,8 +940,89 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     router.forward(b"x");
     assert!(tick(&mut pty, 225) == keeper::Update::Notice);
     assert!(pty.blocked_handoff.is_some());
-    assert!(pty.keeper.is_none());
     assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
+    // The message behind that text still waits.
+    assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
+}
+
+fn waiting_message() -> QueuedPrompt {
+    QueuedPrompt {
+        id: "waiting-0".into(),
+        text: "Also cover the timeout.".into(),
+        has_images: false,
+        queued_at_secs: 0,
+    }
+}
+
+/// The client takes Vapor's text with the Enter. A key after that belongs to the person's next
+/// message, and what waits behind Vapor's text waits for that message too.
+#[test]
+fn a_key_after_enter_ends_neither_the_delivery_nor_what_waits_behind_it() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, CONTINUE_PROMPT, 0, now);
+    keep.rest = [waiting_message()].into();
+    keep.wrote(Some(pty.last_change), true, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.typing(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    let draft = CLAUDE_IDLE.replace("❯ ", "❯ x");
+    router.forward(b"x");
+    pty.draw(draft.as_bytes());
+    for second in 0..5 {
+        assert!(tick(&mut pty, second) == keeper::Update::Waiting);
+    }
+    pty.draw(CLAUDE_WORKING.as_bytes());
+    let accepted = keeper::Update::Accepted(keeper::Kind::Handoff);
+    assert!(tick(&mut pty, 5) == accepted);
+    pty.draw(draft.as_bytes());
+    for minute in 1..=60 {
+        assert!(tick(&mut pty, minute * 60) == keeper::Update::Waiting);
+    }
+    assert!(pty.blocked_handoff.is_none());
+    assert_eq!(written.text(), "x");
+    router.forward(b"\x7f");
+    pty.draw(CLAUDE_IDLE.as_bytes());
+    for second in 1..=2 {
+        tick(&mut pty, 3600 + second);
+        assert_eq!(written.text(), "x\x7f", "a second after the last key");
+    }
+    tick(&mut pty, 3605);
+    let sent = written.text();
+    assert!(sent.starts_with("x\x7fAlso cover the timeout."), "{sent}");
+}
+
+/// The person can also type while Vapor waits for the new client's editor.
+#[test]
+fn a_person_who_types_first_loses_no_message_that_waits() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    let now = Instant::now();
+    let first = keeper::Keeper::message(waiting_message(), 0, now);
+    let took = PromptDelivery::PersonTook { typed: false };
+    assert!(first.stopped(took, &mut pty, now) == keeper::Update::Waiting);
+    assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
+    assert!(pty.blocked_handoff.is_none());
+
+    let mut handoff = keeper::Keeper::new(keeper::Kind::Handoff, CONTINUE_PROMPT, 0, now);
+    handoff.rest = [waiting_message()].into();
+    let took = PromptDelivery::PersonTook { typed: false };
+    assert!(handoff.stopped(took, &mut pty, now) == keeper::Update::Notice);
+    assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
+    assert!(pty.blocked_handoff.is_some());
 }
 
 /// The ten minutes are for a client that doesn't take the message, not for a long turn.
@@ -953,13 +1035,8 @@ fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
     let mut config = RunnerConfig::new(pty.provider, "/work");
     config.pace = pace;
     let now = Instant::now();
-    let text = "Also cover the timeout.";
-    let message = QueuedPrompt {
-        id: "waiting-0".into(),
-        text: text.into(),
-        has_images: false,
-        queued_at_secs: 0,
-    };
+    let message = waiting_message();
+    let text = message.text.clone();
     pty.keeper = Some(Box::new(keeper::Keeper::message(message, 0, now)));
     let mut tick = |pty: &mut LivePty, seconds| {
         pty.keep_prompt(
@@ -979,7 +1056,7 @@ fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
     assert!(written.text().is_empty());
     pty.draw(CLAUDE_IDLE.as_bytes());
     tick(&mut pty, 180 * 60 + 1);
-    assert!(written.text().starts_with(text), "{}", written.text());
+    assert!(written.text().starts_with(&text), "{}", written.text());
 }
 
 #[test]
@@ -1224,6 +1301,55 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
     }
 }
 
+/// Claude queues a message that comes while it is busy, and the editor is empty again. Vapor would
+/// type the message a second time.
+#[test]
+fn a_message_in_the_clients_own_queue_counts_as_delivered() {
+    let text = "Read the saved answer.";
+    for (queued_at, delivered) in [
+        ("2100-01-01T00:00:00.000Z", true),
+        // The same words from before the paste belong to an earlier message.
+        ("2026-01-01T00:00:00.000Z", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let id = "11111111-2222-4333-8444-000000000005";
+        let project = dir
+            .path()
+            .join("projects")
+            .join(claude::slug_for_cwd(&pty.cwd));
+        fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"type":"queue-operation","operation":"enqueue",
+            "timestamp":queued_at,"sessionId":id,"content":text});
+        fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+        let mut reader = FailureReader::new(&pty, &pty.cwd);
+        reader.child_pid = None;
+        reader.native_id = Some(id.into());
+        reader.config_dir = Some(dir.path().to_owned());
+        let now = Instant::now();
+        let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
+        keep.wrote(Some(pty.last_change), true, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let result = pty
+            .keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        let accepted = result == keeper::Update::Accepted(keeper::Kind::Handoff);
+        assert_eq!(accepted, delivered);
+        assert_eq!(pty.keeper.is_none(), delivered);
+        assert!(written.text().is_empty());
+    }
+}
+
 #[test]
 fn a_logged_limit_must_wait_for_the_first_visible_frame() {
     let (mut pty, _tx, _, _) = idle_handoff_client();
@@ -1361,6 +1487,136 @@ fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
 }
 
 #[test]
+fn a_server_error_after_work_of_any_length_is_tried_again() {
+    use serde_json::{Value, json};
+    let id = "11111111-2222-4333-8444-000000000003";
+    let at = "2026-12-23T09:00:00Z";
+    // Five megabytes of work, one step of them three megabytes long.
+    let work = |row: &dyn Fn(String) -> Value| -> Vec<Value> {
+        (std::iter::once(3_000_000).chain([20_000; 100]))
+            .map(|size| row("x".repeat(size)))
+            .collect()
+    };
+    let claude = |mut row: Value| {
+        row["sessionId"] = id.into();
+        row["timestamp"] = at.into();
+        row
+    };
+    let codex = |kind: &str, payload: Value| json!({"type":kind,"timestamp":at,"payload":payload});
+    let step = |kind: &str, source: &str, key: &str, text: &str| json!({"type":kind,"source":source,"status":"DONE","created_at":at,key:text});
+    let claude_rows = [
+        vec![claude(
+            json!({"type":"user","message":{"role":"user","content":"Build it."}}),
+        )],
+        work(&|output| {
+            claude(json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"one","content":output}]}}))
+        }),
+        vec![claude(json!({"type":"assistant","isApiErrorMessage":true,
+            "error":"server_error","apiErrorStatus":503,
+            "message":{"role":"assistant","content":[{"type":"text","text":"API Error"}]}}))],
+    ];
+    let codex_rows = |running: Vec<Value>| {
+        [
+            vec![
+                codex("event_msg", json!({"type":"task_started","turn_id":"one"})),
+                codex(
+                    "event_msg",
+                    json!({"type":"user_message","message":"Build it."}),
+                ),
+            ],
+            work(&|output| {
+                codex(
+                    "response_item",
+                    json!({"type":"function_call_output","call_id":"one","output":output}),
+                )
+            }),
+            running,
+            vec![codex(
+                "event_msg",
+                json!({"type":"task_complete","turn_id":"one","last_agent_message":null,
+                    "error":{"message":"Try later","codex_error_info":"server_overloaded"}}),
+            )],
+        ]
+    };
+    let agent = codex(
+        "event_msg",
+        json!({"type":"item_completed","item":{"type":"CollabAgentToolCall",
+            "agents_states":{"one":{"status":"running"}}}}),
+    );
+    let mut antigravity_rows = [
+        vec![step(
+            "USER_INPUT",
+            "USER_EXPLICIT",
+            "content",
+            "<USER_REQUEST>\nBuild it.\n</USER_REQUEST>",
+        )],
+        work(&|output| step("GENERIC", "MODEL", "content", &output)),
+        vec![step(
+            "ERROR_MESSAGE",
+            "SYSTEM",
+            "error",
+            "Deadline exceeded",
+        )],
+    ]
+    .concat();
+    for (number, row) in antigravity_rows.iter_mut().enumerate() {
+        row["step_index"] = number.into();
+    }
+    for (provider, place, rows) in [
+        (
+            ProviderKind::Claude,
+            format!("projects/{}/{id}.jsonl", claude::slug_for_cwd("/work")),
+            claude_rows.concat(),
+        ),
+        (
+            ProviderKind::Codex,
+            "rollout.jsonl".into(),
+            codex_rows(Vec::new()).concat(),
+        ),
+        // One of its agents goes on by itself.
+        (
+            ProviderKind::Codex,
+            "rollout.jsonl".into(),
+            codex_rows(vec![agent]).concat(),
+        ),
+        (
+            ProviderKind::Antigravity,
+            format!("{id}/.system_generated/logs/transcript.jsonl"),
+            antigravity_rows,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(place);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        assert!(text.len() > 5_000_000);
+        fs::write(&path, text).unwrap();
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.provider = provider;
+        let output = pty.last_change;
+        let mut reader = FailureReader::new(&pty, "/work");
+        reader.set_native_id(Some(id));
+        reader.config_dir = Some(dir.path().to_owned());
+        reader.agy_brain = Some(dir.path().to_owned());
+        reader.child_pid = None;
+        if provider == ProviderKind::Codex {
+            reader.child_pid = Some(42);
+            reader.tree_path = Some(path);
+            reader.probed_output = Some(output);
+        }
+        let failure = loop {
+            match reader.continuation_failure(output) {
+                FailureRead::Pending => std::thread::yield_now(),
+                FailureRead::Ready(failure) => break failure,
+            }
+        };
+        let kind = failure.map(|failure| failure.kind);
+        assert_eq!(kind, Some(FailureKind::Transient), "{provider:?}");
+    }
+}
+
+#[test]
 fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     let dir = tempfile::tempdir().unwrap();
     let (mut pty, _tx, written, pace) = idle_handoff_client();
@@ -1384,10 +1640,12 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
     let primary = logs.join("transcript.jsonl");
     let full = logs.join("transcript_full.jsonl");
     let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
-        "step_index":1,"content":"Check both builds."});
+        "step_index":1,"content":"<USER_REQUEST>\nCheck both builds.\n</USER_REQUEST>"});
+    let rest = " Which target should I deploy?";
     let mut reply = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
         "step_index":2,"created_at":"2026-12-13T01:00:02Z",
-        "content":"Passed.","truncated_fields":["content"]});
+        "content":format!("Passed.\n<truncated {} bytes>\n", rest.len()),
+        "truncated_fields":["content"]});
     fs::write(&primary, format!("{request}\n{reply}\n")).unwrap();
     reader.probe_finished = now.checked_sub(Duration::from_secs(6));
     assert!(watch.changed(&mut reader, output, now + Duration::from_secs(6), pace));
@@ -1403,7 +1661,7 @@ fn the_antigravity_log_and_full_reply_can_arrive_separately_without_output() {
             .is_some()
     );
     reply["truncated_fields"] = serde_json::json!([]);
-    reply["content"] = serde_json::json!("Passed. Which target should I deploy?");
+    reply["content"] = serde_json::json!(format!("Passed.{rest}"));
     fs::write(&full, reply.to_string()).unwrap();
     assert!(matches!(
         reader.read_completed_turn(output),
@@ -1439,6 +1697,27 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     assert!(!pty.client_carry().only_opened);
 }
 
+/// Codex keeps the refusal with the turn that it ended, and shows it again when it opens the
+/// conversation. Each login would seem to be full.
+#[test]
+fn an_old_refusal_in_a_codex_conversation_is_history() {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    let state = |pty: &LivePty| {
+        let view = ScreenView::read(pty);
+        let limited = is_limit_state(view.classification).is_some();
+        (limited, view.at_empty_prompt)
+    };
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert_eq!(state(&pty), (true, false), "a client that opened nothing");
+    pty.opening_history = Some(0);
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert_eq!(state(&pty), (false, true));
+    pty.enters_written.set(1);
+    assert_eq!(state(&pty), (true, false));
+}
+
 #[test]
 fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
     let dir = tempfile::tempdir().unwrap();
@@ -1463,6 +1742,7 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
         bundle
     };
     let (cut_off, finished) = (stage::HandoffAction::Resume, stage::HandoffAction::Recap);
+    let unread = || Some(stage::UNREAD.to_owned());
     let note = || Some("Two shells ended. Start them again.".to_owned());
     let long = || {
         Some(format!(
@@ -1472,11 +1752,8 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
     };
     for (action, note, typed) in [
         (cut_off, None, Some(CONTINUE_PROMPT.to_owned())),
-        (
-            cut_off,
-            Some(stage::UNREAD.to_owned()),
-            Some(CONTINUE_PROMPT.to_owned()),
-        ),
+        (cut_off, unread(), Some(CONTINUE_PROMPT.to_owned())),
+        (finished, unread(), None),
         (
             cut_off,
             note(),
@@ -1496,7 +1773,9 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
             Some("Vapor: Two shells ended. Start them again.".into()),
         ),
     ] {
-        assert_eq!(recap::go_on(&bundle(action, note)), typed);
+        // The handoff leaves to the person what nobody could read.
+        let saved = if note == unread() { finished } else { action };
+        assert_eq!(recap::go_on(&bundle(saved, note), action), typed);
     }
 
     let mut waiting: Vec<claude::Waiting> = serde_json::from_value(serde_json::json!([
@@ -1504,14 +1783,14 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
         {"text": "<task-notification>done</task-notification>", "typed": false},
     ]))
     .unwrap();
-    let typed = |waiting: &[claude::Waiting], same| -> Vec<String> {
-        recap::waiting(waiting, same)
+    let typed = |waiting: &[claude::Waiting], in_the_handoff: &[_]| -> Vec<String> {
+        recap::waiting(waiting, in_the_handoff)
             .map(|prompt| prompt.text)
             .collect()
     };
     // The file for another client holds what is not from the person.
-    assert_eq!(typed(&waiting, false), ["Also cover the timeout."]);
-    let both = typed(&waiting, true);
+    assert_eq!(typed(&waiting, &waiting), ["Also cover the timeout."]);
+    let both = typed(&waiting, &[]);
     assert_eq!(both[0], "Also cover the timeout.");
     assert!(both[1].starts_with("Vapor: ") && both[1].contains("The person did not write it."));
     assert!(both[1].ends_with(&waiting.pop().unwrap().text));
@@ -1999,7 +2278,7 @@ fn two_writable_codex_roots_are_ambiguous_even_when_one_is_newer() {
     let primary = make("one", "user", 1);
     let second = make("two", "user", 2);
     let side = make("side", "tui_side_chat", 3);
-    let choose = |files| owned_conversation(files, ProviderKind::Codex, "/app");
+    let choose = owned_conversation;
     assert_eq!(
         choose(vec![primary.clone(), primary.clone(), side.clone()]),
         Some(primary.clone())
@@ -2369,7 +2648,7 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::new(enabled, vec![allowed.into()], Instant::now(), pace),
-            || true,
+            |_, _| true,
         );
         assert!(matches!(
             result,
@@ -2396,7 +2675,7 @@ fn the_time_for_a_new_client_runs_from_its_first_words() {
             Duration::ZERO,
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || wanted,
+            |_, _| wanted,
         )
     };
     assert!(matches!(start("", true), AdmissionResult::Admitted));
@@ -2417,7 +2696,7 @@ fn a_new_client_that_has_ended_is_given_up_at_once() {
         Duration::from_secs(10),
         &SessionApproval::new(true),
         FolderAnswerer::finished(Instant::now()),
-        || true,
+        |_, _| true,
     );
     assert!(matches!(result, AdmissionResult::TimedOut));
     assert!(begun.elapsed() < Duration::from_secs(5));
@@ -2440,7 +2719,7 @@ fn a_newer_frame_can_clear_a_hidden_replacements_folder_question() {
         Duration::from_secs(1),
         &SessionApproval::new(true),
         FolderAnswerer::new(true, vec!["/other".into()], Instant::now(), pace),
-        || true,
+        |_, _| true,
     );
     assert!(matches!(result, AdmissionResult::Admitted));
     assert!(written.0.lock().unwrap().is_empty());
@@ -2466,7 +2745,7 @@ fn a_queued_redraw_cannot_turn_a_hidden_advisory_into_a_quota_refusal() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(written.text().is_empty());
         assert!(matches!(
@@ -2500,7 +2779,7 @@ fn a_question_that_a_hidden_codex_asks_is_named_at_once_and_never_answered() {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
-            || true,
+            |_, _| true,
         );
         assert!(written.text().is_empty());
         let asked = match admission {

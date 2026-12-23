@@ -7,13 +7,10 @@
 //! Reset credits are consumable, so every condition must hold on a native reading from
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
-use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
+use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked, worth_a_reset};
 
 use crate::state::DaemonState;
-
-/// A natural reset this close is not worth a credit.
-const MIN_WAIT_SECS: u64 = 3_600;
 
 /// `VAPOR_AUTO_CLAIM_RESET`: unset, empty, or a plain "on" leaves automatic claims on.
 pub(crate) fn enabled(value: Option<&str>) -> bool {
@@ -31,18 +28,8 @@ fn exhausted(row: &AccountRecord, now: u64) -> bool {
     row.provider == ProviderKind::Codex
         && !vapor_providers::onboarding::is_retired_managed_codex(row)
         && unattended_allowed(row)
-        && row.usage.as_ref().is_some_and(|usage| {
-            usage.earned_reset_available
-                && [&usage.five_hour, &usage.weekly]
-                    .into_iter()
-                    .flatten()
-                    .any(|window| {
-                        window.used >= BasisPoints(10_000)
-                            && window
-                                .resets_at_secs
-                                .is_some_and(|reset| reset > now.saturating_add(MIN_WAIT_SECS))
-                    })
-        })
+        && (row.usage.as_ref())
+            .is_some_and(|usage| usage.earned_reset_available && worth_a_reset(usage, now))
 }
 
 impl DaemonState {
@@ -681,6 +668,35 @@ esac
         for other in [retired, signed_out, unknown_reset, timed_hold] {
             assert!(!super::exhausted(&other, now), "{other:?}");
         }
+    }
+
+    // models.md, part 4: a full five-hour limit alone never uses a reset up.
+    // [limit.claim]
+    #[test]
+    fn five_full_hours_alone_use_no_reset_up() {
+        let fixture = Fixture::new();
+        let now = 1_000;
+        let window = |used, hours: u64| vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs: Some(now + 4 * 3_600),
+            window_secs: hours * 3_600,
+        };
+        let mut row = fixture.account();
+        let mut claims = |five_hour, weekly| {
+            row.usage = Some(vapor_proto::UsageSnapshot {
+                observed_at_secs: now,
+                five_hour,
+                weekly,
+                earned_reset_available: true,
+                ..Default::default()
+            });
+            super::exhausted(&row, now)
+        };
+        assert!(!claims(Some(window(10_000, 5)), None));
+        assert!(!claims(Some(window(10_000, 5)), Some(window(3_000, 168))));
+        assert!(claims(Some(window(10_000, 5)), Some(window(10_000, 168))));
+        // A plan that has one limit for the month shows it in the place of the five hours.
+        assert!(claims(Some(window(10_000, 720)), None));
     }
 
     #[test]

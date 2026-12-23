@@ -4,10 +4,14 @@
 //! The words around the prompt: above it what Enter starts and on which login, below it the
 //! folder and the keys, and at the bottom of the screen everything that had to be shortened.
 
-use crate::fit::{Token, table};
+use crate::fit::{self, Token, table};
 use crate::forecast;
+use crate::names::Word;
 use crate::picker::{self, Hit, Pick};
-use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, Line, Piece, Tone, Which};
+use crate::view::{CHOICE, CellWidth, Cx, Foot, Head, LIST, Line, Piece, Tone, Which};
+use vapor_core::choice;
+use vapor_core::usage_outlook::short;
+use vapor_proto::dispatch::{Launched, Started};
 use vapor_proto::home::{Choice, Client, Effort, Family, Home, Login, LoginState, Room, Target};
 
 /// From this width on, keys are words, such as `Shift+Tab`.
@@ -59,7 +63,7 @@ fn level(effort: Effort, ultra: bool, tone: Tone) -> Token {
 /// `Claude · Opus 5.6 · max`. A word that differs from the default stands out.
 fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     let choice = pick.choice(home);
-    let usual = Pick::default().choice(home);
+    let usual = Pick::default().wanted(home);
     let tone = |same: bool| if same { Tone::Title } else { Tone::Changed };
     let Target::Model(family) = choice.target else {
         return vec![
@@ -138,17 +142,22 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
         return words;
     }
     if let Some(back) = picker::away(choice.target, home, cx) {
-        let tone = match picker::room(choice.target, home) {
-            Room::NoLogin => Tone::Low,
-            _ => wait,
+        let words = |tone| Token::new(tone, back.as_str());
+        let words = match picker::room(choice.target, home) {
+            Room::NoLogin => words(Tone::Low),
+            Room::UsedUp { until: Some(at) } if back.starts_with("back ") => {
+                words(wait).or(45, short(at, cx.now, cx.utc_offset))
+            }
+            _ => words(wait),
         };
-        return vec![Token::new(tone, back)];
+        // The last row says the same.
+        return vec![words.or(80, "")];
     }
     if family == Family::Local {
         return vec![Token::new(Tone::Dim, "no limit")];
     }
     if family.client() == Client::OpenCode {
-        return vec![Token::new(Tone::Dim, "pay per use")];
+        return vec![Token::new(Tone::Dim, "pay per use").or(45, "$")];
     }
     login(choice, home).map_or_else(Vec::new, |login| left_on(login, family, cx))
 }
@@ -191,6 +200,39 @@ pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
         .tap(Hit::Models.tap())
 }
 
+/// The heading while somebody speaks. The voice says what it does, and the login stays.
+pub(crate) fn head_of_voice(words: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx) -> Head {
+    Head::of(Which::Prompt)
+        .left(words)
+        .right(who(&pick.choice(home), home, cx, Tone::Caution))
+        .tap(Hit::Speak.tap())
+}
+
+/// The name of a key, as a word where there is room for it and else as a sign.
+pub(crate) const fn key<'a>(cx: &Cx, word: &'a str, sign: &'a str) -> &'a str {
+    if cx.width < WORDS { sign } else { word }
+}
+
+/// The heading of the names after an `@`, or of the commands after a `/`.
+pub(crate) fn picks(commands: bool, cx: &Cx) -> Line {
+    let words = cx.width >= WORDS;
+    let (name, does) = match commands {
+        true if words => ("/ Commands", "Enter run"),
+        true => ("/ Commands", "↵ run"),
+        false if words => ("@ Pick", "Tab/Space apply"),
+        false if cx.narrow() => ("@ Pick", "⇥ apply"),
+        false => ("@ Pick", "⇥/Space apply"),
+    };
+    let arrows = match cx.narrow() {
+        _ if words => "arrows · ",
+        true => "",
+        false => "↑↓ · ",
+    };
+    let keys = Piece::new(Tone::Dim, format!("{arrows}{does} · "));
+    let esc = Piece::tap(Tone::Dim, "Esc text", Hit::Undo.tap());
+    Line::heading(LIST, name).right(vec![keys, esc])
+}
+
 /// Words that do something when they are clicked, with a dot between them.
 pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     let mut pieces = Vec::new();
@@ -203,9 +245,26 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     pieces
 }
 
-/// What Enter would run into, or what else it would start.
-fn why(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
-    picker::refusal(pick, home, cx).or_else(|| picker::less(pick, home))
+/// Why Enter would start nothing.
+fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
+    let why = picker::refusal(pick, home, cx)?;
+    Some(in_short(&why, pick, home, cx))
+}
+
+/// Two sentences, then only the first one, and then `Opus: back at 6pm`.
+fn in_short(why: &str, pick: &Pick, home: &Home, cx: &Cx) -> Token {
+    let mut words = Token::new(Tone::Caution, why);
+    if let Some((first, _)) = why.split_once(". ") {
+        words = words.or(55, format!("{first}."));
+    }
+    let wanted = pick.wanted(home).target;
+    match picker::away(wanted, home, cx) {
+        Some(back) => {
+            let name = Word::Target(wanted).text();
+            words.or(60, format!("{name}: {back}")).or(70, back)
+        }
+        None => words.or(70, ""),
+    }
 }
 
 /// The folder in this many cells. One that isn't the usual stands out.
@@ -220,44 +279,106 @@ fn folder(pick: &Pick, home: &Home, room: usize, me: Option<&str>) -> Option<Pie
 
 /// The keys of the prompt. Only the width decides on their words, so another folder never
 /// moves them.
-fn of_prompt(cx: &Cx) -> [(&'static str, Hit); 2] {
-    if cx.width < WORDS {
-        [("⇥ models", Hit::Models), ("⇧⇥ effort", Hit::Raise)]
+pub(crate) fn of_prompt(cx: &Cx, voice: bool) -> Vec<(&'static str, Hit)> {
+    let (mut keys, speak) = if cx.width < WORDS {
+        let keys = vec![("⇥ models", Hit::Models), ("⇧⇥ effort", Hit::Raise)];
+        (keys, "F2")
     } else {
-        [
+        let keys = vec![
             ("Tab models", Hit::Models),
             ("Shift+Tab effort", Hit::Raise),
-        ]
+        ];
+        (keys, "F2 voice")
+    };
+    if voice {
+        keys.push((speak, Hit::Speak));
+    }
+    keys
+}
+
+/// The folder and the keys, in a row of their own under the prompt of a tall pane.
+pub(crate) fn place(
+    pick: &Pick,
+    home: &Home,
+    cx: &Cx,
+    words: &[(&str, Hit)],
+    me: Option<&str>,
+) -> Line {
+    let Some(why) = picker::less(pick, home) else {
+        let words = keys(words);
+        let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
+        let folder = folder(pick, home, room, me);
+        return Line::new(CHOICE, folder.into_iter().collect()).right(words);
+    };
+    let left = folder_and_why(&why, pick, home, cx, 0, me);
+    Line {
+        key: CHOICE.into(),
+        ..fit::line(left, giving_way(words), cx.width)
     }
 }
 
-/// The folder, and the keys while they work, in a row of their own under the prompt of a tall
-/// pane.
-pub(crate) fn place(pick: &Pick, home: &Home, cx: &Cx, work: bool, me: Option<&str>) -> Line {
-    let words = if work {
-        keys(&of_prompt(cx))
-    } else {
-        Vec::new()
+/// The folder and why Enter starts something else than usual, beside this many other cells.
+fn folder_and_why(
+    why: &str,
+    pick: &Pick,
+    home: &Home,
+    cx: &Cx,
+    other: usize,
+    me: Option<&str>,
+) -> Vec<Token> {
+    let why = why.trim_end_matches('.');
+    let room = usize::from(cx.width).saturating_sub(why.width() + other + 5);
+    let folder = folder(pick, home, room.max(12), me);
+    let folder = folder.map(|name| Token::of(name).or(50, ""));
+    let why = in_short(why, pick, home, cx);
+    folder.into_iter().chain([why]).collect()
+}
+
+/// Keys that make room for more important words, the last one first.
+fn giving_way(words: &[(&str, Hit)]) -> Vec<Token> {
+    let key = |(i, (word, hit)): (usize, &(&str, Hit))| {
+        let word = Token::new(Tone::Dim, *word).tap(hit.tap());
+        word.or(20 - i as u8, "")
     };
-    let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
-    let folder = folder(pick, home, room, me);
-    Line::new(CHOICE, folder.into_iter().collect()).right(words)
+    words.iter().enumerate().map(key).collect()
 }
 
 /// The same in the last row of a lower pane, or why Enter wouldn't start this.
-pub(crate) fn low_foot(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> Foot {
-    if why(pick, home, cx).is_some() {
-        return foot(pick, home, cx, Enter::Start, false);
+pub(crate) fn low_foot(
+    pick: &Pick,
+    home: &Home,
+    cx: &Cx,
+    words: &[(&str, Hit)],
+    me: Option<&str>,
+) -> Foot {
+    let right = keys_of(cx, Enter::Start, false);
+    if let Some(why) = refusal(pick, home, cx) {
+        return Foot {
+            left: vec![why],
+            right,
+        };
     }
-    let words = of_prompt(cx);
+    let end = "Enter start".len();
+    if let Some(why) = picker::less(pick, home) {
+        let mut left = folder_and_why(&why, pick, home, cx, end, me);
+        left.extend(giving_way(words));
+        return Foot { left, right };
+    }
     let used: usize = words.iter().map(|(word, _)| word.width() + 3).sum();
-    let room = usize::from(cx.width).saturating_sub(used + "Enter start".len() + 2);
+    let room = usize::from(cx.width).saturating_sub(used + end + 2);
     let folder = folder(pick, home, room.max(12), me).map(Token::of);
-    let [models, effort] = words.map(|(word, hit)| Token::new(Tone::Dim, word).tap(hit.tap()));
-    let left = folder.into_iter().chain([models, effort.or(20, "")]);
+    let words = words.iter().enumerate().map(|(i, (word, hit))| {
+        let word = Token::new(Tone::Dim, *word).tap(hit.tap());
+        // The list of models has the levels too, and `/` leads to the voice.
+        if i == 0 {
+            word
+        } else {
+            word.or(20 - i as u8, "")
+        }
+    });
     Foot {
-        left: left.collect(),
-        right: keys_of(cx, Enter::Start, false),
+        left: folder.into_iter().chain(words).collect(),
+        right,
     }
 }
 
@@ -267,6 +388,8 @@ pub(crate) enum Enter {
     Start,
     /// A list is open, and nothing is written yet.
     Choose,
+    /// It does what a command says.
+    Run,
     /// It opens what was started last.
     Open,
 }
@@ -276,6 +399,7 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let (does, hit) = match enter {
         Enter::Start => ("start", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
+        Enter::Run => ("run", Hit::Start),
         Enter::Open => ("open", Hit::Open),
     };
     let key = if cx.width < WORDS { "↵" } else { "Enter" };
@@ -284,6 +408,31 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
     let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
+}
+
+/// Leads to the page with every key, as long as nothing else needs the room.
+pub(crate) fn all_keys() -> Token {
+    let words = Token::new(Tone::Dim, "? keys").tap(Hit::Keys.tap());
+    words.or(1, "")
+}
+
+/// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.
+pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot {
+    let choice = pick.choice(home);
+    let words = match choice.target {
+        Target::Mission => Token::new(Tone::Dim, "a mission").or(40, ""),
+        Target::Model(family) => {
+            let level = level_in_words(choice.effort, choice.ultra);
+            let (long, short) = (release(family, home), picker::full(family, home));
+            let words = Token::new(Tone::Dim, format!("{long}{level}"));
+            words.or(20, format!("{short}{level}")).or(40, "")
+        }
+    };
+    let name = login(&choice, home).map(|login| Token::new(Tone::Dim, &*login.name).or(10, ""));
+    Foot {
+        left: [words].into_iter().chain(name).collect(),
+        right: keys,
+    }
 }
 
 /// What Ultra does, while it is highlighted.
@@ -301,8 +450,11 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
 
 /// The names that the screen shortens, written out: the release and the login.
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
-    let left = match why(pick, home, cx) {
-        Some(why) => vec![Token::title(Tone::Caution, why, 12)],
+    // In a tall pane it stands beside the folder.
+    let less = picker::less(pick, home).filter(|_| !cx.tall);
+    let less = less.map(|why| in_short(&why, pick, home, cx));
+    let left = match refusal(pick, home, cx).or(less) {
+        Some(why) => vec![why],
         None => written_out(&pick.choice(home), home),
     };
     Foot {
@@ -315,29 +467,63 @@ fn written_out(choice: &Choice, home: &Home) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return vec![Token::new(Tone::Dim, "a manager picks the models")];
     };
+    let login = login(choice, home);
+    whole(&release(family, home), choice.effort, choice.ultra, login)
+}
+
+/// The release as its client writes it, once a login has said it.
+fn release(family: Family, home: &Home) -> String {
     let release = picker::find(home, family).and_then(|m| m.release.clone());
-    let release = release.unwrap_or_else(|| picker::full(family, home));
-    whole(&release, choice.effort, choice.ultra, login(choice, home))
+    release.unwrap_or_else(|| picker::full(family, home))
+}
+
+/// ` max with Ultra`, to stand behind a model. Codex counts Ultra among its levels, as the one
+/// above `max`.
+pub(crate) fn level_in_words(effort: Option<Effort>, ultra: bool) -> String {
+    let (effort, ultra) = match effort {
+        Some(Effort::Ultra) => (Some(Effort::Max), true),
+        effort => (effort, ultra),
+    };
+    let effort = effort.map_or(String::new(), |effort| format!(" {}", effort.name()));
+    let ultra = if ultra { " with Ultra" } else { "" };
+    format!("{effort}{ultra}")
 }
 
 /// `claude-opus-5-6 max with Ultra · alex@example.com`
 fn whole(release: &str, effort: Option<Effort>, ultra: bool, login: Option<&Login>) -> Vec<Token> {
-    let level = effort.map_or(String::new(), |effort| format!(" {}", effort.name()));
-    let ultra = if ultra { " with Ultra" } else { "" };
-    let words = Token::new(Tone::Dim, format!("{release}{level}{ultra}")).or(30, "");
+    let level = level_in_words(effort, ultra);
+    let words = Token::new(Tone::Dim, format!("{release}{level}")).or(30, "");
     let name = login.map(|login| Token::title(Tone::Dim, &*login.name, 12));
     [words].into_iter().chain(name).collect()
 }
 
+/// Whether something else runs than the heading said. For a model that stood in for the default,
+/// the daemon always says that it isn't what the person wants.
+pub(crate) fn changed(ran: &Launched, choice: &Choice, stood_in: bool) -> bool {
+    let family = choice::release(&ran.model).map(|(family, _)| family);
+    let same = |family| {
+        let level = Started::new(family, ran.effort).effort;
+        choice.target == Target::Model(family) && choice.effort == level
+    };
+    ran.changed && !(stood_in && family.is_some_and(same))
+}
+
 /// What runs in the session that was started, or what will once the daemon knows it.
-pub(crate) fn foot_of_started(choice: &Choice, id: &str, home: &Home, cx: &Cx) -> Foot {
+pub(crate) fn foot_of_started(
+    choice: &Choice,
+    stood_in: bool,
+    id: &str,
+    home: &Home,
+    cx: &Cx,
+) -> Foot {
     let session = home.session(id);
     let ran = session.and_then(|session| Some((session, session.launch.as_ref()?)));
     let left = match ran {
         Some((session, ran)) => {
             let logins = &mut home.usage.logins.iter();
             let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
-            whole(&ran.model, ran.effort, choice.ultra && !ran.changed, login)
+            let ultra = choice.ultra && !changed(ran, choice, stood_in);
+            whole(&ran.model, ran.effort, ultra, login)
         }
         None => written_out(choice, home),
     };
@@ -352,12 +538,6 @@ pub(crate) fn said(choice: &Choice, home: &Home) -> String {
     let Target::Model(family) = choice.target else {
         return "a mission".into();
     };
-    let mut words = picker::name(family, home);
-    if let Some(effort) = choice.effort {
-        words = format!("{words} {}", effort.name());
-    }
-    if choice.ultra {
-        words += " with Ultra";
-    }
-    words
+    let level = level_in_words(choice.effort, choice.ultra);
+    format!("{}{level}", picker::name(family, home))
 }

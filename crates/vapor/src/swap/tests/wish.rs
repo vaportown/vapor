@@ -429,6 +429,7 @@ fn login(dir: &Path, kind: ProviderKind, name: &str) -> AccountRecord {
     login
 }
 
+// [limit.other-client]
 /// The person's model, level, and Ultra go along to every client, and the way back leads to
 /// the same ones. It makes no difference whether they were typed or picked in the client.
 #[test]
@@ -517,6 +518,7 @@ fn a_session_is_the_same_in_another_client_and_back_home() {
     assert_eq!(given(Codex, &argv.unwrap().argv), "? ?");
 }
 
+// [limit.other-client]
 /// A login on the way has less than the session needs. It runs the strongest that it has, the
 /// pane says which, and the next login gets the session as it was.
 #[test]
@@ -622,6 +624,61 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
             let argv = runner.build_spawn_spec(&login(&dir, kind, "two"), false);
             assert_eq!(given(kind, &argv.unwrap().argv), runs, "{home:?}, {kind:?}");
         }
+    }
+}
+
+/// Antigravity has one choice of a model for all sessions, and `/model` in any of them changes
+/// it. So each session goes on with the model of its own last answers, whether Vapor saw them
+/// arrive or finds them in the record later. The turn that Vapor runs once on Opus at Gemini's
+/// limit is nobody's choice, and the record doesn't tell it from others.
+#[test]
+fn an_antigravity_session_goes_on_with_its_own_model() {
+    let dir = unique_temp_dir("agy-model");
+    let one = login(&dir, ProviderKind::Antigravity, "one");
+    let record = Path::new(one.config_dir.as_deref().unwrap()).join(format!(
+        "brain/{CONVERSATION}/.system_generated/logs/transcript.jsonl"
+    ));
+    fs::create_dir_all(record.parent().unwrap()).unwrap();
+    let runner = |resume: bool| {
+        let mut config = RunnerConfig::new(ProviderKind::Antigravity, dir.to_string_lossy());
+        config.primer = false;
+        config.resume = resume.then(|| ResumeConversation {
+            id: CONVERSATION.into(),
+            account: one.id.clone(),
+        });
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(one.clone()).unwrap();
+        PtySessionRunner::new(config, store)
+    };
+    let runs = |runner: &PtySessionRunner<LocalPoolStore>| {
+        let argv = runner.build_spawn_spec(&one, false).unwrap().argv;
+        given(ProviderKind::Antigravity, &argv)
+    };
+    let (gemini, opus) = ("gemini-4-neon-high", "claude-opus-5-5-high");
+    let running = runner(false);
+    let mut rows = String::new();
+    for (words, model, after) in [
+        ("Export it.", gemini, format!("{gemini} high")),
+        (CONTINUE_PROMPT, opus, format!("{gemini} high")),
+        ("Go on.", gemini, format!("{gemini} high")),
+        ("Use this one.", opus, format!("{opus} high")),
+    ] {
+        // As version 1.6.3 writes them.
+        let content = format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>");
+        for row in [
+            serde_json::json!({"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE",
+                "content":content}),
+            serde_json::json!({"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE",
+                "model":model,"content":"Done."}),
+        ] {
+            rows.push_str(&format!("{row}\n"));
+            fs::write(&record, &rows).unwrap();
+            running.follow(&one, CONVERSATION, super::running::STEP);
+        }
+        assert_eq!(runs(&running), after, "it runs, after {words:?}");
+        let again = runner(true);
+        again.remember_what_it_resumes();
+        assert_eq!(runs(&again), after, "it opens again, after {words:?}");
     }
 }
 
@@ -739,7 +796,7 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
     config.primer = false;
     config.extra_args = words("--continue");
     let mut runner = PtySessionRunner::new(config, store);
-    runner.name_what_continues();
+    assert_eq!(runner.name_what_continues(), Ok(None));
     runner.remember_what_it_resumes();
     let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
     assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");

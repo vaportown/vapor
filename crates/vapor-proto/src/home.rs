@@ -312,6 +312,9 @@ pub struct ModelRow {
 pub struct Choices {
     /// What Enter does with nothing chosen.
     pub default: Choice,
+    /// What it does while the default has no room, if anything may take its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead: Option<Instead>,
     /// The models that the person saved for a client's name. For the others Vapor chooses.
     pub models: Vec<Family>,
     /// The levels that the person saved. The other models start at the level of `quality`.
@@ -326,6 +329,15 @@ pub struct Choices {
     /// Where the person typed `vapor` last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<TypedIn>,
+}
+
+/// What takes the place of the default for now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instead {
+    /// The model, its effort, and the login that would take the session. It names no folder.
+    pub choice: Choice,
+    /// Why, in a few words without a full stop, such as `Claude is full until 9:48pm`.
+    pub why: String,
 }
 
 /// The folder of a shell in which the person typed `vapor`, and when. It is never their own
@@ -406,6 +418,9 @@ pub struct Session {
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Its client started with Ultra. Nobody reports a change that the person makes there later.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ultra: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
@@ -518,6 +533,19 @@ pub enum Changing {
     Reopening,
 }
 
+/// Body of `PUT /v1/sessions/{id}/sight`: what a client says on its own terminal about its work
+/// and writes into no record. The wrapper sees it there. It is for the session's live line, and
+/// is never stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sight {
+    /// How many agents, commands, and tasks run beside the turn.
+    pub beside: u32,
+    /// The program that runs right now, such as `cargo test`, without what it was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullState {
@@ -525,6 +553,8 @@ pub enum PullState {
     /// Its checks passed, and the merge or a review is still to come.
     Ready,
     Failed,
+    /// It can't merge into its branch as it is.
+    Conflicting,
     Merged,
     ClosedUnmerged,
 }
@@ -650,6 +680,10 @@ pub struct Need {
     /// one key away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub care: bool,
+    /// An agent wrote this request for leave itself, so Vapor couldn't check what it allows. No
+    /// answer is chosen beforehand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
     /// It is about something that went wrong.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
@@ -748,21 +782,32 @@ pub struct Mission {
 pub struct MissionFuel {
     /// In the last seven days.
     pub week: u32,
-    /// Since the mission began, or since `since`.
+    /// Since the mission began.
     pub all: u32,
-    /// When Vapor began to count, for a mission that is older.
+    /// Where something is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<Secs>,
-    /// Some of the use in these seven days has no price, so `week` is the least it can be.
-    /// With 0, nobody knows.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub week_at_least: bool,
-    /// The same for `all`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub all_at_least: bool,
-    /// Its part of what Vapor saw all sessions use in these seven days, in percent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub share: Option<u8>,
+    pub gap: Option<Gap>,
+}
+
+/// Some of the use has no price, or was never counted, so a number is the least it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gap {
+    /// In the last seven days, and so in both numbers.
+    Week,
+    /// Only before that.
+    All,
+}
+
+impl MissionFuel {
+    /// With a `week` of 0, nobody knows.
+    pub fn week_at_least(&self) -> bool {
+        self.gap == Some(Gap::Week)
+    }
+
+    pub fn all_at_least(&self) -> bool {
+        self.gap.is_some()
+    }
 }
 
 // ---- Usage ----
@@ -927,9 +972,27 @@ pub struct Usage {
     pub outlook: Outlook,
     /// Grouped by client, the soonest reset first. That is the order Vapor uses them in.
     pub logins: Vec<Login>,
+    /// What each client's logins have together, in the same order. An earlier daemon sends
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<ClientUse>,
     /// All logins together that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUse {
+    pub client: Client,
+    /// The same forecast as for all logins, from this client's alone.
+    pub outlook: Outlook,
+    /// Percent left. 100 is a full week on every login that can take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
+    /// The login that takes over once the one in use is empty. While none is in use, it's the
+    /// one that the next session gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 // ---- The whole screen ----
@@ -1053,6 +1116,7 @@ impl Home {
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             },
             models: Vec::new(),
@@ -1064,6 +1128,7 @@ impl Home {
                     folder: None,
                     login: None,
                 },
+                instead: None,
                 models: Vec::new(),
                 efforts: Vec::new(),
                 quality: Quality::Best,
@@ -1264,6 +1329,10 @@ pub enum HomeRequest {
         /// Keep the limits of a closed session whose request came back to the prompt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        /// The default, while `choice` stands in for it as [`Choices::instead`] said. The session
+        /// goes back to it later. When something else would start by then, nothing does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instead_of: Option<Choice>,
     },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {
@@ -1509,6 +1578,7 @@ mod tests {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         }
     }
@@ -1582,11 +1652,20 @@ mod tests {
                 folder: Some("/src/api".into()),
                 login: None,
             },
+            instead_of: None,
         };
         let line = r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#;
         assert_eq!(serde_json::to_string(&start).unwrap(), line);
         // An earlier version saved choices like this one, without a login.
         assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
+        let mut wanted = start;
+        if let HomeRequest::Start { instead_of, .. } = &mut wanted {
+            *instead_of = Some(Home::empty().choices.default);
+        }
+        let default = r#","instead_of":{"target":{"model":"opus"},"effort":"max"}}"#;
+        let line = format!("{}{default}", line.strip_suffix('}').unwrap());
+        assert_eq!(serde_json::to_string(&wanted).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(&line).unwrap(), wanted);
         let answer = HomeRequest::Answer {
             need: "n".into(),
             seen: "s".into(),
@@ -1728,7 +1807,7 @@ mod tests {
             Live::Beside(12),
         ];
         assert_eq!(home.live("s0"), lines);
-        let moves = [Live::Changing(Changing::Login("claude:tal".into()))];
+        let moves = [Live::Changing(Changing::Login("claude:work".into()))];
         assert_eq!(home.live("s5"), moves);
         assert_eq!(home.live("s6"), [Live::Changing(Changing::Compacting)]);
         assert_eq!(home.live("s7"), [Live::Changing(Changing::Reopening)]);
@@ -1787,6 +1866,11 @@ mod tests {
         let added = r#","code":"api","fuel":{"week":1840,"all":12690}"#;
         assert_eq!(line.len(), earlier.len() + added.len());
         assert!(line.contains(added), "{line}");
+        assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
+        mission.fuel.as_mut().unwrap().gap = Some(Gap::Week);
+        let line = serde_json::to_string(&mission).unwrap();
+        assert!(line.contains(r#","gap":"week"}"#), "{line}");
+        assert!(line.len() <= earlier.len() + 60, "{line}");
         assert_eq!(serde_json::from_str::<Mission>(&line).unwrap(), mission);
     }
 

@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
+use vapor_proto::home::Sight;
 use vapor_proto::{AdoptSessionRequest, LimitProgress, PoolEvent, dispatch::Attachment};
 use vapor_providers::mission_receipts;
 use vapor_providers::session_options::WithOptions;
@@ -34,6 +35,8 @@ pub(super) enum ToDaemon {
     Restart,
     /// What became of the inbox message with this id.
     InboxSettled(String, &'static str),
+    /// What the client's terminal shows of its work.
+    Sight(Sight),
 }
 
 impl ToDaemon {
@@ -206,6 +209,25 @@ impl Report {
     }
 }
 
+/// The daemon keeps the last sight and nothing else, so only the newest one matters, and a daemon
+/// that started anew has none.
+#[derive(Default)]
+struct Seen {
+    sight: Sight,
+    retry: Option<Instant>,
+}
+
+impl Seen {
+    async fn send(&mut self, client: &VaporClient, session: &str) {
+        let sent = client.tell_sight(session, &self.sight).await;
+        self.retry = sent.is_err().then(|| Instant::now() + REPORT_AGAIN);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sight == Sight::default()
+    }
+}
+
 /// The client closes one request before opening another. The daemon tracks
 /// them by ID, so a new request cannot close the one it already knows about.
 #[derive(Default)]
@@ -263,17 +285,20 @@ pub(super) async fn tell(
     let mut activity: Option<Report> = None;
     let mut title: Option<Report> = None;
     let mut approvals = Approvals::default();
+    let mut seen = Seen::default();
     let mut start = daemon_start(&client);
     let mut check = tokio::time::interval_at(Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let due = [activity.as_mut(), title.as_mut(), approvals.next()]
+        // Answers go first. After a restart, a hook that waited is about to get its review.
+        let due = [approvals.next(), activity.as_mut(), title.as_mut()]
             .into_iter()
             .flatten()
             .filter_map(|report| Some((report.retry?, report)))
             .min_by_key(|(at, _)| *at);
         let registering = binding.as_ref().and_then(|b| b.retry);
-        let next = registering.or_else(|| due.as_ref().map(|r| r.0));
+        let reporting = due.as_ref().map(|r| r.0).into_iter().chain(seen.retry);
+        let next = registering.or_else(|| reporting.min());
         let receive = async {
             loop {
                 tokio::select! {
@@ -305,6 +330,8 @@ pub(super) async fn tell(
                         && let Some(waits) = binding.take()
                     {
                         binding = register(&client, waits.registration, waits.pause).await;
+                    } else if seen.retry == next {
+                        seen.send(&client, &session).await;
                     } else if let Some((_, report)) = due {
                         report.send(&client).await;
                     }
@@ -320,15 +347,21 @@ pub(super) async fn tell(
                     binding = register(&client, last.registration, AGAIN).await;
                 }
                 let now = Instant::now();
-                for report in [&mut activity, &mut title, &mut approvals.current]
-                    .into_iter()
-                    .flatten()
+                for report in [
+                    &mut activity,
+                    &mut title,
+                    &mut approvals.closing,
+                    &mut approvals.current,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     // The persistent log can remember an ID even if the session
                     // table lost that change. This is a fresh report of current state.
                     report.id = None;
                     report.retry = Some(now);
                 }
+                seen.retry = (!seen.is_empty()).then_some(now);
             }
             Some(ToDaemon::End(mut end)) => {
                 if end.progress.is_none()
@@ -340,6 +373,7 @@ pub(super) async fn tell(
                 title = None;
                 binding = None;
                 approvals = Approvals::default();
+                let seen = std::mem::take(&mut seen);
                 if matches!(
                     client
                         .report_progress(&end.event, &mut None, end.progress.as_ref())
@@ -347,6 +381,10 @@ pub(super) async fn tell(
                     Ok(Sent::Accepted)
                 ) {
                     end.home = None;
+                }
+                if !seen.is_empty() {
+                    // Nobody would take it back later.
+                    let _ = client.tell_sight(&session, &Sight::default()).await;
                 }
             }
             Some(ToDaemon::Event(event, settled, progress)) => {
@@ -382,6 +420,15 @@ pub(super) async fn tell(
                 }
                 if let Some(settled) = settled {
                     let _ = settled.send(());
+                }
+            }
+            Some(ToDaemon::Sight(sight)) => {
+                seen.sight = sight;
+                if registering.is_some() {
+                    // The daemon can only place it once it knows this wrapper.
+                    seen.retry = Some(Instant::now());
+                } else {
+                    seen.send(&client, &session).await;
                 }
             }
             // Best effort: a message the daemon never hears about is offered again,
@@ -609,6 +656,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_given_during_an_outage_arrives_first_after_a_restart() {
+        let (listener, says, telling, client) = wrapper();
+        let (idle, answered) = (
+            activity(SessionActivity::Idle),
+            approval(1, ApprovalState::Answered),
+        );
+        let began = Instant::now();
+        while_daemon_is_away(&listener, async {
+            offer(&says, approval(1, ApprovalState::Escalated)).await;
+            offer(&says, answered.clone()).await;
+            offer(&says, idle.clone()).await;
+        })
+        .await;
+        client.daemon_restarted().notify_one();
+        answer(&listener, "GET /v2/meta ", 404).await;
+        assert_eq!(reported(&listener, 204).await, answered);
+        assert!(began.elapsed() < REPORT_AGAIN, "it waited for the next try");
+        assert_eq!(reported(&listener, 204).await, idle);
+        drop(says);
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_failed_answer_closes_the_old_approval_before_the_next_one_arrives() {
         let (listener, says, telling, _) = wrapper();
         let first = approval(1, ApprovalState::Escalated);
@@ -746,6 +816,67 @@ mod tests {
         ));
         telling.await.unwrap();
         assert_eq!(saved(home.path()), None);
+    }
+
+    #[tokio::test]
+    async fn the_newest_sight_reaches_the_daemon_and_the_one_after_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (listener, says, telling, client) = wrapper();
+        let sight = async |status| {
+            let body = answer(&listener, "PUT /v1/sessions/s/sight ", status).await;
+            serde_json::from_value::<Sight>(body).unwrap()
+        };
+        let sees = |beside, runs: Option<&str>| Sight {
+            beside,
+            runs: runs.map(str::to_owned),
+        };
+        let last = sees(9, None);
+        for (seen, status) in [
+            (sees(3, Some("cargo test")), 204),
+            (sees(12, Some("git push")), 503),
+            (last.clone(), 503),
+        ] {
+            assert!(says.send(ToDaemon::Sight(seen.clone())).is_ok());
+            assert_eq!(sight(status).await, seen);
+        }
+        // The sender takes this after it has heard that the last one didn't arrive.
+        let idle = activity(SessionActivity::Idle);
+        tokio::join!(offer(&says, idle.clone()), async {
+            answer(&listener, "GET /v2/meta ", 404).await;
+            assert_eq!(reported(&listener, 204).await, idle);
+        });
+        advance_retry().await;
+        assert_eq!(sight(204).await, last);
+        client.daemon_restarted().notify_one();
+        assert_eq!(sight(204).await, last);
+        assert_eq!(reported(&listener, 204).await, idle);
+
+        // It ends with the wrapper, and nobody else takes the sight back.
+        assert!(says.send(ended(home.path())).is_ok());
+        drop(says);
+        let end = reported(&listener, 204).await;
+        assert!(matches!(end, PoolEvent::SessionEnded { .. }));
+        assert_eq!(sight(204).await, Sight::default());
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_hears_a_sight_once() {
+        let (listener, says, telling, _) = wrapper();
+        let sight = Sight {
+            beside: 3,
+            runs: None,
+        };
+        assert!(says.send(ToDaemon::Sight(sight)).is_ok());
+        answer(&listener, "PUT /v1/sessions/s/sight ", 404).await;
+        let idle = activity(SessionActivity::Idle);
+        advance_retry().await;
+        tokio::join!(offer(&says, idle.clone()), async {
+            answer(&listener, "GET /v2/meta ", 404).await;
+            assert_eq!(reported(&listener, 204).await, idle);
+        });
+        drop(says);
+        telling.await.unwrap();
     }
 
     #[tokio::test]

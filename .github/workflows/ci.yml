@@ -50,8 +50,11 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci.sh restore "$GITHUB_JOB"
+        run: bash scripts/ci.sh restore "${BUILD:-$GITHUB_JOB}"
       - run: bash scripts/verify-repo.sh
+      - name: Check that the Mac's jobs have every test together
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci.sh every_test core programs rest
       - name: Check dependency advisories, licenses, bans, and sources
         if: ${{ !cancelled() }}
         run: |
@@ -76,7 +79,7 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: build-${{ github.job }}
+          name: build-${{ env.BUILD || github.job }}
           path: ${{ runner.temp }}/build.tar.zst
           if-no-files-found: error
           compression-level: 0
@@ -123,19 +126,35 @@ jobs:
       - *pack
       - *save
 
+  # A Mac needs ten minutes to compile everything, so three of them share the packages.
   mac:
+    name: mac ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, programs, rest]
     runs-on: macos-latest
     timeout-minutes: 45
+    env:
+      BUILD: mac-${{ matrix.part }}
     steps:
       - *checkout
       - *rust
       - *restore
-      - *clippy
-      - run: cargo test --locked --workspace --no-fail-fast
+      # With this program inside, the tests hear a recorded prompt.
+      - name: Build the program that listens
+        if: matrix.part == 'rest'
+        run: |
+          sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
+          echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
+      - run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+        if: matrix.part == 'core'
+      - run: bash scripts/ci.sh tests ${{ matrix.part }}
         if: ${{ !cancelled() }}
-      - *long
+      - run: bash scripts/ci.sh long ${{ matrix.part }}
+        if: ${{ !cancelled() }}
       - name: Upgrade over a running daemon
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'programs' }}
         run: python3 scripts/test-install.py scripts/install.sh target/debug/vapord
       - *pack
       - *save

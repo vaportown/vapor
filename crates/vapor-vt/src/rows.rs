@@ -44,6 +44,87 @@ pub(crate) const fn display_width(ch: char) -> usize {
     1
 }
 
+/// Whether every terminal gives `ch` one column. Marks, joiners, and selectors take none, and
+/// emoji and East Asian wide characters take two. The scripts from Devanagari to Khmer hold
+/// marks in most words, so none of their characters count.
+pub(crate) const fn one_column(ch: char) -> bool {
+    (ch < '\u{300}' && ch != '\u{ad}')
+        || !matches!(
+            ch as u32,
+            0xAD
+                | 0x300..=0x36F
+                | 0x483..=0x489
+                | 0x591..=0x5C7
+                | 0x600..=0x605
+                | 0x610..=0x61C
+                | 0x64B..=0x65F
+                | 0x670
+                | 0x6D6..=0x6ED
+                | 0x700..=0x109F
+                | 0x1100..=0x11FF
+                | 0x135D..=0x135F
+                | 0x1700..=0x1CFF
+                | 0x1DC0..=0x1DFF
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0x20D0..=0x20FF
+                | 0x231A..=0x231B
+                | 0x2329..=0x232A
+                | 0x23E9..=0x23EC
+                | 0x23F0
+                | 0x23F3
+                | 0x25FD..=0x25FE
+                | 0x2614..=0x2615
+                | 0x2630..=0x2637
+                | 0x2648..=0x2653
+                | 0x267F
+                | 0x268A..=0x268F
+                | 0x2693
+                | 0x26A1
+                | 0x26AA..=0x26AB
+                | 0x26BD..=0x26BE
+                | 0x26C4..=0x26C5
+                | 0x26CE
+                | 0x26D4
+                | 0x26EA
+                | 0x26F2..=0x26F3
+                | 0x26F5
+                | 0x26FA
+                | 0x26FD
+                | 0x2705
+                | 0x270A..=0x270B
+                | 0x2728
+                | 0x274C
+                | 0x274E
+                | 0x2753..=0x2755
+                | 0x2757
+                | 0x2795..=0x2797
+                | 0x27B0
+                | 0x27BF
+                | 0x2B1B..=0x2B1C
+                | 0x2B50
+                | 0x2B55
+                | 0x2CEF..=0x2CF1
+                | 0x2D7F
+                | 0x2DE0..=0x2DFF
+                | 0x2E80..=0x303E
+                | 0x3040..=0xA4CF
+                | 0xA66F..=0xA67D
+                | 0xA69E..=0xA69F
+                | 0xA6F0..=0xA6F1
+                | 0xA800..=0xD7FF
+                | 0xF900..=0xFAFF
+                | 0xFB1E
+                | 0xFE00..=0xFE6F
+                | 0xFEFF..=0xFF60
+                | 0xFF9E..=0xFFA0
+                | 0xFFE0..=0xFFE6
+                | 0xFFF0..=0xFFFB
+                | 0x1_0000..
+        )
+}
+
 /// The columns `text` takes as the client measured it when it wrapped its rows.
 pub(crate) fn text_width(text: &str) -> usize {
     text.chars().map(display_width).sum()
@@ -68,7 +149,8 @@ pub(crate) fn is_blank(line: &str) -> bool {
 
 /// Normalizes purely typographic character variants that CLIs drift between across releases:
 /// ASCII case, no-break space (`\u{a0}` -> `' '`), curly apostrophes (`’`, `‘`, `ʼ` -> `'`),
-/// and curly double quotes (`“`, `”` -> `"`).
+/// and curly double quotes (`“`, `”` -> `"`). Codex draws the Control key as `⌃` on a Mac and as
+/// `^` on Linux.
 /// Non-ASCII letters (such as Cyrillic lookalikes) are left untouched so homoglyphs never match.
 #[inline]
 pub(crate) const fn norm_char(c: char) -> char {
@@ -76,6 +158,7 @@ pub(crate) const fn norm_char(c: char) -> char {
         '\u{a0}' => ' ',
         '’' | '‘' | 'ʼ' => '\'',
         '“' | '”' => '"',
+        '⌃' => '^',
         _ => c.to_ascii_lowercase(),
     }
 }
@@ -319,11 +402,6 @@ pub(crate) fn split_once_hint_sep(text: &str) -> Option<(&str, &str)> {
     text.split_once(is_hint_separator)
 }
 
-/// Splits `text` on the last `is_hint_separator`.
-pub(crate) fn rsplit_once_hint_sep(text: &str) -> Option<(&str, &str)> {
-    text.rsplit_once(is_hint_separator)
-}
-
 /// A row without the vertical edges of a box drawn around it.
 pub(crate) fn strip_box_frame(line: &str) -> &str {
     let mut s = line.trim();
@@ -334,6 +412,50 @@ pub(crate) fn strip_box_frame(line: &str) -> &str {
         s = rest.trim_end();
     }
     s
+}
+
+/// Whether `row` is a rule as wide as `rule` with the session's title set into it, as Claude
+/// Code draws it: `──────── Dinner plans ─`. A long title leaves only the last dash. Programs
+/// disagree about the width of some symbols, so each one in the title may be off by a column.
+pub(crate) fn is_title_rule(row: &str, rule: &str) -> bool {
+    let row = row.trim_end();
+    let odd = row
+        .chars()
+        .filter(|c| !c.is_ascii() && !matches!(c, '─' | '…'))
+        .count();
+    row.strip_suffix(" ─")
+        .is_some_and(|title| !title.trim_matches(['─', ' ']).is_empty())
+        && text_width(row).abs_diff(text_width(rule.trim_end())) <= odd
+}
+
+/// The client repeats one character from the first column across the dialog.
+pub(crate) fn is_frame_rule(line: &str, glyph: char) -> bool {
+    line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
+}
+
+/// `lines` without the title rule that Claude Code's classic renderer leaves directly under a
+/// dialog, as the screen's last row. It is the top of the editor that the dialog replaces, so
+/// it says nothing about the dialog. When the dialog's own rules are off the screen, any row
+/// in the shape of a title rule counts.
+pub(crate) fn above_title_rule(lines: &[String]) -> &[String] {
+    let Some(last) = lines.iter().rposition(|row| !is_blank(row)) else {
+        return lines;
+    };
+    let above = &lines[..last];
+    let rule = above
+        .iter()
+        .rev()
+        .find(|row| {
+            ['─', '▔', '╌']
+                .iter()
+                .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
+        })
+        .unwrap_or(&lines[last]);
+    if above.last().is_some_and(|row| !is_blank(row)) && is_title_rule(&lines[last], rule) {
+        above
+    } else {
+        lines
+    }
 }
 
 /// A row of rules and box corners only.

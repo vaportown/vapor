@@ -3,29 +3,35 @@
 
 //! Antigravity writes a row for each step, and the results of a step's calls right after it.
 
-use super::{Shelf, came_back, edited, failed_tool, printed, stopped, unsuccessful, whole};
+use super::{Shelf, came_back, doing, edited, failed_tool, printed, stopped, unsuccessful, whole};
+use crate::antigravity::parse_rfc3339_to_unix_secs;
 use crate::completed_turn::agy_step_text;
 use serde_json::Value;
-use vapor_proto::home::{LineKind, Moment, MomentKind};
+use vapor_proto::home::{LineKind, Live, Moment, MomentKind, Secs};
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     let step = row["step_index"].as_u64().unwrap_or_default();
     let text = agy_step_text(row).unwrap_or_default();
+    shelf.tasks.row(row);
     match row["type"].as_str().unwrap_or_default() {
         "USER_INPUT" => {
-            // The client adds facts of its own around the person's words.
-            let asked = text.split_once("<USER_REQUEST>").map_or(text, |cut| cut.1);
-            let asked = asked
-                .split_once("</USER_REQUEST>")
-                .map_or(asked, |cut| cut.0);
-            shelf.words(MomentKind::Asked, asked);
+            // Its steps were for the request before.
+            shelf.calls.stop();
+            shelf.list = None;
+            shelf.words(MomentKind::Asked, text);
         }
         "PLANNER_RESPONSE" => {
             shelf.words(MomentKind::Said, text);
+            // The agent has the results of all calls that it made before.
+            shelf.calls.stop();
             let calls = row["tool_calls"].as_array().into_iter().flatten();
             for (n, made) in calls.enumerate() {
-                let result = step.wrapping_add(n as u64 + 1);
-                call(shelf, &result.to_string(), made);
+                let result = step.wrapping_add(n as u64 + 1).to_string();
+                shelf.calls.begin(&result, does(made), shelf.now);
+                if made["name"] == "update_steps" {
+                    shelf.list = list(&made["args"]["steps"]);
+                }
+                call(shelf, &result, made);
             }
         }
         _ => {
@@ -34,11 +40,55 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
                 status,
                 "DONE" | "ERROR" | "FAILED" | "CANCELED" | "CANCELLED" | "INTERRUPTED" | "HALTED"
             );
-            if let Some(moment) = shelf.result(&step.to_string(), finished) {
+            let step = step.to_string();
+            // What still runs goes on in the background, and the agent doesn't wait for it.
+            if finished || status == "RUNNING" {
+                shelf.calls.end(&step, completed(text).unwrap_or(shelf.now));
+            }
+            if let Some(moment) = shelf.result(&step, finished) {
                 result(moment, row, text);
             }
         }
     }
+}
+
+/// What a call does, for the line under its session. A tool that isn't here says nothing about
+/// the work, such as the one that asks the person.
+fn does(call: &Value) -> Option<String> {
+    let args = &call["args"];
+    let file = |verb| Some(doing::file(verb, args["Path"].as_str()));
+    match call["name"].as_str()? {
+        "run_command" => {
+            let script = args["CommandLine"].as_str();
+            Some(doing::command(script.unwrap_or_default()))
+        }
+        "read_file" => file("Reading"),
+        "edit_file" => file("Editing"),
+        "write_file" => file("Writing"),
+        "search_web" => Some("Searching the web".into()),
+        _ => None,
+    }
+}
+
+/// How far the agent is in its own list of steps, counted as the client does above its prompt.
+/// The list says nothing any more once no step is open.
+fn list(steps: &Value) -> Option<Live> {
+    let steps = steps.as_array()?;
+    let are = |states: &[&str]| {
+        let is = |step: &&Value| states.contains(&step["status"].as_str().unwrap_or_default());
+        steps.iter().filter(is).count() as u32
+    };
+    (are(&["pending", "in_progress"]) > 0).then(|| Live::Steps {
+        name: "Steps".into(),
+        done: are(&["done"]),
+        of: steps.len() as u32,
+    })
+}
+
+/// A result has its times above it.
+fn completed(text: &str) -> Option<Secs> {
+    let mut lines = text.lines().take(2);
+    lines.find_map(|line| parse_rfc3339_to_unix_secs(line.strip_prefix("Completed At: ")?))
 }
 
 fn call(shelf: &mut Shelf, id: &str, call: &Value) {

@@ -306,6 +306,7 @@ fn reading(account: &Account) -> ClaudeUsageReport {
     }
 }
 
+// [limit.claim]
 #[test]
 fn a_reset_is_for_the_moment_before_the_limit_or_before_it_ends() {
     // Thursday, 17 December 2026, 3pm UTC.
@@ -397,6 +398,7 @@ async fn a_page_without_an_offer_waits_an_hour() {
     assert_eq!((scene.presses(), scene.used().await), (1, 0));
 }
 
+// [limit.claim]
 #[tokio::test(start_paused = true)]
 async fn vapor_uses_a_reset_just_before_the_limit() {
     let scene = Scene::new(9_800).await;
@@ -611,7 +613,7 @@ fn the_last_call_can_come_before_the_next_retry() {
     assert_eq!(retry_at(last, Some(end), TRY_AGAIN), last + TRY_AGAIN);
 }
 
-// [usage.actions] The button can be disabled from the first time Vapor sees it.
+// [limit.claim] [usage.actions] The button can be disabled from the first time Vapor sees it.
 #[tokio::test(start_paused = true)]
 async fn a_disabled_reset_gets_one_reminder_at_the_last_call() {
     let scene = Scene::new(4_000).await;
@@ -1421,4 +1423,46 @@ async fn a_person_claims_when_they_like() {
     let none = claim().await.unwrap();
     assert_eq!(none.status, ClaimResetStatus::Unavailable);
     assert_eq!(none.reason.as_deref(), Some("Vapor Browser isn't running."));
+}
+
+// [limit.wait] A session hears which reset Vapor may claim, and since when a claim runs. It
+// hears of one until the numbers are in, or until nothing came of it.
+#[tokio::test(start_paused = true)]
+async fn sessions_hear_of_a_free_reset_and_of_its_claim() {
+    use vapor_core::order::FreeReset;
+    let scene = Scene::new(9_800).await;
+    let hears = async || {
+        let row = scene.state.local_snapshot().await.accounts.remove(0);
+        vapor_providers::at_limit::Notes::of(&row).reset
+    };
+    assert_eq!(hears().await, None, "Vapor hasn't looked for offers yet");
+    scene.pass().await;
+    let offer = FreeReset {
+        ends: Some(scene.ends),
+        claimed_at: None,
+    };
+    assert_eq!(hears().await, Some(offer));
+
+    // Claude may take a while to count the press, or never do.
+    scene.change(|account| (account.used, account.ignores) = (BasisPoints(9_900), true));
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let claimed = scene
+        .state
+        .claim_claude_reset(row, ClaimRequester::Unattended, TURN_WITHIN);
+    assert_eq!(claimed.await.status, ClaimResetStatus::Submitted);
+    let runs = hears().await.expect("the claim is under way");
+    let since = runs.claimed_at.unwrap();
+    assert!(since <= DaemonState::now_secs());
+    // A second claim doesn't end the first one's wait.
+    drop(scene.state.claiming(&scene.id));
+    assert_eq!(hears().await, Some(runs));
+    scene.rest().await;
+    assert_eq!(scene.presses(), 1);
+    assert_eq!(hears().await, None, "the only offer is used up");
+
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.turn_off_claims().await;
+    let row = scene.state.local_snapshot().await.accounts.remove(0);
+    assert_eq!(vapor_providers::at_limit::Notes::of(&row).reset, None);
 }

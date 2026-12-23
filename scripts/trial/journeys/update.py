@@ -47,7 +47,9 @@ def goes_on(home, session, request, login="bea@example.com"):
     client = until(found, lambda: f"{session.name} doesn't go on: {(session.tab or home.app).text()[-300:]}", 90)
     told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
     file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
-    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{home.client(str(client['pid']))['id']}.jsonl")
+    # The client gets a new ID with the copy of the conversation. The digits of its pid can be part of any other ID.
+    same = lambda: next((c["id"] for c in home.clients() if c["pid"] == client["pid"]), None)
+    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{until(same, f'the client of {session.name} ended')}.jsonl")
     home.check(any(request in f.read_text() for f in files), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
     home.check(client["login"] == login, f"{session.name} goes on as {client['login']}")
     if session.tab:
@@ -272,19 +274,19 @@ def questions(home):
     time.sleep(2)  # The second `vapor ask` has asked by then.
     screen.picture("three-questions")
     screen.tap("crimson")
-    screen.misses("Which colour?")
+    screen.misses("Which colour?", cols=54)
     code, words = until(lambda: ended(home, painter)[1:], "the answer didn't reach `vapor ask`")[0]
     home.check(code == 0 and "crimson" in words, f"`vapor ask` ended with {code}: {words}")
     painter.tab.sees("The door is painted.")
     screen.sees("Which side?", "hinge left")
     screen.tap("hinge left")
-    screen.misses("Which side?")
+    screen.misses("Which side?", cols=54)
     # Right after an update that took 11 to 15 seconds on every machine.
     typed = until(lambda: prompts(home, hanger)[1:], "the session that doesn't wait didn't hear of its answer", 45)[0]
     home.check("Which side?" in typed and "hinge left" in typed, f"the session got: {typed}")
     screen.sees("Which size?")
     until(lambda: not me.feed()["needs"], "a question whose time is over stays in the queue", within=max(1, end - time.time()) + 40)
-    screen.misses("Which size?")
+    screen.misses("Which size?", cols=54)
 
     # Two programs of one session ask the same. The person sees one question, and both get the answer.
     lamp = "vapor ask 'Which lamp?' --choice brass --choice glass"
@@ -293,7 +295,7 @@ def questions(home):
     time.sleep(3)  # The second one has asked by then.
     home.check(len(me.feed()["needs"]) == 1, f"one question of two programs, and the queue has {[n['text'] for n in me.feed()['needs']]}")
     screen.tap("glass")
-    screen.misses("Which lamp?")
+    screen.misses("Which lamp?", cols=54)
     code, words = until(lambda: ended(home, buyer)[1:], "the answer didn't reach both programs")[0]
     home.check(code == 0 and re.findall('"value": "(.*?)"', words) == ["glass"] * 2 and len(set(re.findall('"id": "(.*?)"', words))) == 1,
                f"the two `vapor ask` ended with {code}: {words}")
@@ -327,7 +329,7 @@ def requests(home):
     screen = me.update()
     screen.sees("Waiting for you to approve a command", "Open")
     screen.picture("three-requests")
-    for left in (2, 1, 0):
+    for _ in sessions:
         screen.tap("Open")
         front = home.front("rm -rf")
         client = next(c for c in ("claude", "codex", "agy") if f"rm -rf {c}-build" in front)
@@ -335,7 +337,8 @@ def requests(home):
         session = sessions[("claude", "codex", "agy").index(client)]
         got = until(lambda: answers(home, session), f"the answer in the pane didn't reach {client}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (client != "codex"), f"{client} got {got}")
-        until(lambda: screen.text().count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text()[:400]}")
+        # While it waits, the queue and the list write this, and no row is too narrow for it.
+        until(lambda: f"! {client}" not in screen.text(54), lambda: f"{client} is answered, and the screen still says {screen.text(54)[:400]}")
 
     me.moved(*sessions)
     before = {s.name: len(answers(home, s)) for s in sessions}
@@ -346,7 +349,7 @@ def requests(home):
         screen.tap(answer)
         got = until(lambda: answers(home, session)[before[session.name]:], f"“{answer}” didn't reach {session.name}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (answer == "Allow once"), f"{session.name} should get “{answer}” and got {got}")
-        screen.misses(f"rm -rf {session.name}-dist")
+        screen.misses(f"rm -rf {session.name}-dist", cols=54)
     me.has(*sessions)
 
     asks = sessions[2]
@@ -379,7 +382,7 @@ mode = "auto"
 """
 
 
-@journey("settings.kept", "usage.login", "usage.actions", limit=290)
+@journey("settings.on", "usage.login", "usage.actions", limit=290)
 def settings(home):
     """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
     home.approvals("review")
@@ -428,7 +431,7 @@ def settings(home):
     home.say("config.toml after the way back:", [line for line in config.read_text().splitlines() if line not in CONFIG.splitlines()])
     me.update()
     until(lambda: {**kept(), "other-clients": False} == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
-    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off", finding="37 of the rehearsal")
+    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off")
     home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
     me.all_well()
 
@@ -486,7 +489,7 @@ def came_over(me, cake):
         home.check(len(lines) == len(set(lines)), f"the log of “{name}” has a line twice: {lines}")
 
 
-@journey("missions.list", "missions.next-check", "missions.stop", limit=290)
+@journey("missions.list", "missions.wait", "missions.stop", limit=290)
 def missions(home):
     """Missions come over once, and what the old version does with them later counts, but starts nothing."""
     home.approvals("off")
@@ -591,7 +594,7 @@ def missions_at_work(home):
     screen.sees("Which colour?", "crimson", "Which wood?")
     screen.picture("missions-at-work")
     screen.tap("crimson")
-    screen.misses("Which colour?")
+    screen.misses("Which colour?", cols=54)
     until(lambda: lines("gate", "crimson"), lambda: f"the answer isn't in the mission's log: {now_missions(me)['gate']}")
     until(lambda: any("crimson" in call["prompt"] for call in home.calls("manager turn")), "no manager hears of the answer", 60)
     goes_on(page, ["shell", "echo '{}' | vapor mission checkpoint --json-stdin"], ["shell", "vapor mission log --result 'The page is written.'"])
@@ -621,7 +624,7 @@ def missions_at_work(home):
         home.check(len(lines(name, words)) == 1, f"“{words}” stands in the log of “{name}” {len(lines(name, words))} times")
     state, line, _ = now_missions(me)["roof"]
     home.check(state == "paused" and "previous version" in line, f"a mission whose session ended in the old version is {state} with “{line}”")
-    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}", finding="38 of the rehearsal")
+    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}")
     passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
     home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")
     screen.picture("missions-in-the-end")

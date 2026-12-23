@@ -6,7 +6,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::StatusCode;
 use serde_json::json;
 use tower::ServiceExt;
-use vapor_core::missions::{Folder, Login, Outcome, Room, Seen, View};
+use vapor_core::missions::{Folder, Full, Login, Outcome, Room, Seen, View};
 use vapor_proto::home::Client;
 use vapor_proto::missions::{Edit, FACET, ManagerAnswer, Reply as Said, Request, Schedule, facet};
 use vapor_proto::{
@@ -220,6 +220,79 @@ async fn only_the_person_and_its_own_chat_change_a_mission() {
     assert_eq!(nobody.status(), StatusCode::UNAUTHORIZED);
 }
 
+// [missions.limit]
+#[tokio::test]
+async fn a_chat_that_wants_a_higher_limit_asks_the_person_and_changes_nothing() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (_, chat) = session(&state, "talk", Some((&id, Role::Chat))).await;
+    let set = |limit| Request::Edit {
+        mission: Some(id.clone()),
+        edit: Edit {
+            limit: Some(limit),
+            ..Edit::default()
+        },
+    };
+    let limit = || read(&state, &[], &[])[0].limit;
+    for fuel in [500, 400] {
+        let said = ask(&state, &chat, &set(Limit::Fuel(fuel))).await;
+        assert!(!refused(&said), "{said:?}");
+        assert_eq!(limit(), Some(fuel));
+    }
+    let raise = |fuel| (Limit::Fuel(fuel), "Raise it to 1,500");
+    for (more, choice) in [raise(1_500), (Limit::Off, "Take the limit away")] {
+        let said = ask(&state, &chat, &set(more)).await;
+        let Said::Refused { say } = said else {
+            panic!("{said:?}")
+        };
+        assert!(say.contains("Vapor asks them now"), "{say}");
+        assert_eq!(limit(), Some(400));
+        let mut needs = crate::home::needs::read(&state);
+        needs.retain(|need| need.text.contains("The limit is 400 fuel."));
+        let [need] = &needs[..] else {
+            panic!("{needs:?}")
+        };
+        assert_eq!(need.mission.as_ref(), Some(&id));
+        let vapor_proto::home::Reply::One { answers } = &need.reply else {
+            panic!("{need:?}")
+        };
+        let answers: Vec<_> = answers.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(answers, [choice, "Keep 400", "Other…"]);
+    }
+    assert!(!refused(&ask(&state, "person", &set(Limit::Off)).await));
+    assert_eq!(limit(), None);
+}
+
+#[tokio::test]
+async fn a_mission_at_its_limit_says_until_when() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let mission = state.vapor_store().unwrap().mission_record(&id);
+    let until = Some(DaemonState::now_secs() + 2 * 24 * 60 * 60);
+    let full = json!({"limit": {"full": {"limit": 1_500, "until": until}}});
+    let mut listed = Listed {
+        mission: MissionRecord {
+            limit: Some(1_500),
+            status_line: "Two tests are left.".into(),
+            ..mission.unwrap().unwrap()
+        },
+        manager: full.to_string(),
+        log: Vec::new(),
+    };
+    let shows = |listed: &Listed| on_the_screen(listed, &[], &[], |id| id.into());
+    let mission = shows(&listed);
+    assert_eq!(mission.limit, Some(1_500));
+    assert_eq!(mission.state, MissionState::WaitingForUsage { until });
+    let words = mission.status;
+    assert!(
+        words.starts_with("At its limit of 1,500 fuel until ")
+            && words.ends_with("day. Two tests are left."),
+        "{words}"
+    );
+    listed.mission.status = Status::Paused;
+    assert_eq!(shows(&listed).status, "Two tests are left.");
+}
+
 /// Looks at a mission until nothing changes, with a login that has room, and returns how many
 /// turns its manager has begun. With `answer`, the turn that runs ends, and rests until then.
 fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
@@ -241,6 +314,7 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
                 rex: true,
                 folder: Folder::Own,
                 usual: Family::Opus,
+                week: None,
             },
             now,
         };
@@ -274,12 +348,13 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
             messages: Vec::new(),
             asks: Vec::new(),
             withdraw: Vec::new(),
+            limit: None,
         };
         assert!(db.step_mission("host", &step, now).unwrap());
     }
 }
 
-// [missions.next-check]
+// [missions.wait]
 #[tokio::test]
 async fn asking_twice_for_a_check_is_one_check() {
     let (_home, state) = state();
@@ -333,7 +408,7 @@ async fn asking_twice_for_a_check_is_one_check() {
     assert_eq!(look(&db, &id, run, None), 4);
 }
 
-// [missions.next-check]
+// [missions.wait]
 #[tokio::test]
 async fn only_the_person_asks_for_a_check_and_only_while_the_mission_is_active() {
     let (_home, state) = state();
@@ -562,6 +637,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         chat: None,
         max_workers: 4,
         models: Vec::new(),
+        limit: None,
         read_to: 0,
         last_line: 3,
         revision: 1,
@@ -822,6 +898,7 @@ fn a_daemon_brings_the_old_missions_over_when_it_opens_the_database() {
         rex: true,
         folder: Folder::Own,
         usual: Family::Opus,
+        week: None,
     };
     let db = state.vapor_store().unwrap();
     for id in ["news", "site"] {
@@ -987,4 +1064,13 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
     };
     assert_eq!(says(failed(Secs::MAX)), "waits for its next try");
     assert_eq!(says(failed(1)), "waits");
+
+    let mut full = Manager::default();
+    full.limit.full = Some(Full {
+        limit: 500,
+        until: 1,
+    });
+    let queued = worker("w2", Stage::Queued);
+    let words = waits(&queued, &mission, &full, |_| None);
+    assert_eq!(words.as_deref(), Some("waits for the limit"));
 }

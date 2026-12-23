@@ -737,6 +737,11 @@ fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
     // Nobody can choose from options that the request doesn't let them choose.
     let no_choice = CHOICE.replace("\"choose\"", "\"open\"");
     assert_eq!(labels(&offers(&no_choice)), ["Dismiss"]);
+    // An answer that only a phone may give isn't offered here.
+    let phone = TEXT.replace("\"Reply\"", "\"Reply\", \"surfaces\": [\"phone\"]");
+    assert_eq!(labels(&offers(&phone)), ["Dismiss"]);
+    let both = phone.replace("[\"phone\"]", "[\"phone\", \"terminal\"]");
+    assert_eq!(offers(&both), wire::Reply::Text);
     let mut other = content("Go?", None, TEXT);
     other.request = Some(Request::open_only());
     assert_eq!(reply(&other), wire::Reply::Pane);
@@ -762,6 +767,22 @@ fn an_answer_that_vapor_knows_is_called_what_it_does() {
     let shown: Vec<_> = answers.iter().map(|a| (&*a.id, &*a.label)).collect();
     assert_eq!(shown, [(ALLOW, "Allow once"), (REJECT, "Reject")]);
 
+    // Vapor checks only what a client shows in its own pane.
+    let leave = r#"{"answer_path": "mailbox", "actions": [
+        {"id": "allow_always", "label": "Always allow"}, {"id": "reject_once", "label": "No"}]}"#;
+    let checks = |need, signal: &str, request| {
+        let mut content = content("Go?", None, request);
+        (content.need, content.origin.signal) = (need, signal.into());
+        !unchecked(&content)
+    };
+    for request in [leave, mixed, CHOICE] {
+        assert!(!checks(Asks::Permission, "agent", request));
+        assert!(!checks(Asks::Permission, "person", request));
+        assert!(checks(Asks::Permission, "daemon", request));
+    }
+    assert!(!checks(Asks::Question, "agent", leave));
+    assert!(checks(Asks::Question, "agent", CHOICE));
+
     let renew = r#"{"answer_path": "mailbox", "actions": [{"id": "dismiss", "label": "Dismiss"},
         {"id": "approve", "label": "Renew sign-in"}]}"#;
     assert_eq!(labels(&offers(renew)), ["Approve", "Dismiss"]);
@@ -770,6 +791,20 @@ fn an_answer_that_vapor_knows_is_called_what_it_does() {
     assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
 }
 
+// [queue.unsure]
+#[test]
+fn a_question_about_a_limit_stays_when_every_login_is_empty() {
+    let mut limit = content("Usage limit reached.", Some("s1"), CHOICE);
+    (limit.need, limit.origin.how) = (Asks::Limit, How::Detected);
+    assert!(waits(&limit), "it goes on by itself");
+    let mut asks = limit.clone();
+    asks.origin.how = How::Declared;
+    assert!(!waits(&asks), "an agent waits for the answer");
+    limit.body = Some(format!("It stays here. {}", vapor_proto::KEPT_BY_TEXT));
+    assert!(!waits(&limit), "it was told to stay with its client");
+}
+
+// [queue.next]
 #[tokio::test]
 async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     let home = tempfile::tempdir().unwrap();

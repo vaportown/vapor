@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::sample::{NOW, busy, rough};
-use crate::view::{Part, Then};
+use crate::view::{Head, Part, Then};
 use proptest::prelude::*;
 use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
 
@@ -24,6 +24,7 @@ fn cx(rows: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
     }
 }
 
@@ -41,6 +42,12 @@ fn beside() -> Cx {
         width: 81,
         ..cx(90)
     }
+}
+
+/// The heading above the tiles, at the width of one of them.
+fn heading(part: &Sessions, home: &Home) -> String {
+    let head = part.head(home, &cx(0)).unwrap();
+    text(&head.rows(49, false, false)).remove(0)
 }
 
 fn text(rows: &[Line]) -> Vec<String> {
@@ -85,9 +92,13 @@ fn closed(words: &str) -> HomeRequest {
 #[test]
 fn every_session_stands_under_the_name_of_its_group() {
     let home = busy();
-    let wall = Sessions::default().tiles(&home, &cx(0));
+    let part = Sessions::default();
+    let wall = part.tiles(&home, &cx(0));
     let counts = "◎ Sessions · 9 working · 3 done  Rex · / find";
-    assert_eq!(text(&wall.head), [counts]);
+    assert_eq!(
+        (heading(&part, &home).as_str(), wall.field),
+        (counts, vec![])
+    );
     let groups = wall.groups.iter().map(|group| {
         let name = text(group.name.as_slice()).join("");
         (name, group.items.len(), group.list, group.last)
@@ -115,16 +126,15 @@ fn every_session_stands_under_the_name_of_its_group() {
 fn a_search_shows_where_it_found_each_session() {
     let home = busy();
     let part = searching(&home, "");
-    let head = [
-        "◎ Sessions · 9 working · 3 done  Rex order",
-        "Find in titles and chapters",
-    ];
-    assert_eq!(text(&part.tiles(&home, &cx(0)).head), head);
+    let counts = "◎ Sessions · 9 working · 3 done  Rex order";
+    assert_eq!(heading(&part, &home), counts);
+    let field = text(&part.tiles(&home, &cx(0)).field);
+    assert_eq!(field, ["Find in titles and chapters"]);
 
     let mut part = searching(&home, "lock");
     let wall = part.tiles(&home, &cx(0));
-    let counts = "◎ Sessions · 2 open · 1 closed";
-    assert_eq!(text(&wall.head), [counts, "lock"]);
+    assert_eq!(heading(&part, &home), "◎ Sessions · 2 open · 1 closed");
+    assert_eq!(text(&wall.field), ["lock"]);
     assert_eq!((wall.at.as_deref(), wall.low), (Some("s0"), true));
     let found: Vec<_> = wall.groups.iter().flat_map(|group| &group.items).collect();
     assert_eq!(found, ["s0", "s5", "s13"]);
@@ -158,7 +168,7 @@ fn a_search_shows_where_it_found_each_session() {
     assert!(part.open() && !part.searches());
     assert_eq!(press(&mut part, &home, Code::Esc), Did::Done);
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!((wall.head.len(), wall.at.as_deref()), (1, Some("s0")));
+    assert_eq!((wall.field.len(), wall.at.as_deref()), (0, Some("s0")));
     assert!(!part.open() && !wall.low);
     assert_eq!(press(&mut part, &home, Code::Esc), Did::Pass);
 }
@@ -173,9 +183,19 @@ fn the_chapter_that_a_search_found_is_in_view() {
         ..old.clone()
     }));
     let part = searching(&home, "reproduce");
-    let rows = text(&part.preview("s0", &home, &beside()));
-    let at = rows.iter().position(|row| row.ends_with("Reproduce it"));
-    assert_eq!(rows[at.unwrap() - 1], "  56 later");
+    let first = |rows: Vec<Line>| {
+        let rows = text(&rows);
+        let at = rows.iter().position(|row| row == "Chapters · 59");
+        rows[at.unwrap() + 1].clone()
+    };
+    let found = first(part.preview("s0", &home, &beside()));
+    assert_eq!(found, "  3  Reproduce it  1h");
+    // The list has only the title of the chapter with the highlight.
+    let part = Sessions::default();
+    let marked = first(part.preview("s0/2", &home, &beside()));
+    assert_eq!(marked, "  2  Read the queue code  1h");
+    let newest = first(part.preview("s0", &home, &beside()));
+    assert_eq!(newest, "  59  Try again  40m");
 }
 
 #[test]
@@ -194,7 +214,7 @@ fn a_letter_belongs_to_the_prompt_until_the_search_is_open() {
 fn a_filter_and_the_order_work_as_in_the_list() {
     let home = busy();
     let mut part = Sessions::default();
-    let count = |part: &Sessions| text(&part.tiles(&home, &cx(0)).head)[0].clone();
+    let count = |part: &Sessions| heading(part, &home);
     let first = |part: &Sessions| part.tiles(&home, &cx(0)).groups[0].items.clone();
     press(&mut part, &home, Code::Tab);
     assert_eq!(count(&part), "◎ Sessions · 9 working · 3 done · closed");
@@ -343,7 +363,7 @@ fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
     part.reply_to(&closed("flaky"), reply, &home, &cx(0));
     assert_eq!(part.wants(&home, &cx(0)), None);
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(text(&wall.head)[0], "◎ Sessions · 1 closed");
+    assert_eq!(heading(&part, &home), "◎ Sessions · 1 closed");
     assert_eq!(wall.groups[0].items, ["s0"]);
 }
 
@@ -371,8 +391,38 @@ fn a_chapter_in_the_list_shows_its_session_and_a_count_shows_nothing() {
     assert_eq!(part.looks_at("s0/3", &home), ["s0"]);
     for key in ["count", "head closed", "find", ""] {
         assert_eq!(part.preview(key, &home, &beside()), []);
+        assert_eq!(part.preview_head(key, &home, &beside()), None);
         assert_eq!(part.looks_at(key, &home), [""; 0]);
     }
+}
+
+// [screen.widths]
+#[test]
+fn the_heading_above_the_preview_has_the_title_and_a_long_one_follows_in_full() {
+    let mut home = busy();
+    let part = Sessions::default();
+    let above = |key, home: &Home| part.preview_head(key, home, &beside()).unwrap();
+    let row = |head: Head| text(&head.rows(81, false, false)).concat();
+    // A chapter stands under its session.
+    let head = above("s0/3", &home);
+    assert_eq!(head.tap, Some(Tap("open s0".into())));
+    assert_eq!(row(head), "● Fix the flaky upload test  2m");
+    let facts = "  Opus high   Claude B 43% left   /src/vapor   fix-upload-lock";
+    assert_eq!(text(&part.preview("s0", &home, &beside()))[0], facts);
+
+    home.sessions[0].title = "Fix the flaky upload test that fails when two workers hold the \
+                              same lock on a slow disk in CI"
+        .into();
+    let cut = row(above("s0", &home));
+    assert!(cut.starts_with("● Fix the flaky upload test that fails") && cut.ends_with("…  2m"));
+    assert_eq!(
+        text(&part.preview("s0", &home, &beside()))[..3],
+        [
+            "  Fix the flaky upload test that fails when two workers hold the same lock on a",
+            "  slow disk in CI",
+            facts,
+        ]
+    );
 }
 
 proptest! {

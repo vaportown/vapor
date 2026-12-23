@@ -37,11 +37,13 @@
 //! Unfamiliar errors are redacted before shortening them for the queue.
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
+use crate::stage::HandoffHistory;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use vapor_proto::PublicTurn;
 
 /// The sentence typed to continue a turn that the provider dropped.
 pub const CONTINUE_PROMPT: &str = "Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.";
@@ -349,12 +351,10 @@ pub(crate) fn claude_transient(row: &Value) -> bool {
         Some("unknown") => claude_transient_kind(kind) && server_status(status),
         // A 429 that the client calls a moment's hold, or the server shedding a model's
         // load. The client can mark a 429 it can't place as transient, a spend limit among
-        // them, and a usage limit can come without its kind, so quota figures or a reset
-        // time rule it out.
+        // them, and a usage limit can come without its kind.
         Some("rate_limit") => {
             kind.is_null()
-                && row["quotaLimits"].is_null()
-                && !claude_limit_words(row)
+                && !claude_usage_limit(row)
                 && (row["apiErrorIsTransient"] == true && (status.is_null() || status == 429)
                     || claude_high_load(row))
         }
@@ -363,20 +363,30 @@ pub(crate) fn claude_transient(row: &Value) -> bool {
 }
 
 fn claude_synthetic_usage_limit_notice(words: &str) -> bool {
-    let trimmed = words.trim().trim_start_matches('⚠').trim_start();
-    if trimmed.starts_with("Usage limit reached") {
-        return true;
-    }
-    let hit = trimmed
-        .strip_prefix("You've hit your ")
-        .or_else(|| trimmed.strip_prefix("You\u{2019}ve hit your "));
-    hit.is_some_and(|rest| {
-        rest.contains("limit")
-            && (rest.contains("resets")
-                || rest.contains("/upgrade")
-                || rest.contains("/usage-credits")
-                || rest.contains("/extra-usage"))
-    })
+    let words = words.replace('\u{2019}', "'");
+    let words = words.trim().trim_start_matches('⚠').trim_start();
+    // What is paid for beyond a plan can be used up too, and gives no reset time.
+    [
+        "Usage limit reached",
+        "You're out of usage credits",
+        "You're out of extra usage",
+        "Your organization is out of usage credits",
+        "The organization you're using is out of usage credits",
+    ]
+    .iter()
+    .any(|start| words.starts_with(start))
+        || words.strip_prefix("You've hit your ").is_some_and(|rest| {
+            rest.contains("limit")
+                && [
+                    "resets",
+                    "monthly",
+                    "/upgrade",
+                    "/usage-credits",
+                    "/extra-usage",
+                ]
+                .iter()
+                .any(|part| rest.contains(part))
+        })
 }
 
 /// Whether Claude's record of a failed request says the account is out of usage: the limit's
@@ -395,7 +405,10 @@ pub(crate) fn claude_usage_limit(row: &Value) -> bool {
     }
     let synthetic_or_api_error =
         row["message"]["model"] == "<synthetic>" || row["isApiErrorMessage"] == true;
-    let compatible_error = matches!(row["error"].as_str(), None | Some("rate_limit" | "unknown"));
+    let compatible_error = matches!(
+        row["error"].as_str(),
+        None | Some("rate_limit" | "billing_error" | "unknown")
+    );
     synthetic_or_api_error
         && compatible_error
         && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
@@ -1139,6 +1152,8 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
 /// A log discovered during admission can contain work that happened after
 /// the refusal first appeared. Neither a checkpoint nor the quota message
 /// cancels that evidence. An incomplete record cannot establish idleness.
+/// The client writes whole seconds, so the last step and the refusal can share
+/// one. A client that goes on writes a later step.
 #[must_use]
 pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
     if !tail.ends_with('\n') {
@@ -1149,13 +1164,12 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
             return false;
         };
         if agy_checkpoint(&row)
+            || agy_cut_off(&row)
             || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
         {
             continue;
         }
-        return row["status"] == "DONE"
-            && row["error"].is_null()
-            && record_interval(&row["created_at"]).is_some_and(|time| time.end <= seen_ms);
+        return record_interval(&row["created_at"]).is_some_and(|time| time.start <= seen_ms);
     }
     false
 }
@@ -1320,6 +1334,16 @@ pub enum HandoffProgress {
     Advanced,
 }
 
+/// Whether the client put `prompt` into its own queue since `started_ms`. Claude does that with
+/// a message that comes while it is busy, and sends it itself later.
+#[must_use]
+pub fn handoff_queued(row: &Value, prompt: &str, started_ms: u64) -> bool {
+    row["type"] == "queue-operation"
+        && row["operation"] == "enqueue"
+        && row["content"].as_str().map(str::trim) == Some(prompt.trim())
+        && record_ms(&row["timestamp"]).is_some_and(|at| at >= started_ms)
+}
+
 /// Inspect only the verified client's own transcript. An exact prompt
 /// with no reply is eligible for replay only with a separate, fresh refusal.
 pub fn handoff_progress(
@@ -1350,10 +1374,11 @@ pub fn handoff_progress(
             last = Unknown;
             continue;
         };
-        let at = match provider {
-            ProviderKind::Antigravity => record_ms(&row["created_at"]),
-            _ => record_ms(&row["timestamp"]),
-        };
+        // Antigravity writes whole seconds. That of the start holds what came right after it.
+        let at = record_latest_ms(match provider {
+            ProviderKind::Antigravity => &row["created_at"],
+            _ => &row["timestamp"],
+        });
         if at.is_some_and(|at| at < started_ms) {
             last = Unknown;
             continue;
@@ -1405,6 +1430,9 @@ pub fn handoff_progress(
                 {
                     progress
                 }
+                // Behind a prompt the client tells the agent about the folder, the date, and
+                // its tools. Only a message that waited in the queue is somebody's words.
+                Some("attachment") if row["attachment"]["type"] != "queued_command" => continue,
                 Some("user" | "attachment") => crate::claude::request_text(&row)
                     .as_deref()
                     .map_or(Unknown, request),
@@ -1441,8 +1469,8 @@ enum AgyStep<'a> {
 }
 
 fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
-    use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
-    if agy_checkpoint(row) || agy_refusal(row) {
+    use crate::completed_turn::{agy_has_tool_calls, agy_step_text};
+    if agy_checkpoint(row) || agy_cut_off(row) || agy_refusal(row) {
         return Some(AgyStep::Ignore);
     }
     record_ms(&row["created_at"])?;
@@ -1450,9 +1478,8 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
         return None;
     }
     match (row["type"].as_str()?, row["source"].as_str()?) {
-        ("USER_INPUT", "USER_EXPLICIT" | "USER") if !agy_content_truncated(row) => {
-            Some(AgyStep::Request(agy_step_text(row)?))
-        }
+        // A handoff is too short to be shortened, so a shortened request is another one.
+        ("USER_INPUT", "USER_EXPLICIT" | "USER") => Some(AgyStep::Request(agy_step_text(row)?)),
         ("PLANNER_RESPONSE", "MODEL") if agy_has_tool_calls(row) => Some(AgyStep::Tool),
         ("GENERIC", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Tool),
         ("PLANNER_RESPONSE", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Answer),
@@ -1460,25 +1487,37 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     }
 }
 
-/// Return only whether the current tool work belongs to the unique prior
-/// handoff. An answer or a different request ends that association.
-pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
-    if !tail.ends_with('\n') {
-        return false;
-    }
-    let mut worked = false;
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
-        match agy_handoff_step(&row) {
-            Some(AgyStep::Ignore) => {}
-            Some(AgyStep::Tool) => worked = true,
-            Some(AgyStep::Request(text)) => return worked && text == prompt,
-            Some(AgyStep::Answer) | None => return false,
+/// What the agent was asked, and what of it is finished. The words of an answer stay with their
+/// client, so only its place counts. It is an end when no work followed it, and so is a step
+/// that the person stopped. The news of a background job and Vapor's word to go on after a
+/// server error are part of the work.
+pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
+    let mut history = HandoffHistory::new(most);
+    let mut ended = false;
+    for step in steps {
+        match agy_handoff_step(step) {
+            Some(AgyStep::Request(text)) => {
+                if ended && !text.starts_with(CONTINUE_PROMPT) {
+                    history.close();
+                }
+                ended = false;
+                let (role, text) = ("user".into(), text.into());
+                history.push(PublicTurn { role, text }, false);
+            }
+            Some(AgyStep::Tool) => {
+                ended = false;
+                history.ran_tool();
+            }
+            Some(AgyStep::Answer) => ended = true,
+            None if crate::completed_turn::agy_news(step).is_some() => ended = false,
+            None if step["status"] == "CANCELED" => ended = true,
+            Some(AgyStep::Ignore) | None => {}
         }
     }
-    false
+    if ended {
+        history.close();
+    }
+    history
 }
 
 /// Antigravity says a dropped stream at the start of its error. Its other causes can come
@@ -1502,6 +1541,11 @@ pub(crate) fn agy_checkpoint(step: &Value) -> bool {
         && step["status"] == "DONE"
         && step["error"].is_null()
         && !crate::completed_turn::agy_has_tool_calls(step)
+}
+
+/// The model's answer that an error cut off. The error has a step of its own behind it.
+fn agy_cut_off(step: &Value) -> bool {
+    step["type"] == "PLANNER_RESPONSE" && step["status"] == "ERROR"
 }
 
 pub(crate) fn agy_refusal(step: &Value) -> bool {

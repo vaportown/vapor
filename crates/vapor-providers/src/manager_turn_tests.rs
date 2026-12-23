@@ -7,7 +7,7 @@ use super::*;
 use crate::claude_usage::test_dir;
 use std::{collections::BTreeMap, time::SystemTime};
 use vapor_core::missions::{
-    Doing, Folder, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
+    Doing, FUEL, Folder, Full, Manager, Question, Room, Seen, SeenSession, Stage, Worker,
 };
 use vapor_proto::home::{
     Chapter, Client, Family, Login, LoginState, Mission, MissionState, ModelRow,
@@ -66,6 +66,7 @@ impl Bench {
             chat: None,
             max_workers: 4,
             models: Vec::new(),
+            limit: None,
             read_to: 2,
             last_line: 3,
             revision: 9,
@@ -108,6 +109,7 @@ impl Bench {
             rex: true,
             folder: Folder::Own,
             usual: Family::Opus,
+            week: None,
         };
         let entry = |seq, author, kind, text: &str, session: Option<&str>| Entry {
             seq,
@@ -218,6 +220,7 @@ impl Bench {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         }];
         let logins = [Login {
@@ -351,6 +354,43 @@ fn a_refused_answer_and_a_schedule_change_the_prompt() {
     ] {
         assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
     }
+}
+
+// [missions.limit]
+#[test]
+fn the_manager_knows_the_limit_and_what_waits_for_it() {
+    let mut bench = Bench::new();
+    let shows = |bench: &Bench, words: &str| {
+        let prompt = bench.prompt();
+        assert!(prompt.contains(words), "{words:?} is missing in:\n{prompt}");
+    };
+    assert!(!bench.prompt().contains("in seven days"));
+    bench.mission.limit = Some(1_500);
+    let mut days = [(0, NOW + 500); 7];
+    days[3].0 = 1_380 * FUEL;
+    bench.seen.week = Some(vapor_core::missions::Week {
+        days,
+        at_least: true,
+        utc_offset: 0,
+    });
+    shows(
+        &bench,
+        "- This mission may use 1,500 fuel in seven days, and it used at least 1,380.",
+    );
+    let until = NOW + 500;
+    bench.manager.limit.full = Some(Full {
+        limit: 1_500,
+        until,
+    });
+    bench.manager.workers[1].stage = Stage::Queued;
+    shows(
+        &bench,
+        "- This mission is at its limit of 1,500 fuel in seven days. No worker starts or gets \
+         more work before T1000500",
+    );
+    shows(&bench, "Say in `status` what is left to do.");
+    shows(&bench, "## w2, Sol at high effort: waits for the limit");
+    assert!(!bench.prompt().contains("may use 1,500 fuel"));
 }
 
 /// Claude Code can open a file that is cut off in its prompt. The others can't open any.
@@ -887,27 +927,53 @@ fn a_limit_is_told_from_a_failure() {
             json!({"type": "turn.failed", "error": {"message": message}}),
         )
     };
-    let words = "You've hit your limit · resets 3pm";
-    let claude = json!({"type": "result", "subtype": "success", "is_error": true, "result": words});
+    let claude = |words: &str| {
+        let frame =
+            json!({"type": "result", "subtype": "success", "is_error": true, "result": words});
+        of(ProviderKind::Claude, frame)
+    };
     let words = "Individual quota reached.";
     let antigravity = json!({"event": "result", "result": {"status": "ERROR", "error": words}});
     let script = "echo 'ERROR: You have hit your usage limit.' >&2; exit 1";
     for outcome in [
-        of(ProviderKind::Claude, claude),
+        claude("You've hit your limit · resets 3pm"),
+        claude("You've hit your weekly limit · resets Dec 28 at 1pm (Europe/Berlin)"),
+        claude("You've hit your 5-hour limit · resets 3pm"),
+        claude("You've hit your session limit · resets 3pm"),
+        claude("You’ve hit your Opus limit · resets Dec 28 at 1pm"),
+        claude("You've hit your org's monthly spend limit · contact your admin to increase it"),
+        claude("You're out of usage credits · /usage-credits to buy more"),
+        claude("You're out of extra usage · resets 3pm"),
         codex("You've hit your usage limit. Try again at 3 PM."),
+        codex("You've hit your usage limit for GPT-6.3-Astra. Switch to another model now."),
+        codex("Your workspace is out of credits. Add credits to continue."),
+        codex("You hit your spend cap set in your workspace."),
         of(ProviderKind::Antigravity, antigravity),
         run(shell(ProviderKind::Codex, script, Vec::new())),
     ] {
         assert_eq!(outcome, Outcome::Limit);
     }
-    // An answer may speak of a limit.
+    // An answer may speak of a limit, and so may a model that gives none.
     let answer = ANSWER.replace("Fine.", "w1 hit your usage limit.");
     let outcome = hear(ProviderKind::Codex, said(ProviderKind::Codex, &answer));
     assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
+    for provider in CLIENTS {
+        for words in [
+            "w1 hit your usage limit, so I wait.",
+            "w1 hit your weekly limit, so I wait.",
+        ] {
+            assert_eq!(
+                hear(provider, said(provider, words)),
+                Outcome::Failed(format!("The client said: {words}"))
+            );
+        }
+    }
     assert_eq!(
         codex("The model gpt-9 does not exist."),
         Outcome::Failed("The client said: The model gpt-9 does not exist.".into())
     );
+    let long = claude("Prompt is too long: 210000 tokens are over the limit of 200000");
+    assert!(matches!(long, Outcome::Failed(_)), "{long:?}");
     assert_eq!(
         codex("Not logged in. Run codex login."),
         Outcome::Failed("Its login has to sign in again".into())

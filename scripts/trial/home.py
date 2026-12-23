@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import http.client, json, math, os, platform, re, shutil, signal, socket, sqlite3, subprocess, sys, time, uuid
+import contextlib, http.client, itertools, json, math, os, platform, re, shutil, signal, socket, sqlite3, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -40,6 +40,14 @@ def last_screens(folder, out):
             screen = Recording(tape).read()
             (out / f"last-{tape.stem}.svg").write_text(screen.svg())
             (out / f"last-{tape.stem}.txt").write_text(screen.text())
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
 
 
 def until(true, what, within=15):
@@ -72,6 +80,17 @@ def choice(args):
     return model, effort
 
 
+PORTS = itertools.count(20_000 + os.getpid() * 4 % 12_000)
+
+
+def free_port():
+    """A port for a server of this home. The system gives higher ones to calls that go out, and one of those could take the port while
+    its server starts again."""
+    for port in PORTS:
+        with contextlib.suppress(OSError), socket.create_server(("127.0.0.1", port)):
+            return port
+
+
 class Home:
     def __init__(self, root, programs, out):
         # Nobody's own home may ever be used here, so only a new and empty folder will do.
@@ -84,8 +103,7 @@ class Home:
         self.programs(programs)
         for profile in (".profile", ".zprofile"):  # The login shells of some machines send programs to another folder for their settings.
             (self.root / profile).write_text('export XDG_CONFIG_HOME="$HOME/.config"\n')
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            self.port = s.getsockname()[1]
+        self.port = free_port()
         self.env = {
             "HOME": str(self.root), "USER": os.environ.get("USER", "ana"), "LOGNAME": os.environ.get("USER", "ana"),
             "SHELL": "/bin/zsh" if MAC else "/bin/bash", "LANG": "en_US.UTF-8" if MAC else "C.UTF-8", "TERM": "xterm-256color",
@@ -162,6 +180,8 @@ class Home:
             file = self.root / ".claude.json" if folder.name == ".claude" else folder / ".claude.json"
             projects = {os.path.realpath(self.root / f): {"hasTrustDialogAccepted": True} for f in trusts or []}
             file.write_text(json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": f"trial-{email}"}, "projects": projects}))
+            if self.get("title", None):
+                (folder / "settings.json").write_text('{"tui": "default"}')
         elif client == "codex":
             (folder / "auth.json").write_text("{}")
         return folder
@@ -201,9 +221,10 @@ class Home:
         return [c for c in out if c["session"]]
 
     def client(self, words, within=15):
-        """The one client whose prompt, ID, or last words contain these words."""
+        """The one client whose prompt, ID, or last words contain these words. A number is its process: an ID can hold the same digits."""
         def found():
-            hits = [c for c in self.clients() if words in json.dumps([c["pid"], c["id"], c["session"], c["first"], c["said"]], ensure_ascii=False)]
+            hits = [c for c in self.clients() if (words == c["pid"] if isinstance(words, int) else
+                                                  words in json.dumps([c["id"], c["session"], c["first"], c["said"]], ensure_ascii=False))]
             return hits[0] if len(hits) == 1 else None
         return until(found, f"no client works on “{words}”", within)
 
@@ -284,8 +305,7 @@ class Home:
         if b"A build for tests opens no password store." in (self.bin / "vapor").read_bytes():
             raise Skip("these programs were built with their tests, and then Vapor opens no browser")
         self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            port = s.getsockname()[1]
+        port = free_port()
         self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
         self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))
 
@@ -345,16 +365,27 @@ class Home:
         file = self.x / f"logs/{name}.log"
         return " ".join(file.read_text(errors="replace").split())[-400:] if file.exists() else ""
 
-    def front(self, *words, within=20, picture=None):
-        """Waits until the pane in front of the person shows these words, and returns all of its text."""
+    def front(self, *words, within=20, picture=None, vapor=False):
+        """Waits until the pane in front of the person shows these words, and returns all of its text. Vapor's own screen
+        counts only with `vapor`, because its preview repeats what a session said."""
+        own = set() if vapor else {screen.tab for screen in self.screens if screen.command in (("vapor",), ("vapor", "home"))}
+
         def shown():
             text = " ".join(self.app.text().split())
-            return text if all(w in text for w in words) else None
+            return text if self.app.front_tab() not in own and all(w in text for w in words) else None
         text = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
         self.say("sees in front", *words)
         if picture:
             self.picture(picture, self.app.text())
         return text
+
+    def none_killed(self):
+        """A Claude that is killed within ten seconds of its start leaves a mark, and draws another screen the next time."""
+        for file in self.root.rglob(".claude.json"):
+            me = json.loads(file.read_text())
+            killed = [pid for pid in me.get("fullscreenBootPending", {}) if not alive(pid)]
+            if killed or "fullscreenBootStrikes" in me or "fullscreenAutoDisabled" in me:
+                raise Miss(f"a client of Claude was killed right after its start ({file.parent.name}: {', '.join(killed) or 'the next one saw it'})")
 
     def end(self):
         """Ends everything that began here."""
@@ -367,7 +398,7 @@ class Screen:
     """One program in a tab of the person's own, and the person in front of it."""
 
     def __init__(self, home, name, folder, command):
-        self.home, self.name = home, name
+        self.home, self.name, self.command = home, name, command
         self.tape = Recording(home.x / f"{name}.tap")
         self.tab = home.app.open(name, [sys.executable, str(HERE / "tap.py"), str(self.tape.path), *command], home.root / folder)
         self.last = time.monotonic_ns()
@@ -387,7 +418,8 @@ class Screen:
         return (self.tape.changed - self.last) / 1e6
 
     def misses(self, *words, within=20, cols=None):
-        """Waits until none of these words is on the screen, or in its first `cols` columns."""
+        """Waits until none of these words is on the screen, or in its first `cols` columns. The preview beside them shows what
+        a session did, so an answered command or question stands there rightly."""
         until(lambda: not any(w in self.text(cols) for w in words),
               lambda: "still " + " and ".join(f"“{w}”" for w in words if w in self.text(cols)) + f" on the {self.name}", within)
 

@@ -57,7 +57,11 @@ VAPORD_LONG_RUN=(
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 
-if [[ "$#" -eq 0 ]]; then set -- pty wrapper providers daemon_api vapord_lib; fi
+# Cargo's options for the packages of this run. What is tested together decides the features of what it shares, so
+# after other tests with the same options, nothing here is built again.
+read -ra tested <<< "${TESTED:---workspace}"
+
+if [[ "$#" -eq 0 ]]; then set -- core pty wrapper providers daemon_api vapord_lib; fi
 if [[ "$#" -gt 1 ]]; then
   # A failure in one part doesn't hide those of the next.
   failed=0
@@ -65,18 +69,38 @@ if [[ "$#" -gt 1 ]]; then
   exit "$failed"
 fi
 case "$1" in
+  core) package=vapor-core ;;
+  pty | wrapper) package=vapor ;;
+  providers) package=vapor-providers ;;
+  daemon_api | vapord_lib) package=vapord ;;
+  *)
+    echo "Unknown part $1. Choose core, pty, wrapper, providers, daemon_api, or vapord_lib." >&2
+    exit 2
+    ;;
+esac
+packages=$(cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --quiet "${tested[@]}" --depth 0 --prefix none --format '{p}')
+if [[ $'\n'"$packages" != *$'\n'"$package v"* ]]; then
+  echo "This run doesn't test $package, so it leaves out $1."
+  exit 0
+fi
+case "$1" in
+  core)
+    # The list at a limit, on many more pools of logins than the timed run tries.
+    PROPTEST_CASES=200000 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- order::tests::
+    ;;
   pty)
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --no-fail-fast --test e2e_pty_rotation --test first_session --quiet -- --ignored
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --no-fail-fast --test e2e_pty_rotation --test first_session --quiet -- --ignored
     ;;
   wrapper)
-    # Other ignored tests in this library need an installed client.
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor --lib --quiet -- --ignored swap::tests:: home_link::tests::
+    # Other ignored tests in the library of vapor need an installed client.
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored swap::tests:: home_link::tests::
     ;;
   providers)
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor-providers --lib --quiet -- --ignored
+    # Other libraries have ignored tests, too. scripts/verify-repo.sh knows the files of these.
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored claude_reset::tests:: claude_usage::tests::
     ;;
   daemon_api)
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --test daemon_api --quiet -- --ignored
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --test daemon_api --quiet -- --ignored
     ;;
   vapord_lib)
     # On larger Macs, launching 16 process fixtures together can exhaust
@@ -91,10 +115,6 @@ case "$1" in
       echo "VAPORD_LONG_RUN is empty" >&2
       exit 1
     fi
-    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
-    ;;
-  *)
-    echo "Unknown part $1. Choose pty, wrapper, providers, daemon_api, or vapord_lib." >&2
-    exit 2
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
     ;;
 esac

@@ -17,8 +17,8 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family, MissionAct, MissionState, ModelRow};
 use vapor_proto::missions::{Act, Author, EntryKind, FACET, facet};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, BasisPoints, LOST_FACET, NATIVE_SESSION_FACET,
-    ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, FIRST_LOGIN, LOST_FACET,
+    NATIVE_SESSION_FACET, ProviderKind, QuotaWindow, SessionId, UsageSnapshot,
 };
 use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
@@ -107,7 +107,10 @@ impl Stand {
 fn login(id: &str) -> Login {
     Login {
         id: AccountId(id.into()),
-        client: Client::Claude,
+        client: match id.starts_with("codex") {
+            true => Client::Codex,
+            false => Client::Claude,
+        },
     }
 }
 
@@ -122,7 +125,10 @@ impl Hands for Stand {
             facets: Default::default(),
             id: AccountId((*id).into()),
             label: (*id).into(),
-            provider: ProviderKind::Claude,
+            provider: match login(id).client {
+                Client::Codex => ProviderKind::Codex,
+                _ => ProviderKind::Claude,
+            },
             host_id: None,
             pinned_host: None,
             config_dir: None,
@@ -136,7 +142,7 @@ impl Hands for Stand {
         known.chain(world.real.clone()).collect()
     }
 
-    fn worker_models(&self) -> Vec<ModelRow> {
+    fn worker_models(&self, _: &[Family]) -> Vec<ModelRow> {
         self.world().models.clone()
     }
 
@@ -195,6 +201,9 @@ impl Hands for Stand {
             let mut started = Started::new(new.family, new.effort);
             started.ultra = started.ultra.or(new.ultra.then_some(true));
             task.facets.insert(Started::FACET.into(), json!(started));
+            if let Some(login) = new.login {
+                task.facets.insert(FIRST_LOGIN.into(), login.into());
+            }
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.
                 let number = self.world().said.len();
@@ -310,6 +319,14 @@ fn chat(mission: &str, key: &str) -> NewSession {
 fn ends_with(answer: &Value) -> String {
     let frame = json!({"type": "result", "subtype": "success", "result": answer});
     format!("cat <<'END'\n{frame}\nEND")
+}
+
+/// A client at its limit. It says so in the place of its answer, and calls that an error.
+fn at_its_limit() -> String {
+    ends_with(&json!("You've hit your weekly limit · resets 5pm")).replace(
+        "\"type\":\"result\"",
+        "\"type\":\"result\",\"is_error\":true",
+    )
 }
 
 /// A client whose answer fits.
@@ -517,6 +534,47 @@ impl Bed {
         let worker = self.worker(&id);
         assert_eq!((worker.name.as_str(), &worker.stage), ("w1", &Stage::Open));
         id
+    }
+
+    /// The mission used so much today, and nothing before.
+    fn uses(&self, id: &str, fuel: u32) {
+        let midnight = (self.now() / DAY + 1) * DAY;
+        let mut days = [0, 1, 2, 3, 4, 5, 6].map(|ago| (0, midnight + (6 - ago) * DAY));
+        days[0].0 = u128::from(fuel) * vapor_core::missions::FUEL;
+        let week = vapor_core::missions::Week {
+            days,
+            at_least: false,
+            utc_offset: 0,
+        };
+        self.desk.state.used().set(id, week);
+    }
+
+    /// The person's only item, as the screen shows it.
+    fn asks(&self) -> Option<vapor_proto::home::Need> {
+        let mut needs = crate::home::needs::read(&self.desk.state);
+        assert!(needs.len() < 2, "{needs:?}");
+        needs.pop()
+    }
+
+    /// The person chooses this answer to that item.
+    fn chooses(&self, choice: &str) {
+        use vapor_store::notifications::{Step, Write};
+        let need = self.asks().expect("an item");
+        let given = vapor_notify::Given {
+            action: "choose".into(),
+            value: Some(choice.into()),
+            text: None,
+        };
+        let person = Write {
+            host: &self.desk.state.host_id().0,
+            request_id: None,
+            writer: "user",
+            trust: vapor_events::Trust::Internal,
+            now: vapor_events::Timestamp::from_millis(self.now() * 1_000),
+        };
+        let answer = Step::Answer { given, seen: None };
+        let done = self.db().notification_step(person, &need.id, &answer);
+        done.unwrap().unwrap();
     }
 
     /// The client of a session stops in the middle of its turn.
@@ -746,6 +804,25 @@ fn a_manager_raises_only_the_level_after_two_repairs() {
     );
 }
 
+// [missions.wait] The last readings of all three logins of Claude Code still showed room. Three
+// failures would stop the manager for an hour.
+#[test]
+fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
+    let bed = Bed::new();
+    let more = [("claude:c", None), ("codex:a", None)];
+    bed.stand.world().logins.extend(more);
+    let id = bed.start("Uploads");
+    let looked = says("Looked at it.", T0 + DAY, json!([]));
+    bed.clients([at_its_limit(), at_its_limit(), at_its_limit(), looked]);
+    bed.wait(120);
+    assert_eq!(bed.turns(), ["claude:a", "claude:b", "claude:c", "codex:a"]);
+    let model = bed.stand.world().manager_args[1].clone();
+    assert!(model.contains("astra"), "{model}");
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Looked at it.");
+    assert_eq!((manager.trouble.failed, manager.turn), (0, None));
+}
+
 #[test]
 fn a_queued_manager_chooses_again_without_spending_a_turn() {
     for removed in [false, true] {
@@ -813,11 +890,7 @@ fn a_hold_or_sign_out_after_login_selection_stops_the_client() {
 fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
-    let limit = json!("You've hit your limit · resets 5pm");
-    bed.clients([
-        ends_with(&limit),
-        says("Looked at it.", T0 + DAY, json!([])),
-    ]);
+    bed.clients([at_its_limit(), says("Looked at it.", T0 + DAY, json!([]))]);
     bed.wait(120);
     assert_eq!(bed.turns(), ["claude:a", "claude:b"]);
     assert_eq!(
@@ -852,8 +925,7 @@ fn what_every_turn_of_the_manager_used_counts_for_the_mission() {
         looked(next).replace(end, &format!("\"usage\":{usage},{end}"))
     };
     // The first login is at its limit, so that run used nothing.
-    let limit = ends_with(&json!("You've hit your limit · resets 5pm"));
-    bed.clients([limit, told(T0 + DAY)]);
+    bed.clients([at_its_limit(), told(T0 + DAY)]);
     bed.wait(120);
     assert_eq!(sums(&bed), ([900, 70, 0, 0, 40], 0));
     bed.clients([told(T0 + 2 * DAY)]);
@@ -1095,6 +1167,83 @@ fn a_saved_message_is_checked_again_before_it_leaves_the_daemon() {
             );
         }
     }
+}
+
+// [missions.limit]
+#[test]
+fn a_mission_at_its_limit_waits_until_the_person_raises_it() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let limit = vapor_proto::missions::Edit {
+        limit: Some(vapor_proto::missions::Limit::Fuel(500)),
+        ..Default::default()
+    };
+    let limited = bed
+        .db()
+        .edit_mission(&id, &limit, Author::Person, None, bed.now());
+    assert_eq!(limited.unwrap().limit, Some(500));
+    bed.uses(&id, 499);
+    bed.wait(30);
+    assert_eq!(bed.asks(), None);
+
+    bed.uses(&id, 512);
+    bed.clients([says("Two tests are left.", bed.now() + DAY, hire())]);
+    bed.run();
+    let asked = bed.asks().expect("an item");
+    assert_eq!(asked.mission.as_deref(), Some(id.as_str()));
+    assert!(asked.text.contains("used 512 of its 500 fuel"), "{asked:?}");
+    let vapor_proto::home::Reply::One { answers } = asked.reply else {
+        panic!("{asked:?}");
+    };
+    let answers: Vec<_> = answers.into_iter().map(|answer| answer.label).collect();
+    // With the last one, the person types another number.
+    let [raise, wait, pause, other] = ["Raise it to 1,000", "Wait", "Pause the mission", "Other…"];
+    assert_eq!(answers, [raise, wait, pause, other]);
+    // The manager says what is left to do, and what it starts waits.
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Two tests are left.");
+    assert_eq!(manager.workers.len(), 2);
+    bed.finish(manager.workers[0].session.as_ref().unwrap(), "One passes.");
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["One passes."]);
+    assert_eq!(bed.panes().len(), 1);
+
+    // Another daemon hasn't counted yet, and knows that the mission is at its limit.
+    bed.restart();
+    bed.wait(60);
+    assert_eq!((bed.panes().len(), bed.asks().is_some()), (1, true));
+    bed.chooses(raise);
+    bed.uses(&id, 512);
+    bed.run();
+    assert_eq!(bed.mission(&id).0.limit, Some(1_000));
+    assert_eq!(bed.panes(), [format!("{id}-w1"), format!("{id}-w2")]);
+    assert_eq!(bed.asks(), None);
+}
+
+// [missions.limit]
+#[test]
+fn the_limit_cancels_a_start_that_is_already_planned() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let limit = vapor_proto::missions::Edit {
+        limit: Some(vapor_proto::missions::Limit::Fuel(1)),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &limit, Author::Person, None, bed.now())
+        .unwrap();
+    bed.uses(&id, 1);
+    bed.desk.look(bed.clock()).unwrap();
+    let news = bed.desk.carry_out(&start, bed.clock());
+    bed.desk.hear(news, bed.clock());
+    bed.run();
+    assert!(bed.panes().is_empty());
+    // On the eighth day, it starts with nobody's help.
+    *lock(&bed.stand.now) += 7 * DAY;
+    bed.uses(&id, 0);
+    bed.run();
+    assert_eq!(bed.panes(), [format!("{id}-w1")]);
 }
 
 // [missions.stop]
@@ -1989,22 +2138,34 @@ fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
 
+// [missions.wait]
 #[test]
 fn a_worker_waits_for_a_login_and_starts_by_itself() {
-    let bed = Bed::new();
-    let id = bed.start("Uploads");
-    bed.stand.world().used_up = true;
-    let waits = says("w1 waits for Opus.", T0 + DAY, json!([]));
-    bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
-    for _ in 0..20 {
-        bed.wait(120);
+    // The one login with room can be billed per token. That is for the person.
+    let mut full = ready(Family::Opus, Effort::Max);
+    full.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
+    for (models, who) in [
+        (vec![], "login"),
+        (vec![full], "login that a worker may use"),
+    ] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        bed.stand.world().used_up = models.is_empty();
+        bed.stand.world().models = models;
+        let waits = says("w1 waits for Opus.", T0 + DAY, json!([]));
+        bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
+        for _ in 0..20 {
+            bed.wait(120);
+        }
+        let problem =
+            format!("w1 can't start yet: No {who} has room for Opus. Vapor keeps trying.");
+        assert_eq!(bed.log(&id, EntryKind::Problem), [problem]);
+        assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
+        bed.stand.world().used_up = false;
+        bed.stand.world().models.clear();
+        bed.wait(30);
+        assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
     }
-    let problem = "w1 can't start yet: No login has room for Opus. Vapor keeps trying.";
-    assert_eq!(bed.log(&id, EntryKind::Problem), [problem]);
-    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
-    bed.stand.world().used_up = false;
-    bed.wait(30);
-    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
 }
 
 fn ready(family: Family, level: Effort) -> ModelRow {
@@ -2046,8 +2207,18 @@ fn a_worker_looks_on_every_client_before_accepting_less() {
         pick(&[ready(Family::Opus, Effort::High), neon], &[]),
         Family::Neon
     );
+    // The rows have Codex before Antigravity.
+    let gemini = ready(Family::Neon, Effort::Xhigh);
+    assert_eq!(pick(&[astra.clone(), gemini.clone()], &[]), Family::Astra);
+    // It never gets a smaller model, or less effort elsewhere, unless the person listed it.
+    let less = ready(Family::Astra, Effort::High);
+    assert_eq!(pick(&[less.clone(), gemini], &[]), Family::Neon);
+    assert_eq!(pick(&[less], &[]), Family::Opus);
     astra.models[0].room = vapor_proto::home::Room::UsedUp { until: None };
-    assert_eq!(pick(&[sonnet.clone(), astra], &[]), Family::Sonnet);
+    let rows = [sonnet.clone(), astra, ready(Family::Sol, Effort::Max)];
+    assert_eq!(pick(&rows, &[]), Family::Opus);
+    let listed = [Family::Opus, Family::Sonnet];
+    assert_eq!(pick(&rows, &listed), Family::Sonnet);
     // Waiting for Opus is the only choice the person left.
     assert_eq!(pick(&[sonnet], &[Family::Opus]), Family::Opus);
     let excluded = [
@@ -2057,11 +2228,37 @@ fn a_worker_looks_on_every_client_before_accepting_less() {
     assert_eq!(pick(&excluded, &[]), Family::Opus);
 }
 
+// [missions.wait]
+/// Without its name, the wrapper takes no login that is billed per token.
+#[test]
+fn a_mission_names_a_login_billed_per_token() {
+    for (login, named) in [("claude:b", true), ("a subscription", false)] {
+        let bed = Bed::new();
+        let mut opus = ready(Family::Opus, Effort::Max);
+        opus.models[0].order = vec![login.into()];
+        bed.stand.world().models = vec![opus];
+        let worker = bed.worker(&bed.works("Uploads"));
+        let task = bed.stand.state.get_task(&worker.session.unwrap()).unwrap();
+        let first = task.facets.get(FIRST_LOGIN);
+        assert_eq!(first, named.then(|| json!(login)).as_ref());
+    }
+}
+
 #[test]
 fn a_weaker_worker_explains_itself_in_the_list_and_once_in_chat() {
     let mut bed = Bed::new();
     bed.stand.world().models = vec![ready(Family::Sonnet, Effort::Max)];
-    let id = bed.works("Uploads");
+    let id = bed.start("Uploads");
+    let listed = vapor_proto::missions::Edit {
+        models: Some(vec![Family::Opus, Family::Sonnet]),
+        ..Default::default()
+    };
+    bed.db()
+        .edit_mission(&id, &listed, Author::Person, None, bed.now())
+        .unwrap();
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    bed.wait(30);
     let worker = bed.worker(&id);
     assert_eq!(worker.model, Family::Sonnet);
     let task = bed

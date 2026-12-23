@@ -18,11 +18,12 @@ use vapor_os::private_file;
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{Deaf, Ear, Heard, Size, Stop, Terminal};
 
-/// A second screen, no wrapping, clicks and the wheel, a word when the person goes to another
-/// window, pasted text in brackets, a word when the terminal turns light or dark, keys that
-/// can be told apart, a thin cursor, and a title.
-const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[?2004h\
-    \x1b[?2031h\x1b[>1u\x1b[5 q\x1b[22;0t\x1b]2;Vapor\x07";
+/// A second screen, no wrapping, clicks and the wheel, where the pointer is, a word when the
+/// person goes to another window, pasted text in brackets, a word when the terminal turns
+/// light or dark, keys that can be told apart, a thin cursor, and a title. Some terminals know
+/// one of the first two modes for the mouse at a time, so the one that has both comes last.
+const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h\
+    \x1b[?2004h\x1b[?2031h\x1b[>1u\x1b[5 q\x1b[22;0t\x1b]2;Vapor\x07";
 /// The same, backwards, and what the painter turns on.
 const LEAVE: &str = "\x1b[23;0t\x1b[0 q\x1b]112\x07\x1b[<u\x1b[?2031l\
     \x1b[?2004l\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l";
@@ -246,13 +247,18 @@ fn edit_in(folder: tempfile::TempDir, editor: &str, text: &str) -> io::Result<St
     let status = command
         .status()
         .map_err(|e| io::Error::other(format!("Vapor couldn't start {program}: {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(
+    let saved = if status.success() {
+        read_edit(&path)
+    } else {
+        Err(io::Error::other(
             "The editor reported an error, so the prompt is as it was.",
-        ));
-    }
-    read_edit(&path).map_err(|error| {
-        if !path.is_file() {
+        ))
+    };
+    saved.map_err(|error| {
+        // An editor can save and still report an error. The Mac's own vi does so after one
+        // mistyped command.
+        let as_it_was = || std::fs::read(&path).is_ok_and(|now| now == text.as_bytes());
+        if !path.is_file() || as_it_was() {
             return error;
         }
         let _ = folder.keep();
@@ -497,9 +503,21 @@ mod tests {
     }
 
     #[test]
+    fn what_an_editor_saved_outlives_its_error() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir_in(root.path()).unwrap();
+        let path = folder.path().join("prompt.md");
+        let editor = r#"sh -c 'echo "a long prompt" > "$1"; exit 1' editor"#;
+        let error = edit_in(folder, editor, "original").unwrap_err().to_string();
+        assert!(error.contains("as it was"), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "a long prompt\n");
+    }
+
+    #[test]
     fn an_editor_that_fails_changes_nothing() {
         for (editor, words) in [
-            ("sh -c 'echo x > \"$1\"; exit 1' editor", "as it was"),
+            ("false", "as it was"),
             ("/no/such/editor", "/no/such/editor"),
             ("'open quote", ""),
         ] {

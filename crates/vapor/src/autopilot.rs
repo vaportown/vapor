@@ -20,7 +20,9 @@
 //! under the same rules as [`Continuation`].
 
 use crate::approvals::ApprovalNotice;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
@@ -34,7 +36,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, BlockedKind, FolderQuestion, FolderStep, ProgramStatus,
-    StatusReport,
+    ResumeQuestion, StatusReport,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,6 +49,10 @@ use vapor_vt::{
 pub struct Pace {
     /// The client must have been silent this long, so a question is not still being drawn.
     pub output_quiet: Duration,
+    /// A menu must have been on the screen this long before Vapor presses a key in it. Claude
+    /// Code loses every key of the first 150 ms, so that somebody who is typing doesn't answer
+    /// a menu by accident.
+    pub menu_ready: Duration,
     /// A reading of the folder question must have stood this long before it is acted on.
     pub settle: Duration,
     /// Extra patience per arrow key already sent, for a client that redraws slowly.
@@ -93,12 +99,16 @@ pub struct Pace {
     /// painted, and a busy machine can need seconds for that. Background work says the same for
     /// as long as it runs, and never paints over the refusal.
     pub limit_background_grace: Duration,
+    /// After this long without a key, the person has left the pane. Until then a limit is
+    /// theirs to answer, and their session waits for no other one.
+    pub person_left: Duration,
 }
 
 impl Default for Pace {
     fn default() -> Self {
         Self {
             output_quiet: Duration::from_millis(200),
+            menu_ready: Duration::from_millis(300),
             settle: Duration::from_millis(250),
             settle_per_move: Duration::from_millis(300),
             settle_cap: Duration::from_millis(1200),
@@ -116,6 +126,7 @@ impl Default for Pace {
             rewalk_unknown: Duration::from_secs(30 * 60),
             rewalk_ceiling: Duration::from_secs(6 * 3600),
             limit_background_grace: Duration::from_secs(5),
+            person_left: Duration::from_secs(60),
         }
     }
 }
@@ -143,6 +154,7 @@ impl Pace {
         let factor = factor.max(1);
         Self {
             output_quiet: self.output_quiet / factor,
+            menu_ready: self.menu_ready / factor,
             settle: self.settle / factor,
             settle_per_move: self.settle_per_move / factor,
             settle_cap: self.settle_cap / factor,
@@ -160,6 +172,7 @@ impl Pace {
             rewalk_unknown: self.rewalk_unknown / factor,
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
+            person_left: self.person_left / factor,
         }
     }
 }
@@ -476,9 +489,13 @@ pub enum LeftToPerson {
     Typed,
     /// The person turned off automatic answers while this question stood.
     Disabled,
-    /// The question names a folder other than the one the session was started in, or an
-    /// account other than the one the profile is signed in to.
+    /// The question names a folder other than the one the session was started in, a
+    /// repository that the session may not answer for, or an account other than the one the
+    /// profile is signed in to.
     OtherFolder,
+    /// The person said no to the folder on a login of this client, or nobody can tell. Or the
+    /// session moved there, and they trust it on no login.
+    Declined,
     /// The pointer never reached the accepting choice.
     Stuck,
 }
@@ -488,9 +505,10 @@ pub enum LeftToPerson {
 pub trait LaunchQuestion: Clone + PartialEq {
     /// The next key toward the accepting choice.
     fn next_step(&self) -> FolderStep;
-    /// Whether the question is only about what `allowed` names. `None` when the question
-    /// names nothing to check, which leaves it unverified.
-    fn names_only(&self, allowed: &[String]) -> Option<bool>;
+    /// Whether the question is only about what `allowed` names, and at most a repository
+    /// whose root is one of `repositories`. `None` when the question names nothing to check,
+    /// which leaves it unverified.
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool>;
     /// Whether the same question shows the one move the client was asked to make.
     /// A reader that cannot check the pointer must leave the next key to the person.
     fn follows_arrow(&self, _previous: &Self) -> bool {
@@ -507,13 +525,14 @@ impl LaunchQuestion for FolderQuestion {
         FolderQuestion::next_step(self)
     }
 
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
-        FolderQuestion::names_only(self, allowed)
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool> {
+        FolderQuestion::names_only(self, allowed, repositories)
     }
 
     fn follows_arrow(&self, previous: &Self) -> bool {
         self.provider == previous.provider
-            && self.folders == previous.folders
+            && self.folder == previous.folder
+            && self.repository == previous.repository
             && self.choice_count == previous.choice_count
             && self.accept == previous.accept
             && one_row_closer(previous.selected, self.selected, self.accept)
@@ -527,7 +546,7 @@ impl LaunchQuestion for AccountCopyQuestion {
 
     /// `allowed` holds the account the profile is signed in to. With none known the copy is
     /// never confirmed.
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
         Some(allowed.iter().any(|login| self.copies_to(login)))
     }
 
@@ -536,6 +555,22 @@ impl LaunchQuestion for AccountCopyQuestion {
             && self.login == previous.login
             && self.choice_count == previous.choice_count
             && self.accept == previous.accept
+            && one_row_closer(previous.selected, self.selected, self.accept)
+    }
+}
+
+impl LaunchQuestion for ResumeQuestion {
+    fn next_step(&self) -> FolderStep {
+        ResumeQuestion::next_step(self)
+    }
+
+    /// It is about the conversation that Vapor opened.
+    fn names_only(&self, _: &[String], _: &[String]) -> Option<bool> {
+        Some(true)
+    }
+
+    fn follows_arrow(&self, previous: &Self) -> bool {
+        self.accept == previous.accept
             && one_row_closer(previous.selected, self.selected, self.accept)
     }
 }
@@ -551,6 +586,10 @@ pub struct LaunchAnswerer<Q> {
     answered: bool,
     last_sent: Option<Instant>,
     allowed_folders: Vec<String>,
+    /// Roots of repositories around the session's folder that an answer may cover.
+    repositories: Vec<String>,
+    /// More such roots, from a thread that is still reading what the person trusts.
+    trusted: Option<Receiver<Vec<String>>>,
     started: Instant,
     enabled: bool,
     moves: u32,
@@ -573,6 +612,8 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             enabled,
             pace,
             allowed_folders,
+            repositories: Vec::new(),
+            trusted: None,
             started,
             first_seen: None,
             reading: None,
@@ -583,6 +624,26 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             answered: false,
             left: None,
         }
+    }
+
+    /// An answerer for another question of the same client.
+    pub(crate) fn beside<R: LaunchQuestion>(&self) -> LaunchAnswerer<R> {
+        LaunchAnswerer::new(true, Vec::new(), self.started, self.pace)
+    }
+
+    /// Lets an answer cover the repositories with these roots.
+    #[must_use]
+    pub(crate) fn for_repositories(mut self, roots: Vec<String>) -> Self {
+        self.repositories = roots;
+        self
+    }
+
+    /// Lets an answer also cover the roots that `trusted` brings. Every question waits for
+    /// them. If they never come, it is the person's, also about the session's own folder.
+    #[must_use]
+    pub(crate) fn for_trusted(mut self, trusted: Option<Receiver<Vec<String>>>) -> Self {
+        self.trusted = trusted;
+        self
     }
 
     /// An answerer that never answers: for a child that is past its launch.
@@ -657,7 +718,18 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             self.left = Some(LeftToPerson::Stuck);
             return None;
         }
-        if question.names_only(&self.allowed_folders) != Some(true) {
+        if let Some(trusted) = &self.trusted {
+            match trusted.try_recv() {
+                Ok(roots) => self.repositories.extend(roots),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.left = Some(LeftToPerson::Declined);
+                    return None;
+                }
+            }
+            self.trusted = None;
+        }
+        if question.names_only(&self.allowed_folders, &self.repositories) != Some(true) {
             self.left = Some(LeftToPerson::OtherFolder);
             return None;
         }
@@ -667,7 +739,9 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             return None;
         }
         let pace = self.pace;
-        let settle = (pace.settle + pace.settle_per_move * self.moves).min(pace.settle_cap);
+        let settle = (pace.settle + pace.settle_per_move * self.moves)
+            .min(pace.settle_cap)
+            .max(pace.menu_ready);
         if quiet_for < pace.output_quiet || now.duration_since(self.reading_since) < settle {
             return None;
         }
@@ -1043,6 +1117,13 @@ fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivit
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
     use vapor_proto::ProviderKind;
     let mut above_queue = false;
+    // A short conversation leaves the rows below it empty.
+    let filled = |row: &Vec<char>| row.iter().any(|c| !c.is_whitespace());
+    let end = grid.iter().rposition(filled).map_or(0, |last| last + 1);
+    let grid = match provider {
+        ProviderKind::Codex => &grid[..end],
+        _ => above_prompt(&grid[..end]),
+    };
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
         let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');
@@ -1121,22 +1202,34 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
     LiveActivity::Working
 }
 
+/// The rows above the two rules around the prompt. Claude Code lists its agents under them, and
+/// each has a mark in front, too.
+fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
+    let mut rules = (0..grid.len())
+        .rev()
+        .filter(|at| grid[*at].first() == Some(&'─'));
+    match (rules.next(), rules.next()) {
+        (Some(_), Some(top)) => &grid[..top],
+        _ => grid,
+    }
+}
+
 /// A menu read off the screen. An answer is never an authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
-    Permission(&'static str),
+    Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
-    pub(crate) fn kind(self) -> AttentionKind {
+    pub(crate) fn kind(&self) -> AttentionKind {
         match self {
             Self::Answer => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => "Answer the question in the terminal.",
             Self::Permission(message) => message,
@@ -1439,6 +1532,8 @@ pub struct Continuation {
     /// Enter still to be sent for a typed sentence: when it is due, and when the sentence
     /// went in (Unix milliseconds), and the failure that authorized it.
     pending_enter: Option<(Instant, u64, String)>,
+    /// The same three for the last Enter, until the wrapper says what became of it.
+    entered: Option<(Instant, u64, String)>,
     gave_up_on: Option<String>,
     /// This client was seen running a turn. Until it has, it has written no conversation
     /// of its own, and one found on disk would be somebody else's.
@@ -1466,6 +1561,7 @@ impl Continuation {
             next_read: None,
             waiting: None,
             pending_enter: None,
+            entered: None,
             gave_up_on: None,
             turn_seen: false,
             prompt: CONTINUE_PROMPT,
@@ -1489,6 +1585,7 @@ impl Continuation {
         self.next_read = None;
         self.waiting = None;
         self.pending_enter = None;
+        self.entered = None;
         self.turn_seen = false;
     }
 
@@ -1510,8 +1607,20 @@ impl Continuation {
         }
     }
 
-    /// Discard the planned Enter if the text write failed or lost its permission.
-    /// A partial write may have reached the editor. Keep the attempt charged.
+    /// Nothing of the last action reached the client: it was drawing, or the settings took a
+    /// moment to read. A sentence that didn't go in is no attempt. Its Enter is tried again
+    /// until its time is over.
+    pub(crate) fn refused(&mut self) {
+        if let Some(enter) = self.entered.take() {
+            self.pending_enter = Some(enter);
+        } else {
+            self.attempts_ms.pop();
+            self.withheld();
+        }
+    }
+
+    /// Discard the planned Enter if a write failed part-way or lost its permission.
+    /// The sentence may have reached the editor. Keep the attempt charged.
     pub(crate) fn withheld(&mut self) {
         self.pending_enter = None;
         self.idle_since = None;
@@ -1602,7 +1711,7 @@ impl Continuation {
                     return ContinueAction::Nothing;
                 }
             }
-            self.pending_enter = None;
+            self.entered = self.pending_enter.take();
             self.idle_since = None;
             self.next_read = None;
             return ContinueAction::Type(b"\r".to_vec());
@@ -1655,6 +1764,7 @@ impl Continuation {
                 match modes.typed_text(self.prompt) {
                     Ok(bytes) => {
                         self.attempts_ms.push(now_ms);
+                        self.entered = None;
                         self.pending_enter =
                             Some((now + self.pace.enter_delay, now_ms, failure.id));
                         ContinueAction::Type(bytes)
@@ -2292,7 +2402,8 @@ mod tests {
     fn question(selected: usize, accept: usize) -> FolderQuestion {
         FolderQuestion {
             provider: VtProvider::ClaudeCode,
-            folders: vec!["/work/app".to_string()],
+            folder: Some("/work/app".to_string()),
+            repository: None,
             selected,
             accept,
             choice_count: 2,
@@ -2316,6 +2427,8 @@ mod tests {
         assert_eq!(pace.idle_settle, IDLE_SETTLE);
         assert_eq!(pace.idle_recheck, IDLE_RECHECK);
         assert_eq!(pace.enter_delay, ENTER_DELAY);
+        // Twice as long as Claude Code loses keys.
+        assert_eq!(pace.menu_ready, Duration::from_millis(300));
         assert_eq!(pace.echo_wait, Duration::from_secs(30));
         // The copy watch reads the profile twice a second in production.
         assert_eq!(pace.copy_watch_every, Duration::from_millis(500));
@@ -2569,6 +2682,24 @@ mod tests {
             c.tick(idle(later, failed_at + 600_000), &modes, &mut read),
             ContinueAction::Nothing
         );
+    }
+
+    #[test]
+    fn a_question_gets_no_key_while_its_client_would_lose_it() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let pace = Pace {
+            output_quiet: Duration::ZERO,
+            settle: Duration::ZERO,
+            ..Pace::default()
+        };
+        let mut a = FolderAnswerer::new(true, vec!["/work/app".to_string()], start, pace);
+        let asked = question(0, 0);
+        let mut at = |now| a.observe(now, Some(&asked), QUIET, false, &modes);
+        assert_eq!(at(start), None);
+        let ready = start + pace.menu_ready;
+        assert_eq!(at(ready - Duration::from_millis(1)), None);
+        assert_eq!(at(ready), Some(b"\r".as_slice()));
     }
 
     #[test]
@@ -2837,6 +2968,85 @@ mod tests {
         assert!(!a.engaged());
     }
 
+    // [approvals.judge]
+    #[test]
+    fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let later = start + Duration::from_secs(1);
+        let mut asked = question(0, 0);
+        asked.folder = None;
+        asked.repository = Some("/work".to_string());
+        let look = |answerer: &mut FolderAnswerer, at: Instant| {
+            answerer.observe(at, Some(&asked), QUIET, false, &modes)
+        };
+
+        // The folder alone says nothing about the repository around it.
+        let mut folder = answerer(start);
+        assert_eq!(look(&mut folder, later), None);
+        assert_eq!(folder.left_to_person(), Some(LeftToPerson::OtherFolder));
+
+        // The session worked in this folder before.
+        let mut worked = answerer(start).for_repositories(vec!["/work".to_string()]);
+        assert_eq!(look(&mut worked, later), None);
+        assert_eq!(
+            look(&mut worked, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // What the person trusts elsewhere is still being read: no key, and nobody is asked.
+        let (send, roots) = std::sync::mpsc::channel();
+        let mut waits = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut waits, later), None);
+        assert!(waits.engaged());
+        send.send(vec!["/work".to_string()]).unwrap();
+        assert_eq!(
+            look(&mut waits, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // Another root leaves the question to the person.
+        let (send, roots) = std::sync::mpsc::channel();
+        send.send(vec!["/work/other".to_string()]).unwrap();
+        let mut left = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut left, later), None);
+        assert_eq!(left.left_to_person(), Some(LeftToPerson::OtherFolder));
+    }
+
+    /// The person can have said no on another login, also to the session's own folder.
+    #[test]
+    fn no_question_is_answered_before_the_logins_were_read() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let (later, settled) = (Duration::from_secs(1), Duration::from_secs(2));
+        let mut root = question(0, 0);
+        root.repository = Some("/work".to_string());
+        for (asked, roots) in [(question(0, 0), vec![]), (root, vec!["/work".to_string()])] {
+            for read in [true, false] {
+                let (send, trusted) = std::sync::mpsc::channel();
+                let mut waits = answerer(start).for_trusted(Some(trusted));
+                let mut look = |after| {
+                    let key = waits.observe(start + after, Some(&asked), QUIET, false, &modes);
+                    (key, waits.engaged(), waits.left_to_person())
+                };
+                assert_eq!(look(later), (None, true, None));
+                if read {
+                    send.send(roots.clone()).unwrap();
+                }
+                drop(send);
+                let first = look(later);
+                let then = look(settled);
+                if read {
+                    assert_eq!(first, (None, true, None));
+                    assert_eq!(then, (Some(&b"\r"[..]), false, None));
+                } else {
+                    let left = (None, false, Some(LeftToPerson::Declined));
+                    assert_eq!((first, then), (left, left));
+                }
+            }
+        }
+    }
+
     #[test]
     fn nothing_is_sent_while_drawing_after_typing_or_for_another_folder() {
         let start = Instant::now();
@@ -2866,7 +3076,7 @@ mod tests {
 
         let mut elsewhere = answerer(start);
         let mut other = question(0, 0);
-        other.folders = vec!["/work/other".to_string()];
+        other.folder = Some("/work/other".to_string());
         assert_eq!(
             elsewhere.observe(later, Some(&other), QUIET, false, &modes),
             None
@@ -2875,7 +3085,7 @@ mod tests {
 
         let mut unnamed = answerer(start);
         let mut nameless = question(0, 0);
-        nameless.folders.clear();
+        nameless.folder = None;
         assert_eq!(
             unnamed.observe(later, Some(&nameless), QUIET, false, &modes),
             None
@@ -2955,6 +3165,11 @@ mod tests {
                 "• Running old\n• Working (1m · esc to interrupt)\n› Thinking…",
                 "Working",
             ),
+            (
+                Claude,
+                "✻ Compacting conversation… (12s)\n\n───\n❯\n───\n  auto mode on\n\n  ⏺ main\n  ◯ general-purpose  Sort the menu",
+                "Compacting the conversation",
+            ),
         ] {
             let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
             let status = Status::working().with_working_frame(provider, &grid);
@@ -2965,6 +3180,10 @@ mod tests {
             );
             tracker.set_base(status);
             assert!(tracker.poll(start, 100, false).is_none());
+            let mut tall = grid.clone();
+            tall.resize(grid.len() + 30, vec![' '; 40]);
+            let same = Status::working().with_working_frame(provider, &tall);
+            assert_eq!(same.detail.map(|label| label.label()), Some(expected));
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()
@@ -3258,7 +3477,7 @@ mod tests {
         assert_eq!(attention.unwrap().message, "Review timed out");
         assert!(tracker.poll(start, 2, false).is_none());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3346,7 +3565,7 @@ mod tests {
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
         tracker.set_base(Status::idle());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3683,6 +3902,43 @@ mod tests {
             );
             assert!(!c.typing());
         }
+    }
+
+    /// Before a write the wrapper asks for the settings and for a quiet terminal, and gets
+    /// neither for a moment on a busy computer. That must not end the work.
+    #[test]
+    fn a_retry_that_could_not_be_typed_is_tried_again() {
+        let (mut c, at, ms) = typed_and_awaiting_enter();
+        let modes = TermModes::default();
+        let mut read = || Some(failure("f1", STARTED_MS + 60_000, 1));
+        let seen = |after: Duration, at_empty_prompt| Observed {
+            now: at + after,
+            now_ms: ms + after.as_millis() as u64,
+            at_empty_prompt,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        let sentence = ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec());
+        let enter = ContinueAction::Type(b"\r".to_vec());
+        // The sentence did not go in, so it is typed again after the next quiet moment.
+        c.refused();
+        assert!(!c.typing());
+        let again = IDLE_SETTLE * 2;
+        c.tick(seen(IDLE_SETTLE, true), &modes, &mut read);
+        assert_eq!(c.tick(seen(again, true), &modes, &mut read), sentence);
+        // Its Enter did not go in. It is due until its time is over.
+        for wait in [ENTER_DELAY, ENTER_DELAY * 2] {
+            assert_eq!(c.tick(seen(again + wait, false), &modes, &mut read), enter);
+            c.refused();
+            assert!(c.typing());
+        }
+        let late = again + ENTER_DELAY + Pace::default().answer_grace;
+        assert_eq!(
+            c.tick(seen(late, false), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        assert!(!c.typing());
     }
 
     #[test]

@@ -517,6 +517,54 @@ fn a_fresh_refusal_counts_until_the_client_starts_work() {
     assert!(tracker.hold_kind().is_none());
 }
 
+/// Vapor can miss the short time in which Antigravity works. Then its log shows the answer. Most
+/// answers have the second of their request, and that second began before Vapor typed the request.
+#[test]
+fn an_answer_in_the_second_of_its_request_shows_that_antigravity_went_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut client, _tx, _, pace) = idle_handoff_client();
+    client.provider = ProviderKind::Antigravity;
+    client.draw(vapor_vt::samples::ANTIGRAVITY_IDLE.as_bytes());
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut tracker = StatusTracker::new(SessionId("second".into()), Instant::now(), pace);
+    let stamp = |second: u64| format!("2026-12-13T01:00:0{second}Z");
+    let sent_ms = antigravity::parse_rfc3339_to_unix_secs(&stamp(2)).unwrap() * 1000 + 400;
+    for (second, worked) in [(1, false), (2, true), (3, true)] {
+        let id = format!("11111111-2222-4333-8444-00000000000{second}");
+        let logs = dir.path().join(&id).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let request = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+            "step_index":1,"created_at":stamp(second),
+            "content":format!("<USER_REQUEST>\n{CONTINUE_PROMPT}\n</USER_REQUEST>")});
+        let answer = serde_json::json!({"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE",
+            "step_index":2,"created_at":stamp(second),"content":"Both tests pass."});
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            format!("{request}\n{answer}\n"),
+        )
+        .unwrap();
+        let mut reader = FailureReader::new(&client, "/work");
+        reader.child_pid = None;
+        reader.agy_brain = Some(dir.path().to_owned());
+        reader.set_native_id(Some(&id));
+        let mut attempts = own_login::Attempts::default();
+        attempts.submitted(&client, router.typing().generation);
+        attempts.set_sent_at(sent_ms);
+        let response = attempts.observe(
+            &client,
+            &ScreenView::read(&client),
+            router.typing(),
+            &mut reader,
+            &mut tracker,
+        );
+        assert_eq!(
+            matches!(response, own_login::Response::Worked),
+            worked,
+            "an answer from second {second}"
+        );
+    }
+}
+
 // [limit.wait] The reading that precedes a lease can end the wait by itself.
 #[test]
 fn the_running_login_takes_priority_over_a_ready_spare() {
@@ -543,5 +591,54 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
             .acquire(request.clone(), Some((&mut Default::default(), false)))
             .unwrap();
         assert_eq!(lease.map(|lease| lease.account_id), expected);
+    }
+}
+
+#[test]
+fn a_picture_that_contradicts_the_client_is_doubted() {
+    use vapor_proto::ScreenDoubt::{Control, Dialog, Ended, Limit};
+    use vapor_vt::samples;
+    const DIALOG: &str = "blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=";
+    const LOST: &str = "\x1b[2J\x1b[H  half a question";
+    let moved = format!("{}\x1b[?K{LOST}", samples::CLAUDE_IDLE);
+    let first = format!("\x1b[?K{LOST}");
+    for (says, frame, limit, doubt) in [
+        (DIALOG, LOST, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_IDLE, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_WORKING, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_LIMIT_MENU, None, None),
+        (DIALOG, samples::CLAUDE_ACCOUNT_COPY_CONFIRM, None, None),
+        (DIALOG, samples::CLAUDE_FOLDER_QUESTION, None, None),
+        (
+            "idle:app=claude-code",
+            samples::CLAUDE_WORKING,
+            None,
+            Some(Ended),
+        ),
+        ("idle:app=claude-code", samples::CLAUDE_IDLE, Some(7), None),
+        ("idle:app=claude-code", LOST, Some(7), Some(Limit)),
+        // The person's own words in the editor are no contradiction.
+        ("idle:app=claude-code", LOST, None, None),
+        ("idle:app=claude-code", moved.as_str(), None, Some(Control)),
+        // A new client can begin with such a control.
+        ("idle:app=claude-code", first.as_str(), None, Some(Control)),
+        ("working:app=claude-code", moved.as_str(), Some(7), None),
+        (
+            "working:app=claude-code",
+            samples::CLAUDE_WORKING,
+            None,
+            None,
+        ),
+    ] {
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.absorb(format!("\x1b]7501;state={says}\x07").as_bytes(), false);
+        for piece in frame.split_inclusive(samples::CLAUDE_IDLE) {
+            pty.absorb(piece.as_bytes(), false);
+            let view = ScreenView::read(&pty);
+            let found = pty.doubt(&view, |_| limit, Instant::now());
+            if frame.ends_with(piece) {
+                assert_eq!(found.map(|(why, _)| why), doubt, "{says} {frame:?}");
+            }
+        }
     }
 }

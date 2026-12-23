@@ -27,7 +27,7 @@ use vapor_core::followup::{
     is_vapor_automated_prompt,
 };
 use vapor_proto::{ProviderKind, PublicTurn};
-use vapor_providers::completed_turn::CompletedTurn;
+use vapor_providers::completed_turn::{CompletedTurn, can_follow};
 use vapor_providers::judge::FollowupReviewResult;
 
 use crate::autopilot::{Observed, Pace, TermModes};
@@ -128,8 +128,8 @@ pub(crate) enum FollowupAction {
         selection_generation: u64,
         policy: Policy,
     },
-    /// Paste `bytes` (for `line`) into the empty composer. Call [`AutoFollowup::withheld`]
-    /// if the PTY write was refused or failed.
+    /// Paste `bytes` (for `line`) into the empty composer. [`AutoFollowup::written`] hears
+    /// what became of it.
     Paste {
         bytes: Vec<u8>,
         line: String,
@@ -148,6 +148,13 @@ struct PendingJudge {
     deadline: Instant,
 }
 
+/// Whether an answer had nothing to do but to hear about a merge. News can also come in while
+/// the agent works on a request, or before that request is tried again.
+fn only_news(request: Option<&str>, earlier: &[String]) -> bool {
+    use vapor_core::messaging::is_notice;
+    request.is_some_and(is_notice) && earlier.iter().all(|text| is_notice(text))
+}
+
 /// A recap is a new turn for delivery checks. The decision about
 /// unfinished work belongs to the answer that preceded the switch.
 struct Recap {
@@ -157,6 +164,8 @@ struct Recap {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PasteStep {
+    /// The draft could not go in yet, because the screen moved.
+    Draft,
     /// Draft was pasted; waiting for echo on a later screen epoch before sending Enter.
     Enter,
     /// Wait for the client to acknowledge the one Enter sent for this draft.
@@ -375,6 +384,24 @@ impl AutoFollowup {
         self.pending_paste = None;
     }
 
+    /// What became of the last write. A refused one put nothing in, so the next look tries it
+    /// again until the draft's time is over.
+    pub(crate) fn written(&mut self, sent: Option<std::io::Result<bool>>) {
+        match sent {
+            Some(Ok(true)) => {}
+            Some(Ok(false)) => {
+                if let Some(paste) = &mut self.pending_paste {
+                    paste.step = match paste.step {
+                        PasteStep::Started { .. } => PasteStep::Enter,
+                        PasteStep::Draft | PasteStep::Enter => PasteStep::Draft,
+                    };
+                }
+            }
+            // The settings changed, or a part of the text can be in the editor.
+            None | Some(Err(_)) => self.withheld(),
+        }
+    }
+
     /// Release the composer after an interrupted write or an unconfirmed submission.
     /// The consecutive attempt remains charged and the turn ID stays marked evaluated.
     pub(crate) fn withheld(&mut self) {
@@ -545,16 +572,22 @@ impl AutoFollowup {
                 && policy == paste.policy
                 && selection_generation == paste.selection_generation;
 
+            let pasted = paste.step != PasteStep::Draft;
             match &mut paste.step {
-                PasteStep::Enter => {
-                    if !still_valid || !seen.clear_to_submit || seen.now >= paste.enter_by {
+                PasteStep::Draft | PasteStep::Enter => {
+                    if !still_valid
+                        || !seen.clear_to_submit
+                        || seen.now >= paste.enter_by
+                        || !pasted && screen_settled && !seen.at_empty_prompt
+                    {
                         self.withheld();
                         return FollowupAction::Nothing;
                     }
-                    if seen.now < paste.enter_due
-                        || screen_epoch == paste.paste_epoch
-                        || !screen_settled
-                        || !draft_shown(&paste.line)
+                    if !screen_settled
+                        || pasted
+                            && (seen.now < paste.enter_due
+                                || screen_epoch == paste.paste_epoch
+                                || !draft_shown(&paste.line))
                     {
                         return FollowupAction::Nothing;
                     }
@@ -570,6 +603,17 @@ impl AutoFollowup {
                                 return FollowupAction::Nothing;
                             }
                         }
+                    }
+                    if !pasted {
+                        let Ok(bytes) = modes.typed_text(&paste.line) else {
+                            self.withheld();
+                            return FollowupAction::Nothing;
+                        };
+                        paste.step = PasteStep::Enter;
+                        paste.paste_epoch = screen_epoch;
+                        paste.enter_due = seen.now + self.pace.enter_delay;
+                        let line = paste.line.clone();
+                        return FollowupAction::Paste { bytes, line };
                     }
                     self.turn_seen = false;
                     paste.step = PasteStep::Started {
@@ -609,7 +653,7 @@ impl AutoFollowup {
                             };
                         if let TurnRead::Ready(turn) = result
                             && !turn.from_screen_tail
-                            && turn.at_ms >= *sent_ms
+                            && can_follow(turn.at_ms, *sent_ms)
                             && turn.earlier_requests.is_empty()
                             && turn.user_prompt.as_ref() == Some(&paste.line)
                             && !turn.assistant_response.trim().is_empty()
@@ -828,11 +872,7 @@ impl AutoFollowup {
         }
 
         // News of a merge asks for nothing, so its answer leaves nothing open.
-        if turn
-            .user_prompt
-            .as_deref()
-            .is_some_and(vapor_core::messaging::is_notice)
-        {
+        if only_news(turn.user_prompt.as_deref(), &turn.earlier_requests) {
             self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
@@ -844,7 +884,7 @@ impl AutoFollowup {
                     && turn.user_prompt.as_deref() == Some(&recap.prompt)
                     && source.user_prompt.as_deref().is_some_and(|request| {
                         !request.trim().is_empty()
-                            && !vapor_core::messaging::is_notice(request)
+                            && !only_news(Some(request), &source.earlier_requests)
                             && !vapor_providers::stage::is_recap_prompt(request)
                     })
                     && !source.has_active_background
@@ -1441,18 +1481,28 @@ mod tests {
 
     #[test]
     fn a_task_from_vapor_is_checked_for_work_left_and_news_of_a_merge_is_not() {
-        for (line, checked) in [
-            ("Vapor: Pull request example/repo#7 merged.", false),
+        let news = "Vapor: Pull request example/repo#7 merged.";
+        for (earlier, line, checked) in [
+            (None, news, false),
             (
+                Some("Vapor: Pull request example/repo#6 merged."),
+                news,
+                false,
+            ),
+            // The news came in while the agent worked, or before a server error was over.
+            (Some("Move the parser."), news, true),
+            (
+                None,
                 "Vapor: The check build failed on pull request example/repo#7 at commit 358e171. Fix it and push.",
                 true,
             ),
-            ("Vapor: [from manager] Move the parser.", true),
+            (None, "Vapor: [from manager] Move the parser.", true),
         ] {
             let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
             let mut f = base_frame(Instant::now(), 12_000);
             af.turn_seen = true;
-            let turn = sample_turn("message", 12_000, Some(line), "Should I publish?");
+            let mut turn = sample_turn("message", 12_000, Some(line), "Should I publish?");
+            turn.earlier_requests.extend(earlier.map(str::to_owned));
             let mut judged = false;
             for _ in 0..4 {
                 let action = tick_turn(
@@ -1466,7 +1516,7 @@ mod tests {
                 judged |= action != FollowupAction::Nothing;
                 f.seen.now += Duration::from_secs(2);
             }
-            assert_eq!(judged, checked, "{line}");
+            assert_eq!(judged, checked, "{earlier:?}, {line}");
         }
     }
 
@@ -1604,7 +1654,8 @@ mod tests {
         }
     }
 
-    fn first_followup_enter() -> (AutoFollowup, FollowupFrame, TurnSnapshot, String) {
+    /// A draft that Vapor pasted, in the frame that it was pasted into.
+    fn first_followup_paste() -> (AutoFollowup, FollowupFrame, TurnSnapshot, String) {
         let t0 = Instant::now();
         let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
         let modes = TermModes::default();
@@ -1694,9 +1745,16 @@ mod tests {
         assert_eq!(bytes, line.as_bytes());
         assert!(af.typing());
         assert!(!af.submitted());
+        (af, f, turn, line)
+    }
+
+    fn first_followup_enter() -> (AutoFollowup, FollowupFrame, TurnSnapshot, String) {
+        let (mut af, mut f, turn, line) = first_followup_paste();
+        let modes = TermModes::default();
+        let facts = sample_facts();
 
         // Same screen epoch cannot send Enter even after enter_delay.
-        f.seen.now = t0 + Duration::from_millis(40);
+        f.seen.now += Duration::from_millis(15);
         f.seen.now_ms = 12_040;
         f.seen.at_empty_prompt = false;
         assert_eq!(
@@ -1837,6 +1895,7 @@ mod tests {
     fn a_slow_followup_receipt_releases_the_editor_and_can_resume_only_its_own_turn() {
         for case in [
             "exact",
+            "whole second",
             "other",
             "stale",
             "input",
@@ -1884,6 +1943,8 @@ mod tests {
             match case {
                 "extra request" => reply.earlier_requests.push("Stop here.".into()),
                 "other" | "late spinner" => reply.user_prompt = Some("Another request.".into()),
+                // Antigravity's time for an answer that came right after the request.
+                "whole second" => reply.at_ms = sent_ms - sent_ms % 1000,
                 "stale" => reply.at_ms = sent_ms - 1,
                 "input" => f.selection_generation += 1,
                 "policy" => af.policy_changed(sent_ms + 35),
@@ -1899,7 +1960,7 @@ mod tests {
                 let action = tick(&mut af, f, reply.clone());
                 assert_eq!(
                     matches!(action, FollowupAction::StartJudge { .. }),
-                    matches!(case, "exact" | "late work") && elapsed == 150,
+                    matches!(case, "exact" | "whole second" | "late work") && elapsed == 150,
                     "{case} {elapsed} ms"
                 );
                 assert!(matches!(
@@ -1940,6 +2001,72 @@ mod tests {
             assert!(!af.typing());
             assert_eq!(af.consecutive_sent(), 1);
         }
+    }
+
+    #[test]
+    fn a_followup_that_could_not_be_typed_is_tried_again() {
+        let look = |af: &mut AutoFollowup, f: FollowupFrame, turn: &TurnSnapshot, line: &str| {
+            tick_turn(
+                af,
+                f,
+                &sample_facts(),
+                &TermModes::default(),
+                TurnRead::Ready(turn.clone()),
+                &mut |text| text == line,
+            )
+        };
+        let refused = || Some(Ok(false));
+        let time_is_over = fast_pace().enter_delay + fast_pace().answer_grace * 2;
+
+        // The screen moved when the text should go in.
+        for case in ["again", "typed", "other", "answered", "over", "failed"] {
+            let (mut af, mut f, turn, line) = first_followup_paste();
+            let bytes = line.clone().into_bytes();
+            af.written(refused());
+            f.screen_settled = false;
+            assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
+            f.screen_settled = true;
+            f.screen_epoch += 1;
+            let mut newer = turn.clone();
+            match case {
+                "typed" => f.selection_generation += 1,
+                "other" => f.seen.at_empty_prompt = false,
+                "answered" => newer.id = "another".into(),
+                "over" => f.seen.now += time_is_over,
+                "failed" => af.written(Some(Err(std::io::Error::other("closed")))),
+                _ => {}
+            }
+            let action = look(&mut af, f, &newer, &line);
+            if case != "again" {
+                assert_eq!((action, af.typing()), (FollowupAction::Nothing, false));
+                continue;
+            }
+            let paste = FollowupAction::Paste {
+                bytes,
+                line: line.clone(),
+            };
+            assert_eq!(action, paste);
+            // It needs an echo of its own before Enter.
+            af.written(Some(Ok(true)));
+            f.seen.at_empty_prompt = false;
+            f.seen.now += fast_pace().enter_delay;
+            assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
+            f.screen_epoch += 1;
+            assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
+            assert_eq!(af.consecutive_sent(), 1);
+        }
+
+        // The screen moved when Enter should go in.
+        let (mut af, mut f, turn, line) = first_followup_enter();
+        for _ in 0..3 {
+            af.written(refused());
+            assert!(af.typing() && !af.submitted());
+            assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Enter);
+        }
+        af.written(refused());
+        f.seen.now += time_is_over;
+        assert_eq!(look(&mut af, f, &turn, &line), FollowupAction::Nothing);
+        assert!(!af.typing());
     }
 
     #[test]

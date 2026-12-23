@@ -72,6 +72,7 @@ fn event_type(event: &PoolEvent) -> &'static str {
         PoolEvent::NativeSessionCopied(_) => "session.native.copied",
         PoolEvent::SwitchMissed(miss) if miss.why.failed() => "session.switch.failed",
         PoolEvent::SwitchMissed(_) => "session.switch.cancelled",
+        PoolEvent::ScreenRedrawn(_) => "session.screen.redrawn",
         _ => "session.updated",
     }
 }
@@ -305,6 +306,14 @@ fn shape(mut value: Value, session: &str) -> String {
             "pid",
         ] {
             map.remove(key);
+        }
+        // The second in which the state began, which the two events may not share. A record whose
+        // state began in the second of its last update has none.
+        if let Some(facets) = map.get_mut("facets").and_then(Value::as_object_mut) {
+            facets.remove("vapor.state_since_secs");
+            if facets.is_empty() {
+                map.remove("facets");
+            }
         }
     }
     value.to_string().replace(session, "S")

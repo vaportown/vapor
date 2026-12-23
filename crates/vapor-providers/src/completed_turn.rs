@@ -14,7 +14,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vapor_proto::{ProviderKind, PublicTurn};
 
-use crate::interrupted::{DEFAULT_TAIL_BYTES, codex_turn_failure, record_ms};
+use crate::interrupted::{
+    CONTINUE_PROMPT, DEFAULT_TAIL_BYTES, TurnFailure, codex_turn_failure, record_ms,
+};
 
 /// Read more only when a large tool result can have pushed a request or
 /// turn boundary past [`DEFAULT_TAIL_BYTES`].
@@ -30,7 +32,8 @@ pub struct CompletedTurn {
     pub id: String,
     /// When the response was recorded, in Unix milliseconds (`0` when absent).
     pub at_ms: u64,
-    /// Earlier requests and corrections within this same turn, oldest first.
+    /// Earlier requests and corrections within this same turn, oldest first. The request of a
+    /// failed turn is one of them while only Vapor has typed since.
     /// They are required review input, even if prior history must be clipped.
     pub earlier_requests: Vec<String>,
     /// The latest request in this turn, kept separate to match the handoff.
@@ -43,6 +46,15 @@ pub struct CompletedTurn {
     pub has_active_background: bool,
     /// At least one explicit question in this turn still needs a reply.
     pub has_pending_question: bool,
+}
+
+/// Whether an answer from `at_ms` can have come after a line that Vapor typed at `since_ms`.
+/// Antigravity writes whole seconds, and most of its answers have the second of their request.
+/// Ask this only about an answer to that very line. What came before it can have its second, too.
+#[must_use]
+pub fn can_follow(at_ms: u64, since_ms: u64) -> bool {
+    let rest_of_its_second = if at_ms.is_multiple_of(1000) { 999 } else { 0 };
+    at_ms + rest_of_its_second >= since_ms
 }
 
 fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
@@ -60,6 +72,20 @@ fn turn_id(provider: &str, key: &str, fallback_text: &str) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+/// Whether the request before the one at `line` of `text` still waits for an answer. Vapor
+/// `typed` a word to go on with it, or something else after its turn had failed.
+fn leaves_open(
+    failure: fn(&str) -> Option<TurnFailure>,
+    text: &str,
+    line: &str,
+    typed: &str,
+) -> bool {
+    vapor_core::followup::is_vapor_automated_prompt(typed)
+        && !crate::stage::is_recap_prompt(typed)
+        && (typed.starts_with(CONTINUE_PROMPT)
+            || (text.rfind(line)).is_some_and(|at| failure(&text[..at]).is_some()))
 }
 
 pub(crate) fn is_claude_synthetic_user_text(text: &str) -> bool {
@@ -160,8 +186,9 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
     let mut prior_rev: Vec<PublicTurn> = Vec::new();
     let mut earlier_requests: Vec<String> = Vec::new();
     let mut in_current_turn = true;
+    let mut still_open = false;
     let prior = &events[idx + 1..];
-    for (i, (_, row)) in prior.iter().enumerate() {
+    for (i, (line, row)) in prior.iter().enumerate() {
         let ev = &row["payload"];
         match ev["type"].as_str() {
             Some("agent_message") => {
@@ -199,7 +226,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 // request behind that form. Count physical input records
                 // before coalescing duplicates. A later correction still
                 // belongs after the instructions that opened the form.
-                if in_current_turn || resumed_inputs > 0 {
+                if in_current_turn || still_open || resumed_inputs > 0 {
                     resumed_inputs = resumed_inputs.saturating_sub(1);
                     // Steering a running turn does not supersede every earlier
                     // condition. Only fold adjacent copies of the same input
@@ -281,6 +308,12 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
                 }
                 assistant_response.as_ref()?;
                 in_current_turn = false;
+                if matches!(ev["type"].as_str(), Some("task_started" | "turn_started")) {
+                    still_open =
+                        (earlier_requests.last().or(user_prompt.as_ref())).is_some_and(|typed| {
+                            leaves_open(codex_turn_failure, &records, line, typed)
+                        });
+                }
             }
             Some("error" | "turn_aborted" | "task_aborted") if in_current_turn => {
                 return None;
@@ -288,6 +321,7 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
             _ => {}
         }
         if !in_current_turn
+            && !still_open
             && resumed_inputs == 0
             && user_prompt.is_some()
             && prior_rev.len() >= MAX_PRIOR_TURNS
@@ -332,19 +366,25 @@ pub fn codex_completed_turn(rollout_tail: &str) -> Option<CompletedTurn> {
 mod antigravity;
 mod claude;
 mod follow;
+mod steps;
+#[cfg(test)]
+pub(crate) use antigravity::written as antigravity_rows;
 pub use antigravity::{
     AntigravityLimitSnapshot, antigravity_completed_turn, antigravity_retry_current,
 };
-pub(crate) use antigravity::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
+pub(crate) use antigravity::{
+    agy_has_tool_calls, agy_news, agy_step_text, asked as antigravity_asked,
+};
 pub use claude::claude_completed_turn;
 pub(crate) use claude::{compact as compact_claude, has_turn as claude_has_turn};
 
-/// The end of a conversation. Claude's holds the whole exchange, however long it is. A long
-/// result in another client's file can push the request, open questions, and earlier work out
-/// of both windows. The refusal at the end still counts then. The handoff reads the whole file
-/// and names the request.
+/// The end of a conversation. Claude's and Antigravity's hold the whole exchange, however long
+/// it is. A long result in Codex's file can push the request, open questions, and earlier work
+/// out of both windows. The refusal at the end still counts then. The handoff reads the whole
+/// file and names the request.
 pub struct TurnTail {
     provider: ProviderKind,
+    revision: crate::stage::TranscriptRevision,
     records: String,
     start_known: bool,
     clipped_codex: Option<crate::stage::TranscriptRevision>,
@@ -352,6 +392,12 @@ pub struct TurnTail {
 }
 
 impl TurnTail {
+    /// The state of the file that all of this was read from. Whoever counts on from here has
+    /// to begin at its end.
+    pub fn revision(&self) -> &crate::stage::TranscriptRevision {
+        &self.revision
+    }
+
     /// Inspect the latest records for a refusal or progress after it.
     pub fn records(&self) -> &str {
         &self.records
@@ -403,6 +449,20 @@ impl TurnTail {
         }
     }
 
+    /// Whether the last answer waits for other agents. They end with their client, and what they
+    /// were doing is then cut off.
+    pub fn waits_for_agents(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && (crate::claude::interrupted_background(&self.records).iter())
+                .any(crate::claude::BackgroundWork::is_agent)
+    }
+
+    /// When Claude's newest answer began, by its own clock, and the model that gives it.
+    /// Nothing while a tool works for it.
+    pub fn answer_without_tool(&self) -> Option<(u64, String)> {
+        claude::answer_without_tool(&self.records).filter(|_| self.provider == ProviderKind::Claude)
+    }
+
     /// The messages that the client still holds back from the agent, oldest first. Only Claude
     /// Code writes them down.
     pub fn waiting(&self) -> Vec<crate::claude::Waiting> {
@@ -449,26 +509,22 @@ pub fn read_limit_tail(provider: ProviderKind, path: &Path) -> std::io::Result<T
 
 fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::Result<TurnTail> {
     use crate::interrupted::read_tail_window;
-    if provider == ProviderKind::Claude {
+    if provider != ProviderKind::Codex {
+        let (records, revision) = follow::read_at(provider, path, false)?;
         return Ok(TurnTail {
             provider,
-            records: follow::claude(path, false)?,
+            revision,
+            records,
             start_known: true,
             clipped_codex: None,
             local: std::sync::OnceLock::new(),
         });
     }
     let read = |size| -> std::io::Result<TurnTail> {
-        let original = if provider == ProviderKind::Codex {
-            Some(crate::stage::TranscriptRevision::read(path)?)
-        } else {
-            None
-        };
+        let original = crate::stage::TranscriptRevision::read(path)?;
         let (records, from_start) = read_tail_window(path, size)?;
-        let start_known = from_start || tail_has_boundary(provider, &records);
-        if let Some(revision) = &original
-            && crate::stage::TranscriptRevision::read(path)? != *revision
-        {
+        let start_known = from_start || tail_has_boundary(&records);
+        if crate::stage::TranscriptRevision::read(path)? != original {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "Codex is still writing",
@@ -476,11 +532,12 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
         }
         Ok(TurnTail {
             provider,
+            revision: original.clone(),
             records,
             start_known,
             // Keep the same validation when the second read happened
             // to reach the start. A delayed end can still be replayed.
-            clipped_codex: original.filter(|_| !from_start || size == EXPANDED_TAIL_BYTES),
+            clipped_codex: (!from_start || size == EXPANDED_TAIL_BYTES).then_some(original),
             local: std::sync::OnceLock::new(),
         })
     };
@@ -493,10 +550,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
         // A complete, very large tool result and a partial row both
         // leave the raw tail empty. Only the checked reader can tell
         // them apart and preserve the activity timestamp for a limit.
-        if at_limit
-            && provider == ProviderKind::Codex
-            && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty())
-        {
+        if at_limit && let Some(checked) = wider.for_automation().filter(|s| !s.is_empty()) {
             wider.records = checked.to_owned();
             return Ok(wider);
         }
@@ -508,14 +562,7 @@ fn read_window(provider: ProviderKind, path: &Path, at_limit: bool) -> std::io::
     Ok(wider)
 }
 
-fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
-    if provider == ProviderKind::Antigravity {
-        return tail.lines().rev().any(|line| {
-            line.contains("USER_INPUT")
-                && serde_json::from_str::<Value>(line)
-                    .is_ok_and(|step| step["type"] == "USER_INPUT")
-        });
-    }
+fn tail_has_boundary(tail: &str) -> bool {
     // A client may replay the same start (or end) after the original
     // request and form have scrolled out of this read. A clipped window
     // needs a start for the current turn and evidence of a previous
@@ -563,10 +610,11 @@ fn tail_has_boundary(provider: ProviderKind, tail: &str) -> bool {
 /// [`poll_completed_turn`].
 #[must_use]
 pub fn read_completed_turn(provider: ProviderKind, path: &Path) -> Option<CompletedTurn> {
-    if provider == ProviderKind::Claude {
-        return claude_completed_turn(&follow::claude(path, true).ok()?);
+    match provider {
+        ProviderKind::Claude => claude_completed_turn(&follow::read(provider, path, true).ok()?),
+        ProviderKind::Codex => poll_completed_turn(provider, path).ok()?,
+        ProviderKind::Antigravity => antigravity::read(path, true).ok()?,
     }
-    poll_completed_turn(provider, path).ok()?
 }
 
 /// As [`read_completed_turn`], without waiting for a long read or for a client that is
@@ -578,7 +626,7 @@ pub fn poll_completed_turn(
     let parse = match provider {
         ProviderKind::Claude => claude_completed_turn,
         ProviderKind::Codex => codex_completed_turn,
-        ProviderKind::Antigravity => return Ok(antigravity::read(path)),
+        ProviderKind::Antigravity => return antigravity::read(path, false),
     };
     let window = read_turn_tail(provider, path)?;
     Ok(window.for_automation().and_then(parse))
@@ -594,10 +642,44 @@ mod tests {
     fn lines(rows: &[Value]) -> String {
         let mut out = String::new();
         for row in rows {
-            out.push_str(&row.to_string());
+            out.push_str(&antigravity_rows::framed(row).to_string());
             out.push('\n');
         }
         out
+    }
+
+    /// Claude Code can write between two looks at its file. The next client gets each message
+    /// once, so the seal has to be of the state that the window has read.
+    #[test]
+    fn a_message_that_came_between_two_looks_waits_once() {
+        use crate::stage::TranscriptRevision;
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let queued = |text: &str| {
+            let row = json!({"type": "queue-operation", "operation": "enqueue", "content": text});
+            format!("{row}\n")
+        };
+        let add = |rows: &str| {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(rows.as_bytes()).unwrap();
+        };
+        let asked = json!({"type": "user", "message": {"role": "user", "content": "Build it."}});
+        fs::write(&path, format!("{asked}\n{}", queued("One"))).unwrap();
+        let earlier = TranscriptRevision::read(&path).unwrap();
+        add(&queued("Two"));
+        let window = read_limit_tail(ProviderKind::Claude, &path).unwrap();
+        add(&queued("Three"));
+        let left = |look: &TranscriptRevision| -> Vec<String> {
+            (look
+                .for_switch()
+                .waiting(&window.waiting(), None)
+                .into_iter())
+            .map(|message| message.text)
+            .collect()
+        };
+        assert_eq!(left(&earlier), ["One", "Two", "Two", "Three"]);
+        assert_eq!(left(window.revision()), ["One", "Two", "Three"]);
     }
 
     fn assert_form_context(turns: &[PublicTurn]) {
@@ -1650,7 +1732,7 @@ mod tests {
             |id: &str| json!({"type":"event_msg","payload":{"type":"turn_started","turn_id":id}});
         let end =
             |id: &str| json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":id}});
-        let known = |events: &[Value]| tail_has_boundary(ProviderKind::Codex, &lines(events));
+        let known = |events: &[Value]| tail_has_boundary(&lines(events));
         // The unseen prefix can include another start with the same
         // ID, the original request and unanswered questions.
         assert!(!known(&[start("b"), end("b")]));

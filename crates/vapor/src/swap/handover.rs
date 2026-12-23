@@ -222,6 +222,10 @@ pub(crate) struct Handover {
     /// The model and effort that each client last ran with in this session.
     #[serde(default)]
     pub kept: std::collections::BTreeMap<ProviderKind, super::running::Kept>,
+    /// Whether a client asked about trust in this session and could go on after a no. Then
+    /// Vapor leaves the next such question to the person. Version 0.8.0 doesn't say.
+    #[serde(default)]
+    pub declinable: bool,
 }
 
 impl Handover {
@@ -453,6 +457,7 @@ mod tests {
             limited: Default::default(),
             kept: Default::default(),
             held: Default::default(),
+            declinable: true,
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);
@@ -464,6 +469,7 @@ mod tests {
         assert_eq!(opening.options.as_ref().unwrap().permissions, "off");
         assert_eq!(back.chosen.effort(), Some("high"));
         assert_eq!(back.swap_epoch, 2);
+        assert!(back.declinable);
         assert_eq!(back.client.model, handover.client.model);
         assert_eq!(back.login().config_dir, None);
         assert_eq!(
@@ -479,23 +485,45 @@ mod tests {
 
     /// A session's program can't change before it moves, so every later release has to read
     /// what version 0.7.84 writes.
+    const EARLIER: &str = r#"{"protocol":1,"from_version":"0.7.84","session_id":"vapor-1-2",
+        "master_fd":9,"child_pid":42,"lease":{"token":3,"session_id":"vapor-1-2",
+        "host_id":"local","account_id":"claude:work","provider":"claude","tier":"frontier",
+        "acquired_at_secs":1,"expires_at_secs":2},"account_id":"claude:work","swap_epoch":2,
+        "client":{"provider":"claude","program":"claude","cwd":"/tmp","home":null,
+        "started_at_ms":5,"explicit_id":null,"native_id":"abc","collect":true,
+        "index_metadata":true,"modes":[27],"review_route":"native","resumed":null,
+        "forks":false},"host":{"attrs":[1],"modes":[27]},"reports":{"wrapper":["w","s"],
+        "session_token":["t","s"],"enrollment":["a","b",1,2]},"access_key":"key",
+        "limited":{"claude:home":7}}"#;
+
     #[test]
     fn a_message_from_an_earlier_version_can_still_be_read() {
-        let message = r#"{"protocol":1,"from_version":"0.7.84","session_id":"vapor-1-2",
-            "master_fd":9,"child_pid":42,"lease":{"token":3,"session_id":"vapor-1-2",
-            "host_id":"local","account_id":"claude:work","provider":"claude","tier":"frontier",
-            "acquired_at_secs":1,"expires_at_secs":2},"account_id":"claude:work","swap_epoch":2,
-            "client":{"provider":"claude","program":"claude","cwd":"/tmp","home":null,
-            "started_at_ms":5,"explicit_id":null,"native_id":"abc","collect":true,
-            "index_metadata":true,"modes":[27],"review_route":"native","resumed":null,
-            "forks":false},"host":{"attrs":[1],"modes":[27]},"reports":{"wrapper":["w","s"],
-            "session_token":["t","s"],"enrollment":["a","b",1,2]},"access_key":"key",
-            "limited":{"claude:home":7}}"#;
-        let handed: Handover = serde_json::from_str(message).unwrap();
+        let handed: Handover = serde_json::from_str(EARLIER).unwrap();
         let login = handed.login();
         assert_eq!((&*login.id.0, &*login.label), ("claude:work", "work"));
         assert_eq!(login.config_dir.as_deref(), Some(UNKNOWN_FOLDER));
         assert!(!Path::new(UNKNOWN_FOLDER).is_dir());
+    }
+
+    /// The next login's client asks again, and only the person knows what they said here.
+    #[test]
+    fn a_question_that_could_be_declined_is_remembered_across_an_update() {
+        for (says, declinable) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let mut message: serde_json::Value = serde_json::from_str(EARLIER).unwrap();
+            // No terminal and no client of its own is behind it.
+            message["master_fd"] = (-1).into();
+            message["child_pid"] = 1.into();
+            if let Some(says) = says {
+                message["declinable"] = says.into();
+            }
+            let handed: Handover = serde_json::from_value(message).unwrap();
+            let config = crate::swap::RunnerConfig::new(ProviderKind::Claude, "/tmp");
+            let pool = crate::client::LocalPoolStore::in_memory();
+            let runner = crate::swap::PtySessionRunner::new(config, pool);
+            let error = runner.adopt_handed(&handed).err().unwrap();
+            assert!(error.contains("not a terminal"), "{error}");
+            assert_eq!(runner.declinable.get(), declinable, "{says:?}");
+        }
     }
 
     #[test]

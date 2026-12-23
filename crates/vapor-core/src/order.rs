@@ -20,6 +20,7 @@
 
 use std::cmp::Reverse;
 
+use serde::{Deserialize, Serialize};
 use vapor_proto::{AccountId, ProviderKind, QuotaWindow};
 
 const MINUTE: u64 = 60;
@@ -67,7 +68,8 @@ pub enum Door {
     Shut,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FreeReset {
     pub ends: Option<u64>,
     /// Since when Vapor is claiming it.
@@ -141,6 +143,28 @@ pub fn at_limit(
         off: None,
     }
     .answer()
+}
+
+/// Whether the login can take one more session for a while. The list asks this of every login
+/// before a session moves there.
+pub fn has_room(login: &Login, now: u64) -> bool {
+    let session = Session {
+        login: login.id.clone(),
+        client: login.client,
+        home: login.client,
+        opus: false,
+        switch_logins: true,
+        other_clients: true,
+        claim_resets: false,
+    };
+    let list = List {
+        session: &session,
+        logins: &[],
+        offers: |_: &Login| Offered::Same,
+        now,
+        off: None,
+    };
+    list.has_room(login)
 }
 
 macro_rules! rules {
@@ -220,9 +244,11 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             }
         }
         match login.door {
-            // The refusal can be newer than the meters. Then only the client knows the end.
+            // The refusal can be newer than the meters. Then only the client knows the end. Once
+            // that has passed, a limit that is full without a date still closes the login.
             Door::Refused(until) if self.on(Rule::Refused) => {
-                let ends = until.map(|at| at.max(from));
+                let ends = until.filter(|at| known || *at > self.now);
+                let ends = ends.map(|at| at.max(from));
                 ends.or((full && known).then_some(from))
             }
             Door::Shut if self.on(Rule::Shut) => None,

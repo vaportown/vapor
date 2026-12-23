@@ -41,7 +41,7 @@ impl Bed {
         let pool = Some(home.path().join("pool.json"));
         let state = DaemonState::load_or_new(RoutingPolicy::default(), pool, None).unwrap();
         let state = state.with_home_dir(home.path().to_owned());
-        for client in ["claude", "codex"] {
+        for client in ["claude", "codex", "antigravity"] {
             let login = json!({
                 "id": format!("{client}:1"), "label": "sam@example.com", "provider": client,
                 "pinned_host": null, "config_dir": null, "readiness": "ready", "usage": null,
@@ -92,6 +92,17 @@ impl Bed {
         let row = json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}});
         let name = format!("rollout-2026-12-22T10-00-00-{talk}.jsonl");
         self.append(&format!(".codex/sessions/2026/12/22/{name}"), &row);
+    }
+
+    /// A wrapper says what its client's terminal shows.
+    async fn sees(&self, wrapper: &str, sight: Value) {
+        let request = Request::put(format!("/v1/sessions/{wrapper}/sight"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(sight.to_string()))
+            .unwrap();
+        let router = crate::http::router(self.state.clone());
+        let answer = router.oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::NO_CONTENT);
     }
 
     /// These sessions have a tile.
@@ -703,6 +714,51 @@ async fn a_live_line_ends_in_the_same_event_as_the_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_client_that_died_during_a_command_never_runs_it_again() {
+    let bed = Bed::new().await;
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [Live::Doing("cargo test".into())]);
+
+    let mut died = talks("a", "claude", TALK);
+    died.state = TaskState::Exited;
+    bed.put(died);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert!(screen.home.live.is_empty());
+    assert!(!screen.next().await);
+
+    // It comes back for something else. Its record never says how the command ended.
+    bed.asks(TALK, "Two");
+    bed.put(talks("a", "claude", TALK));
+    touch(&bed.state);
+    assert!(screen.next().await);
+    let state = screen.home.session("a").unwrap().state;
+    assert_eq!(state, SessionState::Working);
+    assert!(screen.home.live.is_empty());
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_of_a_mission_has_a_line_too() {
+    use vapor_proto::{home::Role, missions};
+    let bed = Bed::new().await;
+    let mut worker = talks("one-w1", "claude", OTHER);
+    worker.origin = TaskOrigin::Dispatch;
+    let facet = missions::facet("one", Role::Worker);
+    worker.facets.insert(missions::FACET.into(), facet);
+    bed.put(worker);
+    bed.calls(OTHER, "Edit", json!({"file_path": "/work/api/src/menu.rs"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["one-w1"]);
+    assert!(screen.next().await);
+    let edits = [Live::Doing("Editing menu.rs".into())];
+    assert_eq!(screen.home.live("one-w1"), edits);
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_screen_gets_the_live_lines_of_its_own_rows() {
     let bed = Bed::new().await;
     bed.put(talks("b", "claude", OTHER));
@@ -776,6 +832,139 @@ async fn a_pull_request_goes_on_after_the_turn() {
     touch(&bed.state);
     assert!(screen.next().await);
     assert_eq!(screen.home.live("a"), [pull]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workflow_is_counted_until_it_ends() {
+    let bed = Bed::new().await;
+    let talk = format!(".claude/projects/-work-api/{TALK}");
+    let launch = json!({"type": "user", "toolUseResult": {
+        "status": "async_launched", "runId": "wf_1", "workflowName": "sort-menu", "taskId": "w1"
+    }});
+    bed.append(&format!("{talk}.jsonl"), &launch);
+    let talk = bed.home.path().join(talk);
+    let run = talk.join("subagents/workflows/wf_1");
+    std::fs::create_dir_all(&run).unwrap();
+    let journal = |rows: &[(&str, &str)]| {
+        let row = |(says, id): &(&str, &str)| {
+            format!("{{\"type\":\"{says}\",\"key\":\"0a\",\"agentId\":\"{id}\"}}\n")
+        };
+        let rows: String = rows.iter().map(row).collect();
+        std::fs::write(run.join("journal.jsonl"), rows).unwrap();
+    };
+    journal(&[("started", "a1"), ("started", "a2")]);
+    // It didn't begin just now.
+    let begin = std::time::SystemTime::now() - Duration::from_secs(5);
+    let folder = std::fs::File::open(&run).unwrap();
+    folder.set_modified(begin).unwrap();
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let steps = |done| Live::Steps {
+        name: "sort-menu".into(),
+        done,
+        of: 2,
+    };
+    assert_eq!(screen.home.live("a"), [steps(0)]);
+    journal(&[("started", "a1"), ("started", "a2"), ("result", "a2")]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [steps(1)]);
+    std::fs::create_dir_all(talk.join("workflows")).unwrap();
+    std::fs::write(talk.join("workflows/wf_1.json"), "{}").unwrap();
+    assert!(screen.next().await);
+    assert!(screen.home.live.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_only_the_terminal_shows_comes_from_its_wrapper() {
+    let bed = Bed::new().await;
+    let mut a = talks("a", "claude", TALK);
+    a.session_id = Some(SessionId("wrapper".into()));
+    bed.put(a);
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.sees("wrapper", json!({"beside": 3})).await;
+    bed.sees("another", json!({"beside": 7, "runs": "make"}))
+        .await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let does = |what: &str| Live::Doing(what.into());
+    let tests = does("cargo test");
+    assert_eq!(screen.home.live("a"), [tests.clone(), Live::Beside(3)]);
+
+    // What runs right now says more than the record. A later wrapper can know more than this
+    // daemon, and no wrapper decides which words are safe to show.
+    let key = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+    let runs = format!("git push {key}\u{1b}[2J");
+    bed.sees("wrapper", json!({"beside": 1, "runs": runs, "more": 1}))
+        .await;
+    while screen.home.live("a").first() == Some(&tests) {
+        assert!(screen.next().await);
+    }
+    let [Live::Doing(shown), Live::Beside(1)] = screen.home.live("a") else {
+        panic!("{:?}", screen.home.live("a"));
+    };
+    assert!(shown.starts_with("git push"), "{shown}");
+    assert!(
+        !shown.contains("0123") && !shown.contains('\u{1b}'),
+        "{shown}"
+    );
+
+    bed.sees("wrapper", json!({})).await;
+    while screen.home.live("a") != [tests.clone()] {
+        assert!(screen.next().await);
+    }
+    assert!(!screen.next().await);
+}
+
+/// It takes a while until a wrapper has found the record of a new conversation.
+#[tokio::test(start_paused = true)]
+async fn a_terminal_shows_a_command_before_anybody_knows_the_conversation() {
+    let bed = Bed::new().await;
+    let mut b = task("b");
+    b.session_id = Some(SessionId("wrapper".into()));
+    bed.put(b);
+    bed.sees("wrapper", json!({"runs": "cargo test"})).await;
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["b"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("b"), [Live::Doing("cargo test".into())]);
+}
+
+/// Antigravity says all of it in its record.
+#[tokio::test(start_paused = true)]
+async fn an_agents_steps_its_command_and_what_it_left_running_share_a_line() {
+    let bed = Bed::new().await;
+    bed.put(talks("a", "antigravity", TALK));
+    let logs = format!(".gemini/antigravity-cli/brain/{TALK}/.system_generated/logs");
+    let write = |row: Value| {
+        for name in ["transcript.jsonl", "transcript_full.jsonl"] {
+            bed.append(&format!("{logs}/{name}"), &row);
+        }
+    };
+    let plans = |step: u64, calls: Value| {
+        json!({"type": "PLANNER_RESPONSE", "step_index": step, "status": "DONE", "content": "",
+               "created_at": vapor_update::rfc3339(clock() - 5), "tool_calls": calls})
+    };
+    let run = |script: &str| json!({"name": "run_command", "args": {"CommandLine": script}});
+    let steps = json!([{"title": "One", "status": "done"}, {"title": "Two", "status": "pending"}]);
+    write(plans(1, json!([run("make serve")])));
+    let task = "Tool is running as a background task with task id: t/task-2";
+    write(json!({"type": "GENERIC", "step_index": 2, "status": "RUNNING", "content": task}));
+    let list = json!({"name": "update_steps", "args": {"steps": steps}});
+    write(plans(3, json!([list, run("cargo test")])));
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let steps = Live::Steps {
+        name: "Steps".into(),
+        done: 1,
+        of: 2,
+    };
+    let doing = Live::Doing("cargo test".into());
+    assert_eq!(screen.home.live("a"), [steps, doing, Live::Beside(1)]);
 }
 
 #[tokio::test(start_paused = true)]

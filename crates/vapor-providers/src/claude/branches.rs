@@ -10,25 +10,46 @@
 use super::{
     FoundConversation, find_conversation_anywhere, last_in_transcript, open_profile_transcript,
 };
+use crate::antigravity::parse_rfc3339_to_unix_secs;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use vapor_proto::is_conversation_id;
 
-/// Where a conversation goes on.
+/// A place where a conversation goes on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GoesOn {
+pub struct Place {
     /// The conversation that was asked about, then the copy that was made of it, and so on.
     pub ids: Vec<String>,
-    /// The newest file of the last one.
-    pub found: FoundConversation,
+    /// Its last message: when it was said, and its ID.
+    last: Option<(String, String)>,
 }
 
-impl GoesOn {
+impl Place {
     pub fn id(&self) -> &str {
         self.ids.last().map_or("", String::as_str)
     }
+}
+
+/// Asks which of `places` the person wants. `command` opens the one whose ID follows it.
+pub fn which_one(places: &[Place], command: &str, now_secs: u64) -> String {
+    let mut say = "This conversation went on in more than one place. Open the one you want. The \
+                   time is that of its last message."
+        .to_owned();
+    for place in places {
+        let at = place.last.as_ref();
+        let at = at.and_then(|(at, _)| parse_rfc3339_to_unix_secs(at));
+        let ago = now_secs.saturating_sub(at.unwrap_or(0));
+        let ago = match ago {
+            0..3_600 => format!("{}m ago", ago / 60),
+            3_600..86_400 => format!("{}h ago", ago / 3_600),
+            _ => format!("{}d ago", ago / 86_400),
+        };
+        say += &format!("\n  {ago:<8}  {command} {}", place.id());
+    }
+    say
 }
 
 /// What a conversation says about itself before its first message.
@@ -73,8 +94,8 @@ impl Origin {
     }
 }
 
-/// The last message of a conversation: when it was said, and its ID.
-fn last_message(found: &FoundConversation) -> Option<(String, String)> {
+/// The last message of the conversation in `file` below `profile`: when it was said, and its ID.
+pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, String)> {
     #[derive(Deserialize)]
     struct Row {
         #[serde(rename = "type")]
@@ -82,7 +103,7 @@ fn last_message(found: &FoundConversation) -> Option<(String, String)> {
         timestamp: String,
         uuid: String,
     }
-    let file = open_profile_transcript(&found.profile, &found.path).ok()?;
+    let file = open_profile_transcript(profile, file).ok()?;
     let last = last_in_transcript(file, |line| {
         let row = serde_json::from_slice::<Row>(line).ok()?;
         let said = matches!(row.kind.as_str(), "user" | "assistant");
@@ -145,45 +166,95 @@ fn origins(profiles: &[PathBuf]) -> BTreeMap<String, Origin> {
     origins
 }
 
-/// Follows conversation `id` through the copies in `profiles` to the one with the newest
-/// message, which is itself when nobody went on in a copy. When somebody went on in the
-/// original after a copy was made, the copy is another conversation.
-pub fn goes_on(profiles: &[PathBuf], id: &str) -> Option<GoesOn> {
+/// Whether the agent answered in this copy after it was made. A login at its limit only
+/// refuses, and then the session goes on in another copy.
+fn answered(found: &FoundConversation) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        #[serde(rename = "type")]
+        kind: String,
+        forked_from: Option<IgnoredAny>,
+        #[serde(default)]
+        is_api_error_message: bool,
+    }
+    let Ok(file) = open_profile_transcript(&found.profile, &found.path) else {
+        return false;
+    };
+    let own = last_in_transcript(file, |line| {
+        let row = serde_json::from_slice::<Row>(line).ok()?;
+        let answer = row.kind == "assistant" && !row.is_api_error_message;
+        answer.then_some(row.forked_from.is_none())
+    });
+    matches!(own, Ok(Some(true)))
+}
+
+/// Follows conversation `id` through the copies in `profiles` to where it goes on. That is one
+/// place, unless the agent worked in several copies. The one with the newest message comes
+/// first. When somebody went on in the original after a copy was made, the copy is another
+/// conversation. With `moved`, only the copies count that were made for another account, and
+/// not the branches that a person made.
+pub fn goes_on(profiles: &[PathBuf], id: &str, moved: bool) -> Vec<Place> {
     let origins = origins(profiles);
+    let file = |id: &str| find_conversation_anywhere(profiles, id);
+    let owner = |id: &str| origins.get(id).and_then(|origin| origin.owner.as_ref());
     // Each one with the place of the one that it was made from. None comes twice, so a circle ends.
     let mut chain: Vec<(&str, usize)> = vec![(id, 0)];
-    let mut at = 0;
-    while let Some(&(from, _)) = chain.get(at) {
-        let last = find_conversation_anywhere(profiles, from);
-        let last = last.and_then(|found| last_message(&found));
+    let mut last = Vec::new();
+    while let Some(&(from, _)) = chain.get(last.len()) {
+        let said = file(from).and_then(|found| last_message(&found.profile, &found.path));
         for (copy, origin) in &origins {
-            let goes_on = || {
-                let found = find_conversation_anywhere(profiles, copy);
-                let last = last.as_ref().map(|(_, uuid)| uuid);
-                found.is_some_and(|found| last.is_none_or(|uuid| holds(&found, uuid)))
+            let holds_all =
+                |(_, uuid): &(String, String)| file(copy).is_some_and(|found| holds(&found, uuid));
+            let other = || {
+                owner(from).is_some_and(|had| origin.owner.as_ref().is_some_and(|has| has != had))
             };
             if origin.from.as_deref() == Some(from)
                 && chain.iter().all(|(known, _)| known != copy)
-                && goes_on()
+                && (!moved || other())
+                && said.as_ref().is_none_or(holds_all)
             {
-                chain.push((copy, at));
+                chain.push((copy, last.len()));
             }
         }
-        at += 1;
+        last.push(said);
     }
-    // A copy in which nobody said anything yet has the last message of its original.
-    let newest = chain.iter().enumerate().filter_map(|(at, (id, _))| {
-        let found = find_conversation_anywhere(profiles, id)?;
-        Some((last_message(&found), at, found))
-    });
-    let (_, mut at, found) = newest.max_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))?;
-    let mut ids = vec![chain[at].0.to_owned()];
-    while at > 0 {
-        at = chain[at].1;
-        ids.push(chain[at].0.to_owned());
+    if chain.len() == 1 && file(id).is_none() {
+        return Vec::new();
     }
-    ids.reverse();
-    Some(GoesOn { ids, found })
+    let worked = |at: usize| at > 0 && file(chain[at].0).is_some_and(|found| answered(&found));
+    let worked: Vec<_> = (0..chain.len()).map(worked).collect();
+    let mut left = vec![false; chain.len()];
+    for at in (1..chain.len()).rev() {
+        left[chain[at].1] |= worked[at] || left[at];
+    }
+    // A copy without an answer counts for the place that it was made from. Its last message can
+    // be a request of the person.
+    let mut counts = vec![None; chain.len()];
+    let mut newest = BTreeMap::new();
+    for at in (0..chain.len()).filter(|at| !left[*at]) {
+        let own = at == 0 || worked[at];
+        counts[at] = if own { Some(at) } else { counts[chain[at].1] };
+        if let Some(place) = counts[at] {
+            let had = newest.entry(place).or_insert(at);
+            if last[at] >= last[*had] {
+                *had = at;
+            }
+        }
+    }
+    let place = |mut at: usize| {
+        let last = last[at].clone();
+        let mut ids = vec![chain[at].0.to_owned()];
+        while at > 0 {
+            at = chain[at].1;
+            ids.push(chain[at].0.to_owned());
+        }
+        ids.reverse();
+        Place { ids, last }
+    };
+    let mut places: Vec<_> = newest.into_values().map(place).collect();
+    places.sort_by(|a, b| b.last.cmp(&a.last));
+    places
 }
 
 /// The account that the client signed `profile` in to.
@@ -211,7 +282,7 @@ pub fn copied_for_login(profile: &Path, id: &str) -> Vec<String> {
     let mut copies: Vec<_> = copies
         .filter_map(|(copy, _)| {
             let found = find_conversation_anywhere(&profiles, copy)?;
-            Some((last_message(&found), copy.clone()))
+            Some((last_message(&found.profile, &found.path), copy.clone()))
         })
         .collect();
     copies.sort_by(|a, b| b.cmp(a));
@@ -244,9 +315,11 @@ mod tests {
             json!("a row of another kind"),
         ];
         for (n, at) in copied.iter().chain(said).enumerate() {
-            let from = from.filter(|_| n < copied.len()).map(id);
+            let own = n >= copied.len();
+            let from = from.filter(|_| !own).map(id);
             let from = from.map(|id| json!({"sessionId": id, "messageUuid": at}));
-            rows.push(json!({"type": "user", "uuid": at, "timestamp": at, "forkedFrom": from}));
+            let kind = if own { "assistant" } else { "user" };
+            rows.push(json!({"type": kind, "uuid": at, "timestamp": at, "forkedFrom": from}));
         }
         rows.push(json!({"type": "mode", "sessionId": id(n)}));
         let path = conversation_path(profile, "/work", &id(n));
@@ -278,9 +351,9 @@ mod tests {
 
         let profiles = [a.clone(), b.clone()];
         let ids = |n: u8| {
-            let live = goes_on(&profiles, &id(n))?;
-            assert!(live.found.path.ends_with(format!("{}.jsonl", live.id())));
-            Some(live.ids)
+            let places = goes_on(&profiles, &id(n), false);
+            assert!(places.len() < 2, "{places:?}");
+            places.into_iter().next().map(|place| place.ids)
         };
         assert_eq!(ids(1), Some(vec![id(1), id(2), id(4)]));
         assert_eq!(ids(2), Some(vec![id(2), id(4)]));
@@ -294,6 +367,51 @@ mod tests {
         write(&a, (6, "a"), Some(7), &[NOON], &[FOUR]);
         write(&a, (7, "a"), Some(6), &[NOON, FOUR], &[SIX]);
         assert_eq!(ids(6), Some(vec![id(6), id(7)]));
+    }
+
+    /// Vapor 0.7.85 opened the same conversation again after a move, so it went on twice.
+    #[test]
+    fn a_person_chooses_between_the_copies_in_which_the_agent_worked() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        write(&a, (1, "a"), None, &[], &[EIGHT]);
+        write(&b, (2, "b"), Some(1), &[EIGHT], &[NOON]);
+        let places = |n: u8, moved: bool| {
+            let places = goes_on(&[a.clone(), b.clone()], &id(n), moved);
+            places
+                .into_iter()
+                .map(|place| place.ids)
+                .collect::<Vec<_>>()
+        };
+        // A login at its limit refused to go on in its copies.
+        for (n, from, copied) in [(3, 1, &[EIGHT][..]), (4, 2, &[EIGHT, NOON])] {
+            let refused = write(&a, (n, "c"), Some(from), copied, &[SIX]);
+            let rows = fs::read_to_string(&refused).unwrap();
+            let refusal = r#""isApiErrorMessage":true,"type":"assistant""#;
+            fs::write(&refused, rows.replace(r#""type":"assistant""#, refusal)).unwrap();
+        }
+        assert_eq!(places(1, false), [vec![id(1), id(2), id(4)]]);
+
+        write(&a, (5, "c"), Some(1), &[EIGHT], &[FOUR]);
+        let both = [vec![id(1), id(2), id(4)], vec![id(1), id(5)]];
+        assert_eq!(places(1, false), both);
+        assert_eq!(places(1, true), both);
+        assert_eq!(places(2, false), [vec![id(2), id(4)]]);
+        assert_eq!(places(5, false), [vec![id(5)]]);
+        let six = parse_rfc3339_to_unix_secs(SIX).unwrap();
+        let say = which_one(
+            &goes_on(&[a.clone(), b.clone()], &id(1), true),
+            "open",
+            six + 65,
+        );
+        let list = format!("\n  1m ago    open {}\n  2h ago    open {}", id(4), id(5));
+        assert!(say.ends_with(&list), "{say}");
+
+        // One was made for another account. The person made the other, and can go back.
+        write(&a, (6, "a"), Some(5), &[EIGHT, FOUR], &[SIX]);
+        write(&a, (7, "c"), Some(5), &[EIGHT, FOUR], &[SIX]);
+        assert_eq!(places(5, false), [vec![id(5), id(6)], vec![id(5), id(7)]]);
+        assert_eq!(places(5, true), [vec![id(5), id(6)]]);
     }
 
     /// Vapor 0.7.85 kept the ID from before the copy, together with the login that made it.

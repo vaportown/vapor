@@ -31,7 +31,7 @@ fn opens(id: &str) -> Did {
     }))
 }
 
-// [screen.rows] [sessions.rex-order]
+// [screen.rows] [sessions.rex-order] [sessions.live]
 #[test]
 fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
     let home = busy();
@@ -39,31 +39,31 @@ fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
     assert_eq!(
         list,
         " Vapor  7 sessions
->● Fix the flaky upload test  Cld·clb Opus high     2m
+>● Fix the flaky upload test  Cld·clb Opus high          2m
    flaky-upload 4/8 · Editing upload_test.rs  3 in the background
- ! Rotate the signing keys  Cdx·coa Sol high      4m
+ ! Rotate the signing keys  Cdx·coa Sol high           4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ! Add rate limits to the public API  Cld·clb Opus high     3m
+ ! Add rate limits to the public API  Cld·clb Opus high          3m
    Which store should hold the counters?
- ! Name the new settings page  Cld·clb Sonnet high   2m
+ ! Name the new settings page  Cld·clb Sonnet high        2m
    What should the page be called?
- ! Compare the two map libraries  Agy·ant Neon high     1m
+ ! Compare the two map libraries  Agy·ant Neon high          1m
    Signed out. Sign in to continue.
- ○ Draft the 2.4 release notes  Cld·clb Sonnet high  14m
+ ○ Draft the 2.4 release notes  Cld·clb Sonnet high       14m
    PR #402 merged · Lists the new upload lock and nine fixes.
- ○ Trim the install script  Cdx·coa Terra low     1h
+ ○ Trim the install script  Cdx·coa Terra low          1h
    Removed two checks that the package does itself.
  api  4 sessions
- ● Split billing into its own service  Cld·clb Fable max     1m
+ ● Split billing into its own service  Cld·clb Fable max  Ultra   1m
    split-billing 11/40 · review 1/3 · main  4 in the background
- ● Write the billing migration  Cld·clb Opus xhigh    3m
+ ● Write the billing migration  Cld·clb Opus xhigh         3m
    Compacting its conversation
- ● Port the search filters  Cdx·coa Astra high    5m
+ ● Port the search filters  Cdx·coa Astra high         5m
    /src/api · main
- ● Cut the cold start time  Cdx·coa Sol xhigh     6m
+ ● Cut the cold start time  Cdx·coa Sol xhigh          6m
    PR #421 checks passed · Measuring a cold start · main
  site  1 session
- ○ Fix the pricing table on phones  Cld·clb Sonnet high   2h
+ ○ Fix the pricing table on phones  Cld·clb Sonnet high        2h
    The columns wrap below 400 pixels.
  Outside Rex  1 session folded
  ↺ 12 closed in the last 7 days"
@@ -96,6 +96,27 @@ fn a_narrow_row_keeps_the_title_and_the_age() {
     );
 }
 
+// [screen.widths]
+#[test]
+fn the_words_at_the_right_get_the_cells_that_no_title_needs() {
+    let mut home = busy();
+    let first = |home: &Home| {
+        let cx = Cx {
+            width: 50,
+            ..with(12)
+        };
+        let rows = Sessions::default().lines(home, &cx);
+        rows.iter().find(|row| row.key == "s0").unwrap().text()
+    };
+    home.sessions.truncate(1);
+    // One cell too few for the level, which the last row has as well.
+    let whole = "● Fix the flaky upload test  Cld·clb Opus   2m";
+    assert_eq!(first(&home), whole);
+    home.sessions[0].title = "Fix the upload test".into();
+    let level = "● Fix the upload test  Cld·clb Opus high   2m";
+    assert_eq!(first(&home), level);
+}
+
 // [screen.rows]
 #[test]
 fn with_less_room_the_second_rows_go_first_and_then_the_names() {
@@ -118,8 +139,8 @@ fn with_less_room_the_second_rows_go_first_and_then_the_names() {
         // Some are out of view.
         (11, 11),
         (3, 3),
-        // The heading says more than one title does.
-        (2, 0),
+        (2, 2),
+        (1, 1),
         (0, 0),
     ] {
         assert_eq!(rows(&home, room), takes, "{room}");
@@ -180,6 +201,10 @@ fn sessions_out_of_view_come_with_the_highlight() {
     }
     press(&mut part, &home, 6, Code::Up);
     assert_eq!(titles(&part), ["more ↑", "s6", "s7", "s8", "s9", "more ↓"]);
+    // Two rows have the session with the highlight, and say how many others there are.
+    let two = draw(&part, &home, 2);
+    assert!(two.starts_with(">○ Trim the install script"), "{two}");
+    assert!(two.ends_with("\n ↓ 5 more"), "{two}");
     // A tap on what is out of view opens the whole list.
     let more = part.lines(&home, &with(6)).remove(0);
     part.tap(&more.tap.unwrap(), &home, &with(6));
@@ -252,13 +277,29 @@ fn a_group_folds_from_any_of_its_sessions_and_unfolds_again() {
     assert!(part.turned.contains("in api"));
     part.tap(&name(&part), &home, &with(40));
     assert!(part.turned.is_empty());
+}
 
-    // One group alone has no name, so nothing could unfold it.
+// [sessions.rex-order] [screen.rows]
+#[test]
+fn one_group_alone_has_its_name_where_nothing_else_needs_the_row() {
     let mut home = busy();
-    home.sessions
-        .retain(|session| group_name(&busy(), session) == "api");
+    let of_api = |session: &Session| group_name(&busy(), session) == "api";
+    home.sessions.retain(of_api);
+    home.recently_closed = 0;
+    let mut part = Sessions::default();
+    // Its four sessions have two rows each.
+    for (room, rows) in [(8, 8), (9, 9), (40, 9)] {
+        let list = draw(&part, &home, room);
+        assert_eq!(list.lines().count(), rows, "{list}");
+        assert_eq!(list.starts_with(" api  4 sessions\n"), room > 8, "{list}");
+    }
+    // In a lower pane nothing would say that it is folded, so it never folds.
+    assert_eq!(part.lines(&home, &with(40))[0].tap, None);
     press(&mut part, &home, 40, Code::Left);
-    assert!(draw(&part, &home, 40).contains("Split billing"));
+    part.turned.insert("in api".into());
+    let list = draw(&part, &home, 40);
+    assert!(list.starts_with(" api  4 sessions\n"), "{list}");
+    assert!(list.contains("Split billing"), "{list}");
 }
 
 // [screen.tap]
@@ -298,6 +339,30 @@ fn chapters_take_the_place_of_the_second_row_and_move_no_other_part() {
     assert_eq!(press(&mut part, &home, 20, Code::Esc), Did::Pass);
 }
 
+// [sessions.chapters]
+#[test]
+fn opened_chapters_come_into_view_with_their_session() {
+    let home = busy();
+    let mut part = Sessions::default();
+    let keys = |part: &Sessions, room| {
+        let lines = part.lines(&home, &with(room)).into_iter();
+        lines.map(|line| line.key).collect::<Vec<_>>()
+    };
+    press(&mut part, &home, 3, Code::Right);
+    // Its session stays in view, however many there are.
+    assert_eq!(keys(&part, 3), ["s0", "s0/4", "more ↓"]);
+    press(&mut part, &home, 6, Code::Left);
+    for _ in 0..5 {
+        press(&mut part, &home, 6, Code::Down);
+    }
+    let shut = ["more ↑", "s2", "s3", "s4", "s5", "more ↓"];
+    assert_eq!(keys(&part, 6), shut);
+    press(&mut part, &home, 6, Code::Right);
+    let told = ["more ↑", "s4", "s5", "s5/2", "s5/1", "more ↓"];
+    assert_eq!(keys(&part, 6), told);
+    assert_eq!(keys(&part, 2), ["s5", "s5/2"]);
+}
+
 #[test]
 fn the_highlight_stays_at_its_place_when_a_session_ends() {
     let mut home = busy();
@@ -309,7 +374,7 @@ fn the_highlight_stays_at_its_place_when_a_session_ends() {
     part.changed(&home, &with(40));
     assert_eq!(part.at, Item::Session("s2".into()));
     // The pane became small, so there is only the heading.
-    assert!(part.lines(&home, &with(2)).is_empty());
+    assert!(part.lines(&home, &with(0)).is_empty());
     let counts = "◎ Sessions · 8 working · 3 done  Rex order · / find";
     assert_eq!(head(&part, &home, 75), counts);
 }

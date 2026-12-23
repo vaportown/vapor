@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vapor_core::RoutingPolicy;
 use vapor_proto::home::Effort;
 use vapor_proto::{
-    AccountId, HandoffReceipt, PoolEvent, ProviderKind, SessionActivity, SessionId, SwapEpoch,
-    TaskAttention, missions,
+    AccountId, AttentionKind, HandoffReceipt, PoolEvent, ProviderKind, SessionActivity, SessionId,
+    SwapEpoch, TaskAttention, missions,
 };
 use vapor_search::history::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText};
 
@@ -174,6 +174,13 @@ fn what_a_session_does_decides_where_it_counts() {
         });
         assert_eq!(state_of(&task), is, "{was:?}, {asks:?}");
     }
+    let mut kept = task("a");
+    kept.attention = Some(TaskAttention {
+        kind: Asks::Limit,
+        message: format!("Usage limit reached. {}", vapor_proto::KEPT_BY_TEXT),
+        since_secs: 1,
+    });
+    assert_eq!(state_of(&kept), Is::NeedsYou);
     // Rex can bring a closed pane back for a minute, and its program runs on until then.
     let mut closed = task("a");
     closed.facets.insert("vapor.ended".into(), json!("closed"));
@@ -187,20 +194,20 @@ fn what_a_session_does_decides_where_it_counts() {
 fn a_session_says_only_what_its_mark_does_not() {
     let state = daemon();
     let mut task = task("a");
+    let switches = "Switching harness: Codex usage limit reached";
     for (headline, says) in [
-        ("Working", false),
-        ("Reading files", false),
-        ("Compacting the conversation", false),
-        ("Ready", false),
-        ("Running on claude:one", false),
-        ("Switching harness: Codex usage limit reached", true),
-        ("Allow Bash: cargo test", true),
-        ("", false),
+        ("Working", ""),
+        ("Reading files", ""),
+        ("Compacting the conversation", ""),
+        ("Ready", ""),
+        ("Running on claude:one", ""),
+        (switches, "Looking for a login with room"),
+        ("Allow Bash: cargo test", "Allow Bash: cargo test"),
+        ("", ""),
     ] {
         task.headline = headline.into();
         put(&state, &task);
-        let summary = &open(&state, None).1[0].summary;
-        assert_eq!(summary, if says { headline } else { "" });
+        assert_eq!(open(&state, None).1[0].summary, says);
     }
 }
 
@@ -238,6 +245,7 @@ fn a_session_in_the_queue_waits_for_the_person() {
             detail: None,
             held: None,
             care: false,
+            unchecked: false,
             failed: false,
             reply: vapor_proto::home::Reply::Text,
             since,
@@ -464,6 +472,42 @@ fn a_resumed_session_does_not_show_a_level_the_client_did_not_get() {
     );
     let shown = session(&row, &Panes::of(None));
     assert_eq!((shown.family, shown.effort), (None, None));
+}
+
+#[test]
+fn a_session_says_that_it_started_with_ultra() {
+    use vapor_proto::dispatch::Launched;
+    let (opus, astra) = (Family::Opus, Family::Astra);
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    let shows = |provider, family, level, got: Option<(Effort, bool)>| {
+        let mut task = task("one");
+        task.provider = provider;
+        let wanted = Started::new(family, Some(level));
+        task.facets.insert(Started::FACET.into(), json!(wanted));
+        if let Some((effort, changed)) = got {
+            let ran = Launched {
+                client: vapor_providers::model_cache::client(provider),
+                model: String::new(),
+                effort: Some(effort),
+                changed,
+            };
+            task.facets.insert(Launched::FACET.into(), json!(ran));
+        }
+        session(&task, &Panes::of(None)).ultra
+    };
+    let (max, ultra) = (Effort::Max, Effort::Ultra);
+    assert!(shows(claude, opus, ultra, None));
+    assert!(shows(claude, opus, ultra, Some((max, false))));
+    assert!(!shows(claude, opus, max, Some((max, false))));
+    // Its login offers less, and the report doesn't say whether that has Ultra.
+    let less = Some((Effort::High, true));
+    assert!(!shows(claude, opus, ultra, less));
+
+    assert!(shows(codex, astra, ultra, None));
+    assert!(shows(codex, astra, ultra, Some((ultra, false))));
+    assert!(!shows(codex, astra, ultra, less));
+    // It carried on in another client since.
+    assert!(!shows(codex, opus, ultra, None));
 }
 
 #[test]

@@ -9,7 +9,7 @@
 //! the time come in as arguments, so the same history always gives the same line.
 
 use crate::ranking::RESERVE_ENDS_SECS;
-use vapor_proto::home::{Client, Login, LoginState, Outlook, Secs};
+use vapor_proto::home::{Client, Outlook, Secs};
 use vapor_proto::{BasisPoints, QuotaWindow, UsageReading};
 
 pub mod curves;
@@ -148,6 +148,17 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     }
 }
 
+/// Percent left over all logins that can take work, each with its size: 100 is a full week on
+/// every one of them. Like the rows of the logins, it says what the last readings said, and a
+/// rest below one percent is 1.
+pub fn left(meters: &[Meter], now: u64) -> Option<u8> {
+    let pool = pool(meters, now);
+    let left: f64 = pool.iter().map(|tank| tank.left).sum();
+    let full: f64 = pool.iter().map(|tank| tank.full).sum();
+    let least = u8::from(left > NOTHING);
+    (full > 0.0).then(|| whole(left / full * 100.0).max(least))
+}
+
 /// Include the managers' reserve in the total. Only sessions have to leave it alone.
 fn pool(meters: &[Meter], now: u64) -> Vec<Tank<'_>> {
     meters
@@ -248,22 +259,6 @@ pub fn login_name<'a>(
     } else {
         format!("{client} {show}")
     }
-}
-
-/// Percent left over all of a client's logins that are signed in and not on hold, each
-/// counted by the tightest limit that every model shares.
-pub fn client_left(logins: &[Login], client: Client) -> Option<u8> {
-    let left: Vec<u32> = logins
-        .iter()
-        .filter(|l| l.client == client)
-        .filter(|l| !matches!(l.state, LoginState::SignedOut | LoginState::OnHold { .. }))
-        .filter_map(|l| {
-            let shared = l.windows.iter().filter(|w| w.only.is_none());
-            shared.map(|w| u32::from(w.left)).min()
-        })
-        .collect();
-    let count = u32::try_from(left.len()).ok().filter(|n| *n > 0)?;
-    u8::try_from(left.iter().sum::<u32>() / count).ok()
 }
 
 fn percent(used: BasisPoints) -> f64 {
@@ -598,18 +593,12 @@ impl<'a> Tank<'a> {
         self.left -= taken;
     }
 
-    /// The login must have used up a window that the reset covers. A reserve or a
-    /// session refusal alone never qualifies it.
+    /// The login must have used up its week. Five full hours, a reserve, or a session's refusal
+    /// alone never qualify it.
     fn credit(&self, t: u64) -> Option<u64> {
-        if t < self.claim_after {
-            return None;
-        }
         let wait = if self.slides { HOUR } else { DAY };
-        let full = |left: f64, reset: Option<u64>| {
-            left <= NOTHING && reset.is_some_and(|at| at > t.saturating_add(wait))
-        };
-        let short = self.slides && self.five.as_ref().is_some_and(|f| full(f.left, f.reset));
-        if !short && !full(self.left, self.reset) {
+        let lasts = self.reset.is_some_and(|at| at > t.saturating_add(wait));
+        if t < self.claim_after || self.left > NOTHING || !lasts {
             return None;
         }
         self.credits.iter().copied().find(|by| *by > t)
@@ -623,9 +612,7 @@ impl<'a> Tank<'a> {
         // Claude's week keeps the reset that it had.
         if self.slides {
             let next = t + self.period;
-            if self.left <= NOTHING {
-                self.claim_after = self.claim_after.max(next);
-            }
+            self.claim_after = self.claim_after.max(next);
             self.reset = Some(next);
         }
         self.left = self.full;
@@ -815,9 +802,15 @@ pub fn clock(at: Secs, now: Secs, utc_offset: i32) -> String {
 pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
     match at.saturating_sub(now) {
         0 => "now".into(),
-        HOUR..DAY | WEEK.. => clock(at, now, utc_offset),
-        _ => about(at, now, utc_offset),
+        DAY..WEEK => about(at, now, utc_offset),
+        _ => countdown(at, now).unwrap_or_else(|| clock(at, now, utc_offset)),
     }
+}
+
+/// `in 44m`. Nothing from the moment when the minutes round up to an hour.
+fn countdown(at: Secs, now: Secs) -> Option<String> {
+    let minutes = (at.saturating_sub(now) + 30) / 60;
+    (minutes < 60).then(|| format!("in {}m", minutes.max(1)))
 }
 
 /// The same where a row has only a few cells for it: `2:10p` today, `Thu 9a` or `Sat 6:42p`
@@ -855,11 +848,8 @@ pub fn back(at: Secs, now: Secs, utc_offset: i32) -> String {
 
 /// A time that is estimated: `in 44m`, `7pm`, or `Sat 10pm`.
 pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
-    let minutes = (at.saturating_sub(now) + 30) / 60;
-    if minutes < 60 {
-        return format!("in {}m", minutes.max(1));
-    }
-    Wall::new(at, utc_offset, HOUR as i64).words(now, utc_offset)
+    let hour = || Wall::new(at, utc_offset, HOUR as i64).words(now, utc_offset);
+    countdown(at, now).unwrap_or_else(hour)
 }
 
 /// The same time with its day, also today: `Fri 3:59am`.

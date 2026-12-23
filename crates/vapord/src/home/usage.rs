@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, rank_key, reserve_holders,
+    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
+    reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
@@ -46,6 +47,8 @@ pub(crate) struct Notes {
     /// One look at the logins' files at a time, and none between an answer and its record.
     files: tokio::sync::Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
+    /// Since when each claim that is under way runs.
+    claims: Mutex<BTreeMap<AccountId, Secs>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
@@ -83,6 +86,10 @@ impl Notes {
     /// Returns what it was before.
     pub(crate) fn keep_same_client(&self, on: bool) -> bool {
         self.same_client.swap(on, Ordering::Relaxed)
+    }
+
+    pub(crate) fn claims(&self) -> MutexGuard<'_, BTreeMap<AccountId, Secs>> {
+        lock(&self.claims)
     }
 
     /// Codex names them with each reading. Claude's come from claude.ai.
@@ -195,6 +202,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             journal,
             changed: changes(state),
             claims: state.claims_resets(),
+            switches: crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins),
             reserve: crate::missions::any_active(state),
         }
     });
@@ -209,6 +217,11 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let mut usage = facts.read(&history.unwrap_or_default(), now);
             let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);
+            for new in &mut usage.clients {
+                let mut before = last.iter().flat_map(|last| &last.usage.clients);
+                let said = before.find(|old| old.client == new.client);
+                new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
+            }
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -232,6 +245,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             return Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             };
         }
@@ -362,12 +376,6 @@ pub(crate) async fn manager_room(
         clients.contains(&row.provider) && crate::trail::local_enrollment(row, state.host_id())
     });
     room_for_manager(&rows, state.host_id(), avoid, repairs, now)
-}
-
-/// A login that is signed in and shows no limit is billed for each token.
-fn per_token(row: &AccountRecord) -> bool {
-    let limit = |usage: &UsageSnapshot| usage.five_hour.is_some() || usage.weekly.is_some();
-    row.readiness == AccountReadiness::Ready && !row.usage.as_ref().is_some_and(limit)
 }
 
 fn room_for_manager(
@@ -754,6 +762,10 @@ mod tests {
         let later = login("codex:later", 5_000, 300_000);
         let free = ManagerRoom::Free(later.id.clone());
         assert_eq!(room(&[full.clone(), later], &[]), free);
+        // On the other client, too, the last tenth is for managers.
+        let last = login("codex:last", 900, 300_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&[full.clone(), last], &[]), reserve);
         let until = Some(NOW + 200_000);
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }

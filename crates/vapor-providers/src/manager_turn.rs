@@ -132,6 +132,16 @@ const CODEX_OFF: &[&str] = &[
     "goals",
 ];
 
+/// How Claude Code and Codex say that a login has nothing left, in lower case.
+const NOTHING_LEFT: &[&str] = &[
+    "rate_limit_error",
+    "out of usage credits",
+    "out of extra usage",
+    "out of credits",
+    "credit limit",
+    "spend cap",
+];
+
 const MANAGER: &str = "vapor-manager";
 
 /// Whether this client is on this computer.
@@ -498,8 +508,15 @@ impl Said {
         };
         let words = [message.unwrap_or_default(), trouble].join("\n");
         let words = (words + &String::from_utf8_lossy(noise)).to_lowercase();
-        let has = |phrases: &[&str]| phrases.iter().any(|phrase| words.contains(phrase));
-        if has(&["rate_limit_error", "hit your limit"]) || has(QUOTA_ERROR_PATTERNS) {
+        // A turn that ended in good order met no limit, whatever its model says about one.
+        let has =
+            |phrases: &[&str]| !self.done && phrases.iter().any(|phrase| words.contains(phrase));
+        // Claude Code names the limit, such as "You've hit your weekly limit".
+        let hit = |line: &str| {
+            let limit = line.split_once("hit your ");
+            !self.done && limit.is_some_and(|(_, limit)| limit.contains("limit"))
+        };
+        if words.lines().any(hit) || has(NOTHING_LEFT) || has(QUOTA_ERROR_PATTERNS) {
             Outcome::Limit
         } else if has(&["not logged in", "authentication_error", "invalid bearer"]) {
             Outcome::Failed("Its login has to sign in again".into())

@@ -257,6 +257,11 @@ impl Attempts {
         self.sent.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn set_sent_at(&mut self, at_ms: u64) {
+        self.sent.as_mut().unwrap().at_ms = at_ms;
+    }
+
     pub(super) fn submitted(&mut self, client: &LivePty, generation: u64) {
         let now = Instant::now();
         self.sent = Some(Sent {
@@ -296,7 +301,8 @@ impl Attempts {
                 .read_fresh_usage_limit(client.last_change)
                 .is_some_and(|failure| failure.at_ms >= sent.at_ms);
             worked = matches!(reader.read_completed_turn(client.last_change),
-                CompletedTurnRead::Found(turn) if turn.at_ms >= sent.at_ms
+                CompletedTurnRead::Found(turn)
+                    if vapor_providers::completed_turn::can_follow(turn.at_ms, sent.at_ms)
                     && turn.user_prompt.as_deref() == Some(CONTINUE_PROMPT)
                     && !turn.assistant_response.trim().is_empty());
         }
@@ -326,6 +332,14 @@ impl LivePty {
     }
 
     pub(super) fn can_continue(&self, view: &ScreenView) -> bool {
+        self.editor_is_free(view)
+            && self.turn_activity() == SessionActivity::Idle
+            && !self.reserved()
+            && !view.recap_card
+    }
+
+    /// The editor is empty, and nothing else on the screen takes the keys.
+    pub(super) fn editor_is_free(&self, view: &ScreenView) -> bool {
         let editor = match view.classification {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
             | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) => true,
@@ -339,9 +353,6 @@ impl LivePty {
         };
         editor
             && self.output_current()
-            && self.turn_activity() == SessionActivity::Idle
-            && !self.reserved()
-            && !view.recap_card
             && !view.model_change
             && view.dialog.is_none()
             && view.approval.is_none()
@@ -414,9 +425,12 @@ impl LivePty {
         let epoch = self.screen.screen_epoch();
         let progress = self.turn_progress();
         let delay = config.pace.enter_delay;
-        if !self.handoff_allowed(host, config.answer_status_query)? {
+        let allowed = self.handoff_allowed(host, config.answer_status_query)?;
+        if allowed == Allowed::No {
             self.blocked_handoff =
                 PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+        }
+        if allowed != Allowed::Yes {
             return Ok(false);
         }
         if !self
@@ -472,9 +486,12 @@ impl LivePty {
         {
             return Ok(false);
         }
-        if !self.handoff_allowed(host, config.answer_status_query)? {
+        let allowed = self.handoff_allowed(host, config.answer_status_query)?;
+        if allowed == Allowed::No {
             self.blocked_handoff =
                 PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
+        }
+        if allowed != Allowed::Yes {
             return Ok(false);
         }
         Ok(self

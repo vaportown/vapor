@@ -6,8 +6,8 @@ use crate::layout::{Scroll, Stack, What};
 use crate::view::Which;
 use proptest::prelude::*;
 use vapor_proto::home::{
-    Client, Effort, Family, Group, LineKind, LogKind, LogLine, MissionFuel, Moment, MomentKind,
-    MomentLine, Place, Recent, Role,
+    Client, Effort, Family, Gap, Group, LineKind, LogKind, LogLine, MissionFuel, Moment,
+    MomentKind, MomentLine, Place, Recent, Role,
 };
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
@@ -20,6 +20,7 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -50,6 +51,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         launch: None,
         cut_off: false,
         uses_current_settings: false,
+        ultra: false,
         branch: None,
     }
 }
@@ -268,11 +270,11 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     let mut home = home();
     let shown = |home: &Home, cx: &Cx| text(&Missions::default().lines(home, cx));
     // Until the manager has said something, the brief begins there.
-    let two = " ● Ship 0.8    working
+    let two = " ● Ship 0.8  working
    vap [100%] 118f · The parser is merged. One…
- ○ Docs    Thu 10a
+ ○ Docs  Thu 10a
    hlp [38%]  46f · Ship the new version.
- ○ Another     paused
+ ○ Another  paused
    vap · Ship the new version.";
     assert_eq!(shown(&home, &tall(48, 6)), two);
     assert_eq!(shown(&home, &tall(48, 30)), two);
@@ -280,11 +282,11 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     assert_eq!(shown(&home, &tall(48, 5)).lines().count(), 3);
     assert_eq!(
         shown(&home, &tall(76, 6)),
-        " ● Ship 0.8    working
+        " ● Ship 0.8  working
    vap [100%] 118 fuel · The parser is merged. One worker is fixing tw…
- ○ Docs    Thu 10a
+ ○ Docs  Thu 10a
    hlp [38%]  46 fuel · Ship the new version.
- ○ Another     paused
+ ○ Another  paused
    vap · Ship the new version."
     );
     // On a phone the words have the cells of the bar.
@@ -311,7 +313,7 @@ fn each_mission_has_two_rows_where_all_of_them_can_have_two() {
     }
     let words = shown(&home, &tall(48, 6));
     assert!(
-        words.starts_with(" ● Ship 0.8    working\n   The parser"),
+        words.starts_with(" ● Ship 0.8  working\n   The parser"),
         "{words}"
     );
 }
@@ -330,9 +332,17 @@ fn a_title_is_whole_before_the_state_beside_it_is() {
     let title = "Translate the help pages into nine languages";
     assert_eq!(row(67), format!("{title}  waits until Thu 10a"));
     assert_eq!(row(66), format!("{title}  until Thu 10a"));
-    assert_eq!(row(60), format!("{title}    Thu 10a"));
-    assert_eq!(row(57), format!("{title}    Thu 10a"));
-    assert_eq!(row(48), "Translate the help pages into nine…    Thu 10a");
+    assert_eq!(row(60), format!("{title}  Thu 10a"));
+    assert_eq!(row(57), format!("{title}  Thu 10a"));
+    assert_eq!(row(48), "Translate the help pages into nine l…  Thu 10a");
+
+    // It has every cell that these words leave.
+    let mut home = many(1);
+    home.missions[0].title = "Keep the test suite green".into();
+    home.missions[0].next_check = Some(NOW + 73 * 60);
+    let row = |width| Missions::default().lines(&home, &tall(width, 2))[0].text();
+    assert_eq!(row(34), "○ Keep the test suite green  7:13p");
+    assert_eq!(row(33), "○ Keep the test suite gre…  7:13p");
 }
 
 /// Right shows more of one mission, and no other row moves or comes for that.
@@ -372,7 +382,7 @@ fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     let before = text(&part.lines(&home, &cx));
     press_in(&mut part, &home, &cx, &[Code::Right]);
     let shown = text(&part.lines(&home, &cx));
-    let start = ">● Ship 0.8    working
+    let start = ">● Ship 0.8  working
    vap [100%] 118f
    The parser is merged. One worker is fixing two
    screen tests.
@@ -385,7 +395,7 @@ fn the_details_take_the_words_and_leave_the_bar_where_it_is() {
     press_in(&mut part, &home, &cx, &[Code::Right]);
     (home.missions[3].code, home.missions[3].fuel) = (String::new(), None);
     let shown = text(&part.lines(&home, &cx));
-    let start = ">● Ship 0.8    working\n   The parser is merged.";
+    let start = ">● Ship 0.8  working\n   The parser is merged.";
     assert!(shown.starts_with(start), "{shown}");
 }
 
@@ -477,7 +487,7 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
     assert_eq!(press(&mut part, &home, &[Code::Up, Code::Up]), Did::Pass);
 }
 
-// [missions.list]
+// [missions.list] [missions.fuel]
 #[test]
 fn the_bars_compare_the_active_missions() {
     let mut home = home();
@@ -505,7 +515,7 @@ fn the_bars_compare_the_active_missions() {
     // Nobody knows what this one used, so it has no word and no bar. One bar alone would say
     // nothing.
     home.missions[2].fuel = Some(MissionFuel {
-        week_at_least: true,
+        gap: Some(Gap::Week),
         ..MissionFuel::default()
     });
     assert_eq!(bars(&home), [None, None, None]);
@@ -825,8 +835,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
     // The manager of this one has said nothing yet. It is close to its limit.
     let docs = &mut home.missions[2];
     docs.limit = Some(50);
-    docs.fuel.as_mut().unwrap().share = Some(12);
-    docs.fuel.as_mut().unwrap().since = Some(NOW - 20 * 86_400);
+    docs.fuel.as_mut().unwrap().gap = Some(Gap::All);
     press(&mut part, &home, &[Code::Right]);
     let shown = text(&part.lines(&home, &tall(36, 3)));
     let docs: Vec<_> = shown
@@ -840,8 +849,8 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
             "   More.",
             "   /src/help   every 3 days",
             "   next check Thu 10am   Opus, Sol",
-            "   46 fuel in 7 days, 12% of all use",
-            "   46 since 2 Dec",
+            "   46 fuel in 7 days",
+            "   at least 46 in all",
             "   92% of its limit of 50 in 7 days",
             "   One fuel is one US cent at API",
             "   prices.",
@@ -851,6 +860,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
     );
 }
 
+// [screen.foot]
 #[test]
 fn the_bottom_row_writes_out_what_the_highlighted_row_had_to_shorten() {
     let home = home();
@@ -891,11 +901,11 @@ fn the_bottom_row_leaves_out_a_title_that_the_highlighted_row_has_whole() {
     };
     let where_and_when = "/src/vapor · next check in 20m  ↵ open chat";
     assert_eq!(two(&part, &home, 48), where_and_when);
-    // This one is whole at 57 cells. Where it isn't, everything else gives way before a letter
+    // This one is whole at 55 cells. Where it isn't, everything else gives way before a letter
     // of it does.
     let title = "Translate the help pages into nine languages";
     home.missions[3].title = title.into();
-    assert_eq!(two(&part, &home, 57), where_and_when);
+    assert_eq!(two(&part, &home, 55), where_and_when);
     assert_eq!(foot(&part, &home, 57), format!("{title}  ↵ open chat"));
     assert_eq!(two(&part, &home, 48), format!("{title}  ↵"));
     assert_eq!(two(&part, &home, 33), "Translate the help pages into…  ↵");
@@ -936,6 +946,12 @@ fn beside(width: u16, rows: u16) -> Cx {
     }
 }
 
+/// The heading above the preview of this mission.
+fn above(id: &str, home: &Home, width: u16) -> String {
+    let head = Missions::default().preview_head(id, home, &beside(width, 60));
+    text(&head.unwrap().rows(width, false, false))
+}
+
 #[test]
 fn the_preview_tells_the_whole_story() {
     let mut home = home();
@@ -944,10 +960,10 @@ fn the_preview_tells_the_whole_story() {
     let lines = part.preview("ship", &home, &beside(72, 60));
     let shown = text(&lines);
     let rows: Vec<_> = shown.lines().collect();
+    assert_eq!(above("ship", &home, 72), " ● Ship 0.8  working");
     assert_eq!(
-        rows[..11],
+        rows[..10],
         [
-            " ● Ship 0.8  1 worker",
             "   /src/vapor   next check in 20m   any model",
             "   118 fuel in 7 days   12,690 in all",
             "   One fuel is one US cent at API prices.",
@@ -963,10 +979,10 @@ fn the_preview_tells_the_whole_story() {
     let worker = home.session("ship-w1").unwrap();
     let small = beside(72, WORKER.0);
     let worker = tiles::preview(worker, home.recent("ship-w1"), &[], &home, &small);
-    assert_eq!(text(&lines[10..][..worker.len()]), text(&worker));
+    assert_eq!(text(&lines[9..][..worker.len()]), text(&worker));
     assert!(shown.contains("cargo test screen"), "{shown}");
     assert_eq!(
-        rows[30..],
+        rows[29..],
         [
             "",
             "",
@@ -977,6 +993,7 @@ fn the_preview_tells_the_whole_story() {
     );
     assert!(lines.iter().all(|line| line.key == "ship"));
     assert_eq!(part.preview("missions", &home, &beside(72, 60)), []);
+    assert_eq!(part.preview_head("missions", &home, &beside(72, 60)), None);
 }
 
 #[test]
@@ -1005,15 +1022,16 @@ fn a_brief_that_begins_with_the_title_doesnt_say_it_again() {
         let preview = part.preview("docs", home, &beside(72, 60));
         [draw(&part, home, 76), text(&preview)]
     };
-    // The daemon takes the title from the first line, without the signs before it.
+    // The daemon takes the title from the first line, without the signs before it. In the
+    // preview, the heading has it.
     home.missions[2].brief = "## Docs\n\nWrite all of them.".into();
-    for shown in shown(&home) {
-        assert_eq!(shown.matches("Docs").count(), 1, "{shown}");
+    for (shown, titles) in shown(&home).iter().zip([1, 0]) {
+        assert_eq!(shown.matches("Docs").count(), titles, "{shown}");
         assert_eq!(shown.matches("Write all of them.").count(), 1, "{shown}");
     }
     home.missions[2].brief = "Docs".into();
-    for shown in shown(&home) {
-        assert_eq!(shown.matches("Docs").count(), 1, "{shown}");
+    for (shown, titles) in shown(&home).iter().zip([1, 0]) {
+        assert_eq!(shown.matches("Docs").count(), titles, "{shown}");
     }
 }
 
@@ -1022,8 +1040,10 @@ fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
     let home = home();
     let mut part = Missions::default();
     let cx = beside(72, 60);
+    let head = part.preview_head("ship", &home, &cx).unwrap();
     let lines = part.preview("ship", &home, &cx).into_iter();
-    let taps: Vec<_> = lines.filter_map(|line| line.tap).collect();
+    let taps = lines.filter_map(|line| line.tap);
+    let taps: Vec<_> = head.tap.into_iter().chain(taps).collect();
     let opened: Vec<_> = taps.iter().map(|tap| part.tap(tap, &home, &cx)).collect();
     assert_eq!(opened, [open_session("ship"), open_session("ship-w1")]);
     // The daemon tells what the worker does only while somebody can see it. The other one is
@@ -1070,7 +1090,7 @@ fn every_word_of_the_preview_fits() {
     let part = Missions::default();
     for width in [48, 59, 60, 81] {
         let lines = part.preview("ship", &home, &beside(width, 60));
-        for line in &lines[1..] {
+        for line in &lines {
             let words: usize = line.left.iter().map(Piece::width).sum();
             let cells = usize::from(line.indent) + words;
             assert!(cells <= usize::from(width), "{}", line.text());
@@ -1085,13 +1105,31 @@ fn a_long_title_is_whole_in_the_preview() {
     let shown = text(&Missions::default().preview("ship", &home, &beside(48, 60)));
     let rows: Vec<_> = shown.lines().take(3).collect();
     assert_eq!(
+        above("ship", &home, 48),
+        " ● Move billing to its own service w…  working"
+    );
+    assert_eq!(
         rows,
         [
-            " ● Move billing to its own service  1 worker",
-            "   without a minute of rest",
+            "   Move billing to its own service without a",
+            "   minute of rest",
             "   /src/vapor   next check in 20m   any model",
         ]
     );
+    // Where the heading has all of it, nobody needs to read it twice.
+    home.missions[3].title = "Move billing to its own service".into();
+    let below = |home: &Home, width| {
+        let shown = text(&Missions::default().preview("ship", home, &beside(width, 60)));
+        shown.starts_with("   Move billing to its own service\n")
+    };
+    assert_eq!(
+        above("ship", &home, 45),
+        " ● Move billing to its own service  working"
+    );
+    assert!(!below(&home, 45));
+    assert!(below(&home, 44));
+    home.missions[3].state = MissionState::NeedsYou;
+    assert!(below(&home, 45));
 }
 
 #[test]

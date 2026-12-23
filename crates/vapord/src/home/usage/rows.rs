@@ -14,8 +14,10 @@ use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
 };
-use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
-use vapor_proto::home::{Change, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window};
+use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, left, outlook, speed};
+use vapor_proto::home::{
+    Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window,
+};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
@@ -44,6 +46,8 @@ pub(super) struct Facts {
     pub changed: BTreeMap<AccountId, Change>,
     /// Vapor claims free resets by itself.
     pub claims: bool,
+    /// Vapor signs a parked login in once the active one is empty.
+    pub switches: bool,
     /// A mission is active, and its manager's reserve is held back.
     pub reserve: bool,
 }
@@ -67,7 +71,7 @@ impl Facts {
             (client(row.provider), row.id.0.as_str(), name)
         }));
         let mut counted = BTreeSet::<&str>::new();
-        let mut meters = Vec::new();
+        let mut meters = BTreeMap::<Client, Vec<Meter>>::new();
         let mut listed = Vec::new();
         for row in &self.rows {
             let kept = self.reserve && !leaves_reserve(row, &holders, now);
@@ -145,21 +149,38 @@ impl Facts {
                 state,
             };
             listed.push(((back, rank_key(row, now)), login));
-            meters.push(meter);
+            meters.entry(client(row.provider)).or_default().push(meter);
         }
         listed.sort_by(|(a, _), (b, _)| a.cmp(b));
         let logins: Vec<_> = listed.into_iter().map(|(_, login)| login).collect();
-        let next = |login: &Login| {
+        let place = |login: &Login| {
             let first =
                 |other: &Login| other.client == login.client && other.state == LoginState::Ready;
             let first = logins.iter().position(first).unwrap_or(usize::MAX);
             (first, login.client)
         };
         let mut grouped = logins.clone();
-        grouped.sort_by_key(next);
+        grouped.sort_by_key(place);
+        let groups = grouped.chunk_by(|a, b| a.client == b.client);
+        let clients = groups.map(|logins| {
+            let (mine, meters) = (logins[0].client, &meters[&logins[0].client]);
+            // One login anywhere is enough for the managers.
+            let elsewhere =
+                |row: &AccountRecord| client(row.provider) != mine && holders.contains(&row.id);
+            let reserve = self.reserve && !self.rows.iter().any(elsewhere);
+            ClientUse {
+                client: mine,
+                outlook: outlook(meters, now, reserve),
+                left: left(meters, now),
+                next: next(logins, self.switches).map(|login| login.id.clone()),
+            }
+        });
+        let clients = clients.collect();
+        let meters: Vec<_> = meters.into_values().flatten().collect();
         Usage {
             outlook: outlook(&meters, now, self.reserve),
             logins: grouped,
+            clients,
             curve: curves::all(&meters, now, self.reserve),
         }
     }
@@ -180,6 +201,20 @@ impl Facts {
         let known = self.trouble.get(&row.id).cloned();
         known.or_else(|| unsure.then(|| "Vapor couldn't tell who is signed in".into()))
     }
+}
+
+/// Which of one client's logins, in the order Vapor uses them, gets work after the one that
+/// has it.
+fn next(logins: &[Login], switches: bool) -> Option<&Login> {
+    let mut ready = logins.iter().filter(|l| l.state == LoginState::Ready);
+    let first = ready.next().filter(|first| first.sessions == 0);
+    let parked = |login: &&Login| {
+        let mut shared = login.windows.iter().filter(|window| window.only.is_none());
+        switches && login.state == LoginState::Parked && shared.all(|window| window.left > 0)
+    };
+    first
+        .or_else(|| ready.next())
+        .or_else(|| logins.iter().find(parked))
 }
 
 fn count(resets: &[Option<Secs>]) -> u32 {
@@ -556,6 +591,93 @@ mod tests {
             ..Default::default()
         });
         assert!(readings(&login, &[full], NOW).is_empty());
+    }
+
+    // [usage.forecast]
+    #[test]
+    fn each_client_has_its_own_forecast_and_the_share_that_its_rows_show() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let mut held = row("held", Claude, 9_000, DAY);
+        held.readiness = hold_readiness(String::new(), None);
+        let rows = [
+            row("a", Claude, 3_200, DAY),
+            row("b", Claude, 10_000, 2 * DAY),
+            row("c", Claude, 0, 3 * DAY),
+            held,
+            row("d", Codex, 0, DAY),
+            row("e", Antigravity, 30, DAY),
+        ];
+        let usage = read(&rows, false);
+        let share = |c: &ClientUse| (c.client, c.left);
+        let shares: Vec<_> = usage.clients.iter().map(share).collect();
+        // Three weeks hold 300%, and 132% of them are left. The login on hold doesn't count.
+        let some = |client, left| (client, Some(left));
+        assert_eq!(
+            shares,
+            [
+                some(Client::Claude, 44),
+                some(Client::Antigravity, 1),
+                some(Client::Codex, 0),
+            ]
+        );
+        let order = usage.logins.chunk_by(|a, b| a.client == b.client);
+        let order: Vec<_> = order.map(|logins| logins[0].client).collect();
+        assert_eq!(order, shares.iter().map(|(c, _)| *c).collect::<Vec<_>>());
+        let codex = usage.clients.iter().find(|c| c.client == Client::Codex);
+        let empty = Outlook::Empty {
+            resets: Some(NOW + DAY),
+            to_claim: 0,
+        };
+        assert_eq!(codex.unwrap().outlook, empty);
+        assert_ne!(usage.outlook, empty);
+    }
+
+    // [usage.order]
+    #[test]
+    fn next_is_the_login_that_takes_over() {
+        use ProviderKind::{Antigravity, Claude};
+        let next = |rows: &[AccountRecord], switches| {
+            let facts = Facts {
+                rows: rows.to_vec(),
+                switches,
+                ..Default::default()
+            };
+            facts.read(&History::new(), NOW).clients[0].next.clone()
+        };
+        let mut rows = [
+            row("empty", Claude, 0, HOUR),
+            row("second", Claude, 9_000, 2 * DAY),
+            row("first", Claude, 2_000, DAY),
+        ];
+        assert_eq!(next(&rows, true).as_deref(), Some("first"));
+        // While sessions use the first one, the second gets them once it is empty.
+        rows[2].active_sessions = 2;
+        assert_eq!(next(&rows, true).as_deref(), Some("second"));
+        rows[1].readiness = AccountReadiness::SignedOut;
+        assert_eq!(next(&rows, true), None);
+
+        // Antigravity allows one sign-in at a time, and Vapor changes it if it may.
+        let slot = |id: &str, left, state| {
+            let mut row = row(id, Antigravity, left, DAY);
+            let meta = ExclusiveSlotMeta {
+                state,
+                email: Some(format!("{id}@example.com")),
+                browser_profile: None,
+                last_active_at_secs: None,
+                last_switch_error: None,
+            };
+            meta.apply_to_record(&mut row);
+            row
+        };
+        let mut rows = [
+            slot("active", 500, ExclusiveSlotState::Active),
+            slot("parked", 9_000, ExclusiveSlotState::Parked),
+        ];
+        rows[0].active_sessions = 1;
+        assert_eq!(next(&rows, true).as_deref(), Some("parked"));
+        assert_eq!(next(&rows, false), None);
+        rows[1] = slot("parked", 0, ExclusiveSlotState::Parked);
+        assert_eq!(next(&rows, true), None);
     }
 
     #[test]

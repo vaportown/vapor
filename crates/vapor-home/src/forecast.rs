@@ -12,7 +12,7 @@
 use crate::view::{CellWidth, age};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
 use vapor_core::usage_outlook::{LATE, curves::empty_at};
-pub use vapor_core::usage_outlook::{about, day, short, until, when};
+pub use vapor_core::usage_outlook::{about, clock, day, short, until, when};
 use vapor_proto::home::{
     Curve, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Window,
 };
@@ -108,6 +108,17 @@ fn runs_out(curve: &Curve, resets: Option<Secs>) -> Option<Secs> {
     };
     let at = empty_at(curve).or_else(later)?;
     resets.is_none_or(|resets| at < resets).then_some(at)
+}
+
+/// Tenths of a percent an hour after the next five hours. Until then a forecast keeps the
+/// speed of the last three. Nothing, if the login is empty or full again before that.
+pub fn later(login: &Login) -> Option<u32> {
+    let [_, _, _, _, five, six, ..] = login.week.as_ref()?.ahead[..] else {
+        return None;
+    };
+    let used = five.checked_sub(six).filter(|_| six > 0)?;
+    // A new login has no average of two days yet, but its curve goes on at some speed.
+    Some(login.usual_speed.unwrap_or(used.into()))
 }
 
 /// In steps of five minutes below ten hours, so that it doesn't change with each reading.
@@ -289,6 +300,21 @@ mod tests {
 
     fn word(login: &Login, now: Secs) -> Option<String> {
         lasts(login, None, now).unwrap().lasts.word(now)
+    }
+
+    // [usage.login]
+    #[test]
+    fn a_forecast_goes_on_at_another_speed_after_five_hours() {
+        let mut slower = login(&[590, 550, 510, 470, 430, 390, 370, 350], None);
+        slower.usual_speed = None;
+        assert_eq!(later(&slower), Some(20), "as its curve");
+        slower.usual_speed = Some(21);
+        assert_eq!(later(&slower), Some(21), "the average of two days is exact");
+        for end in [None, Some(0), Some(1_000)] {
+            let mut week = vec![590, 550, 510, 470, 430, 390];
+            week.extend(end);
+            assert_eq!(later(&login(&week, None)), None, "{end:?}");
+        }
     }
 
     #[test]

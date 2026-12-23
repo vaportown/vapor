@@ -76,6 +76,7 @@ Run `vapor event types` to see the registry for your daemon. A reserved name can
 | `session.activity.changed`, `session.titled` | A wrapper reports activity or a window title change. The title stays out of the log |
 | `session.switch.committed` | A session changes harness at a usage limit |
 | `session.switch.failed`, `session.switch.cancelled` | A session at its usage limit stays on its harness. Check [the reason](#why-did-a-session-stay-on-its-harness) |
+| `session.screen.redrawn` | Vapor read the client's screen wrong and had the client draw it again. `helped` says whether Vapor could read it after that |
 | `session.native.copied` | Claude Code copies a native session between logins. Check [the copy outcome](#which-copy-did-the-session-use) |
 | `approval.requested`, `approval.decided` | A wrapper reports a request for approval or its outcome |
 | `approval.launch.observed` | The host records a phase of a launch choice. Inspect `phase` before concluding that the client acted |
@@ -104,7 +105,7 @@ Older logs can contain these names. When reading a saved log, use its own event 
 
 ### Why did a session stay on its harness?
 
-A session at its usage limit looks for another harness until it has moved. The log holds each reason once per limit, so three hours of waiting leave one event. Read `why` on `session.switch.failed` and `session.switch.cancelled`.
+A session at its usage limit looks for another harness until it has moved. A key that you press there pauses the search. It goes on a minute later, unless you left text in the editor or put a draft aside with Ctrl+S in Claude Code. The log holds each reason once per limit, so three hours of waiting leave one event. Read `why` on `session.switch.failed` and `session.switch.cancelled`.
 
 | Reason | Type | What happened |
 | --- | --- | --- |

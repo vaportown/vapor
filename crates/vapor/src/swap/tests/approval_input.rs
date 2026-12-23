@@ -591,7 +591,7 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     tracker.set_hold(None);
     pty.sync_permission(
         &mut tracker,
-        Some(ScreenQuestion::Permission("Folder")),
+        Some(ScreenQuestion::Permission("Folder".into())),
         None,
         &mut output,
         &mut last,
@@ -620,7 +620,9 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
     assert!(written.text().is_empty());
 }
 
-const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission("Waiting for your answer"));
+const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission(
+    std::borrow::Cow::Borrowed("Waiting for your answer"),
+));
 
 /// A recording of Claude Code 2.1.357. The person opens the pane in two other sizes while
 /// its request waits, and allows it from Vapor's screen, once too early and once in time.
@@ -813,7 +815,7 @@ fn a_menu_that_gets_a_name_stays_one_wait() {
         said,
         [
             "Waiting for your answer",
-            "Asking whether to work in this folder",
+            "Trust the folder /tmp/vapor-fixture/project? Files here can run code without asking.",
             "Waiting for your answer"
         ]
     );

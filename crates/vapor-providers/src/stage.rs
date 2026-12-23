@@ -52,12 +52,17 @@ impl TranscriptRevision {
 
 /// Evidence for one switch only. A length change cannot distinguish a
 /// normal append from a request edited in place. Seal the original bytes
-/// once per refusal, including the time spent waiting for a retry.
+/// before the next client starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchCheckpoint {
     original: TranscriptRevision,
-    prefix: Option<[u8; 32]>,
+    end: Option<[u8; 32]>,
 }
+
+/// How much of the end of a conversation is sealed. An edit before it moves these bytes, and
+/// one that keeps the length changes the file's times. The terminal waits for the digest, and
+/// that of 100 MB can take over half a second.
+const SEALED_END: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptChange {
@@ -70,22 +75,28 @@ impl TranscriptRevision {
     pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
             original: self.clone(),
-            prefix: self.digest_prefix(self.watermark.byte_len),
+            end: self.digest_end(self.watermark.byte_len),
         }
     }
 
-    fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
-        let file = vapor_os::private_file::open_regular(&self.path).ok()?;
+    /// The digest of the last bytes before `len`. The client can add rows during the read. Any
+    /// other change gives no digest.
+    fn digest_end(&self, len: u64) -> Option<[u8; 32]> {
+        let from = len.saturating_sub(SEALED_END);
+        let mut file = vapor_os::private_file::open_regular(&self.path).ok()?;
+        file.seek(SeekFrom::Start(from)).ok()?;
         let mut digest = Sha256::new();
-        let read = io::copy(&mut file.take(len), &mut digest).ok()?;
-        (read == len && self.unchanged()).then(|| digest.finalize().into())
+        let read = io::copy(&mut file.take(len - from), &mut digest).ok()?;
+        let now = Self::read(&self.path).ok()?;
+        let (before, after) = (&self.watermark, &now.watermark);
+        let longer = after.inode == before.inode && after.byte_len > before.byte_len;
+        (read == len - from && (longer || now == *self)).then(|| digest.finalize().into())
     }
 }
 
 impl SwitchCheckpoint {
-    /// Verify both sides of a possible append. A concurrent change during
-    /// either read, replacement, truncation or an unavailable prefix cannot
-    /// carry the previous refusal into another walk.
+    /// Verify both sides of a possible append. An edit during either read, replacement,
+    /// truncation or an unavailable end cannot carry the previous refusal into another walk.
     pub fn change(&self, provider: ProviderKind) -> TranscriptChange {
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
@@ -94,7 +105,7 @@ impl SwitchCheckpoint {
         // Claude writes rows of its own at any time. Only a new turn changes the conversation.
         let only_its_own = change == TranscriptChange::Appended
             && provider == ProviderKind::Claude
-            && (self.added(&current))
+            && (self.added(&current.path))
                 .is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
         if only_its_own {
             TranscriptChange::Unchanged
@@ -103,17 +114,24 @@ impl SwitchCheckpoint {
         }
     }
 
-    /// What the client wrote after the original's last byte.
-    fn added(&self, current: &TranscriptRevision) -> io::Result<String> {
-        let (from, to) = (self.original.watermark.byte_len, current.watermark.byte_len);
-        let mut file = vapor_os::private_file::open_regular(&current.path)?;
-        file.seek(SeekFrom::Start(from))?;
+    /// The messages that wait in the client, where `before` waited at the seal and the next
+    /// client opened `copy`.
+    pub fn waiting(
+        &self,
+        before: &[crate::claude::Waiting],
+        copy: Option<&Path>,
+    ) -> Vec<crate::claude::Waiting> {
+        let rows = self.added(&self.original.path).unwrap_or_default();
+        let copy = copy.and_then(|copy| self.added(copy).ok());
+        crate::claude::Inbox::after(before, &rows, &copy.unwrap_or_default())
+    }
+
+    /// What is in the conversation at `path` after the original's last byte.
+    fn added(&self, path: &Path) -> io::Result<String> {
+        let mut file = vapor_os::private_file::open_regular(path)?;
+        file.seek(SeekFrom::Start(self.original.watermark.byte_len))?;
         let mut rows = String::new();
-        file.take(to.saturating_sub(from))
-            .read_to_string(&mut rows)?;
-        if !current.unchanged() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
+        file.read_to_string(&mut rows)?;
         Ok(rows)
     }
 
@@ -125,13 +143,16 @@ impl SwitchCheckpoint {
         if current.path == self.original.path
             && current.watermark.inode == before.inode
             && current.watermark.byte_len >= before.byte_len
-            && self.prefix.is_some()
-            && current.digest_prefix(before.byte_len) == self.prefix
+            && self.end.is_some()
+            && current.digest_end(before.byte_len) == self.end
         {
-            return if current.watermark.byte_len == before.byte_len {
+            return if current.watermark.byte_len > before.byte_len {
+                TranscriptChange::Appended
+            } else if before.byte_len <= SEALED_END {
                 TranscriptChange::Unchanged
             } else {
-                TranscriptChange::Appended
+                // Something was written, and no seal shows what stands before the end.
+                TranscriptChange::Rewritten
             };
         }
         TranscriptChange::Rewritten
@@ -656,14 +677,12 @@ pub struct HandoffSource<'a> {
 pub const UNREAD: &str = "Vapor could not read the earlier conversation. Only the last lines of its screen are in redacted_screen_tail.";
 
 impl HandoffSource<'_> {
-    /// The conversation can't be read. The client that wrote it knows it and goes on. Any other
-    /// one could only guess at the work, so it says what it sees and leaves the rest to the
-    /// person. The line that an earlier handoff typed into the conversation is still known, and
-    /// with it what the work was. Returns what the next agent is told about it.
-    pub(crate) fn unread(&mut self, same_client: bool, history: &mut HandoffHistory) -> String {
-        if !same_client {
-            self.action = HandoffAction::Recap;
-        }
+    /// The conversation can't be read. Who only gets the handoff could no more than guess at the
+    /// work, so it says what it sees and leaves the rest to the person. The line that an earlier
+    /// handoff typed into the conversation is still known, and with it what the work was. Returns
+    /// what the next agent is told about it.
+    pub(crate) fn unread(&mut self, history: &mut HandoffHistory) -> String {
+        self.action = HandoffAction::Recap;
         if let Some(previous) = self.previous {
             let text = vapor_core::typed_input::join_lines(&previous.continuation_prompt);
             let role = "user".into();
@@ -673,8 +692,8 @@ impl HandoffSource<'_> {
     }
 }
 
-/// Whether the work that was cut off waits for the person, because nobody could read what it
-/// was. See [`HandoffSource::unread`].
+/// Whether the handoff leaves the next step to the person, because nobody could read what the
+/// work was. A client that opens the conversation itself knows it, and goes on.
 #[must_use]
 pub fn left_unread(bundle: &HandoffBundle) -> bool {
     is_recap_prompt(&bundle.continuation_prompt)
@@ -1421,6 +1440,11 @@ mod tests {
         let system = |subtype: &str| json!({"type":"system","subtype":subtype,"content":"6pm"});
         let answer = json!({"type":"assistant","message":{"id":"m","role":"assistant",
             "content":[{"type":"text","text":"Done."}]}});
+        // The client draws its refusal before it saves it.
+        let refusal = json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit",
+            "apiError":"usage_limit_reached","timestamp":"2026-12-23T19:43:43.593Z",
+            "message":{"id":"r","role":"assistant","model":"<synthetic>",
+                "content":[{"type":"text","text":"You've hit your weekly limit"}]}});
         let dir = unique_temp_dir("own-rows");
         let path = dir.join("log.jsonl");
         let after = |added: &str, provider| {
@@ -1440,6 +1464,7 @@ mod tests {
             queue("dequeue", ""),
             user(NOTICE),
             user("<command-name>/rate-limit-options</command-name>"),
+            refusal.clone(),
         ] {
             let added = format!("{row}\n");
             let change = after(&added, ProviderKind::Claude);
@@ -1452,12 +1477,93 @@ mod tests {
             format!("{}\n", user("Then test it.")),
             format!("{answer}\n"),
             format!("{}\n{answer}\n", user(NOTICE)),
+            format!("{answer}\n{refusal}\n"),
+            format!("{}\n{refusal}\n", user("Then test it.")),
             format!("{}\n", system("compact_boundary")),
             "{\"type\":\"ai-title\"".into(),
             "torn\n".into(),
         ] {
             let change = after(&added, ProviderKind::Claude);
             assert_eq!(change, TranscriptChange::Appended, "{added}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Reading a long conversation takes a while, and the client adds rows meanwhile. They are
+    /// judged like those that come later. The rows before them have to be the same.
+    #[test]
+    fn rows_that_arrive_during_a_look_are_no_edit() {
+        let dir = unique_temp_dir("busy-log");
+        let path = dir.join("log.jsonl");
+        let request =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Build it.\"}}\n";
+        let title = "{\"type\":\"ai-title\",\"aiTitle\":\"Build\"}\n";
+        let add = |rows: &str| {
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(rows.as_bytes()).unwrap();
+        };
+        for (then, expected) in [
+            (title, TranscriptChange::Unchanged),
+            (request, TranscriptChange::Appended),
+        ] {
+            // While Vapor takes the checkpoint.
+            fs::write(&path, request).unwrap();
+            let seen = TranscriptRevision::read(&path).unwrap();
+            add(then);
+            let checkpoint = seen.for_switch();
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+            // While it compares.
+            fs::write(&path, request).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            add(title);
+            let seen = TranscriptRevision::read(&path).unwrap();
+            add(then);
+            assert_eq!(checkpoint.compare(&seen), TranscriptChange::Appended);
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+        }
+        // The person took the request back, and another one has the same length.
+        for edited in [request.replace("Build", "Clean"), title.into()] {
+            fs::write(&path, request).unwrap();
+            let seen = TranscriptRevision::read(&path).unwrap();
+            fs::write(&path, &edited).unwrap();
+            // Two quick writes can carry the same time.
+            let file = fs::File::options().append(true).open(&path).unwrap();
+            file.set_modified(seen.modified + std::time::Duration::from_secs(1))
+                .unwrap();
+            let checkpoint = seen.for_switch();
+            add(title);
+            let change = checkpoint.change(ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Rewritten, "{edited}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_sealed_end_of_a_long_conversation_shows_an_edit_before_it() {
+        let dir = unique_temp_dir("long-log");
+        let path = dir.join("log.jsonl");
+        let row = |n: usize| format!("{{\"type\":\"ai-title\",\"aiTitle\":\"{n:0>1000}\"}}\n");
+        let rows: Vec<_> = (0..6_000).map(row).collect();
+        let whole = rows.concat();
+        assert!(whole.len() as u64 > SEALED_END + 1_000_000);
+        let added = row(7_000).repeat(2);
+        for (now, expected) in [
+            (format!("{whole}{added}"), TranscriptChange::Unchanged),
+            (rows[1..].concat() + &added, TranscriptChange::Rewritten),
+            (
+                whole.replace(&row(5_999), &row(8_000)) + &added,
+                TranscriptChange::Rewritten,
+            ),
+            // The next client could get the words from before this edit.
+            (
+                whole.replace(&row(0), &row(8_000)),
+                TranscriptChange::Rewritten,
+            ),
+        ] {
+            fs::write(&path, &whole).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            fs::write(&path, now).unwrap();
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
         }
         fs::remove_dir_all(dir).unwrap();
     }
