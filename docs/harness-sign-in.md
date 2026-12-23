@@ -61,7 +61,7 @@ The sign-in address contains a one-time code. Keep it private. Vapor stores it i
 | The date didn’t advance or the new sign-in is already due for renewal | Run `vapor harness login <harness-id>`. Inspect the organization as well as the email. |
 | Claude asks for a verification code | Open the link in the newest email from Claude to see the code. A code from an older email is refused. |
 
-Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** retries the login. **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
+Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** retries the login. After a failure, **Sign in again…** opens Claude Code’s own sign-in in a tab. If that tab is open and waits, it comes forward instead. **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
 
 ## Settings
 

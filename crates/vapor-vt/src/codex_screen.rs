@@ -892,23 +892,35 @@ fn history_bottom(lines: &[String], editor: usize) -> Option<usize> {
     None
 }
 
-/// Codex can queue Enter during startup. An empty composer beneath that
-/// queue cannot confirm the side question or accept another delivery.
-fn queued_btw_above(lines: &[String], editor: usize) -> bool {
+/// Whether the client still holds a message that begins with `start`. It shows those that it
+/// sends later directly above its editor.
+fn holds_above(lines: &[String], editor: usize, start: &str) -> bool {
     let Some(end) = history_bottom(lines, editor) else {
         return false;
     };
-    if lines[end].trim() != "⇧← edit last queued message" {
-        return false;
-    }
-    let block = &lines[..end];
-    let Some(header) = block.iter().rposition(|row| !row.starts_with(' ')) else {
+    let at_margin = |row: &String| !is_blank(row) && !row.starts_with(' ');
+    let Some(head) = lines[..=end].iter().rposition(at_margin) else {
         return false;
     };
-    block[header].trim_end() == "• Queued follow-up inputs"
-        && block[header + 1..]
-            .iter()
-            .any(|row| row.trim_start().starts_with("↳ /btw "))
+    ["• Queued follow-up inputs", "• Messages to be submitted "]
+        .iter()
+        .any(|name| lines[head].starts_with(name))
+        && lines[head..=end].iter().any(|row| {
+            let message = row.trim_start().strip_prefix("↳ ");
+            message.is_some_and(|message| message.starts_with(start))
+        })
+}
+
+/// Codex can queue Enter during startup. An empty composer beneath that
+/// queue cannot confirm the side question or accept another delivery.
+fn queued_btw_above(lines: &[String], editor: usize) -> bool {
+    holds_above(lines, editor, "/btw ")
+}
+
+/// Whether the client still holds messages that the person sent.
+#[must_use]
+pub fn codex_holds_messages(lines: &[String]) -> bool {
+    editor(lines).is_some_and(|editor| holds_above(lines, editor.row, ""))
 }
 
 /// A collapsed question is a wait only when work has stopped. Require
@@ -3067,6 +3079,35 @@ mod tests {
             assert!(!free(&frame.replace("Vapor: [from build] ", "")));
             assert!(free(&frame.replace("/btw Vapor: ", "")));
         }
+    }
+
+    #[test]
+    fn a_message_that_the_client_still_holds_is_seen_above_the_editor() {
+        let holds = |above: &str| {
+            codex_holds_messages(&lines(&format!(
+                "■ You've hit your usage limit.\n\n{above}\n\n› Ask Codex to do anything\n\n  \
+                 GPT-6.3-Astra persistent · ~/work"
+            )))
+        };
+        for head in [
+            "• Queued follow-up inputs",
+            "• Messages to be submitted at end of turn",
+            "• Messages to be submitted after next tool call (press esc to\n  interrupt and send \
+             immediately)",
+        ] {
+            let message = "  ↳ Then publish it.\n\n    Tell me when it is out.";
+            assert!(holds(&format!("{head}\n{message}")), "{head}");
+            let hint = "    ⇧← edit last queued message";
+            assert!(holds(&format!("{head}\n{message}\n{hint}")), "{head}");
+            assert!(!holds(&format!("{head}\n{message}\n• Published.")));
+        }
+        assert!(!holds(
+            "• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer"
+        ));
+        assert!(!holds(
+            "• Ran the export\n  ↳ Interacted with background terminal"
+        ));
+        assert!(!holds(""));
     }
 
     #[test]

@@ -15,12 +15,17 @@ use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::strength;
 use vapor_core::usage_outlook::{back, when};
+use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Client, Cost, Effort, Family, Home, Login, LoginState, Model, Room, Target, Window,
+    Choice, Client, Cost, Effort, Family, Home, Instead, Login, LoginState, Model, Room, Target,
+    Window,
 };
+use vapor_proto::settings::Quality;
 
 /// How many earlier choices the list of models offers.
 const RECENT: usize = 3;
+/// As many as a model can have, with Ultra.
+const LEVELS: usize = 8;
 
 /// What a tap on a word of the prompt does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,10 @@ pub(crate) enum Hit {
     Undo,
     /// Opens the list of folders.
     Folders,
+    /// F2.
+    Speak,
+    /// Shows the page with every key.
+    Keys,
     MakeDefault,
     Pick(Word),
 }
@@ -89,7 +98,7 @@ pub(crate) struct Pick {
 /// The last different choices that can be made again, newest first. The default isn't one of
 /// them, because Enter alone makes it.
 pub(crate) fn recent(home: &Home) -> Vec<Choice> {
-    let default = Pick::default().choice(home);
+    let default = Pick::default().wanted(home);
     let mut found: Vec<Choice> = Vec::new();
     for old in &home.choices.recent {
         let offered = match old.target {
@@ -134,6 +143,14 @@ impl Pick {
         logins.find(|login| login.id == *id && login.client == family.client())
     }
 
+    /// The changes that ask for the default again, with this level and folder.
+    pub(crate) fn of_default(wanted: &Choice) -> Self {
+        Self {
+            target: None,
+            ..Self::of(wanted)
+        }
+    }
+
     /// What a start leaves for the next prompt: its folder. The daemon needs a moment to put
     /// that first in its list, and the next Enter may come sooner.
     pub(crate) fn after(started: &Choice) -> Self {
@@ -145,6 +162,48 @@ impl Pick {
 
     /// The exact choice that Enter starts.
     pub(crate) fn choice(&self, home: &Home) -> Choice {
+        let instead = self.instead(home).map(|(choice, _)| choice);
+        instead.unwrap_or_else(|| self.wanted(home))
+    }
+
+    /// What stands in for the default while that has no room, and why. Whoever names a model or
+    /// a login gets that one or none.
+    pub(crate) fn instead<'a>(&self, home: &'a Home) -> Option<(Choice, &'a str)> {
+        let Instead { choice, why } = home.choices.instead.as_ref()?;
+        let wanted = self.wanted(home);
+        let (Target::Model(wish), Target::Model(family)) = (wanted.target, choice.target) else {
+            return None;
+        };
+        if self.target.is_some() || wanted.login.is_some() {
+            return None;
+        }
+        let (effort, ultra) = if self.effort.is_none() && self.ultra.is_none() {
+            (choice.effort, choice.ultra)
+        } else {
+            // The daemon spoke of the default's own level, and it checks another one like this.
+            let wish = Started {
+                ultra: Some(wanted.ultra),
+                ..Started::new(wish, wanted.effort)
+            };
+            let offered = |other| {
+                let model = find(home, family).filter(|_| other == family);
+                model.map(|model| model.efforts.clone())
+            };
+            let quality = Quality::Best;
+            let runs = strength::counterpart(&wish, family.client(), quality, offered)?.runs;
+            (runs.effort, runs.ultra == Some(true))
+        };
+        let choice = Choice {
+            target: choice.target,
+            effort,
+            ultra,
+            ..wanted
+        };
+        Some((choice, why))
+    }
+
+    /// What the person asks for, whether or not it has room.
+    pub(crate) fn wanted(&self, home: &Home) -> Choice {
         let default = &home.choices.default;
         let target = self.target.unwrap_or(default.target);
         let (effort, ultra) = match target {
@@ -182,15 +241,32 @@ impl Pick {
         // A login is chosen for one start, and it never becomes the default.
         let choice = Choice {
             login: None,
-            ..self.choice(home)
+            ..self.wanted(home)
         };
-        !choice::same(&choice, &Self::default().choice(home))
+        !choice::same(&choice, &Self::default().wanted(home))
     }
 
     /// One level up, then the highest one with Ultra, and then the lowest again. A model that
     /// sets its own effort has none to raise.
     pub(crate) fn raise(&mut self, home: &Home) {
-        let choice = self.choice(home);
+        let shown = |pick: &Self| {
+            let choice = pick.choice(home);
+            (choice.effort, choice.ultra)
+        };
+        let before = self.clone();
+        // What stands in for the default can lack a level, and a key that changes nothing on the
+        // screen looks broken.
+        for _ in 0..LEVELS {
+            self.raise_wanted(home);
+            if shown(self) != shown(&before) {
+                return;
+            }
+        }
+        *self = before;
+    }
+
+    fn raise_wanted(&mut self, home: &Home) {
+        let choice = self.wanted(home);
         if let Target::Model(family) = choice.target
             && let Some(model) = find(home, family)
             && let Some(effort) = choice.effort
@@ -235,7 +311,7 @@ impl Pick {
             Word::Target(target) => self.target = Some(*target),
             Word::Effort(Effort::Ultra) => {
                 self.ultra = Some(true);
-                if !self.choice(home).effort.is_none_or(goes_with_ultra) {
+                if !self.wanted(home).effort.is_none_or(goes_with_ultra) {
                     self.effort = Some(Effort::Max);
                 }
             }
@@ -291,9 +367,12 @@ pub(crate) fn full(family: Family, home: &Home) -> String {
     }
 }
 
-/// Why a start gets less than usual: an older release, or a lower level than the one that
-/// the person made its default.
+/// Why a start gets something else than usual: another model while the default has no room, an
+/// older release, or a lower level than the one that the person made its default.
 pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
+    if let Some((_, why)) = pick.instead(home) {
+        return Some(format!("{why}."));
+    }
     let choice = pick.choice(home);
     let Target::Model(family) = choice.target else {
         return None;
@@ -828,6 +907,7 @@ pub(crate) mod tests {
         focused: true,
         now: crate::sample::NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -1080,7 +1160,8 @@ pub(crate) mod tests {
                     };
                     let list = Chooser::open(&pick, &home);
                     let mut lines = list.lines(&pick, &home, &cx, false);
-                    lines.push(ends::place(&pick, &home, &cx, true, None));
+                    let keys = ends::of_prompt(&cx, true);
+                    lines.push(ends::place(&pick, &home, &cx, &keys, None));
                     // The loop may cut what the list says about a mission.
                     for line in lines.iter().filter(|l| l.key != "Mission") {
                         let used = usize::from(line.indent) + width(&line.left);

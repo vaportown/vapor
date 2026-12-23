@@ -32,7 +32,7 @@ pub use launch::apply;
 pub(crate) use launch::{added_words, is_trust};
 
 /// Has what the login had before it shared.
-const BEFORE: &str = "before-sharing";
+pub(crate) const BEFORE: &str = "before-sharing";
 /// Has what appeared in the login while it shared and stood in the way.
 const WHILE: &str = "while-sharing";
 const SKILLS: &str = "skills";
@@ -285,7 +285,8 @@ impl<'a> Login<'a> {
                         "another program is changing this login",
                     ));
                 }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                // Each holder is done within a few milliseconds.
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
             }
         }
     }

@@ -23,6 +23,9 @@ const FOLD_LETTERS: usize = 1_000;
 const FOLD_LINES: usize = 10;
 const STEPS: usize = 200;
 const STEP_BYTES: usize = 8 << 20;
+/// After about this many bytes a line begins a new row, so that a key only wraps what is near
+/// the cursor, also in a paste without a line end.
+const PIECE: usize = 4 << 10;
 
 /// What a key did to a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +49,10 @@ pub struct Field {
     redo: Vec<Step>,
     /// The column that Up and Down aim for.
     column: Option<usize>,
+    /// Words that may still change, which are dim. Only a copy from [`Field::with`] has any.
+    soft: Range<usize>,
+    /// How often the text has changed, so that others can tell whether it did.
+    changes: u64,
 }
 
 /// Text, and the parts of it that show as a label.
@@ -127,6 +134,15 @@ struct Unit<'a> {
     kind: Kind,
 }
 
+/// Some rows of the text, with the row and the column of the cursor among them.
+struct Near<'a> {
+    rows: Vec<Vec<Unit<'a>>>,
+    row: usize,
+    col: usize,
+    /// The text ends with them.
+    ends: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Chunk {
     Space,
@@ -184,6 +200,11 @@ impl Field {
     /// Where the cursor stands, in bytes from the start of the text.
     pub fn at(&self) -> usize {
         self.at
+    }
+
+    /// Another number after each change that isn't an undo.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
     }
 
     /// Puts text at the cursor. False, and no change, when it doesn't fit.
@@ -255,9 +276,38 @@ impl Field {
         self.change(part, Bit::plain(text), false)
     }
 
+    /// The same, and the cursor stays at its letter, because the person went on writing.
+    pub(crate) fn mend(&mut self, part: Range<usize>, text: &str) -> bool {
+        let at = self.at;
+        let fits = self.replace(part.clone(), text);
+        if fits && at <= part.start {
+            self.at = at;
+        } else if fits && at >= part.end {
+            self.at = at - part.len() + text.len();
+        }
+        fits
+    }
+
+    /// Makes the text read `text` again, with the cursor where it was then.
+    pub(crate) fn go_back(&mut self, text: &str, at: usize) {
+        if self.set(text) {
+            self.at = self.settle(at);
+        }
+    }
+
+    /// Puts what [`Field::save`] gave in place of everything, as one step to undo.
+    pub(crate) fn bring(&mut self, saved: serde_json::Value) {
+        let mut other = Self::default();
+        other.restore(saved);
+        let Self { all, at, .. } = other;
+        if self.change(0..self.all.text.len(), all, false) {
+            self.at = at;
+        }
+    }
+
     /// Whether a folded paste holds the letter at this place.
     pub(crate) fn folded(&self, at: usize) -> bool {
-        self.all.folds.iter().any(|f| f.contains(&at))
+        self.fold_with(at).is_some()
     }
 
     /// `cx` is the one that the field is drawn with.
@@ -306,18 +356,17 @@ impl Field {
             Code::Left => self.step(false),
             Code::Right => self.step(true),
             Code::Up | Code::Down if !word => {
-                let rows = self.rows(room(cx));
-                let (row, col) = self.place(&rows);
+                let near = self.near(room(cx), 1);
                 let next = if key.code == Code::Up {
-                    row.checked_sub(1)
+                    near.row.checked_sub(1)
                 } else {
-                    Some(row + 1).filter(|r| *r < rows.len())
+                    Some(near.row + 1).filter(|r| *r < near.rows.len())
                 };
                 let Some(next) = next else {
                     return Typed::Pass;
                 };
-                let aim = aim.unwrap_or(col);
-                let to = self.nearest(&rows, next, aim);
+                let aim = aim.unwrap_or(near.col);
+                let to = self.nearest(&near, next, aim);
                 self.column = Some(aim);
                 to
             }
@@ -341,8 +390,9 @@ impl Field {
         };
         match what {
             "row" => {
-                let rows = self.rows(room(cx));
-                self.at = self.nearest(&rows, n.min(rows.len() - 1), cell.into());
+                let near = self.near(room(cx), cx.rows.into());
+                let row = near.rows.iter().rposition(|row| self.begins(row) <= n);
+                self.at = self.nearest(&near, row.unwrap_or(0), cell.into());
             }
             "open" => {
                 if let Some(fold) = self.all.folds.iter().find(|f| f.start == n).cloned() {
@@ -356,18 +406,36 @@ impl Field {
         true
     }
 
+    /// A copy to draw, with words at the cursor that aren't in the text yet.
+    pub(crate) fn with(&self, words: &str) -> Self {
+        let mut copy = Self {
+            all: self.all.clone(),
+            at: self.at,
+            one_line: self.one_line,
+            ..Self::default()
+        };
+        if copy.insert(words) {
+            copy.soft = self.at..copy.at;
+        }
+        copy
+    }
+
     /// The rows to draw: at most `cx.rows` of them, around the cursor. An empty field shows
     /// `hint`. `name` is the key of the rows.
     pub fn lines(&self, name: &str, hint: &str, cx: &Cx) -> Vec<Line> {
         let width = room(cx);
-        let rows = self.rows(width);
-        let (row, col) = self.place(&rows);
+        let Near { rows, row, col, .. } = self.near(width, cx.rows.into());
         let show = usize::from(cx.rows).clamp(1, rows.len());
         let top = row.saturating_sub(show / 2).min(rows.len() - show);
+        let tone = |soft| if soft { Tone::Dim } else { Tone::Text };
         let line = |r: usize| {
             let mut left = Vec::new();
-            let (mut text, mut cells) = (String::new(), 0);
+            let (mut text, mut cells, mut soft) = (String::new(), 0, false);
             for unit in &rows[r] {
+                if self.soft.contains(&unit.at) != soft {
+                    left.push(Piece::new(tone(soft), mem::take(&mut text)));
+                    soft = !soft;
+                }
                 // Spaces may hang past the edge, where nothing is drawn.
                 let fits = unit.cells.min(width.saturating_sub(cells));
                 cells += unit.cells;
@@ -377,7 +445,7 @@ impl Field {
                     Kind::Break => {}
                     Kind::Fold => {
                         let open = format!("open:{}", unit.at);
-                        left.push(Piece::new(Tone::Text, mem::take(&mut text)));
+                        left.push(Piece::new(tone(soft), mem::take(&mut text)));
                         left.push(Piece::tap(Tone::Dim, &*unit.shown, open));
                     }
                 }
@@ -385,14 +453,14 @@ impl Field {
             left.push(if self.is_empty() {
                 Piece::new(Tone::Dim, hint)
             } else {
-                Piece::new(Tone::Text, text)
+                Piece::new(tone(soft), text)
             });
             let here = cx.focused && r == row;
             Line {
                 cursor: here.then_some(col.min(width) as u16),
                 marked: here,
                 edge: (r == top).then_some(FIELD),
-                tap: Some(Tap(format!("row:{r}"))),
+                tap: Some(Tap(format!("row:{}", self.begins(&rows[r])))),
                 ..Line::new(name, left)
             }
         };
@@ -474,6 +542,7 @@ impl Field {
             return false;
         }
         let (start, before) = (part.start, self.at);
+        self.changes += 1;
         let old = self.swap(part, &new);
         self.at = self.settle(start + new.text.len());
         self.column = None;
@@ -549,6 +618,11 @@ impl Field {
     fn fold_around(&self, at: usize) -> Option<Range<usize>> {
         let inside = |f: &&Range<usize>| f.start < at && at < f.end;
         self.all.folds.iter().find(inside).cloned()
+    }
+
+    /// The fold that holds the letter at this place.
+    fn fold_with(&self, at: usize) -> Option<&Range<usize>> {
+        self.all.folds.iter().find(|f| f.contains(&at))
     }
 
     /// The text around a place, up to the nearest folds.
@@ -638,27 +712,49 @@ impl Field {
         None
     }
 
-    /// The start or the end of the cursor's line. Line ends inside a fold don't count.
+    /// The start or the end of the cursor's line.
     fn edge(&self, right: bool) -> usize {
-        let units = self.units(usize::MAX);
-        let mut breaks = units.filter(|u| u.kind == Kind::Break).map(|u| u.at);
-        if right {
-            let next = breaks.find(|at| *at >= self.at);
-            next.unwrap_or(self.all.text.len())
-        } else {
-            let last = breaks.take_while(|at| *at < self.at).last();
-            last.map_or(0, |at| at + 1)
-        }
+        let line = self.line(self.at);
+        if right { line.end } else { line.start }
+    }
+
+    /// The line around a place, without its line end. Line ends inside a fold don't count.
+    fn line(&self, at: usize) -> Range<usize> {
+        let text = &self.all.text;
+        let (mut start, mut end) = (at, at);
+        let start = loop {
+            match text[..start].rfind('\n') {
+                Some(before) => match self.fold_with(before) {
+                    Some(fold) => start = fold.start,
+                    None => break before + 1,
+                },
+                None => break 0,
+            }
+        };
+        let end = loop {
+            match text[end..].find('\n') {
+                Some(after) => match self.fold_with(end + after) {
+                    Some(fold) => end = fold.end,
+                    None => break end + after,
+                },
+                None => break text.len(),
+            }
+        };
+        start..end
     }
 
     // ---- Rows ----
 
-    fn units(&self, width: usize) -> impl Iterator<Item = Unit<'_>> {
+    /// What stands in a part of the text that cuts no fold and no letter.
+    fn units(&self, part: Range<usize>, width: usize) -> impl Iterator<Item = Unit<'_>> {
         let (text, folds) = (&self.all.text, &self.all.folds);
-        let starts = std::iter::once(0).chain(folds.iter().map(|f| f.end));
+        let first = folds.partition_point(|f| f.start < part.start);
+        let last = folds.partition_point(|f| f.start < part.end);
+        let folds = &folds[first..last];
+        let starts = std::iter::once(part.start).chain(folds.iter().map(|f| f.end));
         let ends = folds.iter().map(Some).chain(std::iter::once(None));
         starts.zip(ends).flat_map(move |(start, fold)| {
-            let end = fold.map_or(text.len(), |f| f.start);
+            let end = fold.map_or(part.end, |f| f.start);
             let letters = text[start..end].grapheme_indices(true).map(move |(i, s)| {
                 let (kind, cells) = match s {
                     "\n" => (Kind::Break, 0),
@@ -687,13 +783,78 @@ impl Field {
         })
     }
 
-    /// Breaks lines after a space, and beside wide letters, which need no spaces. Cuts a word
-    /// only when it is longer than a row.
-    fn rows(&self, width: usize) -> Vec<Vec<Unit<'_>>> {
+    /// The part of a line around a place that wraps on its own, with the line end after it. A
+    /// short line is one piece. The answer also says whether the text ends with it.
+    fn piece(&self, at: usize) -> (Range<usize>, bool) {
+        let line = self.line(at);
+        let mut start = line.start;
+        loop {
+            let end = self.cut(start, line.end);
+            if end == line.end {
+                let last = end == self.all.text.len();
+                return (start..end + usize::from(!last), last);
+            }
+            if at < end {
+                return (start..end, false);
+            }
+            start = end;
+        }
+    }
+
+    /// Where the piece that begins here ends: after a space, if there is one close by.
+    fn cut(&self, start: usize, end: usize) -> usize {
+        if end - start <= PIECE {
+            return end;
+        }
+        let from = self.settle(start + PIECE);
+        let close = &self.all.text[from..self.stretch(from).end.min(end)];
+        let mut letters = close.grapheme_indices(true).take(PIECE / 16);
+        let space = letters.find(|(_, s)| s.chars().all(char::is_whitespace));
+        space.map_or(from, |(i, s)| from + i + s.len())
+    }
+
+    /// The rows around the cursor, with this many or more before its own and after it, as far
+    /// as the text goes.
+    fn near(&self, width: usize, more: usize) -> Near<'_> {
+        let (own, mut ends) = self.piece(self.at);
+        let (mut start, mut end) = (own.start, own.end);
+        let mut rows = self.wrap(own, ends, width);
+        let (mut row, col) = self.place(&rows);
+        while row < more && start > 0 {
+            let before = self.all.text[..start].char_indices().next_back();
+            let (piece, _) = self.piece(before.map_or(0, |(at, _)| at));
+            start = piece.start;
+            let mut above = self.wrap(piece, false, width);
+            row += above.len();
+            above.append(&mut rows);
+            rows = above;
+        }
+        while rows.len() - row <= more && !ends {
+            let piece;
+            (piece, ends) = self.piece(end);
+            end = piece.end;
+            rows.append(&mut self.wrap(piece, ends, width));
+        }
+        Near {
+            rows,
+            row,
+            col,
+            ends,
+        }
+    }
+
+    /// Where a row begins. Only the last one can be empty.
+    fn begins(&self, row: &[Unit<'_>]) -> usize {
+        row.first().map_or(self.all.text.len(), |unit| unit.at)
+    }
+
+    /// Breaks a piece after a space, and beside wide letters, which need no spaces. Cuts a word
+    /// only when it is longer than a row. At the end of the text the last row may be empty.
+    fn wrap(&self, piece: Range<usize>, last: bool, width: usize) -> Vec<Vec<Unit<'_>>> {
         let (mut rows, mut row) = (Vec::new(), Vec::<Unit<'_>>::new());
         // `word` is where the last word on the row begins.
         let (mut cells, mut word) = (0, 0);
-        for unit in self.units(width) {
+        for unit in self.units(piece, width) {
             let apart = unit.kind != Kind::Letter || unit.cells > 1;
             if apart {
                 word = row.len();
@@ -716,7 +877,9 @@ impl Field {
                 (cells, word) = (0, 0);
             }
         }
-        rows.push(row);
+        if last || !row.is_empty() {
+            rows.push(row);
+        }
         rows
     }
 
@@ -737,17 +900,17 @@ impl Field {
 
     /// The place on a row that is nearest to a column, from the left. Only the last row has a
     /// place after its last letter. On any other row, that place is the start of the next.
-    fn nearest(&self, rows: &[Vec<Unit<'_>>], row: usize, column: usize) -> usize {
+    fn nearest(&self, near: &Near<'_>, row: usize, column: usize) -> usize {
         let mut cells = 0;
         let mut place = self.all.text.len();
-        for unit in &rows[row] {
+        for unit in &near.rows[row] {
             if cells > column {
                 return place;
             }
             place = unit.at;
             cells += unit.cells;
         }
-        if row + 1 == rows.len() && cells <= column {
+        if near.ends && row + 1 == near.rows.len() && cells <= column {
             self.all.text.len()
         } else {
             place
@@ -766,6 +929,7 @@ mod tests {
         focused: true,
         now: 0,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: false,
@@ -957,6 +1121,50 @@ mod tests {
     }
 
     #[test]
+    fn words_that_come_late_leave_the_cursor_at_its_letter() {
+        let mut field = Field::default();
+        field.insert("say at a test, then go");
+        field.at = "say at a test, th".len();
+        assert!(field.mend(4..13, "Add a test"));
+        assert_eq!(field.text(), "say Add a test, then go");
+        assert_eq!(field.at(), "say Add a test, th".len());
+        field.at = 2;
+        assert!(field.mend(4..14, "Go"));
+        assert_eq!((field.text(), field.at()), ("say Go, then go", 2));
+
+        field.go_back("say at a test", 5);
+        assert_eq!((field.text(), field.at()), ("say at a test", 5));
+        let undo = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('z'))
+        };
+        field.key(undo, &CX);
+        assert_eq!(field.text(), "say Go, then go");
+    }
+
+    #[test]
+    fn words_that_may_change_are_dim_and_only_in_the_drawing() {
+        let mut field = Field::default();
+        field.insert("one three");
+        field.at = 4;
+        let shown = field.with("two ").lines("prompt", "", &CX);
+        let pieces: Vec<_> = (shown[0].left.iter())
+            .filter_map(|piece| match piece {
+                Piece::Text { text, tone, .. } if !text.is_empty() => Some((&**text, *tone)),
+                _ => None,
+            })
+            .collect();
+        let all = [
+            ("one ", Tone::Text),
+            ("two ", Tone::Dim),
+            ("three", Tone::Text),
+        ];
+        assert_eq!(pieces, all);
+        assert_eq!(shown[0].cursor, Some(8));
+        assert_eq!(field.text(), "one three");
+    }
+
+    #[test]
     fn rows_break_between_words_and_the_cursor_follows() {
         let field = with("fix the flaky upload test ");
         let (rows, cursor) = drawn(&field, 11, 9);
@@ -985,6 +1193,51 @@ mod tests {
         field.key(plain(Code::Down), &CX);
         assert_eq!(shown(&field), "a long line\nab\nanother one|");
         assert_eq!(field.key(plain(Code::Down), &CX), Typed::Pass);
+    }
+
+    /// Each row of the text, and the row of the cursor.
+    fn all_rows(field: &Field, width: usize) -> (Vec<Range<usize>>, usize) {
+        let near = field.near(width, usize::MAX);
+        let mut starts: Vec<_> = near.rows.iter().map(|row| field.begins(row)).collect();
+        assert!(near.ends && starts[0] == 0);
+        starts.push(field.text().len());
+        (starts.windows(2).map(|w| w[0]..w[1]).collect(), near.row)
+    }
+
+    #[test]
+    fn a_very_long_line_wraps_only_near_the_cursor() {
+        let mut field = with(&"Put the retry behind the lock. ".repeat(1_000));
+        let (rows, last) = all_rows(&field, 39);
+        assert_eq!(last, rows.len() - 1);
+        for row in &rows {
+            let text = &field.text()[row.clone()];
+            assert!(
+                text.trim_end().width() <= 39 && text.ends_with(' '),
+                "{text:?}"
+            );
+        }
+        // Up and Down go through all of them, and each is next to the one before.
+        for row in rows.iter().rev().skip(1) {
+            assert_eq!(field.key(plain(Code::Up), &CX), Typed::Moved);
+            assert!(row.contains(&field.at()));
+        }
+        assert_eq!(field.key(plain(Code::Up), &CX), Typed::Pass);
+        for row in &rows[1..] {
+            assert_eq!(field.key(plain(Code::Down), &CX), Typed::Moved);
+            assert!(row.contains(&field.at()) || row.end == field.at());
+        }
+        let near = field.near(39, 4);
+        assert!(near.rows.iter().map(Vec::len).sum::<usize>() < 3 * PIECE);
+        // A line without a space is cut too, and no letter of several code points is.
+        for letters in ["x", "猫", "👩‍💻", "🇳🇴"] {
+            let field = with(&letters.repeat(9_000));
+            let (rows, _) = all_rows(&field, 39);
+            assert!(rows.iter().all(|row| field.settle(row.start) == row.start));
+            assert!(
+                rows.iter()
+                    .all(|row| field.text()[row.clone()].width() <= 39)
+            );
+        }
     }
 
     #[test]
@@ -1112,6 +1365,16 @@ mod tests {
                         prop_assert_eq!(Some(field.text()), earlier.as_deref());
                     }
                     prop_assert_eq!(field.settle(field.at()), field.at());
+                }
+                // What is near the cursor are rows of the whole.
+                let (rows, row) = all_rows(&field, 9);
+                let near = field.near(9, 2);
+                let from = row - near.row;
+                prop_assert!(near.row >= 2.min(row));
+                prop_assert!(near.ends == (from + near.rows.len() == rows.len()));
+                prop_assert!(near.ends || near.rows.len() - near.row > 2);
+                for (seen, row) in near.rows.iter().zip(&rows[from..]) {
+                    prop_assert_eq!(field.begins(seen), row.start);
                 }
                 let lines = field.lines("f", "", &cx);
                 prop_assert!(lines.len() <= 5);

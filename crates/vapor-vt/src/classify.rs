@@ -1247,6 +1247,15 @@ mod tests {
         for text in [
             frame.clone(),
             frame.replace("Claude Opus 5.5", "Gemini 4 Carbon"),
+            frame.replace(
+                "Claude Opus 5.5 · medium",
+                "auto · Claude Opus 5.5 · medium",
+            ),
+            // The rule under the editor can say how full the context is.
+            frame.replace(
+                "──────────\r\nAntigravity CLI",
+                " ctx 3% ──\r\nAntigravity CLI",
+            ),
             // Another plan, with another offer.
             frame
                 .replace("Google AI Pro", "Google AI Plus")

@@ -14,7 +14,7 @@ mod hands;
 mod keep;
 mod seen;
 pub(crate) use git::repository;
-pub(crate) use keep::{Memory, act, any_active, hold, turns};
+pub(crate) use keep::{Memory, act, any_active, hold, turns, wish};
 
 impl DaemonState {
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {

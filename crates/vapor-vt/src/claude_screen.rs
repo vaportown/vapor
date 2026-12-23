@@ -579,6 +579,74 @@ impl crate::VtScreen {
                 || (!editor.working && (editor.empty || editor.placeholder == Some(self.cursor())))
         })
     }
+
+    /// Whether Claude has said that it pays with credits, and waits at an empty editor.
+    #[must_use]
+    pub fn claude_rests_on_credits(&self) -> bool {
+        self.frame_complete()
+            && self.drawn_since_resize()
+            && composer(&self.visible_lines()).is_some_and(|editor| {
+                !editor.working
+                    && editor.limit_notice == Some(ClaudeLimitNotice::UsageCredits)
+                    && (editor.empty || editor.placeholder == Some(self.cursor()))
+            })
+    }
+
+    /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
+    /// back into the editor after the next prompt, and a menu can hide it there. So only an empty
+    /// editor without the client's words says that it is gone. `None` when the screen doesn't tell.
+    #[must_use]
+    pub fn claude_draft_put_aside(&self) -> Option<bool> {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        let lines = self.visible_lines();
+        let (top, bottom, _) = composer_bounds(&lines)?;
+        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside) {
+            return Some(true);
+        }
+        let editor = composer(&lines)?;
+        (editor.empty || editor.placeholder == Some(self.cursor())).then_some(false)
+    }
+}
+
+/// How Claude Code says that it goes on with credits.
+const PAYS: [&str; 6] = [
+    "Now using credits",
+    "Now using usage credits",
+    "You're now using usage credits",
+    "Continuing with usage credits",
+    "Now using extra usage",
+    "You're now using extra usage",
+];
+
+/// What Claude Code 2.1.357 says at the right end of the row above the editor, two columns
+/// before the edge, and whether it says last that a draft is put aside:
+/// `Now using usage credits · draft stashed`. No row of a conversation stands there.
+fn above_editor(lines: &[String], top: usize, bottom: usize) -> Option<(&str, bool)> {
+    let row = lines.get(top.checked_sub(1)?)?.trim_end();
+    if row.chars().count() + 2 != lines[bottom].trim_end().chars().count() {
+        return None;
+    }
+    let says = row.trim_start();
+    let before =
+        strip_suffix_norm(says, "draft stashed").and_then(|before| match before.trim_end() {
+            "" => Some(""),
+            before => before.strip_suffix(is_hint_separator),
+        });
+    Some(before.map_or((says, false), |before| (before.trim_end(), true)))
+}
+
+/// Whether that is the notice that the client pays. A narrow terminal cuts it off.
+fn pays_above(notice: &str) -> bool {
+    const SHORTEST: usize = "You're now using".len();
+    using_credits(notice, None)
+        || notice.strip_suffix('…').is_some_and(|cut| {
+            PAYS.iter().any(|pays| {
+                strip_prefix_norm(cut, pays).is_some()
+                    || (cut.len() >= SHORTEST && strip_prefix_norm(pays, cut.trim_end()).is_some())
+            })
+        })
 }
 
 fn notice_body(row: &str) -> &str {
@@ -598,17 +666,7 @@ fn using_credits(row: &str, next: Option<&str>) -> bool {
                 })
         }) && parts.next().is_none();
     }
-    if ![
-        "Now using credits",
-        "Now using usage credits",
-        "You're now using usage credits",
-        "Continuing with usage credits",
-        "Now using extra usage",
-        "You're now using extra usage",
-    ]
-    .iter()
-    .any(|phrase| eq_norm_words(message, phrase))
-    {
+    if !PAYS.iter().any(|pays| eq_norm_words(message, pays)) {
         return false;
     }
     parts.next().is_none_or(|reset| {
@@ -630,6 +688,14 @@ fn status_notice(status: &[String]) -> Option<ClaudeLimitNotice> {
         using_credits(row, status.get(1).map(String::as_str))
             .then_some(ClaudeLimitNotice::UsageCredits)
     }
+}
+
+/// What the client says about itself around the editor, whatever its conversation says.
+fn live_notice(lines: &[String], top: usize, bottom: usize) -> Option<ClaudeLimitNotice> {
+    status_notice(&lines[bottom + 1..]).or_else(|| {
+        let (notice, _) = above_editor(lines, top, bottom)?;
+        pays_above(notice).then_some(ClaudeLimitNotice::UsageCredits)
+    })
 }
 
 /// Claude Code's notice that a usage limit stopped this session, as the client draws it on
@@ -869,8 +935,7 @@ pub(crate) fn composer_bounds(lines: &[String]) -> Option<(usize, usize, usize)>
 /// client can show that history before it has attempted its first turn.
 pub fn claude_limit_in_history(lines: &[String]) -> bool {
     composer_bounds(lines).is_some_and(|(top, bottom, _)| {
-        status_notice(&lines[bottom + 1..]).is_none()
-            && inline_limit_notice(&lines[..top]).is_some()
+        live_notice(lines, top, bottom).is_none() && inline_limit_notice(&lines[..top]).is_some()
     })
 }
 
@@ -888,7 +953,8 @@ pub fn claude_limit_in_history(lines: &[String]) -> bool {
 /// ```
 ///
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
-/// `⎿` limit response directly above an idle composer's top rule.
+/// `⎿` limit response directly above an idle composer's top rule. That the client goes on
+/// with credits is read above the composer too ([`pays_above`]).
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_with_status(lines).map(|(editor, _)| editor)
 }
@@ -938,7 +1004,7 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
     // A paid continuation can leave the earlier refusal above the editor.
-    let limit_notice = status_limit_notice.or_else(|| {
+    let limit_notice = live_notice(lines, top, bottom).or_else(|| {
         (!working && inline_limit_notice(&lines[..top]).is_some())
             .then_some(ClaudeLimitNotice::Refusal)
     });

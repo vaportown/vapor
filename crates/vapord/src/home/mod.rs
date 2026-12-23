@@ -119,6 +119,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             prompt,
             choice,
             from,
+            instead_of: _,
         } => match choice.target {
             Target::Model(family) => actions::start(state, key, prompt, family, choice, from).await,
             Target::Mission => missions::start(state, key, prompt, choice.folder).await,

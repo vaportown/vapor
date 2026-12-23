@@ -243,7 +243,8 @@ async fn a_request_says_why_vapor_left_it_to_the_person() {
     };
     let hook = async |token: &str| {
         let asked = vapor_proto::ApproveHookRequest {
-            provider: ProviderKind::Claude,
+            // For Claude Code the daemon would wait for a wrapper, which this session lacks.
+            provider: ProviderKind::Antigravity,
             tool_name: "Bash".into(),
             kind: "command".into(),
             summary: "rm -rf ~/Documents".into(),
@@ -769,6 +770,7 @@ fn an_answer_that_vapor_knows_is_called_what_it_does() {
     assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
 }
 
+// [queue.next]
 #[tokio::test]
 async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     let home = tempfile::tempdir().unwrap();

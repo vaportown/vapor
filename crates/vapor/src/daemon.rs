@@ -711,7 +711,8 @@ pub fn stop_daemon() -> Result<(), String> {
     }
 }
 
-/// Unloads and removes the `town.vapor.vapord` LaunchAgent plist.
+/// Unloads and removes the `town.vapor.vapord` LaunchAgent plist, and the program that listens
+/// to a spoken prompt.
 pub fn uninstall_daemon() -> Result<(), String> {
     if crate::systemd::applies() {
         return crate::systemd::uninstall(&crate::systemd::unit_path(&resolve_home_dir()?));
@@ -739,7 +740,9 @@ pub fn uninstall_daemon() -> Result<(), String> {
             "Uninstalled LaunchAgent `{LAUNCH_AGENT_LABEL}` ({}).",
             plist_path.display()
         );
-        Ok(())
+        // The screen writes this one out, and nothing else would take it away.
+        vapor_home::voice::remove()
+            .map_err(|e| format!("couldn't remove the program that listens: {e}"))
     }
 }
 

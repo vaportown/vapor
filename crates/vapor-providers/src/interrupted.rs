@@ -37,11 +37,13 @@
 //! Unfamiliar errors are redacted before shortening them for the queue.
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
+use crate::stage::HandoffHistory;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use vapor_proto::PublicTurn;
 
 /// The sentence typed to continue a turn that the provider dropped.
 pub const CONTINUE_PROMPT: &str = "Continue the interrupted turn from the last confirmed result. Check completed work before repeating any action.";
@@ -1150,6 +1152,8 @@ pub fn codex_limit_still_current(tail: &str, seen_ms: u64, recap_ms: Option<u64>
 /// A log discovered during admission can contain work that happened after
 /// the refusal first appeared. Neither a checkpoint nor the quota message
 /// cancels that evidence. An incomplete record cannot establish idleness.
+/// The client writes whole seconds, so the last step and the refusal can share
+/// one. A client that goes on writes a later step.
 #[must_use]
 pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
     if !tail.ends_with('\n') {
@@ -1160,13 +1164,12 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
             return false;
         };
         if agy_checkpoint(&row)
+            || agy_cut_off(&row)
             || agy_cause(&row).is_some_and(|(kind, _)| kind == FailureKind::UsageLimit)
         {
             continue;
         }
-        return row["status"] == "DONE"
-            && row["error"].is_null()
-            && record_interval(&row["created_at"]).is_some_and(|time| time.end <= seen_ms);
+        return record_interval(&row["created_at"]).is_some_and(|time| time.start <= seen_ms);
     }
     false
 }
@@ -1426,6 +1429,9 @@ pub fn handoff_progress(
                 {
                     progress
                 }
+                // Behind a prompt the client tells the agent about the folder, the date, and
+                // its tools. Only a message that waited in the queue is somebody's words.
+                Some("attachment") if row["attachment"]["type"] != "queued_command" => continue,
                 Some("user" | "attachment") => crate::claude::request_text(&row)
                     .as_deref()
                     .map_or(Unknown, request),
@@ -1462,8 +1468,8 @@ enum AgyStep<'a> {
 }
 
 fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
-    use crate::completed_turn::{agy_content_truncated, agy_has_tool_calls, agy_step_text};
-    if agy_checkpoint(row) || agy_refusal(row) {
+    use crate::completed_turn::{agy_has_tool_calls, agy_step_text};
+    if agy_checkpoint(row) || agy_cut_off(row) || agy_refusal(row) {
         return Some(AgyStep::Ignore);
     }
     record_ms(&row["created_at"])?;
@@ -1471,9 +1477,8 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
         return None;
     }
     match (row["type"].as_str()?, row["source"].as_str()?) {
-        ("USER_INPUT", "USER_EXPLICIT" | "USER") if !agy_content_truncated(row) => {
-            Some(AgyStep::Request(agy_step_text(row)?))
-        }
+        // A handoff is too short to be shortened, so a shortened request is another one.
+        ("USER_INPUT", "USER_EXPLICIT" | "USER") => Some(AgyStep::Request(agy_step_text(row)?)),
         ("PLANNER_RESPONSE", "MODEL") if agy_has_tool_calls(row) => Some(AgyStep::Tool),
         ("GENERIC", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Tool),
         ("PLANNER_RESPONSE", "MODEL") if agy_step_text(row).is_some() => Some(AgyStep::Answer),
@@ -1481,25 +1486,37 @@ fn agy_handoff_step(row: &Value) -> Option<AgyStep<'_>> {
     }
 }
 
-/// Return only whether the current tool work belongs to the unique prior
-/// handoff. An answer or a different request ends that association.
-pub(crate) fn agy_continues_handoff(tail: &str, prompt: &str) -> bool {
-    if !tail.ends_with('\n') {
-        return false;
-    }
-    let mut worked = false;
-    for line in tail.lines().rev().filter(|s| !s.trim().is_empty()) {
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
-        match agy_handoff_step(&row) {
-            Some(AgyStep::Ignore) => {}
-            Some(AgyStep::Tool) => worked = true,
-            Some(AgyStep::Request(text)) => return worked && text == prompt,
-            Some(AgyStep::Answer) | None => return false,
+/// What the agent was asked, and what of it is finished. The words of an answer stay with their
+/// client, so only its place counts. It is an end when no work followed it, and so is a step
+/// that the person stopped. The news of a background job and Vapor's word to go on after a
+/// server error are part of the work.
+pub(crate) fn agy_asked(steps: &[Value], most: usize) -> HandoffHistory {
+    let mut history = HandoffHistory::new(most);
+    let mut ended = false;
+    for step in steps {
+        match agy_handoff_step(step) {
+            Some(AgyStep::Request(text)) => {
+                if ended && !text.starts_with(CONTINUE_PROMPT) {
+                    history.close();
+                }
+                ended = false;
+                let (role, text) = ("user".into(), text.into());
+                history.push(PublicTurn { role, text }, false);
+            }
+            Some(AgyStep::Tool) => {
+                ended = false;
+                history.ran_tool();
+            }
+            Some(AgyStep::Answer) => ended = true,
+            None if crate::completed_turn::agy_news(step).is_some() => ended = false,
+            None if step["status"] == "CANCELED" => ended = true,
+            Some(AgyStep::Ignore) | None => {}
         }
     }
-    false
+    if ended {
+        history.close();
+    }
+    history
 }
 
 /// Antigravity says a dropped stream at the start of its error. Its other causes can come
@@ -1523,6 +1540,11 @@ pub(crate) fn agy_checkpoint(step: &Value) -> bool {
         && step["status"] == "DONE"
         && step["error"].is_null()
         && !crate::completed_turn::agy_has_tool_calls(step)
+}
+
+/// The model's answer that an error cut off. The error has a step of its own behind it.
+fn agy_cut_off(step: &Value) -> bool {
+    step["type"] == "PLANNER_RESPONSE" && step["status"] == "ERROR"
 }
 
 pub(crate) fn agy_refusal(step: &Value) -> bool {

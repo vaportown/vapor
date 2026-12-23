@@ -545,3 +545,52 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
         assert_eq!(lease.map(|lease| lease.account_id), expected);
     }
 }
+
+#[test]
+fn a_picture_that_contradicts_the_client_is_doubted() {
+    use vapor_proto::ScreenDoubt::{Control, Dialog, Ended, Limit};
+    use vapor_vt::samples;
+    const DIALOG: &str = "blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=";
+    const LOST: &str = "\x1b[2J\x1b[H  half a question";
+    let moved = format!("{}\x1b[?K{LOST}", samples::CLAUDE_IDLE);
+    let first = format!("\x1b[?K{LOST}");
+    for (says, frame, limit, doubt) in [
+        (DIALOG, LOST, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_IDLE, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_WORKING, None, Some(Dialog)),
+        (DIALOG, samples::CLAUDE_LIMIT_MENU, None, None),
+        (DIALOG, samples::CLAUDE_ACCOUNT_COPY_CONFIRM, None, None),
+        (DIALOG, samples::CLAUDE_FOLDER_QUESTION, None, None),
+        (
+            "idle:app=claude-code",
+            samples::CLAUDE_WORKING,
+            None,
+            Some(Ended),
+        ),
+        ("idle:app=claude-code", samples::CLAUDE_IDLE, Some(7), None),
+        ("idle:app=claude-code", LOST, Some(7), Some(Limit)),
+        // The person's own words in the editor are no contradiction.
+        ("idle:app=claude-code", LOST, None, None),
+        ("idle:app=claude-code", moved.as_str(), None, Some(Control)),
+        // A new client can begin with such a control.
+        ("idle:app=claude-code", first.as_str(), None, Some(Control)),
+        ("working:app=claude-code", moved.as_str(), Some(7), None),
+        (
+            "working:app=claude-code",
+            samples::CLAUDE_WORKING,
+            None,
+            None,
+        ),
+    ] {
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.absorb(format!("\x1b]7501;state={says}\x07").as_bytes(), false);
+        for piece in frame.split_inclusive(samples::CLAUDE_IDLE) {
+            pty.absorb(piece.as_bytes(), false);
+            let view = ScreenView::read(&pty);
+            let found = pty.doubt(&view, |_| limit, Instant::now());
+            if frame.ends_with(piece) {
+                assert_eq!(found.map(|(why, _)| why), doubt, "{says} {frame:?}");
+            }
+        }
+    }
+}

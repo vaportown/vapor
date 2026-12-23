@@ -5,18 +5,24 @@
 
 use super::{
     CONTINUE_PROMPT, CompletedTurn, FailureKind, FailureReader, HandoffBundle, PendingHandoff,
-    QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
+    ProviderKind, QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
 };
+use vapor_providers::antigravity::without_log_paths;
 
 /// What is typed into a client that has opened the same conversation. It finds the request
 /// there. It only has to hear that the turn was cut off, and which background work ended with
 /// the previous client. A session that had finished gets nothing.
-pub(super) fn go_on(bundle: &HandoffBundle) -> Option<String> {
-    let finished = stage::is_recap_prompt(&bundle.continuation_prompt);
+pub(super) fn go_on(bundle: &HandoffBundle, action: stage::HandoffAction) -> Option<String> {
+    // What Vapor could not read, the client that opened it could.
+    let unread = stage::left_unread(bundle);
+    let finished = if unread {
+        action == stage::HandoffAction::Recap
+    } else {
+        stage::is_recap_prompt(&bundle.continuation_prompt)
+    };
     let start = if finished { "Vapor:" } else { CONTINUE_PROMPT };
-    // Vapor could not read the conversation. The client that opened it could.
     let note = (bundle.background_note.as_deref())
-        .filter(|note| !note.starts_with(stage::UNREAD))
+        .filter(|_| !unread)
         .unwrap_or_default();
     let first = note.split_inclusive(". ").next().unwrap_or_default();
     [note, first]
@@ -29,24 +35,21 @@ pub(super) fn go_on(bundle: &HandoffBundle) -> Option<String> {
 
 /// The messages that waited in the previous client, to be typed one after the other. The
 /// person's stay in their words. Typed text counts as the person's, so the words of a job or
-/// another agent say that they are not. A handoff file holds those already.
+/// another agent say that they are not. The next client can have read those `in_the_handoff`.
 pub(super) fn waiting(
     messages: &[claude::Waiting],
-    same_conversation: bool,
+    in_the_handoff: &[claude::Waiting],
 ) -> impl Iterator<Item = QueuedPrompt> {
     messages
         .iter()
         .enumerate()
-        .filter(move |(_, message)| message.typed || same_conversation)
+        .filter(|(_, message)| message.typed || !in_the_handoff.contains(message))
         .map(|(n, message)| QueuedPrompt {
             id: format!("waiting-{n}"),
             text: if message.typed {
                 message.text.clone()
             } else {
-                format!(
-                    "Vapor: this waited in the previous client. The person did not write it. {}",
-                    message.text
-                )
+                format!("{} {}", claude::WAITED, message.text)
             },
             has_images: false,
             queued_at_secs: now_secs(),
@@ -71,16 +74,10 @@ pub(super) fn keep_launch_request(
     if asked.any(|(i, turn)| Some(i) > answered || turn.text.trim() == request.trim()) {
         return Ok(false);
     }
-    // Keep Antigravity's private log paths out of its public handoff.
-    bundle.active_prompt = Some(
-        if bundle.source_provider == vapor_proto::ProviderKind::Antigravity
-            && vapor_providers::antigravity::contains_private_transcript_path(request)
-        {
-            vapor_providers::antigravity::sanitize_public_screen_tail(request)
-        } else {
-            request.to_owned()
-        },
-    );
+    bundle.active_prompt = Some(match bundle.source_provider {
+        ProviderKind::Antigravity => without_log_paths(request),
+        ProviderKind::Claude | ProviderKind::Codex => request.to_owned(),
+    });
     let note = bundle.background_note.get_or_insert_default();
     if !note.is_empty() {
         note.push(' ');

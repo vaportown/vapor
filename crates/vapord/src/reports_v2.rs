@@ -43,7 +43,7 @@ pub(crate) const MAX_SESSION_ID: usize = 128;
 const MAX_NATIVE_ID: usize = 128;
 
 /// The event types a wrapper reports, in the order a session produces them.
-pub(crate) const REPORTED: [&str; 11] = [
+pub(crate) const REPORTED: [&str; 12] = [
     "session.started",
     "session.activity.changed",
     "session.titled",
@@ -54,6 +54,7 @@ pub(crate) const REPORTED: [&str; 11] = [
     "session.switch.committed",
     "session.switch.failed",
     "session.switch.cancelled",
+    "session.screen.redrawn",
     "session.ended",
 ];
 
@@ -185,6 +186,7 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             | PoolEvent::HandoffCommitted(_)
             | PoolEvent::NativeSessionCopied(_)
             | PoolEvent::SwitchMissed(_)
+            | PoolEvent::ScreenRedrawn(_)
     );
     // Native session ids go into the log as they are: hold them to what an id can be.
     if let PoolEvent::NativeSessionCopied(copy) = &event

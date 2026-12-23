@@ -15,10 +15,12 @@ use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
 use crate::prompt::Prompt;
+use crate::queue::Queue;
 use crate::saved::{Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
+use crate::voice::Voice;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -74,6 +76,8 @@ pub struct Options {
     pub feed: Option<FeedLimit>,
     /// Read the last 30 days only when someone opens usage details.
     pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
+    /// Somebody may speak where they can type. The microphone opens only at their key.
+    pub voice: bool,
 }
 
 impl Default for Options {
@@ -90,6 +94,7 @@ impl Default for Options {
             folder: None,
             feed: None,
             usage_history: None,
+            voice: false,
         }
     }
 }
@@ -120,6 +125,7 @@ impl Options {
             folder: None,
             feed: None,
             usage_history: None,
+            voice: true,
         }
     }
 }
@@ -428,7 +434,19 @@ fn drive_loop<'a>(
         None => Prompt::default(),
     };
     prompt.reader = Some(FolderReader::new(into.clone()));
+    // Each field has a voice of its own, because a voice gives every word only once.
+    let voice = || {
+        let into = into.clone();
+        Voice::new(move || drop(into.send(Event::Learned)))
+    };
+    if options.voice {
+        prompt = prompt.with_voice(voice(), options.motion);
+    }
     let mut parts = screen::with_prompt(prompt);
+    if options.voice {
+        let queue = Queue::default().with_voice(voice(), options.motion);
+        parts[Which::Queue as usize] = Box::new(queue);
+    }
     if let Some(read) = options.usage_history {
         parts[Which::Usage as usize] =
             Box::new(crate::usage::Usage::with_history(read, into.clone()));
@@ -439,6 +457,7 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    screen.show_pictures(painter.theme.draws());
     if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
         screen.draft_lost();
     }
@@ -477,7 +496,7 @@ fn drive_loop<'a>(
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
     let mut ended = 'ended: loop {
-        let changes = clock.ms() + screen.changes_in() * 1_000;
+        let changes = clock.begins(screen.changes_at());
         let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
         let Ok(mut event) = clock.wait(&events, wake) else {
@@ -543,6 +562,7 @@ fn drive_loop<'a>(
                 edits.note(before, &screen, read_at);
             }
             painter.theme = own.theme(options);
+            screen.show_pictures(painter.theme.draws());
             event = if ms < drawn_by {
                 events.try_recv().ok()
             } else {
@@ -726,6 +746,8 @@ trait Clock {
     fn arrived(&self, at: Instant) -> u64;
     /// The time on the wall, and what to add to it for the hour here.
     fn wall(&self) -> (Secs, i32);
+    /// When this second of the time on the wall begins, on the same clock as [`Clock::ms`].
+    fn begins(&self, second: Secs) -> u64;
     /// Sleeps until an event comes, or until this time.
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()>;
 }
@@ -746,6 +768,14 @@ impl Clock for Real {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         (now, terminal::utc_offset(now).unwrap_or(0))
+    }
+
+    fn begins(&self, second: Secs) -> u64 {
+        let begins = UNIX_EPOCH + Duration::from_secs(second);
+        let wait = begins.duration_since(SystemTime::now()).unwrap_or_default();
+        // A wait of whole milliseconds ends in the second before.
+        let wait = u64::try_from(wait.as_millis() + 1).unwrap_or(u64::MAX);
+        self.ms().saturating_add(wait)
     }
 
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
@@ -1296,6 +1326,10 @@ mod tests {
 
         fn wall(&self) -> (Secs, i32) {
             (sample::NOW + self.ms.get() / 1_000, 0)
+        }
+
+        fn begins(&self, second: Secs) -> u64 {
+            (second - sample::NOW) * 1_000
         }
 
         fn wait(&self, _: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
@@ -2293,6 +2327,26 @@ mod tests {
 
     // [screen.fast]
     #[test]
+    fn rows_change_with_the_second_and_not_up_to_a_second_later() {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let shown = |end| {
+            let home = HomeEvent::All(Box::new(home.clone()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::bytes("\x1b[B")),
+                (10_600, Event::bytes("\r")),
+            ];
+            play(events, end).shown
+        };
+        // The words stand for one second and what was left of the one before.
+        let (before, after) = (shown(11_990), shown(12_010));
+        assert!(before.contains("All clear"), "{before}");
+        assert!(!after.contains("All clear"), "{after}");
+    }
+
+    // [screen.fast]
+    #[test]
     fn a_pointer_that_moves_over_one_column_writes_nothing() {
         let moves = (0..100).map(|n| {
             let bytes = format!("\x1b[<35;{};{}M", n % 70 + 1, n % 20 + 1);
@@ -2301,6 +2355,39 @@ mod tests {
         let (rests, moved) = (play(Vec::new(), 50_000), play(moves.collect(), 50_000));
         assert_eq!(moved.written, rests.written);
         assert_eq!((rests.wakes, moved.wakes), (0, 100));
+    }
+
+    // [screen.fast]
+    #[test]
+    fn what_stays_open_in_the_prompt_writes_nothing() {
+        let day = |pressed: &[&str], end| {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+            for (at, keys) in (1_000..).step_by(1_000).zip(pressed) {
+                events.push((at, Event::bytes(*keys)));
+                if *keys == "\r" {
+                    let reply = HomeReply::Started { id: "s1".into() };
+                    let reply = FromDaemon::Reply(1, reply);
+                    events.push((at + 500, Event::Daemon(0, reply)));
+                }
+            }
+            play(events, end)
+        };
+        let days: [(&str, &[&str]); 5] = [
+            ("Fable", &["\t"]),
+            ("SONNET", &["see @s"]),
+            ("effort", &["/"]),
+            ("Started", &["Fix it", "\r"]),
+            ("Fix it", &["Fix it", "\r", "\x1b[A"]),
+        ];
+        for (shows, pressed) in days {
+            // Nothing else on the screen changes before the minute is over.
+            let (soon, later) = (day(pressed, 15_000), day(pressed, 59_000));
+            let shown = soon.shown.to_uppercase();
+            assert!(shown.contains(&shows.to_uppercase()), "{}", soon.shown);
+            assert_eq!(later.written, soon.written, "{shows}");
+            assert_eq!(later.wakes, soon.wakes, "{shows}");
+        }
     }
 
     #[test]

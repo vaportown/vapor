@@ -4,7 +4,7 @@
 //! Codex can drop a configuration field in an automatic update. Check the installed
 //! program without opening a session or reading the person's profile.
 
-use crate::codex::{NO_MODEL_NUDGE, NO_UPDATE_QUESTION};
+use crate::codex::{DECLINED_MODELS, NO_MODEL_NUDGE, NO_UPDATE_QUESTION, STAYS_IN_ITS_FOLDER};
 use crate::{claude_usage::PrivateTempDir, mission_routing::executable, stage::stage_atomic_with};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -28,7 +28,11 @@ fn is_primer(value: &str) -> bool {
 
 /// Without these Codex starts all the same. It only asks the person something first.
 fn is_notice(value: &str) -> bool {
-    value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1] || crate::sharing::is_trust(value)
+    [NO_UPDATE_QUESTION, NO_MODEL_NUDGE, STAYS_IN_ITS_FOLDER]
+        .iter()
+        .any(|own| own[1] == value)
+        || value.starts_with(DECLINED_MODELS)
+        || crate::sharing::is_trust(value)
 }
 
 /// The adapter and primer prepend their options. Among the remaining words,
@@ -46,6 +50,8 @@ pub fn session(
     let prefix = spec.argv.len() - extra.len();
     adapt(program, &mut spec.argv, |index, value| {
         index + 1 < prefix
+            || value == STAYS_IN_ITS_FOLDER[1]
+            || value.starts_with(DECLINED_MODELS)
             || review.windows(2).any(|pair| pair == ["-c", value])
             || value
                 .strip_prefix("model_reasoning_effort=")
@@ -333,7 +339,13 @@ exit 0
 
     fn starts(bin: &Path) -> (Vec<String>, Option<&'static str>) {
         let primer = crate::primer::codex_setting();
-        let options = [["-c", &primer], NO_UPDATE_QUESTION, NO_MODEL_NUDGE];
+        let declined = format!(r#"{DECLINED_MODELS}{{"gpt-5.6-sol"="gpt-6.2-sol"}}"#);
+        let options = [
+            ["-c", &primer],
+            NO_UPDATE_QUESTION,
+            ["-c", &declined],
+            NO_MODEL_NUDGE,
+        ];
         let mut spec = SpawnSpec {
             program: bin.to_string_lossy().into_owned(),
             argv: options.concat().into_iter().map(String::from).collect(),
@@ -364,10 +376,7 @@ exit 0
         let bin = codex_without(dir.path(), "notice");
         let (argv, notice) = starts(&bin);
         assert_eq!(notice, None);
-        assert!(
-            !argv.iter().any(|word| word == NO_MODEL_NUDGE[1]),
-            "{argv:?}"
-        );
+        assert!(!argv.join(" ").contains("notice."), "{argv:?}");
         assert!(argv.iter().any(|word| word == NO_UPDATE_QUESTION[1]));
     }
 
@@ -402,7 +411,8 @@ exit 0
         let bin = codex_without(dir.path(), "developer_instructions");
         let (argv, notice) = starts(&bin);
         assert_eq!(notice, Some(NO_PRIMER));
-        assert_eq!(argv, [NO_UPDATE_QUESTION, NO_MODEL_NUDGE].concat());
+        assert_eq!(argv[..2], NO_UPDATE_QUESTION);
+        assert!(argv.ends_with(&NO_MODEL_NUDGE.map(String::from)));
     }
 
     #[test]

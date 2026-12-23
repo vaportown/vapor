@@ -8,6 +8,10 @@ use serde_json::Value;
 
 use super::{HELD_ROW, extract_text_content, has_result, main_record};
 
+/// Vapor types a message that waited into the next client. Typed text counts as the person's,
+/// so these words stand before a message that they did not write.
+pub const WAITED: &str = "Vapor: this waited in the previous client. The person did not write it.";
+
 /// A message that the agent has not worked on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiting {
@@ -79,8 +83,9 @@ impl Inbox {
                     .and_then(|rest| rest.split_once("name>/"))
                     .and_then(|(_, rest)| rest.split_once('<'))
                     .map(|(name, _)| format!("/{name} "));
+                let typed = text.strip_prefix(WAITED).unwrap_or(&text);
                 self.take_out(|waiting| {
-                    waiting == text
+                    same_words(waiting, typed)
                         || body.is_some_and(|body| waiting.contains(body))
                         || (command.as_ref()).is_some_and(|name| waiting.starts_with(name))
                 });
@@ -113,6 +118,22 @@ impl Inbox {
         self.0
     }
 
+    /// What waits in the end, where `before` waited until more `rows` came in. The next client
+    /// opened a copy of the conversation. A message that its agent was given in a row that is
+    /// in the copy too is known there.
+    pub fn after(before: &[Waiting], rows: &str, copy: &str) -> Vec<Waiting> {
+        let mut inbox = Self(before.to_vec());
+        for line in rows.lines() {
+            if let Ok(row) = serde_json::from_str(line) {
+                inbox.observe(&row);
+            }
+            if copy.lines().any(|copied| copied == line) {
+                inbox.0.retain(|message| !message.given);
+            }
+        }
+        inbox.0
+    }
+
     /// The messages that wait after `rows`, from the note that the follower ends them with.
     pub fn held(rows: &str) -> Vec<Waiting> {
         let mut inbox = Self::default();
@@ -122,6 +143,11 @@ impl Inbox {
         }
         inbox.0
     }
+}
+
+/// Vapor types a message of several lines as one line.
+fn same_words(one: &str, other: &str) -> bool {
+    one.split_whitespace().eq(other.split_whitespace())
 }
 
 /// A command alone, such as `/usage`, asks the agent for nothing. Typed again, it would open a
@@ -217,6 +243,67 @@ mod tests {
         rows.push(queue("dequeue", ""));
         rows.push(user("Something else."));
         assert_eq!(waiting(&rows), [">Add a note."]);
+    }
+
+    /// The next client has a message once, whether it waited before the move, came with the
+    /// copy of the conversation, or came after it.
+    #[test]
+    fn a_message_that_came_during_a_move_is_missing_only_where_the_copy_lacks_it() {
+        let given = |text: &str| {
+            json!({"type": "user", "origin": {"kind": "peer"},
+                "message": {"role": "user", "content": text}})
+        };
+        let [first, second] = ["<agent-message>One.", "<agent-message>Two."];
+        let waits = |text: &str| Waiting {
+            text: text.into(),
+            typed: false,
+            given: false,
+        };
+        let refused = json!({"type": "assistant", "isApiErrorMessage": true});
+        let text =
+            |rows: &[Value]| -> String { rows.iter().map(|row| format!("{row}\n")).collect() };
+        let rows = [
+            queue("enqueue", second),
+            given(first),
+            given(second),
+            refused,
+        ];
+        // The next client adds rows of its own to its copy.
+        let own = json!({"type": "mode", "mode": "normal"});
+        let left = |copied: usize| -> Vec<String> {
+            let copy = text(&rows[..copied]) + &text(std::slice::from_ref(&own));
+            (Inbox::after(&[waits(first)], &text(&rows), &copy).into_iter())
+                .map(|message| message.text)
+                .collect()
+        };
+        assert_eq!(left(0), [first, second]);
+        assert_eq!(left(1), [first, second]);
+        assert_eq!(left(2), [second]);
+        assert_eq!(left(3), [""; 0]);
+        // In the queue it never reaches the next client by itself, however old it is.
+        let queued = text(&rows[..1]);
+        for copy in ["", &queued] {
+            let left = Inbox::after(&[waits(first)], &queued, copy);
+            assert_eq!(left, [waits(first), waits(second)]);
+        }
+    }
+
+    #[test]
+    fn a_message_that_vapor_typed_into_the_next_client_waits_no_more() {
+        let agent = "<agent-message>\nRename the crate.\n</agent-message>";
+        let mut rows = vec![
+            queue(
+                "enqueue",
+                "Two things:\n\n\t- add a note\n\t- run the tests",
+            ),
+            queue("enqueue", agent),
+        ];
+        assert_eq!(waiting(&rows).len(), 2);
+        rows.push(user("Two things: - add a note - run the tests"));
+        assert_eq!(waiting(&rows), [agent]);
+        let line = agent.replace('\n', " ");
+        rows.push(user(&format!("{WAITED} {line}")));
+        assert_eq!(waiting(&rows), [""; 0]);
     }
 
     #[test]

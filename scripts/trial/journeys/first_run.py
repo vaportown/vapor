@@ -6,7 +6,7 @@ from home import comes, until
 from journeys import journey
 
 
-@journey("usage.first-run", "settings.first-run", limit=150)
+@journey("settings.first-run", limit=150)
 def nothing_installed(home):
     """No client is there. Vapor notices when one comes, somebody signs in to it, turns the summaries off, and the first session starts."""
     home.begin(new=True)
@@ -39,7 +39,7 @@ def nothing_installed(home):
     home.check("summary" not in [r["is"] for r in home.calls()], "it writes summaries although the person said no")
 
 
-@journey("usage.first-run", "settings.first-run", "prompt.start", "sessions.open", limit=120)
+@journey("settings.first-run", "prompt.start", "sessions.open", limit=120)
 def three_clients(home):
     for client in ("claude", "codex", "agy"):
         home.login(client)
@@ -67,7 +67,7 @@ def three_clients(home):
     home.front("Fix the flaky upload test", "Done.")
 
 
-@journey("usage.first-run", "prompt.start", limit=150)
+@journey("settings.first-run", "prompt.start", limit=150)
 def one_client(home):
     """Only Codex is signed in, and Claude Code waits for a sign-in. The prompt keeps what the person wrote before any login was there."""
     home.login("codex")
