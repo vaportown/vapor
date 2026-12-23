@@ -203,7 +203,7 @@ pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Li
             // Even the last one is too long. An agent says first what matters most.
             let more = part.len() - (free - 1);
             part.truncate(free - 1);
-            part.push(words(Tone::Dim, format!("{more} more lines")));
+            part.push(words(Tone::Dim, missing(more)));
         }
         free -= part.len();
         parts.push(part);
@@ -552,7 +552,7 @@ fn told(moment: &Moment, width: usize) -> Vec<Line> {
     }
     rows[0].right = changed(moment);
     if more > 0 {
-        rows.push(step("", Tone::Dim, format!("{more} more lines")));
+        rows.push(step("", Tone::Dim, missing(more)));
     }
     let edit = moment.kind == MomentKind::Edited;
     let lines = moment.lines.iter();
@@ -576,7 +576,22 @@ fn told(moment: &Moment, width: usize) -> Vec<Line> {
         let text = text.get(deep..).unwrap_or_default();
         rows.push(step("", tone, format!("{sign}{text}")));
     }
+    // The daemon sends the first lines of a long edit, and the counts of all of them.
+    let all = moment.added.unwrap_or(0) as usize + moment.removed.unwrap_or(0) as usize;
+    let came = lines.iter().filter(|(kind, _)| *kind != LineKind::Plain);
+    let more = all.saturating_sub(came.count());
+    if edit && more > 0 {
+        rows.push(step("", Tone::Dim, missing(more)));
+    }
     rows
+}
+
+/// What stands under the first rows of something long.
+fn missing(rows: usize) -> String {
+    match rows {
+        1 => "1 more line".into(),
+        _ => format!("{rows} more lines"),
+    }
 }
 
 /// Somebody wrote it. Everything else is a step.

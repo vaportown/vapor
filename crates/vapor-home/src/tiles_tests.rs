@@ -437,6 +437,26 @@ fn a_pasted_text_takes_a_few_rows() {
 }
 
 #[test]
+fn a_long_edit_says_how_many_of_its_lines_are_missing() {
+    let line = |n| MomentLine {
+        kind: LineKind::Added,
+        text: format!("line {n}"),
+    };
+    let last = |added| {
+        let edit = Moment {
+            lines: (1..=24).map(line).collect(),
+            added: Some(added),
+            removed: Some(0),
+            ..moment(MomentKind::Edited, "notes.md")
+        };
+        text(&told(&edit, 60)).pop().unwrap()
+    };
+    assert_eq!(last(24), "        + line 24");
+    assert_eq!(last(25), "        1 more line");
+    assert_eq!(last(200), "        176 more lines");
+}
+
+#[test]
 fn the_signs_of_markdown_go_and_everything_else_stays() {
     for (text, shown) in [
         ("**Result:** it works.", "Result: it works."),
