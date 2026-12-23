@@ -1508,10 +1508,14 @@ impl VaporClient {
             Duration::from_secs(65),
         )
         .await?;
-        if response.status != 200 {
-            return Err(format!("Search returned HTTP {}", response.status));
+        match response.status {
+            200 => serde_json::from_slice(&response.body).map_err(|e| e.to_string()),
+            // Version 0.7.85 and earlier searched at another address.
+            404 => {
+                Err("The daemon runs another version of Vapor. Run `vapor daemon restart`.".into())
+            }
+            status => Err(format!("Search returned HTTP {status}")),
         }
-        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
     /// Reads a `/v2` resource from a daemon on this host and returns its status and
@@ -4204,6 +4208,26 @@ exit 1
         assert!(removed.removed);
         assert_eq!(removed.revoked_leases, 1);
 
+        join_bounded(server).await;
+    }
+
+    #[tokio::test]
+    async fn a_search_on_a_daemon_without_the_route_says_what_to_run() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let client = VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None);
+        let server = tokio::spawn(async move {
+            let mut sock = accept_tcp_bounded(&listener).await;
+            let _ = sock.read(&mut [0; 4096]).await.unwrap();
+            let missing =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(missing.as_bytes()).await.unwrap();
+        });
+        let error = client.unwrap().search("login", None).await.unwrap_err();
+        assert!(error.contains("Run `vapor daemon restart`."), "{error}");
         join_bounded(server).await;
     }
 
