@@ -718,4 +718,4 @@ pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
 
 #[cfg(test)]
 #[path = "sessions_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;
