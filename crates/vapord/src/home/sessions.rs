@@ -1069,11 +1069,10 @@ pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryR
         };
         let stored = if backups {
             let previous = db.auto_summary_status(host, now).ok()?;
-            // Keep a narrower source, a custom model or limit, and any
-            // destinations the person explicitly selected before.
+            // The new notice covers all three clients, including for people
+            // who kept the old Claude Code default. Keep custom choices.
             if previous.enabled
-                && (previous.source != source
-                    || previous.choice != Choice::default()
+                && (previous.choice != Choice::default()
                     || previous.daily_microfuel != daily * 1_000_000
                     || previous.per_turn_microfuel != turn * 1_000_000
                     || !previous.fallbacks.is_empty())
