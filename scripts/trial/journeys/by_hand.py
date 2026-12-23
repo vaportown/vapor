@@ -1,8 +1,8 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""Sessions that somebody starts by hand, with `vapor claude` typed in a pane of their own."""
-import time
+"""Sessions that somebody starts by hand, with `vapor claude` typed in a pane or in another terminal."""
+import subprocess, sys, time
 
 from home import MAC, Miss, comes, until
 from journeys import journey
@@ -21,6 +21,12 @@ def shell(home):
 def ready(app):
     """Waits for the prompt of the shell in front, because some shells throw away what comes earlier."""
     until(lambda: app.text().rstrip().endswith(("$", "%", "#")), lambda: f"no prompt of a shell in front, but {app.text()[-200:]!r}")
+
+
+def window(home, cols, rows):
+    """A new window of Rex's app."""
+    door = home.root / ("Library/Application Support/rex" if MAC else "run/rex") / "server.sock"
+    return App(str(door), cols, rows)
 
 
 def tab(home, group, app=None):
@@ -56,12 +62,6 @@ def listed(me, *words):
     """Where these words stand in the list, from the top. Those that aren't there are None."""
     rows = [row[LIST:] for row in me.rows()]
     return [next((n for n, row in enumerate(rows) if word in row), None) for word in words]
-
-
-def closed(me, count, words):
-    """Whether so many are closed, with this one among them. While others are open, they stand under a heading."""
-    head, row = listed(me, f"Closed  {count}", words)
-    return f"{count} closed" in me.text() or None not in (head, row) and head < row
 
 
 class Wrong(list):
@@ -128,13 +128,13 @@ def own_panes(home):
         types(home, "/exit")
         wrong.tries(f"{client} gives the shell back", ready, home.app)
         home.picture(f"{client}-shell", home.app.text())
-        wrong.tries(f"{client} is closed", until, lambda: closed(me, n, words), lambda: f"it isn't one of {n} under Closed")
+        wrong.tries(f"{client} is closed", me.sees, f"{n} closed in the last 7 days")
         me.picture(f"{client}-closed")
     tree(home)
     for n, (client, (_, words)) in zip((3, 2, 1), sessions.items()):
         if listed(me, words) == [None]:
             wrong.tries(f"{client} comes back", me.tap, f"{n} closed")
-            wrong.tries(f"{client} comes back", me.sees, "Find in titles", words)
+            wrong.tries(f"{client} comes back", me.sees, words)
         me.picture(f"{client}-under-closed")
         wrong.tries(f"{client} comes back", me.tap, words)
         ran = first[client]
@@ -142,8 +142,6 @@ def own_panes(home):
                     lambda: f"no new client has the conversation {ran['id']}, but {[(c['client'], c['id']) for c in home.clients()]}")
         wrong.tries(f"{client} comes back", home.front, f"All of it is done, {client}.")
         me.picture(f"{client}-again")
-        if "Find in titles" in me.text():
-            me.key("esc")
     tree(home)
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
@@ -194,8 +192,7 @@ def moved_panes(home):
 def second_window(home):
     """A second window of Rex shows another group, and somebody starts a session in it."""
     me, wrong = begin(home, "claude")
-    door = home.root / ("Library/Application Support/rex" if MAC else "run/rex") / "server.sock"
-    other = App(str(door), 80, 40)
+    other = window(home, 80, 40)
     place = tab(home, "Garden", other)
     types(home, "vapor claude", other)
     until(home.clients, lambda: f"it doesn't start: {other.text()[-300:]!r}")
@@ -204,6 +201,74 @@ def second_window(home):
     me.picture("list")
     opens(home, me, wrong, "Water the beds", place, "Done.")
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
+
+
+@journey("sessions.count", "sessions.open", limit=200)
+def another_terminal(home):
+    """In a terminal that isn't Rex's, the same commands open in Rex. With `--here` they stay there."""
+    home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]], "Weigh the parcels": [["work", 1], ["say", "They are light."]]})
+    me, wrong = begin(home, "claude")
+    app = home.app
+    place = tab(home, "Books")
+    # An editor that was started from a pane hands Rex's variables to its own terminal, under another name.
+    elsewhere = "TERM_PROGRAM=vscode vapor"
+
+    types(home, f"""{elsewhere} claude --append-system-prompt "it's \\$HOME; all" 'Sort the shelves'""")
+    first = until(lambda: next(iter(home.clients()), None), lambda: f"it doesn't start: {app.text()[-300:]!r}")
+    home.say("runs", first["args"])
+    # Vapor puts its own words for the agent below the person's.
+    if not any(word.startswith("it's $HOME; all\n") for word in first["args"]):
+        wrong.append(f"the client gets other words: {first['args']}")
+    wrong.tries("Rex shows it", home.front, "They are sorted.")
+    if app.front_tab() == place:
+        wrong.append("it runs in the terminal in which it was typed")
+    wrong.tries("in the list", until, lambda: None not in listed(me, "Sessions", "Sort the shelves", "1 done"),
+                lambda: f"{listed(me, 'Sessions', 'Sort the shelves', '1 done')}")
+    me.picture("list")
+    app.show(*place)
+    wrong.tries("one line", until, lambda: "in Rex" in app.text(), lambda: f"the terminal says {app.text()[-300:]!r}")
+    wrong.tries("its shell is back", ready, app)
+    home.picture("one-line", app.text())
+
+    types(home, elsewhere)
+    wrong.tries("Rex shows the screen", home.front, "Describe the work")
+    app.show(*place)
+    wrong.tries("its shell is back again", ready, app)
+
+    types(home, f"{elsewhere} claude --here 'Weigh the parcels'")
+    wrong.tries("it stays here", home.front, "They are light.")
+    if app.front_tab() != place:
+        wrong.append(f"with --here, {app.front_tab()} is in front and not {place}")
+    here = [c["args"] for c in home.clients() if "Weigh the parcels" in " ".join(c["args"])]
+    if len(here) != 1 or "--here" in here[0]:
+        wrong.append(f"the client gets {here}")
+    wrong.tries("outside Rex", until, lambda: "outside rex" in me.text().lower(), "the list doesn't name it")
+    me.picture("here")
+    tree(home)
+    home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
+
+
+@journey("sessions.open", limit=200)
+def rex_is_closed(home):
+    """Somebody types a command in a terminal of its own while Rex is closed. Rex's app shows the session as soon as it opens."""
+    home.plan(**{"Sort the shelves": [["work", 1], ["say", "They are sorted."]]})
+    begin(home, "claude")
+    home.app.rex.close()
+    if not MAC:  # On a Mac, Vapor starts Rex's app, and this machine has none. There, Rex's server goes on without it.
+        home.stop("rex")
+    shown = home.x / "logs/terminal.log"
+    shell = subprocess.Popen([sys.executable, "-c", "import pty; pty.spawn(['/bin/bash', '-i'])"], env=home.env, cwd=home.root / "work",
+                             stdin=subprocess.PIPE, stdout=shown.open("wb"), stderr=subprocess.STDOUT, start_new_session=True)
+    home.running["terminal"] = shell
+    began = time.monotonic()
+    shell.stdin.write(b"vapor claude 'Sort the shelves'\n")
+    shell.stdin.flush()
+    until(lambda: 'in the group "Sessions". Open Rex to see it.' in home.log("terminal"), lambda: f"the terminal says {home.log('terminal')!r}", 40)
+    home.say(f"its line comes after {time.monotonic() - began:.1f} s")
+    home.picture("terminal", shown.read_text(errors="replace"))
+    home.app = window(home, *home.window[:2])
+    until(lambda: home.app.shown, "Rex's app doesn't go to the session")
+    home.front("They are sorted.")
 
 
 @journey("sessions.chapters", limit=200)

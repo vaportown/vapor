@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use vapor_proto::home::{HomeReply, Refusal};
 
 /// Makes sure that the screen is open. The app that shows the block `from` goes there. Without
-/// a block, no app moves.
-pub(crate) async fn show(state: &DaemonState, from: Option<String>) -> Reply {
+/// a block, no app moves, unless the person asks for it in `front`.
+pub(crate) async fn show(state: &DaemonState, from: Option<String>, front: bool) -> Reply {
     ready(state).await?;
     let known = |block: &String| layout(state).is_some_and(|now| now.pane(block).is_some());
     if !from.as_ref().is_none_or(known) {
@@ -30,7 +30,8 @@ pub(crate) async fn show(state: &DaemonState, from: Option<String>) -> Reply {
             None => open(state, None).await?,
         }
     };
-    let elsewhere = bring(state, &block, from.as_deref(), from.is_some(), "Vapor").await?;
+    let follow = front || from.is_some();
+    let elsewhere = bring(state, &block, from.as_deref(), follow, "Vapor").await?;
     let now = layout(state).unwrap_or_default();
     let pane = now.pane(&block).ok_or_else(silent)?;
     Ok(HomeReply::Shown {
@@ -239,17 +240,21 @@ mod tests {
         let rex = fake.serve(groups(), opens);
         until(&state, Rex::Connected).await;
         assert_eq!(noted(&state), "");
-        let from = |block: &str| show(&state, Some(block.to_owned()));
+        let from = |block: &str| show(&state, Some(block.to_owned()), false);
         let (one, two) = tokio::join!(from("b-1"), from("b-2"));
         let stays = "Rex didn't switch groups. Vapor is in the group \"Vapor\".";
         assert_eq!((one, two), (shown(Some(stays)), shown(Some(stays))));
         assert_eq!(noted(&state), "made-Vapor b-new\n");
         // Rex's key goes there by itself.
-        assert_eq!(show(&state, None).await, shown(None));
+        assert_eq!(show(&state, None, false).await, shown(None));
+        // Another terminal has no block, and Rex goes there all the same. No app is open here.
+        let there = "Vapor is in the group \"Vapor\".";
+        assert_eq!(show(&state, None, true).await, shown(Some(there)));
         // Another Rex, or a pane that is gone.
         assert_eq!(from("b-9").await.unwrap_err().0, Refusal::Gone);
         let asked = list(&rex);
-        assert_eq!(runs(&asked), ["group", "open", "focus", "focus", "focus"]);
+        assert_eq!(runs(&asked)[..2], ["group", "open"]);
+        assert_eq!(runs(&asked)[2..], ["focus"; 4]);
         let open = &asked[1];
         assert_eq!(
             (&open["closes"], &open["title"]),
@@ -261,7 +266,7 @@ mod tests {
         );
         let whom = asked[2..].iter().map(|ask| [&ask["show"], &ask["from"]]);
         let whom: Vec<_> = whom.collect();
-        assert_eq!(json!(whom[2]), json!([false, null]));
+        assert_eq!(json!(whom[2..]), json!([[false, null], [true, null]]));
         assert!(whom[..2].iter().all(|ask| *ask[0] == true), "{whom:?}");
     }
 
@@ -283,7 +288,7 @@ mod tests {
             let state = fake.daemon();
             let _first = fake.serve(groups(), opens);
             until(&state, Rex::Connected).await;
-            show(&state, None).await.unwrap();
+            show(&state, None, false).await.unwrap();
             assert!(focus(&state, "b-3", None).await.is_err());
             until(&state, Rex::Connecting).await;
 
@@ -304,7 +309,7 @@ mod tests {
                 Some(reply)
             });
             until(&state, Rex::Connected).await;
-            assert_eq!(show(&state, None).await, shown(None));
+            assert_eq!(show(&state, None, false).await, shown(None));
             let asked = list(&rex);
             assert_eq!(runs(&asked), expected, "{inside}");
             let open = asked.iter().find(|ask| ask["run"] == "open");
@@ -323,13 +328,13 @@ mod tests {
             (ask["run"] == "group").then(|| willing(ask).unwrap())
         });
         until(&state, Rex::Connected).await;
-        assert_eq!(show(&state, None).await, Err(silent()));
+        assert_eq!(show(&state, None, false).await, Err(silent()));
         until(&state, Rex::Connecting).await;
         let rex = fake.serve(with_screen(&["b-late"]), |ask| {
             Some(json!({"done": {"vapor": ask["run"] == "look"}}))
         });
         until(&state, Rex::Connected).await;
-        assert_eq!(show(&state, None).await, shown(None));
+        assert_eq!(show(&state, None, false).await, shown(None));
         assert_eq!(runs(&list(&rex)), ["look", "focus"]);
         assert_eq!(noted(&state), "made-Vapor b-late\n");
     }

@@ -150,6 +150,7 @@ impl DaemonState {
             effort: None,
             ultra: req.route.ultra,
             folder,
+            login: None,
             mission: None,
         };
         let begun = actions::begin(self, new).await;
@@ -448,6 +449,7 @@ mod tests {
             effort: None,
             ultra: false,
             folder: None,
+            login: None,
         };
         choices
     }

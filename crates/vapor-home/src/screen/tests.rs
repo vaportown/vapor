@@ -260,7 +260,7 @@ struct Stage {
 }
 
 /// Where the preview begins in a pane with two columns.
-const BESIDE: usize = 53;
+const BESIDE: usize = 56;
 const PROMPT: usize = 0;
 const QUEUE: usize = 1;
 const SESSIONS: usize = 2;
@@ -476,7 +476,7 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
         rows.filter(|row| !row.is_empty() && !row.starts_with(['━', '─']))
             .collect::<Vec<_>>()
     };
-    let rows = ["▎ text", "Claude  Opus", "count", "missions", "one", "two"];
+    let rows = ["❯ text", "Claude  Opus", "count", "missions", "one", "two"];
     assert_eq!(words(&mut stage), rows);
     stage.needs(2, vec![need("a", "ls")], 1_000);
     assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
@@ -939,13 +939,13 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     }
     let away = away("The daemon isn't installed.", true);
     stage.screen.daemon(away, 5);
-    let words = "▎ text   The daemon isn't installed.";
+    let words = "❯ text   The daemon isn't installed.";
     assert!(stage.text().concat().trim().starts_with(words));
 
     // The daemon never ran, but setup knows this computer and says what to do.
     stage.parts[SETUP].show(&["Add Claude Code"]);
     stage.screen.learned(10);
-    let button = "   text ▎ Add Claude Code";
+    let button = "   text ▸ Add Claude Code";
     assert_eq!(stage.text().concat(), button);
     // It works before the daemon does.
     stage.press(Code::Enter, 1_000);
@@ -1045,7 +1045,7 @@ fn a_long_list_has_the_screen_under_the_prompt() {
             "   text",
             "   Claude  Opus",
             &heading,
-            " ▎ count",
+            " ▸ count",
             "   s1",
             "   s2"
         ]
@@ -1053,7 +1053,7 @@ fn a_long_list_has_the_screen_under_the_prompt() {
     // A phone has no room for the choice line, but words that matter still show.
     stage.screen.resize(40, 12);
     let heading = format!("{:━<40}", "━ ◎ SESSIONS ");
-    assert_eq!(stage.text()[1..5], ["  text", &heading, "▎ count", "  s1"]);
+    assert_eq!(stage.text()[1..5], ["  text", &heading, "▸ count", "  s1"]);
     stage.parts[SESSIONS].answer(Did::And(Then::Say("Rex isn't running.".into())));
     stage.press(Code::Enter, 2_000);
     let told = "  Rex isn't running.";
@@ -1079,7 +1079,7 @@ fn an_open_list_never_hides_the_highlight() {
     let there = Did::And(Then::Focus(Which::Setup));
     stage.parts[PROMPT].answer(there);
     stage.press(Code::Tab, 1_000);
-    assert!(stage.text().contains(&" ▎ Add a login".to_owned()));
+    assert!(stage.text().contains(&" ▸ Add a login".to_owned()));
 }
 
 fn away(words: &str, stuck: bool) -> FromDaemon {
@@ -1220,10 +1220,10 @@ fn the_wheel_moves_the_column_that_it_is_over() {
     };
     stage.point(Which::Sessions, "alpha", 1_000);
     let before = lists(&mut stage);
-    stage.screen.input(Input::Wheel { by: 3, col: 53 }, 1_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 56 }, 1_000);
     assert_eq!(stage.beside(), "alpha more 3");
     assert_eq!(lists(&mut stage), before);
-    stage.screen.input(Input::Wheel { by: 3, col: 52 }, 1_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 55 }, 1_000);
     assert_eq!(stage.beside(), "alpha more 3");
     // Another item starts at its top.
     stage.point(Which::Sessions, "beta", 1_100);
@@ -1494,7 +1494,12 @@ fn page_keys_turn_the_preview_unless_a_part_wants_them() {
 }
 
 /// What the daemon was asked to read, if it was asked.
+/// The sessions whose words the daemon is asked to read by now.
 fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
+    in_view(stage, ms).map(|look| look.sessions)
+}
+
+fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
     stage.screen.settle(ms);
     stage.screen.frame();
     // The loop comes around at once when something is due.
@@ -1504,7 +1509,7 @@ fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
         .effects()
         .into_iter()
         .map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions, .. }) => sessions,
+            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => InView { sessions, rows },
             other => panic!("{other:?}"),
         });
     let first = asked.next();
@@ -1565,6 +1570,32 @@ fn a_row_that_comes_back_into_view_shows_no_old_line() {
     looks(&mut stage, 3_000);
     assert_eq!(looks(&mut stage, 3_100), Some(Vec::new()));
     assert_eq!(stage.screen.home.live("s1"), []);
+}
+
+// [screen.fast]
+#[test]
+fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
+    let mut stage = Stage::sized(80, 24, &["s1", "s2", "s3", "missing"]);
+    stage.screen.home.sessions = crate::sample::busy().sessions;
+    let look = |sessions: &[&str], rows: &[&str]| {
+        let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        Some(InView {
+            sessions: own(sessions),
+            rows: own(rows),
+        })
+    };
+    stage.screen.stale = true;
+    assert_eq!(in_view(&mut stage, 1_000), look(&[], &["s1", "s2", "s3"]));
+    let live = vec![Live::Doing("Editing usage.rs".into())];
+    let id = "s1".to_owned();
+    stage.screen.home.live.push(Now { id, live });
+    // A session that the preview shows is asked for once, and its row keeps what it said.
+    stage.parts[SESSIONS].0.borrow_mut().looks = true;
+    stage.screen.resize(120, 40);
+    stage.point(Which::Sessions, "s1", 2_000);
+    looks(&mut stage, 2_000);
+    assert_eq!(in_view(&mut stage, 2_100), look(&["s1"], &["s2", "s3"]));
+    assert_eq!(stage.screen.home.live("s1").len(), 1);
 }
 
 // [screen.fast]

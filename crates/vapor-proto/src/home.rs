@@ -187,6 +187,9 @@ pub struct Choice {
     /// An absolute path. Absent means the folder used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The login to start on, and no other. Absent means that Vapor chooses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 /// Whether some login can run a model now.
@@ -360,7 +363,7 @@ pub enum SessionState {
 }
 
 impl SessionState {
-    /// The count reads "9 working / 3 done". Anything unfinished counts as working.
+    /// The count reads "9 working · 3 done". Anything unfinished counts as working.
     pub const fn counts_as_working(self) -> bool {
         matches!(
             self,
@@ -781,8 +784,8 @@ pub enum Outlook {
     OnPace {
         resets: Secs,
     },
-    /// This share of what is left expires unused, in percent.
     Spare {
+        /// The percentage of the full weekly allowance that expires unused.
         percent: u8,
         expires: Secs,
         several: bool,
@@ -1056,6 +1059,7 @@ impl Home {
                     effort: Some(Effort::Max),
                     ultra: false,
                     folder: None,
+                    login: None,
                 },
                 models: Vec::new(),
                 efforts: Vec::new(),
@@ -1326,6 +1330,19 @@ pub enum HomeRequest {
         /// is none, and neither is Rex's key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
+        /// The person typed `vapor` in another terminal, so the apps on this computer go to the
+        /// screen. An earlier daemon passes over it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        front: bool,
+    },
+    /// Opens what the person typed in another terminal: the same command, in a tab of its own,
+    /// and the apps on this computer go there. An earlier daemon refuses it.
+    Run {
+        client: Client,
+        /// The words after the client's name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        folder: String,
     },
 }
 
@@ -1365,7 +1382,7 @@ pub enum HomeReply {
         sessions: Vec<Session>,
         chapters: Vec<Chapter>,
     },
-    /// Vapor's screen is open in this Rex group.
+    /// Vapor's screen, or what the person typed, is open in this Rex group.
     Shown {
         group: String,
         /// Why Rex still shows another group, in words for the person.
@@ -1536,12 +1553,13 @@ mod tests {
                 effort: None,
                 ultra: false,
                 folder: Some("/src/api".into()),
+                login: None,
             },
         };
-        assert_eq!(
-            serde_json::to_string(&start).unwrap(),
-            r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#
-        );
+        let line = r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#;
+        assert_eq!(serde_json::to_string(&start).unwrap(), line);
+        // An earlier version saved choices like this one, without a login.
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
         let answer = HomeRequest::Answer {
             need: "n".into(),
             seen: "s".into(),
@@ -1567,6 +1585,31 @@ mod tests {
         };
         let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
         assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        let run = HomeRequest::Run {
+            client: Client::OpenCode,
+            args: vec!["--model".into(), "a/b".into()],
+            folder: "/src/api".into(),
+        };
+        let line =
+            r#"{"do":"run","client":"opencode","args":["--model","a/b"],"folder":"/src/api"}"#;
+        assert_eq!(serde_json::to_string(&run).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), run);
+        // An earlier screen names no app, and an earlier daemon sees nothing new without one.
+        let show = |front| HomeRequest::Show {
+            from: None,
+            folder: None,
+            front,
+        };
+        for (line, front) in [
+            (r#"{"do":"show"}"#, false),
+            (r#"{"do":"show","front":true}"#, true),
+        ] {
+            assert_eq!(serde_json::to_string(&show(front)).unwrap(), line);
+            assert_eq!(
+                serde_json::from_str::<HomeRequest>(line).unwrap(),
+                show(front)
+            );
+        }
         let check = HomeRequest::Mission {
             id: "m".into(),
             act: MissionAct::CheckNow,

@@ -85,9 +85,13 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
     offers
 }
 
-/// Whether some login can start this model at once. If none can, the words say why, and
-/// nothing else starts in its place.
-pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {
+/// Whether some login can start this model at once, or the one login that the person chose. If
+/// none can, the words say why, and nothing else starts in its place.
+pub(crate) fn launch(state: &DaemonState, family: Family, only: Option<&str>) -> Result<(), No> {
+    let shelf = Shelf::read(state);
+    if let Some(only) = only {
+        return shelf.starts_on(only, family);
+    }
     let name = family.name();
     // Setup can change between two background reads. Check it again on an explicit start.
     let room = if family.client() == Client::OpenCode {
@@ -96,7 +100,7 @@ pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {
         }
         Room::NoLogin
     } else {
-        Shelf::read(state)
+        shelf
             .model(family)
             .map_or(Room::NoLogin, |model| model.room)
     };
@@ -166,6 +170,30 @@ impl Shelf {
             };
         }
         room
+    }
+
+    fn starts_on(&self, id: &str, family: Family) -> Result<(), No> {
+        let client = family.client();
+        let named = |login: &&AccountRecord| {
+            login.id.0 == id && model_cache::client(login.provider) == client
+        };
+        let Some(login) = self.logins.iter().find(named) else {
+            return Err(No::new(Refusal::Gone, "That login is gone."));
+        };
+        let (who, model) = (usage::items::name(login, &self.logins), family.name());
+        let (why, say) = match self.room(login, family) {
+            Room::NoLogin => (Refusal::SignedOut, format!("{who} is signed out.")),
+            _ if self.lists.offer(&login.id, family).is_none() => {
+                let say = format!("{who} doesn't offer {model}.");
+                (Refusal::SignedOut, say)
+            }
+            Room::UsedUp { .. } => {
+                let say = format!("{who} has no room for {model}.");
+                (Refusal::UsedUp, say)
+            }
+            Room::Ready => return Ok(()),
+        };
+        Err(No::new(why, say))
     }
 
     /// What a start of the family gets: the newest release that a login with room has, at any
@@ -735,8 +763,8 @@ async fn a_slow_opencode_refresh_leaves_claude_and_the_last_row_available() {
     tokio::join!(slow, async {
         started.await.unwrap();
         assert_eq!(read(&state), both);
-        launch(&state, Family::Opus).unwrap();
-        assert!(launch(&state, Family::Kimi).is_err());
+        launch(&state, Family::Opus, None).unwrap();
+        assert!(launch(&state, Family::Kimi, None).is_err());
         resume.send(()).unwrap();
     });
     assert!(wake.has_changed().unwrap());
@@ -780,18 +808,19 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     for _ in 0..3 {
         rows[0].models.rotate_left(1);
         let family = rows[0].models[0].family;
-        launch(&state, family).unwrap();
+        launch(&state, family, None).unwrap();
         let paid = Choice {
             target: Target::Model(family),
             effort: None,
             ultra: false,
             folder: None,
+            login: None,
         };
         assert!(set_default(&state, paid).await.is_err());
         assert_eq!(std::fs::read(file(&state).unwrap()).unwrap(), before);
         assert_eq!(choices_for(&state, &rows).default, usual);
     }
-    assert!(launch(&state, Family::Opus).is_err());
+    assert!(launch(&state, Family::Opus, None).is_err());
 
     // A paid choice saved by an older daemon can still be picked from the recent list.
     let paid = Choice {
@@ -824,7 +853,7 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     assert_eq!(choices(&again).default, local);
     std::fs::remove_dir(installed).unwrap();
     assert_eq!(choices(&again).default, local);
-    assert!(launch(&again, Family::Local).is_err());
+    assert!(launch(&again, Family::Local, None).is_err());
     forget_levels(&again).unwrap();
     assert_eq!(choices(&again).default.target, opus);
 }

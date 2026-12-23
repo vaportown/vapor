@@ -247,7 +247,7 @@ struct RuntimeNotes {
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
-    /// When each account was last claimed for automatically.
+    /// When Vapor may next claim for each account by itself.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
     event_log: crate::events_v2::EventLogNotes,
@@ -664,6 +664,7 @@ impl DaemonState {
                 .map_err(|_| io::Error::other("task store poisoned"))? =
                 TaskStore::from_database(&db)?;
         }
+        crate::settings::restore_client_limit(&state);
         Ok(state)
     }
 
@@ -691,7 +692,7 @@ impl DaemonState {
 
     /// Overrides the home directory used for local account discovery and probing (useful in tests).
     pub fn with_home_dir(self, home_dir: PathBuf) -> Self {
-        Self {
+        let state = Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
@@ -708,7 +709,9 @@ impl DaemonState {
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
-        }
+        };
+        crate::settings::restore_client_limit(&state);
+        state
     }
 
     /// Overrides the local `HostId` stamped onto discovered projects and dispatched tasks.
@@ -2475,9 +2478,10 @@ impl DaemonState {
             && reason == "Antigravity third-party usage limit reached"
         {
             self.record_third_party_limit(session_id, account_id).await;
-        } else {
-            self.note_refusal(account_id, Some((session_id, provider, reason)), None)
-                .await;
+        } else if self
+            .note_refusal(account_id, Some((session_id, provider, reason)), None)
+            .await
+        {
             self.record_limit_reached(account_id, provider).await;
         }
         Ok(())
@@ -2550,28 +2554,40 @@ impl DaemonState {
         self.note_refusal(account_id, None, None).await;
     }
 
+    /// Whether this report should enter the quota history.
     async fn note_refusal(
         &self,
         account_id: &AccountId,
         report: Option<(&vapor_proto::SessionId, ProviderKind, &str)>,
         manager_model: Option<vapor_proto::home::Family>,
-    ) {
+    ) -> bool {
         use vapor_providers::claude_usage;
-        let now = Self::now_secs();
         let (updated, model_only) = {
             let mut ledger = self.inner.ledger.write().await;
+            let now = Self::now_secs();
             if let Some((session, provider, _)) = report
                 && !Self::holds_login(&ledger, session, account_id, provider, now)
             {
-                return;
+                return false;
             }
             let Some(mut row) = ledger.get_account(account_id).cloned() else {
-                return;
+                return false;
             };
+            if row.provider == ProviderKind::Codex
+                && manager_model.is_none()
+                && self.resets().covers_codex_report(
+                    &ledger,
+                    &row,
+                    report.map(|(session, _, _)| session),
+                    now,
+                )
+            {
+                return false;
+            }
             let named = if let Some(model) = manager_model {
                 // A manager runs a specific model, even when another model is already full.
                 if !vapor_providers::model_cache::note_refusal(&mut row, model, now) {
-                    return;
+                    return true;
                 }
                 true
             } else {
@@ -2587,13 +2603,7 @@ impl DaemonState {
             } else {
                 if report.is_some() && claude_usage::only_model_limit(&row, now) {
                     // The meter already excludes the refused model.
-                    return;
-                }
-                // A model's reset is never the deadline for the whole login.
-                if row.provider == ProviderKind::Claude
-                    && let Some(usage) = &mut row.usage
-                {
-                    usage.groups.clear();
+                    return true;
                 }
                 let until = vapor_core::ranking::limit_seen_until(&row, now);
                 (ledger.note_account_limit(account_id, until, now), false)
@@ -2610,6 +2620,7 @@ impl DaemonState {
                 self.reset_at_limit(account_id);
             }
         }
+        true
     }
 
     /// Keeps usage resets and reached limits in the harness's quota history, and
@@ -2892,19 +2903,13 @@ impl DaemonState {
             .collect()
     }
 
-    fn claim_deadline(claims: &BTreeMap<AccountId, u64>, id: &AccountId) -> u64 {
-        claims.get(id).map_or(0, |at| {
-            at.saturating_add(vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS)
-        })
-    }
-
     /// Home must not wait for a claim or count its credit while the decision is in flight.
     pub(crate) fn auto_claim_after(&self, id: &AccountId) -> u64 {
         self.inner
             .runtime
             .auto_claims
             .try_lock()
-            .map_or(u64::MAX, |claims| Self::claim_deadline(&claims, id))
+            .map_or(u64::MAX, |claims| claims.get(id).copied().unwrap_or(0))
     }
 
     /// Records an automatic attempt unless one is already inside the cooldown.
@@ -2914,11 +2919,18 @@ impl DaemonState {
         if ledger.account_revision(id) != Some(revision) {
             return false;
         }
-        if now < Self::claim_deadline(&claims, id) {
+        if claims.get(id).is_some_and(|after| now < *after) {
             return false;
         }
-        claims.insert(id.clone(), now);
+        let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
+        claims.insert(id.clone(), now.saturating_add(cooldown));
         true
+    }
+
+    /// Sets when the next automatic attempt may start.
+    pub(crate) async fn wait_to_claim(&self, id: &AccountId, after: u64) {
+        let mut claims = self.inner.runtime.auto_claims.lock().await;
+        claims.insert(id.clone(), after);
     }
 
     /// Keeps the local login shown for native Codex profiles ahead of its 15-minute expiry.
@@ -4002,6 +4014,7 @@ impl DaemonState {
                 .expect("enrolled harness");
             let now = Self::now_secs();
             let previous_limit = vapor_core::lease::account_quota_deadline(&updated, now);
+            let codex_reading = account.provider == ProviderKind::Codex && usage.is_some();
             let mut claimed = Vec::new();
             if let Some(usage) = usage {
                 claimed = vapor_core::quota_history::detect_resets(
@@ -4024,8 +4037,14 @@ impl DaemonState {
                 previous_limit,
                 now,
             );
-            let committed = ledger.account_revision(&account.id);
-            (committed.expect("enrolled harness"), recheck, claimed)
+            let committed = ledger
+                .account_revision(&account.id)
+                .expect("enrolled harness");
+            if codex_reading {
+                self.resets()
+                    .codex_restored(&ledger, &account.id, committed, now);
+            }
+            (committed, recheck, claimed)
         };
 
         self.record_quota_marks(&claimed);
