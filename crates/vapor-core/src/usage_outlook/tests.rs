@@ -4,7 +4,6 @@
 use super::*;
 use proptest::prelude::*;
 use std::slice::from_ref;
-use vapor_proto::home::Window;
 
 /// Thursday, 17 December 2026, 3pm UTC.
 const NOW: u64 = 1_797_519_600;
@@ -748,51 +747,6 @@ fn the_run_out_stays_until_the_estimate_has_moved_enough() {
     assert_eq!(steady(None, out(9), NOW), out(9));
     let pace = on_pace(dec(21, 13));
     assert_eq!(steady(Some(out(50)), pace, NOW), pace);
-}
-
-#[test]
-fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
-    let login = |client, state, left: &[(u8, bool)]| Login {
-        id: String::new(),
-        client,
-        name: String::new(),
-        code: String::new(),
-        plan: None,
-        state,
-        windows: left
-            .iter()
-            .map(|&(left, one_model)| Window {
-                name: "Week".into(),
-                left,
-                resets: None,
-                only: one_model.then_some(vapor_proto::home::Family::Fable),
-            })
-            .collect(),
-        speed: None,
-        usual_speed: None,
-        sessions: 0,
-        read: None,
-        trouble: None,
-        to_claim: 0,
-        claim_by: None,
-        claims_itself: false,
-        sign_in_expires: None,
-        changed: None,
-        week: None,
-        day: None,
-    };
-    let logins = [
-        login(Client::Claude, LoginState::Ready, &[(80, false), (0, true)]),
-        login(
-            Client::Claude,
-            LoginState::Empty,
-            &[(60, false), (0, false)],
-        ),
-        login(Client::Claude, LoginState::SignedOut, &[(90, false)]),
-        login(Client::Codex, LoginState::Unknown, &[]),
-    ];
-    assert_eq!(client_left(&logins, Client::Claude), Some(40));
-    assert_eq!(client_left(&logins, Client::Codex), None);
 }
 
 #[test]

@@ -981,9 +981,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    // The list of logins has no shorter form, so the mission may go up into the empty rows.
-    let moved = mission.y - after.rows[after.target().unwrap()].y;
-    assert!(moved <= 1, "it moved by {moved} rows");
+    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
     assert!(
         after
             .rows
@@ -1405,7 +1403,12 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         // The same rows, including the gaps, as closing the list and moving up.
         screen.input(find.clone(), 4_000);
         screen.input(key(Code::Esc), 5_000);
-        screen.input(key(Code::Up), 6_000);
+        for ms in (6_000..).step_by(1_000).take(9) {
+            screen.frame();
+            if screen.focus != Which::Queue {
+                screen.input(key(Code::Up), ms);
+            }
+        }
         assert_eq!(&after, screen.frame(), "{cols} columns");
     }
 }

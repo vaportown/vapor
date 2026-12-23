@@ -207,18 +207,38 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
             Token::new(Tone::Dim, resets).or(15, ""),
         ];
     }
-    let count = logins.len().min(20) as u8;
-    let tokens = (0_u8..).zip(logins).flat_map(|(n, login)| {
-        let gone = |token: Token| match n {
-            0 => token,
-            n => token.or(80 + count.saturating_sub(n), ""),
-        };
+    several(logins.iter(), |login| {
         let form = |form: fn(u64, u64, i32) -> String| {
             resets(login).map_or_else(String::new, |at| form(at, cx.now, cx.utc_offset))
         };
         let (long, short) = (form(clock), form(when));
-        let at = Token::new(Tone::Dim, long).or(10, short).gap(" ");
-        [gone(address(login, Tone::Text)), gone(at)]
+        [
+            address(login, Tone::Text),
+            Token::new(Tone::Dim, long).or(10, short),
+        ]
+    })
+}
+
+/// The logins that a low pane has no rows for, each with what is left or why it stands still.
+pub(super) fn hidden(logins: Vec<&Login>, cx: &Cx) -> Vec<Token> {
+    several(logins.into_iter(), |login| {
+        let code = Token::new(Tone::Text, rows::code(login));
+        [code, rows::brief(login, cx.now)]
+    })
+}
+
+/// Logins beside each other, each with a word after it. The last ones give way first.
+fn several<'a>(
+    logins: impl ExactSizeIterator<Item = &'a Login>,
+    says: impl Fn(&Login) -> [Token; 2],
+) -> Vec<Token> {
+    let count = logins.len().min(20) as u8;
+    let tokens = (0_u8..).zip(logins).flat_map(|(n, login)| {
+        let [who, word] = says(login);
+        [who, word.gap(" ")].map(|token| match n {
+            0 => token,
+            n => token.or(80 + count.saturating_sub(n), ""),
+        })
     });
     tokens.collect()
 }
