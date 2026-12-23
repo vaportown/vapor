@@ -1,30 +1,39 @@
 # Run OpenCode with Ollama or OpenRouter
 
-Check setup from your project folder. This command reads the installation and saved sign-in status without starting a model.
+From your project folder, check the OpenCode installation and saved OpenRouter sign-in offline.
 
 ```sh
 vapor opencode status --json
 ```
 
-OpenCode runs outside the subscription pool. Vapor leaves tool approvals to you and keeps the session on the model you select.
+Run `vapor opencode` in your own terminal. Type `l` for local Ollama or `o` for paid OpenRouter. Press Enter at the source prompt to cancel. OpenCode runs outside the subscription pool. You review tool requests in OpenCode.
+
+After setup, run `vapor` in Rex to open the Vapor screen. Press Tab at the prompt to see the available models in the OpenCode row. Choose **Local** for Ollama or a paid model for OpenRouter. After you send the prompt, open the session's pane to review the model and folder before confirming the start.
 
 ## Use a local model
 
-Run `vapor opencode --local` and select an installed Ollama model. Check the folder before starting. To name the model yourself, pass its ID after `--local`. If the prompt is too long, run `ollama ps` and check the loaded context size.
+Run `vapor opencode --local` to use Ollama without an OpenRouter login. If you have one model installed, Vapor selects it. With several models, enter a number or type part of a name to filter the list. Press Enter on an empty line to cancel.
+
+To skip the list, replace `ID` in `vapor opencode --local ID` with an installed model ID. Check the model and folder before confirming.
 
 An agent can run `vapor opencode setup local` to request a separate terminal. Choose the model and approve the start there. A terminal opening confirms only the handoff.
 
 ## Choose a paid model
 
-OpenRouter bills per request. Prompts and code can reach OpenRouter and the model host. Set a weekly allowance and complete sign-in yourself before choosing a model.
+OpenRouter bills per request. Linked providers can also bill you directly. Prompts and code can reach OpenRouter and the model host.
+
+When you choose OpenRouter in `vapor opencode`, follow the prompts to set a weekly allowance and sign in if needed. Choose `m` to see suggested models and their maximum holds. Enter a model number, or press Enter on an empty line to cancel.
+
+To sign in separately, run `vapor opencode login`. Once connected, you can list model IDs.
 
 ```sh
-vapor opencode login
 vapor opencode models
 vapor opencode models --all
 ```
 
-The first list shows suggested IDs. The second includes eligible IDs, tool limits, and maximum holds. Run `vapor opencode --model ID` with an ID from the list. Review the model and folder before confirming. A hold reserves room for a request. The final charge can exceed the hold.
+The first command lists suggested IDs. The second shows every eligible ID, its tool permissions, the step limit per prompt, and the maximum hold per request.
+
+Use `vapor opencode --model ID` with an ID from either list. Review the model, price, and folder before confirming. A hold reserves room for one request. The final charge can exceed the hold.
 
 ## Disconnect OpenRouter or revoke a key
 
@@ -38,6 +47,6 @@ Run `vapor opencode budget 5` to set a weekly allowance of five US dollars on th
 
 1. While connected, run `vapor opencode usage` to look for a receipt after an interruption.
 2. Check [OpenRouter activity](https://openrouter.ai/activity) if the charge remains pending or exceeds the estimate.
-3. Run `vapor opencode resolve` only after reviewing the request. Confirming a missing receipt counts the full reservation toward the week the request began. It makes no payment. If a charge exceeded the estimate, you can confirm that you want to resume.
+3. Run `vapor opencode resolve` only after reviewing the request. If the receipt is missing, you can count the full hold toward the week the request began. This makes no payment. If a charge exceeded the estimate, you can confirm that you want to resume.
 
 Resolve pending requests before buying credits. If your OpenRouter balance runs low, `vapor opencode credits` opens a private checkout. Check who is signed in to OpenRouter before paying. Adding funds leaves a pending request unresolved and keeps your weekly allowance unchanged.

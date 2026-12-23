@@ -7717,16 +7717,19 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                     )
                 }
                 CodexStartup::Animated => {
-                    // Move only the dotted logo throughout both waits. Stop
-                    // on a single complete paste followed by a single Enter.
+                    // Admit the editor with its logo already in place. Otherwise a
+                    // separate idle frame can admit the client just before it clears
+                    // the screen and draws only the heading. Start moving the dots
+                    // when the switch commits, before either input wait begins.
                     let animation = r#"perl -0777 -e '
                         $| = 1; alarm 6;
-                        my ($idle) = <>;
                         my $in = ""; vec($in, 0, 1) = 1;
                         my $tick = 0; my $bytes = ""; my $draft = 0;
-                        print $idle;
-                        print "\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
-                        print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H";
+                        print "\e[?2026h\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
+                        print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H\e[?2026l";
+                        until (-e $ARGV[0]) { select undef, undef, undef, 0.005 }
+                        open my $ack, ">", "$ARGV[0].drawn" or die;
+                        close $ack;
                         while (1) {
                             my $read = $in;
                             if (!select($read, undef, undef, 0.01)) {
@@ -7747,7 +7750,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                             }
                         }
                     '"#;
-                    format!("{animation} '{idle}' || exit $?")
+                    format!("{animation} '{}' || exit $?", start.display())
                 }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
                     // As in AfterPaste, start the reader before showing idle. If
@@ -7879,7 +7882,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             colour: (startup == CodexStartup::Reports).then_some(tx),
             start: matches!(
                 startup,
-                CodexStartup::BeforePaste | CodexStartup::SlowEditor
+                CodexStartup::BeforePaste | CodexStartup::SlowEditor | CodexStartup::Animated
             )
             .then_some(start),
         };
@@ -7899,8 +7902,12 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             .expect("session should run");
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-        assert_eq!(outcome.active_provider, ProviderKind::Codex);
-        assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
+        assert_eq!(outcome.active_provider, ProviderKind::Codex, "{captured}");
+        assert_eq!(
+            outcome.active_account_id,
+            AccountId("codex:b".to_string()),
+            "{captured}"
+        );
         assert_eq!(
             captured.contains("Resume from the handoff file at"),
             matches!(startup, CodexStartup::Erased | CodexStartup::PasteCount),
@@ -8878,6 +8885,10 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         check_warning_recap(Replacement::PaidBeforeEnter);
     }
 
+    fn real_pty_codex_warning_keeps_the_answer_when_claude_draws_the_menu_footer_late() {
+        check_warning_recap(Replacement::SplitPaidBeforeEnter);
+    }
+
     fn real_pty_codex_warning_recaps_without_retrying_an_unverified_submission() {
         check_warning_recap(Replacement::NoLogAfterEnter);
     }
@@ -9023,6 +9034,7 @@ exit 0
         StartsThenRefuses,
         FinishesThenWarns,
         PaidBeforeEnter,
+        SplitPaidBeforeEnter,
         NoLogAfterEnter,
         HeaderOnly,
         RequestOnly,
@@ -9076,7 +9088,8 @@ exit 0
             && !silent
             && !title;
         let answered = matches!(replacement, Replacement::FinishesThenWarns);
-        let paid = matches!(replacement, Replacement::PaidBeforeEnter);
+        let split_paid = matches!(replacement, Replacement::SplitPaidBeforeEnter);
+        let paid = split_paid || matches!(replacement, Replacement::PaidBeforeEnter);
         let unverified = matches!(
             replacement,
             Replacement::NoLogAfterEnter
@@ -9398,14 +9411,27 @@ now=$({STAMP})
         } else {
             String::new()
         };
+        let show_footer = split_paid.then(|| signal_fifo(&dir.join("footer.fifo")));
         let second_script = if paid {
+            // The credit choice blocks Enter before the footer confirms a limit.
+            // Make the wrapper finish delivery between these two terminal reads.
+            let (choices, finish) = if split_paid {
+                let (choices, footer) = samples::CLAUDE_LIMIT_MENU.rsplit_once("\r\n\r\n").unwrap();
+                let path = frame_file(&dir, "footer", &format!("\r\n\r\n{footer}"));
+                (
+                    choices,
+                    format!("read -r ack < footer.fifo || exit 6\ncat '{path}'"),
+                )
+            } else {
+                (samples::CLAUDE_LIMIT_MENU, String::new())
+            };
             let handoff = first_handoff_frame(
                 &frame_file(&dir, "claude-idle", samples::CLAUDE_IDLE),
-                &frame_file(&dir, "paid", samples::CLAUDE_LIMIT_MENU),
+                &frame_file(&dir, "paid", choices),
                 false,
             );
             format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\n{handoff}\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\n{handoff}\n{finish}\n\
                  dd bs=1 count=1 of=paid-input 2>/dev/null\nexit 7\n"
             )
         } else {
@@ -9557,6 +9583,13 @@ perl -0777 -e '
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
+            .with_handoff_callback(move |receipt| {
+                if receipt.to_account.0 == "claude:b"
+                    && let Some(mut signal) = show_footer.as_ref()
+                {
+                    signal.write_all(b"ready\n").unwrap();
+                }
+            })
             .with_claim_reset_callback(move |account| {
                 assert_eq!(
                     account.id.0,
@@ -9673,7 +9706,11 @@ perl -0777 -e '
             assert!(rx.try_iter().next().is_none());
             return;
         }
-        assert_eq!(bundle.active_prompt.as_deref(), Some(request));
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some(request),
+            "{received}\n{output}"
+        );
         let answer_index = if answered_form {
             19
         } else if identical {
@@ -10070,6 +10107,7 @@ perl -0777 -e '
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
+        real_pty_codex_warning_keeps_the_answer_when_claude_draws_the_menu_footer_late,
         real_pty_codex_warning_recaps_without_retrying_an_unverified_submission,
         real_pty_codex_warning_keeps_the_answer_with_only_a_log_header,
         real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged,
