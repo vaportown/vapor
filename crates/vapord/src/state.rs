@@ -3564,6 +3564,9 @@ impl DaemonState {
 
         self.record_quota_marks(&claimed);
         self.persist().await?;
+        self.mission_accounts_changed();
+        crate::home::touch(self);
+        crate::home::usage::items::refresh(self);
         self.publish_meter(account, committed, MeterUpdate::Reset, |event| {
             self.emit_event(event);
         })
