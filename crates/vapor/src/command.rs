@@ -2383,7 +2383,7 @@ async fn run_provider(
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)
-            .with_event_callback(move |event| {
+            .with_report_callback(move |event, progress| {
                 // Before the first child starts, allow the host time to enroll
                 // this wrapper, including a report retry. During rotation only
                 // wait briefly for the host to check the live lease.
@@ -2417,13 +2417,13 @@ async fn run_provider(
                         ..
                     } => std::time::Duration::from_millis(100),
                     _ => {
-                        let _ = event_tx.send(ToDaemon::event(event));
+                        let _ = event_tx.send(ToDaemon::report(event, progress));
                         return;
                     }
                 };
                 let (sent, received) = std::sync::mpsc::sync_channel(1);
                 if event_tx
-                    .send(ToDaemon::Event(Box::new(event), Some(sent)))
+                    .send(ToDaemon::Event(Box::new(event), Some(sent), progress))
                     .is_ok()
                 {
                     let _ = received.recv_timeout(wait);

@@ -1,0 +1,215 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Observe the first answer without making a switch depend on the history.
+use super::*;
+use vapor_proto::{BasisPoints, LimitKind, LimitProgress, home::Effort};
+
+pub(super) struct Current {
+    input: Arc<InputProgress>,
+    deadline: Option<Instant>,
+    facts: LimitProgress,
+    since_ms: u64,
+    generation: u64,
+    started: Instant,
+    first_key_ms: Option<u64>,
+    status: Option<PoolEvent>,
+    next: Instant,
+    checked: Option<stage::TranscriptRevision>,
+    reading: Option<mpsc::Receiver<Option<u64>>>,
+}
+
+fn kind(active: &LivePty) -> Option<LimitKind> {
+    if active.provider == ProviderKind::Claude && claude_limited_model(&active.screen).is_some() {
+        return Some(LimitKind::Model);
+    }
+    for line in active.screen.visible_lines().iter().rev() {
+        let line = line.to_ascii_lowercase();
+        if line.contains("weekly limit") || line.contains("week limit") {
+            return Some(LimitKind::Week);
+        }
+        if line.contains("session limit") || line.contains("5-hour limit") {
+            return Some(LimitKind::Session);
+        }
+    }
+    let usage = active.account.usage.as_ref()?;
+    if usage
+        .weekly
+        .as_ref()
+        .is_some_and(|w| w.used >= BasisPoints::FULL)
+    {
+        Some(LimitKind::Week)
+    } else if usage
+        .five_hour
+        .as_ref()
+        .is_some_and(|w| w.used >= BasisPoints::FULL)
+    {
+        Some(LimitKind::Session)
+    } else {
+        None
+    }
+}
+
+impl Current {
+    // An answer can precede a key but reach us later, after the writer scan.
+    fn note_input(&mut self) {
+        if self.first_key_ms.is_none()
+            && self.input.selections_read.load(Ordering::SeqCst) != self.generation
+        {
+            let elapsed = self.started.elapsed().as_millis() as u64;
+            let typed = self.input.last_typed_ms.load(Ordering::Relaxed);
+            self.first_key_ms = Some(
+                unix_ms(SystemTime::now())
+                    .saturating_sub(elapsed.saturating_sub(typed))
+                    .max(self.since_ms),
+            );
+            self.facts.person_typed = true;
+        }
+    }
+
+    fn options(&mut self, used: running::Kept) {
+        self.facts.model = used
+            .model()
+            .filter(|s| LimitProgress::identifier(s))
+            .map(str::to_owned);
+        self.facts.effort = Effort::ALL
+            .into_iter()
+            .find(|level| Some(level.name()) == used.effort());
+    }
+
+    // Only a change in the verified writer warrants another bounded read.
+    // Keep parsing off the terminal thread, with at most one read in flight.
+    fn answer(&mut self, active: &LivePty, reader: &mut FailureReader) -> Option<u64> {
+        if let Some(scan) = &self.reading {
+            match scan.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Ok(Some(at)) => return Some(at),
+                _ => self.reading = None,
+            }
+        }
+        let now = Instant::now();
+        if now < self.next {
+            return None;
+        }
+        self.next = now + Duration::from_millis(500);
+        let path = reader.conversation_for_completed_turn(active.last_change)?;
+        let revision = stage::TranscriptRevision::read(&path).ok()?;
+        if self.checked.as_ref() == Some(&revision) {
+            return None;
+        }
+        let provider = active.provider;
+        let since = self.since_ms.max(unix_ms(active.launch.started_at));
+        let wake = reader.wake_tx.clone();
+        let (send, receive) = mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let at = read_tail(&path, DEFAULT_TAIL_BYTES).ok().and_then(|tail| {
+                    vapor_providers::interrupted::first_answer_ms(provider, &tail, since)
+                });
+                if send.send(at).is_ok() && at.is_some() {
+                    let _ = wake.send(PtyEvent::Wake);
+                }
+            })
+            .ok()?;
+        self.checked = Some(revision);
+        self.reading = Some(receive);
+        None
+    }
+}
+
+impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    pub(crate) fn with_report_callback(
+        mut self,
+        f: impl Fn(PoolEvent, Option<LimitProgress>) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_event = Some(Arc::new(f));
+        self
+    }
+
+    pub(super) fn start_limit(&self, active: &LivePty, selection: MenuSelection<'_>) {
+        if self
+            .limit_record
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.deadline.is_none() && c.facts.first_answer_at_secs.is_none())
+        {
+            return;
+        }
+        let since_ms = unix_ms(SystemTime::now());
+        let mut current = Current {
+            facts: LimitProgress {
+                seen_at_secs: since_ms / 1000,
+                kind: kind(active),
+                ..Default::default()
+            },
+            input: selection.router.input.clone(),
+            deadline: None,
+            since_ms,
+            generation: selection.generation,
+            started: selection.router.started,
+            first_key_ms: None,
+            status: None,
+            next: Instant::now(),
+            checked: None,
+            reading: None,
+        };
+        current.options(self.used(active.provider));
+        self.limit_record.replace(Some(current));
+    }
+
+    pub(super) fn limit_progress(&self, event: &PoolEvent) -> Option<LimitProgress> {
+        let mut watch = self.limit_record.borrow_mut();
+        let current = watch.as_mut()?;
+        match event {
+            PoolEvent::LimitHit { .. } => {}
+            PoolEvent::HandoffCommitted(receipt) => {
+                current.deadline =
+                    Some(Instant::now() + Duration::from_secs(LimitProgress::ANSWER_WAIT_SECS));
+                current.status = None;
+                current.checked = None;
+                current.reading = None;
+                current.options(self.used(receipt.to_provider));
+            }
+            PoolEvent::SessionStatus { .. } => current.status = Some(event.clone()),
+            PoolEvent::SessionEnded { .. } => {}
+            _ => return None,
+        }
+        if current.facts.first_answer_at_secs.is_some() {
+            return watch.take().map(|c| c.facts);
+        }
+        current.note_input();
+        Some(current.facts.clone())
+    }
+
+    pub(super) fn observe_limit(&self, active: &LivePty, reader: &mut FailureReader, parked: bool) {
+        let mut watch = self.limit_record.borrow_mut();
+        let Some(current) = watch.as_mut() else {
+            return;
+        };
+        if current.facts.first_answer_at_secs.is_some() {
+            return;
+        }
+        if current.deadline.is_some_and(|at| Instant::now() >= at) && current.reading.is_none() {
+            *watch = None;
+            return;
+        }
+        let typed = current.facts.person_typed;
+        current.note_input();
+        let changed = (parked && !current.facts.waited) || typed != current.facts.person_typed;
+        current.facts.waited |= parked;
+        let answer = current.answer(active, reader);
+        if let Some(at) = answer {
+            current.facts.first_answer_at_secs = Some(at / 1000);
+            current.facts.person_typed = current.first_key_ms.is_some_and(|key| key <= at);
+            current.options(self.used(active.provider));
+        }
+        // The client can answer without changing its activity. Repeat the last
+        // real report, never invent an idle or working state for it.
+        if (changed || answer.is_some())
+            && let Some(status) = current.status.clone()
+        {
+            drop(watch);
+            self.emit_event(status);
+        }
+    }
+}

@@ -317,7 +317,7 @@ mod tests {
     }
 
     fn activity(messages: &mut UnboundedReceiver<ToDaemon>) -> SessionActivity {
-        let ToDaemon::Event(event, None) = messages.try_recv().unwrap() else {
+        let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
             panic!("expected a status without a reply channel");
         };
         let PoolEvent::SessionStatus { activity, .. } = *event else {

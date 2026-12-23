@@ -4289,6 +4289,7 @@ impl DaemonState {
                 if let Err(err) = state.reap_dead_tasks().await {
                     eprintln!("vapord: failed to settle tasks of dead sessions: {err}");
                 }
+                crate::reports_v2::expire_limits(&state).await;
                 // Slow or unavailable Rex must never hold up lease expiry.
                 if recovering.as_ref().is_none_or(|job| job.is_finished()) {
                     recovering = state.recover_lost_sessions();

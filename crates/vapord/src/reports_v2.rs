@@ -125,6 +125,8 @@ async fn report(
 
 /// A report as the route reads it.
 struct Report {
+    progress: Option<vapor_proto::LimitProgress>,
+    waiting_on: Option<vapor_proto::AccountId>,
     id: String,
     session: String,
     event: PoolEvent,
@@ -222,7 +224,74 @@ fn parse(body: &[u8]) -> Result<Report, Refusal> {
             "an approval id names this wrapper and its sequence number",
         ));
     }
-    Ok(Report { id, session, event })
+    let progress = map["event"]
+        .get("limit_progress")
+        .and_then(|p| serde_json::from_value(p.clone()).ok());
+    // A failed launch alone does not mean the session waited. Only the
+    // report that no login had room establishes that.
+    let waiting_on = if event_type == "session.switch.failed" && map["event"]["why"] == "no_room" {
+        map["event"]["account_id"]
+            .as_str()
+            .map(|id| vapor_proto::AccountId(id.to_owned()))
+    } else {
+        None
+    };
+    Ok(Report {
+        waiting_on,
+        id,
+        session,
+        event,
+        progress,
+    })
+}
+
+// Called once for a new authenticated report, before acknowledging it.
+// Missing history must never prevent the wrapper from carrying on.
+fn record_limit(state: &DaemonState, report: &Report) {
+    if let Some(account) = &report.waiting_on {
+        if let Ok(db) = state.vapor_store() {
+            let _ = db.session_waiting_for_room(&report.session, account);
+            crate::home::touch(state);
+        }
+        return;
+    }
+    match &report.event {
+        PoolEvent::LimitHit { reason, .. }
+            if reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED =>
+        {
+            return;
+        }
+        PoolEvent::LimitHit { .. }
+        | PoolEvent::HandoffCommitted(_)
+        | PoolEvent::SessionEnded { .. } => {}
+        PoolEvent::SessionStatus { .. } if report.progress.is_some() => {}
+        _ => return,
+    }
+    if let Ok(db) = state.vapor_store() {
+        if let Err(error) = db.observe_session_limit(
+            &report.event,
+            report.progress.as_ref(),
+            DaemonState::now_secs(),
+        ) {
+            eprintln!("vapord: could not record a session limit: {error}");
+        }
+        crate::home::touch(state);
+    }
+}
+
+pub(crate) async fn expire_limits(state: &DaemonState) {
+    let check = state.clone();
+    let expired = crate::blocking::run(move || {
+        check
+            .vapor_store()
+            .ok()?
+            .expire_session_limits(DaemonState::now_secs())
+            .ok()
+    })
+    .await;
+    if matches!(expired, Ok(Some(1..))) {
+        crate::home::touch(state);
+    }
 }
 
 fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String> {
@@ -315,6 +384,7 @@ fn accept_once(
                 None if retained_answer(state, &report).map_err(unreadable)? => Ok(0),
                 None => {
                     let event = report.event.clone();
+                    record_limit(state, &report);
                     // Only the original authenticated wrapper report can request a
                     // cooldown. Accepted repeats and retries of lost log writes do
                     // not have this side effect.
@@ -980,6 +1050,72 @@ mod tests {
             Ok(answer) => answer,
             Err(Refusal(status, message)) => panic!("{status}: {message}"),
         }
+    }
+
+    #[test]
+    fn repeated_limit_reports_and_a_later_answer_reach_one_history_row() {
+        let (dir, state) = file_state("limit-history");
+        let session = SessionId("s1".into());
+        let now = DaemonState::now_secs();
+        let mut progress = vapor_proto::LimitProgress {
+            seen_at_secs: now - 30,
+            ..Default::default()
+        };
+        let send = |id: &str, event: PoolEvent, progress: &vapor_proto::LimitProgress| {
+            let kind = vapor_events::map::from_pool_event(&event, None)[0].event_type;
+            let mut wire = json!({"id":id, "type":kind, "event":event});
+            wire["event"]["limit_progress"] = json!(progress);
+            accepted(&state, &Writer::Person, wire.to_string().as_bytes());
+        };
+        for id in ["first", "first", "repeat"] {
+            send(
+                id,
+                PoolEvent::LimitHit {
+                    session_id: session.clone(),
+                    account_id: AccountId("claude:a".into()),
+                    provider: ProviderKind::Claude,
+                    reason: "limit".into(),
+                    resolved_by_reset: false,
+                },
+                &progress,
+            );
+        }
+        send(
+            "move",
+            PoolEvent::HandoffCommitted(vapor_proto::HandoffReceipt {
+                session_id: session.clone(),
+                swap_epoch: vapor_proto::SwapEpoch(1),
+                from_account: AccountId("claude:a".into()),
+                to_account: AccountId("claude:b".into()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: now - 20,
+                reason: None,
+            }),
+            &progress,
+        );
+        let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("vapor.db")).unwrap();
+        let count = |condition: &str| {
+            db.query_row(
+                &format!("SELECT count(*) FROM session_limit_history WHERE {condition}"),
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count("action = 'moved' AND outcome IS NULL"), 1);
+        progress.first_answer_at_secs = Some(now - 10);
+        send(
+            "answer",
+            PoolEvent::SessionStatus {
+                session_id: session,
+                activity: vapor_proto::SessionActivity::Working,
+                attention: None,
+                detail: None,
+            },
+            &progress,
+        );
+        assert_eq!(count("outcome = 'went_on'"), 1);
+        assert_eq!(count("1"), 1);
     }
 
     // Each of the seven kinds: when the store does not take the log append, the report

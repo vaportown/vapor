@@ -334,6 +334,39 @@ pub struct PoolSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
+/// Facts the wrapper adds to its local reports while a session is at a limit.
+/// A move and an answer are separate observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitProgress {
+    pub seen_at_secs: u64,
+    pub kind: Option<LimitKind>,
+    pub model: Option<String>,
+    pub effort: Option<home::Effort>,
+    pub waited: bool,
+    pub person_typed: bool,
+    pub first_answer_at_secs: Option<u64>,
+}
+
+impl LimitProgress {
+    pub const ANSWER_WAIT_SECS: u64 = 10 * 60;
+
+    pub fn identifier(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitKind {
+    Session,
+    Week,
+    Model,
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
 /// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
