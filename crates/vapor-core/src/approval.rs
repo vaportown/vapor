@@ -2675,8 +2675,9 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
     let risky = |spec: &&str| {
         let spec = spec.trim_matches('+');
         let destination = spec.rsplit(':').next().unwrap_or(spec);
-        let branch = destination.trim_start_matches("refs/heads/");
-        destination.starts_with("refs/tags/")
+        let short = destination.strip_prefix("refs/").unwrap_or(destination);
+        let branch = short.strip_prefix("heads/").unwrap_or(short);
+        short.starts_with("tags/")
             || default_branch(branch)
             || destination.contains('*')
             || spec == ":"
@@ -3917,11 +3918,13 @@ mod tests {
             "git>log push origin +main",
             "git push<in origin :refs/tags/v1",
             "git push&>log -f origin main",
+            "git push -f origin HEAD:heads/main",
             "git -c remote.origin.push=+HEAD:topic push",
             "git push --force origin tag v1",
             "git push origin +refs/tags/v1",
             "git push origin +HEAD:refs/tags/v1",
             "git push --delete origin refs/tags/v1",
+            "git push --delete origin tags/v1",
             "git push --repo origin :refs/tags/v1",
             "git push -d origin tag v1",
             "git push --delete origin",
@@ -3949,9 +3952,11 @@ mod tests {
         }
         for command in [
             "git push origin main",
+            "git push origin HEAD:heads/main",
             "git push origin tag v1",
             "git push --tags",
             "git push -f origin topic",
+            "git push -f origin HEAD:heads/topic",
             "git push origin +topic",
             "git push origin :topic",
             "git push -d origin feature/x",

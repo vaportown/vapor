@@ -78,6 +78,21 @@ fn the_sessions_stand_under_their_count() {
 }
 
 #[test]
+fn a_long_title_goes_on_where_nothing_else_stands() {
+    let mut home = busy();
+    home.sessions.truncate(1);
+    let session = &mut home.sessions[0];
+    session.summary.clear();
+    session.title =
+        "Find out why the nightly export of the customer list stops after an hour".into();
+    let list = draw(&Sessions::default(), &home, 10);
+    let rows = "
+ ● Find out why the nightly export of the customer  Opus high         2m
+   list stops after an hour";
+    assert!(list.ends_with(rows), "{list}");
+}
+
+#[test]
 fn with_less_room_a_session_loses_its_second_row_and_then_its_heading() {
     let mut home = busy();
     let part = Sessions::default();
