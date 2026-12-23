@@ -45,6 +45,7 @@ const WRITING: Secs = 30;
 /// How long one turn of the manager may take.
 pub const TURN: Secs = 10 * MINUTE;
 const TURNS_AN_HOUR: usize = 6;
+const HOURLY_WAIT: &str = "At the hourly limit of six turns.";
 /// How often one mission may use the usage that is held back for managers.
 const RESERVE: Secs = 6 * HOUR;
 /// After this many failures in a row, the person gets an item and the next try waits.
@@ -92,8 +93,12 @@ pub struct Manager {
     pub turn: Option<Turn>,
     /// How many turns there were.
     pub turns: u64,
-    /// When the last hour's turns counted against the limit, oldest first.
+    /// When the last six turns counted against the limit, oldest first.
     pub began: Vec<Secs>,
+    /// End of the log at the last start, even if that turn was interrupted.
+    pub started_through: u64,
+    /// The manager's status while the screen explains the hourly wait.
+    pub before_hourly_wait: Option<String>,
     /// When a turn last used the reserve.
     pub reserve_at: Option<Secs>,
     /// How many turns in a row ran because something went wrong.
@@ -975,6 +980,11 @@ impl<'a> Work<'a> {
             mission, seen, now, ..
         } = self.view;
         let m = &mut self.step.manager;
+        if let Some(status) = m.before_hourly_wait.take()
+            && self.step.status_line == HOURLY_WAIT
+        {
+            self.step.status_line = status;
+        }
         if mission.check_at != m.check_at && mission.check_at != mission.run_at {
             m.look_at = mission.check_at.or(m.look_at);
         }
@@ -1633,6 +1643,9 @@ impl<'a> Work<'a> {
         let charged = now.max(manager.began.last().copied().unwrap_or_default());
         manager.began.retain(|at| now.saturating_sub(*at) < HOUR);
         manager.began.push(charged);
+        let older = manager.began.len().saturating_sub(TURNS_AN_HOUR);
+        manager.began.drain(..older);
+        manager.started_through = mission.last_line;
         if reserve {
             manager.reserve_at = Some(charged);
         }
@@ -1661,18 +1674,26 @@ impl<'a> Work<'a> {
     }
 
     /// Until when no turn may start, whoever has room.
-    fn held_back(&self) -> Option<Secs> {
+    fn held_back(&mut self) -> Option<Secs> {
         let (now, unread) = (self.view.now, self.view.unread);
-        let manager = &self.step.manager;
+        let manager = &mut self.step.manager;
         let trouble = &manager.trouble;
         let person = |e: &&Entry| matches!(e.author, Author::Person | Author::Chat);
-        // What the person writes after a failure is a reason to try again.
-        let news = unread.iter().filter(person).any(|e| e.seq > trouble.read);
+        // A person's log command writes a Message. Pause and resume write Notes.
+        // Only a new request earns an extra turn, even across a crash or a failed reply.
+        let requested = unread.iter().any(|e| {
+            e.seq > manager.started_through
+                && e.author == Author::Person
+                && matches!(e.kind, EntryKind::Message | EntryKind::Answer)
+        });
+        // A request can arrive while the previous turn is failing.
+        let news = requested || unread.iter().filter(person).any(|e| e.seq > trouble.read);
         let retry = trouble.retry_at.filter(|at| !news && *at <= now + 6 * HOUR);
         let hour = manager
             .began
             .iter()
             .nth_back(TURNS_AN_HOUR - 1)
+            .filter(|_| !requested)
             .map(|at| at.saturating_add(HOUR));
         let writing = unread
             .iter()
@@ -1680,11 +1701,18 @@ impl<'a> Work<'a> {
             .filter(|e| e.at <= now)
             .map(|e| e.at + WRITING)
             .max();
-        [retry, hour, writing]
+        let until = [retry, hour, writing]
             .into_iter()
             .flatten()
             .filter(|at| *at > now)
-            .max()
+            .max();
+        if until.is_some() && until == hour {
+            manager.before_hourly_wait = Some(std::mem::replace(
+                &mut self.step.status_line,
+                HOURLY_WAIT.into(),
+            ));
+        }
+        until
     }
 
     /// A turn failed. It runs again on another login. After three failures, the person gets

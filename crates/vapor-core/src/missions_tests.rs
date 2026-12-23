@@ -668,7 +668,7 @@ fn a_limit_is_no_failure() {
 }
 
 #[test]
-fn a_mission_gets_six_turns_an_hour() {
+fn a_mission_gets_six_automatic_turns_an_hour() {
     let mut bed = Bed::new();
     bed.wait(120);
     for _ in 0..6 {
@@ -679,6 +679,88 @@ fn a_mission_gets_six_turns_an_hour() {
     assert_eq!(bed.mission.check_at, Some(T0 + 120 + HOUR));
     bed.wait(T0 + 120 + HOUR - bed.now);
     assert_eq!(bed.turn().id, 7);
+}
+
+#[test]
+fn a_persons_answer_or_message_gets_one_turn_even_at_the_hourly_limit() {
+    let mut bed = Bed::checked();
+    let first = bed.now;
+    for _ in 1..6 {
+        bed.wait(MINUTE);
+        bed.write(Author::Worker, EntryKind::Result, "Done.");
+        bed.look();
+        bed.answer(bed.now + DAY, false, Vec::new());
+    }
+    bed.write(Author::Worker, EntryKind::Result, "Another page.");
+    bed.write(
+        Author::Mission("other".into()),
+        EntryKind::Message,
+        "Ready.",
+    );
+    bed.look();
+    assert_eq!(bed.mission.check_at, Some(first + HOUR));
+    assert!(bed.mission.status_line.contains("hourly limit"));
+
+    bed.write(Author::Person, EntryKind::Answer, "Go ahead.");
+    bed.wait(WRITING - 1);
+    assert!(bed.manager.turn.is_none());
+    bed.wait(1);
+    assert_eq!(bed.turn().id, 7);
+    assert_eq!(bed.mission.status_line, "It goes on.");
+    // The daemon stops before it gets a reply. The answer is still unread.
+    bed.seen.turn = None;
+    bed.look();
+    assert!(bed.manager.turn.is_none());
+    assert!(bed.mission.status_line.contains("hourly limit"));
+
+    bed.write(Author::Person, EntryKind::Message, "Wait.");
+    bed.wait(WRITING - 1);
+    bed.write(Author::Person, EntryKind::Message, "Check the links first.");
+    bed.wait(WRITING - 1);
+    assert!(bed.manager.turn.is_none());
+    bed.wait(1);
+    assert_eq!(bed.turn().id, 8);
+    bed.ends(Outcome::Limit);
+    assert!(bed.manager.turn.is_none());
+    assert_eq!(bed.mission.check_at, Some(first + 2 * MINUTE + HOUR));
+    bed.wait(first + 2 * MINUTE + HOUR - bed.now);
+    assert_eq!(bed.turn().id, 9);
+    assert_eq!(bed.mission.status_line, "It goes on.");
+}
+
+#[test]
+fn a_note_that_arrives_during_a_failed_turn_still_gets_one_try() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    bed.fails();
+    bed.fails();
+    bed.write(Author::Person, EntryKind::Message, "Check the links.");
+    bed.fails();
+    assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
+    bed.wait(WRITING);
+    assert_eq!(bed.turn().id, 4);
+    bed.fails();
+    assert_eq!(bed.mission.check_at, Some(bed.now + 2 * HOUR));
+}
+
+#[test]
+fn a_persons_message_waits_for_usage_without_losing_its_turn() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    for _ in 0..6 {
+        bed.ends(Outcome::Limit);
+    }
+    let first = bed.now;
+    bed.manager.reserve_at = Some(first);
+    bed.seen.room = Room::Reserve(login("a"));
+    bed.write(Author::Person, EntryKind::Message, "Wait.");
+    bed.wait(WRITING);
+    assert!(bed.manager.turn.is_none());
+    assert_eq!(bed.mission.check_at, Some(first + RESERVE));
+    bed.seen.room = Room::Free(login("b"));
+    bed.look();
+    assert_eq!(bed.turn().id, 7);
+    assert!(!bed.turn().reserve);
 }
 
 #[test]

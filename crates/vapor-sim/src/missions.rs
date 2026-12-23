@@ -53,6 +53,8 @@ struct Mission {
     run: Option<(u64, Secs)>,
     /// When its turns began, and those on the reserve.
     began: Vec<Secs>,
+    /// Log boundary at the previous start, even if the daemon stopped mid-turn.
+    last_start: u64,
     reserve: Option<Secs>,
     /// How long news waited for a turn although a login had room.
     waited: Secs,
@@ -237,6 +239,7 @@ impl Week {
             own,
             run: None,
             began: Vec::new(),
+            last_start: 0,
             reserve: None,
             waited: 0,
         };
@@ -737,10 +740,16 @@ impl Week {
         let Some(turn) = turn else {
             return Ok(());
         };
+        let new = &mission.log[mission.last_start as usize..turn.read as usize];
+        let requested = new.iter().any(|entry| {
+            entry.author == Author::Person
+                && matches!(entry.kind, EntryKind::Answer | EntryKind::Message)
+        });
+        mission.last_start = turn.read;
         mission.began.retain(|at| now < at + HOUR);
         mission.began.push(now);
-        if mission.began.len() > 6 {
-            return Err("it had more than six turns in an hour".into());
+        if mission.began.len() > 6 && !requested {
+            return Err("it exceeded six turns in an hour without a new answer or message".into());
         }
         if turn.reserve {
             let before = mission.reserve.replace(now);

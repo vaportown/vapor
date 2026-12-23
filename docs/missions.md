@@ -23,7 +23,9 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 
 ## What happens without you
 
-The manager is a small program in `vapord`. When a worker finishes, something goes wrong, you answer, or the next check is due, it wakes a model on one of your logins. The model reads the log, each worker's last answer, and the folder. It can't change a file. One turn takes at most ten minutes, and a mission gets at most six an hour.
+The manager is a small program in `vapord`. When a worker finishes, something goes wrong, you answer, or the next check is due, it wakes a model on one of your logins. The model reads the log, each worker's last answer, and the folder. It can't change a file. One turn takes at most ten minutes.
+
+After six turns in an hour, the manager waits and the mission shows the hourly limit. You can still answer a question or send a note with `vapor mission log "Check the links first." --to "Tutorial"`. Vapor waits 30 seconds for you to finish writing, then starts one turn for your new messages if a login has room. That turn counts toward the next check's limit.
 
 - Vapor retries a worker once if it fails to start, fails to resume, or crashes mid-turn. A reopened worker keeps its conversation. After two failures without a completed turn, **Needs you** shows the error and asks what to try next. The wait before another attempt starts at 30 seconds and doubles with each failure, up to six hours.
 - If the mission chat fails, Vapor tries to reopen it. If that fails, Vapor waits 30 seconds and starts a new chat. After a third failure, **Needs you** asks what to try next. The mission continues without the chat.
