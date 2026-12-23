@@ -582,7 +582,7 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     router.set_at_limit(true);
     let mut before = availability::Snapshot::default();
     let (mut empty, _) = runner.park_at_limit(&pty.account, false, 0, &before);
-    assert!(!empty.offer_reserve(&view, &pty, router.selection()));
+    assert!(!empty.offer_reserve(&view, &pty, router.typing()));
 
     let mut spare = codex_account("codex:a", "A", Path::new("/work"), false);
     spare.facets.insert("mission_reserve".into(), true.into());
@@ -593,14 +593,14 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     });
     before.accounts.push(spare);
     let (mut park, _) = runner.park_at_limit(&pty.account, false, 0, &before);
-    assert!(park.offer_reserve(&view, &pty, router.selection()));
+    assert!(park.offer_reserve(&view, &pty, router.typing()));
     let (mut menu, _) = runner.park_at_limit(&pty.account, false, 0, &before);
     let (mut lost, _) = runner.park_at_limit(&pty.account, false, 0, &before);
-    assert!(lost.offer_reserve(&view, &pty, router.selection()));
+    assert!(lost.offer_reserve(&view, &pty, router.typing()));
     lost.watch.reserve = false;
-    assert!(!lost.offer_reserve(&view, &pty, router.selection()));
+    assert!(!lost.offer_reserve(&view, &pty, router.typing()));
     let mut ask = || {
-        let reserve = park.reserve_enter(&view, &pty, router.selection());
+        let reserve = park.reserve_enter(&view, &pty, router.typing());
         let req = AcquireLeaseRequest {
             session_id: SessionId("session".into()),
             host_id: HostId("local".into()),
@@ -619,7 +619,7 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     assert!(ask().is_none());
     router.forward(b"\r");
     assert_eq!(written.text(), "\x1b[I\r");
-    assert!(!lost.reserve_enter(&view, &pty, router.selection()));
+    assert!(!lost.reserve_enter(&view, &pty, router.typing()));
     assert_eq!(ask().unwrap().token, LeaseToken(7));
     router.forward(b"x");
     assert!(ask().is_none());
@@ -633,12 +633,12 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
         let router = InputRouter::new(Arc::clone(&pty.writer));
         router.set_at_limit(true);
         router.forward(keys);
-        assert!(!park.reserve_enter(&view, &pty, router.selection()));
+        assert!(!park.reserve_enter(&view, &pty, router.typing()));
     }
     pty.provider = ProviderKind::Claude;
     pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
     let router = InputRouter::new(Arc::clone(&pty.writer));
-    assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.selection()));
+    assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.typing()));
 }
 
 #[test]
