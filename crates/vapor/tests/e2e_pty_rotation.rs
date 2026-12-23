@@ -8089,6 +8089,107 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         }
     }
 
+    /// Claude Code that knows its terminal moves the rows that stay the same (`CSI L`, `CSI
+    /// M`) and draws only the letters that change. Vapor 0.7.85 didn't know these controls, so
+    /// it couldn't read the second copy question, and nobody answered it. Left out here, they
+    /// leave the same wrong picture behind. Only the client's report of an open dialog tells.
+    fn real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered() {
+        const LOGIN: &str = "robin2@example.test";
+        const CLIENT: &str = r#"
+            $| = 1; alarm 20;
+            my ($dir) = @ARGV; my $whole;
+            sub show { open my $f, "<", "$dir/$_[0].frame" or exit 5; local $/; print <$f>; }
+            sub key {
+                my ($want) = @_; my $got = "";
+                while (length $got < length $want) {
+                    my $n = sysread(STDIN, $got, 1, length $got);
+                    next if !defined $n && $!{EINTR};
+                    exit 4 unless $n;
+                }
+                exit 3 if $got ne $want;
+            }
+            $SIG{WINCH} = sub { show($whole) if $whole };
+            show("0"); key("\e[B"); show("1"); key("\e[B"); show("2"); key("\r");
+            $whole = "back"; show("3"); key("\e[A");
+            $whole = "copy"; show("copy"); key("\r"); print "\e[2J\e[HCOPIED\r\n";
+        "#;
+        let dir = unique_temp_dir("lost-question");
+        let recording =
+            include_bytes!("../../vapor-vt/tests/fixtures/claude-copy-moved-rows-156x82.raw");
+        let mut picture = vapor_vt::VtScreen::new(82, 156, 0);
+        // The wrapper's own report opens the recording. The client reports a dialog instead.
+        let report = "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+        let mut from = recording
+            .windows(2)
+            .position(|end| end == b"\x1b\\")
+            .unwrap()
+            + 2;
+        for (piece, to) in [4_143, 4_236, 4_353, 4_694].into_iter().enumerate() {
+            let drawn = std::str::from_utf8(&recording[from..to]).unwrap();
+            let drawn = drawn.replace("\x1b[2M", "").replace("\x1b[2L", "");
+            picture.feed(drawn.as_bytes());
+            let report = if piece == 0 { report } else { "" };
+            frame_file(&dir, &piece.to_string(), &format!("{drawn}{report}"));
+            from = to;
+        }
+        assert!(vapor_vt::read_account_copy_question(&picture).is_none());
+        let asks = samples::CLAUDE_ACCOUNT_COPY_CONFIRM.replace("user@example.com", LOGIN);
+        frame_file(&dir, "back", &asks);
+        let copy = asks.replace("    Continue\r\n  ❯ Go Back", "  ❯ Continue\r\n    Go Back");
+        assert_ne!(copy, asks);
+        frame_file(&dir, "copy", &copy);
+
+        let cfg = dir.join("cfg");
+        let cwd = dir.to_string_lossy().into_owned();
+        let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let projects = cfg.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&projects).unwrap();
+        fs::write(projects.join(format!("{id}.jsonl")), "{}\n").unwrap();
+        fs::write(
+            cfg.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"emailAddress":"{LOGIN}"}}}}"#),
+        )
+        .unwrap();
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = 'auth status --json' ] && exit 1\n\
+                 stty -icanon -echo min 1 time 0 || exit 2\nexec perl -e '{CLIENT}' '{cwd}'\n"
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        (config.rows, config.cols) = (82, 156);
+        config.pace = fast_pace();
+        config.extra_args = vec!["--resume".into(), id.into()];
+        let program = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        assert!(screen.contains("COPIED"), "{screen}");
+        let events = events.lock().unwrap();
+        let redrawn: Vec<_> = (events.iter())
+            .filter_map(|event| match event {
+                PoolEvent::ScreenRedrawn(redraw) => Some((redraw.why, redraw.helped)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(redrawn, [(vapor_proto::ScreenDoubt::Dialog, true)]);
+    }
+
     /// The limit menu as Claude Code 2.1.341 draws it at a weekly limit with no known reset
     /// time, with the pointer on choice `pointer` (from one).
     fn weekly_limit_menu(pointer: usize) -> String {
@@ -13054,6 +13155,7 @@ exit 8
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
+        real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,

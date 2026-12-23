@@ -23,6 +23,7 @@ use limit::{CodexLimit, LimitHold, LimitLatch};
 mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
+mod doubt;
 use delivery::{RolloutValidation, TranscriptWatch};
 mod keeper;
 mod mode;
@@ -744,6 +745,7 @@ struct LivePty {
     forks: bool,
     /// When a client shrunk by [`LivePty::force_redraw`] gets its size back.
     redraw_restore: Option<Instant>,
+    doubts: doubt::Doubts,
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
     choice_audit: crate::launch_choice::Tracker,
@@ -1194,6 +1196,7 @@ impl LivePty {
             login_lookup: None,
             placement: None,
             redraw_restore: None,
+            doubts: Default::default(),
             resumed: None,
             forks: false,
             copy_asked_at: None,
@@ -3769,6 +3772,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 approver.withdraw_offer();
                 active.resize(self.size.get());
                 view = ScreenView::read(&active);
+            }
+            let draws_again = self.look_again(&mut active, &view, &router, |client| {
+                let parked = parked_transcript_failure.as_ref();
+                (client.provider == ProviderKind::Claude && failures.child_pid.is_some())
+                    .then(|| failures.read_fresh_usage_limit(client.last_change))
+                    .flatten()
+                    .filter(|limit| {
+                        parked != Some(&limit.id)
+                            && !consumed_transcript_failures.contains(&limit.id)
+                    })
+                    .map(|limit| limit.at_ms)
+            });
+            if draws_again {
+                approver.withdraw_offer();
             }
             if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
                 last_resize_check = Instant::now();
@@ -13221,6 +13238,7 @@ mod tests {
             login_lookup: None,
             placement: None,
             redraw_restore: None,
+            doubts: Default::default(),
             resumed: None,
             forks: false,
             copy_asked_at: None,

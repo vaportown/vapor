@@ -116,6 +116,8 @@ pub struct VtScreen {
     scrollback: VecDeque<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
+    /// Controls that move the cursor or the rows and that this model doesn't know.
+    unread_moves: u64,
     wrap_pending: bool,
     state: ParserState,
     csi: CsiAccumulator,
@@ -153,6 +155,7 @@ impl VtScreen {
             scrollback: VecDeque::with_capacity(max_scrollback.min(64)),
             cursor_row: 0,
             cursor_col: 0,
+            unread_moves: 0,
             wrap_pending: false,
             state: ParserState::Ground,
             csi: CsiAccumulator::new(),
@@ -221,6 +224,13 @@ impl VtScreen {
         if undrawn {
             self.resize_epoch = Some(self.screen_epoch);
         }
+    }
+
+    /// How many controls came that move or erase something and that this model doesn't know.
+    /// From the first one on, the grid can be wrong.
+    #[must_use]
+    pub const fn unread_moves(&self) -> u64 {
+        self.unread_moves
     }
 
     /// Whether the child has changed the visible screen since the terminal's width last
@@ -510,6 +520,7 @@ impl VtScreen {
     }
 
     fn handle_escape(&mut self, byte: u8) -> Option<TerminalStatusEvent> {
+        self.unread_moves += u64::from(matches!(byte, b'8' | b'D' | b'E'));
         match byte {
             b'[' => {
                 self.csi.reset();
@@ -638,7 +649,20 @@ impl VtScreen {
         None
     }
 
+    /// Whether this control moves or erases something and isn't known here.
+    fn is_unread_move(&self, final_byte: u8) -> bool {
+        match (self.csi.private_prefix, final_byte) {
+            (None, b'r') => {
+                let bottom = usize::from(self.csi.param(1));
+                self.csi.param(0) > 1 || (1..self.rows).contains(&bottom)
+            }
+            (None, b'a' | b'e' | b'j' | b'k' | b'u') | (Some(b'?'), b'J' | b'K') => true,
+            _ => false,
+        }
+    }
+
     fn dispatch_csi(&mut self, final_byte: u8) {
+        self.unread_moves += u64::from(self.is_unread_move(final_byte));
         // Private-mode CSI sequences (e.g. ?25h, ?1049h, ?2004h) draw nothing. Mode 2026
         // brackets one redraw, which tells a reader when a frame is whole.
         if let Some(prefix) = self.csi.private_prefix {
@@ -1047,6 +1071,26 @@ mod tests {
 
         s.feed(b"\x1b[2J");
         assert_eq!(s.visible_lines(), vec!["", "", ""]);
+    }
+
+    #[test]
+    fn a_control_that_moves_something_and_isnt_known_is_counted() {
+        for (bytes, unread) in [
+            // Part of the screen scrolls, the cursor goes back, and parts are erased.
+            ("\x1b[2;3r", 1),
+            ("\x1b[;2r", 1),
+            ("\x1b7one\x1b8two\x1b[s\x1b[u", 2),
+            ("\x1bD\x1bE\x1b[3a\x1b[?2J\x1b[?K", 5),
+            // The whole screen scrolls, and these belong to the keyboard, colours, and modes.
+            (
+                "\x1b[r\x1b[1;3r\x1b[1;24r\x1b[>1u\x1b[<u\x1b[?u\x1b[1m\x1b[?25l\x1b[6n",
+                0,
+            ),
+        ] {
+            let mut s = VtScreen::new(3, 10, 0);
+            s.feed(bytes.as_bytes());
+            assert_eq!(s.unread_moves(), unread, "{bytes:?}");
+        }
     }
 
     #[test]
