@@ -8380,10 +8380,10 @@ perl -0777 -MIO::Select -e '
                 store.upsert_account(account).unwrap();
             }
         }
+        let changes = joins.into_iter().zip(late).collect();
         let pool = ChangingPool {
             store,
-            when: joins.unwrap_or_default(),
-            then: Mutex::new(late),
+            changes: Mutex::new(changes),
         };
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
