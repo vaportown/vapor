@@ -359,17 +359,38 @@ fn each_key_costs_one_small_frame_and_nothing_else_is_written() {
 #[test]
 #[ignore = "It times the screen, which says nothing about a debug build."]
 fn time_the_first_frame_and_each_key() {
+    let p95 = |mut times: Vec<Duration>| {
+        times.sort_unstable();
+        times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
+    };
+    let mut worst = (0.0_f64, 0.0_f64);
+    // A pane among others, one that has a laptop's display, and one that has a large one.
+    for (cols, rows) in [(80, 30), (220, 60), (360, 93)] {
+        let (program, first, keys) = times_at(cols, rows);
+        let (program, first, keys) = (p95(program), p95(first), p95(keys));
+        println!(
+            "The system needed {program:.2} ms to start the program. At {cols} by {rows}, the \
+             first frame was there after {first:.2} ms, and a key took {keys:.2} ms."
+        );
+        worst = (worst.0.max(first), worst.1.max(keys));
+    }
+    println!("PERF_METRIC home_first_frame_ms_p95={:.2}", worst.0);
+    println!("PERF_METRIC home_key_to_frame_ms_p95={:.2}", worst.1);
+}
+
+/// How long the start of the program took, the first frame, and each key, in 40 runs.
+fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration>) {
     let folder = tempfile::tempdir().unwrap();
     let saved = folder.path().join("screen.json");
     // The first run leaves a busy screen for the others.
-    let mut window = Window::open("busy", 80, 30, Some(&saved));
+    let mut window = Window::open("busy", cols, rows, Some(&saved));
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
         let start = Instant::now();
-        let mut window = Window::open("silent", 80, 30, Some(&saved));
+        let mut window = Window::open("silent", cols, rows, Some(&saved));
         window.until("the program", |w| w.count("running 1 test") == 1);
         program.push(start.elapsed());
         window.until("a frame", |w| w.frames() > 0);
@@ -389,12 +410,5 @@ fn time_the_first_frame_and_each_key() {
         // A second frame for one key would have ended the wait for the next one too early.
         assert_eq!(window.end().seen.matches(FRAME).count(), before + 20);
     }
-    let p95 = |mut times: Vec<Duration>| {
-        times.sort_unstable();
-        times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
-    };
-    let (program, first, keys) = (p95(program), p95(first), p95(keys));
-    println!("The system needed {program:.2} ms to start the program.");
-    println!("PERF_METRIC home_first_frame_ms_p95={first:.2}");
-    println!("PERF_METRIC home_key_to_frame_ms_p95={keys:.2}");
+    (program, first, keys)
 }

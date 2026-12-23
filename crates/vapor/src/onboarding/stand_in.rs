@@ -83,6 +83,8 @@ echo "$who" > "$login"
 const REX: &str = r#"#!/bin/sh
 case "$*" in
 *" server.status") echo '{"api_revision":26}' ;;
+*" config check") echo "path: $HOME/.config/rex/init.lua" ;;
+*" config reload") ;;
 *) exit 9 ;;
 esac
 "#;

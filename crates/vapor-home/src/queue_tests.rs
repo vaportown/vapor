@@ -23,6 +23,9 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        room: None,
+        tiles: false,
+        beside: None,
     }
 }
 
@@ -646,7 +649,7 @@ fn follow(acts: &[Act]) -> Result<(), String> {
                     screen.input(Input::Tap { col, row }, ms);
                 }
             }
-            Act::Wheel(by) => screen.input(Input::Wheel(*by), ms),
+            Act::Wheel(by) => screen.input(Input::Wheel { by: *by, col: 0 }, ms),
             Act::Feed(items) => {
                 let mut ids = HashSet::new();
                 let items = items.iter().filter(|(id, _)| ids.insert(*id));

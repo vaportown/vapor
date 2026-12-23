@@ -10,6 +10,7 @@ pub(crate) mod codex;
 
 use crate::client::VaporClient;
 use crate::onboarding::logins;
+use crate::rex::settings::remote_control;
 use crate::shared::label;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -149,8 +150,22 @@ async fn examine(
         };
         (daemon, logins)
     };
-    let ((daemon, logins), rex) = tokio::join!(daemon, ask_rex(rex));
+    let rex = async {
+        let state = ask_rex(rex.clone()).await;
+        let runs = rex.filter(|_| state == Some(Rex::Connected));
+        let groups = tokio::task::spawn_blocking(move || remote_control(&runs?)).await;
+        (state, groups.ok().flatten())
+    };
+    let ((daemon, logins), (rex, groups)) = tokio::join!(daemon, rex);
     let mut checks = vec![daemon, rex_check(rex)];
+    if groups == Some(false) {
+        checks.push(Check::warn(
+            "rex",
+            "Rex doesn't let Vapor switch groups, so a session that you open stays in the \
+             background.",
+            "In Rex, turn on Remote Control under Settings > General > Client Info.",
+        ));
+    }
     checks.extend(logins);
     checks
 }
@@ -545,11 +560,15 @@ mod tests {
         };
         let installed = place(home.join("service"), "");
         place(home.join(".local/bin/claude"), "#!/bin/sh\n");
-        // It answers only the exact request, and never when it could start a server.
+        // It answers only the exact requests, and never when it could start a server.
         let rex = place(
             home.join("rex"),
-            "#!/bin/sh\n[ \"$*\" = '--autostart=false --timeout=2s api call server.status' ] && \
-             echo '{\"api_revision\":31}'\n",
+            r#"#!/bin/sh
+case "$*" in
+'--autostart=false --timeout=2s api call server.status') echo '{"api_revision":31}' ;;
+'--autostart=false --timeout=5s do -e '*) echo '{"remote_control":false}' ;;
+esac
+"#,
         );
 
         let rows = vec![
@@ -564,6 +583,9 @@ mod tests {
             format!(
                 "✓ Vapor {own} is running, and it starts when you log in.\n\
                  ✓ Rex is running.\n\
+                 ⚠ Rex doesn't let Vapor switch groups, so a session that you open stays in the \
+                 background.\n  \
+                 In Rex, turn on Remote Control under Settings > General > Client Info.\n\
                  ✓ 1 login is set up.\n\
                  ✗ claude:b is signed out.\n  Run `vapor harness login claude:b`.\n"
             )
