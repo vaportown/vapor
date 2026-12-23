@@ -481,7 +481,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
         }
         let frame = screen.frame();
         let main = frame.main().map(|at| frame.rows[at].which);
-        assert_eq!((&path, main), (&path, Some(Which::Setup)));
+        assert_eq!(main, Some(Which::Setup), "{path:?}");
     }
 }
 
