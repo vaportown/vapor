@@ -533,17 +533,18 @@ pub struct RunnerConfig {
 
 impl RunnerConfig {
     pub(crate) fn use_saved_args(&mut self, mut saved: Vec<String>) {
+        let mut typed = Vec::new();
         if self.resume.is_some() {
-            let mut typed = running::choice_args(self.provider, &self.extra_args);
+            typed = running::choice_args(self.provider, &self.extra_args);
             running::omit_set_choices(self.provider, &mut saved, &typed);
             let mode = vapor_providers::mode::places(self.provider, &self.extra_args);
             if !mode.is_empty() {
                 vapor_providers::mode::without(self.provider, &mut saved);
             }
             typed.extend(mode.into_iter().flat_map(|at| self.extra_args[at].to_vec()));
-            self.saved_args = saved.len();
-            saved.extend(typed);
         }
+        self.saved_args = saved.len();
+        saved.extend(typed);
         self.extra_args = saved;
     }
 
@@ -2741,6 +2742,13 @@ pub struct PtySessionRunner<T: PoolTransport> {
     limited: RefCell<BTreeMap<AccountId, availability::Refusal>>,
     /// The model and effort that each client last ran with in this session.
     kept: RefCell<BTreeMap<ProviderKind, running::Kept>>,
+    /// The client of the model that the person picked last, once that isn't the client that
+    /// the session was started with.
+    home: Cell<Option<ProviderKind>>,
+    /// The running client began a new conversation, and its record hasn't been read yet.
+    anew: Cell<bool>,
+    /// The running client hasn't named its level since the start.
+    unheard: Cell<bool>,
     follower: RefCell<Option<running::Follower>>,
     /// The model and effort that the running client was started with.
     chosen: RefCell<running::Kept>,
@@ -2814,6 +2822,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             size_source: None,
             size: Cell::new(size),
             kept: RefCell::default(),
+            home: Cell::default(),
+            anew: Cell::default(),
+            unheard: Cell::default(),
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
@@ -3232,6 +3243,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .collect(),
         );
         self.kept.replace(handed.kept.clone());
+        self.home.set(handed.home);
         self.chosen.replace(handed.chosen.clone());
         self.held.replace(handed.held.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
@@ -3361,10 +3373,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             _ => read(),
         };
         if let Some((old, new)) = settings {
-            let mut kept = self.kept.borrow_mut();
-            let kept = kept.entry(login.provider).or_default();
-            kept.fill(&old);
-            kept.take_in(&new);
+            self.heard(login, &old, &new);
             let mut held = self.held.borrow_mut();
             held.recorded(login.provider, old.mode, new.mode);
         }
@@ -3390,8 +3399,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         self.fullscreen.set(Some(active.modes.alt_screen));
         if running::border_says_ultracode(&lines) {
-            let mut kept = self.kept.borrow_mut();
-            kept.entry(active.provider).or_default().ultracode_is_on();
+            self.shows_ultracode(&active.account);
         }
     }
 
@@ -3415,38 +3423,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }),
             None => self.config.resume.clone(),
         }
-    }
-
-    fn remember_what_it_resumes(&self) {
-        let named = claude::resumed_conversation(&self.config.extra_args).map(|(_, id)| id);
-        if let Some(resume) = self.opens().or_else(|| self.holder_of(&named?))
-            && let Ok(login) = self.find_account(&resume.account)
-        {
-            self.follow(&login, &resume.id, u64::MAX);
-        }
-    }
-
-    /// The model the session holds its own client to: the one it last ran there, else the
-    /// one it was started with.
-    fn picked(&self) -> Option<vapor_proto::dispatch::Started> {
-        let (_, started) = self.config.started.as_ref()?;
-        let provider = self.config.provider;
-        let kept = self
-            .kept
-            .borrow()
-            .get(&provider)
-            .and_then(|kept| kept.started(provider));
-        let mut picked = kept.unwrap_or_else(|| started.clone());
-        let ultra = picked.ultra.or(started.ultra);
-        // Claude may record a release without ever writing the starting effort.
-        if picked.family == started.family && picked.word().is_none() {
-            picked = vapor_proto::dispatch::Started {
-                release: picked.release,
-                ..started.clone()
-            };
-        }
-        picked.ultra = ultra;
-        Some(picked)
     }
 
     fn report_first(&self, login: &AccountRecord, out: &mut impl Write) {
@@ -5286,6 +5262,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .map(|(id, refusal)| (id.clone(), refusal.until))
                             .collect(),
                         kept: self.kept.borrow().clone(),
+                        home: self.home.get(),
                     };
                     let _ = host_out.flush();
                     if input.current() && active.output_current() {
@@ -7910,14 +7887,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.forks = forks;
         pty.review_route = review_route;
         pty.launch_notice = launch_notice.or(pty.launch_notice.filter(|_| initial));
-        let chosen = running::Kept::of(pty.provider, &spec.argv);
-        // A record can say nothing about ultracode, so the launch is remembered.
-        if chosen.has_ultracode() {
-            let mut kept = self.kept.borrow_mut();
-            kept.entry(pty.provider).or_default().ultracode_is_on();
-        }
-        self.chosen.replace(chosen);
-        self.held.borrow_mut().starts(pty.provider, &spec.argv);
+        self.launched(pty.provider, &spec.argv);
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -8213,13 +8183,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             &[]
         };
         let lists = self.lists();
-        if let Some(kept) = self.kept.borrow_mut().get_mut(&account.provider) {
-            kept.fit(account.provider, &account.id, &lists);
-        }
         self.take_along(account, &lists);
         let kept = self.kept.borrow().get(&account.provider).cloned();
         let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
-        if !foreign && let Some(started) = &self.picked() {
+        // At home the login has to have the model that the person chose. Elsewhere the strongest
+        // one stands in for it.
+        let picked = self.picked().filter(|_| self.home() == account.provider);
+        if !foreign && let Some(started) = &picked {
             // The meters and offers can change after the lease. A session that opens again
             // opens at a limit too.
             let opens_again = include_initial_prompt && self.opens().is_some();
@@ -8230,17 +8200,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     started.family.name()
                 ));
             }
-            let offer = lists
-                .offer(&account.id, started.family)
-                .ok_or("This harness doesn't offer the session's model.")?;
-            let mut defaults = offer.args(started);
-            running::omit_set_choices(account.provider, &mut defaults, &extra);
-            extra.splice(0..0, defaults);
-            running::Kept::switch_on(kept.as_ref(), started, &mut extra);
-            if kept.is_none()
-                && let Some(first) = running::Kept::first_fallback(started, account, &lists)
-            {
-                self.kept.borrow_mut().insert(account.provider, first);
+            if lists.offer(&account.id, started.family).is_none() {
+                return Err("This harness doesn't offer the session's model.".into());
             }
         }
         if let Some(kept) = &kept {

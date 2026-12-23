@@ -119,6 +119,24 @@ pub fn release(id: &str) -> Option<(Family, Vec<u32>)> {
         .map(|f| (f, version))
 }
 
+/// Whether a name says which release it means. `opus` means the newest one, and
+/// `claude-opus-5-5` means that one. A context size such as `opus[1m]` names no release.
+pub fn is_exact(model: &str) -> bool {
+    let name = model.split('[').next().unwrap_or(model);
+    name.bytes().any(|byte| byte.is_ascii_digit())
+}
+
+/// Whether two names mean the same release. A client can add the day that it came out.
+pub fn same_release(a: &str, b: &str) -> bool {
+    let version = |id| {
+        release(id).map(|(family, mut parts)| {
+            parts.truncate(3);
+            (family, parts)
+        })
+    };
+    a == b || version(a).is_some_and(|a| version(b) == Some(a))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +151,31 @@ mod tests {
             ultra: false,
             folder: None,
             login: None,
+        }
+    }
+
+    #[test]
+    fn a_name_means_the_newest_release_and_an_id_means_one() {
+        for exact in [
+            "claude-opus-5-5",
+            "gpt-6.2-sol",
+            "Gemini 4 Neon",
+            "claude-haiku-5-5",
+        ] {
+            assert!(is_exact(exact), "{exact}");
+        }
+        for name in ["opus", "opus[1m]", "opusplan", "gemini-helium-high", ""] {
+            assert!(!is_exact(name), "{name}");
+        }
+        assert!(same_release("claude-opus-5-5", "claude-opus-5-5-20261103"));
+        assert!(same_release("claude-haiku-5-5", "claude-haiku-5-5"));
+        for (a, b) in [
+            ("claude-opus-5-5", "claude-opus-5-6"),
+            ("claude-opus-5-5", "claude-sonnet-5-5"),
+            ("claude-haiku-5-5", "claude-haiku-5-6"),
+            ("opus", "claude-opus-5-6"),
+        ] {
+            assert!(!same_release(a, b), "{a} and {b}");
         }
     }
 

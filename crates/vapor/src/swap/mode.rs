@@ -141,17 +141,31 @@ impl Held {
     }
 }
 
+/// Whether the client opens a conversation that it had before, to go on with it or to fork it.
+pub(super) fn opens(kind: ProviderKind, args: &[String]) -> bool {
+    has(
+        args,
+        match kind {
+            ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
+            ProviderKind::Codex => &["resume", "fork"],
+            ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
+        },
+    )
+}
+
 /// Whether the client goes on with a conversation, which brings its mode back. A fork starts
 /// like a new one.
 fn resumes(kind: ProviderKind, args: &[String]) -> bool {
-    let flags: &[&str] = match kind {
-        ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
-        ProviderKind::Codex => &["resume"],
-        ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
+    opens(kind, args) && !has(args, &["--fork-session", "fork"])
+}
+
+fn has(args: &[String], options: &[&str]) -> bool {
+    let name = |arg: &str| {
+        arg.split_once('=')
+            .map_or(arg.len(), |(name, _)| name.len())
     };
-    let own = || args.iter().take_while(|arg| *arg != "--");
-    own().any(|arg| flags.contains(&arg.split_once('=').map_or(arg.as_str(), |(name, _)| name)))
-        && !own().any(|arg| arg == "--fork-session")
+    let mut own = args.iter().take_while(|arg| *arg != "--");
+    own.any(|arg| options.contains(&&arg[..name(arg)]))
 }
 
 /// The mode that a client's screen names below its prompt. Without the prompt it says

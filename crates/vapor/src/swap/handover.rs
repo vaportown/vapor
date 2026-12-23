@@ -222,6 +222,10 @@ pub(crate) struct Handover {
     /// The model and effort that each client last ran with in this session.
     #[serde(default)]
     pub kept: std::collections::BTreeMap<ProviderKind, super::running::Kept>,
+    /// The client of the model that the person picked last, if that isn't the one that the
+    /// session was started with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<ProviderKind>,
 }
 
 impl Handover {
@@ -452,6 +456,7 @@ mod tests {
             access_key: Some("secret-key".into()),
             limited: Default::default(),
             kept: Default::default(),
+            home: None,
             held: Default::default(),
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
