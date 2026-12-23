@@ -3439,7 +3439,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             chosen = format!("You chose {name} for this session. ");
         }
         let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
-        chosen + &why
+        let paid = accounts.iter().find(|login| {
+            chosen.is_empty()
+                && ranking::per_token(login)
+                && login.readiness == AccountReadiness::Ready
+                && (login.provider == self.config.provider || !self.config.pin_initial_provider)
+        });
+        let paid = paid.map(|login| {
+            let paid = availability::left_to_the_person(login);
+            format!(" {paid} To use it, choose this login for a new session on the Vapor screen.")
+        });
+        chosen + &why + &paid.unwrap_or_default()
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -7682,16 +7692,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // Nobody presses Enter for what a worker costs, or a session that opens again. Where the
-        // person starts one without the name of a login, one billed per token comes last.
-        let may_cost = std::cell::Cell::new(false);
+        // A login billed per token takes a session only when somebody named it: the person, the
+        // mission of a worker, or the conversation that opens again. A login of a client that the
+        // start can't use doesn't count as another one.
+        let named = opens.is_some() || only.is_some() || self.config.worker;
+        let crosses = req.allow_cross_provider || self.config.worker;
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            if own_login.as_ref() == Some(&login.id) {
+            let own = own_login.as_ref() == Some(&login.id);
+            if own && named {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            !may_cost.get() && now.person_only(&self.config, login)
-                || self.runs_less_on(login, &lists)
-                || opens.is_some() && self.opens_with_less_on(login, &lists)
+            let less = || {
+                self.runs_less_on(login, &lists)
+                    || opens.is_some() && self.opens_with_less_on(login, &lists)
+            };
+            now.person_only(&self.config, login, crosses) || !own && less()
         };
         loop {
             if !current() {
@@ -7770,16 +7785,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
-                }
-                if opens.is_none() && !self.config.worker && !may_cost.replace(true) {
-                    let paid = |id: &AccountId| {
-                        let mut logins = before.accounts.iter();
-                        logins.any(|l| l.id == *id && before.person_only(&self.config, l))
-                    };
-                    if before.accounts.iter().any(|login| paid(&login.id)) {
-                        (req.exclude_accounts).retain(|id| tried.contains(id) || !paid(id));
-                        continue;
-                    }
                 }
                 if at_limit || opens.is_none() {
                     return Ok(None);
