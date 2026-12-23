@@ -1476,7 +1476,7 @@ mod tests {
         t
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
         let want = "";
@@ -1527,7 +1527,7 @@ mod tests {
         }
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
     fn preview_follows_the_highlight_without_saving_a_default() {
         let mut t = Try::new();
@@ -1545,7 +1545,7 @@ mod tests {
         assert!(t.sent.is_empty());
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
     fn beside_the_list_stands_what_the_chosen_model_has_left() {
         let mut t = Try::new();
@@ -1586,7 +1586,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.beside(60), mission);
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
     fn each_login_beside_the_list_has_the_curve_of_its_week_when_there_are_rows() {
         let mut t = Try::new();

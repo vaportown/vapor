@@ -339,6 +339,7 @@ impl Chooser {
                     let mark = match m.cost() {
                         Cost::Included => None,
                         Cost::PerRequest => Some("$ "),
+                        Cost::Local if name == m.family.name() => None,
                         Cost::Local => Some("local "),
                     };
                     pieces.extend(mark.map(|mark| Piece::tap(Tone::Dim, mark, hit.tap())));

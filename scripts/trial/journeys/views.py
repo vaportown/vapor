@@ -10,7 +10,7 @@ from journeys import journey
 SIZES = (360, 93), (315, 87), (156, 82), (104, 39), (99, 82), (80, 40), (60, 40), (40, 50)
 # What opens a view, the words that must be in it at every size, and what goes back besides Esc
 VIEWS = {
-    "board": (lambda me: me.key("tab"), ("Claude", "Codex", "Antigravity", "Mission", "Effort", "Folder"), ()),
+    "models": (lambda me: me.key("tab"), ("Models", "Claude", "Codex", "Mission", "Effort"), ()),
     "names": (lambda me: me.type("Ask @s"), ("Sol", "Sonnet"), ("ctrl+u",)),
     "folder": (lambda me: me.type("Look into ~/"), ("~/",), ("ctrl+u",)),
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),

@@ -9,7 +9,7 @@ Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts 
 
 Run `vapor` in any Rex pane on macOS or Linux to open the screen in its own Rex group. If it's already open, Vapor brings it forward. Use `vapor --here` to open the screen in the current pane.
 
-- **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens a board to choose the client, the model, and the effort.
+- **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens the list of models, Shift+Tab raises the effort, and Up brings back earlier prompts.
 - **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
 - **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it.
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
@@ -58,7 +58,7 @@ vapor doctor
 
 ## Start a session
 
-Open a Rex pane in your project folder and run `vapor`. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The line under the prompt names the client, model, effort, and folder that Enter will use.
+Open a Rex pane in your project folder and run `vapor`. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The heading above the prompt names the client, model, and effort that Enter will use, and the login that takes the session with what it has left.
 
 Type `@` to see available names. If the list includes Sol, max, and the folder `api`, this prompt selects all three. Unknown names stay in the prompt.
 
