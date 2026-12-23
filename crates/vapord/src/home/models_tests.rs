@@ -616,6 +616,20 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
     assert_eq!(default(&again), want);
 }
 
+// [prompt.default] The person's Codex login is gone, and Claude Code remains.
+#[tokio::test]
+async fn a_saved_default_without_its_login_never_becomes_fable() {
+    let place = Place::new();
+    place
+        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .await;
+    let astra = choice(Family::Astra, Effort::Max, "/src/api");
+    set_default(&place.1, astra).await.unwrap();
+    let target = choices(&place.1).default.target;
+    let best = [Family::Astra, Family::Opus].map(Target::Model);
+    assert!(best.contains(&target), "{target:?}");
+}
+
 // [prompt.default]
 #[tokio::test]
 async fn another_model_stands_in_while_the_default_has_no_room() {

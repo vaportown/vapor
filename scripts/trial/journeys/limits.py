@@ -526,6 +526,13 @@ def codex_free_reset(home):
     home.check(home.calls("reset claimed")[0]["login"] == "ana@example.com", "it claimed the reset of another login")
 
 
+@journey("limit.wait", limit=270)
+def free_reset_silent(home):
+    """The same with a client whose last report is the menu that Vapor answered."""
+    home.set("quiet_menu", True)
+    free_reset(home)
+
+
 def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     """The person claims a reset at the maker, and Vapor sees it in its next reading. The session that waited goes on, hours before the old reset."""
     home.login(client, **{key: 90, key + "_resets": hours})
