@@ -97,18 +97,8 @@ CREATE TABLE IF NOT EXISTS mission_question_receipts (
     question TEXT NOT NULL,
     PRIMARY KEY(mission_id,question)
 );
-CREATE TRIGGER IF NOT EXISTS mission_forum_insert AFTER INSERT ON plugin_forum__questions
-WHEN NEW.answer IS NOT NULL
-BEGIN
-    UPDATE mission_records SET due=affordable_at
-    WHERE waiting_question=NEW.id AND project=NEW.project;
-END;
-CREATE TRIGGER IF NOT EXISTS mission_forum_answer AFTER UPDATE OF answer ON plugin_forum__questions
-WHEN NEW.answer IS NOT NULL AND OLD.answer IS NOT NEW.answer
-BEGIN
-    UPDATE mission_records SET due=affordable_at
-    WHERE waiting_question=NEW.id AND project=NEW.project;
-END;
+DROP TRIGGER IF EXISTS mission_forum_insert;
+DROP TRIGGER IF EXISTS mission_forum_answer;
 CREATE TABLE IF NOT EXISTS mission_forum_wakes (
     effect TEXT PRIMARY KEY,
     post TEXT NOT NULL,
@@ -116,11 +106,6 @@ CREATE TABLE IF NOT EXISTS mission_forum_wakes (
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS mission_forum_wake_post ON mission_forum_wakes(post);
-
-CREATE INDEX IF NOT EXISTS forum_open_questions
-ON plugin_forum__questions(project, updated_at_secs DESC, id) WHERE answer IS NULL;
-CREATE INDEX IF NOT EXISTS forum_active_tasks
-ON plugin_forum__tasks(project, updated_at_secs DESC, id) WHERE status IN ('claimed','in_progress');
 -- Pass history reads newest first by (started, rowid); read backwards, this index gives
 -- that order. It replaces mission_pass_history, which ordered same-second passes by id.
 -- Rows in mission_runs are never deleted or rebuilt, so rowid is insertion order; a
