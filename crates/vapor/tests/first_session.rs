@@ -178,6 +178,8 @@ impl Daemon {
             summary: String::new(),
             mission: None,
             role: None,
+            login: None,
+            branch: None,
         };
         state.sessions = self.started.lock().unwrap().iter().map(session).collect();
         state

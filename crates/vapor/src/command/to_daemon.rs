@@ -151,16 +151,17 @@ mod tests {
             let request = serde_json::json!({"pid": pid, "session_id": "s", "cwd": "/w",
                 "account_id": "claude:work", "provider": "claude"});
             let request = serde_json::from_value(request).unwrap();
-            says.send(ToDaemon::Register(Registration::Adopt(request)))
+            let message = ToDaemon::Register(Registration::Adopt(request));
+            assert!(says.send(message).is_ok());
         };
-        registers(1).unwrap();
+        registers(1);
         for status in [503, 409, 500, 403] {
             assert_eq!(answers(&listener, status).await, 1);
         }
         // A newer one takes the place of the one that waits.
-        registers(2).unwrap();
+        registers(2);
         assert_eq!(answers(&listener, 503).await, 2);
-        registers(3).unwrap();
+        registers(3);
         loop {
             match answers(&listener, 503).await {
                 2 => continue,
