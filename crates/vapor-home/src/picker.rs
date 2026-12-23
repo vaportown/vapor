@@ -9,10 +9,11 @@ use crate::names::{Word, last, words};
 use crate::view::{CHOICE, CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
 use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
 use vapor_core::choice;
 use vapor_core::usage_outlook::{back, client_left, when};
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, Home, Login, Model, ModelRow, Room, Target, Window,
+    Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
 };
 
 /// From this width on, the board has a column for usage and names the exact release.
@@ -263,10 +264,26 @@ fn tail_by(path: &str, width: usize, mut cells: impl FnMut(&str) -> usize) -> St
     }
 }
 
-/// When something that can't start comes back.
-fn away(room: Room, cx: &Cx) -> Option<String> {
-    match room {
+/// A hold and an empty login both give the model no room. When logins differ,
+/// the board doesn't know which of them offer this model.
+fn on_hold(target: Target, home: &Home) -> bool {
+    let Target::Model(family) = target else {
+        return false;
+    };
+    let mut logins = home
+        .usage
+        .logins
+        .iter()
+        .filter(|l| l.client == family.client())
+        .peekable();
+    logins.peek().is_some() && logins.all(|l| matches!(l.state, LoginState::OnHold { .. }))
+}
+
+/// Why something can't start, or when it comes back.
+fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
+    match room(target, home) {
         Room::Ready => None,
+        Room::UsedUp { .. } if on_hold(target, home) => Some("on hold".into()),
         Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
         Room::UsedUp { until: None } => Some("no room".into()),
         Room::NoLogin => Some("signed out".into()),
@@ -280,10 +297,16 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
     Some(match room(target, home) {
         Room::Ready => return None,
         Room::NoLogin => format!("No signed-in login offers {name}."),
-        Room::UsedUp { until: None } => format!("No login has room for {name}."),
-        Room::UsedUp { until: Some(at) } => {
-            let back = back(at, cx.now, cx.utc_offset);
-            format!("No login has room for {name}. It's {back}.")
+        Room::UsedUp { until } => {
+            let why = if on_hold(target, home) {
+                format!("Every login for {name} is on hold.")
+            } else {
+                format!("No login has room for {name}.")
+            };
+            match until {
+                Some(at) => format!("{why} It's {}.", back(at, cx.now, cx.utc_offset)),
+                None => why,
+            }
         }
     })
 }
@@ -315,7 +338,7 @@ pub(crate) fn choice_line(
     let usual = Pick::default().choice(home);
     let tone = |same: bool| if same { Tone::Dim } else { Tone::Changed };
     let mut left = Vec::new();
-    let mut note = away(room(choice.target, home), cx).map(|back| Piece::new(Tone::Low, back));
+    let mut note = away(choice.target, home, cx).map(|back| Piece::new(Tone::Low, back));
     match choice.target {
         Target::Mission => {
             left.push(Piece::new(tone(usual.target == choice.target), "Mission"));
@@ -661,7 +684,7 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     lines[0].right.extend(release);
 
     let all = &home.usage.logins;
-    let order = model.iter().flat_map(|m| &m.order);
+    let order = model.iter().flat_map(|m| m.order_for(choice.effort));
     let login = |id: &String| all.iter().find(|login| login.id == *id);
     let logins: Vec<_> = order.filter_map(login).collect();
     let names: Vec<_> = logins.iter().map(|login| usage::name(login, all)).collect();
@@ -730,20 +753,18 @@ fn login_rows(login: &Login, name: &str, family: Family, cx: &Cx) -> Vec<Line> {
 
 /// What stands at the end of a client's row.
 fn note(row: &ModelRow, target: Target, home: &Home, cx: &Cx) -> Option<Piece> {
-    let chosen = row
-        .models
-        .iter()
-        .find(|m| target == Target::Model(m.family));
-    if let Some(back) = chosen.and_then(|m| away(m.room, cx)) {
+    if row.models.iter().any(|m| target == Target::Model(m.family))
+        && let Some(back) = away(target, home, cx)
+    {
         return Some(Piece::new(Tone::Low, back));
     }
     // The client is away while all of its models are, until the first one is back.
-    let first = row.models.iter().map(|m| m.room).min_by_key(|r| match r {
+    let first = row.models.iter().min_by_key(|m| match m.room {
         Room::Ready => (0, 0),
         Room::UsedUp { until } => (1, until.unwrap_or(u64::MAX)),
         Room::NoLogin => (2, 0),
     });
-    let words = match first.and_then(|room| away(room, cx)) {
+    let words = match first.and_then(|m| away(Target::Model(m.family), home, cx)) {
         Some(back) => back,
         None if row.models.iter().any(|m| pays(m.family)) => "pay per use".into(),
         None => format!("{}% left", client_left(&home.usage.logins, row.client)?),
@@ -821,7 +842,7 @@ pub(crate) fn list(names: &[Word], at: usize, home: &Home, cx: &Cx, me: Option<&
             (_, Some(Target::Model(family))) => family.client().name().into(),
             _ => "a manager picks models".into(),
         };
-        let back = target.and_then(|t| away(room(t, home), cx));
+        let back = target.and_then(|t| away(t, home, cx));
         let tone = match &back {
             _ if i == at => Tone::On,
             None => Tone::Text,
@@ -847,6 +868,8 @@ pub(crate) fn list(names: &[Word], at: usize, home: &Home, cx: &Cx, me: Option<&
 pub(crate) struct Folders {
     field: Field,
     at: usize,
+    /// Only this Tab can still add letters. Editing or closing the field drops it.
+    pending: Option<Arc<OnceLock<String>>>,
 }
 
 impl Folders {
@@ -854,19 +877,51 @@ impl Folders {
         Self {
             field: Field::one_line(),
             at: 0,
+            pending: None,
+        }
+    }
+
+    fn path(typed: &str, me: Option<&str>) -> Option<String> {
+        match (typed.strip_prefix('~'), me) {
+            (Some(rest), Some(me)) if rest.is_empty() || rest.starts_with('/') => {
+                Some(format!("{me}{rest}"))
+            }
+            _ => typed.starts_with('/').then(|| typed.to_owned()),
+        }
+    }
+
+    /// Tab on a search or on another highlighted row still picks that folder.
+    pub(crate) fn complete(
+        &mut self,
+        me: Option<&str>,
+        reader: Option<&mut crate::run::FolderReader>,
+    ) -> bool {
+        let typed = self.field.text();
+        let Some(path) = Self::path(typed, me).filter(|_| self.at == 0) else {
+            return false;
+        };
+        if self.field.at() != typed.len() || self.pending.is_some() {
+            return true;
+        }
+        if typed == "~" {
+            self.field.insert("/");
+        } else if let Some(reader) = reader {
+            self.pending = Some(reader.lookup(path));
+        }
+        true
+    }
+
+    pub(crate) fn completed(&mut self) {
+        if let Some(rest) = self.pending.as_ref().and_then(|p| p.get()) {
+            self.field.insert(rest);
+            self.pending = None;
         }
     }
 
     /// The path that was typed, if it is one, and then the folders that have these letters.
     fn matches(&self, home: &Home, me: Option<&str>) -> Vec<String> {
         let typed = self.field.text().trim();
-        let path = match (typed.strip_prefix('~'), me) {
-            (Some(rest), Some(me)) if rest.is_empty() || rest.starts_with('/') => {
-                Some(format!("{me}{rest}"))
-            }
-            _ => typed.starts_with('/').then(|| typed.to_owned()),
-        };
-        let path = path.map(|p| match p.trim_end_matches('/') {
+        let path = Self::path(typed, me).map(|p| match p.trim_end_matches('/') {
             "" => "/".to_owned(),
             p => p.to_owned(),
         });
@@ -878,15 +933,21 @@ impl Folders {
     }
 
     pub(crate) fn chosen(&self, home: &Home, me: Option<&str>) -> Option<String> {
+        // Enter arriving with Tab must not choose the unfinished path.
+        if self.pending.is_some() {
+            return None;
+        }
         self.matches(home, me).into_iter().nth(self.at)
     }
 
     pub(crate) fn paste(&mut self, text: &str) {
+        self.pending = None;
         self.field.paste(text);
         self.at = 0;
     }
 
     pub(crate) fn key(&mut self, key: Key, home: &Home, cx: &Cx, me: Option<&str>) {
+        self.pending = None;
         let len = self.matches(home, me).len();
         match key.code {
             Code::Up | Code::Down => self.at = around(self.at, len, key.code == Code::Down),
@@ -1045,6 +1106,46 @@ pub(crate) mod tests {
         home.models[0].models[0].room = Room::UsedUp { until: None };
         home.models[0].models[1].room = Room::NoLogin;
         assert_eq!(note(&home, sol), Some(("no room".into(), Tone::Dim)));
+    }
+
+    /// Claude has one login with room left, and the person put it on hold.
+    pub(crate) fn hold_claude(home: &mut Home, until: Option<u64>) {
+        let logins = &mut home.usage.logins;
+        let login = logins
+            .iter_mut()
+            .find(|l| l.client == Client::Claude)
+            .unwrap();
+        login.state = LoginState::OnHold {
+            until,
+            reason: String::new(),
+        };
+        for model in &mut home.models[0].models {
+            model.room = Room::UsedUp { until };
+            model.order.clear();
+        }
+    }
+
+    #[test]
+    fn a_timed_hold_explains_the_wait_only_if_every_login_is_held() {
+        let mut home = sample();
+        hold_claude(&mut home, Some(CX.now + 3_600));
+        let pick = Pick::default();
+        let opus = pick.choice(&home).target;
+        assert_eq!(away(opus, &home, &CX).as_deref(), Some("on hold"));
+        assert_eq!(
+            refusal(&pick, &home, &CX).as_deref(),
+            Some("Every login for Opus is on hold. It's back at 4:20pm.")
+        );
+
+        let empty = |l: &Login| l.client == Client::Claude && l.state == LoginState::Empty;
+        let other = crate::sample::quiet()
+            .usage
+            .logins
+            .into_iter()
+            .find(empty)
+            .unwrap();
+        home.usage.logins.push(other);
+        assert_eq!(away(opus, &home, &CX).as_deref(), Some("back at 4:20pm"));
     }
 
     #[test]

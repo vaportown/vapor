@@ -14,7 +14,7 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use vapor_core::mission_routing::ModelFamily;
+use vapor_core::{mission_routing::ModelFamily, secrets::redact_secrets};
 use vapor_proto::{
     AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind, SessionId,
     chapters::SummaryObservation,
@@ -299,11 +299,10 @@ async fn source(job: &Job<'_>, metadata_only: bool) -> Result<Selected, &'static
     Ok(ready)
 }
 
-async fn cleaned(state: &DaemonState, text: &str) -> Result<String, &'static str> {
-    state
-        .checked_name_text(history::scrub(text))
-        .await
-        .map_err(|_| "withheld")
+/// `text` without secrets and personal details. The filter for secrets runs first, because
+/// the other one cuts a long text.
+fn cleaned(text: &str) -> String {
+    history::scrub(&redact_secrets(text))
 }
 
 // A login or quota reset can arrive after the last session event. Only defer
@@ -908,10 +907,7 @@ impl Job<'_> {
         }
     }
 
-    async fn selection(
-        &self,
-        selected: Selected,
-    ) -> Result<(String, String, String), &'static str> {
+    fn selection(selected: Selected) -> Result<(String, String, String), &'static str> {
         let prompt = summary_request(&selected.segments);
         let (mut answers, mut captions) = (Vec::new(), Vec::new());
         for segment in selected.segments {
@@ -925,9 +921,9 @@ impl Job<'_> {
                 captions.push(a.caption()?);
             }
         }
-        let prompt = cleaned(self.state, &prompt).await?;
-        let answer = cleaned(self.state, &answers.join("\n")).await?;
-        let labels = cleaned(self.state, &captions.join("\n")).await?;
+        let prompt = cleaned(&prompt);
+        let answer = cleaned(&answers.join("\n"));
+        let labels = cleaned(&captions.join("\n"));
         if labels.lines().count() != captions.len()
             || prompt.trim().is_empty()
             || (answer.trim().is_empty() && labels.trim().is_empty())
@@ -979,7 +975,7 @@ impl Job<'_> {
             return Err("capacity");
         }
         let selected = source(self, false).await?;
-        let (prompt, answer, labels) = self.selection(selected).await?;
+        let (prompt, answer, labels) = Self::selection(selected)?;
         let (model_request, model_answer) =
             model_text(&prompt, &answer, &labels, self.grant.max_microfuel);
         // Build both sizes from the same verified source so every
@@ -994,8 +990,8 @@ impl Job<'_> {
         // Keep the local preview independent of helper truncation.
         let preview = local_preview(&self.grant.session_id, answer, labels);
         let missing_chapter = current == limit::NO_CHAPTER;
-        let current = cleaned(self.state, limit::chapter_input(&current)).await?;
-        let old = cleaned(self.state, limit::chapter_input(&old)).await?;
+        let current = cleaned(limit::chapter_input(&current));
+        let old = cleaned(limit::chapter_input(&old));
         let session_id = format!(
             "system-summary-{}-{}",
             self.grant.exchange_id, self.grant.source_revision
@@ -1065,7 +1061,7 @@ impl Job<'_> {
         if let Some(summary) = attempt.turn_only {
             // Preserve the last verified revision just as for local excerpts.
             source(self, true).await?;
-            let summary = cleaned(self.state, &summary).await?;
+            let summary = cleaned(&summary);
             return self.publish_local(record, generation, prev, summary).await;
         }
         let digest = attempt.digest.ok_or("unqualified")?;
@@ -1073,18 +1069,18 @@ impl Job<'_> {
         source(self, true).await?;
         self.verify_context(&record, generation, prev).await?;
         let text = DigestText {
-            short_turn: cleaned(self.state, &digest.turn_summary).await?,
+            short_turn: cleaned(&digest.turn_summary),
             chapter: ChapterText {
-                title: cleaned(self.state, &digest.chapter_title).await?,
-                summary: cleaned(self.state, &digest.chapter_summary).await?,
+                title: cleaned(&digest.chapter_title),
+                summary: cleaned(&digest.chapter_summary),
             },
             finalized: match digest.finalized_chapter {
                 // The helper was shown no previous chapter. A boundary can
                 // close that entry, but it cannot supply unseen content.
                 Some(_) if missing_chapter => Some(self.local_chapter(prev).await?),
                 Some(previous) => Some(ChapterText {
-                    title: cleaned(self.state, &previous.title).await?,
-                    summary: cleaned(self.state, &previous.summary).await?,
+                    title: cleaned(&previous.title),
+                    summary: cleaned(&previous.summary),
                 }),
                 None => None,
             },
@@ -1151,7 +1147,7 @@ impl Job<'_> {
             return Err("unqualified");
         }
         let selected = source(self, false).await?;
-        let (_, answer, captions) = self.selection(selected).await?;
+        let (_, answer, captions) = Self::selection(selected)?;
         let line = vapor_core::activity::shorten_message(
             if crate::trail::prefer_attachment_caption(
                 &self.grant.session_id,
@@ -1168,7 +1164,7 @@ impl Job<'_> {
             .take(38)
             .collect::<Vec<_>>()
             .join(" ");
-        let line = cleaned(self.state, &line).await?;
+        let line = cleaned(&line);
         let short_turn = if line.trim().is_empty() {
             "Summary unavailable. Open the original reply.".to_string()
         } else {
@@ -1412,6 +1408,14 @@ fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
     for (sid, answer) in [("codex:fixture", prose), ("claude:fixture", placeholder)] {
         assert_eq!(preview(sid, answer, labels), format!("{answer}\n{labels}"));
     }
+}
+
+#[test]
+fn a_summary_loses_a_secret_before_a_long_text_is_cut() {
+    assert_eq!(cleaned("Set DB_PASS=hunter2."), "Set DB_PASS=[redacted].");
+    // The filter for personal details reads 64 KiB, which end within this key.
+    let text = format!("{}Kf8sQz2LmX9vTb4R", "word ".repeat(13_105));
+    assert!(!cleaned(&text).contains("Kf8"));
 }
 
 #[test]

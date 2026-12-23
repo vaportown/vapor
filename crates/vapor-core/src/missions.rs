@@ -243,15 +243,21 @@ pub enum Why {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tell {
     pub text: String,
-    /// When it was typed.
+    /// When the current wait for delivery began.
     #[serde(default)]
     pub at: Option<Secs>,
     /// The key under which it was typed.
     #[serde(default)]
     pub key: String,
-    /// The worker's newest finished turn at that time.
+    /// The newest finished turn before delivery.
     #[serde(default)]
     pub after: Option<String>,
+    /// A live claim can still be settled. Recheck it on every read.
+    #[serde(skip)]
+    pub claimed: bool,
+    /// The wrapper confirmed receipt of this key in this session.
+    #[serde(default)]
+    pub delivered: bool,
 }
 
 /// What the program does about the mission's chat. The mission carries on without it.
@@ -375,6 +381,9 @@ pub enum Folder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenSession {
     pub doing: Doing,
+    /// A worker outside the mission's current folder keeps its real directory.
+    /// The flag says whether another mission is using that directory.
+    pub elsewhere: Option<(std::path::PathBuf, bool)>,
     /// Its newest finished turn, and what it answered.
     pub turn: Option<(String, String)>,
     /// How long it has shown no sign of life. Time in which the computer sleeps doesn't count.
@@ -444,7 +453,7 @@ pub enum Pane {
     Never(String),
     /// No login has room for its model at the moment. Ask again later, under the same key.
     Later(String),
-    /// This computer is in the way, such as a failing Git or a full disk. Nobody asked Rex.
+    /// A failing Git or a full disk stopped this attempt before it reached Rex.
     Stuck(String),
 }
 
@@ -534,6 +543,14 @@ impl Step {
 }
 
 impl Worker {
+    /// The first opening's key is its session ID. Rex can have that pane
+    /// before the daemon has saved the reply. A retry keeps the session ID.
+    pub fn observed_session(&self) -> Option<&str> {
+        self.session
+            .as_deref()
+            .or_else(|| matches!(self.stage, Stage::Opening { .. }).then_some(self.key.as_str()))
+    }
+
     fn expect_result(&mut self, after: u64) {
         self.result_after = after;
         self.wrote_result = false;
@@ -572,9 +589,16 @@ impl Worker {
             })
     }
 
+    /// A queued start has no claim. An open pane releases its directory only
+    /// once its work has finished and the result is accounted for.
+    pub fn uses_folder(&self, sessions: &BTreeMap<String, SeenSession>) -> bool {
+        self.holds_place() && !self.rests(self.session.as_ref().and_then(|id| sessions.get(id)))
+    }
+
     /// Keeps what it was told for its next pane.
     fn keep_words(&mut self) {
-        let told = self.tell.take().map(|t| t.text);
+        // Resume a delivered instruction in its conversation without repeating it.
+        let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
         if self.ran {
             let words: Vec<String> = self.say.take().into_iter().chain(told).collect();
             self.say = Some(if words.is_empty() {
@@ -600,7 +624,7 @@ impl Manager {
     /// Only a manager read in full may decide anything or release a folder.
     pub fn decode(json: &str) -> Result<Self, &'static str> {
         const WHY: &str = "Vapor can't read this mission's saved worker records. \
-                           The mission is paused. Its workers may still be running.";
+                           Vapor will keep trying. Its workers may still be running.";
         // Serde also accepts a positional array for a struct with default fields.
         if !json.trim_start().starts_with('{') {
             return Err(WHY);
@@ -669,8 +693,7 @@ impl Manager {
 
     /// Whether a worker of this mission is busy in the mission's folder.
     pub fn works(&self, sessions: &BTreeMap<String, SeenSession>) -> bool {
-        let rests = |w: &Worker| w.rests(w.session.as_ref().and_then(|id| sessions.get(id)));
-        self.workers.iter().any(|w| w.holds_place() && !rests(w))
+        self.workers.iter().any(|w| w.uses_folder(sessions))
     }
 
     /// The logins to use only when nothing else has room.
@@ -831,6 +854,18 @@ impl<'a> View<'a> {
         let workers = &mut work.step.manager.workers;
         let i = workers.iter().position(|w| w.key == key)?;
         let worker = &mut workers[i];
+        // A failed local check on replay says nothing about the earlier
+        // request. Keep its place until the session opens or is fenced.
+        let pane = if matches!(pane, Pane::Stuck(_) | Pane::Later(_))
+            && matches!(worker.stage, Stage::Opening { asked: false, .. })
+            && let Some(id) = worker.observed_session()
+            && let Some(session) = self.seen.sessions.get(id)
+            && !matches!(session.doing, Doing::Closed(_))
+        {
+            Pane::Asked(id.to_owned())
+        } else {
+            pane
+        };
         match (pane, &mut worker.stage) {
             (Pane::Asked(session), Stage::Opening { since, asked }) => {
                 (*asked, *since) = (true, self.now);
@@ -907,6 +942,35 @@ impl<'a> View<'a> {
         Ok((step, name))
     }
 
+    /// A resumed worker and a follow-up use the session's directory. New
+    /// workers use the mission's current folder, or a new Git worktree.
+    fn folder_free(&self, workers: &[Worker], index: usize) -> bool {
+        let place = |worker: &Worker| {
+            let session = self.seen.sessions.get(worker.observed_session()?)?;
+            session.elsewhere.as_ref()
+        };
+        let here = place(&workers[index]);
+        match here {
+            Some((_, true)) => return false,
+            None => match self.seen.folder {
+                Folder::Own => return true,
+                Folder::Shared { taken: true } => return false,
+                Folder::Shared { taken: false } => {}
+            },
+            _ => {}
+        }
+        let pending = |w: &Worker| matches!(w.stage, Stage::Opening { asked: false, .. });
+        !workers.iter().enumerate().any(|(i, worker)| {
+            // Several starts planned for separate worktrees can now share
+            // one directory. Let the first open and the others wait.
+            if i == index || (i > index && pending(worker) && pending(&workers[index])) {
+                return false;
+            }
+            place(worker).map(|p| &p.0) == here.map(|p| &p.0)
+                && worker.uses_folder(&self.seen.sessions)
+        })
+    }
+
     /// What the stored record asks for outside the store.
     pub fn todo(self) -> Vec<Do> {
         let View {
@@ -916,8 +980,6 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
-        let may_type = mission.status == Status::Active
-            && !matches!(self.seen.folder, Folder::Shared { taken: true });
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -935,14 +997,18 @@ impl<'a> View<'a> {
                 session: chat.clone(),
             });
         }
-        for worker in &manager.workers {
+        for (i, worker) in manager.workers.iter().enumerate() {
             let (key, session) = (worker.key.clone(), worker.session.clone());
             match &worker.stage {
-                Stage::Opening { asked: false, .. } if may_open => todo.push(Do::Open {
-                    key,
-                    worker: worker.name.clone(),
-                    session,
-                }),
+                Stage::Opening { asked: false, .. }
+                    if may_open && self.folder_free(&manager.workers, i) =>
+                {
+                    todo.push(Do::Open {
+                        key,
+                        worker: worker.name.clone(),
+                        session,
+                    })
+                }
                 // Vapor may have asked for it, and stopped before it could note that.
                 Stage::Opening { asked: false, .. } if mission.status != Status::Active => {
                     todo.push(Do::Settle { key, session });
@@ -955,8 +1021,11 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open if may_type && worker.owes => {
+                Stage::Open if mission.status == Status::Active && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
+                        && self.folder_free(&manager.workers, i)
+                        && !tell.claimed
+                        && !tell.delivered
                         && tell.at.is_some_and(|at| !passed(now, at, TYPED))
                         && let Some(seen) = self.seen.sessions.get(session)
                         && matches!(seen.doing, Doing::Idle { .. })
@@ -1284,6 +1353,9 @@ impl<'a> Work<'a> {
                 None | Some(Doing::Opening) => return,
                 Some(_) => worker.stage = Stage::Open,
             },
+            // The result can arrive before the wrapper's acknowledgement.
+            // Keep the preceding turn as the boundary until the claim settles.
+            Stage::Open if worker.tell.as_ref().is_some_and(|t| t.claimed) => return,
             Stage::Open => {}
             Stage::Ended { why, closing } => {
                 let gone = matches!(doing, None | Some(Doing::Closed(_)));
@@ -1309,19 +1381,21 @@ impl<'a> Work<'a> {
             worker.ran = true;
             worker.say = None;
         }
+        if let Some(tell) = &mut worker.tell
+            && tell.delivered
+        {
+            // End the timeout and save the receipt in this step. The inbox
+            // retains it for only a week, and a worker can wait longer.
+            tell.at = None;
+            worker.owes = true;
+        }
         self.report(i, session);
         self.silence(i, session);
         self.landing(i, session);
         match &session.doing {
             Doing::Idle { .. } => self.tell(i, session),
-            Doing::Working => {
-                let tell = &mut self.step.manager.workers[i].tell;
-                if tell.as_ref().is_some_and(|t| t.at.is_some()) {
-                    *tell = None;
-                }
-            }
             Doing::Closed(how) => self.closed(i, how),
-            Doing::Opening | Doing::Asking | Doing::WaitingForUsage => {}
+            Doing::Opening | Doing::Working | Doing::Asking | Doing::WaitingForUsage => {}
         }
     }
 
@@ -1345,8 +1419,19 @@ impl<'a> Work<'a> {
         }
         worker.expect_result(self.view.mission.last_line);
         worker.reported = Some(turn.clone());
-        // Text that was typed since then is more work.
-        worker.owes = worker.tell.as_ref().is_some_and(|tell| tell.at.is_some());
+        // The worker may have finished and lost its pane between two looks.
+        // Settle the instruction before deciding whether to reopen the pane.
+        if worker
+            .tell
+            .as_ref()
+            .is_some_and(|tell| tell.delivered && tell.after.as_ref() != Some(turn))
+        {
+            worker.tell = None;
+        }
+        worker.owes = worker
+            .tell
+            .as_ref()
+            .is_some_and(|tell| tell.delivered || tell.at.is_some());
         if worker.failed >= WORKER_FAILURES {
             self.step
                 .withdraw
@@ -1375,7 +1460,7 @@ impl<'a> Work<'a> {
         // An idle one that never began owes its work too.
         let works = match session.doing {
             Doing::Working | Doing::Opening => true,
-            Doing::Idle { .. } => worker.owes && worker.tell.is_none(),
+            Doing::Idle { .. } => worker.owes && worker.tell.as_ref().is_none_or(|t| t.delivered),
             _ => false,
         };
         let silent = works && session.silent >= SILENT;
@@ -1404,16 +1489,24 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && self.folder_free(Some(i));
+        let ready = self.active() && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
         let worker = &mut manager.workers[i];
         let ready = ready && now >= worker.retry_at;
         let Some(tell) = &mut worker.tell else {
             return;
         };
+        if tell.delivered {
+            return;
+        }
         match tell.at {
-            // A turn ran since. The worker may have finished it between two looks.
-            Some(_) if tell.after != turn => worker.tell = None,
+            // A different turn ran before delivery. Keep the same inbox key and
+            // give the wrapper time to type at this new prompt.
+            Some(_) if turn.is_some() && tell.after != turn => {
+                tell.after = turn;
+                tell.at = Some(now);
+                worker.owes = true;
+            }
             // Text that started nothing waits, and leaves the folder to others.
             Some(at) if !ready && passed(now, at, TYPED) => worker.owes = false,
             _ if !ready => {}
@@ -1443,7 +1536,7 @@ impl<'a> Work<'a> {
             How::Person => Why::Closed,
             How::Group => Why::Group,
             How::LaunchFailed(why) => return self.failed(i, why),
-            How::Quit if owes => Why::Finished,
+            How::Quit if owes && worker.tell.as_ref().is_none_or(|t| t.delivered) => Why::Finished,
             // Nothing is lost when its work was done.
             _ if !owes && worker.tell.is_none() => Why::Finished,
             How::Crashed(why) => return self.failed(i, why),
@@ -1454,7 +1547,7 @@ impl<'a> Work<'a> {
                 return;
             }
         };
-        worker.tell = None;
+        (worker.tell, worker.owes) = (None, false);
         worker.stage = Stage::Ended {
             why,
             closing: false,
@@ -1612,16 +1705,6 @@ impl<'a> Work<'a> {
         worker.rests(self.seen(worker.session.as_ref()))
     }
 
-    /// Whether a worker may start to work in the mission's folder.
-    fn folder_free(&self, but: Option<usize>) -> bool {
-        let Folder::Shared { taken } = self.view.seen.folder else {
-            return true;
-        };
-        let workers = &self.step.manager.workers;
-        let in_it = |i: usize| Some(i) != but && workers[i].holds_place() && !self.at_rest(i);
-        !taken && !(0..workers.len()).any(in_it)
-    }
-
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
         if !self.view.seen.rex {
@@ -1629,16 +1712,17 @@ impl<'a> Work<'a> {
         }
         loop {
             let workers = &self.step.manager.workers;
-            let ready = |w: &Worker| w.stage == Stage::Queued && w.retry_at <= self.view.now;
-            let Some(i) = workers.iter().position(ready) else {
+            let Some(i) = (0..workers.len()).find(|&i| {
+                let worker = &workers[i];
+                worker.stage == Stage::Queued
+                    && worker.retry_at <= self.view.now
+                    && self.view.folder_free(workers, i)
+            }) else {
                 return;
             };
             let open = workers.iter().filter(|w| w.holds_place()).count();
             if open >= self.view.mission.max_workers.max(1) as usize {
                 return self.make_room();
-            }
-            if !self.folder_free(None) {
-                return;
             }
             let worker = &mut self.step.manager.workers[i];
             worker.panes += 1;
@@ -1693,7 +1777,7 @@ impl<'a> Work<'a> {
                     .is_some_and(|s| s.doing == Doing::Working);
                 !works && !its.is_some_and(|w| w.scheduled)
             }
-            EntryKind::Decision => e.author == Author::Person,
+            EntryKind::Decision => e.author == Author::Person && !permission(e),
             EntryKind::Note | EntryKind::Question => false,
         }
     }
@@ -1744,8 +1828,13 @@ impl<'a> Work<'a> {
             .last_line
             .saturating_sub(mission.read_to)
             .saturating_sub(self.view.manager.read_ahead.len() as u64);
-        if !due && waking.is_empty() && pending < 100 {
-            return;
+        if !due && waking.is_empty() {
+            // All personal decisions are in the snapshot, even beyond the
+            // first page. Permission receipts don't fill the backlog either.
+            let permissions = unread.clone().filter(|e| permission(e)).count() as u64;
+            if pending.saturating_sub(permissions) < 100 {
+                return;
+            }
         }
         if let Some(at) = self.held_back() {
             self.wait = Some(at);
@@ -1809,7 +1898,8 @@ impl<'a> Work<'a> {
         let (now, unread) = (self.view.now, self.view.new_entries());
         let manager = &mut self.step.manager;
         let trouble = &manager.trouble;
-        let person = |e: &&Entry| matches!(e.author, Author::Person | Author::Chat);
+        let person =
+            |e: &&Entry| matches!(e.author, Author::Person | Author::Chat) && !permission(e);
         // A person's log command writes a Message. Pause and resume write Notes.
         // Only a new request earns an extra turn, even across a crash or a failed reply.
         let requested = unread.clone().any(|e| {
@@ -1866,7 +1956,7 @@ impl<'a> Work<'a> {
                  and Vapor tries again in {hours} {}. The last error: {}",
                 trouble.failed,
                 if hours == 1 { "hour" } else { "hours" },
-                head(&trouble.why, HEADLINE),
+                failure_reason(&trouble.why),
             );
             self.step.asks.push(Question {
                 key: FAILING.into(),
@@ -1878,14 +1968,23 @@ impl<'a> Work<'a> {
 
     fn apply(&mut self, turn: &Turn, answer: &ManagerAnswer, next: Secs) -> Result<(), String> {
         let View { mission, now, .. } = self.view;
-        let status = one_line(&answer.status, HEADLINE);
+        let status = head(&one_line(&answer.status), HEADLINE);
         if status.is_empty() {
             return Err("The status is empty.".into());
         }
         if answer.actions.len() > MAX_ACTIONS {
             return Err(format!("More than {MAX_ACTIONS} actions."));
         }
-        for act in &answer.actions {
+        for (i, act) in answer.actions.iter().enumerate() {
+            // Storage withdraws old questions before opening new ones. A
+            // later withdrawal cancels this ask, including its log entry.
+            if let Act::Ask { key, .. } = act
+                && answer.actions[i + 1..]
+                    .iter()
+                    .any(|later| matches!(later, Act::Withdraw { key: other } if other == key))
+            {
+                continue;
+            }
             self.act(&Author::Manager, act)?;
         }
         if status != mission.status_line {
@@ -1982,8 +2081,8 @@ impl<'a> Work<'a> {
                     return Err("Text for a worker has 1 to 8,000 bytes.".into());
                 }
                 let worker = &mut self.step.manager.workers[i];
-                // Text that was typed but not taken goes in again with the new one.
-                let text = match worker.tell.take() {
+                // Only unconfirmed words belong in a new instruction.
+                let text = match worker.tell.take().filter(|t| !t.delivered) {
                     Some(old) => format!("{}\n{text}", old.text),
                     None => text.to_owned(),
                 };
@@ -2040,15 +2139,20 @@ impl<'a> Work<'a> {
                 question,
                 choices,
             } => {
-                self.step.asks.push(Question {
-                    key: key.clone(),
-                    question: question.clone(),
-                    choices: choices.clone(),
-                });
+                let question = question_text(question, true);
+                let choices: Vec<_> = choices
+                    .iter()
+                    .map(|choice| question_text(choice, false))
+                    .collect();
                 let mut text = format!("Asked the person ({key}): {question}");
                 if !choices.is_empty() {
                     text += &format!(" [{}]", choices.join(" / "));
                 }
+                self.step.asks.push(Question {
+                    key: key.clone(),
+                    question,
+                    choices,
+                });
                 self.line(by.clone(), EntryKind::Question, text, None);
             }
             Act::Withdraw { key } => {
@@ -2078,7 +2182,9 @@ impl<'a> Work<'a> {
             self.step.manager.turn = None;
             self.step.manager.empty = None;
         }
-        if self.step.status == Status::Archived && !self.step.manager.archived {
+        // The chat can reopen and be archived again between looks while
+        // an earlier close is still waiting for a worker.
+        if self.step.status == Status::Archived {
             self.step.manager.archived = true;
             for i in 0..self.step.manager.workers.len() {
                 let worker = &mut self.step.manager.workers[i];
@@ -2139,16 +2245,45 @@ fn retry_at(now: Secs, failures: u32) -> Secs {
     now.saturating_add(delay.min(6 * HOUR))
 }
 
+// Other personal decisions, including closing a worker, also name a session.
+fn permission(entry: &Entry) -> bool {
+    entry.author == Author::Person
+        && entry.kind == EntryKind::Decision
+        && entry.session.is_some()
+        && entry
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("permission/"))
+}
+
+// Preserve valid multiline questions and exact option labels. A client
+// may also send terminal controls or CRLF.
+fn question_text(text: &str, multiline: bool) -> String {
+    if text
+        .chars()
+        .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\t')))
+    {
+        one_line(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+fn failure_reason(why: &str) -> String {
+    let reason = head(&one_line(why), HEADLINE);
+    if reason.trim().is_empty() {
+        "The client gave no reason.".into()
+    } else {
+        reason
+    }
+}
+
 fn failure_question(name: &str, attempts: u32, why: &str) -> Question {
     let who = match name {
         "chat" => "The mission chat".to_owned(),
         _ => format!("Worker {name}"),
     };
-    let mut reason = one_line(why, HEADLINE);
-    reason.retain(|c| !c.is_control());
-    if reason.is_empty() {
-        reason = "The client gave no reason.".into();
-    }
+    let reason = failure_reason(why);
     Question {
         key: format!("{SESSION_FAILURE}{name}"),
         question: format!(
@@ -2213,8 +2348,10 @@ fn can_be_typed(text: &str) -> bool {
     !text.contains('@') && typed_line(text, false).is_ok_and(|line| line.chars().count() <= most)
 }
 
-fn one_line(text: &str, most: usize) -> String {
-    head(&text.split_whitespace().collect::<Vec<_>>().join(" "), most)
+fn one_line(text: &str) -> String {
+    let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.retain(|c| !c.is_control());
+    line
 }
 
 fn head(text: &str, most: usize) -> String {

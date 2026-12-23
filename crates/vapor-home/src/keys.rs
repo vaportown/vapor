@@ -14,6 +14,10 @@ pub enum Input {
     Key(Key),
     /// Pasted text, with `\n` between its lines and no other control characters but tabs.
     Paste(String),
+    /// Silence ended the paste before the terminal did.
+    PasteStopped(String),
+    /// A closing marker arrived after the paste had already ended.
+    PasteEnd,
     /// A click or a tap, in cells from the top left corner.
     Tap {
         col: u16,
@@ -55,8 +59,8 @@ pub struct Parser {
     part: Vec<u8>,
     began: Option<u64>,
     paste: Option<Vec<u8>>,
-    /// A marker and the number of its bytes seen before the timeout.
-    late: Option<(&'static [u8], usize)>,
+    /// The beginning of a marker seen before the timeout. Both start with Esc [ 2 0.
+    late: Option<&'static [u8]>,
 }
 
 /// What the start of the bytes turned out to be.
@@ -79,16 +83,23 @@ impl Parser {
         let mut first = arrived;
         let mut began = self.began.take();
         self.part.extend_from_slice(bytes);
-        if let Some((marker, seen)) = self.late {
-            let rest = &marker[seen..];
-            if self.part.len() < rest.len() && rest.starts_with(&self.part) {
-                return first;
-            }
-            self.late = None;
-            if self.part.starts_with(rest) {
-                self.part.drain(..rest.len());
-                if marker == PASTE_START {
-                    self.paste = Some(Vec::new());
+        if let Some(seen) = self.late.take() {
+            for marker in [PASTE_START, PASTE_END] {
+                let Some(rest) = marker.strip_prefix(seen) else {
+                    continue;
+                };
+                if self.part.len() < rest.len() && rest.starts_with(&self.part) {
+                    self.late = Some(seen);
+                    return first;
+                }
+                if self.part.starts_with(rest) {
+                    self.part.drain(..rest.len());
+                    if marker == PASTE_START {
+                        self.paste = Some(Vec::new());
+                    } else {
+                        out.push(Input::PasteEnd);
+                    }
+                    break;
                 }
             }
         }
@@ -162,7 +173,13 @@ impl Parser {
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
         self.late.is_some()
             || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
-            || (self.part.len() > 1 && PASTE_START.starts_with(&self.part))
+            || (self.part.len() > 1 && self.marker().is_some())
+    }
+
+    fn marker(&self) -> Option<&'static [u8]> {
+        [PASTE_START, PASTE_END]
+            .into_iter()
+            .find(|m| m.starts_with(&self.part))
     }
 
     /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
@@ -173,13 +190,10 @@ impl Parser {
             self.feed(&[], out);
             return;
         }
-        let marker = if self.pasting() {
-            PASTE_END
-        } else {
-            PASTE_START
-        };
-        if !self.part.is_empty() && marker.starts_with(&self.part) {
-            self.late = Some((marker, self.part.len()));
+        if !self.part.is_empty()
+            && let Some(marker) = self.marker()
+        {
+            self.late = Some(&marker[..self.part.len()]);
         }
         if self.pasting() {
             self.part.clear();
@@ -346,6 +360,7 @@ fn csi(rest: &[u8]) -> Step {
         ),
         b'~' => match field(0, 0) {
             Some(200) => return Step::Paste(took),
+            Some(201) if text == "201" => Some(Input::PasteEnd),
             Some(1 | 7) => key(Code::Home, mods & 0x3f),
             Some(4 | 8) => key(Code::End, mods & 0x3f),
             Some(3) => key(Code::Delete, mods & 0x3f),
@@ -581,8 +596,29 @@ mod tests {
         parser.feed(b"z", &mut out);
         assert_eq!(
             out,
-            [Input::Paste("one\ntwo".into()), pressed(Code::Char('z'), 0)]
+            [
+                Input::Paste("one\ntwo".into()),
+                Input::PasteEnd,
+                pressed(Code::Char('z'), 0)
+            ]
         );
+    }
+
+    #[test]
+    fn a_late_closing_marker_can_itself_time_out_in_pieces() {
+        for cut in 2..PASTE_END.len() {
+            let (mut parser, mut out) = (Parser::default(), Vec::new());
+            parser.feed(b"\x1b[200~one", &mut out);
+            parser.settle(&mut out);
+            parser.feed(&PASTE_END[..cut], &mut out);
+            parser.settle(&mut out);
+            parser.feed(&PASTE_END[cut..], &mut out);
+            assert_eq!(
+                out,
+                [Input::Paste("one".into()), Input::PasteEnd],
+                "cut {cut}"
+            );
+        }
     }
 
     #[test]

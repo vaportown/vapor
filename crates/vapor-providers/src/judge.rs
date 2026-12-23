@@ -5454,9 +5454,16 @@ mod tests {
         assert_eq!(fs::read(extra.join("work/keep")).unwrap(), b"keep");
         drop(lock);
         drop(live);
-        sweep(base, cutoff + day + Duration::from_secs(1));
-        for dir in [reviewer, locked, recent] {
-            assert!(!dir.try_exists().unwrap());
+        // A program that another test starts at this moment holds a copy of
+        // the lock until it runs, so one sweep can find the folder in use.
+        let until = Instant::now() + Duration::from_secs(5);
+        let gone = [reviewer, locked, recent];
+        while gone.iter().any(|dir| dir.exists()) && Instant::now() < until {
+            sweep(base, cutoff + day + Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+        for dir in gone {
+            assert!(!dir.exists(), "{dir:?}");
         }
         assert!(wrapper.is_dir());
     }
@@ -6384,7 +6391,8 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             cwd: "/work/app",
             task: Some("Run unit tests"),
             screen_tail: "",
-        });
+        })
+        .unwrap();
         fs::write(
             judge_logs.join("transcript.jsonl"),
             serde_json::json!({

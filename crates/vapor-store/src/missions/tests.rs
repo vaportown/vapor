@@ -426,6 +426,29 @@ fn a_schedule_keeps_its_rhythm_through_checks_and_pauses() {
 }
 
 #[test]
+fn closing_panes_and_late_reports_do_not_restart_the_archive_week() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let archived = db
+        .set_mission(HOST, id, MissionAct::Archive, NOW + 60)
+        .unwrap();
+    assert_eq!(archived.updated, NOW + 60);
+    assert!(db.step_mission(HOST, &step(&archived), NOW + 90).unwrap());
+    let report = line(Author::Worker, EntryKind::Result, "Finished.");
+    db.add_to_mission(id, &report, NOW + 120).unwrap();
+    let after = db.mission_record(id).unwrap().unwrap();
+    assert_eq!(after.updated, archived.updated);
+    assert!(after.revision > archived.revision);
+    db.set_mission(HOST, id, MissionAct::Pause, NOW + 150)
+        .unwrap();
+    let again = db
+        .set_mission(HOST, id, MissionAct::Archive, NOW + 180)
+        .unwrap();
+    assert_eq!(again.updated, NOW + 180);
+}
+
+#[test]
 fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     let db = store();
     let mission = start(&db, "a");
@@ -521,8 +544,20 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     }
     assert_eq!(claim(), None);
     set(MissionAct::Resume);
+    let delivery = |session: &str, key: &str| db.mission_delivery(session, key, NOW).unwrap();
+    assert_eq!(delivery("worker", &key), Delivery::Unconfirmed);
     assert_eq!(claim(), Some((key.clone(), put.text.into())));
+    assert_eq!(delivery("worker", &key), Delivery::Claimed);
+    let expired = NOW + crate::landings::INBOX_CLAIM_SECS;
+    assert_eq!(
+        db.mission_delivery("worker", &key, expired).unwrap(),
+        Delivery::Unconfirmed
+    );
     assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+    assert_eq!(delivery("worker", &key), Delivery::Delivered);
+    assert_eq!(delivery("other", &key), Delivery::Unconfirmed);
+    assert_eq!(delivery("worker", &next), Delivery::Unconfirmed);
+    assert_eq!(delivery("worker", "msg/1"), Delivery::Unconfirmed);
     assert_eq!(claim(), None);
 
     // An archive can close the worker and move the words to its next prompt.
@@ -713,10 +748,9 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     .unwrap();
 
     assert!(db.managed_mission(&owner.id).is_err());
-    assert_eq!(
-        db.other_mission_managers(&neighbor).unwrap(),
-        [working.manager]
-    );
+    let others = db.other_mission_managers(&neighbor).unwrap();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0].manager, working.manager);
     let elsewhere = Edit {
         folder: Some("/src/elsewhere".into()),
         ..Edit::default()
@@ -724,7 +758,10 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     let moved = db
         .edit_mission(&neighbor.id, &elsewhere, Author::Person, None, NOW)
         .unwrap();
-    assert!(db.other_mission_managers(&moved).unwrap().is_empty());
+    // Only the daemon knows where each worker actually runs.
+    let others = db.other_mission_managers(&moved).unwrap();
+    assert_eq!(others[0].folder, owner.folder);
+    assert_eq!(others[0].manager, working.manager);
 }
 
 #[test]
@@ -741,13 +778,10 @@ fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
     .unwrap();
     let found = db.managed_mission(&bad.id).unwrap().unwrap();
     assert!(found.manager.is_empty());
-    assert!(
-        db.pause_unreadable_manager(&found, "Can't read it.", NOW)
-            .unwrap()
-    );
+    assert_eq!(found.mission, bad);
     assert_eq!(db.list_missions(None, 1).unwrap().len(), 2);
     assert_eq!(db.managed_mission(&good.id).unwrap().unwrap().mission, good);
-    assert_eq!(db.other_mission_managers(&good).unwrap(), [""]);
+    assert_eq!(db.other_mission_managers(&good).unwrap()[0].manager, "");
     db.read_missions(|conn| {
         let rows = conn.query(
             "SELECT hex(manager) FROM missions WHERE id=?1",
@@ -760,40 +794,25 @@ fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
 }
 
 #[test]
-fn a_late_pause_cannot_undo_a_repair_or_an_archive() {
+fn a_read_warning_cannot_change_a_pause_or_reopen_a_dismissed_notice() {
     let db = store();
     let id = start(&db, "a").id;
-    let replace = |json: &str| {
-        db.write_missions(|conn| {
-            conn.execute(
-                "UPDATE missions SET manager=?1 WHERE id=?2",
-                &[json.into(), id.as_str().into()],
-            )
-        })
-        .unwrap();
-    };
-    replace("{");
-    let broken = db.managed_mission(&id).unwrap().unwrap();
-    replace("{}");
-    assert!(
-        !db.pause_unreadable_manager(&broken, "Can't read it.", NOW)
-            .unwrap()
-    );
-    assert_eq!(
-        db.mission_record(&id).unwrap().unwrap().status,
-        Status::Active
-    );
-    replace("{");
-    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
-    let archived = db.managed_mission(&id).unwrap().unwrap();
-    assert!(
-        !db.pause_unreadable_manager(&archived, "Can't read it.", NOW)
-            .unwrap()
-    );
-    assert_eq!(
-        db.mission_record(&id).unwrap().unwrap().status,
-        Status::Archived
-    );
+    let paused = db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    let problems = BTreeMap::from([(id.clone(), "Vapor can't read this log.".to_string())]);
+    let check = |now, problems| db.mission_read_warnings(HOST, now, problems).unwrap();
+    assert!(check(NOW, &problems));
+    assert!(!check(NOW + 599, &problems));
+    assert!(check(NOW + 600, &problems));
+    let warning = db.needs_you().unwrap().pop().unwrap();
+    assert_eq!(warning.content.refs.mission.as_deref(), Some(id.as_str()));
+    db.write_missions(|conn| {
+        notifications::clear_in(conn, &by_vapor(HOST, NOW + 601), &warning.key)
+    })
+    .unwrap();
+    assert!(!check(NOW + 1200, &problems));
+    assert_eq!(db.needs_you_count().unwrap(), 0);
+    assert!(check(NOW + 1201, &BTreeMap::new()));
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), paused);
 }
 
 #[test]
@@ -817,9 +836,13 @@ fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
         conn.exec_batch("PRAGMA ignore_check_constraints=OFF")
     })
     .unwrap();
-    let managed = db.managed_missions().unwrap();
+    let mut problems = BTreeMap::new();
+    let managed = db.managed_with_problems(&mut problems).unwrap();
     assert_eq!(managed.len(), 1);
     assert_eq!(managed[0].mission, good);
+    assert_eq!(problems.len(), 2);
+    assert!(problems[&bad.id].contains("next check"));
+    assert!(problems[&newer.id].contains("status"));
     assert_eq!(db.other_mission_managers(&good).unwrap().len(), 2);
     let list = db.list_missions(None, 12).unwrap();
     assert_eq!(list.len(), 3);

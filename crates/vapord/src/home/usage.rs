@@ -35,6 +35,7 @@ const LOOK: Secs = 7 * 24 * 3_600;
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
+    pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
@@ -158,7 +159,7 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 /// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
-    let same_client = notes.same_client();
+    let same_client = !crate::settings::is_on(state, vapor_proto::settings::Setting::OtherClients);
     let facts = state.logins_now(now).map(|mut rows| {
         let latest = vapor_store::usage_readings::latest_reading_time(now);
         for row in &mut rows {
@@ -176,13 +177,18 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let modified = path.metadata().and_then(|m| m.modified()).ok();
             (path, modified)
         });
+        let cooldowns = banked
+            .keys()
+            .map(|id| (id.clone(), state.auto_claim_after(id)))
+            .collect();
         Facts {
             rows,
+            cooldowns,
             trouble: state.usage_trouble().all(),
             banked,
             journal,
             changed: changes(state),
-            claims: state.auto_claim_flag().load(Ordering::Relaxed),
+            claims: state.claims_resets(),
             reserve: crate::missions::any_active(state),
             same_client,
         }
@@ -442,10 +448,45 @@ mod tests {
 
     // Finding 2. [usage.forecast]
     #[tokio::test]
+    async fn an_attempt_delays_the_forecast_before_the_journal_is_written() {
+        use vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
+
+        let dir = crate::TempDir::new("vapord-claim-cooldown");
+        let state = start(&dir);
+        let mut row = only(0, 0);
+        row.usage.as_mut().unwrap().earned_reset_available = true;
+        let id = row.id.clone();
+        state.upsert_account(row).await.unwrap();
+        state.usage_notes().bank(
+            &id,
+            Banked {
+                ends: vec![None],
+                by_vapor: true,
+            },
+        );
+        assert!(read(&state).logins[0].claims_itself);
+        let revision = state.ledger().read().await.account_revision(&id).unwrap();
+        let now = DaemonState::now_secs();
+        let until = now + AUTO_CLAIM_COOLDOWN_SECS;
+        assert!(state.begin_auto_claim(&id, revision, now).await);
+        let shown = read(&state);
+        assert!(!shown.logins[0].claims_itself);
+        assert_eq!(
+            shown.outlook,
+            Outlook::Empty {
+                resets: Some(until),
+                to_claim: 0,
+            }
+        );
+        assert!(!state.begin_auto_claim(&id, revision, until - 1).await);
+        assert!(state.begin_auto_claim(&id, revision, until).await);
+    }
+
+    // Finding 2. [usage.forecast]
+    #[tokio::test]
     async fn the_forecast_cannot_spend_a_second_reset_on_the_restored_week() {
         let dir = crate::TempDir::new("vapord-usage-reset");
         let state = start(&dir);
-        state.set_auto_claim_reset(true);
         let noon = DaemonState::now_secs();
         let tomorrow = noon + 86_400;
         let mut row = login("codex:a", 0, 0);
@@ -471,7 +512,12 @@ mod tests {
             "status": "restored", "outcome": "reset", "created_at_secs": claim,
             "updated_at_secs": claim, "restored_until_secs": tomorrow
         }]});
-        std::fs::write(dir.join("codex-resets.json"), journal.to_string()).unwrap();
+        let path = dir.join("codex-resets.json");
+        std::fs::write(&path, journal.to_string()).unwrap();
+        let blocked =
+            |at| vapor_providers::codex_rpc::automatic_claim_blocked(&path, "codex:a", at);
+        assert!(blocked(tomorrow - 1));
+        assert!(!blocked(tomorrow));
         state.upsert_account(row).await.unwrap();
         let usage = read(&state);
         assert_eq!(usage.logins[0].to_claim, 1);

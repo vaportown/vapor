@@ -121,9 +121,8 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
             expires,
             several,
         } => {
-            let percent = (u32::from(percent) + 2) / 5 * 5;
             let from = if several { "from " } else { "" };
-            format!("Speed up: {percent}% expires {from}{}", when(expires))
+            format!("{percent}% expires {from}{}", when(expires))
         }
         Outlook::Empty { resets, to_claim } => format!("Empty{}", then(resets, to_claim)),
         Outlook::Stale { read } => {
@@ -139,9 +138,10 @@ pub fn within(line: String, cells: usize) -> String {
     if line.width() <= cells {
         return line;
     }
-    let main = line.split_once(", ").map(|(main, _)| main);
-    let main = main.or_else(|| line.strip_prefix("Speed up: "));
-    main.map_or_else(|| line.clone(), str::to_owned)
+    match line.split_once(", ") {
+        Some((main, _)) => main.to_owned(),
+        None => line,
+    }
 }
 
 #[cfg(test)]
@@ -240,10 +240,9 @@ mod tests {
                 several,
             })
         };
-        assert_eq!(spare(42, false), "Speed up: 40% expires Mon 1pm");
-        assert_eq!(spare(46, false), "Speed up: 45% expires Mon 1pm");
-        assert_eq!(spare(82, true), "Speed up: 80% expires from Mon 1pm");
-        assert_eq!(spare(98, false), "Speed up: 100% expires Mon 1pm");
+        assert_eq!(spare(21, false), "21% expires Mon 1pm");
+        assert_eq!(spare(82, true), "82% expires from Mon 1pm");
+        assert_eq!(spare(98, false), "98% expires Mon 1pm");
         let empty = |resets, to_claim| says(Outlook::Empty { resets, to_claim });
         assert_eq!(empty(Some(NOW + 2_640), 0), "Empty, resets in 44m");
         assert_eq!(empty(Some(monday), 0), "Empty, resets Mon 1pm");
@@ -270,8 +269,8 @@ mod tests {
         );
         assert_eq!(phone("Empty, resets Mon 1pm"), "Empty, resets Mon 1pm");
         assert_eq!(
-            phone("Speed up: 80% expires from Mon 1pm"),
-            "80% expires from Mon 1pm"
+            phone("82% expires from Mon 1pm"),
+            "82% expires from Mon 1pm"
         );
         let held = "Every login is on hold or signed out";
         assert_eq!(phone(held), held, "it has no shorter form");

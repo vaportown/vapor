@@ -586,6 +586,27 @@ impl Approver {
         self.mode
     }
 
+    pub(crate) fn needs_mode(&self, request: &ApprovalRequest) -> bool {
+        self.current.as_ref().is_none_or(|p| {
+            shows_new_action(&p.request, request)
+                || p.phase == Phase::Checking
+                || p.deferred.is_some()
+        })
+    }
+
+    /// A change cannot turn a pending judgment into permission under a new
+    /// mode. Keep the existing session switch, review route, and any sent Enter.
+    pub(crate) fn set_mode(&mut self, mode: ApprovalMode, now_secs: u64) -> Option<ApprovalRecord> {
+        if self.mode == mode {
+            return None;
+        }
+        self.mode = mode;
+        if self.menu.frame.is_some() {
+            self.menu.interrupted = true;
+        }
+        self.leave_to_person(ReviewCause::Disabled, SESSION_DISABLED, now_secs)
+    }
+
     const fn effective_mode(&self) -> ApprovalMode {
         if self.session_enabled {
             self.mode
@@ -1811,22 +1832,28 @@ impl Pending {
                 return None;
             }
             readings::Decision::Review(branch) => {
-                let tail = redact_secrets(&screen_tail());
-                let task = facts.task.as_deref().map(redact_secrets);
                 let prompt = judge_prompt_with_branch(
                     &ApprovalContext {
                         client: record.provider.as_str(),
                         kind: record.kind,
-                        request: &record.summary,
-                        client_reason: record.client_reason.as_deref(),
+                        request: &self.request.summary,
+                        client_reason: self.request.reason.as_deref(),
                         cwd: &facts.cwd,
-                        task: task.as_deref(),
-                        screen_tail: &tail,
+                        task: facts.task.as_deref(),
+                        screen_tail: &screen_tail(),
                     },
                     branch.as_deref(),
                 );
-                self.phase = Phase::Judging;
-                return Some((record.approval_id.clone(), prompt));
+                match prompt {
+                    Ok(prompt) => {
+                        self.phase = Phase::Judging;
+                        return Some((record.approval_id.clone(), prompt));
+                    }
+                    Err(reason) => (
+                        ReviewCause::FixedRule,
+                        format!("Vapor's fixed rules: {reason}"),
+                    ),
+                }
             }
         };
         self.cause = Some(cause);
@@ -2572,6 +2599,18 @@ mod tests {
         assert_eq!(step.records[1].state, ApprovalState::Escalated);
     }
 
+    #[test]
+    fn a_request_that_mixes_a_secret_with_code_goes_to_the_person() {
+        let mut rig = Rig::new(ApprovalMode::Auto);
+        let r = request("TOKEN=$(node x.js) ./run", 0);
+        let step = rig.at(0, Some(&r), None);
+        assert!(step.judge.is_none());
+        let record = step.records.last().unwrap();
+        assert_eq!(record.state, ApprovalState::Escalated);
+        let reason = record.rationale.as_deref().unwrap();
+        assert!(reason.contains("token holds code"), "{reason}");
+    }
+
     // Regression: secrets in the command, the client's reason and the task reached the
     // judge's prompt.
     #[test]
@@ -2915,6 +2954,58 @@ mod tests {
                 _ => approve(&mut rig, &id),
             }
             assert!(!pending(), "{change}");
+        }
+    }
+
+    // [settings.now]
+    #[test]
+    fn live_permissions_change_only_the_next_request_and_retire_unsent_answers() {
+        for verdict_ready in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Off);
+            let first = request("echo first", 0);
+            assert!(rig.at(0, Some(&first), None).judge.is_none());
+            rig.approver.set_mode(ApprovalMode::Auto, 1000);
+            assert!(rig.at(100, Some(&first), None).judge.is_none());
+
+            let second = request("echo second", 0);
+            let id = rig.at(200, Some(&second), None).judge.unwrap().0;
+            let (_, pending) = rig.approver.watch_judgment(&id).unwrap();
+            if verdict_ready {
+                approve(&mut rig, &id);
+            }
+            let record = rig.approver.set_mode(ApprovalMode::Off, 1001).unwrap();
+            assert_eq!(record.state, ApprovalState::Escalated);
+            assert!(!pending());
+            rig.approver.set_mode(ApprovalMode::Auto, 1002);
+            if !verdict_ready {
+                approve(&mut rig, &id);
+            }
+            let step = rig.at(3000, Some(&second), None);
+            assert!(step.keys.is_none() && step.judge.is_none());
+            assert!(
+                rig.at(3100, Some(&request("echo third", 0)), None)
+                    .judge
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn enabling_permissions_cannot_override_the_session_or_retry_a_hook_handoff() {
+        for route in [
+            ReviewRoute::Terminal,
+            ReviewRoute::Native,
+            ReviewRoute::Person,
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Off);
+            rig.approver.set_review_route(route);
+            rig.approver
+                .apply_session_policy(route != ReviewRoute::Terminal, false, 1000);
+            rig.approver.set_mode(ApprovalMode::Auto, 1000);
+            assert!(!rig.approver.handles_requests());
+            let step = rig.at(0, Some(&request("echo first", 0)), None);
+            assert!(step.judge.is_none() && step.keys.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
         }
     }
 

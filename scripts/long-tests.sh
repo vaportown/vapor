@@ -32,6 +32,13 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
+  missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder
+  missions::desk::tests::a_worker_waits_until_git_works_again_and_the_log_says_so_once
+  missions::desk::tests::an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_where
+  missions::git::tests::a_copy_stays_until_its_work_is_merged
+  missions::git::tests::a_manager_gets_only_names_and_counts_outside_its_folder
+  missions::git::tests::an_ignored_report_keeps_the_copy_but_build_caches_can_go
+  missions::git::tests::local_cleanup_requires_the_workers_commit_on_the_mission_branch
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::a_limit_stays_with_the_account_that_reached_it
   probe::tests::native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold
@@ -50,7 +57,7 @@ VAPORD_LONG_RUN=(
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
 )
 
-if [[ "$#" -eq 0 ]]; then set -- pty providers daemon_api vapord_lib; fi
+if [[ "$#" -eq 0 ]]; then set -- pty wrapper providers daemon_api vapord_lib; fi
 if [[ "$#" -gt 1 ]]; then
   # A failure in one part doesn't hide those of the next.
   failed=0
@@ -60,6 +67,10 @@ fi
 case "$1" in
   pty)
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --no-fail-fast --test e2e_pty_rotation --test first_session --quiet -- --ignored
+    ;;
+  wrapper)
+    # Other ignored tests in this library need an installed client.
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor --lib --quiet -- --ignored swap::tests:: home_link::tests::
     ;;
   providers)
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --package vapor-providers --lib --quiet -- --ignored
@@ -83,7 +94,7 @@ case "$1" in
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
     ;;
   *)
-    echo "Unknown part $1. Choose pty, providers, daemon_api, or vapord_lib." >&2
+    echo "Unknown part $1. Choose pty, wrapper, providers, daemon_api, or vapord_lib." >&2
     exit 2
     ;;
 esac

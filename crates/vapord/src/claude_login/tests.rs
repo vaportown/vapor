@@ -173,14 +173,25 @@ async fn an_expiry_opens_one_record_updates_it_and_clears_it_when_renewed_elsewh
 // reading opens the record instead of trying again on every probe pass.
 #[tokio::test]
 async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
-    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    use vapor_proto::settings::Setting::RenewSignIns;
+
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.path().to_owned());
     state.claude_logins().set_auto(true);
     let id = AccountId("claude:work".into());
     state.upsert_account(claude_row(&id.0, None)).await.unwrap();
     let now = DaemonState::now_secs();
-    state
-        .note_claude_logins(vec![(id.clone(), Some(now + DAY))])
-        .await;
+    let read = || state.note_claude_logins(vec![(id.clone(), Some(now + DAY))]);
+    let renew = |on| crate::settings::set(&state, [(RenewSignIns, on)].into(), false);
+    renew(false).await.unwrap();
+    read().await;
+    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!lock(&state.claude_logins().failed).contains_key(&id));
+    assert_eq!(records(&state, false).len(), 1);
+
+    renew(true).await.unwrap();
+    read().await;
     for _ in 0..2_000 {
         if !lock(&state.claude_logins().renewing).contains(&id) {
             break;

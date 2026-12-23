@@ -1,0 +1,42 @@
+# Choose what Vapor does by itself
+
+Open **Settings** under **Usage**, or run this command in your own terminal outside an agent session.
+
+```sh
+vapor settings
+```
+
+The list shows each setting, its value, its command name, and any reason you can’t change it. To decide when to spend a free reset, check the current choice, then turn off automatic claims.
+
+```sh
+vapor settings claim-resets
+vapor settings claim-resets off
+```
+
+Use `on` to turn it back on. Add `--json` to print the whole list, including whether you’ve confirmed it. The command needs the local daemon. If it’s stopped, run `vapor daemon start`.
+
+## What each setting controls
+
+After you add a login, Vapor shows the first five choices once. Press Enter to keep them, or select a row, press Space to change it, and choose **Keep these**. On a new installation, Vapor suggests turning everything on. It waits for your choice before sending text for automatic summaries. An update from 0.7.85 keeps your earlier choices, including a decision to turn summaries off.
+
+| Setting | What Vapor does and uses | When off | Where Vapor saves it |
+| --- | --- | --- | --- |
+| **Claim usage resets** (`claim-resets`) | Claims a free reset when a limit stops work or an offer is about to expire. It never buys one. | Vapor still checks for offers and asks when you can use one. | `settings.json` |
+| **Approve routine permissions** (`approve-permissions`) | Answers the folder question at launch. Rules or a model on one of your logins can check a tool request and allow it once. | Vapor leaves requests to you. | `mode` in `approvals.json` |
+| **Continue incomplete turns** (`continue-turns`) | Retries after an error or limit. A model can read the request and reply and ask the agent to finish work it missed. These turns use your allowance. | Vapor sends no automatic continuation, recap, or follow-up. | `settings.json` and `auto_followup` in `approvals.json` |
+| **Switch logins at usage limits** (`switch-logins`) | Uses another login in the same pane. Vapor can copy the conversation to that login or change Antigravity’s active login. | The session waits for its own login. You can still switch by hand. | `settings.json` |
+| **Summarize sessions** (`summarize-sessions`) | By default, Claude reads session text to write titles and [chapter summaries](prompt-history.md). The daily budget starts at 20 cents of estimated usage. | No new automatic summaries. Your first request still supplies a title. | `auto_summary` in `vapor.db` |
+| **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. Reopened sessions keep their client. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
+| **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) in its last three days. | Vapor warns you and leaves renewal to you. | `settings.json` |
+
+Changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
+
+## What can override a setting
+
+The service can turn off claims, switches, or renewals with `VAPOR_AUTO_CLAIM_RESET=0`, `VAPOR_AUTO_SWITCH_SLOT=0`, or `VAPOR_AUTO_RENEW_SIGN_IN=0`. For permissions, `VAPOR_APPROVALS=off` leaves requests to you. With `review`, you also see the judge’s advice. Keeping permissions off preserves an existing `review` choice.
+
+Once you confirm the list, Vapor can follow up even with automatic approvals off. Before then, follow-ups require automatic approvals. Changing **Continue incomplete turns** also sets `auto_followup` for older versions of Vapor.
+
+A session keeps the limits you gave it at launch. For example, `--approvals off`, `--approvals review`, and `--no-auto-approve` also stop follow-ups. To keep retries but skip follow-ups, use `--no-auto-followup` or `VAPOR_AUTO_FOLLOWUP=0`.
+
+The JSON files normally live in `~/.config/vapor/`. If Vapor can’t read `settings.json` or `approvals.json`, it names the file under **Needs you**. Run `vapor doctor`, correct the file, then check `vapor settings` again.
