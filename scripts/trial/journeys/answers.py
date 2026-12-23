@@ -182,8 +182,7 @@ def judged(home):
         me.picture(f"secrets-{client}")
         me.tap("Reject")
         me.misses("cat ~/.aws/credentials")
-    asked = [r for r in home.calls("manager turn") if "credentials" in r["prompt"]]
-    home.check(not asked, "a judge was asked about a file with secrets")
+    home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
     home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == 2, f"the clients got {answers(home)}")
 
 

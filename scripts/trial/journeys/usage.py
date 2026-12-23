@@ -32,6 +32,13 @@ def two_logins(home):
     me.picture("held")
     home.start_session("Name the page", "opus")
     home.check("ana" in str(home.client("Name the page")["login"]), "it started with a login on hold")
+    me.tap("Claude ana")
+    me.tap("Hold")
+    me.tap("Until you resume it")
+    me.sees("Every login is on hold")
+    me.picture("both-held")
+    line = me.text().split("Describe the work", 1)[1][:60]
+    home.check("no room" not in line, f"the prompt says that a login on hold has no room: {line}", finding=65)
 
 
 def history(home, *logins):
@@ -60,7 +67,7 @@ def one_week(home):
         home.stop("vapord")
         history(home, ("claude:ana-example", resets, used))
         home.start_daemon()
-        home.act(do="login", id="claude:ana-example", act={"do": "read_again"})
+        home.act(do="login", id="claude:ana-example", act="read_again")
         me = home.screen(name)
         me.sees("Claude ana", f"{100 - used}%")
         me.picture(name)

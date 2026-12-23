@@ -27,7 +27,7 @@ def closed(home):
         home.app.key("enter")
         me.misses("1 done")
         me.tap("1 closed")
-        me.sees("Closed", title)
+        me.sees("Find in titles", title)
         me.picture(f"closed-{client}")
         home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”", finding=70)
         me.tap(title)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
-from home import until
+from home import Miss, comes
 from journeys import journey
 
 
@@ -34,7 +34,7 @@ def in_the_list(home):
     me.sees("Name the page", "Rotate the keys")
     me.misses("Sort the photos")
     me.picture("done")
-    me.key("tab", "tab")
+    me.key("tab")  # Nothing is closed, so all of them come next.
     me.sees("Sort the photos", "Name the page", "Rotate the keys")
     me.type("keys")
     me.misses("Name the page", "Sort the photos")
@@ -56,7 +56,13 @@ def chapters(home):
     me.size(156, 60)
     home.start_session("Fix the upload", "opus")
     me.sees("1 done")
-    wrote = until(lambda: home.calls("summary"), "nobody asks for a summary", 120)
-    home.say("summary", wrote[-1]["answer"])
+    if not comes(lambda: home.calls("summary"), 90):
+        trail = str(next(home.bin.glob("vapor-trail*")))
+        for name, command in (("trail", (trail, "chapters", "--from-session", "claude:" + home.client("Fix the upload")["id"], "--expand", "1")),
+                              ("status", ("vapor", "history", "auto-summaries", "status")), ("check", ("vapor", "history", "auto-summaries", "check"))):
+            told = home.run(*command)
+            home.picture(name, told.stdout + told.stderr)
+        raise Miss("nobody asks for a summary")
+    home.say("summary", home.calls("summary")[-1]["answer"])
     me.sees("Work on", within=40)
     me.picture("chapter")

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """Missions: from a brief to the archive, with a manager of one client and a worker of another."""
+import re
+
 from home import choice, comes, until
 from journeys import journey
 
@@ -30,7 +32,7 @@ def from_brief_to_archive(home):
     me.sees("1 worker")
     me.picture("worker")
     me.sees("The screen test is fixed.", within=90)
-    me.sees("check in")
+    home.check(comes(lambda: re.search(r"check (in )?\d", me.text()), 20), "it doesn't say when the next check is")
     me.picture("after-its-worker")
     me.tap("Keep the suite green")
     me.sees("Open", "Pause", "Archive")
