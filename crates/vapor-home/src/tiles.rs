@@ -290,11 +290,11 @@ pub(crate) fn plain(text: &str) -> String {
             block = !block;
             continue;
         }
+        let drawn = line.contains("--") && line.chars().all(|c| "|-: ".contains(c));
+        let second = line.trim().is_empty() && (out.is_empty() || out.ends_with("\n\n"));
         if block {
             out.push_str(line);
-        } else if line.contains("--") && line.chars().all(|c| "|-: ".contains(c)) {
-            continue;
-        } else if line.trim().is_empty() && (out.is_empty() || out.ends_with("\n\n")) {
+        } else if drawn || second {
             continue;
         } else {
             let heading = line.trim_start_matches('#').strip_prefix(' ');
