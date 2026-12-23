@@ -256,6 +256,69 @@ fn the_list_says_until_when_a_reset_is_there() {
     assert_eq!(look(&[over]), Ok(vec![]));
 }
 
+// Exercise the actual reader on a local page with the Linux runner's Chrome.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_reset_reader_keeps_the_screen_reader_text_for_the_parser() {
+    let chrome = Path::new("/usr/bin/google-chrome");
+    if !chrome.is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("usage.html");
+    let title = ROW.strip_suffix(" Reset for free").unwrap();
+    let html = format!(
+        r#"<!doctype html><body><div role="dialog">Settings
+        <div>{title} <button>Reset for free<span style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)">Weekly reset</span></button></div>
+        <div>{title} <button aria-label="Reset for free Weekly reset">Reset for free</button></div>
+        <div>{title} <button>Reset for free Weekly reset $5</button></div>
+        <div>{title} <button>Reset for free 5-hour reset</button></div>
+        </div><script>
+        const page = JSON.parse(({PAGE_JS})());
+        document.body.textContent = JSON.stringify(page.rows);
+        </script>"#
+    );
+    fs::write(&page, html).unwrap();
+    let output = std::process::Command::new(chrome)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.path())
+        .arg(format!("--user-data-dir={}", dir.path().display()))
+        .args([
+            "--headless",
+            "--no-first-run",
+            "--disable-background-networking",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--dump-dom",
+        ])
+        .arg(format!("file://{}", page.display()))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let dom = String::from_utf8(output.stdout).unwrap();
+    let body = dom
+        .split_once("<body>")
+        .unwrap()
+        .1
+        .split_once("</body>")
+        .unwrap()
+        .0;
+    let rows: [String; 4] = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        rows,
+        [
+            format!("{ROW} Weekly reset"),
+            ROW.to_owned(),
+            format!("{ROW} Weekly reset $5"),
+            format!("{ROW} 5-hour reset")
+        ]
+    );
+    assert_eq!(
+        rows.map(|row| offer(&row, now(), california).known),
+        [true, true, false, false]
+    );
+}
+
 #[test]
 fn an_offer_with_other_words_is_for_the_person() {
     let read = |row| offer(row, now(), california);
@@ -273,6 +336,18 @@ fn an_offer_with_other_words_is_for_the_person() {
         ),
         (
             "5-hour reset Expires Dec 24 at 11:59 PM PST Reset for free",
+            end,
+        ),
+        (
+            "Weekly reset Expires Dec 24 at 11:59 PM PST Reset for free Weekly reset $5",
+            end,
+        ),
+        (
+            "Weekly reset Expires Dec 24 at 11:59 PM PST Reset for free 5-hour reset",
+            end,
+        ),
+        (
+            "Weekly reset Expires Dec 24 at 11:59 PM PST Reset for free Weekly reset now",
             end,
         ),
         ("Weekly reset Expires tomorrow Reset for free", None),
@@ -443,6 +518,8 @@ fn a_press_takes_the_offer_that_was_meant() {
     assert_eq!(claim(&both, Some(Some(january))), pressed(january, next));
     // A person who names none gets the one that ends first.
     assert_eq!(claim(&both, None), pressed(ends(), ROW));
+    let named = format!("{ROW} Weekly reset");
+    assert_eq!(claim(&[&named], None), pressed(ends(), &named));
     // Someone has used the one that was meant.
     let gone = (Err(Problem::NoOffer), "usage claude:a".to_owned());
     assert_eq!(claim(&[next], Some(Some(ends()))), gone);
@@ -516,6 +593,7 @@ proptest! {
         let offer = offer(&row, now(), california);
         if offer.known {
             let date = row.strip_prefix("Weekly reset Expires ").unwrap();
+            let date = date.strip_suffix(" Weekly reset").unwrap_or(date);
             let date = date.strip_suffix(" Reset for free").unwrap();
             let mut words = date.split(' ');
             prop_assert!(matches!(words.next(), Some("Dec" | "Jan")));
