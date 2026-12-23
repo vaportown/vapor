@@ -24,10 +24,10 @@ env:
   PYTHONDONTWRITEBYTECODE: "1"
 
 jobs:
-  fetch:
-    name: Measure fetch
+  inspect:
+    name: Measure inspect
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
@@ -35,82 +35,34 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-test-client&per_page=20" --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first")][0].id')
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --jq '[.size_in_bytes, .digest]'
-          address() { curl -fsS -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip"; }
-          size=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --jq .size_in_bytes)
-          for n in 1 4 8 16 32; do
-            url=$(address); s=$(date +%s.%N)
-            each=$(( (size + n - 1) / n ))
-            for i in $(seq 0 $((n-1))); do curl -fsS -r "$((i*each))-$(( (i+1)*each - 1 ))" -o p$i "$url" & done; wait
-            echo "connections=$n seconds=$(echo "$(date +%s.%N) - $s" | bc) bytes=$(cat p* | wc -c)"
-            rm p*
-          done
-          url=$(address); curl -fsS -o base.zip "$url"
-          zipinfo -v base.zip | grep -E 'compression method|extended local header|compressed size|^There|offset of local' || true
-          sync; s=$(date +%s.%N); sha256sum base.zip; echo "digest seconds=$(echo "$(date +%s.%N) - $s" | bc)"
-          s=$(date +%s.%N); unzip -p base.zip base.tar.zst | wc -c; echo "unzip seconds=$(echo "$(date +%s.%N) - $s" | bc)"
-          s=$(date +%s.%N); unzip -p base.zip base.tar.zst | zstd -dc | wc -c; echo "unzip+zstd seconds=$(echo "$(date +%s.%N) - $s" | bc)"
-          mkdir x; s=$(date +%s.%N); unzip -p base.zip base.tar.zst | zstd -dc | tar -xf - -C x; echo "unzip+zstd+tar seconds=$(echo "$(date +%s.%N) - $s" | bc)"
-          du -sh x; df -h .; nproc
-          find x -path '*/target/debug/*' -type f -printf '%s %p\n' | awk '{ split($2,a,"/target/debug/"); split(a[2],b,"/"); k=b[1]; n=$2; if (k=="deps") { if (n ~ /\.rlib$/) k="rlib"; else if (n ~ /\.rmeta$/) k="rmeta"; else if (n ~ /\.so$/) k="so"; else if (n ~ /\.d$/) k="d"; else k="deps-programs" } s[k]+=$1; c[k]++ } END { for (k in s) print k, c[k], int(s[k]/1e6) " MB" }'
-          find x -path '*/target/debug/deps/*' -type f -executable ! -name '*.so' -printf '%s %f\n' | sort -rn | head -60
-
-  variant:
-    name: Measure ${{ matrix.strip }} ${{ matrix.machine }}
-    runs-on: ${{ matrix.machine }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        strip: [none, debuginfo, symbols]
-        machine: [ubuntu-latest]
-        include:
-          - strip: none
-            machine: ubuntu-24.04-arm
-          - strip: symbols
-            machine: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - name: Build, pack, and time
-        env:
-          CARGO_PROFILE_DEV_STRIP: ${{ matrix.strip }}
-          CARGO_PROFILE_TEST_STRIP: ${{ matrix.strip }}
-        run: |
-          set -euo pipefail
-          t() { local label=$1 s; shift; s=$(date +%s.%N); "$@"; echo "TIME $label $(echo "$(date +%s.%N) - $s" | bc)"; }
-          dpkg -s libsqlite3-dev >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -qq -y libsqlite3-dev)
-          which=(--workspace --exclude=vapord --exclude=vapor-store)
-          t fresh cargo test "${which[@]}" --no-run -q --timings
-          cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/fresh.html"; rm -rf target/cargo-timings
-          du -sh target
-          touch crates/vapor-core/src/lib.rs
-          t after-core cargo test "${which[@]}" --no-run -q --timings
-          cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/core.html"; rm -rf target/cargo-timings
-          t tests cargo test "${which[@]}" --no-fail-fast -q || echo "TESTS FAILED"
-          cargo new -q --lib "$RUNNER_TEMP/panic"
-          printf '#[test]\nfn where_am_i() {\n    panic!("here");\n}\n' > "$RUNNER_TEMP/panic/src/lib.rs"
-          (cd "$RUNNER_TEMP/panic" && RUST_BACKTRACE=1 cargo test -q 2>&1 | head -30) || true
-          pack() { tar -cf - -C "$HOME" "${PWD#"$HOME"/}/target" .cargo/registry/cache .cargo/registry/index; }
-          echo "tar bytes: $(pack | wc -c)"
-          for opts in "-3" "-1 --long=30" "-3 --long=30" "-3 --long=31" "-5 --long=30"; do
-            label=${opts// /}
-            s=$(date +%s.%N); pack | zstd -T0 $opts -q -f -o "$RUNNER_TEMP/b.zst"
-            echo "TIME pack$label $(echo "$(date +%s.%N) - $s" | bc)"
-            echo "SIZE $label $(stat -c %s "$RUNNER_TEMP/b.zst")"
-            t "unzstd$label" sh -c 'zstd -dc --long=31 "$RUNNER_TEMP/b.zst" > /dev/null'
-            mkdir "$RUNNER_TEMP/x"
-            t "unpack$label" sh -c 'zstd -dc --long=31 "$RUNNER_TEMP/b.zst" | tar -xf - -C "$RUNNER_TEMP/x"'
-            rm -rf "$RUNNER_TEMP/x"
-          done
-          grep -c . "$RUNNER_TEMP/core.html"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: timings-${{ matrix.strip }}-${{ matrix.machine }}
-          path: |
-            ${{ runner.temp }}/fresh.html
-            ${{ runner.temp }}/core.html
-          retention-days: 3
+          url=$(curl -fsS -o /dev/null -w '%{redirect_url}' -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip")
+          curl -fsS -o base.zip "$url"
+          mkdir x; unzip -p base.zip base.tar.zst | zstd -dc | tar -xf - -C x
+          t=$(find x -maxdepth 4 -type d -name target)
+          ls -la $t $t/debug | head -40
+          du -sh $t/debug/*
+          python3 - "$t/debug" <<'P'
+          import os, sys, time, collections
+          root = sys.argv[1] + "/build"
+          rows = []
+          for pkg in os.listdir(root):
+              for h in os.listdir(f"{root}/{pkg}"):
+                  size, new = 0, 0
+                  names = []
+                  for d, _, fs in os.walk(f"{root}/{pkg}/{h}"):
+                      for f in fs:
+                          st = os.lstat(os.path.join(d, f)); size += st.st_size; new = max(new, st.st_mtime)
+                          names.append(os.path.relpath(os.path.join(d, f), f"{root}/{pkg}/{h}"))
+                  rows.append((pkg, h, size, new, names))
+          now = max(r[3] for r in rows)
+          per = collections.defaultdict(list)
+          for r in rows: per[r[0]].append(r)
+          print("packages", len(per), "units", len(rows), "MB", sum(r[2] for r in rows) // 10**6)
+          for pkg, rs in sorted(per.items(), key=lambda kv: -sum(r[2] for r in kv[1]))[:20]:
+              print(pkg, "units", len(rs), "MB", sum(r[2] for r in rs) // 10**6, "ages_min", sorted(int((now - r[3]) / 60) for r in rs)[:80:4])
+          for r in sorted(per["vapor"], key=lambda r: r[3])[-3:] + sorted(per["vapor"], key=lambda r: r[3])[:2]:
+              print(r[1], r[2] // 10**6, int((now - r[3]) / 60), r[4][:8])
+          hist = collections.Counter(); 
+          for r in rows: hist[min(int((now - r[3]) // 3600), 48)] += r[2]
+          print("MB by age in hours", {k: v // 10**6 for k, v in sorted(hist.items())})
+          P
