@@ -5853,6 +5853,40 @@ mod tests {
         assert_eq!(esc.records[1].state, ApprovalState::Escalated);
     }
 
+    // The rest of a path whose start Claude Code left out reads like a file in the working
+    // folder, and the fixed rules allow a change there without a judge.
+    #[test]
+    fn a_file_whose_folder_is_left_out_is_never_allowed() {
+        for (path, keys) in [
+            ("src/notes.txt", Some(&b"\r"[..])),
+            ("│ [+176 chars] …_name/src/notes.txt", None),
+        ] {
+            let rows = [
+                "────────────",
+                " Create file",
+                &format!(" {path}"),
+                "╌╌╌╌╌╌╌╌╌╌╌╌",
+                "  1 hello",
+                "╌╌╌╌╌╌╌╌╌╌╌╌",
+                " Do you want to create notes.txt?",
+                " ❯ 1. Yes",
+                "   2. No",
+                " tab to amend · esc to cancel",
+            ]
+            .map(str::to_owned);
+            let read = vapor_vt::read_approval_request_lines(
+                vapor_vt::ProviderKind::ClaudeCode,
+                &rows,
+                250,
+            );
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.approver = rig.approver.with_fast_allow(true);
+            assert!(rig.at(0, read.as_ref(), None).judge.is_none(), "{path}");
+            assert_eq!(rig.at(900, read.as_ref(), None).keys, keys, "{path}");
+            assert_eq!(rig.approver.waiting_on_person().is_some(), keys.is_none());
+        }
+    }
+
     #[test]
     fn subagent_ctrl_k_shortcut_runs_through_the_approver_and_sends_ctrl_k() {
         let mut rig = Rig::new(ApprovalMode::Auto);

@@ -199,6 +199,10 @@ fn a_request_that_is_not_shown_whole_goes_to_the_client() {
 
 /// A Claude Code request with these rows above its box and in it.
 fn claude(title: &str, above: &[&str], boxed: &[&str]) -> ApprovalRequest {
+    claude_in(60, title, above, boxed)
+}
+
+fn claude_in(cols: usize, title: &str, above: &[&str], boxed: &[&str]) -> ApprovalRequest {
     let mut rows = vec!["─".repeat(60), format!(" {title}")];
     rows.extend(above.iter().map(|row| format!(" {row}")));
     rows.push("╌".repeat(60));
@@ -213,7 +217,7 @@ fn claude(title: &str, above: &[&str], boxed: &[&str]) -> ApprovalRequest {
         ]
         .map(String::from),
     );
-    vapor_vt::read_approval_request_lines(ClaudeCode, &rows, 60).expect("a request")
+    vapor_vt::read_approval_request_lines(ClaudeCode, &rows, cols).expect("a request")
 }
 
 fn claude_edit(change: &[&str]) -> ApprovalRequest {
@@ -245,6 +249,42 @@ fn codex(rows: &[&str]) -> ApprovalRequest {
 fn read_whole(request: ApprovalRequest) -> (String, String) {
     let shown = request.shown.expect("Vapor reads all of it");
     (shown.text, shown.detail.unwrap_or_default())
+}
+
+// Claude Code 2.1.357 draws a sentence in place of a command or a value that is too long for
+// it, and leaves out the start of a long path. A judge would take that sentence for the
+// request, and the fixed rules would look for that path in the working folder.
+#[test]
+fn a_request_that_claude_code_leaves_a_part_out_of_goes_to_the_person() {
+    let tool = "notes — Send Note Tool: (MCP)";
+    let path = format!("│ [+176 chars] …_name/{}notes.txt", "a_folder/".repeat(15));
+    let value = "body: (value of 5,000 characters cannot be shown in full — deny unless";
+    let whole_value = format!("{value} expected)");
+    for (title, above, boxed) in [
+        ("Create file", path.as_str(), &["1 hello"][..]),
+        (
+            "Bash command",
+            "Print words",
+            &["(value cannot be shown in full — approval withheld; one-time options only)"],
+        ),
+        ("Tool use", tool, &["to: \"robin\"", &whole_value]),
+        ("Tool use", tool, &["to: \"robin\"", value, "expected)"]),
+        (
+            "Tool use",
+            tool,
+            &["(value too large or too deeply nested to render — deny unless expected)"],
+        ),
+    ] {
+        let read = claude_in(250, title, &[above], boxed);
+        assert!(read.unclear.is_some(), "{title}: {boxed:?}");
+        assert_eq!(read.once_choice(), None);
+        assert_eq!(read.shown, None);
+    }
+    // A change is judged by its path. Who answers it elsewhere needs to see its lines.
+    let unseen = "Proposed content cannot be shown in full — cannot be reviewed, so approval is \
+                  one-time only (deny unless expected).";
+    let read = claude_in(250, "Create file", &["a.txt"], &[unseen]);
+    assert_eq!((read.unclear, read.shown), (None, None));
 }
 
 // A screen may draw the reason less brightly than the request.
