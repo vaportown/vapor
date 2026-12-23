@@ -4,6 +4,7 @@
 use super::*;
 use crate::sample::{NOW, busy};
 use proptest::prelude::*;
+use vapor_proto::settings::{Quality, Setting};
 
 /// A pane with no rows to spare.
 fn cx(width: u16) -> Cx {
@@ -108,16 +109,13 @@ fn every_login_says_what_is_left_and_its_speed_or_why_nothing_can_use_it() {
  Claude C      [0%]   0%  Tue 11pm    empty
  Antigravity A [87%]  87%  Wed 9am    parked
 
-  Add a login…    At a limit: switch client"
+  Add a login…    Settings"
     );
     // A phone has no room for bars.
     let phone = text(&part.lines(&home, &cx(37)));
     let row = "\n Antigravity A    87% Wed 9am   parked\n";
     assert!(phone.contains(row), "{phone}");
-    assert!(
-        phone.ends_with("\n\n  Add a login…\n\n  At a limit: switch client"),
-        "{phone}"
-    );
+    assert!(phone.ends_with("\n\n  Add a login…    Settings"), "{phone}");
 }
 
 /// The curves in these rows, of the whole list or of a login.
@@ -146,7 +144,7 @@ fn rows_to_spare_go_to_the_five_hours_and_then_to_the_curves() {
  Codex B       [39%]  39%  Sun 10am     1%/h
  5 hours                   92%  7:10pm
 
-> Add a login…"
+> Add a login…    Settings"
         );
     }
     // Then a curve of all logins has room, and in a wider column a small one for each.
@@ -532,7 +530,7 @@ fn an_open_login_says_everything_about_it() {
    ● Fix the flaky upload test  Opus high       2m
    ◆ Add rate limits to the public API  Opus high       3m
 
-  Add a login…"
+  Add a login…    Settings"
     );
     // Beside a preview, that says the rest, and the pane has room for what can be done.
     let beside = tall(48, 40);
@@ -670,17 +668,14 @@ fn an_answer_closes_the_login_and_a_refusal_says_why() {
 }
 
 #[test]
-fn the_last_row_adds_a_login_and_says_what_happens_at_a_limit() {
+fn the_last_row_adds_a_login_and_opens_the_settings() {
     let (mut part, mut home, pane) = (Usage::default(), busy(), cx(76));
     part.enter(From::Below, &home, &pane);
     let last = |part: &Usage, home: &Home| {
         let lines = text(&part.lines(home, &pane));
         lines.lines().last().unwrap().to_owned()
     };
-    assert_eq!(
-        last(&part, &home),
-        "> Add a login…    At a limit: switch client"
-    );
+    assert_eq!(last(&part, &home), "> Add a login…    Settings");
     press(&mut part, &home, &pane, &[Code::Enter]);
     assert_eq!(last(&part, &home), "> Claude    Codex    Antigravity");
     let add = asks(press(&mut part, &home, &pane, &[Code::Right, Code::Enter]));
@@ -691,30 +686,292 @@ fn the_last_row_adds_a_login_and_says_what_happens_at_a_limit() {
         part.reply_to(&add, HomeReply::Done, &home, &pane),
         Did::Done
     );
-    assert_eq!(
-        last(&part, &home),
-        "> Add a login…    At a limit: switch client"
-    );
+    assert_eq!(last(&part, &home), "> Add a login…    Settings");
 
-    let keep = asks(press(&mut part, &home, &pane, &[Code::Right, Code::Enter]));
-    assert_eq!(keep, HomeRequest::SameClient { on: true });
-    part.reply_to(&keep, HomeReply::Done, &home, &pane);
-    home.usage.same_client = true;
+    // An earlier daemon has no settings to show.
+    home.settings = Settings::default();
+    assert_eq!(last(&part, &home), "> Add a login…");
+}
+
+/// The settings, opened from the last row as somebody does it.
+fn settings(home: &Home, cx: &Cx) -> Usage {
+    let mut part = Usage::default();
+    part.enter(From::Below, home, cx);
+    press(&mut part, home, cx, &[Code::Right, Code::Enter]);
+    assert!(part.open());
+    part
+}
+
+/// The names in the settings.
+fn listed(part: &Usage, home: &Home) -> Vec<String> {
+    crate::settings::tests::listed(&part.lines(home, &cx(48)))
+}
+
+fn set(setting: Setting, on: bool) -> HomeRequest {
+    HomeRequest::Set {
+        to: [(setting, on)].into(),
+        quality: None,
+        confirm: false,
+    }
+}
+
+// [settings.now]
+#[test]
+fn the_settings_take_the_place_of_the_logins() {
+    let (home, pane) = (busy(), cx(48));
+    let mut part = settings(&home, &pane);
+    assert_eq!(
+        text(&part.lines(&home, &pane)),
+        " Settings   Close
+
+>Model quality  Best  Balanced
+ New sessions start with Opus and Astra max,
+ Neon xhigh. They use up your limits sooner.
+
+ [✓] Claim usage resets
+     Free ones only, never paid ones.
+ [✓] Approve routine permissions
+     Including pushes and deploys. Money,
+     secrets, and large deletions need you.
+ [✓] Continue incomplete turns
+     After an error, a limit, or an answer that
+     leaves requested work undone.
+ [✓] Switch logins at usage limits
+     The conversation goes along, also to
+     another client.
+   [✓] Also switch to another client
+       When no login of the session's own client
+       has room.
+ [✓] Summarize sessions
+     Session text goes to a small model on your
+     logins, at most 20 cents a day.
+ [✓] Renew sign-ins
+     In Vapor Browser, in the last three days
+     before a Claude sign-in ends."
+    );
+    // Esc and the heading go back to the pill that opened them.
+    let back = |part: &Usage| {
+        let lines = part.lines(&home, &pane);
+        assert!(!part.open());
+        let last = lines.iter().find(|line| line.marked).unwrap();
+        let on = last.left.iter().find_map(|piece| match piece {
+            Piece::Text { text, tone, .. } if *tone == Tone::On => Some(text.clone()),
+            _ => None,
+        });
+        assert_eq!(on.as_deref(), Some(" Settings "));
+    };
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Esc]), Did::Done);
+    back(&part);
+    let mut part = settings(&home, &pane);
+    let top = part.lines(&home, &pane).swap_remove(0);
+    part.tap(&top.tap.unwrap(), &home, &pane);
+    back(&part);
+    // Esc closes one thing after the other.
+    let mut part = Usage {
+        whole: true,
+        ..settings(&home, &pane)
+    };
+    press(&mut part, &home, &pane, &[Code::Esc]);
+    assert!(part.open() && listed(&part, &home).is_empty());
+    press(&mut part, &home, &pane, &[Code::Esc]);
+    assert!(!part.open());
+}
+
+// [settings.now]
+#[test]
+fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
+    let (mut home, pane) = (busy(), cx(48));
+    let mut part = settings(&home, &pane);
+    let row = |part: &Usage, home: &Home, at: usize| listed(part, home).swap_remove(at);
+    // Enter, Space, and a tap do the same.
+    let off = set(Setting::ClaimResets, false);
+    let did = press(&mut part, &home, &pane, &[Code::Down, Code::Enter]);
+    assert_eq!(asks(did), off);
+    assert_eq!(row(&part, &home, 1), "> [✓] Claim usage resets");
+    // The same again has nothing to add while the daemon works.
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
+    assert_eq!(
+        part.reply_to(&off, HomeReply::Done, &home, &pane),
+        Did::Done
+    );
+    // Its next state comes a moment later. The row doesn't jump back until then.
+    assert_eq!(row(&part, &home, 1), "> [ ] Claim usage resets");
+    let on = set(Setting::ClaimResets, true);
+    assert_eq!(asks(press(&mut part, &home, &pane, &[Code::Char(' ')])), on);
+    part.reply_to(&on, HomeReply::Done, &home, &pane);
+    assert_eq!(row(&part, &home, 1), "> [✓] Claim usage resets");
+    let tap = Tap(Setting::RenewSignIns.name().into());
+    let did = part.tap(&tap, &home, &pane);
+    assert_eq!(asks(did), set(Setting::RenewSignIns, false));
+    assert_eq!(row(&part, &home, 7), "> [✓] Renew sign-ins");
+
+    // What the daemon says goes before what it said earlier.
+    home.settings.rows[0].on = false;
     part.changed(&home, &pane);
+    assert_eq!(row(&part, &home, 1), "[ ] Claim usage resets");
+
+    // The quality has two values, and an arrow is for the word on its side.
+    let quality = |quality| HomeRequest::Set {
+        to: Default::default(),
+        quality: Some(quality),
+        confirm: false,
+    };
+    for (there, back) in [
+        (Code::Right, Code::Left),
+        (Code::Char(' '), Code::Char(' ')),
+        (Code::Enter, Code::Enter),
+    ] {
+        let mut part = settings(&home, &pane);
+        let balanced = asks(press(&mut part, &home, &pane, &[there]));
+        assert_eq!(balanced, quality(Quality::Balanced), "{there:?}");
+        part.reply_to(&balanced, HomeReply::Done, &home, &pane);
+        assert_eq!(row(&part, &home, 0), "> Model quality: Balanced");
+        let best = asks(press(&mut part, &home, &pane, &[back]));
+        assert_eq!(best, quality(Quality::Best), "{back:?}");
+    }
+    // So is a tap on the word, and one beside it is for the other.
+    let tap = |tap: &str| settings(&home, &pane).tap(&Tap(tap.into()), &home, &pane);
+    for name in ["balanced", Quality::NAME] {
+        assert_eq!(asks(tap(name)), quality(Quality::Balanced));
+    }
+    // The word that it has already changes nothing, and neither does an arrow at a switch.
+    assert_eq!(tap("best"), Did::Done);
+    for codes in [
+        &[Code::Left][..],
+        &[Code::Down, Code::Left],
+        &[Code::Down, Code::Right],
+    ] {
+        let did = press(&mut settings(&home, &pane), &home, &pane, codes);
+        assert_eq!(did, Did::Done, "{codes:?}");
+    }
+}
+
+// [settings.now]
+#[test]
+fn a_refused_change_says_why_and_the_row_stays_as_it_is() {
+    let (mut home, pane) = (busy(), cx(48));
+    let mut part = settings(&home, &pane);
+    let off = asks(press(&mut part, &home, &pane, &[Code::Down, Code::Enter]));
+    let say = "The daemon isn't running.".to_owned();
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: say.clone(),
+    };
+    let did = part.reply_to(&off, refused, &home, &pane);
+    assert_eq!(did, Did::And(Then::Say(say)));
+    assert_eq!(listed(&part, &home)[1], "> [✓] Claim usage resets");
+    assert_eq!(asks(press(&mut part, &home, &pane, &[Code::Enter])), off);
+
+    // The daemon would refuse this one, and its row says why.
+    let row = &mut home.settings.rows[0];
+    (row.on, row.fixed) = (false, Some("The service turns this off.".into()));
+    let mut part = settings(&home, &pane);
+    for code in [Code::Down, Code::Enter, Code::Char(' ')] {
+        assert_eq!(press(&mut part, &home, &pane, &[code]), Did::Done);
+    }
+    let tap = Tap(Setting::ClaimResets.name().into());
+    assert_eq!(part.tap(&tap, &home, &pane), Did::Done);
+    let shown = text(&part.lines(&home, &pane));
+    let row = "\n>[ ] Claim usage resets\n     The service turns this off.\n";
+    assert!(shown.contains(row), "{shown}");
+}
+
+#[test]
+fn the_highlight_stays_in_the_settings_and_with_its_item() {
+    let (mut home, pane) = (busy(), cx(48));
+    let mut part = settings(&home, &pane);
+    let at = |part: &Usage, home: &Home| {
+        let rows = listed(part, home).into_iter();
+        let marked: Vec<_> = rows.filter(|row| row.starts_with('>')).collect();
+        assert_eq!(marked.len(), 1);
+        marked.concat()
+    };
+    let (first, last) = ("> Model quality: Best", "> [✓] Renew sign-ins");
+    // An arrow too many doesn't leave them.
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
+    assert_eq!(at(&part, &home), first);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 9]), Did::Done);
+    assert_eq!(at(&part, &home), last);
+    press(&mut part, &home, &pane, &[Code::Home]);
+    assert_eq!(at(&part, &home), first);
+    press(&mut part, &home, &pane, &[Code::End, Code::Up]);
+    assert_eq!(at(&part, &home), "> [✓] Summarize sessions");
+    // Letters are for the prompt.
+    let letter = press(&mut part, &home, &pane, &[Code::Char('x')]);
+    assert_eq!(letter, Did::Pass);
+
+    // The daemon changes its rows while they are open.
+    home.settings.quality = None;
+    home.settings.rows.remove(0);
+    part.changed(&home, &pane);
+    assert_eq!(at(&part, &home), "> [✓] Summarize sessions");
+    let rows = &mut home.settings.rows;
+    rows.retain(|row| row.setting != Setting::SummarizeSessions);
+    part.changed(&home, &pane);
+    assert_eq!(at(&part, &home), "> [✓] Approve routine permissions");
     assert_eq!(
-        last(&part, &home),
-        "> Add a login…    At a limit: wait for reset"
+        asks(press(&mut part, &home, &pane, &[Code::Enter])),
+        set(Setting::ApprovePermissions, false)
     );
-    let back = asks(press(&mut part, &home, &pane, &[Code::Enter]));
-    assert_eq!(
-        back,
-        HomeRequest::SameClient { on: false },
-        "the highlight stayed"
+}
+
+#[test]
+fn the_settings_close_only_when_there_is_nothing_to_set() {
+    let (home, pane) = (busy(), cx(48));
+    // A sign-in that opened a while ago is no reason to close them.
+    let mut part = Usage::default();
+    part.enter(From::Below, &home, &pane);
+    let add = asks(press(&mut part, &home, &pane, &[Code::Enter; 2]));
+    press(
+        &mut part,
+        &home,
+        &pane,
+        &[Code::Left, Code::Right, Code::Enter],
     );
-    // With one client there is no other one to switch to.
-    let mut home = one(|_| {});
-    home.usage.same_client = true;
-    assert_eq!(last(&Usage::default(), &home), "> Add a login…");
+    let shown = listed(&part, &home);
+    assert_eq!(shown.len(), 8);
+    part.reply_to(&add, HomeReply::Done, &home, &pane);
+    assert_eq!(listed(&part, &home), shown);
+
+    for gone in [
+        // The last login went away.
+        crate::sample::first_run(),
+        // An earlier daemon answers after a step back.
+        Home {
+            settings: Settings::default(),
+            ..home.clone()
+        },
+    ] {
+        let mut part = settings(&home, &pane);
+        part.changed(&gone, &pane);
+        assert!(!part.open());
+        assert!(listed(&part, &gone).is_empty());
+    }
+}
+
+#[test]
+fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
+    let home = busy();
+    let rows = |cx: &Cx| {
+        let part = settings(&home, cx);
+        let lines = part.lines(&home, cx);
+        let blank = lines.iter().filter(|line| is_blank(line)).count();
+        (lines.len(), blank)
+    };
+    // One after the heading, and one after the quality.
+    let (all, blank) = rows(&cx(48));
+    assert_eq!(blank, 2);
+    assert_eq!(rows(&cx(37)).1, 8);
+    let whole = u16::try_from(all + 6).unwrap();
+    let small = |rows: u16| Cx { rows, ..cx(48) };
+    let large = |room| tall(48, room);
+    for (enough, fewer) in [
+        (small(whole), small(whole - 1)),
+        (large(whole), large(whole - 1)),
+    ] {
+        assert_eq!(rows(&enough), (all + 6, 8));
+        assert_eq!(rows(&fewer), (all, 2));
+    }
 }
 
 #[test]
