@@ -39,16 +39,16 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - A prompt that Vapor can't read with certainty offers no answers and opens in its pane. `[queue.unsure]`
-- In a new session, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
+- With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
 - Vapor never denies a permission request, and fixed rules leave money, secrets, and large deletions to you without asking the judge. `[approvals.person]`
-- With `--approvals off` or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
+- With “Approve routine permissions” off, `--approvals off`, or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
 
 ## Sessions
 
 - The row counts the agent sessions in open Rex panes as working or done, and leaves out those of a mission. `[sessions.count]`
 - The list shows Rex's groups, tabs, and panes in Rex's order, and follows when they move. `[sessions.rex-order]`
 - Vapor moves nothing in Rex. It makes at most three groups, one for its own screen, one for sessions, and one for missions, and renames only those. `[sessions.rex-untouched]`
-- Each session has a title, and when you enable summaries, Vapor groups turns into chapters and summarizes each chapter. `[sessions.chapters]`
+- Each session has a title. Unless you turn off “Summarize sessions”, Vapor groups turns into chapters and summarizes each chapter. `[sessions.chapters]`
 - The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
 - Opening a session brings its pane forward, with a median response time under 20 ms within a Rex group. `[sessions.open]`
@@ -80,9 +80,9 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Behind the screen
 
-- At a usage limit, a session goes on in the same pane with another login of its client that has room. `[limit.switch]`
-- When no login of its client has room, the session goes on in another client, unless you reopened it. `[limit.other-client]`
-- When no login is left to move to, the session waits until one has room, at the first reset or sooner. `[limit.wait]`
+- At a usage limit, a session goes on in the same pane with another login of its client that has room, unless you turned off switching logins. `[limit.switch]`
+- When no login of its client has room, the session goes on in another client unless you reopened it or turned off switching logins or clients. `[limit.other-client]`
+- When no eligible login has room, the session waits until one does. With switching off, it waits for its own login. `[limit.wait]`
 - The old process stops only after the new one is ready and the limit is confirmed again. `[limit.safe]`
 - If you type a draft while Vapor starts a replacement client, Vapor cancels the switch and keeps the draft in the original session. `[limit.draft]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`

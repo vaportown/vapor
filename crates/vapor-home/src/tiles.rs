@@ -602,8 +602,9 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     let free = height.saturating_sub(rows.len() + gap);
     let newest = since
         .last()
-        .filter(|m| free > 1 && m.kind != MomentKind::Edited && failed_tool(m).is_none());
-    let newest = newest.and_then(|m| m.lines.last());
+        .filter(|m| free > 1 && failed_tool(m).is_none())
+        .and_then(|m| m.lines.last())
+        .filter(|line| matches!(line.kind, LineKind::Plain | LineKind::Failed));
     let steps = since.len().min(free - usize::from(newest.is_some()));
     if steps > 0 {
         rows.extend(std::iter::repeat_n(Line::blank(), gap));

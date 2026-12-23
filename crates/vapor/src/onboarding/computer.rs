@@ -253,7 +253,7 @@ impl Computer for ThisComputer {
             let daemon = self.daemon().await?;
             for (client, place, account) in &found {
                 if clients.contains(client) {
-                    logins::add(&daemon, &logins::record(place, account)).await?;
+                    logins::add(&daemon, &logins::record(place, account), &self.home).await?;
                 }
             }
             Ok(())

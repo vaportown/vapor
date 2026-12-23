@@ -26,4 +26,6 @@ Set `SESSION_ID` to an ID from the list before running the second command. Treat
 
 ## Check automatic summaries
 
-Run `vapor history auto-summaries status` to inspect the setting. Summaries can send conversation text to a model and use subscription capacity. Check the source and model before enabling them. Use `vapor history auto-summaries off` to stop future automatic summaries.
+[Summarize sessions](settings.md) lets a model read conversation text to write titles and chapters. Vapor waits for your choice on the first run. Run `vapor history auto-summaries status` to check the source, model, and usage budget.
+
+To stop future summaries, run `vapor settings summarize-sessions off`. You can still search earlier summaries and find new sessions by title.
