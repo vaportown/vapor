@@ -3446,15 +3446,19 @@ exit 8
             samples::CODEX_IDLE
         };
         let (first, second) = (dir.join("first"), dir.join("second"));
-        // The first client stays for five quiet seconds after the input.
+        // The first client stays for five quiet seconds after the input. A zero byte stands
+        // between two frames of `redraw`.
+        let frames: Vec<_> = (redraw.split('\0').enumerate())
+            .map(|(n, frame)| format!("cat '{}'", frame_file(&dir, &format!("redraw-{n}"), frame)))
+            .collect();
         write_executable_script(
             &first,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
-                 dd bs=64 count=1 of=part 2>/dev/null\ncat '{}'\nmv part reported\n\
+                 dd bs=64 count=1 of=part 2>/dev/null\n{}\nmv part reported\n\
                  dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
                 frame_file(&dir, "limit", limit),
-                frame_file(&dir, "redraw", redraw)
+                frames.join("\nsleep 0.2\n")
             ),
         );
         write_executable_script(
@@ -3560,27 +3564,27 @@ exit 8
     }
 
     /// Text in the editor of a waiting session is the person's, and moving would lose it. The
-    /// session stays, and says so.
+    /// session stays, and says so. Claude puts a draft aside at Ctrl+S, and back into the editor
+    /// after the next prompt, where the menu of a limit can hide it.
     fn real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so() {
         let claude = samples::CLAUDE_LIMIT_WAIT;
         let codex = samples::CODEX_USAGE_LIMIT;
-        let cases = [
-            (
-                ProviderKind::Claude,
-                claude,
-                claude.replace("❯ ", "❯ Go on"),
-            ),
-            (
-                ProviderKind::Codex,
-                codex,
-                codex.replace("Ask Codex to do anything", "Go on"),
-            ),
+        let draft = claude.replace("❯ ", "❯ Go on");
+        let aside = claude.replace("Done.\r\n", &format!("Done.\r\n{:>38}", "draft stashed"));
+        assert!(aside.contains("draft stashed\r\n───"));
+        let hidden = [aside.as_str(), &draft, samples::CLAUDE_LIMIT_MENU].join("\0");
+        let typed = codex.replace("Ask Codex to do anything", "Go on");
+        let cases: [(_, _, &[u8], _); 4] = [
+            (ProviderKind::Claude, claude, b"Go on", draft),
+            (ProviderKind::Codex, codex, b"Go on", typed),
+            (ProviderKind::Claude, claude, b"Go on\x13", aside),
+            (ProviderKind::Claude, claude, b"Go on\x13Wait.\r", hidden),
         ];
         std::thread::scope(|scope| {
-            for (provider, limit, draft) in &cases {
+            for (provider, limit, input, redraw) in &cases {
                 scope.spawn(move || {
                     let (login, screen, events) =
-                        input_while_waiting(*provider, limit, b"Go on", draft);
+                        input_while_waiting(*provider, limit, input, redraw);
                     assert_eq!(login, "first", "{screen}");
                     assert_eq!(
                         missed(&events),
