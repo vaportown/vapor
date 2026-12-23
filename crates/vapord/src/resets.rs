@@ -20,7 +20,7 @@ use vapor_core::usage_outlook::{day, day_and_time};
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
-    PoolEvent, ProviderKind, QuotaWindow, UsageSnapshot,
+    PoolEvent, ProviderKind, UsageSnapshot,
 };
 use vapor_providers::claude_auth;
 use vapor_providers::claude_reset::{Offer, Problem, Seats, USAGE_PAGE, Visit, tried};
@@ -28,6 +28,7 @@ use vapor_providers::claude_usage::ClaudeUsageReport;
 use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
+use vapor_providers::reset_eligibility::{MeterChange, reset_evidence};
 
 use crate::auto_claim::unattended_allowed;
 use crate::claude_login::{BrowserFactory, default_browser, local_profile, settle, tell};
@@ -154,51 +155,6 @@ struct Attempt {
     before: Option<UsageSnapshot>,
     pressed_at: u64,
     confirmed_at: Option<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Change {
-    Reset,
-    SmallDrop,
-    NoDrop,
-}
-
-/// Claude can keep the same end after a reset. An idle meter that stays idle
-/// proves nothing, even when its end changes with every reading.
-pub(crate) fn meter_change(before: &QuotaWindow, after: &QuotaWindow) -> Change {
-    if after.used >= before.used {
-        Change::NoDrop
-    } else if after.used == BasisPoints::ZERO
-        || before.used.0 - after.used.0 >= vapor_core::quota_history::RESET_DROP
-    {
-        Change::Reset
-    } else {
-        Change::SmallDrop
-    }
-}
-
-/// Compare the same meter on both sides of the claim. The five-hour meter
-/// can be the one that ran out while there was still plenty of week left.
-pub(crate) fn reset_evidence(
-    before: &UsageSnapshot,
-    after: &UsageSnapshot,
-    now: u64,
-) -> Option<Change> {
-    let (old, new) = [
-        (before.five_hour.as_ref(), after.five_hour.as_ref()),
-        (before.weekly.as_ref(), after.weekly.as_ref()),
-    ]
-    .into_iter()
-    .filter_map(|(old, new)| Some((old?, new)))
-    .max_by_key(|(old, _)| old.used)?;
-    let new = new?;
-    if old.used == BasisPoints::ZERO
-        || old.window_secs != new.window_secs
-        || new.resets_at_secs.is_some_and(|at| at <= now)
-    {
-        return None;
-    }
-    Some(meter_change(old, new))
 }
 
 /// Several sessions use a few percent between two readings.
@@ -653,7 +609,7 @@ impl DaemonState {
                 continue;
             };
             evidence = Some(change);
-            if change == Change::Reset {
+            if change == MeterChange::Reset {
                 reading = Some(after);
                 break;
             }
@@ -663,7 +619,7 @@ impl DaemonState {
         }
         let mut usage = if let Some(reading) = reading {
             reading
-        } else if evidence == Some(Change::NoDrop) {
+        } else if evidence == Some(MeterChange::NoDrop) {
             let title = format!("The free reset of {} did nothing", name(row));
             let body = format!(
                 "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \

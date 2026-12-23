@@ -35,6 +35,7 @@ use vapor_providers::antigravity::{
 };
 use vapor_providers::claude_usage::{ClaudeUsageReport, SummaryWindows, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::{SIGNED_OUT, no_reading, probe_codex_usage_sync};
+use vapor_providers::reset_eligibility::{MeterChange, meter_change, session_renewed};
 
 /// A client usually answers in one to three seconds, and in over ten on a Mac that builds and
 /// tests in other windows.
@@ -620,15 +621,6 @@ pub(crate) fn resolve_codex_bin() -> String {
     "codex".to_string()
 }
 
-fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow> {
-    usage.five_hour.iter().chain(&usage.weekly).chain(
-        usage
-            .groups
-            .iter()
-            .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
-    )
-}
-
 /// The use of a limit falls only when the limit starts over, and then by a lot. Claude Code's
 /// files round differently, and its sessions finish out of order, so a small fall is no news.
 /// With the lower number, the next rise would count the same use again.
@@ -642,9 +634,7 @@ fn hold_use(previous: &UsageSnapshot, next: &mut UsageSnapshot) {
             .zip(new.resets_at_secs)
             .is_some_and(|(a, b)| a.abs_diff(b) <= RESET_JITTER_SECS);
         // A full limit that has room again is news.
-        if same
-            && old.used < BasisPoints::FULL
-            && crate::resets::meter_change(old, new) == crate::resets::Change::SmallDrop
+        if same && old.used < BasisPoints::FULL && meter_change(old, new) == MeterChange::SmallDrop
         {
             new.used = old.used;
         }
@@ -800,57 +790,12 @@ pub(crate) fn antigravity_windows_renewed(
         })
 }
 
-/// A person can claim a reset outside Vapor. Compare the same meter as a
-/// browser claim, and keep the pause if any other limit still blocks work.
 fn session_window_renewed(current: &AccountRecord, fresh: &UsageSnapshot, now_secs: u64) -> bool {
-    use crate::resets::{Change, meter_change, reset_evidence};
-
-    let Some(previous) = &current.usage else {
-        return false;
-    };
-    if !read_after_session_limit(current, fresh, now_secs) {
-        return false;
-    }
-    // Reopening the shared five-hour allowance doesn't reopen a full Fable week.
-    let claude = current.provider == ProviderKind::Claude;
-    let room = if claude && !fresh.groups.is_empty() {
-        vapor_providers::claude_usage::has_model_room(fresh, now_secs)
-    } else {
-        all_usage_windows(fresh)
-            .all(|w| w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs))
-    };
-    if !room {
-        return false;
-    }
-    let mut changed = reset_evidence(previous, fresh, now_secs) == Some(Change::Reset);
-    let shared = [
-        (previous.five_hour.as_ref(), fresh.five_hour.as_ref()),
-        (previous.weekly.as_ref(), fresh.weekly.as_ref()),
-    ];
-    // Only a reading for the same model can replace its full window.
-    let models = previous.groups.iter().filter(|_| !claude).flat_map(|old| {
-        let new = fresh.groups.iter().find(|g| g.name == old.name);
-        [
-            (
-                old.five_hour.as_ref(),
-                new.and_then(|g| g.five_hour.as_ref()),
-            ),
-            (old.weekly.as_ref(), new.and_then(|g| g.weekly.as_ref())),
-        ]
-    });
-    for (old, new) in shared.into_iter().chain(models) {
-        let Some(old) = old else { continue };
-        if old.used < BasisPoints::FULL || old.resets_at_secs.is_some_and(|at| at <= now_secs) {
-            continue;
-        }
-        if !new.is_some_and(|new| {
-            new.window_secs == old.window_secs && meter_change(old, new) == Change::Reset
-        }) {
-            return false;
-        }
-        changed = true;
-    }
-    changed
+    read_after_session_limit(current, fresh, now_secs)
+        && current
+            .usage
+            .as_ref()
+            .is_some_and(|previous| session_renewed(current.provider, previous, fresh, now_secs))
 }
 
 pub(crate) async fn probe_claude_usage_native(
@@ -3179,6 +3124,31 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 !session_window_renewed(&limited, &read(now), now),
                 "{provider:?}"
             );
+        }
+    }
+
+    // [usage.login] Five hours that ended on their own say nothing about a weekly refusal.
+    #[test]
+    fn an_expired_higher_meter_cannot_decide_whether_the_week_reset() {
+        let now = 1_800_000_000;
+        let end = now + 3 * 86_400;
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            let before = UsageSnapshot {
+                observed_at_secs: now - 600,
+                five_hour: five_hours(9_800, now),
+                weekly: week(9_700, end),
+                ..Default::default()
+            };
+            let limited = at_a_limit(provider, before, end);
+            let mut after = UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: five_hours(0, now + 18_000),
+                weekly: week(9_700, end),
+                ..Default::default()
+            };
+            assert!(!session_window_renewed(&limited, &after, now));
+            after.weekly = week(9_200, end);
+            assert!(session_window_renewed(&limited, &after, now));
         }
     }
 
