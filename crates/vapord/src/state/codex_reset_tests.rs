@@ -404,11 +404,12 @@ async fn a_delayed_enrollment_never_announces_a_replaced_or_withdrawn_offer() {
         let dir = tempfile::tempdir().unwrap();
         let (state, account, revision) = fixture(Some(dir.path().join("pool.json"))).await;
         let mut events = state.subscribe();
-        let guard = state.inner.persist_lock.lock().await;
-        let mut write = std::pin::pin!(state.upsert_account(account.clone()));
-        assert!(futures_util::poll!(&mut write).is_pending());
-        {
-            let mut ledger = state.ledger().try_write().unwrap();
+        // Enrollment holds the ledger through the save. Queue it first, then queue
+        // the edit before enrollment can read the ledger again to announce the offer.
+        let guard = state.ledger().read().await;
+        let edit = async {
+            drop(guard);
+            let mut ledger = state.ledger().write().await;
             assert_ne!(ledger.account_revision(&account.id), Some(revision));
             if replaced {
                 // A new enrollment can have the same account id and meter.
@@ -418,9 +419,9 @@ async fn a_delayed_enrollment_never_announces_a_replaced_or_withdrawn_offer() {
                     .update_account_usage(&account.id, confirmed().updated_usage.unwrap())
                     .unwrap();
             }
-        }
-        drop(guard);
-        write.await.unwrap();
+        };
+        let (saved, ()) = tokio::join!(biased; state.upsert_account(account.clone()), edit);
+        saved.unwrap();
         assert!(matches!(
             events.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
