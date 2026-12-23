@@ -691,10 +691,6 @@ pub struct TaskRecord {
     pub facets: BTreeMap<String, serde_json::Value>,
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 impl TaskRecord {
     /// Whether the wrapper must register this resume before starting Claude.
     /// Earlier session-ID resumes used an ordinary wrapper without that step.
