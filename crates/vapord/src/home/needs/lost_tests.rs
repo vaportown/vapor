@@ -203,7 +203,11 @@ async fn reopening_keeps_interrupted_turns_and_questions_visible_without_sending
     assert!(actions::open(&state, "one".into(), None).await.is_err());
     assert_eq!(marked(), ["one"], "a missing pane was never seen");
     change(&state, "one", |task| task.rex_block = Some("b-1".into()));
-    actions::open(&state, "one".into(), None).await.unwrap();
+    // Rex acknowledges focus but doesn't confirm a switch from Home to Work.
+    let open_from = |block: &str| actions::open(&state, "one".into(), Some(block.into()));
+    assert!(open_from("b-3").await.is_err());
+    assert_eq!(marked(), ["one"], "the app stayed in the other group");
+    assert_eq!(open_from("b-2").await.unwrap(), HomeReply::Done);
     assert!(marked().is_empty());
     let saved = state
         .vapor_store()
