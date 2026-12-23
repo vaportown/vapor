@@ -74,7 +74,7 @@ case "$1" in
     step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look"
     # The times of the new screen, which say nothing in a debug build.
     if [[ "${MESSAGE:-}" == *"[speed]"* ]]; then
-      step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
+      step speed cargo test --release -p vapor-home -- --ignored --nocapture
       grep -o 'PERF_METRIC .*' "$RUNNER_TEMP/speed.log" >> "$out"
     fi ;;
   lean)
