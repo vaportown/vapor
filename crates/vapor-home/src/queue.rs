@@ -14,6 +14,7 @@ use crate::view::{
     Code, Cx, Did, From, Ground, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
@@ -250,13 +251,34 @@ fn beside(width: u16, rows: u16, cx: &Cx) -> Cx {
     })
 }
 
-/// The choices, with Open at the right end. On a phone, a blank row above each row leaves room
-/// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
+/// The choices, with Open at the right end. Many stand closer together when that saves a row,
+/// except on a phone, where a thumb needs the space.
 fn pills(
     need: &Need,
     choices: &[Choice],
     on: Option<usize>,
     ticked: &[usize],
+    cx: &Cx,
+) -> Vec<Line> {
+    let apart = |gap| spread(need, choices, on, ticked, gap, cx);
+    let rows = apart("  ");
+    if rows.len() > 1 && !thumbs(cx) {
+        let closer = apart(" ");
+        if closer.len() < rows.len() {
+            return closer;
+        }
+    }
+    rows
+}
+
+/// The choices, with this gap between them. On a phone, a blank row above each row leaves room
+/// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
+fn spread(
+    need: &Need,
+    choices: &[Choice],
+    on: Option<usize>,
+    ticked: &[usize],
+    gap: &str,
     cx: &Cx,
 ) -> Vec<Line> {
     // The space before the first word and the one after the last stand in the margins.
@@ -270,7 +292,7 @@ fn pills(
         let parts = wrap(&words, width - 2, 2);
         for (part, words) in parts.iter().enumerate() {
             let pill = pill(choice, need, words, on == Some(n));
-            if used > 0 && (parts.len() > 1 || used + 2 + pill.width() > width) {
+            if used > 0 && (parts.len() > 1 || used + gap.len() + pill.width() > width) {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
             }
@@ -282,8 +304,8 @@ fn pills(
                 continue;
             }
             if used > 0 {
-                row.left.push(Piece::new(Tone::Text, "  "));
-                used += 2;
+                row.left.push(Piece::new(Tone::Text, gap));
+                used += gap.len();
             }
             used += pill.width();
             if parts.len() > 1 {
@@ -361,17 +383,17 @@ fn row(need: &Need, text: Piece, cx: &Cx) -> Line {
 
 /// An item in the preview: everything that stands above its answers, what happened before it, and
 /// whether the answers fit under all of it.
-fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], bool) {
+fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
     let width = usize::from(cx.width);
     let mut lines = vec![Line {
         stick: Stick::Top,
         ..title(need, true, cx)
     }];
-    let mut before: &[Moment] = &[];
+    let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
         lines.extend(tiles::facts(session, home, width));
-        before = tiles::past(session, home.recent(&session.id));
+        past = tiles::past(session, home.recent(&session.id));
     }
     lines.push(Line::blank());
     let words = |text: String| row(need, Piece::new(Tone::Text, text), cx);
@@ -392,9 +414,10 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], 
     let request: Vec<_> = request.collect();
     let used = lines.len() + why.len() + request.len() + answers;
     let free = usize::from(cx.rows).checked_sub(used);
+    let mut before = Cow::Borrowed(past);
     // What the agent said last can arrive after its request, so it only takes what is left.
     if let Some(free @ 2..) = free.filter(|_| why.is_empty()) {
-        (why, before) = tiles::last_words(before, width, WHY.min(free - 1));
+        (why, before) = tiles::last_words(past, width, WHY.min(free - 1));
         if !why.is_empty() {
             why.push(Line::blank());
         }
@@ -791,6 +814,14 @@ impl Part for Queue {
         lines
     }
 
+    /// What led to a request is in the session that asks.
+    fn looks_at(&self, name: &str, home: &Home) -> Vec<String> {
+        let need = home.needs.iter().find(|need| has(need, name));
+        need.and_then(|need| need.session.clone())
+            .into_iter()
+            .collect()
+    }
+
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         let mut items = self.items(home, cx).into_iter();
         let Some(need) = items.find(|need| has(need, name)) else {
@@ -811,7 +842,7 @@ impl Part for Queue {
         }
         lines.extend(answers);
         let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
-        let record = tiles::record(before, cx.width + INDENT, left);
+        let record = tiles::record(&before, cx.width + INDENT, left);
         if !record.is_empty() {
             lines.push(Line::blank());
             lines.extend(record);

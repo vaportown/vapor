@@ -78,8 +78,8 @@ pub fn many(count: usize) -> Home {
     home
 }
 
-/// The busy day as it can be, too: titles and answers that don't fit, sessions that have said
-/// nothing yet, and letters that take two cells.
+/// The busy day as it can be, too: titles, answers, and requests that don't fit, sessions that
+/// have said nothing yet, and letters that take two cells.
 pub fn rough() -> Home {
     let mut home = busy();
     let records = serde_json::from_str(include_str!("sample/rough.json"));
@@ -96,6 +96,7 @@ pub fn rough() -> Home {
             "アップロードのテストが時々失敗する原因を調べて直す",
             "再試行がロックの解放より先に始まるため、二つのジョブが同じ部分を書き込む。",
         ),
+        ("s2", "Rotate the signing keys", ""),
         ("s6", "🚀 Ship it 👩‍🚀 🇯🇵", "👍"),
         (
             "s7",
@@ -110,6 +111,33 @@ pub fn rough() -> Home {
         let mut needs = home.needs.iter_mut();
         if let Some(need) = needs.find(|need| need.session.as_deref() == Some(id)) {
             need.from = title.into();
+        }
+    }
+    let requests = [
+        (
+            "s1",
+            include_str!("sample/rotate-keys.txt").trim_end(),
+            "The script makes a new key for staging, copies its public half to every machine, \
+             and waits until all of them know it. The old key stays valid for 24 hours.",
+        ),
+        (
+            "s2",
+            "docker run --rm --read-only -v \"$PWD/config/keys:/keys:ro\" -v \"$PWD/out:/out\" \
+             --env ENV=staging --env KEEP_OLD_FOR=24h registry.example.com/ops/rotate-keys:2.4 \
+             rotate --input /keys/current.pem --output /out/next.pem --algorithm ed25519 \
+             --notify \"https://hooks.example.com/ops?channel=keys&env=staging\" \
+             && ./scripts/check-keys.sh --env staging --expect next --timeout 300 \
+             | tee \"out/rotate-$(date +%F).log\"",
+            "The container makes the new key, and a second script waits until every machine \
+             knows it. The old key stays valid for 24 hours.",
+        ),
+    ];
+    let answers = home.needs[0].reply.clone();
+    for (id, text, why) in requests {
+        let mut needs = home.needs.iter_mut();
+        if let Some(need) = needs.find(|need| need.session.as_deref() == Some(id)) {
+            (need.kind, need.reply) = (NeedKind::Permission, answers.clone());
+            (need.text, need.detail) = (text.into(), Some(why.into()));
         }
     }
     for session in home
@@ -288,12 +316,21 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
         let workers = mission.workers.iter().map(|id| (id, Role::Worker));
         for (id, role) in chat.chain(workers) {
             let working = mission.state == MissionState::Working && role == Role::Worker;
-            let title = match id.as_str() {
-                "m0-w0" => "Fix the resize test",
-                "m0-w1" => "Fix the scroll test",
-                "m1-w0" => "Switch the reads to the new tables",
-                "m4-w0" => "Translate the French pages",
-                _ => &mission.title,
+            let (title, summary) = match id.as_str() {
+                "m0-w0" => (
+                    "Fix the resize test",
+                    "It waits for a size that never comes.",
+                ),
+                "m0-w1" => (
+                    "Fix the scroll test",
+                    "It fails only after the resize test.",
+                ),
+                "m1-w0" => (
+                    "Switch the reads to the new tables",
+                    "Two of five places read the new tables.",
+                ),
+                "m4-w0" => ("Translate the French pages", "Twelve of thirty are done."),
+                _ => (&*mission.title, &*mission.status),
             };
             sessions.push(Session {
                 id: id.clone(),
@@ -310,7 +347,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 },
                 started: mission.updated - DAY,
                 updated: mission.updated,
-                summary: mission.status.clone(),
+                summary: summary.into(),
                 mission: Some(mission.id.clone()),
                 role: Some(role),
                 login: Some(login(Client::Claude).into()),
@@ -492,24 +529,71 @@ fn missions() -> Vec<Mission> {
                 }),
                 chat: Some(format!("m{i}-chat")),
                 workers: (0..workers).map(|w| format!("m{i}-w{w}")).collect(),
-                log: vec![
-                    LogLine {
-                        at: updated,
-                        kind: LogKind::Result,
-                        by: "Manager".into(),
-                        text: status.into(),
-                    },
-                    LogLine {
-                        at: updated - 2 * DAY,
-                        kind: LogKind::Brief,
-                        by: "You".into(),
-                        text: format!("{title}."),
-                    },
-                ],
+                log: if i == 1 {
+                    billing()
+                } else {
+                    let first = format!("{title}.");
+                    vec![
+                        entry(updated, LogKind::Result, "Manager", status),
+                        entry(updated - 2 * DAY, LogKind::Brief, "You", &first),
+                    ]
+                },
                 updated,
             }
         })
         .collect()
+}
+
+fn entry(at: Secs, kind: LogKind, by: &str, text: &str) -> LogLine {
+    LogLine {
+        at,
+        kind,
+        by: by.into(),
+        text: text.into(),
+    }
+}
+
+/// What happened in the billing mission so far, newest first.
+fn billing() -> Vec<LogLine> {
+    let ago = |minutes: Secs| NOW - minutes * MINUTE;
+    vec![
+        entry(
+            ago(11),
+            LogKind::Result,
+            "Manager",
+            "The tables are copied. Reads move next.",
+        ),
+        entry(
+            ago(60),
+            LogKind::Decision,
+            "Manager",
+            "Started a worker for the reads. The writes wait until every read is moved.",
+        ),
+        entry(
+            ago(92),
+            LogKind::Result,
+            "Copy the tables",
+            "Copied three tables. All counts match.",
+        ),
+        entry(
+            ago(255),
+            LogKind::Answer,
+            "You",
+            "Yes, keep the old table names.",
+        ),
+        entry(
+            ago(268),
+            LogKind::Message,
+            "Manager",
+            "May the new tables keep the old names?",
+        ),
+        entry(
+            ago(48 * 60 + 20),
+            LogKind::Brief,
+            "You",
+            "Move billing to its own service.",
+        ),
+    ]
 }
 
 /// The login that the sessions of this client run on.

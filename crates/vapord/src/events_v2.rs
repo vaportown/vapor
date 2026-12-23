@@ -586,8 +586,6 @@ pub(crate) enum HostRule {
     Remote,
     /// A Unix socket: `Host` is absent or names a loopback address.
     Socket,
-    /// Requests the relay agent builds in this process: they carry no `Host`.
-    Relay,
 }
 
 #[derive(Clone)]
@@ -629,8 +627,8 @@ fn split_host(host: &str) -> Option<(&str, Option<u16>)> {
 
 fn host_allowed(rule: HostRule, host: Option<&str>) -> bool {
     match (rule, host) {
-        (HostRule::Remote, _) | (HostRule::Relay, None) | (HostRule::Socket, None) => true,
-        (HostRule::Relay, Some(_)) | (HostRule::Loopback(_), None) => false,
+        (HostRule::Remote, _) | (HostRule::Socket, None) => true,
+        (HostRule::Loopback(_), None) => false,
         (HostRule::Socket, Some(host)) => {
             split_host(host).is_some_and(|(name, _)| loopback_name(name))
         }
@@ -827,7 +825,7 @@ pub(crate) fn routes(
         .fallback(not_found);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes
-            // Presence stays on the host: never through Cloud Relay or another interface.
+            // Presence stays on the host: never through another interface.
             .merge(crate::presence::routes())
             .merge(crate::attention::routes())
             .merge(
@@ -1001,7 +999,7 @@ fn filter(query: &PageQuery) -> EventFilter {
 }
 
 /// Removes the events that stay on this host from a page read off it: presence
-/// changes never leave through Cloud Relay or a listener on another interface.
+/// changes never leave through a listener on another interface.
 /// `next` still moves past them, so the reader does not scan them again.
 fn withhold_host_only(rule: HostRule, page: &mut Page) {
     if !matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
