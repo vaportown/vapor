@@ -683,6 +683,34 @@ esac
         }
     }
 
+    // models.md, part 4: a full five-hour limit alone never uses a reset up.
+    #[test]
+    fn five_full_hours_alone_use_no_reset_up() {
+        let fixture = Fixture::new();
+        let now = 1_000;
+        let window = |used, hours| vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints(used),
+            resets_at_secs: Some(now + 4 * 3_600),
+            window_secs: hours * 3_600,
+        };
+        let mut row = fixture.account();
+        let mut claims = |five_hour, weekly| {
+            row.usage = Some(vapor_proto::UsageSnapshot {
+                observed_at_secs: now,
+                five_hour,
+                weekly,
+                earned_reset_available: true,
+                ..Default::default()
+            });
+            super::exhausted(&row, now)
+        };
+        assert!(!claims(Some(window(10_000, 5)), None));
+        assert!(!claims(Some(window(10_000, 5)), Some(window(3_000, 168))));
+        assert!(claims(Some(window(10_000, 5)), Some(window(10_000, 168))));
+        // A plan that has one limit for the month shows it in the place of the five hours.
+        assert!(claims(Some(window(10_000, 720)), None));
+    }
+
     #[test]
     fn opt_out_values() {
         for on in [

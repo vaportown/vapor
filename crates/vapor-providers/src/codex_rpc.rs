@@ -2502,7 +2502,7 @@ for line in sys.stdin:
         resp = {{"jsonrpc": "2.0", "id": rid, "result": {{
             "ordinaryUsageAllowed": consumed,
             "rateLimitReachedType": None if consumed else "rate_limit_reached",
-            "rateLimitsByLimitId": {{"codex": {{"primary": {{"usedPercent": used, "resetsAt": {resets} if consumed else {before}, "windowDurationMins": 300}}}}}},
+            "rateLimitsByLimitId": {{"codex": {{"primary": {{"usedPercent": used, "resetsAt": {resets} if consumed else {before}, "windowDurationMins": 10080}}}}}},
             "rateLimitResetCredits": {{"availableCount": 2, "credits": [
                 {{"creditId": "cred-a", "status": "available", "resetType": "codexRateLimits", "expiresAt": {expires}}}
             ]}}
@@ -2819,6 +2819,38 @@ for line in sys.stdin:
         );
     }
 
+    // models.md, part 4: a full five-hour limit alone never uses a reset up.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_keeps_the_credit_at_five_full_hours_and_a_person_may_use_it() {
+        let dir = test_dir();
+        let count = dir.join("consumed");
+        let now = 1_764_870_000u64;
+        let bin = flapping_codex(&dir, &count, now + 14_400, now + 18_000, false);
+        let script = fs::read_to_string(&bin).unwrap().replace("10080", "300");
+        fs::write(&bin, script).unwrap();
+        let claim = |by: ClaimRequester| {
+            claim_codex_reset_sync(
+                bin.to_str().unwrap(),
+                None,
+                "codex:a",
+                &dir.join("codex-resets.json"),
+                now,
+                Duration::from_secs(5),
+                by,
+            )
+            .expect("claim runs")
+            .status
+        };
+        assert_eq!(
+            claim(ClaimRequester::Unattended),
+            ClaimResetStatus::NotClaimed
+        );
+        assert_eq!(consumes(&count), 0);
+        assert_eq!(claim(ClaimRequester::Person), ClaimResetStatus::Restored);
+        assert_eq!(consumes(&count), 1);
+    }
+
     fn window(used: u16, resets: Option<u64>) -> Option<QuotaWindow> {
         Some(QuotaWindow {
             used: BasisPoints(used),
@@ -2836,15 +2868,22 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn only_a_full_window_with_more_than_an_hour_left_counts() {
+    fn only_a_full_week_with_more_than_an_hour_left_counts() {
         let now = 100;
         let lasts = |five, week| limit_lasts_over_an_hour(&usage(five, week), now);
         let hour = || window(10_000, Some(now + 3_600));
         let later = |used| window(used, Some(now + 3_601));
         assert!(!lasts(hour(), later(9_999)));
         assert!(!lasts(window(10_000, None), hour()));
-        assert!(lasts(later(10_000), None));
+        assert!(!lasts(later(10_000), None));
+        assert!(!lasts(later(10_000), later(9_999)));
         assert!(lasts(hour(), later(10_000)));
+        // A plan that has one limit for the month shows it in the place of the five hours.
+        let month = later(10_000).map(|window| QuotaWindow {
+            window_secs: 30 * 86_400,
+            ..window
+        });
+        assert!(lasts(month, None));
     }
 
     // Finding 2. [usage.forecast]
