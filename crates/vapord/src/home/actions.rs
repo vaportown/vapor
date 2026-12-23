@@ -79,6 +79,9 @@ pub(crate) const ENDED: &str = "vapor.ended";
 /// The facet with the key of a session's newest opening in Rex. Absent: the session's ID.
 const OPENING: &str = "vapor.opening";
 
+/// The key the manager issued, even if Rex needs a new key after a failure.
+const MISSION_KEY: &str = "vapor.mission_opening";
+
 /// Set on each session that Vapor starts. Its model or its conversation belongs to one
 /// client, so the wrapper stays with that client.
 const ONE_CLIENT: &str = "vapor.initial_provider";
@@ -282,6 +285,10 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     let mut facets = BTreeMap::from([(Started::FACET.to_owned(), json!(started))]);
     if let Some((mission, role)) = &new.mission {
         facets.insert(missions::FACET.into(), missions::facet(mission, *role));
+        // The person can open the first chat even while the mission is paused.
+        if *role == Role::Worker || new.key != format!("{mission}-chat") {
+            facets.insert(MISSION_KEY.into(), new.key.into());
+        }
     }
     let provider = match new.family.client() {
         // A record can't name OpenCode. Its family does.
@@ -365,7 +372,25 @@ async fn launch(state: &DaemonState, task: &TaskRecord, instead: Option<Old>) ->
         folder: task.cwd.clone(),
         command: state.rex_client().session_command(&task.id, client),
     };
-    let opened = rex_link::open(state, pane).await;
+    let opening = mission_of(task).and_then(|(mission, role)| {
+        // Older daemons saved only the Rex key. A person's reopen has a
+        // random key, while the manager's keys start with the mission ID.
+        let original = task.facets.get(MISSION_KEY).and_then(Value::as_str);
+        let legacy = match role {
+            Role::Worker => key.is_none() || pane.key.starts_with(&format!("{mission}-")),
+            Role::Chat => pane.key.starts_with(&format!("{mission}-chat-")),
+        };
+        original
+            .or(legacy.then_some(pane.key.as_str()))
+            .map(|key| (mission, role, key.to_owned()))
+    });
+    let opened = if let Some((mission, role, opening)) = opening {
+        state
+            .open_mission_pane(mission, role, &task.id, &opening, pane)
+            .await
+    } else {
+        rex_link::open(state, pane).await
+    };
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
         Ok(Opened::Pane { group, block }) if task.rex_block.is_none() => {
@@ -435,8 +460,22 @@ pub(crate) async fn settle(state: &DaemonState, key: &str) -> Settled {
     let Some(task) = state.get_task(&id) else {
         return Settled::Never;
     };
-    if task.session_id.is_some() || (!fence(state, &id).await && runs(state, &id).await) {
+    if task.session_id.is_some() {
         return Settled::Started(id);
+    }
+    let stopped = fence(state, &id).await;
+    if !stopped && runs(state, &id).await {
+        return Settled::Started(id);
+    }
+    // A pause can arrive after Rex opened the pane but before the wrapper
+    // claimed it. Only a successful fence proves this pane never ran.
+    if stopped
+        && starting(&task)
+        && mission_of(&task).is_some()
+        && let Some(block) = &task.rex_block
+    {
+        rex_link::appears(state, block).await;
+        let _ = rex_link::close(state, block).await;
     }
     if ended(&task).is_none() {
         let never = |task: &mut TaskRecord| {
@@ -609,6 +648,11 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
 }
 
 fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
+    // A person reopening a session uses a random key and sends no prompt.
+    let managed = mission_of(task).is_some_and(|(mission, role)| match role {
+        Role::Worker => prompt.is_some(),
+        Role::Chat => key.starts_with(&format!("{mission}-chat-")),
+    });
     let conversation = task.facets.get(NATIVE_SESSION_FACET);
     let resume = conversation.and_then(|known| {
         let (id, account) = (known["id"].as_str()?, known["account_id"].as_str()?);
@@ -618,8 +662,11 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
         }
         Some(resume)
     });
-    for facet in [RESUME_FACET, ENDED, LOST_FACET] {
+    for facet in [RESUME_FACET, ENDED, LOST_FACET, MISSION_KEY] {
         task.facets.remove(facet);
+    }
+    if managed {
+        task.facets.insert(MISSION_KEY.into(), key.into());
     }
     if let Some(resume) = resume {
         task.facets.insert(RESUME_FACET.into(), resume);

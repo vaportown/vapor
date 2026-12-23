@@ -271,13 +271,44 @@ impl Daemon {
     }
 }
 
+/// The stand-in waits here while the person chooses an account.
+fn pause_in_browser(home: &Home) -> std::path::PathBuf {
+    let browser = home.0.join("browser");
+    let made = std::process::Command::new("mkfifo").arg(&browser).status();
+    assert!(made.unwrap().success());
+    browser
+}
+
+#[test]
+fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
+    let (_folder, daemon) = Daemon::start(false);
+    let home = &daemon.home;
+    home.person_picks(&["ann@example.com/1", "ann@example.com/1"]);
+    let mut first = daemon.open(&["harness", "login", "claude"]);
+    first.until(|text| text.contains("is signed in as ann@example.com"));
+    assert!(first.child.wait().unwrap().success());
+    let id = home.row("claude:ann-example").id;
+
+    let browser = pause_in_browser(home);
+    let mut pane = daemon.open(&["harness", "login", &id.0]);
+    pane.until(|text| text.contains("claude.ai is open in that browser"));
+    let held = home
+        .store()
+        .hold_account(&id, "OAuth audit".into())
+        .unwrap();
+    fs::write(&browser, "").unwrap();
+    pane.until(|text| {
+        text.contains("still on hold") && text.contains("vapor harness unhold claude:ann-example")
+    });
+    assert!(pane.child.wait().unwrap().success());
+    assert_eq!(home.row(&id.0).readiness, held.readiness);
+}
+
 #[test]
 fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     let (_folder, daemon) = Daemon::start(false);
     let home = &daemon.home;
-    let browser = home.0.join("browser");
-    let made = std::process::Command::new("mkfifo").arg(&browser).status();
-    assert!(made.unwrap().success());
+    let browser = pause_in_browser(home);
     home.person_picks(&["ann@example.com/1"]);
 
     let mut screen = daemon.open(&[]);
