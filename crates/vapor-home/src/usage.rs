@@ -148,7 +148,7 @@ fn short_limit(login: &Login) -> Option<&Window> {
 
 /// A session reached a limit that neither the week nor the five hours show. Then nobody knows
 /// when it ends.
-fn unread_limit(login: &Login) -> bool {
+pub(crate) fn unread_limit(login: &Login) -> bool {
     let more = week(login).is_none_or(|week| week.left > 0);
     login.state == LoginState::Empty && more && short_limit(login).is_none()
 }

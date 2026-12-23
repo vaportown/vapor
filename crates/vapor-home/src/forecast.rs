@@ -13,6 +13,27 @@ use vapor_proto::home::{LoginState, Outlook, Secs, Usage};
 
 /// The time work resumes can be the end of a reserve, an hour before the reset.
 pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
+    // A session can reach a limit before the meters show it. Routing knows when to
+    // try again, but the provider hasn't confirmed a reset at that time.
+    if usage.logins.iter().any(crate::usage::unread_limit) {
+        match usage.outlook {
+            Outlook::Empty {
+                resets: Some(at), ..
+            } => return Some(format!("At limit, retry {}", when(at, now, utc_offset))),
+            Outlook::Depleted {
+                at,
+                resets: Some(end),
+                ..
+            } if at > now => {
+                return Some(format!(
+                    "Sessions pause {}, retry {}",
+                    about(at, now, utc_offset),
+                    when(end, now, utc_offset)
+                ));
+            }
+            _ => {}
+        }
+    }
     if let Outlook::Depleted { at, resets, .. } = usage.outlook {
         let reserved = usage.logins.iter().any(|login| {
             login.state == LoginState::Kept
@@ -100,6 +121,19 @@ mod tests {
 
     fn says(outlook: Outlook) -> String {
         line(outlook, NOW, 0).unwrap()
+    }
+
+    // Finding 5. [usage.line]
+    #[test]
+    fn a_session_limit_names_the_retry_without_promising_a_reset() {
+        let mut usage = crate::sample::quiet().usage;
+        usage.logins.truncate(1);
+        usage.logins[0].state = LoginState::Empty;
+        usage.outlook = Outlook::Empty {
+            resets: Some(NOW + HOUR),
+            to_claim: 0,
+        };
+        assert_eq!(for_logins(&usage, NOW, 0).unwrap(), "At limit, retry 4pm");
     }
 
     // [usage.line]

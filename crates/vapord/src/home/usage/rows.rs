@@ -7,8 +7,10 @@ use super::Banked;
 use crate::auto_claim::unattended_allowed;
 use crate::http::DEFAULT_HOLD_REASON;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use vapor_core::ranking::{
-    HELD_UNTIL, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
+    HELD_UNTIL, LIMIT_SEEN, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
@@ -17,6 +19,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
 };
+use vapor_providers::codex_rpc::{AUTO_CLAIM_COOLDOWN_SECS, automatic_claim_blocked};
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
 
@@ -32,6 +35,8 @@ pub(super) struct Facts {
     pub trouble: BTreeMap<AccountId, String>,
     /// The free resets that a login can use.
     pub banked: BTreeMap<AccountId, Banked>,
+    /// A claim can change the journal before the next reading changes the meter.
+    pub journal: Option<(PathBuf, Option<SystemTime>)>,
     /// What the person or a session did with a login last.
     pub changed: BTreeMap<AccountId, Change>,
     /// Vapor claims free resets by itself.
@@ -70,14 +75,31 @@ impl Facts {
                 counted.insert(row.id.0.as_str());
             }
             let (resets, itself) = self.resets(row, now);
+            let codex = row.provider == ProviderKind::Codex;
+            let claim_after = if codex && itself && !resets.is_empty() {
+                self.journal.as_ref().map_or(Secs::MAX, |(path, _)| {
+                    codex_claim_after(path, &row.id.0, now)
+                })
+            } else {
+                0
+            };
+            let limited_until = match &row.readiness {
+                AccountReadiness::Limited { reason, .. } if reason == LIMIT_SEEN => {
+                    lifts_at(&row.readiness).unwrap_or(0)
+                }
+                _ => 0,
+            };
             let known = history.get(&row.id).map(Vec::as_slice);
             let meter = Meter {
                 id: row.id.0.clone(),
                 usable,
                 readings: readings(row, known.unwrap_or_default()),
                 size: 1.0,
-                slides: row.provider == ProviderKind::Codex,
+                slides: codex,
                 parked: state == LoginState::Parked,
+                limited_until,
+                claim_after,
+                claim_cooldown: if codex { AUTO_CLAIM_COOLDOWN_SECS } else { 0 },
                 credits: resets
                     .iter()
                     .filter(|_| itself)
@@ -104,7 +126,7 @@ impl Facts {
                 trouble: self.trouble(row, &state),
                 to_claim: count(&resets),
                 claim_by: resets.iter().flatten().min().copied(),
-                claims_itself: itself && !resets.is_empty(),
+                claims_itself: itself && !resets.is_empty() && claim_after <= now,
                 sign_in_expires: row
                     .facets
                     .get(crate::claude_login::FACET)
@@ -151,6 +173,55 @@ impl Facts {
         let known = self.trouble.get(&row.id).cloned();
         known.or_else(|| unsure.then(|| "Vapor couldn't tell who is signed in".into()))
     }
+}
+
+/// The probe checks its cooldown first. The claim itself also waits for any
+/// previously restored window to end. Only read the times needed by Home.
+fn codex_claim_after(path: &Path, id: &str, now: Secs) -> Secs {
+    #[derive(serde::Deserialize)]
+    struct Journal {
+        #[serde(default)]
+        entries: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        account_id: String,
+        updated_at_secs: Secs,
+        restored_until_secs: Option<Secs>,
+    }
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) if raw.trim().is_empty() => return 0,
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(_) => return Secs::MAX,
+    };
+    let Ok(journal) = serde_json::from_str::<Journal>(&raw) else {
+        return Secs::MAX;
+    };
+    let entries = journal
+        .entries
+        .iter()
+        .filter(|entry| entry.account_id == id);
+    let restored = entries
+        .clone()
+        .filter_map(|e| e.restored_until_secs)
+        .max()
+        .unwrap_or(0);
+    let first = now.max(restored);
+    if !automatic_claim_blocked(path, id, first) {
+        return first;
+    }
+    // Ask the provider at each possible end of a cooldown or an uncertain attempt.
+    let ends: BTreeSet<_> = entries
+        .flat_map(|e| {
+            [AUTO_CLAIM_COOLDOWN_SECS, 7 * 86_400]
+                .map(|wait| e.updated_at_secs.saturating_add(wait))
+        })
+        .filter(|at| *at > first)
+        .collect();
+    ends.into_iter()
+        .find(|at| !automatic_claim_blocked(path, id, *at))
+        .unwrap_or(Secs::MAX)
 }
 
 fn count(resets: &[Option<Secs>]) -> u32 {
@@ -505,8 +576,77 @@ mod tests {
         assert!(empty.abs_diff(at) <= HOUR, "{empty} {at}");
     }
 
+    // Finding 5. [usage.forecast]
+    #[test]
+    fn a_session_limit_overrides_both_meters_until_routing_tries_again() {
+        let mut login = row("a", ProviderKind::Codex, 6_000, DAY);
+        let five = QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(2_000, 4 * HOUR)
+        };
+        login.usage.as_mut().unwrap().five_hour = Some(five.clone());
+        let history = History::from([(
+            login.id.clone(),
+            vec![UsageReading {
+                from_secs: NOW - 3 * HOUR,
+                to_secs: NOW,
+                weekly: window(6_000, DAY),
+                five_hour: Some(five),
+            }],
+        )]);
+        let id = login.id.clone();
+        let until = vapor_core::ranking::limit_seen_until(&login, NOW);
+        assert_eq!(until, NOW + HOUR);
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(login);
+        ledger.note_account_limit(&id, until, NOW).unwrap();
+        let shown = |now| {
+            Facts {
+                rows: ledger.accounts_at(now).collect(),
+                ..Default::default()
+            }
+            .read(&history, now)
+        };
+        let limited = shown(NOW);
+        assert_eq!(limited.logins[0].state, LoginState::Empty);
+        assert_eq!(
+            limited.outlook,
+            Outlook::Empty {
+                resets: Some(until),
+                to_claim: 0
+            }
+        );
+        assert_eq!(shown(until - 1).outlook, limited.outlook);
+        let back = shown(until);
+        assert_eq!(back.logins[0].state, LoginState::Ready);
+        assert!(matches!(back.outlook, Outlook::Spare { .. }));
+    }
+
+    // Finding 2. [usage.forecast]
+    #[test]
+    fn an_unreadable_journal_and_an_unconfirmed_claim_delay_automatic_resets() {
+        let dir = crate::TempDir::new("vapord-usage-journal");
+        let path = dir.join("codex-resets.json");
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(codex_claim_after(&path, "a", NOW), Secs::MAX);
+        let updated = NOW - HOUR;
+        for (status, wait) in [
+            ("pending", 7 * DAY),
+            ("not_offered", AUTO_CLAIM_COOLDOWN_SECS),
+        ] {
+            let journal = serde_json::json!({"entries": [{
+                "account_id": "a", "credit_id": "first", "idempotency_key": "test",
+                "status": status, "created_at_secs": updated, "updated_at_secs": updated
+            }]});
+            std::fs::write(&path, journal.to_string()).unwrap();
+            assert_eq!(codex_claim_after(&path, "a", NOW), updated + wait);
+            assert!(codex_claim_after(&path, "b", NOW) <= NOW);
+        }
+    }
+
     #[test]
     fn a_banked_reset_counts_in_the_forecast_only_when_vapor_claims_it() {
+        let dir = crate::TempDir::new("vapord-usage-credits");
         let mut empty = row("a", ProviderKind::Codex, 0, 3 * DAY);
         let read = |row: &AccountRecord, claims, by_vapor| {
             let banked = Banked {
@@ -516,6 +656,7 @@ mod tests {
             let facts = Facts {
                 rows: vec![row.clone()],
                 banked: BTreeMap::from([(row.id.clone(), banked)]),
+                journal: Some((dir.join("codex-resets.json"), None)),
                 claims,
                 ..Default::default()
             };

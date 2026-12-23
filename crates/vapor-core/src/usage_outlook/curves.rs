@@ -135,7 +135,8 @@ fn ahead(meter: &Meter, last: Point, step: u64, end: u64, speed: impl Fn(u64) ->
             points.push(1_000);
             break;
         }
-        left = (left - speed(t) * step as f64 / HOUR as f64).max(0.0);
+        let open = t.saturating_sub(meter.limited_until).min(step);
+        left = (left - speed(t) * open as f64 / HOUR as f64).max(0.0);
         points.push(tenths(left));
     }
     points

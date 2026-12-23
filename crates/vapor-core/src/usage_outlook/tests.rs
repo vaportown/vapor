@@ -40,6 +40,9 @@ fn meter(id: &str, readings: Vec<UsageReading>) -> Meter {
         size: 1.0,
         slides: id.starts_with("Codex"),
         parked: false,
+        limited_until: 0,
+        claim_after: 0,
+        claim_cooldown: 0,
         credits: Vec::new(),
         to_claim: 0,
     }
@@ -262,6 +265,56 @@ fn a_reset_counts_only_if_vapor_claims_it_by_itself_and_in_time() {
         &codex(dec(18, 9)),
         depleted(NOW + 198_000, dec(21, 13)),
     );
+}
+
+// Finding 2. [usage.forecast]
+#[test]
+fn a_saved_reset_can_end_a_wait_only_while_the_credit_is_valid() {
+    let eligible = NOW + 2 * HOUR;
+    let tomorrow = NOW + DAY;
+    let mut login = meter(
+        "Codex",
+        vec![
+            reading(NOW - RECENT, 96.0, tomorrow),
+            reading(NOW, 99.0, tomorrow),
+        ],
+    );
+    login.claim_after = eligible;
+    login.credits = vec![eligible + 1];
+    check(
+        "wait for eligibility",
+        from_ref(&login),
+        depleted(NOW + HOUR, eligible),
+    );
+    let curve = curves::all(from_ref(&login), NOW, false).unwrap();
+    assert_eq!(&curve.ahead[..3], &[0, 0, 990]);
+    login.credits = vec![eligible];
+    check(
+        "expires at eligibility",
+        from_ref(&login),
+        depleted(NOW + HOUR, tomorrow),
+    );
+    login.claim_after = NOW + HOUR;
+    check("eligible at exhaustion", &[login], on_pace(tomorrow));
+}
+
+// Finding 5. [usage.forecast]
+#[test]
+fn a_login_at_a_session_limit_joins_the_pool_when_the_limit_lifts() {
+    let until = NOW + HOUR;
+    let mut blocked = login("Codex", 60.0, NOW + DAY, 0.0);
+    blocked.limited_until = until;
+    blocked.credits.push(NOW + DAY);
+    let mut other = History::new(1.0, NOW + 2 * DAY, 2.0);
+    other.age = 0;
+    let meters = [blocked, other.of("Claude")];
+    check(
+        "wait for the session limit",
+        &meters,
+        depleted(NOW + HOUR / 2, until),
+    );
+    let curve = curves::all(&meters, NOW, false).unwrap();
+    assert_eq!(&curve.ahead[..2], &[300, 290]);
 }
 
 #[test]
