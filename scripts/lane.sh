@@ -71,7 +71,12 @@ case "$1" in
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     step tests-client cargo test "${which[@]}" --no-fail-fast
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
-    step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look" ;;
+    step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look"
+    # The times of the new screen, which say nothing in a debug build.
+    if [[ "${MESSAGE:-}" == *"[speed]"* ]]; then
+      step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
+      grep -o 'PERF_METRIC .*' "$RUNNER_TEMP/speed.log" >> "$out"
+    fi ;;
   lean)
     : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
