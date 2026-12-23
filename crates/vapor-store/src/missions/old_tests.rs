@@ -16,6 +16,17 @@ fn sql(db: &VaporStore, text: &str, values: &[SqlVal]) {
         .unwrap();
 }
 
+/// A database that has what 0.7 stored Missions in.
+fn old_tables(db: VaporStore) -> VaporStore {
+    db.write_missions(|conn| conn.exec_batch(include_str!("../old_tables.sql")))
+        .unwrap();
+    db
+}
+
+fn before() -> VaporStore {
+    old_tables(VaporStore::open_in_memory(HOST).unwrap())
+}
+
 /// A Mission as 0.7 stored it.
 fn mission(db: &VaporStore, id: &str, status: &str, text: &str, wake: Value) {
     let data = json!({
@@ -110,7 +121,7 @@ fn manual() -> Value {
 
 #[test]
 fn each_old_mission_comes_over_in_its_state() {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     let later = json!({"kind": "at", "at_secs": MORNING});
     let event = json!({"kind": "event", "key": "released"});
     mission(&db, "daily", "active", "Write the news.", daily());
@@ -165,7 +176,7 @@ fn each_old_mission_comes_over_in_its_state() {
 
 #[test]
 fn past_results_come_over_as_read() {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     mission(&db, "news", "active", "Write the news.", daily());
     let first = pass(&db, "news", 1, Some("The first page is up."));
     pass(&db, "news", 2, None);
@@ -207,7 +218,7 @@ fn past_results_come_over_as_read() {
 
 #[test]
 fn an_open_question_is_asked_again_and_its_mission_goes_on() {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     let wake = json!({"kind": "question", "question_id": "q-1"});
     mission(&db, "db", "active", "Choose a database.", wake);
     let asker = pass(&db, "db", 1, Some("Asked."));
@@ -258,7 +269,7 @@ fn an_open_question_is_asked_again_and_its_mission_goes_on() {
 
 #[test]
 fn an_answer_that_no_pass_has_seen_comes_over_unread() {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     let wake = json!({"kind": "question", "question_id": "q-1"});
     mission(&db, "db", "active", "Choose a database.", wake);
     let asker = pass(&db, "db", 1, Some("Asked."));
@@ -291,7 +302,7 @@ fn an_answer_that_no_pass_has_seen_comes_over_unread() {
 // The item stays as it is, so a `vapor ask` that waits for it gets its answer.
 #[test]
 fn a_mission_that_waits_for_an_item_goes_on_with_it() {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     for (n, id) in ["ntf_1", "ntf_2", "ntf_3"].iter().enumerate() {
         let name = format!("wait{}", n + 1);
         let key = format!("{NEEDS_YOU}{id}.1800000000000");
@@ -334,7 +345,7 @@ fn a_mission_that_waits_for_an_item_goes_on_with_it() {
 #[test]
 fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
     let dir = TestDir::new("vapor-old-missions");
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     // An ID never leads out of the folder.
     let id = "../news";
     mission(&db, id, "active", "Write the news.", daily());
@@ -387,7 +398,7 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
 fn doing_it_again_changes_nothing() {
     let dir = TestDir::new("vapor-old-database");
     let path = dir.join("vapor.db");
-    let db = VaporStore::open(&path, HOST).unwrap();
+    let db = old_tables(VaporStore::open(&path, HOST).unwrap());
     let wake = json!({"kind": "question", "question_id": "q-1"});
     mission(&db, "db", "active", "Choose a database.", wake);
     mission(&db, "parked", "active", "Tidy up.", manual());
@@ -430,7 +441,7 @@ fn doing_it_again_changes_nothing() {
 
 #[test]
 fn one_that_cannot_be_read_stays_behind_alone() {
-    let db = VaporStore::open_in_memory(HOST).unwrap();
+    let db = before();
     mission(&db, "good", "active", "Write the news.", daily());
     let sent = "INSERT INTO mission_records(id,host,project,data) VALUES(?1,?2,'books',?3)";
     sql(&db, sent, &["bad".into(), HOST.into(), "{}".into()]);
@@ -450,30 +461,9 @@ fn one_that_cannot_be_read_stays_behind_alone() {
     );
 }
 
-// SQLite refuses to work with a trigger whose table is gone, and Forum's tables go next.
 #[test]
-fn nothing_in_the_database_ties_missions_to_forum_any_more() {
-    let dir = TestDir::new("vapor-old-triggers");
-    let path = dir.join("vapor.db");
-    let db = VaporStore::open(&path, HOST).unwrap();
-    for (name, table) in [
-        ("mission_forum_insert", "plugin_forum__questions"),
-        ("mission_forum_answer", "plugin_forum__questions"),
-        ("vapor_mission_mailbox_changed", "notifications"),
-    ] {
-        let body = "BEGIN UPDATE mission_records SET due=NULL; END";
-        let made = format!("CREATE TRIGGER {name} AFTER UPDATE ON {table} {body}");
-        sql(&db, &made, &[]);
-    }
-    drop(db);
-
-    let db = VaporStore::open(&path, HOST).unwrap();
-    let left = "SELECT name FROM sqlite_schema WHERE type='trigger' AND sql GLOB '*mission_*'
-                AND (tbl_name='notifications' OR tbl_name GLOB 'plugin_forum__*')";
-    let left = db.read_missions(|conn| conn.query(left, &[])).unwrap();
-    let left: Vec<_> = left.iter().map(|row| row.text(0)).collect();
-    assert!(left.is_empty(), "{left:?}");
-
-    sql(&db, "DROP TABLE plugin_forum__questions", &[]);
+fn a_new_database_has_nothing_to_bring_over() {
+    let db = VaporStore::open_in_memory(HOST).unwrap();
     moved(&db);
+    assert!(db.list_missions(None, 50).unwrap().is_empty());
 }

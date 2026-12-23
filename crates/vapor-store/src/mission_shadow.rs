@@ -23,7 +23,7 @@ impl VaporStore {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .conn
-            .with_tx(|conn| conn.exec_batch(&crate::schema::optional()?.shadow))?;
+            .with_tx(|conn| conn.exec_batch(include_str!("mission_shadow.sql")))?;
         inner.mission_shadow_host = Some(host.to_owned());
         Ok(())
     }

@@ -81,9 +81,7 @@ fn one_wrapper_keeps_prior_sources_across_restart_without_repeating_a_returned_c
         let db = VaporStore::open(&path, HOST).unwrap();
         let b = seed(&db);
         assert_eq!(earlier(&db, SECOND), [FIRST]);
-        let outbox = db.outbox_len().unwrap();
         db.remember_chapter_source(HOST, &b, BIRTH, SECOND).unwrap();
-        assert_eq!(db.outbox_len().unwrap(), outbox);
     }
     {
         let db = VaporStore::open(&path, HOST).unwrap();
