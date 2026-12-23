@@ -23,6 +23,9 @@ const LINE: &str = "mode = \"notify\"\n";
 pub(super) struct Pause {
     from: String,
     to: String,
+    // A second rollback may stop before switching current. The first
+    // release is still paused, but a later reinstall gets a new folder.
+    paused_folder: Option<String>,
     // Only the old mode literal, never the rest of the person's config.
     previous: Option<String>,
     added_table: bool,
@@ -121,6 +124,7 @@ impl Context {
         let mut pause = Pause {
             from: from.to_string(),
             to: to.to_string(),
+            paused_folder: None,
             previous: None,
             added_table: false,
         };
@@ -128,6 +132,7 @@ impl Context {
             Mode::Off => return Ok(None),
             Mode::Notify => {
                 if let Some(old) = &earlier {
+                    pause.paused_folder = self.layout.current().map(|release| release.name);
                     pause.previous.clone_from(&old.previous);
                     pause.added_table = old.added_table;
                     pause.save(&self.state_dir)?;
@@ -188,8 +193,10 @@ pub(super) fn resume(layout: &Layout, config: &Path, state: &Path, running: &Ver
         return;
     }
     if let Ok(_lock) = Lock::take(&layout.data_dir)
-        && layout.current_version().as_ref() == Some(running)
+        && let Some(current) = layout.current()
+        && &current.version == running
         && let Ok(Some(pause)) = Pause::load(state)
+        && pause.paused_folder.as_ref() != Some(&current.name)
         && Version::parse(&pause.to).is_some_and(|to| running > &to)
     {
         let _ = pause.restore(config, state);
@@ -241,10 +248,36 @@ mod tests {
         start(&ctx, "0.7.84");
         start(&ctx, "0.8.0"); // A process left from before the switch.
         assert_eq!(read(&path).unwrap(), paused);
+        // A reinstall stages a fresh copy even when the release is still kept.
+        keep(&ctx, "0.7.85+again");
         let next = ctx.layout.rollback_target(&v("0.8.0"), &[]).unwrap();
         ctx.layout.activate(&next).unwrap();
         start(&ctx, "0.7.85");
         assert_eq!(read(&path).unwrap(), original);
+        assert!(!note(&ctx.state_dir).exists());
+    }
+
+    #[test]
+    fn interrupting_a_second_rollback_keeps_the_first_release_paused() {
+        let root = temp("interrupted-twice");
+        let ctx = context(&root, "0.8.2");
+        keep(&ctx, "0.8.1");
+        keep(&ctx, "0.8.0");
+        assert!(manual(&ctx).unwrap());
+        let path = ctx.config_dir.join("config.toml");
+
+        // Stop after recording the second target but before switching current.
+        ctx.pause_updates(&v("0.8.1"), &v("0.8.0")).unwrap();
+        start(&ctx, "0.8.1");
+        assert_eq!(mode(&read(&path).unwrap()), Mode::Notify);
+        assert!(note(&ctx.state_dir).exists());
+
+        keep(&ctx, "0.8.2");
+        ctx.layout
+            .activate(&ctx.layout.kept().pop().unwrap())
+            .unwrap();
+        start(&ctx, "0.8.2");
+        assert_eq!(mode(&read(&path).unwrap()), Mode::Auto);
         assert!(!note(&ctx.state_dir).exists());
     }
 
