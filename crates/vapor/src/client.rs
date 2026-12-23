@@ -108,9 +108,7 @@ fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
         // The host may take 15 seconds each to project and verify a chapter prefix.
-        ("GET", "/v1/history/chapters" | "/v1/history/turn") => Duration::from_secs(40),
-        // Resolve the selected turn, capture one attachment, and check the revision again.
-        ("GET", "/v1/history/attachment") => Duration::from_secs(55),
+        ("GET", "/v1/history/chapters") => Duration::from_secs(40),
         ("POST", "/v1/history/session-summaries") => Duration::from_secs(10),
         // The catalog's four workers share one 20-second discovery deadline.
         ("GET", "/v1/history/auto-summaries/models")
@@ -1120,8 +1118,7 @@ impl VaporClient {
         self.change_login("POST", &path, Some(b"{}"), wait).await
     }
 
-    /// Reads the per-harness health comparison report and live pool fuel horizon
-    /// (`GET /v1/accounts/health`).
+    /// Reads the per-harness health comparison report (`GET /v1/accounts/health`).
     pub async fn health_report(
         &self,
         provider: Option<ProviderKind>,
@@ -3088,16 +3085,16 @@ exit 1
     }
 
     #[test]
-    fn reading_a_turn_waits_as_long_as_the_host_may_take() {
+    fn history_reads_wait_for_the_host_to_verify_the_requested_chapters() {
         assert!(
             actor_io_timeout("GET", "/v1/history/chapters?task_id=fixture")
                 >= Duration::from_secs(36)
         );
-        assert!(actor_io_timeout("GET", "/v1/history/turn?turn=1") >= Duration::from_secs(30));
-        assert!(
-            actor_io_timeout("GET", "/v1/history/attachment?turn=1") >= Duration::from_secs(45)
+        assert_eq!(
+            actor_io_timeout("POST", "/v1/history/session-summaries"),
+            Duration::from_secs(10)
         );
-        assert_eq!(actor_io_timeout("POST", "/v1/history/turn"), IO_TIMEOUT);
+        assert_eq!(actor_io_timeout("POST", "/v1/history/chapters"), IO_TIMEOUT);
     }
 
     #[cfg(unix)]

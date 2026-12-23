@@ -3,7 +3,8 @@
 
 //! Session naming: what to call a task as its work unfolds.
 //!
-//! A task starts out named after its prompt (or its folder, for a session started by hand).
+//! A task starts out named after its prompt. A session started by hand has the name of its
+//! folder until its first request.
 //! The wrapped client keeps a better name itself: the title it sets on its terminal window,
 //! which follows the work. This module turns that raw title into a name worth showing, and
 //! is the built-in `name_task` behavior a plugin can replace.

@@ -320,6 +320,12 @@ fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
     let after = read();
     assert!(!after.mission.done);
     assert_eq!(after.mission.read_to, 0);
+    assert!(
+        Manager::decode(&after.manager)
+            .unwrap()
+            .read_ahead
+            .is_empty()
+    );
     assert_eq!(after.mission.last_line, late);
     assert_eq!(after.unread.last().unwrap().seq, late);
 }

@@ -21,7 +21,7 @@
 use crate::messaging::max_inbox_text_chars;
 use crate::typed_input::typed_line;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::home::{Client, Effort, Family, MissionState, Secs, SessionState};
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, ManagerAnswer, MissionRecord, Status};
 use vapor_proto::{AccountId, MessageDeliveryMode};
@@ -99,6 +99,9 @@ pub struct Manager {
     pub began: Vec<Secs>,
     /// End of the log at the last start, even if that turn was interrupted.
     pub started_through: u64,
+    /// Entries a successful turn read beyond a gap in the log.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub read_ahead: BTreeSet<u64>,
     /// The manager's status while the screen explains the hourly wait.
     pub before_hourly_wait: Option<String>,
     /// When a turn last used the reserve.
@@ -289,6 +292,10 @@ pub struct Turn {
     pub reserve: bool,
     /// The end of the log when the turn started. A long log can have gaps in what it saw.
     pub read: u64,
+    /// The new entries in this turn's snapshot. A later worker result can
+    /// displace an earlier one from the store's next page.
+    #[serde(default)]
+    pub shown: Vec<u64>,
     /// The brief that it was given, by its revision.
     pub brief: u64,
     /// What woke the manager.
@@ -315,7 +322,7 @@ pub struct Trouble {
 pub struct View<'a> {
     pub mission: &'a MissionRecord,
     pub manager: &'a Manager,
-    /// The oldest unread entries and any later decisions, in order.
+    /// The oldest page and later decisions and results, including any read ahead.
     pub unread: &'a [Entry],
     pub seen: &'a Seen,
     pub now: Secs,
@@ -620,6 +627,11 @@ impl Manager {
         serde_json::to_string(self).expect("a manager is plain data")
     }
 
+    /// A later decision can be context while an earlier report is still new.
+    pub fn has_read(&self, mission: &MissionRecord, entry: &Entry) -> bool {
+        entry.seq <= mission.read_to || self.read_ahead.contains(&entry.seq)
+    }
+
     fn charge(&mut self, now: Secs) {
         let Some(turn) = self.turn.as_mut() else {
             return;
@@ -718,6 +730,12 @@ pub fn shown(
 }
 
 impl<'a> View<'a> {
+    fn new_entries(self) -> impl Iterator<Item = &'a Entry> + Clone {
+        self.unread
+            .iter()
+            .filter(move |e| !self.manager.has_read(self.mission, e))
+    }
+
     /// For a selected option the store gives us `[question key, choice]`. The log text
     /// can contain the same words in the question or a typed reply.
     fn answered(&self, key: &str, choice: &str) -> Option<u64> {
@@ -1643,7 +1661,7 @@ impl<'a> Work<'a> {
         }
         let news = |w: &Worker, e: &Entry| e.kind == EntryKind::Result && e.session == w.session;
         let done = workers.iter().enumerate().position(|(i, w)| {
-            let read = w.scheduled || !self.view.unread.iter().any(|e| news(w, e));
+            let read = w.scheduled || !self.view.new_entries().any(|e| news(w, e));
             read && w.tell.is_none() && self.at_rest(i)
         });
         if let Some(i) = done {
@@ -1707,20 +1725,21 @@ impl<'a> Work<'a> {
     /// Starts a turn of the manager if something asks for one and nothing holds it back.
     fn ask(&mut self) {
         let View {
-            mission,
-            unread,
-            seen,
-            now,
-            ..
+            mission, seen, now, ..
         } = self.view;
         // Entries of this step have to be in the log first. The next look follows at once.
         if self.step.manager.turn.is_some() || !self.step.lines.is_empty() {
             return;
         }
         self.step.manager.empty = None;
-        let waking: Vec<&Entry> = unread.iter().filter(|e| self.wakes(e)).collect();
+        let unread = self.view.new_entries();
+        let waking: Vec<&Entry> = unread.clone().filter(|e| self.wakes(e)).collect();
         let due = self.step.manager.look_at.is_some_and(|at| at <= now);
-        if !due && waking.is_empty() && unread.len() < 100 {
+        let pending = mission
+            .last_line
+            .saturating_sub(mission.read_to)
+            .saturating_sub(self.view.manager.read_ahead.len() as u64);
+        if !due && waking.is_empty() && pending < 100 {
             return;
         }
         if let Some(at) = self.held_back() {
@@ -1759,10 +1778,8 @@ impl<'a> Work<'a> {
         manager.queued = true;
         manager.turns += 1;
         let mut why = reasons(due, &waking);
-        let omitted = mission
-            .last_line
-            .saturating_sub(mission.read_to)
-            .saturating_sub(unread.len() as u64);
+        let shown: Vec<_> = unread.map(|entry| entry.seq).collect();
+        let omitted = pending.saturating_sub(shown.len() as u64);
         match omitted {
             0 => {}
             1 => why.push_str(" Vapor left 1 log entry for a later turn."),
@@ -1775,6 +1792,7 @@ impl<'a> Work<'a> {
             model,
             reserve,
             read: mission.last_line,
+            shown,
             brief: mission.brief_revision,
             why,
             repair,
@@ -1783,19 +1801,19 @@ impl<'a> Work<'a> {
 
     /// Until when no turn may start, whoever has room.
     fn held_back(&mut self) -> Option<Secs> {
-        let (now, unread) = (self.view.now, self.view.unread);
+        let (now, unread) = (self.view.now, self.view.new_entries());
         let manager = &mut self.step.manager;
         let trouble = &manager.trouble;
         let person = |e: &&Entry| matches!(e.author, Author::Person | Author::Chat);
         // A person's log command writes a Message. Pause and resume write Notes.
         // Only a new request earns an extra turn, even across a crash or a failed reply.
-        let requested = unread.iter().any(|e| {
+        let requested = unread.clone().any(|e| {
             e.seq > manager.started_through
                 && e.author == Author::Person
                 && matches!(e.kind, EntryKind::Message | EntryKind::Answer)
         });
         // A request can arrive while the previous turn is failing.
-        let news = requested || unread.iter().filter(person).any(|e| e.seq > trouble.read);
+        let news = requested || unread.clone().filter(person).any(|e| e.seq > trouble.read);
         let retry = trouble.retry_at.filter(|at| !news && *at <= now + 6 * HOUR);
         let hour = manager
             .began
@@ -1804,7 +1822,6 @@ impl<'a> Work<'a> {
             .filter(|_| !requested)
             .map(|at| at.saturating_add(HOUR));
         let writing = unread
-            .iter()
             .filter(person)
             .filter(|e| e.at <= now)
             .map(|e| e.at + WRITING)
@@ -1871,9 +1888,15 @@ impl<'a> Work<'a> {
         }
         self.step.status_line = status;
         self.step.done = answer.done;
-        // A decision beyond the page was visible, but the entries before it still need a turn.
+        // Only an accepted answer consumes the snapshot. Close gaps as
+        // their missing entries arrive, even across a daemon restart.
+        let ahead = &mut self.step.manager.read_ahead;
+        ahead.extend(turn.shown.iter().copied());
+        while ahead.remove(&(self.step.read_to + 1)) {
+            self.step.read_to += 1;
+        }
         for entry in self.view.unread {
-            if entry.seq > turn.read || entry.seq != self.step.read_to + 1 {
+            if entry.seq > turn.read {
                 break;
             }
             // A manager can read a result while the worker is still resting.
@@ -1887,7 +1910,6 @@ impl<'a> Work<'a> {
             {
                 worker.wrote_result = true;
             }
-            self.step.read_to = entry.seq;
         }
         let manager = &mut self.step.manager;
         let before = if mission.done { manager.done } else { 0 };

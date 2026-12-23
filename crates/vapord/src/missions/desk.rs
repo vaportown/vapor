@@ -749,9 +749,11 @@ impl Desk {
         vapor_os::private_file::create_dir(dir, true).map_err(failed)?;
         let prompt = facts.write(dir).map_err(failed)?;
         let shape = facts.shape();
-        let folders: Vec<_> = std::iter::once(folder)
-            .chain(places.values().map(Path::new))
-            .collect();
+        let copies = places
+            .values()
+            .map(Path::new)
+            .filter(|place| *place != folder && git::can_read(folder, place));
+        let folders: Vec<_> = std::iter::once(folder).chain(copies).collect();
         // Other turns can use up the login while this one waits or reads Git.
         // Save the charge against the same mission revision as the prompt.
         known.seen.room = self.hands.room(manager, clock.now);

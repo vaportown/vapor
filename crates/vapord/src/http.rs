@@ -186,7 +186,6 @@ fn scoped_router(
         ))
         .route("/v1/snapshot", snapshot_route.clone())
         .route("/v1/pool/snapshot", snapshot_route)
-        .route("/v1/pool/horizon", get(pool_horizon))
         .route("/v1/accounts/health", get(account_health_report))
         .route("/v1/harnesses/health", get(account_health_report))
         .route("/v1/harnesses/resets", get(harness_quota_history))
@@ -921,13 +920,6 @@ async fn harness_quota_history(
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)
         .map_err(internal_error)
-}
-
-async fn pool_horizon(
-    State(state): State<DaemonState>,
-    axum::extract::Query(query): axum::extract::Query<ProviderFilterQuery>,
-) -> Json<vapor_proto::PoolFuelHorizon> {
-    Json(state.pool_fuel_horizon(query.provider).await)
 }
 
 async fn activate_account_slot(
