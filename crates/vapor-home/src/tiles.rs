@@ -502,15 +502,15 @@ fn outcome(moment: &Moment, failed: Tone) -> Vec<Piece> {
     vec![Piece::new(Tone::Dim, counts.join("  "))]
 }
 
-/// A failed Edit tool carries the filename and one word for the outcome.
+/// A refused tool carries its target and one word for the outcome.
 /// Older daemons put the failure under an Edited row.
-fn failed_edit(moment: &Moment) -> Option<(&str, &str)> {
+fn failed_tool(moment: &Moment) -> Option<(&str, &str, &str)> {
     if moment.kind == MomentKind::Edited {
         let failed = moment
             .lines
             .iter()
             .any(|line| line.kind == LineKind::Failed);
-        return failed.then_some(("failed", moment.text.as_str()));
+        return failed.then_some(("Edit", "failed", moment.text.as_str()));
     }
     let [line] = moment.lines.as_slice() else {
         return None;
@@ -520,17 +520,21 @@ fn failed_edit(moment: &Moment) -> Option<(&str, &str)> {
         && line.kind == LineKind::Failed
         && matches!(outcome, "refused" | "failed")
     {
-        return Some((outcome, moment.text.strip_prefix("Edit ")?));
+        let (tool, target) = moment.text.split_once(' ')?;
+        return matches!(tool, "Edit" | "Command").then_some((tool, outcome, target));
     }
     None
 }
 
 #[test]
-fn a_refused_or_failed_edit_names_the_file_in_the_tile_and_preview() {
-    for (kind, text, reason, result) in [
-        (MomentKind::Used, "Edit src/parse.rs", "refused", "refused"),
-        (MomentKind::Used, "Edit src/parse.rs", "failed", "failed"),
-        (MomentKind::Edited, "src/parse.rs", "Read only", "failed"),
+fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
+    use MomentKind::{Edited, Used};
+    for (kind, text, reason, expected) in [
+        (Used, "Edit notes", "refused", "Edit refused notes"),
+        (Used, "Edit notes", "failed", "Edit failed notes"),
+        (Edited, "notes", "Read only", "Edit failed notes"),
+        (Used, "Command make", "refused", "Command refused make"),
+        (Used, "Command make", "failed", "Command failed make"),
     ] {
         let moments = [Moment {
             at: 0,
@@ -543,7 +547,6 @@ fn a_refused_or_failed_edit_names_the_file_in_the_tile_and_preview() {
             added: None,
             removed: None,
         }];
-        let expected = format!("Edit {result} src/parse.rs");
         for width in [40, 60, 80] {
             let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
             let preview = record(&moments, width, 6, false);
@@ -557,9 +560,9 @@ fn a_refused_or_failed_edit_names_the_file_in_the_tile_and_preview() {
 
 /// A moment in one row.
 fn one_row(moment: &Moment, ink: Tone) -> Line {
-    if let Some((result, file)) = failed_edit(moment) {
-        let file = file.lines().next().unwrap_or_default();
-        return words(ink, format!("Edit {result} {file}"));
+    if let Some((tool, result, target)) = failed_tool(moment) {
+        let target = target.lines().next().unwrap_or_default();
+        return words(ink, format!("{tool} {result} {target}"));
     }
     let mut lines = moment.text.lines();
     let mut text = lines.next().unwrap_or_default().to_owned();
@@ -592,7 +595,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     let free = height.saturating_sub(rows.len() + gap);
     let newest = since
         .last()
-        .filter(|m| free > 1 && m.kind != MomentKind::Edited && failed_edit(m).is_none());
+        .filter(|m| free > 1 && m.kind != MomentKind::Edited && failed_tool(m).is_none());
     let newest = newest.and_then(|m| m.lines.last());
     let steps = since.len().min(free - usize::from(newest.is_some()));
     if steps > 0 {
@@ -606,8 +609,8 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
 
 /// A moment with everything that came back, and how many lines of an edit didn't come.
 fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
-    if let Some((result, file)) = failed_edit(moment) {
-        let rows = start(&format!("Edit {result} {file}"), width, LONG);
+    if let Some((tool, result, target)) = failed_tool(moment) {
+        let rows = start(&format!("{tool} {result} {target}"), width, LONG);
         return (
             rows.into_iter().map(|row| words(Tone::Text, row)).collect(),
             0,
