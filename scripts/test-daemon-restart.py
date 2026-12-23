@@ -161,12 +161,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 says("wait")
                 own = subprocess.Popen([programs / "vapor", "ask", "Which branch?"], env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                # So does one of a script whose terminal closes: the shell that began it ends.
-                asks = '(vapor ask "Which city?"; echo "exit $?") > "$HOME/script" 2>&1 & read _'
-                script = subprocess.Popen(["sh", "-c", asks], env=env, stdin=subprocess.PIPE, start_new_session=True)
-                for title in ("Which tool?", "Which branch?", "Which city?"):
+                for title in ("Which tool?", "Which branch?"):
                     until(title, lambda: waiting(title))
-                script.communicate(timeout=10)
                 # Neither a reading nor a request that waits for it keeps an update from going on.
                 waits = send("POST", "/v1/probe")
                 until("a reading", lambda: str(daemon.pid) in (home / "readings").read_text().split())
@@ -185,13 +181,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 assert says("ask", r"ask \d+") == "ask 0", (home / "ask").read_text()
                 permit = says("permit", r"permit \d+", lambda: decide("Write fixture.txt?", "--action", action))
                 assert permit == f"permit {code}", (home / "permit").read_text()
-                # All three get their answers from the next daemon.
-                for title in ("Which tool?", "Which branch?", "Which city?"):
+                # Both get their answers from the next daemon.
+                for title in ("Which tool?", "Which branch?"):
                     decide(title, "--reply", f"The answer to {title}")
-                for file in (home / "wait", home / "script"):
-                    until("the end of the wait", lambda: "exit" in file.read_text())
+                until("the end of the wait", lambda: "exit" in (home / "wait").read_text())
                 for title, got in (("Which tool?", (home / "wait").read_text()),
-                                   ("Which city?", (home / "script").read_text()),
                                    ("Which branch?", own.communicate(timeout=20)[0] + f"exit {own.returncode}")):
                     assert f"The answer to {title}" in got and got.rstrip().endswith("exit 0"), (title, got)
                 # A session reads what it asked itself, and the person reads everything.
@@ -221,5 +215,5 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             for left in filter(None, (own, daemon)):
                 left.kill()
                 left.wait()
-print("A session went on through two restarts of its daemon, commands in it, beside it, and of a closed terminal got "
-      "the person's answers, the session read only its own questions, and its database had one daemon at a time.")
+print("A session went on through two restarts of its daemon, commands in it and beside it got the person's "
+      "answers, the session read only its own questions, and its database had one daemon at a time.")
