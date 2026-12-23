@@ -1,13 +1,13 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Cross-surface `SessionBrowser`, `ProjectCatalog` git-worktree folder, and modal `KeyIntent`
-//! resolver shared across `vapor-tui`, `Vapor.app`, and `VaporIOS`.
+//! The old terminal's session list and its keys. The daemon uses `trail_session_id` and
+//! `matches_query`.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::{LandingPhase, ProjectInfo, TaskRecord, TaskState, ViewportClass};
+use vapor_proto::{LandingPhase, TaskRecord, TaskState, ViewportClass};
 
 /// Top-level workspace navigation tab shared across TUI, Mac, and iOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -55,7 +55,6 @@ impl WorkspaceTab {
 /// Canonical session status bucket matching `Vapor.app` (`Needs you` / `Working` / `Ready` / `Recent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "surface", derive(uniffi::Enum))]
 pub enum SessionBucket {
     NeedsYou,
     Working,
@@ -224,32 +223,6 @@ impl SessionBrowser {
     #[must_use]
     pub fn is_selected(&self, task: &TaskRecord) -> bool {
         self.selected_task_id.as_ref() == Some(&task.id) && self.selected_host == task.host_id
-    }
-
-    /// Moves selection by `delta` (`+1` next, `-1` previous) in visual bucket display order.
-    pub fn move_selection(&mut self, tasks: &[TaskRecord], delta: isize) -> Option<String> {
-        let view = self.present(tasks, ViewportClass::Regular);
-        self.move_in_view(&view, delta)
-    }
-
-    /// Follow the rows the person sees, including any private search matches.
-    pub fn move_in_view(&mut self, view: &SessionPresentation, delta: isize) -> Option<String> {
-        let ordered = view
-            .sections
-            .iter()
-            .flat_map(|s| s.rows.iter().map(|r| &r.task))
-            .collect::<Vec<_>>();
-        if ordered.is_empty() {
-            self.select_task_id(None);
-            return None;
-        }
-        let index = ordered
-            .iter()
-            .position(|t| self.is_selected(t))
-            .unwrap_or(0);
-        let next = index.saturating_add_signed(delta).min(ordered.len() - 1);
-        self.select_record(ordered[next]);
-        self.selected_task_id.clone()
     }
 
     /// Presents `tasks` grouped into `Needs you` / `Working` / `Ready` / `Recent`, keeping
@@ -469,69 +442,6 @@ fn extract_session_art(task: &TaskRecord) -> (Option<String>, String, String) {
 }
 
 // =============================================================================
-// ProjectCatalog Git-Worktree Folding
-// =============================================================================
-
-/// Repository group folding short-lived linked git worktrees under their parent repository.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoldedProjectGroup {
-    pub repo_name: String,
-    pub primary: ProjectInfo,
-    pub worktrees: Vec<ProjectInfo>,
-}
-
-/// Folds linked git worktrees (`worktree_of: Some(repo)`) under their parent repository.
-#[must_use]
-pub fn fold_project_worktrees(projects: &[ProjectInfo]) -> Vec<FoldedProjectGroup> {
-    let mut primaries = BTreeMap::new();
-    let mut worktrees: BTreeMap<_, Vec<ProjectInfo>> = BTreeMap::new();
-
-    for p in projects {
-        if let Some(ref parent) = p.worktree_of {
-            worktrees
-                .entry((parent.clone(), p.host_id.clone()))
-                .or_default()
-                .push(p.clone());
-        } else {
-            primaries.insert((p.name.clone(), p.host_id.clone()), p.clone());
-        }
-    }
-
-    // Ensure orphan worktrees whose main checkout wasn't listed still get a group header.
-    for (repo, wts) in &worktrees {
-        if !primaries.contains_key(repo)
-            && let Some(first) = wts.first()
-        {
-            primaries.insert(
-                repo.clone(),
-                ProjectInfo {
-                    facets: Default::default(),
-                    facet_id: String::new(),
-                    name: repo.0.clone(),
-                    path: first.path.clone(),
-                    active_rex_session: wts.iter().any(|w| w.active_rex_session),
-                    host_id: first.host_id.clone(),
-                    worktree_of: None,
-                },
-            );
-        }
-    }
-
-    primaries
-        .into_iter()
-        .map(|(group, primary)| {
-            let mut wts = worktrees.remove(&group).unwrap_or_default();
-            wts.sort_by(|a, b| a.name.cmp(&b.name));
-            FoldedProjectGroup {
-                repo_name: group.0,
-                primary,
-                worktrees: wts,
-            }
-        })
-        .collect()
-}
-
-// =============================================================================
 // Unified KeyIntent Resolver
 // =============================================================================
 
@@ -626,5 +536,136 @@ pub fn resolve_key_intent(stroke: &KeyStroke) -> KeyIntent {
             _ => KeyIntent::Noop,
         },
         InputMode::Normal => normal_key(k),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::{AttentionKind, HostId, ProviderKind, TaskAttention, TaskOrigin};
+
+    fn session(id: &str, title: &str, state: TaskState, updated: u64) -> TaskRecord {
+        TaskRecord {
+            id: id.to_string(),
+            prompt: format!("@vapor {title}"),
+            title: title.to_string(),
+            provider: ProviderKind::Claude,
+            cwd: "/Users/dev/src/vapor".to_string(),
+            project: "vapor".to_string(),
+            rex_session: "vapor".to_string(),
+            rex_window: Some("main".to_string()),
+            rex_block: Some("blk-1".to_string()),
+            account_id: None,
+            session_id: None,
+            pid: None,
+            state,
+            headline: "Working".to_string(),
+            created_at_secs: 1000,
+            updated_at_secs: updated,
+            host_id: None,
+            tier: None,
+            model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
+            facets: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_idle_session_whose_pull_request_lands_is_working() {
+        let mut task = session("t1", "ship it", TaskState::Idle, 10);
+        assert_eq!(SessionBucket::classify(&task), SessionBucket::Ready);
+        let mut phase = |phase: &str, state: TaskState| {
+            task.state = state;
+            task.facets.insert(
+                vapor_proto::LANDING_FACET.into(),
+                serde_json::json!({
+                    "repo": "vaportown/vapor", "pr": 84, "phase": phase,
+                    "url": "https://github.com/vaportown/vapor/pull/84",
+                    "checks_passed": 1, "checks_total": 2,
+                }),
+            );
+            SessionBucket::classify(&task)
+        };
+        for held in ["checking", "failed", "merging"] {
+            assert_eq!(
+                phase(held, TaskState::Idle),
+                SessionBucket::Working,
+                "{held}"
+            );
+        }
+        for over in ["merged", "advisory", "abandoned", "a-later-phase"] {
+            assert_eq!(phase(over, TaskState::Idle), SessionBucket::Ready, "{over}");
+        }
+        // The landing changes nothing for a session that is not idle.
+        assert_eq!(phase("checking", TaskState::Exited), SessionBucket::Recent);
+        assert_eq!(phase("merged", TaskState::Working), SessionBucket::Working);
+    }
+
+    #[test]
+    fn a_refresh_selects_one_session_even_if_hosts_reuse_an_id() {
+        let mut a = session("same", "First", TaskState::Working, 110);
+        let mut b = session("same", "Second", TaskState::Working, 100);
+        a.host_id = Some(HostId("studio".into()));
+        b.host_id = Some(HostId("laptop".into()));
+        let selected = |view: &SessionPresentation| {
+            let rows = &view.sections[0].rows;
+            rows.iter().map(|r| r.selected).collect::<Vec<_>>()
+        };
+        let mut browser = SessionBrowser::new();
+        let first = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert_eq!(selected(&first), [true, false]);
+        browser.select_record(&b);
+        let moved = browser.present(&[a.clone(), b.clone()], ViewportClass::Compact);
+        assert_eq!(selected(&moved), [false, true]);
+        b.updated_at_secs = 120;
+        let refreshed = browser.present(&[a, b.clone()], ViewportClass::Compact);
+        assert_eq!(selected(&refreshed), [true, false]);
+        assert_eq!(refreshed.sections[0].rows[0].task, b);
+    }
+
+    #[test]
+    fn a_newer_session_leaves_the_selection_where_it_was() {
+        let mut waiting = session("t-1", "Fix auth", TaskState::Waiting, 100);
+        waiting.attention = Some(TaskAttention {
+            kind: AttentionKind::Permission,
+            message: "Approve command".into(),
+            since_secs: 99,
+        });
+        let mut rows = vec![
+            waiting,
+            session("t-2", "Build SQLite", TaskState::Working, 200),
+        ];
+        let mut browser = SessionBrowser::new();
+        browser.select_task_id(Some("t-2".into()));
+        browser.present(&rows, ViewportClass::Compact);
+        rows.push(session("t-4", "New session", TaskState::Working, 500));
+        let view = browser.present(&rows, ViewportClass::Compact);
+        assert_eq!(view.selected_task_id.as_deref(), Some("t-2"));
+        assert_eq!(view.sections[0].bucket, SessionBucket::NeedsYou);
+        let empty = browser.present(&[], ViewportClass::Compact);
+        assert!(empty.selected_task_id.is_none());
+    }
+
+    #[test]
+    fn modified_keys_keep_their_meaning_in_each_mode() {
+        let intent = |key: &str, ctrl, meta, mode| {
+            resolve_key_intent(&KeyStroke {
+                key: key.into(),
+                ctrl,
+                meta,
+                alt: false,
+                shift: false,
+                mode,
+            })
+        };
+        assert_eq!(
+            intent(" ", true, false, InputMode::Composer),
+            KeyIntent::ToggleVoiceDictation
+        );
+        assert_eq!(
+            intent("k", false, true, InputMode::Normal),
+            KeyIntent::OpenSearch
+        );
     }
 }

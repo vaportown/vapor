@@ -132,6 +132,21 @@ fn press(queue: &mut Queue, home: &Home, codes: &[Code]) -> Did {
     did
 }
 
+/// Taps the first thing on screen that says this.
+fn tap(queue: &mut Queue, home: &Home, words: &str) -> Did {
+    let lines = queue.lines(home, &cx(WIDE));
+    let hit = lines.iter().find_map(|line| {
+        let mut pieces = line.left.iter().chain(&line.right);
+        pieces.find_map(|piece| match piece {
+            Piece::Text { text, tap, .. } if text.trim() == words => {
+                tap.as_ref().or(line.tap.as_ref())
+            }
+            _ => None,
+        })
+    });
+    queue.tap(hit.expect(words), home, &cx(WIDE))
+}
+
 fn answer(id: &str, given: Given) -> Did {
     ask(HomeRequest::Answer {
         need: id.into(),
@@ -160,9 +175,7 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
  Run ./scripts/rotate-keys.sh --env
      staging --dry-run
 
- [Allow once]       Reject
-
-  Later  | Open
+ [Allow once]   Reject    Later  | Open
 
  3 more need you";
     assert_eq!(draw(&queue, &home, PHONE), phone);
@@ -189,6 +202,28 @@ fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
     assert_eq!(press(&mut queue, &home, &[Code::Esc]), Did::Done);
     assert!(!queue.open());
     assert_eq!(draw(&Queue::default(), &Home::empty(), WIDE), "");
+}
+
+#[test]
+fn a_long_answer_has_rows_of_its_own_and_is_not_cut() {
+    let long = "Use the new parser, and delete the old one with its tests";
+    let reply = Reply::One {
+        answers: answers(&[("0", "Keep both"), ("1", long), ("2", "Neither")]),
+    };
+    let home = home([need("parser", "Move the parser", "Which one stays?", reply)]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Right]);
+    let phone = "\
+>Move the parser |4m
+ Which one stays?
+
+  Keep both
+
+ [Use the new parser, and delete the]
+ [old one with its tests]
+
+  Neither    Later  | Open";
+    assert_eq!(draw(&queue, &home, PHONE), phone);
 }
 
 #[test]
@@ -253,6 +288,30 @@ fn other_opens_a_field_for_the_answer() {
         let sent = answer("store", Given::Text("SQL".into()));
         assert_eq!(press(&mut queue, &home, &[Code::Enter]), sent);
     }
+}
+
+#[test]
+fn a_tap_takes_the_highlight_to_what_it_hit() {
+    let home = home([keys(), store(), login()]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Down]);
+    assert!(draw(&queue, &home, WIDE).ends_with(">2 more need you"));
+    assert_eq!(tap(&mut queue, &home, "Rotate the signing keys"), Did::Done);
+    assert!(first_row(&queue, &home).starts_with('>'));
+
+    tap(&mut queue, &home, "2 more need you");
+    tap(&mut queue, &home, "Add rate limits");
+    assert!(draw(&queue, &home, WIDE).contains(">Add rate limits"));
+    // This opens the field, and nothing goes out.
+    assert_eq!(tap(&mut queue, &home, "Other…"), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("\n_"));
+    let postgres = answer("store", Given::One("1".into()));
+    assert_eq!(tap(&mut queue, &home, "Postgres"), postgres);
+    let open = ask(HomeRequest::Open {
+        session: "login-session".into(),
+        from: None,
+    });
+    assert_eq!(tap(&mut queue, &home, "Open"), open);
 }
 
 #[test]
