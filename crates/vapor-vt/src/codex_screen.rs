@@ -207,8 +207,7 @@ const EFFORTS: [&str; 13] = [
 /// line is set to show. The client can draw model names in lower case and shows "default"
 /// when no effort was chosen.
 ///
-/// This crate keeps no table of model names, so any `gpt-` or `codex` model followed by an
-/// effort is read as the footer. The row is only ever looked for under the editor.
+/// The reserve model has neither the GPT nor the Codex prefix. Require its full name.
 fn model_footer(text: &str) -> bool {
     let Some((prefix, _)) = split_once_hint_sep(text) else {
         return false;
@@ -216,7 +215,9 @@ fn model_footer(text: &str) -> bool {
     let Some((model, effort)) = prefix.trim().rsplit_once(char::is_whitespace) else {
         return false;
     };
-    (starts_with_ci(model, "gpt-") || starts_with_ci(model, "codex"))
+    (starts_with_ci(model, "gpt-")
+        || starts_with_ci(model, "codex")
+        || model.eq_ignore_ascii_case("Luna Reserve"))
         && EFFORTS
             .iter()
             .any(|known| effort.eq_ignore_ascii_case(known))
@@ -779,9 +780,6 @@ fn working_above(lines: &[String], editor: usize) -> bool {
         .is_some_and(|line| working_marker(line))
 }
 
-/// How Codex words its refusal at a usage limit, normalized without whitespace.
-const LIMIT_NOTICE: &str = "■you'vehityourusagelimit";
-
 /// `  1 background terminal running · /ps to view · /stop to close`: Codex pins its live
 /// background-terminal strip directly above the editor, below conversation history.
 fn background_terminals_bar(line: &str) -> bool {
@@ -825,6 +823,23 @@ fn quota_meter(line: &str) -> bool {
         return false;
     };
     let text = text.strip_suffix(" · /status").unwrap_or(text);
+    let text = if let Some((left, reset)) = text.split_once(" · resets at ") {
+        let Some((hour, minute)) = reset
+            .strip_suffix(" AM")
+            .or_else(|| reset.strip_suffix(" PM"))
+            .and_then(|time| time.split_once(':'))
+        else {
+            return false;
+        };
+        if !matches!(hour.as_bytes(), [b'1'..=b'9'] | [b'1', b'0'..=b'2'])
+            || !matches!(minute.as_bytes(), [b'0'..=b'5', b'0'..=b'9'])
+        {
+            return false;
+        }
+        left
+    } else {
+        text
+    };
     // Codex changes “5% left” to “only 5% left” near the limit.
     let text = text.strip_prefix("only ").unwrap_or(text);
     let Some(percent) = text.strip_suffix("% left") else {
@@ -964,11 +979,39 @@ fn completed_command_summary(line: &str) -> bool {
     after_ran.is_some_and(|cmd| !cmd.trim().is_empty())
 }
 
+/// The service can put a complete banner under a refusal. A banner alone says
+/// nothing about whether the last turn was refused.
+fn service_banner_start(lines: &[String], bottom: usize) -> Option<usize> {
+    if !lines[bottom].starts_with(INDENT) {
+        return None;
+    }
+    let heading = (bottom.saturating_sub(12)..bottom)
+        .rev()
+        .find(|&row| lines[row].trim_end() == "  Usage limit reached")?;
+    let body = &lines[heading + 1..=bottom];
+    [
+        "You can change models or request more usage.",
+        concat!(
+            "Your included usage is depleted. Choose an action to continue. ",
+            "› 1. Open usage settings 2. View usage ",
+            "Press a number to choose · esc to dismiss · type to continue"
+        ),
+    ]
+    .iter()
+    .any(|expected| {
+        eq_norm_words_iter(
+            body.iter().flat_map(|line| line.split_whitespace()),
+            expected,
+        )
+    })
+    .then_some(heading)
+}
+
 /// Whether the block directly above the editor is Codex's notice that the account hit its
 /// usage limit: `■ You've hit your usage limit. …` from the first column, wrapped onto rows
-/// that also start in the first column, with only blank rows, rules, the quota meter,
-/// collapsed command summaries from commands that finished after the refusal, and the
-/// client's live background-terminal strip between it and the editor.
+/// that also start in the first column. Only blank rows, rules, the quota meter, a service
+/// banner, summaries of commands that finished after the refusal, and the live background
+/// terminal strip can sit between the notice and the editor.
 ///
 /// That is the history fence. Codex appends to its history, so a newer message, a turn's
 /// status or a finished turn's separator would sit between an old notice and the editor,
@@ -978,6 +1021,12 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
     let Some(mut bottom) = history_bottom(lines, editor) else {
         return false;
     };
+    if let Some(heading) = service_banner_start(lines, bottom) {
+        let Some(previous) = lines[..heading].iter().rposition(|line| !is_blank(line)) else {
+            return false;
+        };
+        bottom = previous;
+    }
     while completed_command_summary(&lines[bottom]) {
         if bottom == 0 {
             return false;
@@ -998,13 +1047,39 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
         top -= 1;
     }
     // A narrow terminal can break the notice inside its opening words.
-    let mut shown = lines[top..=bottom]
+    let shown = lines[top..=bottom]
         .iter()
-        .flat_map(|line| line.chars())
-        .filter(|c| !c.is_whitespace())
+        .flat_map(|line| line.chars().chain([' ']))
         .map(norm_char);
-    LIMIT_NOTICE.chars().all(|c| shown.next() == Some(c))
-        && shown.next().is_none_or(|next| !next.is_alphanumeric())
+    let after_prefix = |prefix: &str| {
+        let mut rest = shown.clone();
+        prefix
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .all(|c| rest.find(|c| !c.is_whitespace()) == Some(norm_char(c)))
+            .then_some(rest)
+    };
+    if let Some(mut rest) = after_prefix("■ You've hit your usage limit") {
+        // Keep "limits" out, but allow "limit for <model>".
+        return rest
+            .find(|c| !c.is_whitespace())
+            .is_none_or(|c| !c.is_alphanumeric())
+            || after_prefix("■ You've hit your usage limit for").is_some_and(|mut model| {
+                model.next().is_some_and(char::is_whitespace) && model.any(|c| !c.is_whitespace())
+            });
+    }
+    [
+        "■ You're out of credits.",
+        "■ You've reached your usage limit.",
+        "■ Usage limit reached. You've reached your usage limit.",
+        "■ Your workspace is out of credits.",
+        "■ You hit your spend cap set in your workspace.",
+        "■ You hit your spend cap set by the owner of your workspace.",
+        "■ Quota exceeded. Check your plan and billing details.",
+        "■ Your included usage is exhausted.",
+    ]
+    .iter()
+    .any(|prefix| after_prefix(prefix).is_some())
 }
 
 /// Words a dialog's heading or choice uses. Codex can keep its editor on screen under a
@@ -2127,6 +2202,96 @@ mod tests {
         }
         // Without the editor nothing says the notice is the last thing drawn.
         assert_eq!(read(&lines(NOTICE)), Reading::Unknown);
+    }
+
+    /// The other refusals of Codex 0.179 at a used-up allowance: one model's own limit, a
+    /// workspace without credits, and a spend cap.
+    #[test]
+    fn every_refusal_at_a_used_up_allowance_is_a_usage_limit() {
+        for editor in [RULED, PLAIN] {
+            let draft = editor.replace("Ask Codex to do anything", "keep this");
+            for notice in [
+                "■ You’ve hit your usage limit for GPT-6.3-Astra. Switch to another model now, or try again at 3:13 PM.",
+                "■ You're out of credits. Your workspace is out of credits. Add credits to continue using Codex.",
+                "■ Usage limit reached. You've reached your usage limit. Increase your limits to continue using codex.",
+                "■ Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+                "■ You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.",
+                "■ You hit your spend cap set in your workspace. Increase your spend cap to continue.",
+                "■ Your workspace is out of credits. Add credits to continue.",
+                "■ Quota exceeded. Check your plan and billing details.",
+                "■ Your included usage is exhausted. Choose an option below to continue.",
+                "■ You’re out of credits.",
+                "■ You've reached your usage limit.",
+                "■ You’ve hit your usage lim\nit for GPT-6.3-Astra. Switch to another model now.",
+                "■ Your workspace is out of cre\ndits. Add credits to continue.",
+            ] {
+                assert_eq!(above(notice, editor), Reading::UsageLimit, "{notice}");
+                assert_eq!(above(notice, &draft), Reading::Unknown);
+            }
+            for other in [
+                "• The client said:\n  ■ You're out of credits.",
+                "• Ran echo\n  └ ■ Quota exceeded. Check your plan and billing details.",
+                "■ Automatically switched to Luna Reserve due to usage limits.",
+                "■ You’ve hit your usage limit forever.",
+                "■ Your workspace is out of credits soon.",
+                "■ Quota exceeded. Check the disk.",
+            ] {
+                assert_ne!(above(other, editor), Reading::UsageLimit, "{other}");
+            }
+        }
+    }
+
+    /// The service can put a banner of its own between the refusal and the editor, with or
+    /// without choices (snapshots of Codex 0.179).
+    #[test]
+    fn a_service_banner_under_the_refusal_does_not_hide_it() {
+        for banner in [
+            "  Usage limit reached\n  Your included usage is depleted.\n  Choose an action to continue.\n\n› 1. Open usage settings\n  2. View usage\n\n  Press a number to choose · esc to dismiss · type to continue",
+            "  Usage limit reached\n  You can change models or request more usage.",
+        ] {
+            for editor in [RULED, PLAIN] {
+                let shown = format!("{NOTICE}\n\n{banner}");
+                assert_eq!(above(&shown, editor), Reading::UsageLimit, "{shown}");
+                let draft = editor.replace("Ask Codex to do anything", "keep this");
+                assert_eq!(above(&shown, &draft), Reading::Unknown);
+                assert_ne!(above(banner, editor), Reading::UsageLimit);
+                for stale in [
+                    format!("{NOTICE}\n• Done.\n{banner}"),
+                    format!("{shown}\n› go on"),
+                    shown.replace("Usage limit reached", "Usage limit warning"),
+                ] {
+                    assert_ne!(above(&stale, editor), Reading::UsageLimit, "{stale}");
+                }
+            }
+        }
+    }
+
+    /// The footer on the client's reserve model, whose name has no "gpt-" in it.
+    #[test]
+    fn an_empty_editor_on_the_reserve_model_holds_no_draft() {
+        for editor in [
+            RULED.replace("GPT-6.2-Astra high", "Luna Reserve default"),
+            PLAIN.replace("GPT-6.2-Astra ultra", "Luna Reserve default"),
+        ] {
+            let rows = lines(&editor);
+            assert!(!shows_draft(&rows), "{editor}");
+            assert_eq!(read(&rows), Reading::Idle, "{editor}");
+            let draft = editor.replace("Ask Codex to do anything", "keep this");
+            assert!(shows_draft(&lines(&draft)));
+        }
+    }
+
+    /// The meter names its reset when it has one, as recorded with Codex 0.179.0.
+    #[test]
+    fn a_meter_that_names_its_reset_is_a_meter() {
+        let meter = "                      ⚠ 5h limit: 7% left · resets at 3:21 PM · /status";
+        assert!(quota_meter(meter));
+        assert_eq!(above(meter, RULED), Reading::Idle);
+        for invalid in ["3:21", "13:21 PM", "3:61 PM", "3:21 PM later"] {
+            assert!(!quota_meter(&meter.replace("3:21 PM", invalid)));
+        }
+        let shown = format!("{NOTICE}\n\n{meter}");
+        assert_eq!(above(&shown, RULED), Reading::UsageLimit);
     }
 
     #[test]

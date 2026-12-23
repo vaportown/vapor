@@ -176,10 +176,19 @@ impl QualityRow {
 pub struct Row {
     pub setting: Setting,
     pub on: bool,
+    /// A temporary explanation. The switch stays editable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Why the person can't change it here, in words for them. A variable that Vapor's service
     /// was started with goes before the screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<String>,
+}
+
+impl Row {
+    pub fn says(&self) -> &str {
+        self.note.as_deref().unwrap_or_else(|| self.setting.says())
+    }
 }
 
 /// All of them, for the screen.
