@@ -46,13 +46,7 @@ fn known(path: &str) -> Value {
                 "stalls_5m": 0, "measured_fuel_7d_micro": 0, "completed_attempts_7d": 0,
                 "resets_observed_7d": 0, "earned_resets_7d": 0, "cooldown_secs_7d": 0,
                 "health_score_bps": 10000, "degraded": false
-            }],
-            "pool_horizon": {
-                "pressure": "abundant", "active_ready_count": 1, "parked_available_count": 0,
-                "last_standing_harness": true, "estimated_pool_remaining_microfuel": 0,
-                "committed_mission_demand_microfuel": 0, "interactive_reserve_microfuel": 0,
-                "missions_admitted": true, "reason": "One login is ready."
-            }
+            }]
         }),
         "GET /v1/harnesses/resets" => json!({
             "generated_at_secs": 1, "since_secs": 0,

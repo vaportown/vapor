@@ -248,7 +248,6 @@ pub(crate) struct Binding {
     pub plan: Option<String>,
     pub summary_windows: Option<SummaryWindows>,
     pub originating_host: Option<vapor_proto::HostId>,
-    pub runway: Option<Value>,
     pub key: String,
     pub profile_key: Option<String>,
     pub at: u64,
@@ -279,7 +278,6 @@ impl Binding {
             summary_windows: None,
             at: account.usage.as_ref()?.observed_at_secs,
             revision,
-            runway: None,
             profile_key: account
                 .config_dir
                 .as_deref()
@@ -429,43 +427,4 @@ pub(crate) async fn forecast_with_timeout(
     }
     let value: Value = serde_json::from_slice(&output.stdout).ok()?;
     (value.get("account")?.as_str()? == key).then_some(value)
-}
-
-/// The account-granularity UI reports only the earliest measurable ordinary meter.
-/// Model-scoped allocations remain in the full local forecast.
-pub(crate) fn runway(report: &Value) -> Option<Value> {
-    let mut candidates = Vec::new();
-    for row in report["buckets"].as_array()? {
-        if row["stale"] != false || row["historical_plan"] == true {
-            continue;
-        }
-        let bucket = row["bucket"].as_str()?;
-        if !matches!(bucket, "primary" | "weekly") {
-            continue;
-        }
-        let Some(range) = row["clock_hours_range"].as_array() else {
-            continue;
-        };
-        let (Some(low), Some(high)) = (
-            range.first().and_then(Value::as_f64),
-            range.get(1).and_then(Value::as_f64),
-        ) else {
-            continue;
-        };
-        let (Some(at), Some(reset)) = (row["observed_at"].as_u64(), row["resets_at"].as_u64())
-        else {
-            continue;
-        };
-        if !(0.0..=high).contains(&low) || reset <= at {
-            continue;
-        }
-        let resets_first = low * 3600.0 >= (reset - at) as f64;
-        candidates.push((resets_first,low,serde_json::json!({
-            "bucket":bucket, "hours":[low,high], "observed_at":at, "resets_at":reset, "reset_first":resets_first
-        })));
-    }
-    candidates
-        .into_iter()
-        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
-        .map(|r| r.2)
 }

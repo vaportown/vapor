@@ -28,6 +28,7 @@ use vapor_providers::claude_auth;
 use vapor_providers::claude_reset::{Offer, Problem, Seats, USAGE_PAGE, Visit, tried};
 use vapor_providers::claude_usage::ClaudeUsageReport;
 use vapor_providers::codex_rpc::ClaimRequester;
+use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
 
 use crate::auto_claim::unattended_allowed;
@@ -51,8 +52,8 @@ const READ_AFTER: [u64; 4] = [0, 20, 40, 120];
 /// What the keys of a login's two items in the queue begin with. Its ID follows.
 const ASK: &str = "claude-reset:";
 const RESULT: &str = "claude-reset-result:";
-/// Vapor's action IDs are fixed, and this one fits "Claim it".
-const CLAIM: &str = "approve";
+/// Vapor's action IDs are fixed, and this one fits what an item offers to do.
+pub(crate) const YES: &str = "approve";
 
 /// What the daemon remembers about the resets, apart from the offers in
 /// [`crate::home::usage::Notes`].
@@ -187,23 +188,39 @@ fn key(item: &str, id: &AccountId) -> String {
 }
 
 /// What the screen calls this login, with its whole address.
-fn name(row: &AccountRecord) -> String {
-    let name = row.display_name();
-    let start = name.get(..6).unwrap_or_default();
-    if start.eq_ignore_ascii_case("claude") {
+pub(crate) fn name(row: &AccountRecord) -> String {
+    let (client, name) = (client(row.provider).name(), row.display_name());
+    let start = name.get(..client.len()).unwrap_or_default();
+    if start.eq_ignore_ascii_case(client) {
         name.into()
     } else {
-        format!("Claude {name}")
+        format!("{client} {name}")
     }
 }
 
-fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content {
+/// A time that stays right while an item waits: `Mon 1pm`, or `3 Jan` from a week on.
+pub(crate) fn moment(at: u64, now: u64) -> String {
+    let offset = utc_offset(at);
+    if at < now + 7 * DAY {
+        day_and_time(at, offset)
+    } else {
+        day(at, offset)
+    }
+}
+
+/// An item about usage. `yes` is what the person can have Vapor do.
+pub(crate) fn item(
+    login: Option<&AccountId>,
+    title: String,
+    body: String,
+    yes: Option<&str>,
+) -> Content {
     let action = |id: &str, label: &str| RequestAction {
         id: id.into(),
         label: label.into(),
         surfaces: Vec::new(),
     };
-    let claim = claim.then(|| action(CLAIM, "Claim it"));
+    let yes = yes.map(|label| action(YES, label));
     Content {
         need: Need::Limit,
         origin: Origin {
@@ -216,7 +233,7 @@ fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content 
         detail: None,
         request: Some(Request {
             answer: None,
-            actions: claim
+            actions: yes
                 .into_iter()
                 .chain([action("dismiss", "Dismiss")])
                 .collect(),
@@ -225,7 +242,7 @@ fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content 
         }),
         group: None,
         refs: Refs {
-            harness: Some(login.0.clone()),
+            harness: login.map(|id| id.0.clone()),
             ..Refs::default()
         },
     }
@@ -234,25 +251,18 @@ fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content 
 /// The item for an offer that Vapor doesn't claim by itself. Its words stay the same from one
 /// pass to the next.
 fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
-    let until = ends.map_or_else(String::new, |at| {
-        let offset = utc_offset(at);
-        if at < now + 7 * DAY {
-            format!(" until {}", day_and_time(at, offset))
-        } else {
-            format!(" until {}", day(at, offset))
-        }
-    });
+    let until = ends.map_or_else(String::new, |at| format!(" until {}", moment(at, now)));
     let title = format!("{} has a free reset{until}", name(row));
     match why {
         Stop::OnHold | Stop::Off => item(
-            &row.id,
+            Some(&row.id),
             format!("{title}. Claim it?"),
             format!("{why}."),
-            true,
+            Some("Claim it"),
         ),
         _ => {
             let body = format!("{why}. You can claim it on {USAGE_PAGE}.");
-            item(&row.id, title, body, false)
+            item(Some(&row.id), title, body, None)
         }
     }
 }
@@ -261,7 +271,7 @@ fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
 fn unsure(row: &AccountRecord, problem: Problem) -> Content {
     let title = format!("{} may have a free reset", name(row));
     let body = format!("{problem}. Look at {USAGE_PAGE}.");
-    item(&row.id, title, body, false)
+    item(Some(&row.id), title, body, None)
 }
 
 impl DaemonState {
@@ -537,7 +547,7 @@ impl DaemonState {
             "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
              Look at {USAGE_PAGE}."
         );
-        let content = item(&row.id, title, body, false);
+        let content = item(Some(&row.id), title, body, None);
         tell(self, &key(RESULT, &row.id), content);
     }
 
@@ -625,7 +635,7 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
     let ends = offer.and_then(|(ends, _)| ends);
     state.resets().note(&id, |seen| seen.answered = Some(ends));
-    if action != CLAIM {
+    if action != YES {
         return;
     }
     let state = state.clone();
@@ -643,7 +653,7 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
             tell(
                 &state,
                 &self::key(RESULT, &id),
-                item(&id, title, body, false),
+                item(Some(&id), title, body, None),
             );
         }
     });

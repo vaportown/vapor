@@ -4,6 +4,7 @@
 //! What is left on each login, the forecast, and login maintenance.
 
 mod acts;
+pub(crate) mod items;
 mod rows;
 
 pub(crate) use acts::{act, add};
@@ -208,6 +209,11 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
     shown.insert(last).usage.clone()
 }
 
+/// Whether no login has room, so that everything which waits for usage goes on at one reset.
+pub(crate) fn all_empty(state: &DaemonState) -> bool {
+    matches!(read(state).outlook, Outlook::Empty { .. })
+}
+
 /// Takes each curve from before that ends with the same percentage.
 fn keep_curves(before: Usage, usage: &mut Usage) {
     let keep = |old: Option<Curve>, new: &mut Option<Curve>| {
@@ -384,7 +390,7 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
-    fn login(id: &str, left: u16, resets_in: u64) -> AccountRecord {
+    pub(super) fn login(id: &str, left: u16, resets_in: u64) -> AccountRecord {
         AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),

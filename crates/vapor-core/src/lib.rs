@@ -11,7 +11,6 @@ pub mod exclusive_slot;
 pub mod find;
 pub mod followup;
 pub mod forge;
-pub mod fuel_governor;
 pub mod health;
 pub mod landing;
 pub mod lease;
