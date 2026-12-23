@@ -243,6 +243,7 @@ struct RuntimeNotes {
     trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
     missions: crate::missions::Memory,
     mission_wake: tokio::sync::Notify,
+    used: crate::home::used::Board,
     database: StdMutex<Option<VaporStore>>,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
@@ -308,6 +309,7 @@ impl Default for RuntimeNotes {
             database: StdMutex::default(),
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
+            used: crate::home::used::Board::default(),
             #[cfg(test)]
             skip_auto_name: false.into(),
             panes: Default::default(),
@@ -499,6 +501,11 @@ impl DaemonState {
 
     pub(crate) fn mission_memory(&self) -> &crate::missions::Memory {
         &self.inner.runtime.missions
+    }
+
+    /// What each mission used, as it was counted last.
+    pub(crate) fn used(&self) -> &crate::home::used::Board {
+        &self.inner.runtime.used
     }
 
     pub(crate) fn mission_wake(&self) -> &tokio::sync::Notify {
@@ -743,6 +750,15 @@ impl DaemonState {
 
     pub(crate) fn effective_home_dir(&self) -> PathBuf {
         self.inner.home_dir.clone().unwrap_or_else(default_home_dir)
+    }
+
+    /// Where the clients keep the person's instructions and settings. A test that made up no
+    /// home has none, so it can't touch the files of whoever runs it.
+    pub(crate) fn clients_home(&self) -> Option<PathBuf> {
+        match &self.inner.home_dir {
+            None if cfg!(test) => None,
+            _ => Some(self.effective_home_dir()),
+        }
     }
 
     /// Current Unix timestamp in seconds.
