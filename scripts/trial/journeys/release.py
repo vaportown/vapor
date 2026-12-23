@@ -8,7 +8,7 @@ from home import comes, until
 from journeys import journey
 
 
-@journey("prompt.start", "sessions.options", "sessions.reopen", limit=330)
+@journey("prompt.start", "sessions.options", "sessions.reopen", limit=390)
 def idle_wrapper(home):
     """Update once after the first turn and again after reopening the same conversation."""
     home.login("claude")
@@ -46,7 +46,10 @@ def idle_wrapper(home):
         home.check(not comes(marker.exists, seconds), f"the wrapper changed {why}")
 
     def finish_update(client, before, marker):
-        until(marker.exists, "the idle wrapper didn't take the update", 90)
+        # After Ctrl-C the wrapper needs 30 quiet seconds. If the daemon is busy,
+        # the next check starts 60 seconds later and still needs time to finish.
+        until(marker.exists, f"the idle wrapper didn't take the update ({marker.name})", 30 + 60 + 15)
+        home.say("the new release holds", marker.name)
         current.unlink()
         # A second question proves the new wrapper still talks to this daemon and client.
         home.app.type("Check the totals")

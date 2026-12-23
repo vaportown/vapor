@@ -14,7 +14,7 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, From, HEAD, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -54,6 +54,8 @@ const GLANCE: u64 = 2_000;
 const LOOK: u64 = 100;
 /// From this height on, an open list or the board leaves the last row to what it hides.
 const FOOT: u16 = 12;
+/// From this height on, headings take three rows.
+const TALL: u16 = 38;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
 const END_PASTE: &str = "end-paste";
@@ -467,6 +469,7 @@ impl Screen {
                 _ => self.room,
             },
             room: self.rooms[which as usize],
+            tall: self.rows >= TALL,
             tiles: tiles.is_some(),
             beside: side.map(|side| (side.width, self.rows.saturating_sub(2))),
             focused: self.focus == which,
@@ -487,7 +490,14 @@ impl Screen {
         if hidden {
             return Vec::new();
         }
-        self.parts[which as usize].lines(&self.home, &self.cx(which))
+        let (part, cx) = (&self.parts[which as usize], self.cx(which));
+        let mut lines = part.lines(&self.home, &cx);
+        if let Some(head) = part.head(&self.home, &cx) {
+            let mut head = head.line(cx.width);
+            head.marked = cx.focused && !lines.iter().any(|l| l.marked || l.cursor.is_some());
+            lines.insert(0, head);
+        }
+        lines
     }
 
     fn sessions(&self) -> Tiles {
@@ -621,8 +631,8 @@ impl Screen {
             && self.focus != Which::Queue
             && stack.parts[Which::Queue as usize - 1]
                 .1
-                .first()
-                .is_some_and(|line| line.key == queue::FINISHED);
+                .iter()
+                .any(|line| line.key == queue::FINISHED);
         self.alone = false;
         if let Some(which) = open
             && !returned
@@ -814,7 +824,8 @@ impl Screen {
         if self.frame.rows.iter().any(asks) {
             return;
         }
-        let Some(first) = self.lines(Which::Queue).into_iter().next() else {
+        let mut lines = self.lines(Which::Queue).into_iter();
+        let Some(first) = lines.find(|line| line.key != HEAD) else {
             return;
         };
         let words = match self.home.needs.len() {
@@ -1394,7 +1405,7 @@ impl Screen {
             return false;
         }
         let lines = self.lines(Which::Queue);
-        if lines.first().is_none_or(|row| row.key != queue::FINISHED) {
+        if !lines.iter().any(|row| row.key == queue::FINISHED) {
             return false;
         }
         let mut rows = self

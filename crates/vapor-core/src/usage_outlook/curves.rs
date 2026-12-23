@@ -113,12 +113,23 @@ pub fn all(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
     })
 }
 
-/// When the forecast has nothing left, for a login that has something.
+/// When the forecast has nothing left, for a login that has something. That is between two
+/// points, so the last of it goes as fast as in the step before.
 pub fn empty_at(curve: &Curve) -> Option<Secs> {
-    let points = curve.past.last().into_iter().chain(&curve.ahead);
-    let empty = points.take_while(|left| **left > 0).count();
-    let ends = (1..=curve.ahead.len()).contains(&empty);
-    ends.then(|| curve.read + empty as u64 * curve.step)
+    let points = || curve.past.last().into_iter().chain(&curve.ahead);
+    let steps = points().take_while(|left| **left > 0).count();
+    if !(1..=curve.ahead.len()).contains(&steps) {
+        return None;
+    }
+    let left = u64::from(*points().nth(steps - 1)?);
+    let before = match steps {
+        1 => curve.past.iter().nth_back(1),
+        _ => points().nth(steps - 2),
+    };
+    let used = before.map_or(0, |before| u64::from(*before).saturating_sub(left));
+    // Without a speed it takes the whole step.
+    let last = (left * curve.step).checked_div(used).unwrap_or(curve.step);
+    Some(curve.read + (steps as u64 - 1) * curve.step + last.min(curve.step))
 }
 
 fn tenths(left: f64) -> u16 {

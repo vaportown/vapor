@@ -164,6 +164,11 @@ fn on_the_screen(
         waiting: waiting.take(LINES).collect(),
         log: listed.log.iter().rev().take(lines).map(line).collect(),
         updated: mission.updated,
+        code: String::new(),
+        fuel: None,
+        limit: None,
+        models: mission.models.clone(),
+        every: mission.every_secs,
     }
 }
 
@@ -274,6 +279,7 @@ pub(crate) async fn start(
             let choice = Choice {
                 target: Target::Mission,
                 effort: None,
+                ultra: false,
                 folder: Some(new.folder),
             };
             models::started(&daemon, &choice);
@@ -327,14 +333,40 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let daemon = state.clone();
     db(state, move |db, now| {
+        if act == MissionAct::CheckNow {
+            return check_now(db, &id, now);
+        }
         let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
         usage::change_activity(&daemon, db, starts, || {
             db.set_mission(&daemon.host_id().0, &id, act, now)
         })
+        .map(drop)
     })
     .await?;
     changed(state);
     Ok(())
+}
+
+/// Moves the next check to now, so asking twice before it is one check. It writes nothing into
+/// the log, because the manager would answer that with a turn of its own.
+fn check_now(db: &VaporStore, id: &str, now: Secs) -> Result<(), String> {
+    for _ in 0..32 {
+        let found = db.managed_mission(id)?.ok_or("This mission is gone.")?;
+        let manager = Manager::decode(&found.manager)?;
+        match found.mission.status {
+            Status::Active if manager.turn.is_none() => {}
+            Status::Active => return Err("A check is already running.".into()),
+            Status::Paused => return Err("This mission is paused.".into()),
+            Status::Archived => return Err("This mission is archived.".into()),
+        }
+        // The manager takes over a time that it didn't write itself.
+        let its = [manager.check_at, found.mission.run_at];
+        let at = (0..=now).rev().find(|at| !its.contains(&Some(*at)));
+        if db.check_mission(id, found.mission.revision, at.unwrap_or(now))? {
+            return Ok(());
+        }
+    }
+    Err("The mission keeps changing. Try again.".into())
 }
 
 /// The session to open for `id`, which names a session or a mission. A mission stands for its
@@ -394,7 +426,8 @@ pub(crate) async fn fresh_chat(
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),
         family: usual_model(state, &mission.models),
-        effort: models::choices(state).default.effort,
+        effort: None,
+        ultra: false,
         folder: mission.folder,
         mission: Some((mission.id, Role::Chat)),
     };
@@ -660,6 +693,12 @@ async fn answer(
         Request::Set { mission, act } => {
             let id = find(state, caller, mission, NAME).await?.id;
             caller.may_change(&id)?;
+            if act == MissionAct::CheckNow && *caller != Caller::Person {
+                return Err(No::new(
+                    Refusal::Failed,
+                    "Only the person can ask for a check.",
+                ));
+            }
             set(state, id.clone(), act).await?;
             show(state, caller, id, 0).await
         }

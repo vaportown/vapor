@@ -243,7 +243,7 @@ fn the_prompt_the_choice_and_the_answers_fit() {
         screen.daemon(FromDaemon::Event(home), 0);
         let prompt = "Fix the flaky upload test";
         screen.input(Input::Paste(prompt.into()), 1_000);
-        let choice = ["Claude  Opus  high", "api"];
+        let choice = ["Claude  Opus  max", "api"];
         let answers = ["Allow once", "Reject", "Later", "Open"];
         let text = Canvas::new(screen.frame(), 24, &Theme::default())
             .grid
@@ -1270,12 +1270,12 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     };
     let before = text(&mut screen);
     assert_eq!(screen.scroll.offset, 4);
-    let choice = before.lines().position(|row| row.contains("Opus  high"));
+    let choice = before.lines().position(|row| row.contains("Opus  max"));
     let row = choice.unwrap() as u16;
     screen.input(Input::Tap { col: 4, row }, 3_000);
     let after = text(&mut screen);
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
-    assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
+    assert!(rows.any(|row| row.contains("Opus  max")), "{after}");
     assert!(rows.next().unwrap().contains("Fable"), "{after}");
 }
 
