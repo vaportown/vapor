@@ -440,6 +440,7 @@ class Client:
         self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
+        self.refusal, self.closed = "", 0
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         self.columns, self.moves, self.framed = [], True, False
         if NAME == "claude" and not self.old:
@@ -844,8 +845,12 @@ class Client:
             now = f"blocked:msg={coded('dialog open')}"
         elif self.helpers or self.state not in ("idle", "limit"):
             now = "working"
-        elif self.limited:
-            now = f"error:msg={coded(self.said[-1][1])}" if time.time() < self.since + 0.6 else f"blocked:msg={coded('dialog open')}" if self.pointer >= 0 else None
+        elif self.refusal:
+            now = f"error:msg={coded(self.refusal)}"
+            if self.limited and self.pointer >= 0 and time.time() >= self.since + 0.6:
+                now = f"blocked:msg={coded('dialog open')}"
+            elif self.closed and (time.time() < self.closed + 0.1 or read(f"{X}/quiet_menu.json", False)):
+                now = None  # It says so again a moment after its menu closed. `quiet_menu` keeps it silent.
         elif self.shell:
             now = f"working:msg={coded('1 shell still running')}"
         else:
@@ -1015,9 +1020,11 @@ class Client:
             body, old, y = "\x1b[2J\x1b[H", [""] * h, 0
         elif self.moves and 0 < split < room < h and old[split][:9] == "▔" * 9 == lines[room][:9]:
             n = room - split
-            body, y = f"\x1b[{split + 2}H\x1b[{n}M\x1b[A\x1b[{n}L", split
+            # Two controls take the cursor up. Rex knows both, and Vapor's model of the screen only the first.
+            up = read(f"{X}/up.json", "A")
+            body, y = f"\x1b[{split + 2}H\x1b[{n}M\x1b[{up}\x1b[{n}L", split
             old = old[:split] + [""] * n + [old[split]] + old[split + 1 + n:]
-            note("moves rows", rows=n)
+            note("moves rows", rows=n, up=up)
         for i, (line, was) in enumerate(zip(lines, old)):
             if line != was:
                 same = next((n for n, (new, had) in enumerate(zip(line, was)) if new != had), min(len(line), len(was)))
@@ -1099,6 +1106,7 @@ class Client:
             self.pointer = 0 if until - time.time() > 5 * 3600 else -1
             words = f"You've hit your {'weekly' if key == 'week' else '5-hour'} limit · resets {claude_words(until)} (UTC)" + " · out of usage credits" * bool(LOGIN.get("out_of_credits"))
             self.said.append(("note", words))
+            self.refusal, self.closed = words, 0
         self.write("assistant", words, limit=True)
         self.go("limit")
 
@@ -1107,6 +1115,7 @@ class Client:
         self.drop_hook()
         if not self.steps:
             return self.go("idle")
+        self.refusal = ""
         what, *more = self.steps.pop(0)
         note("step", step=what, more=more)
         if what == "work":
@@ -1240,6 +1249,8 @@ class Client:
                 self.answer(int(k) - 1)
             return
         if self.limited and NAME == "claude" and self.pointer >= 0:
+            if k in ("enter", "esc"):
+                self.closed = time.time()
             if k in ("up", "down"):
                 self.pointer = (self.pointer + (1 if k == "down" else -1)) % 3
             elif k == "enter" and self.pointer == 1:
@@ -1383,7 +1394,8 @@ class Client:
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
                 if self.marked and time.time() >= self.marked:
                     self.unmark(good=True)
-                for at in (self.marked, *(ends for ends, _, _ in self.helpers[:1])):
+                due = [at for at in (self.since + 0.6, self.closed + 0.1) if self.refusal and at > time.time()]  # The next report.
+                for at in (self.marked, *due, *(ends for ends, _, _ in self.helpers[:1])):
                     until = min(until or at, at) if at else until
                 if until:
                     wait = min(wait, max(0, until - time.time()))

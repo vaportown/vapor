@@ -1978,6 +1978,26 @@ impl VaporClient {
         Ok(message)
     }
 
+    /// Says what the session's terminal shows of its work (`PUT /v1/sessions/{id}/sight`). An
+    /// error means that it is worth another try.
+    pub(crate) async fn tell_sight(
+        &self,
+        session: &str,
+        sight: &vapor_proto::home::Sight,
+    ) -> Result<(), String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(());
+        };
+        let path = format!("/v1/sessions/{}/sight", encode_path_segment(session));
+        let body =
+            serde_json::to_vec(sight).map_err(|e| format!("failed to serialize a sight: {e}"))?;
+        // An older daemon has no place for it and answers 404.
+        match self.req_async(ep, "PUT", &path, Some(&body)).await?.status {
+            status @ 500.. => Err(format!("vapord sight returned HTTP {status}")),
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
     /// against the local daemon's guarded endpoint, safety floor, and warm mid-tier judge.
     pub async fn evaluate_approve_hook(

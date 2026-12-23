@@ -2990,19 +2990,23 @@ exit 8
         weekly_menu_beside_a_workflow(true);
     }
 
+    /// Claude Code's report of an open menu, or of a question about a copy.
+    const DIALOG_OPEN: &str = "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+
     /// Runs a Claude session that waits at its limit while its background workflow says ten
     /// times a second that it works. A second and a half later its own login has room again,
     /// long before the reset that the screen names. With `hidden`, the refusal is only a row of
     /// the conversation, and a result of the workflow pushes it off the screen before that.
-    fn own_login_has_room_beside_a_workflow(hidden: bool) {
-        let dir = unique_temp_dir("own-login-workflow");
+    /// With `silent`, nothing runs beside it, and the open menu is the last thing it reports.
+    fn own_login_has_room_again(hidden: bool, silent: bool) {
+        let dir = unique_temp_dir("own-login-room");
         let profile = dir.join("profile");
         fs::create_dir_all(&profile).unwrap();
         let shows = |name: &str, frame: &str| frame_file(&dir, name, frame);
         let limit = if hidden {
             samples::CLAUDE_LIMIT_HISTORY.to_owned()
         } else {
-            weekly_limit_menu(1)
+            weekly_limit_menu(1) + if silent { DIALOG_OPEN } else { "" }
         };
         let result = samples::CLAUDE_LIMIT_HISTORY.replace(
             "resets 3pm\r\n",
@@ -3023,7 +3027,7 @@ waited=0
 at={at}
 while [ "$n" -lt 150 ]; do
   n=$((n + 1))
-  printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
+  [ -n '{silent}' ] || printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
   [ ! -e waits ] || waited=$((waited + 1))
   if [ "$waited" -eq 3 ] && [ -n '{hidden}' ]; then cat '{result}'; fi
   [ "$waited" -ne 15 ] || : > room
@@ -3044,6 +3048,7 @@ exit 8
 "#,
                 at = if hidden { "prompt" } else { "menu" },
                 hidden = if hidden { "yes" } else { "" },
+                silent = if silent { "yes" } else { "" },
                 limit = shows("limit", &limit),
                 result = shows("result", &result),
                 second = shows("second", &weekly_limit_menu(2)),
@@ -3095,12 +3100,18 @@ exit 8
     /// Claude's own wait ends at the reset that it names. A free reset that Vapor claims gives
     /// the login room within seconds, and the workflow's reports don't stand in the way.
     fn real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow() {
-        own_login_has_room_beside_a_workflow(false);
+        own_login_has_room_again(false, false);
+    }
+
+    /// The installed Claude Code reports its refusal again once its menu is answered. If it
+    /// says nothing, Vapor still knows that it has answered the menu itself.
+    fn real_pty_claude_goes_on_when_the_menu_that_vapor_answered_was_its_last_report() {
+        own_login_has_room_again(false, true);
     }
 
     /// The session waits on when its refusal is out of sight.
     fn real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal() {
-        own_login_has_room_beside_a_workflow(true);
+        own_login_has_room_again(true, false);
     }
 
     /// What Claude Code and Codex ask of the terminal at their start: the mouse with every
@@ -3485,15 +3496,19 @@ exit 8
             samples::CODEX_IDLE
         };
         let (first, second) = (dir.join("first"), dir.join("second"));
-        // The first client stays for five quiet seconds after the input.
+        // The first client stays for five quiet seconds after the input. A zero byte stands
+        // between two frames of `redraw`.
+        let frames: Vec<_> = (redraw.split('\0').enumerate())
+            .map(|(n, frame)| format!("cat '{}'", frame_file(&dir, &format!("redraw-{n}"), frame)))
+            .collect();
         write_executable_script(
             &first,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{REPORTS_ON}\ncat '{}'\n\
-                 dd bs=64 count=1 of=part 2>/dev/null\ncat '{}'\nmv part reported\n\
+                 dd bs=64 count=1 of=part 2>/dev/null\n{}\nmv part reported\n\
                  dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
                 frame_file(&dir, "limit", limit),
-                frame_file(&dir, "redraw", redraw)
+                frames.join("\nsleep 0.2\n")
             ),
         );
         write_executable_script(
@@ -3599,27 +3614,27 @@ exit 8
     }
 
     /// Text in the editor of a waiting session is the person's, and moving would lose it. The
-    /// session stays, and says so.
+    /// session stays, and says so. Claude puts a draft aside at Ctrl+S, and back into the editor
+    /// after the next prompt, where the menu of a limit can hide it.
     fn real_pty_text_in_a_waiting_session_keeps_its_login_and_says_so() {
         let claude = samples::CLAUDE_LIMIT_WAIT;
         let codex = samples::CODEX_USAGE_LIMIT;
-        let cases = [
-            (
-                ProviderKind::Claude,
-                claude,
-                claude.replace("❯ ", "❯ Go on"),
-            ),
-            (
-                ProviderKind::Codex,
-                codex,
-                codex.replace("Ask Codex to do anything", "Go on"),
-            ),
+        let draft = claude.replace("❯ ", "❯ Go on");
+        let aside = claude.replace("Done.\r\n", &format!("Done.\r\n{:>38}", "draft stashed"));
+        assert!(aside.contains("draft stashed\r\n───"));
+        let hidden = [aside.as_str(), &draft, samples::CLAUDE_LIMIT_MENU].join("\0");
+        let typed = codex.replace("Ask Codex to do anything", "Go on");
+        let cases: [(_, _, &[u8], _); 4] = [
+            (ProviderKind::Claude, claude, b"Go on", draft),
+            (ProviderKind::Codex, codex, b"Go on", typed),
+            (ProviderKind::Claude, claude, b"Go on\x13", aside),
+            (ProviderKind::Claude, claude, b"Go on\x13Wait.\r", hidden),
         ];
         std::thread::scope(|scope| {
-            for (provider, limit, draft) in &cases {
+            for (provider, limit, input, redraw) in &cases {
                 scope.spawn(move || {
                     let (login, screen, events) =
-                        input_while_waiting(*provider, limit, b"Go on", draft);
+                        input_while_waiting(*provider, limit, input, redraw);
                     assert_eq!(login, "first", "{screen}");
                     assert_eq!(
                         missed(&events),
@@ -5534,6 +5549,17 @@ perl -0777 -MIO::Select -e '
         answers_the_replacements_question(&dir, &cwd, &claude_folder_question(&cwd));
     }
 
+    /// The same when the question is the last thing that the client reports.
+    fn real_pty_a_replacement_that_reports_only_its_folder_question_takes_over() {
+        let dir = unique_temp_dir("trust-silent");
+        let cwd = dir.to_string_lossy().into_owned();
+        let question = format!(
+            "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI=\x07{}",
+            claude_folder_question(&cwd)
+        );
+        answers_the_replacements_question(&dir, &cwd, &question);
+    }
+
     /// Below a repository's root Claude Code asks about the repository and names its root.
     /// The login that the session comes from trusts it, so nobody has to answer again.
     fn real_pty_a_move_below_the_root_answers_for_the_repository() {
@@ -6869,7 +6895,8 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     }
 
     /// A mock Claude Code that asks `frame`'s approval question, waits up to `tenths` of a
-    /// second for one key, and reports the key it got. After a key it shows its prompt
+    /// second for one key, and reports the key it got. A key that comes within 50 ms of the
+    /// question is lost, as it is in Claude Code. After a key it shows its prompt
     /// for a moment before it clears the screen to report, as a client that runs on
     /// does: a request is settled approved only once Vapor sees the client move on. Once `stop` exists it listens for
     /// at most `STOP_GRACE_TENTHS` more tenths, so a test that expects no key ends soon
@@ -6885,7 +6912,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -icanon -echo min 0 time 1
-perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
+perl -0777 -MIO::Select -MTime::HiRes=sleep,time -e '
     use strict;
     $| = 1;
     my $stop = shift;
@@ -6897,12 +6924,14 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     # As one frame, as Claude Code draws it: the choices without the row under them are a menu
     # that nobody knows, and the terminal would hear at once that it waits for the person.
     print "\033[?2026h$question\033[?2026l";
+    my $asked = time;
     while ($left-- > 0) {{
         for (1 .. $ticks) {{
             print "\033[?2026h\033[?2026l" if $ticks > 1;
             next unless $input->can_read(0.1 / $ticks);
             sysread(STDIN, $key, 1) == 1 or exit 3;
-            last;
+            last if time - $asked >= 0.05;
+            $key = "";
         }}
         last if length $key;
         $left = {STOP_GRACE_TENTHS} if -f $stop && $left > {STOP_GRACE_TENTHS};
@@ -7289,6 +7318,19 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         );
     }
 
+    /// Nobody sees the next client before it takes over, so nobody can answer it when Vapor's
+    /// picture of its second question is wrong. It says that a dialog is open, and Vapor has it
+    /// draw its screen again.
+    fn real_pty_a_question_that_vapor_lost_in_the_next_client_is_answered() {
+        copies_a_conversation(
+            "lost-copy",
+            &CopyScreens {
+                lost: true,
+                ..CopyScreens::drawn(samples::CLAUDE_LIMIT_HISTORY, 200)
+            },
+        );
+    }
+
     /// Claude Code puts the first hundred letters of the first message and " (Branch)"
     /// in the rule above the prompt. The copy must still accept the next request.
     fn real_pty_rotation_goes_on_in_a_copy_with_a_long_title() {
@@ -7339,6 +7381,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         resumed: String,
         login: &'static str,
         cols: u16,
+        /// Vapor's picture of the second question is wrong until the client draws it again.
+        lost: bool,
     }
 
     impl<'a> CopyScreens<'a> {
@@ -7351,6 +7395,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                 resumed: copied.into(),
                 login: "user@example.com",
                 cols,
+                lost: false,
             }
         }
 
@@ -7377,6 +7422,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                 resumed: screen("copied"),
                 login: "robin2@example.test",
                 cols: 156,
+                lost: false,
             }
         }
     }
@@ -7408,30 +7454,52 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", &screens.limit);
-        let copied = frame_file(&dir, "copied", screens.copied);
+        // The client takes its report back once its questions are answered.
+        let answered = if screens.lost {
+            "\x1b]7501;state=clear\x07"
+        } else {
+            ""
+        };
+        let copied = frame_file(&dir, "copied", &format!("{answered}{}", screens.copied));
         let resumed = frame_file(&dir, "resumed", &screens.resumed);
         let login = screens.login;
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
-        let frames: Vec<String> = screens
+        let mut frames: Vec<String> = screens
             .questions
             .iter()
             .enumerate()
             .map(|(i, frame)| frame_file(&dir, &format!("copy-{i}"), frame))
             .collect();
+        if screens.lost {
+            let picture = account_copy_frame(true, 1).replace("Continue\r\n", "\r\n");
+            frames.push(frame_file(
+                &dir,
+                "copy-lost",
+                &format!(
+                    "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07{picture}"
+                ),
+            ));
+        }
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
         // One reader handles the five menu frames. Spawning a pipeline for
         // each key could use up the admission window before the last choice.
+        // A sixth frame is what Vapor makes of the fourth until it is drawn again.
         let menu = r#"perl -0777 -e '
             use strict;
             $| = 1;
             my @frames = <>;
-            my @seen;
+            my $lost = @frames > 5 ? pop @frames : "";
+            my ($now, @seen);
+            $SIG{WINCH} = sub { print $now };
             for my $n (3, 3, 1, 3, 1) {
-                print shift @frames;
+                $now = shift @frames;
+                print $lost && @frames == 1 ? $lost : $now;
                 my $key = "";
                 while (length($key) < $n) {
-                    sysread(STDIN, $key, $n - length($key), length($key)) or exit 4;
+                    my $got = sysread(STDIN, $key, $n - length($key), length($key));
+                    next if !defined $got && $!{EINTR};
+                    exit 4 unless $got;
                 }
                 push @seen, unpack("H*", $key);
             }
@@ -7451,7 +7519,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}/{agent}\" ] || {{ printf 'B_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -icanon -echo\n\
-                 {menu} '{f0}' '{f1}' '{f2}' '{f3}' '{f4}' || exit $?\n\
+                 {menu} '{frames}' || exit $?\n\
                  IFS= read -r keys < copy-keys || exit 4\n\
                  printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
@@ -7465,11 +7533,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  cat '{limit}'\n\
                  sleep 30\n",
                 found = found.display(),
-                f0 = frames[0],
-                f1 = frames[1],
-                f2 = frames[2],
-                f3 = frames[3],
-                f4 = frames[4],
+                frames = frames.join("' '"),
             ),
         );
         let script_c = dir.join("mock_claude_c.sh");
@@ -7600,6 +7664,19 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             vapor_proto::NativeSessionCopyOutcome::Continued
         );
         assert!(copies[0].copied_at_secs > 0);
+        let helped = screens
+            .lost
+            .then_some((vapor_proto::ScreenDoubt::Dialog, true));
+        assert_eq!(redraws(&events.lock().unwrap()), Vec::from_iter(helped));
+    }
+
+    /// Why clients had to draw their screens again, and whether Vapor could read them then.
+    fn redraws(events: &[PoolEvent]) -> Vec<(vapor_proto::ScreenDoubt, bool)> {
+        let redrawn = events.iter().filter_map(|event| match event {
+            PoolEvent::ScreenRedrawn(redraw) => Some((redraw.why, redraw.helped)),
+            _ => None,
+        });
+        redrawn.collect()
     }
 
     /// Runs a Claude session over harnesses `claude:a`, `claude:b` and so on, each launch
@@ -8476,14 +8553,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let screen = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{screen}");
         assert!(screen.contains("COPIED"), "{screen}");
-        let events = events.lock().unwrap();
-        let redrawn: Vec<_> = (events.iter())
-            .filter_map(|event| match event {
-                PoolEvent::ScreenRedrawn(redraw) => Some((redraw.why, redraw.helped)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(redrawn, [(vapor_proto::ScreenDoubt::Dialog, true)]);
+        assert_eq!(
+            redraws(&events.lock().unwrap()),
+            [(vapor_proto::ScreenDoubt::Dialog, true)]
+        );
     }
 
     /// The limit menu as Claude Code 2.1.341 draws it at a weekly limit with no known reset
@@ -14792,6 +14865,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
+        real_pty_claude_goes_on_when_the_menu_that_vapor_answered_was_its_last_report,
+        real_pty_a_replacement_that_reports_only_its_folder_question_takes_over,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
         real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
@@ -14916,6 +14991,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_rotation_copies_a_titled_conversation_in_the_fullscreen_renderer,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered,
+        real_pty_a_question_that_vapor_lost_in_the_next_client_is_answered,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,
         real_pty_walks_again_when_the_harness_it_moved_to_reaches_a_limit,
