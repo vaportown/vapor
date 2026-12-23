@@ -16621,18 +16621,20 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let meta = serde_json::json!({"type":"session_meta","payload":{
             "id":"client", "cwd":&*dir, "source":"cli", "thread_source":"user"
         }});
-        // The limit cuts off a turn that the conversation records.
-        let started = serde_json::json!({"type":"event_msg","payload":{
-            "type":"task_started", "turn_id":"one"
-        }});
-        let asked = serde_json::json!({"type":"event_msg","payload":{
-            "type":"user_message", "turn_id":"one", "message":"Build it."
-        }});
-        fs::write(&rollout, format!("{meta}\n{started}\n{asked}\n")).unwrap();
+        fs::write(&rollout, format!("{meta}\n")).unwrap();
         let (frame, hold) = match provider {
             ProviderKind::Codex => (
                 vapor_vt::samples::CODEX_USAGE_LIMIT,
-                format!("exec 3>>'{}'", rollout.display()),
+                // It records the turn that the limit cuts off, as Codex does.
+                format!(
+                    "exec 3>>'{}'\n\
+                     now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+                     for payload in '\"task_started\"' '\"user_message\",\"message\":\"Build it.\"' \
+                     '\"task_complete\",\"last_agent_message\":null,\"error\":{{\"codex_error_info\":\"usage_limit_exceeded\"}}'; do\n\
+                     printf '{{\"timestamp\":\"%s\",\"type\":\"event_msg\",\"payload\":{{\"turn_id\":\"one\",\"type\":%s}}}}\\n' \"$now\" \"$payload\" >&3\n\
+                     done",
+                    rollout.display()
+                ),
             ),
             _ => (vapor_vt::samples::CLAUDE_LIMIT_MENU, String::new()),
         };
