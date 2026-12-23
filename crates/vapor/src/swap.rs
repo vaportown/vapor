@@ -59,7 +59,7 @@ use vapor_proto::{
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
-    AntigravityLimitSnapshot, CompletedTurn, codex_completed_turn, read_completed_turn,
+    AntigravityLimitSnapshot, CompletedTurn, codex_completed_turn, poll_completed_turn,
     read_limit_tail, read_turn_tail,
 };
 use vapor_providers::conversation::is_root_codex_rollout_for_cwd;
@@ -4734,7 +4734,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .filter(|_| {
                         active.provider != ProviderKind::Antigravity || pending_handoff.is_some()
                     })
-                    .and_then(|path| read_limit_tail(active.provider, path).ok());
+                    .map(|path| read_limit_tail(active.provider, path));
+                // The client is writing, or a long file is read for the first time. A client
+                // that ended in the middle of a row never finishes it, so this has an end. A
+                // limit found in the file itself has none: finding it again needs a whole file.
+                if active.provider == ProviderKind::Claude
+                    && (misses < 7 || transcript_failure_id.is_some())
+                    && matches!(&window, Some(Err(error)) if needs_another_look(error)
+                        || error.kind() == std::io::ErrorKind::UnexpectedEof)
+                {
+                    writer_recheck = Some(WriterRecheck::incomplete(
+                        misses,
+                        self.config.pace.output_quiet,
+                        selection.generation,
+                        view.classification,
+                    ));
+                    continue;
+                }
+                let window = window.and_then(Result::ok);
                 if window.as_ref().is_some_and(|w| w.rejects_refusal()) {
                     suppressed_limit_epoch = Some(screen_epoch);
                     continue;
@@ -9109,6 +9126,12 @@ struct FailureReader {
     validation: RolloutValidation,
     /// The checked revision and the failure, if any, at its end.
     last: Option<(stage::TranscriptRevision, Option<TurnFailure>)>,
+    /// The last look came while a long file was read or the client was writing.
+    reading: bool,
+}
+
+fn needs_another_look(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
 }
 
 impl FailureReader {
@@ -9136,6 +9159,7 @@ impl FailureReader {
             last_verified_codex: None,
             validation: RolloutValidation::default(),
             last: None,
+            reading: false,
         }
     }
 
@@ -9310,7 +9334,7 @@ impl FailureReader {
         {
             return FailureRead::Ready(None);
         }
-        if self.probe.is_some() {
+        if self.probe.is_some() || self.reading {
             FailureRead::Pending
         } else {
             FailureRead::Ready(failure)
@@ -9499,7 +9523,7 @@ impl FailureReader {
         if self.read(last_output).is_some() {
             return CompletedTurnRead::NotCompleted;
         }
-        if self.probe.is_some() {
+        if self.probe.is_some() || self.reading {
             return CompletedTurnRead::Pending;
         }
         let Some(path) = self.conversation_for_completed_turn(last_output) else {
@@ -9518,9 +9542,10 @@ impl FailureReader {
         if self.provider == ProviderKind::Codex {
             return self.validation.completed(&path, &self.wake_tx);
         }
-        match read_completed_turn(self.provider, &path) {
-            Some(turn) => CompletedTurnRead::Found(turn),
-            None => CompletedTurnRead::NotCompleted,
+        match poll_completed_turn(self.provider, &path) {
+            Ok(Some(turn)) => CompletedTurnRead::Found(turn),
+            Err(error) if needs_another_look(&error) => CompletedTurnRead::Pending,
+            _ => CompletedTurnRead::NotCompleted,
         }
     }
 
