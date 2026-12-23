@@ -508,4 +508,42 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let home = HomeEvent::All(Box::new(sample::first_run()));
     screen.daemon(FromDaemon::Event(home), 0);
     assert_eq!(shown(&mut screen), [Which::Prompt, Which::Setup]);
+
+    // However wide the window is, a button at the end of a row stands near its words.
+    for cols in [80, 99, 156, 360] {
+        screen.resize(cols, 40);
+        assert_eq!(shown(&mut screen), [Which::Prompt, Which::Setup]);
+        let spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
+        let end = spots.map(|spot| spot.x + spot.width).max();
+        assert_eq!(end, Some(64), "at {cols}");
+    }
+}
+
+#[test]
+fn the_models_to_choose_from_start_at_the_first_one() {
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(60, 14);
+    let home = HomeEvent::All(Box::new(sample::busy()));
+    screen.daemon(FromDaemon::Event(home), 0);
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 1_000);
+    // The wheel leaves the list somewhere.
+    screen.input(Input::Wheel { by: 4, col: 4 }, 2_000);
+    let text = |screen: &mut Screen| {
+        let grid = Canvas::new(screen.frame(), 14, &Theme::default()).grid;
+        grid.text()
+    };
+    let before = text(&mut screen);
+    assert_eq!(screen.scroll.offset, 4);
+    let choice = before.lines().position(|row| row.contains("Opus  high"));
+    let row = choice.unwrap() as u16;
+    screen.input(Input::Tap { col: 4, row }, 3_000);
+    let after = text(&mut screen);
+    let mut rows = after.lines().filter(|row| !row.trim().is_empty());
+    assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
+    assert!(rows.next().unwrap().contains("Fable"), "{after}");
 }
