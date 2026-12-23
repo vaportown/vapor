@@ -35,10 +35,6 @@ impl Wrappers {
         known.retain(|_, (pid, birth)| runs(*pid, birth));
         known
     }
-
-    fn pids(&self) -> Vec<u32> {
-        self.running().values().map(|(pid, _)| *pid).collect()
-    }
 }
 
 /// Whether the process `pid` that began at `birth` runs. When either beginning can't be read,
@@ -165,12 +161,17 @@ pub(crate) fn registering_host(
     }
 }
 
+/// Whether the wrapper of any session sent a request.
+pub(crate) fn from_a_wrapper(state: &DaemonState, peer: Option<Peer>) -> bool {
+    peer.is_none_or(|peer| state.wrappers().running().values().any(|w| peer.is(w.0)))
+}
+
 /// Refuses a request whose sending process belongs to a running session. This attributes a
 /// request to a session; it does not prove the person sent it.
 pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
-    let wrappers = state.wrappers().pids();
+    let wrappers: Vec<u32> = state.wrappers().running().values().map(|w| w.0).collect();
     if wrappers.is_empty() {
         return Ok(());
     }
@@ -200,11 +201,6 @@ pub(crate) fn wrapper(state: &DaemonState, session: &str) -> Option<u32> {
         .flatten()
         .map_or_else(|| session.to_owned(), |id| id.0);
     Some(state.wrappers().running().get(&wrapper)?.0)
-}
-
-/// Whether the wrapper of any session sent a request.
-pub(crate) fn from_a_wrapper(state: &DaemonState, peer: Option<Peer>) -> bool {
-    peer.is_none_or(|peer| state.wrappers().pids().into_iter().any(|pid| peer.is(pid)))
 }
 
 /// Whether a session's own wrapper sent a request.

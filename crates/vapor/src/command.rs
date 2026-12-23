@@ -2265,7 +2265,7 @@ async fn run_provider(
             task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
         config.native_auto_review =
             task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
-        if let Some(started) = vapor_proto::dispatch::Started::of(&task) {
+        if let Some(started) = picked_for(&task) {
             let home = vapor_os::paths::local_client_home()
                 .ok_or("Cannot find the home folder that lists each harness's models.")?;
             config.started = Some((home, started));
@@ -2763,6 +2763,15 @@ async fn run_provider(
 
 /// The conversation a session record launched to resume another names, when it is one.
 /// Its `prompt`, when it has one, goes to the client after the resume.
+/// The picked model, while the session still runs the client it was picked for. After
+/// a move to another client no login there offers it, and none could be leased.
+fn picked_for(task: &vapor_proto::TaskRecord) -> Option<vapor_proto::dispatch::Started> {
+    use vapor_proto::home::Client;
+    let runs = vapor_providers::model_cache::client(task.provider);
+    vapor_proto::dispatch::Started::of(task)
+        .filter(|started| [runs, Client::OpenCode].contains(&started.family.client()))
+}
+
 /// A record meant to resume that names none usable is refused rather than started on its
 /// placeholder prompt.
 fn resume_from(
@@ -3095,6 +3104,21 @@ mod tests {
         ] {
             assert_eq!(names_a_session(&line), None, "{line:?}");
         }
+    }
+
+    #[test]
+    fn a_session_that_moved_to_another_client_is_not_held_to_its_picked_model() {
+        let task = |provider: &str| -> vapor_proto::TaskRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": provider,
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "exited", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": { "vapor.choice": { "family": "opus" } },
+            }))
+            .unwrap()
+        };
+        assert!(picked_for(&task("claude")).is_some());
+        assert!(picked_for(&task("codex")).is_none());
     }
 
     #[test]
