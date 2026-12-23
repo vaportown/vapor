@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
+use vapor_proto::home::Sight;
 use vapor_proto::{AdoptSessionRequest, LimitProgress, PoolEvent, dispatch::Attachment};
 use vapor_providers::mission_receipts;
 use vapor_providers::session_options::WithOptions;
@@ -34,8 +35,8 @@ pub(super) enum ToDaemon {
     Restart,
     /// What became of the inbox message with this id.
     InboxSettled(String, &'static str),
-    /// How many agents, commands, and tasks run beside the turn.
-    Beside(u32),
+    /// What the client's terminal shows of its work.
+    Sight(Sight),
 }
 
 impl ToDaemon {
@@ -208,18 +209,22 @@ impl Report {
     }
 }
 
-/// How much runs beside the turn. The daemon keeps this number and nothing else, so only the
-/// newest one matters, and a daemon that started anew has none.
+/// The daemon keeps the last sight and nothing else, so only the newest one matters, and a daemon
+/// that started anew has none.
 #[derive(Default)]
-struct Beside {
-    count: u32,
+struct Seen {
+    sight: Sight,
     retry: Option<Instant>,
 }
 
-impl Beside {
+impl Seen {
     async fn send(&mut self, client: &VaporClient, session: &str) {
-        let sent = client.tell_beside(session, self.count).await;
+        let sent = client.tell_sight(session, &self.sight).await;
         self.retry = sent.is_err().then(|| Instant::now() + REPORT_AGAIN);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sight == Sight::default()
     }
 }
 
@@ -280,7 +285,7 @@ pub(super) async fn tell(
     let mut activity: Option<Report> = None;
     let mut title: Option<Report> = None;
     let mut approvals = Approvals::default();
-    let mut beside = Beside::default();
+    let mut seen = Seen::default();
     let mut start = daemon_start(&client);
     let mut check = tokio::time::interval_at(Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -291,7 +296,7 @@ pub(super) async fn tell(
             .filter_map(|report| Some((report.retry?, report)))
             .min_by_key(|(at, _)| *at);
         let registering = binding.as_ref().and_then(|b| b.retry);
-        let reporting = due.as_ref().map(|r| r.0).into_iter().chain(beside.retry);
+        let reporting = due.as_ref().map(|r| r.0).into_iter().chain(seen.retry);
         let next = registering.or_else(|| reporting.min());
         let receive = async {
             loop {
@@ -324,8 +329,8 @@ pub(super) async fn tell(
                         && let Some(waits) = binding.take()
                     {
                         binding = register(&client, waits.registration, waits.pause).await;
-                    } else if beside.retry == next {
-                        beside.send(&client, &session).await;
+                    } else if seen.retry == next {
+                        seen.send(&client, &session).await;
                     } else if let Some((_, report)) = due {
                         report.send(&client).await;
                     }
@@ -350,7 +355,7 @@ pub(super) async fn tell(
                     report.id = None;
                     report.retry = Some(now);
                 }
-                beside.retry = (beside.count > 0).then_some(now);
+                seen.retry = (!seen.is_empty()).then_some(now);
             }
             Some(ToDaemon::End(mut end)) => {
                 if end.progress.is_none()
@@ -362,7 +367,7 @@ pub(super) async fn tell(
                 title = None;
                 binding = None;
                 approvals = Approvals::default();
-                let counted = std::mem::take(&mut beside).count > 0;
+                let seen = std::mem::take(&mut seen);
                 if matches!(
                     client
                         .report_progress(&end.event, &mut None, end.progress.as_ref())
@@ -371,9 +376,9 @@ pub(super) async fn tell(
                 ) {
                     end.home = None;
                 }
-                if counted {
+                if !seen.is_empty() {
                     // Nobody would take it back later.
-                    let _ = client.tell_beside(&session, 0).await;
+                    let _ = client.tell_sight(&session, &Sight::default()).await;
                 }
             }
             Some(ToDaemon::Event(event, settled, progress)) => {
@@ -411,13 +416,13 @@ pub(super) async fn tell(
                     let _ = settled.send(());
                 }
             }
-            Some(ToDaemon::Beside(count)) => {
-                beside.count = count;
+            Some(ToDaemon::Sight(sight)) => {
+                seen.sight = sight;
                 if registering.is_some() {
                     // The daemon can only place it once it knows this wrapper.
-                    beside.retry = Some(Instant::now());
+                    seen.retry = Some(Instant::now());
                 } else {
-                    beside.send(&client, &session).await;
+                    seen.send(&client, &session).await;
                 }
             }
             // Best effort: a message the daemon never hears about is offered again,
@@ -785,43 +790,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_newest_number_beside_the_turn_reaches_the_daemon_and_the_one_after_it() {
+    async fn the_newest_sight_reaches_the_daemon_and_the_one_after_it() {
         let home = tempfile::tempdir().unwrap();
         let (listener, says, telling, client) = wrapper();
-        let beside = async |status| {
-            let body = answer(&listener, "PUT /v1/sessions/s/beside ", status).await;
-            body["count"].as_u64().unwrap()
+        let sight = async |status| {
+            let body = answer(&listener, "PUT /v1/sessions/s/sight ", status).await;
+            serde_json::from_value::<Sight>(body).unwrap()
         };
-        for (count, status) in [(3, 204), (12, 503), (9, 503)] {
-            assert!(says.send(ToDaemon::Beside(count)).is_ok());
-            assert_eq!(beside(status).await, u64::from(count));
+        let sees = |beside, runs: Option<&str>| Sight {
+            beside,
+            runs: runs.map(str::to_owned),
+        };
+        let last = sees(9, None);
+        for (seen, status) in [
+            (sees(3, Some("cargo test")), 204),
+            (sees(12, Some("git push")), 503),
+            (last.clone(), 503),
+        ] {
+            assert!(says.send(ToDaemon::Sight(seen.clone())).is_ok());
+            assert_eq!(sight(status).await, seen);
         }
-        // The sender takes this after it has heard that the last number didn't arrive.
+        // The sender takes this after it has heard that the last one didn't arrive.
         let idle = activity(SessionActivity::Idle);
         tokio::join!(offer(&says, idle.clone()), async {
             answer(&listener, "GET /v2/meta ", 404).await;
             assert_eq!(reported(&listener, 204).await, idle);
         });
         advance_retry().await;
-        assert_eq!(beside(204).await, 9);
+        assert_eq!(sight(204).await, last);
         client.daemon_restarted().notify_one();
-        assert_eq!(beside(204).await, 9);
+        assert_eq!(sight(204).await, last);
         assert_eq!(reported(&listener, 204).await, idle);
 
-        // They end with the wrapper, and nobody else takes the number back.
+        // It ends with the wrapper, and nobody else takes the sight back.
         assert!(says.send(ended(home.path())).is_ok());
         drop(says);
         let end = reported(&listener, 204).await;
         assert!(matches!(end, PoolEvent::SessionEnded { .. }));
-        assert_eq!(beside(204).await, 0);
+        assert_eq!(sight(204).await, Sight::default());
         telling.await.unwrap();
     }
 
     #[tokio::test]
-    async fn an_older_daemon_hears_a_number_once() {
+    async fn an_older_daemon_hears_a_sight_once() {
         let (listener, says, telling, _) = wrapper();
-        assert!(says.send(ToDaemon::Beside(3)).is_ok());
-        answer(&listener, "PUT /v1/sessions/s/beside ", 404).await;
+        let sight = Sight {
+            beside: 3,
+            runs: None,
+        };
+        assert!(says.send(ToDaemon::Sight(sight)).is_ok());
+        answer(&listener, "PUT /v1/sessions/s/sight ", 404).await;
         let idle = activity(SessionActivity::Idle);
         advance_retry().await;
         tokio::join!(offer(&says, idle.clone()), async {

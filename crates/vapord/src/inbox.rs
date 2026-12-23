@@ -647,13 +647,13 @@ pub(crate) struct InboxClaimQuery {
     supports_leave: bool,
 }
 
-/// The inbox routes, and where a wrapper says what runs beside its session's turn. Only the
+/// The inbox routes, and where a wrapper says what its session's terminal shows. Only the
 /// session itself and the person get past them.
 pub(crate) fn routes(state: DaemonState, guard: Arc<Guard>) -> Router<DaemonState> {
     Router::new()
         .route("/v1/sessions/{id}/inbox", get(claim).delete(reset))
         .route("/v1/sessions/{id}/inbox/{message}", post(settle))
-        .route("/v1/sessions/{id}/beside", put(crate::home::beside))
+        .route("/v1/sessions/{id}/sight", put(crate::home::sight))
         .layer(middleware::from_fn_with_state((state, guard), owner))
 }
 

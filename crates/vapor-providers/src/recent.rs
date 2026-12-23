@@ -16,7 +16,7 @@ mod workflows;
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
 use doing::Calls;
-pub use doing::Doing;
+pub use doing::{Doing, command};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::VecDeque;

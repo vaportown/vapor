@@ -518,11 +518,17 @@ pub enum Changing {
     Reopening,
 }
 
-/// Body of `PUT /v1/sessions/{id}/beside`, in which a wrapper says how many agents, commands, and
-/// tasks run beside its session's turn. It is what [`Live::Beside`] shows, and is never stored.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Beside {
-    pub count: u32,
+/// Body of `PUT /v1/sessions/{id}/sight`: what a client says on its own terminal about its work
+/// and writes into no record. The wrapper sees it there. It is for the session's live line, and
+/// is never stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sight {
+    /// How many agents, commands, and tasks run beside the turn.
+    pub beside: u32,
+    /// The program that runs right now, such as `cargo test`, without what it was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

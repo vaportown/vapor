@@ -7,8 +7,8 @@
 //! go to the screen that asks and nowhere else, so never log or store one.
 
 mod change;
-mod counts;
 mod pull;
+mod sights;
 
 use super::recent::View;
 use std::collections::HashMap;
@@ -18,9 +18,9 @@ use vapor_proto::home::{Live, Now, Secs, Session, SessionState};
 use vapor_providers::recent::Doing;
 
 pub(super) use change::{Change, Changes};
-pub(super) use counts::Counts;
-pub(crate) use counts::beside;
 pub(super) use pull::{Pull, Pulls};
+pub(super) use sights::Sights;
+pub(crate) use sights::sight;
 
 /// What passes sooner than this never shows.
 const STANDS: Duration = Duration::from_secs(1);

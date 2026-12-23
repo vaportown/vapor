@@ -28,6 +28,18 @@ pub struct Doing {
     pub ended: Option<Secs>,
 }
 
+impl Doing {
+    /// Words from somewhere else, as far as anybody may see them.
+    #[must_use]
+    pub fn new(what: &str, since: Secs) -> Self {
+        Self {
+            what: short(what),
+            since,
+            ended: None,
+        }
+    }
+}
+
 /// The calls that say what a client does.
 #[derive(Default)]
 pub(super) struct Calls {
@@ -75,6 +87,15 @@ impl Calls {
         }
     }
 
+    /// Some clients write a call only when it is over, with the seconds that it took.
+    pub(super) fn did(&mut self, what: String, took: Secs, now: Secs) {
+        self.over = Some(Doing {
+            what,
+            since: now.saturating_sub(took),
+            ended: Some(now),
+        });
+    }
+
     /// The agent writes this message. It has the results of all calls in the one before, so a
     /// call without one ended with its client.
     pub(super) fn message(&mut self, id: &str) {
@@ -95,7 +116,8 @@ pub(super) fn agent() -> String {
 }
 
 /// The programs of a command, without what they were given.
-pub(super) fn command(script: &str) -> String {
+#[must_use]
+pub fn command(script: &str) -> String {
     let label = script::label(script);
     label.map_or_else(|| "Running a command".into(), |label| short(&label))
 }

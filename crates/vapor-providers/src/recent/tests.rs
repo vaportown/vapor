@@ -929,6 +929,75 @@ fn a_call_has_the_times_of_its_rows() {
     assert_eq!(bench.record.doing(), Some(doing));
 }
 
+/// Codex writes an item when it is over, so this is what it did last.
+#[test]
+fn what_codex_did_last_has_a_name_too() {
+    let mut bench = Bench::new(ProviderKind::Codex);
+    let mut did = |item: Value| {
+        bench.add(&lines(&[
+            json!({"type": "event_msg", "timestamp": "2026-12-22T10:00:07.400Z",
+                   "payload": {"type": "item_completed", "item": item}}),
+        ]));
+        bench.read();
+        let doing = bench.record.doing();
+        doing.map_or_else(String::new, |doing| {
+            let ended = doing.ended.expect("it is over");
+            format!("{} {}", doing.what, ended - doing.since)
+        })
+    };
+    let ran = |script: &str, parsed: Value| {
+        json!({"type": "CommandExecution", "command": ["/bin/zsh", "-lc", script],
+               "parsed_cmd": parsed, "status": "completed", "exit_code": 0,
+               "duration": {"secs": 6, "nanos": 5}})
+    };
+    let step = |kind: &str| json!({"type": kind, "cmd": "hidden", "path": "src/parse.rs"});
+    assert_eq!(did(json!({"type": "AgentMessage", "content": []})), "");
+    // Nobody allowed this one.
+    let refused = with(ran("make hidden", json!([])), "status", json!("declined"));
+    assert_eq!(did(refused), "");
+
+    let other = json!([step("unknown")]);
+    let tests = "cd /work && cargo test -p hidden | tail -n 3";
+    assert_eq!(did(ran(tests, other.clone())), "cargo test 6");
+    let failed = with(ran("git push hidden", other), "status", json!("failed"));
+    assert_eq!(did(with(failed, "exit_code", json!(1))), "git push 6");
+    assert_eq!(
+        did(ran("cat a b", json!([step("read"), step("read")]))),
+        "Reading parse.rs 6"
+    );
+    let looks = json!([step("search"), step("read"), step("list_files")]);
+    assert_eq!(did(ran("rg hidden", looks)), "Searching files 6");
+    // Somebody looks at a file and then runs something.
+    let both = json!([step("read"), step("unknown")]);
+    assert_eq!(did(ran("cat a; make all", both)), "make all 6");
+
+    let patch = |status: &str, changes: Value| json!({"type": "FileChange", "status": status, "changes": changes});
+    let (new, old) = (json!({"type": "add"}), json!({"type": "update"}));
+    assert_eq!(
+        did(patch("completed", json!({"/work/usage.rs": old}))),
+        "Editing usage.rs 0"
+    );
+    assert_eq!(
+        did(patch("completed", json!({"/work/new.rs": new}))),
+        "Writing new.rs 0"
+    );
+    let two = json!({"/work/a.rs": new, "/work/b.rs": old});
+    assert_eq!(did(patch("completed", two)), "Editing 2 files 0");
+    let refused = patch("declined", json!({"/work/hidden.rs": old}));
+    assert_eq!(did(refused), "Editing 2 files 0");
+
+    let web = |kind: &str| {
+        json!({"type": "Extension", "kind": "web.search",
+               "action": {"type": kind, "query": "hidden", "url": "https://hidden.example"}})
+    };
+    assert_eq!(did(web("search")), "Searching the web 0");
+    assert_eq!(did(web("openPage")), "Reading a web page 0");
+    let tool = json!({"type": "McpToolCall", "server": "tracker", "tool": "hidden"});
+    assert_eq!(did(tool), "Using tracker 0");
+    let picture = json!({"type": "ImageView", "path": "file:///work/a%20plan.png"});
+    assert_eq!(did(picture), "Reading a plan.png 0");
+}
+
 #[test]
 fn agents_that_run_together_are_counted() {
     let mut bench = Bench::new(ProviderKind::Claude);
