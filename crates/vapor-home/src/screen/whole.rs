@@ -5,7 +5,7 @@
 //! sizes, and keys that nobody planned for.
 
 use super::*;
-use crate::first_run::{FirstRun, Found, Here};
+use crate::first_run::{FirstRun, Found, Here, Startup};
 use crate::layout::What;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
@@ -115,9 +115,11 @@ fn here() -> impl Strategy<Value = Here> {
         ])
     };
     let clients = (found(), found(), found());
-    (rex, any::<bool>(), any::<bool>(), clients).prop_map(|(rex, service, login, found)| Here {
+    let startup =
+        proptest::sample::select(vec![Startup::Automatic, Startup::Install, Startup::Manual]);
+    (rex, startup, any::<bool>(), clients).prop_map(|(rex, startup, login, found)| Here {
         rex,
-        service,
+        startup,
         login,
         clients: vec![
             (Client::Claude, found.0),
@@ -453,7 +455,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     ];
     let here = Here {
         rex: Rex::Connected,
-        service: true,
+        startup: Startup::Automatic,
         login: false,
         clients: vec![(Client::Claude, Found::SignedOut)],
     };
@@ -492,7 +494,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {
         rex: Rex::Connected,
-        service: false,
+        startup: Startup::Install,
         login: false,
         clients: vec![(Client::Claude, Found::SignedIn)],
     };
