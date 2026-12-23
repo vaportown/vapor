@@ -430,6 +430,8 @@ pub struct LocalPoolStore {
 #[derive(Debug)]
 struct LocalPoolState {
     ledger: PoolLedger,
+    // Local tokens start at one and have no gaps, even after leases expire.
+    last_issued: LeaseToken,
     policy: RoutingPolicy,
     handoffs: Vec<HandoffReceipt>,
 }
@@ -441,6 +443,7 @@ impl LocalPoolStore {
             path: None,
             state: Mutex::new(LocalPoolState {
                 ledger: PoolLedger::new(),
+                last_issued: LeaseToken(0),
                 policy: RoutingPolicy::default(),
                 handoffs: Vec::new(),
             }),
@@ -489,6 +492,7 @@ impl LocalPoolStore {
             path: Some(path),
             state: Mutex::new(LocalPoolState {
                 ledger,
+                last_issued: LeaseToken(0),
                 policy,
                 handoffs,
             }),
@@ -734,9 +738,13 @@ impl PoolTransport for LocalPoolStore {
             slot: &slot,
             ..Default::default()
         };
-        Ok(guard
+        let lease = guard
             .ledger
-            .acquire_with_selection(&req, now, &policy, selection))
+            .acquire_with_selection(&req, now, &policy, selection);
+        if let Some(lease) = &lease {
+            guard.last_issued = lease.token;
+        }
+        Ok(lease)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
@@ -744,6 +752,10 @@ impl PoolTransport for LocalPoolStore {
             .state
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
+        // A refusal would make the heartbeat take a second lease during a daemon restart.
+        if token.0 == 0 || token > guard.last_issued {
+            return Err("The local pool did not issue this lease.".into());
+        }
         let now = now_secs();
         let _ = guard.ledger.expire_stale(now);
         Ok(guard.ledger.renew(token, now, ttl_secs))
@@ -4728,6 +4740,12 @@ exit 1
     }
 
     #[test]
+    fn local_fallback_cannot_declare_a_daemon_lease_lost() {
+        let store = LocalPoolStore::in_memory();
+        assert!(store.renew_or_leave(LeaseToken(1), 60).is_err());
+    }
+
+    #[test]
     fn local_pool_store_persists_and_implements_pool_transport() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("private/pool.json");
@@ -4761,6 +4779,12 @@ exit 1
             // Sessions use up one login before the next.
             assert_eq!(second.account_id.0, "claude:a");
             store.release_lease(second.token).unwrap();
+            assert_eq!(store.renew_or_leave(second.token, 60), Ok(Renewal::Lost));
+            assert!(
+                store
+                    .renew_or_leave(LeaseToken(second.token.0 + 1), 60)
+                    .is_err()
+            );
             let conflict = store.remove_account(&lease.account_id, false).unwrap_err();
             assert!(conflict.contains("vapor sessions"));
             assert!(!conflict.contains("--force"));
