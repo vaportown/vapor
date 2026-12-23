@@ -250,7 +250,7 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
             "You" => Tone::Text,
             _ => Tone::Dim,
         };
-        for row in tiles::start(&entry.text, width, ENTRY) {
+        for row in tiles::start(&tiles::plain(&entry.text), width, ENTRY) {
             let head = std::mem::replace(&mut head, " ".repeat(LOG));
             let left = vec![Piece::new(Tone::Dim, head), Piece::new(tone, row)];
             lines.push(Line::new("", left));
@@ -267,15 +267,14 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
 }
 
 /// The manager's line, or the start of the brief until there is one.
-fn status(mission: &Mission) -> &str {
-    let mut lines = mission.status.lines().chain(mission.brief.lines());
-    lines
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_default()
-        .trim()
+fn status(mission: &Mission) -> String {
+    let lines = mission.status.lines().chain(mission.brief.lines());
+    let mut lines = lines.map(one_line);
+    lines.find(|line| !line.is_empty()).unwrap_or_default()
 }
 
 fn one_line(text: &str) -> String {
+    let text = tiles::plain(text);
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -405,9 +404,9 @@ impl Missions {
         let width = usize::from(cx.width).saturating_sub(taken).min(LONGEST);
         let status = status(mission);
         let (rows, tone) = if more {
-            (wrap(status, width, 0), Tone::Text)
+            (wrap(&status, width, 0), Tone::Text)
         } else {
-            (vec![cut(status, width)], Tone::Dim)
+            (vec![cut(&status, width)], Tone::Dim)
         };
         for row in rows {
             let line = Line::new(id, vec![Piece::new(tone, row)]);
@@ -439,7 +438,7 @@ impl Missions {
         }
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
-        let known = newest.is_some_and(|text| text == one_line(status));
+        let known = newest.is_some_and(|text| text == status);
         for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
             let (ago, by) = (age(cx.now, entry.at), cut(&entry.by, 9));
             let text = one_line(&entry.text);
@@ -618,12 +617,13 @@ impl Part for Missions {
         lines[0].tap = Some(Tap(format!("open {key}")));
         lines.extend(tiles::in_rows(facts.into_iter().flatten(), width));
         lines.push(Line::blank());
-        let brief = tiles::start(&mission.brief, width, usize::from(cx.rows / 3));
+        let brief = tiles::plain(&mission.brief);
+        let brief = tiles::start(&brief, width, usize::from(cx.rows / 3));
         lines.extend(under(Tone::Dim, brief));
         lines.push(Line::blank());
-        let status = mission.status.trim();
-        if !status.is_empty() {
-            lines.extend(under(Tone::Text, wrap(status, width, 0)));
+        let status = tiles::plain(&mission.status);
+        if !status.trim().is_empty() {
+            lines.extend(under(Tone::Text, wrap(status.trim(), width, 0)));
             lines.push(Line::blank());
         }
         let most = if workers.len() > 1 {

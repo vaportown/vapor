@@ -17,7 +17,8 @@ pub(super) async fn record(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
-    let Ok(Writer::Wrapper { session }) = guard.authenticated_writer(&headers) else {
+    let peer = peer.map(|p| p.0.0);
+    let Ok(Writer::Wrapper { session }) = guard.authenticated_writer(&headers, peer) else {
         return Error::FORBIDDEN;
     };
     let Ok(receipt) = serde_json::from_slice::<LaunchChoiceReceipt>(&body) else {
@@ -30,8 +31,8 @@ pub(super) async fn record(
         return Error::FORBIDDEN;
     }
     crate::blocking::run(move || {
-        observe_current(&state, peer.map(|p| p.0.0), &receipt, || {
-            matches!(guard.authenticated_writer(&headers), Ok(Writer::Wrapper {session: s}) if s == session)
+        observe_current(&state, peer, &receipt, || {
+            matches!(guard.authenticated_writer(&headers, peer), Ok(Writer::Wrapper {session: s}) if s == session)
         })
     })
     .await
@@ -166,17 +167,17 @@ mod tests {
         use vapor_proto::{
             AccountId, AdoptSessionRequest, AttachTaskRequest, ProviderKind, SessionId,
         };
-        let first_pid = std::process::id();
-        if vapor_os::peer::process_birth(first_pid).is_none() {
+        let pid = std::process::id();
+        if vapor_os::peer::process_birth(pid).is_none() {
             return;
         }
         // stdin is a private pipe. The child exits on EOF, including test unwinding.
-        let mut other = Command::new("cat")
+        let mut first = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = other.id();
+        let first_pid = first.id();
         let session = SessionId("fixture-wrapper".into());
         let account = AccountId("fixture-harness".into());
         let state = DaemonState::new(vapor_core::RoutingPolicy::default(), None, None);
@@ -221,6 +222,8 @@ mod tests {
         state.approval_controls().0.lock().unwrap().clear();
         synchronize(&state, Some(Peer::Process(first_pid)), &request, true).unwrap();
         assert_eq!(emit(first_pid, Phase::InputWritten), Ok(Error::NO_CONTENT));
+        drop(first.stdin.take());
+        assert!(first.wait().unwrap().success());
         state
             .attach_task(
                 &task.id,
@@ -244,8 +247,6 @@ mod tests {
             Err(Error::FORBIDDEN)
         );
         assert_eq!(emit(pid, Phase::Presented), Ok(Error::NO_CONTENT));
-        drop(other.stdin.take());
-        assert!(other.wait().unwrap().success());
     }
 
     #[test]

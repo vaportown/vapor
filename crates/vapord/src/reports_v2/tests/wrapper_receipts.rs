@@ -106,7 +106,14 @@ impl Shadow {
             return None;
         }
         let mut appended = None;
-        super::super::accept_once(state, &writer, bytes, &mut None, Some(&mut appended)).ok()?;
+        super::super::accept_once(
+            state,
+            (&writer, None),
+            bytes,
+            &mut None,
+            Some(&mut appended),
+        )
+        .ok()?;
         let seq = appended?;
         let db = state.vapor_store().ok()?;
         let filter = EventFilter {
