@@ -97,6 +97,23 @@ def used_up(home):
     home.check(not home.calls("prompt"), "a client got the prompt although its login is used up")
 
 
+@journey("prompt.default", limit=120)
+def stands_in(home):
+    """The default has no room. The prompt names an equal model on another client and says why, and Enter starts that one."""
+    home.login("claude", five=100, five_resets=1.5)
+    home.login("codex")
+    home.begin()
+    me = home.screen()
+    me.sees("Codex · Astra", "Claude is full until")
+    me.picture("stands-in")
+    me.type("Fix the upload")
+    me.key("enter")
+    me.sees("Started Astra")
+    new = home.client("Fix the upload")
+    got = choice(new["args"])
+    home.check(new["client"] == "codex" and "astra" in str(got[0]), f"Astra started {new['client']} with {got}")
+
+
 @journey("prompt.start", "screen.restart", limit=120)
 def two_enters(home):
     """The second Enter comes before the first one is answered. Then the screen ends with a prompt that wasn't sent."""

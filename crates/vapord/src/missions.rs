@@ -12,6 +12,7 @@ use vapor_proto::missions::mission_of;
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, AccountRecord, SessionId, TaskRecord};
 use vapor_providers::model_cache::{Lists, client};
+use vapor_store::VaporStore;
 
 #[cfg(test)]
 pub(crate) mod bench;
@@ -55,6 +56,23 @@ pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<A
     };
     let closed = crate::blocking::run(closed).await;
     closed.ok().flatten().unwrap_or_default()
+}
+
+/// Whether nobody has counted yet since the daemon started what the mission of this worker used,
+/// and the mission has a limit. It may be at it.
+pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> bool {
+    let task = state.task_id_for_session(session);
+    let Some(task) = task.and_then(|id| state.get_task(&id)) else {
+        return false;
+    };
+    let Some((mission, Role::Worker)) = mission_of(&task) else {
+        return false;
+    };
+    let limited = || {
+        let mission = db.mission_record(mission).ok().flatten();
+        mission.is_some_and(|mission| mission.limit.is_some())
+    };
+    state.used().of(mission).week.is_none() && limited()
 }
 
 impl DaemonState {

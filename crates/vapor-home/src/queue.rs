@@ -1757,6 +1757,16 @@ impl Part for Queue {
         field.is_some_and(|field| self.voice.hush(field))
     }
 
+    fn interrupt(&mut self, key: Key) -> bool {
+        let spoken = self.spoken.as_ref();
+        let field = spoken.and_then(|spoken| self.written.get_mut(spoken));
+        let taken = field.is_some_and(|field| self.voice.key(key, field));
+        if !self.voice.is_open() {
+            self.spoken = None;
+        }
+        taken
+    }
+
     fn misheard(&mut self) -> bool {
         std::mem::take(&mut self.misheard)
     }

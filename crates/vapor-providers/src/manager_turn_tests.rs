@@ -371,6 +371,7 @@ fn the_manager_knows_the_limit_and_what_waits_for_it() {
     bench.seen.week = Some(vapor_core::missions::Week {
         days,
         at_least: true,
+        unsure: false,
         utc_offset: 0,
     });
     shows(

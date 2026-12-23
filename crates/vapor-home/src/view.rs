@@ -646,6 +646,12 @@ pub trait Part {
         false
     }
 
+    /// Ctrl+C, wherever the highlight stands. A spoken answer that would still go out by itself
+    /// comes before the prompt. True when there was one, and then it doesn't go out.
+    fn interrupt(&mut self, _key: Key) -> bool {
+        false
+    }
+
     /// Words came that nobody may send unread, such as the last ones of a voice that failed. The
     /// part says so once, and Enter then waits until they have been on screen for a moment.
     fn misheard(&mut self) -> bool {

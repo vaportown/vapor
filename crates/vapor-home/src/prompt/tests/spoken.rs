@@ -322,6 +322,14 @@ fn an_open_microphone_closes_with_the_pane() {
     let shown = leave(&mut screen, 4_200);
     assert_eq!(voice.now().state, State::Starting);
     assert!(!shown.contains("Voice stopped"), "{shown}");
+    // They may do so from another window, so nothing listens before they press F2 again.
+    voice.say(r#"{"is":"allowed"}"#);
+    voice.say(LISTENS);
+    screen.learned(9_000);
+    assert_eq!(voice.now().state, State::Off);
+    let canvas = Canvas::new(screen.frame(), 40, &Theme::default());
+    let shown = canvas.grid.text();
+    assert!(shown.contains("Press F2 to speak."), "{shown}");
 }
 
 /// In a low pane with a long text, too, and however far somebody has scrolled.

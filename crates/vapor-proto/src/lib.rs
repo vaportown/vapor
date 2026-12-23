@@ -1117,6 +1117,9 @@ pub struct InboxMessage {
     /// Optional original message id this reply answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_id: Option<String>,
+    /// The session had this message before, and nobody heard what became of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offered_before: bool,
 }
 
 impl InboxMessage {

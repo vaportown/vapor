@@ -1379,7 +1379,10 @@ impl VaporStore {
                 )?;
             }
             let meta = crate::shepherd::get_inbox_meta(conn, &claim.id)?.unwrap_or_default();
+            // A claim that ran out leaves its time.
+            let offered = |row: &InboxRow| row.id == claim.id && row.claimed_at.is_some();
             Ok(Some(InboxMessage {
+                offered_before: waiting.iter().any(offered),
                 expires_at_secs: InboxMessage::live_deadline(
                     &claim.id,
                     meta.delivery_mode,
@@ -1920,6 +1923,31 @@ mod tests {
             assert_eq!(rows[0].outcome.as_deref(), Some("expired"));
             assert_eq!(rows[0].claimed_at, None);
         }
+    }
+
+    #[test]
+    fn a_message_that_is_offered_again_says_so() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        let meta = InboxMessageMeta::default();
+        store
+            .inbox_put_with_meta(&put("msg/q", "Status?"), Some(&meta), 100)
+            .unwrap();
+        let offered = |now| {
+            let message = store.inbox_claim_message("wrapper-1", now, |waiting, _| {
+                let claim = waiting.first().map(|first| InboxClaim {
+                    id: first.id.clone(),
+                    text: first.text.clone(),
+                    carries: Vec::new(),
+                });
+                let drop = Vec::new();
+                Ok(InboxPlan { drop, claim })
+            });
+            message.unwrap().map(|message| message.offered_before)
+        };
+        assert_eq!(offered(101), Some(false));
+        // The session can still have it.
+        assert_eq!(offered(102), None);
+        assert_eq!(offered(101 + INBOX_CLAIM_SECS), Some(true));
     }
 
     #[test]

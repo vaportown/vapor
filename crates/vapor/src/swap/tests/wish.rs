@@ -1074,6 +1074,51 @@ impl Walk {
     }
 }
 
+/// Claude Code asks about each folder of `--add-dir` that its login doesn't trust, at every
+/// start. Seen in 2.1.357, also for a folder that the person had allowed in the conversation.
+#[test]
+fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    let app = dir.join("app");
+    for folder in ["app/docs", "known/library", "new"] {
+        fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let claude = login(&app, ProviderKind::Claude, "one");
+    let profile = PathBuf::from(claude.config_dir.as_deref().unwrap());
+    fs::create_dir_all(&profile).unwrap();
+    let known = dir.join("known").to_string_lossy().into_owned();
+    let trusts = serde_json::json!({"projects": {known: {"hasTrustDialogAccepted": true}}});
+    fs::write(profile.join(".claude.json"), trusts.to_string()).unwrap();
+    for (typed, goes_along) in [
+        ("--add-dir ../known/library docs", None),
+        ("--add-dir=docs", None),
+        ("--add-dir ../new", Some("")),
+        ("--add-dir=../new", Some("")),
+        ("--add-dir=../not-there", Some("")),
+        (
+            "--add-dir ../new ../known/library",
+            Some("--add-dir ../known/library"),
+        ),
+    ] {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, app.to_string_lossy());
+        config.extra_args = words(&format!("--ide {typed} --verbose"));
+        let runner = Walk::runner(config, &Arc::default());
+        let start = |first| {
+            let start = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
+            let argv = start.0.argv.join(" ");
+            let (_, after) = argv.split_once("--ide").unwrap();
+            let (folders, _) = after.split_once(" --verbose").unwrap();
+            (folders.trim().to_owned(), start.2)
+        };
+        // The person sees what the first client asks.
+        assert_eq!(start(true), (typed.to_owned(), None));
+        let notice = goes_along.map(|_| super::mode::LEFT_OUT);
+        let folders = goes_along.unwrap_or(typed).to_owned();
+        assert_eq!(start(false), (folders, notice), "{typed}");
+    }
+}
+
 /// What a client writes down for one thing that happens.
 fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
     use serde_json::json;
