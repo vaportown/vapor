@@ -6570,6 +6570,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut looks_again = 0;
+        let mut turn = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         // The next login goes on with the conversation that runs now, however the person
         // opened it.
@@ -6668,6 +6669,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
                         continue;
+                    }
+                    // Other sessions can have reached a limit at the same time. A person who
+                    // typed a moment ago waits for none of them.
+                    if turn.is_none()
+                        && let Some(file) = self.turns.clone()
+                        && router
+                            .since_last_typed()
+                            .is_none_or(|ago| ago >= turn::AT_THE_PANE)
+                    {
+                        turn = active.ask_at_limit(
+                            host_out,
+                            self.config.answer_status_query,
+                            router,
+                            input,
+                            move |reply| {
+                                let turn = turn::Turn::wait(&file, || reply.wanted());
+                                reply.send(turn);
+                            },
+                        )?;
+                        if turn.is_none() {
+                            outcome = withdraw(rotation);
+                            continue;
+                        }
                     }
                     anew |= unopened.len() > 1;
                     if anew {
@@ -7104,6 +7128,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         host_out,
                     )?;
                     active.opening_history = active.opening_history.map(|_| router.enters());
+                    turn = None;
 
                     let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
                     // The client's own report came while it was hidden, so it won't repeat it.
