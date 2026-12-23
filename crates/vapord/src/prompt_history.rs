@@ -503,6 +503,7 @@ mod tests {
     #[tokio::test]
     async fn forgetting_restores_the_first_title_and_keeps_a_later_name_after_restart() {
         use crate::home::sessions;
+        use crate::state::rex_panes::NAMED;
         use crate::trail::trail_session_id;
 
         let dir = tempfile::tempdir().unwrap();
@@ -518,7 +519,7 @@ mod tests {
         let host = &state.host_id().0;
         let path = history::path(&state.database_path().unwrap());
         let index = SearchIndex::open_history(&path, true).unwrap();
-        for id in ["open", "renamed", "closed"] {
+        for id in ["open", "renamed", "closed", "named"] {
             let task = serde_json::from_value(json!({
                 "id": id, "title": "Original name", "host_id": host, "prompt": "",
                 "provider": "claude", "cwd": "", "project": "books", "rex_session": "",
@@ -574,6 +575,22 @@ mod tests {
                 .retitle("renamed", "Zircon chapter 2", "My name".into())
                 .await
         );
+        // A person chose the same words as the chapter while another title was in flight.
+        assert!(
+            state
+                .retitle_from("named", "Original name", "My tab".into(), Some(&session))
+                .await
+        );
+        state
+            .change_session("named", |task| {
+                task.facets.insert(NAMED.into(), json!(true));
+            })
+            .await;
+        assert!(
+            !state
+                .retitle_from("named", "My tab", "Late title".into(), Some(&session))
+                .await
+        );
         // The title came from the earlier conversation, even after a switch.
         state
             .change_session("open", |task| {
@@ -607,6 +624,10 @@ mod tests {
         for reader in [&state, &restarted] {
             assert!(sessions::search(reader, "zircon").0.is_empty());
             assert!(sessions::read(reader, &[]).2.is_empty());
+            let named = reader.get_task("named").unwrap();
+            assert_eq!(named.title, "My tab");
+            assert!(named.facets.contains_key(NAMED));
+            assert!(!named.facets.contains_key("vapor.chapter_title"));
             for id in ["open", "closed", "renamed"] {
                 let task = reader.get_task(id).unwrap();
                 assert_eq!(
