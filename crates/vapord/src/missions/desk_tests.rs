@@ -1997,6 +1997,51 @@ fn automatic_starts_wait_until_the_old_missions_can_be_read() {
     assert_eq!(bed.stand.world().running, running);
 }
 
+/// An update knows one more stage of a worker. It is rolled back, and comes again.
+#[test]
+fn a_mission_that_an_older_vapor_couldnt_read_goes_on_or_asks_the_person() {
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let ours = bed.db().managed_mission(&id).unwrap().unwrap().manager;
+    let mut newer: Value = serde_json::from_str(&ours).unwrap();
+    newer["workers"][0]["stage"] = json!("resting");
+    let path = bed.desk.state.database_path().unwrap();
+    let write = |manager: &str| {
+        let sql = SqliteConn::open_file(&path).unwrap();
+        let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+        sql.execute(change, &[manager.into(), id.as_str().into()])
+            .unwrap();
+    };
+    let turns = bed.turns();
+    let original = bed.mission(&id).0;
+    write(&newer.to_string());
+    bed.restart();
+    bed.wait(60);
+    assert_eq!(bed.mission(&id).0, original);
+    assert_eq!(bed.db().needs_you_count().unwrap(), 0);
+    // Even when a check falls due, the old version starts nothing.
+    *lock(&bed.stand.now) = original.check_at.unwrap();
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    assert!(tasks.iter().all(|task| matches!(task, Task::Tidy)));
+    assert_eq!(bed.mission(&id).0, original);
+    assert_eq!(bed.db().needs_you_count().unwrap(), 1);
+    write(&ours);
+    bed.restart();
+    for _ in 0..3 {
+        bed.wait(DAY);
+    }
+    assert!(bed.turns().len() > turns.len());
+    let mission = bed.mission(&id).0;
+    let asked = bed.db().needs_you().unwrap();
+    assert!(
+        mission.status == Status::Active && asked.is_empty(),
+        "it stopped for good, and nobody heard of it: {}",
+        mission.status_line
+    );
+}
+
 #[test]
 fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
     use vapor_store::sqlite_ffi::SqliteConn;
@@ -2005,6 +2050,7 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
     let owner = bed.works("Uploads");
     let session = bed.worker(&owner).session.unwrap();
     let neighbor = bed.start("Downloads");
+    let saved = bed.db().managed_mission(&owner).unwrap().unwrap();
     let broken = r#"{"workers":5}"#;
     let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
     let change = "UPDATE missions SET manager=?1 WHERE id=?2";
@@ -2017,14 +2063,15 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
     let folder = bed.desk.folder(&bed.mission(&neighbor).0, bed.clock());
     assert_eq!(folder, Folder::Shared { taken: true });
     bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.run();
     bed.wait(120);
-    let paused = bed.db().managed_mission(&owner).unwrap().unwrap();
-    assert_eq!(paused.manager, broken);
-    assert_eq!(paused.mission.status, Status::Paused);
-    assert_eq!(paused.mission.check_at, None);
+    let blocked = bed.db().managed_mission(&owner).unwrap().unwrap();
+    assert_eq!(blocked.manager, broken);
+    assert_eq!(blocked.mission, saved.mission);
     let screen = crate::home::missions::read(&bed.desk.state, &[], &[]);
     let shown = screen.iter().find(|m| m.id == owner).unwrap();
     assert_eq!(shown.state, MissionState::Paused);
+    assert_eq!(shown.next_check, None);
     assert!(shown.status.contains("can't read"), "{shown:?}");
     assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
 
@@ -2036,13 +2083,51 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
         brief: "Check the links.".into(),
     };
     assert!(crate::missions::act(&bed.desk.state, &owner, &Author::Chat, &start).is_err());
+    let chat =
+        crate::home::missions::fresh_chat(&bed.desk.state, &owner, format!("{owner}-chat-2"));
+    let No(_, why) = bed.stand.tokio.block_on(chat).unwrap_err();
+    assert!(why.contains("can't read"), "{why}");
     bed.restart();
-    bed.wait(120);
-    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), paused);
+    bed.wait(479);
+    assert_eq!(bed.db().needs_you_count().unwrap(), 0);
+    bed.wait(1);
+    let notices = bed.db().needs_you().unwrap();
+    assert_eq!(notices.len(), 1);
+    let warning = &notices[0];
+    assert!(warning.content.title.contains("Uploads"));
+    assert!(
+        warning
+            .content
+            .body
+            .as_deref()
+            .unwrap()
+            .contains("can't read")
+    );
+    bed.restart();
+    bed.wait(60);
+    let notices = bed.db().needs_you().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].id, warning.id);
+    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), blocked);
     let sessions = bed.db().mission_sessions(&owner).unwrap();
     assert!(sessions.iter().any(|task| task.id == session));
     assert!(bed.stand.world().running.contains(&session));
     assert_eq!(bed.panes(), [format!("{owner}-w1")]);
+
+    // A repair needs neither a restart nor a manual resume.
+    let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    sql.execute(
+        change,
+        &[saved.manager.as_str().into(), owner.as_str().into()],
+    )
+    .unwrap();
+    bed.run();
+    assert_eq!(bed.db().needs_you_count().unwrap(), 0);
+    assert_eq!(bed.mission(&owner).0.status, Status::Active);
+    assert_eq!(
+        bed.worker(&owner).session.as_deref(),
+        Some(session.as_str())
+    );
 }
 
 #[test]

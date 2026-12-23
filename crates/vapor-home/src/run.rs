@@ -20,8 +20,8 @@ use crate::theme::{Colors, Depth, Rgb, Theme};
 use crate::view::Which;
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
@@ -112,8 +112,98 @@ pub enum Event {
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
     Daemon(u64, FromDaemon),
-    /// Setup found out something about this computer.
+    /// Setup or the folder picker learned something about this computer.
     Learned,
+}
+
+/// One reader, started on the first Tab in a path. A slow mount must never
+/// hold up a frame or keep the screen from closing.
+#[derive(Debug, Clone)]
+pub(crate) struct FolderReader {
+    wake: Sender<Event>,
+    check: Option<SyncSender<()>>,
+    next: Arc<Mutex<Option<Lookup>>>,
+}
+
+#[derive(Debug)]
+struct Lookup {
+    path: String,
+    answer: Weak<OnceLock<String>>,
+}
+
+impl FolderReader {
+    pub(crate) fn new(wake: Sender<Event>) -> Self {
+        Self {
+            wake,
+            check: None,
+            next: Arc::default(),
+        }
+    }
+
+    pub(crate) fn lookup(&mut self, path: String) -> Arc<OnceLock<String>> {
+        let check = self.check.get_or_insert_with(|| {
+            let (send, jobs) = sync_channel(1);
+            let wake = self.wake.clone();
+            let next = self.next.clone();
+            thread::spawn(move || {
+                for () in jobs {
+                    let job = next.lock().unwrap().take();
+                    let Some(job) = job else { continue };
+                    let rest = folder_suffix(&job.path).unwrap_or_default();
+                    if let Some(answer) = job.answer.upgrade() {
+                        let _ = answer.set(rest);
+                        let _ = wake.send(Event::Learned);
+                    }
+                }
+            });
+            send
+        });
+        // A single wake is enough. Only the last path still matters.
+        let answer = Arc::new(OnceLock::new());
+        *self.next.lock().unwrap() = Some(Lookup {
+            path,
+            answer: Arc::downgrade(&answer),
+        });
+        let _ = check.try_send(());
+        answer
+    }
+}
+
+/// The rest of the name up to the first differing letter. A final slash
+/// means there was only one match and the next Tab can look inside it.
+fn folder_suffix(path: &str) -> Option<String> {
+    let (parent, typed) = path.split_at(path.rfind('/')? + 1);
+    let mut common: Option<String> = None;
+    for entry in std::fs::read_dir(parent).ok()? {
+        let entry = entry.ok()?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(typed) else {
+            continue;
+        };
+        if (typed.is_empty() && name.starts_with('.')) || rest.chars().any(char::is_control) {
+            continue;
+        }
+        let kind = entry.file_type().ok()?;
+        if !(kind.is_dir() || kind.is_symlink() && entry.path().is_dir()) {
+            continue;
+        }
+        if let Some(prefix) = &mut common {
+            let shared = prefix
+                .bytes()
+                .zip(rest.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            prefix.truncate(prefix.floor_char_boundary(shared));
+            if prefix.is_empty() {
+                break;
+            }
+        } else {
+            common = Some(format!("{rest}/"));
+        }
+    }
+    common
 }
 
 impl Event {
@@ -296,15 +386,19 @@ fn drive_loop<'a>(
     };
     let mut painter = Painter::new(own.theme(options));
     let (into, events) = channel();
-    let mut parts = screen::parts();
+    let mut prompt = match options.folder.clone() {
+        Some(folder) => Prompt::opened_in(TypedIn {
+            folder,
+            at: clock.wall().0,
+        }),
+        None => Prompt::default(),
+    };
+    prompt.reader = Some(FolderReader::new(into.clone()));
+    let mut parts = screen::with_prompt(prompt);
     if let Some(computer) = options.setup.clone() {
         let into = into.clone();
         let wake = move || drop(into.send(Event::Learned));
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
-    }
-    if let Some(folder) = options.folder.clone() {
-        let at = clock.wall().0;
-        parts[Which::Prompt as usize] = Box::new(Prompt::opened_in(TypedIn { folder, at }));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
     let mut rows = resize(host, &mut screen, &mut painter)?;
