@@ -292,6 +292,13 @@ class App:
         self.show(found, made["window_id"])
         return found, made["window_id"]
 
+    def front_tab(self):
+        """The group and the tab in front of the person."""
+        return self.shown, self.front()[0]
+
+    def close(self, group, tab):
+        self.call("session.close_window", session_id=group, window_id=tab)
+
     def tree(self):
         """Rex's groups: (ID, name, [(ID, name, [(ID, name) of each pane]) of each tab])."""
         out = []

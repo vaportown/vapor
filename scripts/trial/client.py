@@ -889,7 +889,7 @@ class Client:
         elif q["do"] == "slow":
             self.slow = q["secs"]
         return {"id": self.id, "pid": os.getpid(), "client": NAME, "state": self.state, "session": os.environ.get("VAPOR_SESSION_ID"),
-                "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
+                "task": os.environ.get("VAPOR_TASK_ID"), "account": os.environ.get("VAPOR_ACCOUNT_ID"), "login": LOGIN.get("email"), "menu": self.menu, "pointer": self.pointer, "first": self.first, "said": self.said[-2:],
                 "typed": self.typed, "model": self.model, "args": ARGS}
 
     def run(self):
@@ -921,8 +921,9 @@ class Client:
                 self.tell()
                 self.draw()
                 wait = 1 - time.time() % 1
-                if self.until:
-                    wait = min(wait, max(0, self.until - time.time()))
+                until = self.limited if self.limited and self.pointer < 0 else self.until
+                if until:
+                    wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
                     [self.hook.stdout] if self.hook else []), [], [], wait)
                 if wake_r in ready:
@@ -946,6 +947,9 @@ class Client:
                     self.said.append(("agent", f"Exit code {code}: {text[:300]}"))
                     self.next()
                 if self.until and time.time() >= self.until and self.state == "work":
+                    self.next()
+                if self.limited and self.pointer < 0 and time.time() >= self.limited:
+                    note("goes on by itself")  # Claude Code offers that, and Vapor chooses it when no login has room.
                     self.next()
         finally:
             os.unlink(door)
