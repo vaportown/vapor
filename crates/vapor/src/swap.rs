@@ -6641,7 +6641,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// What answers the folder question of `client`, which started at `started`, if `asks`.
     fn folder_answerer(&self, asks: bool, client: &LivePty, started: Instant) -> FolderAnswerer {
-        let own = session_folders(&client.cwd);
+        let own = session_folders(&self.config.cwd, &client.cwd);
         let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own));
         FolderAnswerer::new(asks, own.folders, started, self.config.pace)
             .for_repositories(own.roots)
@@ -6650,8 +6650,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Which of the repositories around the session's folder the person trusts on a login of
     /// this client, as the client itself keeps it. Nothing comes if they said no to one of
-    /// them or to the folder, or if nobody can tell. The logins and their records are read on
-    /// a thread of their own. `None` when there is nothing to look up.
+    /// them or to the folder, or if nobody can tell. Nothing comes either if the session moved
+    /// to a folder that they trust nowhere. The logins and their records are read on a thread
+    /// of their own. `None` when there is nothing to look up.
     fn trusted_elsewhere(
         &self,
         provider: ProviderKind,
@@ -6664,10 +6665,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // It asks about the folder only.
             ProviderKind::Antigravity => false,
         };
-        if !looks {
+        if !looks && !own.moved {
             return None;
         }
         let transport = Arc::clone(&self.transport);
+        let needs_one = own.moved && own.roots.is_empty();
         let (own, roots) = (own.folders.clone(), own.other_roots.clone());
         let (found, trusted) = mpsc::channel();
         std::thread::spawn(move || {
@@ -6694,7 +6696,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 home.as_deref(),
                 &own,
                 &roots,
-            ) {
+            ) && !(needs_one && roots.is_empty())
+            {
                 let _ = found.send(roots);
             }
         });
@@ -9037,12 +9040,36 @@ struct SessionFolders {
     /// Repositories around it. An answer needs a login of the same client that trusts the
     /// root. Work in the folder is no reason: a client also works after a person's no.
     other_roots: Vec<String>,
+    /// `/cd`, a worktree, or a conversation from elsewhere took the session here. An answer
+    /// needs a login that trusts the folder too, unless the first one is the repository around
+    /// it.
+    moved: bool,
 }
 
-/// What a launch question may name; see [`session_folders_in`].
-fn session_folders(cwd: &str) -> SessionFolders {
+impl SessionFolders {
+    /// The same for a session that the person started in the folder of `first`.
+    fn since(self, first: &Self) -> Self {
+        let same = |folder| first.folders.contains(folder);
+        if self.folders.iter().any(same) {
+            return self;
+        }
+        let around = self.roots.into_iter().chain(self.other_roots);
+        let (roots, other_roots) = around.partition(|root| first.roots.contains(root));
+        Self {
+            folders: self.folders,
+            roots,
+            other_roots,
+            moved: true,
+        }
+    }
+}
+
+/// What a launch question may name when a session that the person started in `first` works in
+/// `cwd`; see [`session_folders_in`].
+fn session_folders(first: &str, cwd: &str) -> SessionFolders {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    session_folders_in(cwd, home.as_deref())
+    let of = |folder| session_folders_in(folder, home.as_deref());
+    of(cwd).since(&of(first))
 }
 
 /// The session's folder, and the repositories it belongs to. In a subfolder and in a
@@ -12824,7 +12851,7 @@ mod tests {
         let only = |cwd: &Path| SessionFolders {
             folders: vec![text(cwd)],
             roots: vec![text(cwd)],
-            other_roots: Vec::new(),
+            ..SessionFolders::default()
         };
         let with = |cwd: &Path, roots: &[&Path]| SessionFolders {
             other_roots: roots.iter().map(|root| text(root)).collect(),
@@ -12865,6 +12892,99 @@ mod tests {
             ..only(&home)
         };
         assert_eq!(folders(&home), at_home);
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
+    /// nobody started it. That one needs a yes on a login of the same client, as a repository
+    /// around the first folder does.
+    #[test]
+    fn a_folder_to_which_the_session_moved_needs_a_login_that_trusts_it() {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        let dir = unique_temp_dir("moved-folder");
+        let top = fs::canonicalize(&dir).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let [start, tree, other, repo, below] =
+            ["start", "tree", "other", "repo", "repo/crates"].map(|name| top.join(name));
+        // `tree` is a worktree of the repository in which the session started.
+        let entry = start.join(".git/worktrees/tree");
+        for folder in [&entry, &tree, &other, &repo.join(".git"), &below] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        fs::write(entry.join("commondir"), "../..\n").unwrap();
+        fs::write(entry.join("gitdir"), text(&tree.join(".git"))).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", text(&entry))).unwrap();
+
+        let mut wrong = Vec::new();
+        for (provider, works_in, root, trusted, answers) in [
+            (Claude, &start, None, None, true),
+            (Claude, &tree, Some(&start), None, true),
+            (Claude, &other, None, None, false),
+            (Claude, &other, None, Some(&other), true),
+            (Claude, &below, Some(&repo), None, false),
+            (Claude, &below, Some(&repo), Some(&repo), true),
+            (Codex, &tree, Some(&start), None, true),
+            (Codex, &other, None, None, false),
+            (Codex, &other, None, Some(&other), true),
+            // Its record of folders isn't read.
+            (Antigravity, &other, None, None, false),
+        ] {
+            let case = format!("{provider:?} in {works_in:?}, trusted: {trusted:?}");
+            let profile = dir.join("login");
+            let _ = fs::remove_dir_all(&profile);
+            fs::create_dir_all(&profile).unwrap();
+            if let Some(trusted) = trusted {
+                let trusted = text(trusted);
+                let (file, says) = match provider {
+                    Codex => (
+                        "config.toml",
+                        format!("[projects.\"{trusted}\"]\ntrust_level = \"trusted\"\n"),
+                    ),
+                    _ => (
+                        ".claude.json",
+                        serde_json::json!({"projects": {trusted: {"hasTrustDialogAccepted": true}}})
+                            .to_string(),
+                    ),
+                };
+                fs::write(profile.join(file), says).unwrap();
+            }
+            let mut login = claude_account("login", &profile, AccountReadiness::Ready);
+            login.provider = provider;
+            let store = LocalPoolStore::in_memory();
+            store.upsert_account(login).unwrap();
+            let runner = PtySessionRunner::new(RunnerConfig::new(provider, text(&start)), store);
+            let (mut client, _reader, _, _) = idle_handoff_client();
+            (client.provider, client.cwd) = (provider, text(works_in));
+
+            let question = FolderQuestion {
+                provider: match provider {
+                    Claude => vapor_vt::ProviderKind::ClaudeCode,
+                    Codex => vapor_vt::ProviderKind::Codex,
+                    Antigravity => vapor_vt::ProviderKind::Antigravity,
+                },
+                folder: Some(text(works_in)),
+                repository: root.map(|root| text(root)),
+                selected: 0,
+                accept: 0,
+                choice_count: 2,
+            };
+            let (now, quiet) = (Instant::now(), Duration::from_secs(1));
+            let mut answerer = runner.folder_answerer(true, &client, now);
+            let mut look = |at| {
+                answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
+                (answerer.answered(), answerer.left_to_person())
+            };
+            // The logins are read on a thread of their own.
+            let mut found = look(now);
+            while found == (false, None) {
+                std::thread::yield_now();
+                found = look(now + quiet);
+            }
+            if found.0 != answers {
+                wrong.push((case, found));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
         let _ = fs::remove_dir_all(&top);
     }
 
