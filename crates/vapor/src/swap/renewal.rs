@@ -1,0 +1,176 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Keep a running client on its own login when sleep outlasts a lease.
+
+use super::*;
+use vapor_proto::Lease;
+
+const RETRY_SECS: u64 = 3;
+
+/// The original token identifies the client to rotation and conversation tracking.
+/// Only the heartbeat needs to replace the lease that counts this client.
+#[derive(Clone)]
+pub(super) struct Renewal {
+    pub(super) lease: Lease,
+    config_dir: Option<String>,
+    refused: bool,
+    retry_at: Option<u64>,
+}
+
+impl Renewal {
+    pub(super) fn new(lease: &Lease, account: &AccountRecord) -> Self {
+        Self {
+            lease: lease.clone(),
+            config_dir: account.config_dir.clone(),
+            refused: false,
+            retry_at: None,
+        }
+    }
+
+    fn due(&self, now: u64, ttl: u64) -> bool {
+        let every = (ttl / 3).max(1);
+        let deadline = self
+            .lease
+            .expires_at_secs
+            .saturating_sub(ttl.saturating_sub(every));
+        now >= self.retry_at.unwrap_or(deadline)
+    }
+
+    fn refresh(&mut self, transport: &impl PoolTransport, ttl: u64, now: u64) {
+        self.retry_at = Some(now.saturating_add(RETRY_SECS));
+        if !self.refused {
+            match transport.renew_lease(self.lease.token, ttl) {
+                Ok(true) => {
+                    self.lease.expires_at_secs = now.saturating_add(ttl);
+                    self.retry_at = None;
+                    return;
+                }
+                // A lost reply might hide a successful renewal. Only an explicit
+                // refusal lets us ask for another place.
+                Err(_) => return,
+                Ok(false) => self.refused = true,
+            }
+        }
+        if let Some(lease) = reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl) {
+            self.lease = lease;
+            self.refused = false;
+            self.retry_at = None;
+        }
+    }
+}
+
+type Shared = (Mutex<HeartbeatState>, Condvar);
+
+pub(super) fn run(shared: &Shared, transport: &impl PoolTransport, ttl: u64) {
+    // Relative waits can stop during sleep. Check the wall clock after at
+    // most three waking seconds, without increasing healthy renewal traffic.
+    let interval = Duration::from_secs((ttl / 3).clamp(1, RETRY_SECS));
+    loop {
+        tick(shared, transport, ttl, now_secs());
+        let (lock, wake) = shared;
+        let Ok(state) = lock.lock() else { return };
+        let token = state.token;
+        let Ok((state, _)) =
+            wake.wait_timeout_while(state, interval, |s| !s.stop && s.token == token)
+        else {
+            return;
+        };
+        if state.stop {
+            return;
+        }
+    }
+}
+
+pub(super) fn tick(shared: &Shared, transport: &impl PoolTransport, ttl: u64, now: u64) {
+    let state = || shared.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = {
+        let current = state();
+        let Some(renewal) = &current.renewal else {
+            return;
+        };
+        if current.stop || !renewal.due(now, ttl) {
+            return;
+        }
+        renewal.clone()
+    };
+    // Never hold the terminal's lock during a daemon request.
+    let prior = next.lease.token;
+    next.refresh(transport, ttl, now);
+    let mut current = state();
+    if !current.stop
+        && current
+            .renewal
+            .as_ref()
+            .is_some_and(|r| r.lease.token == prior)
+    {
+        current.renewal = Some(next);
+    } else if next.lease.token != prior {
+        // The client switched or exited while the grant was in flight.
+        drop(current);
+        let _ = transport.release_lease(next.lease.token);
+    }
+}
+
+impl LeaseHeartbeat {
+    pub(super) fn current(&self) -> Option<Lease> {
+        let state = self.shared.0.lock().ok()?;
+        Some(state.renewal.as_ref()?.lease.clone())
+    }
+
+    /// Resolve the rotation's original token and fence late renewal replies.
+    /// A declined replacement has its own token and leaves the client alone.
+    pub(super) fn retire(&self, token: LeaseToken) -> LeaseToken {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.token == Some(token)
+            && let Some(renewal) = state.renewal.take()
+        {
+            state.token = None;
+            return renewal.lease.token;
+        }
+        token
+    }
+}
+
+fn reacquire(
+    transport: &impl PoolTransport,
+    old: &Lease,
+    config_dir: Option<&str>,
+    ttl_secs: u64,
+) -> Option<Lease> {
+    let accounts = transport.list_accounts().ok()?;
+    let login = accounts.iter().find(|a| a.id == old.account_id)?;
+    if login.provider != old.provider || login.config_dir.as_deref() != config_dir {
+        return None;
+    }
+    let lease = transport
+        .acquire_lease(AcquireLeaseRequest {
+            session_id: old.session_id.clone(),
+            host_id: old.host_id.clone(),
+            provider: old.provider,
+            tier: old.tier,
+            exclude_accounts: accounts
+                .into_iter()
+                .filter(|a| a.id != old.account_id)
+                .map(|a| a.id)
+                .collect(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs,
+        })
+        .ok()??;
+    // A login added after the list was read could win the lease.
+    if lease.account_id != old.account_id
+        || lease.provider != old.provider
+        || lease.tier != old.tier
+        || lease.session_id != old.session_id
+        || lease.host_id != old.host_id
+        || lease.token == old.token
+        || lease.expires_at_secs <= now_secs()
+    {
+        let _ = transport.release_lease(lease.token);
+        return None;
+    }
+    Some(lease)
+}
