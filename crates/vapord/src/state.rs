@@ -2475,9 +2475,10 @@ impl DaemonState {
             && reason == "Antigravity third-party usage limit reached"
         {
             self.record_third_party_limit(session_id, account_id).await;
-        } else {
-            self.note_refusal(account_id, Some((session_id, provider, reason)), None)
-                .await;
+        } else if self
+            .note_refusal(account_id, Some((session_id, provider, reason)), None)
+            .await
+        {
             self.record_limit_reached(account_id, provider).await;
         }
         Ok(())
@@ -2550,28 +2551,40 @@ impl DaemonState {
         self.note_refusal(account_id, None, None).await;
     }
 
+    /// Whether this report should enter the quota history.
     async fn note_refusal(
         &self,
         account_id: &AccountId,
         report: Option<(&vapor_proto::SessionId, ProviderKind, &str)>,
         manager_model: Option<vapor_proto::home::Family>,
-    ) {
+    ) -> bool {
         use vapor_providers::claude_usage;
-        let now = Self::now_secs();
         let (updated, model_only) = {
             let mut ledger = self.inner.ledger.write().await;
+            let now = Self::now_secs();
             if let Some((session, provider, _)) = report
                 && !Self::holds_login(&ledger, session, account_id, provider, now)
             {
-                return;
+                return false;
             }
             let Some(mut row) = ledger.get_account(account_id).cloned() else {
-                return;
+                return false;
             };
+            if row.provider == ProviderKind::Codex
+                && manager_model.is_none()
+                && self.resets().covers_codex_report(
+                    &ledger,
+                    &row,
+                    report.map(|(session, _, _)| session),
+                    now,
+                )
+            {
+                return false;
+            }
             let named = if let Some(model) = manager_model {
                 // A manager runs a specific model, even when another model is already full.
                 if !vapor_providers::model_cache::note_refusal(&mut row, model, now) {
-                    return;
+                    return true;
                 }
                 true
             } else {
@@ -2587,7 +2600,7 @@ impl DaemonState {
             } else {
                 if report.is_some() && claude_usage::only_model_limit(&row, now) {
                     // The meter already excludes the refused model.
-                    return;
+                    return true;
                 }
                 let until = vapor_core::ranking::limit_seen_until(&row, now);
                 (ledger.note_account_limit(account_id, until, now), false)
@@ -2604,6 +2617,7 @@ impl DaemonState {
                 self.reset_at_limit(account_id);
             }
         }
+        true
     }
 
     /// Keeps usage resets and reached limits in the harness's quota history, and
@@ -3996,6 +4010,7 @@ impl DaemonState {
                 .expect("enrolled harness");
             let now = Self::now_secs();
             let previous_limit = vapor_core::lease::account_quota_deadline(&updated, now);
+            let codex_reading = account.provider == ProviderKind::Codex && usage.is_some();
             let mut claimed = Vec::new();
             if let Some(usage) = usage {
                 claimed = vapor_core::quota_history::detect_resets(
@@ -4018,8 +4033,14 @@ impl DaemonState {
                 previous_limit,
                 now,
             );
-            let committed = ledger.account_revision(&account.id);
-            (committed.expect("enrolled harness"), recheck, claimed)
+            let committed = ledger
+                .account_revision(&account.id)
+                .expect("enrolled harness");
+            if codex_reading {
+                self.resets()
+                    .codex_restored(&ledger, &account.id, committed, now);
+            }
+            (committed, recheck, claimed)
         };
 
         self.record_quota_marks(&claimed);

@@ -23,6 +23,7 @@ pub mod order;
 pub mod quota_history;
 pub mod ranking;
 pub mod rotation;
+pub mod script;
 pub mod secrets;
 pub mod shepherd;
 pub mod strength;
