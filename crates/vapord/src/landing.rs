@@ -229,18 +229,12 @@ fn gh_failure(out: &ProcessOutput) -> String {
     }
 }
 
-/// Runs `gh` with `args` as its argument list (setting `GH_HOST` for custom
-/// GitHub Enterprise hosts) and returns what it printed, whatever its exit status.
-/// The call is stopped, with everything it started, after [`GH_SECS`].
-async fn gh_on_host(
-    host: Option<&str>,
-    args: &[&str],
-    keep: Keep,
-) -> Result<ProcessOutput, String> {
-    let bin = find_gh().ok_or("the gh command is not installed where vapord can find it")?;
+fn gh_command(bin: &Path, host: Option<&str>, args: &[&str]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(bin);
     command
         .args(args)
+        .env("GH_HOST", host.unwrap_or("github.com"))
+        .env_remove("GH_REPO")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("NO_COLOR", "1")
@@ -249,12 +243,20 @@ async fn gh_on_host(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(h) = host.filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case("github.com")) {
-        command.env("GH_HOST", h);
-    }
     #[cfg(unix)]
     command.process_group(0);
-    let mut child = command
+    command
+}
+
+/// Runs `gh` on the landing's host, regardless of the daemon's environment.
+/// The call is stopped, with everything it started, after [`GH_SECS`].
+async fn gh_on_host(
+    host: Option<&str>,
+    args: &[&str],
+    keep: Keep,
+) -> Result<ProcessOutput, String> {
+    let bin = find_gh().ok_or("the gh command is not installed where vapord can find it")?;
+    let mut child = gh_command(&bin, host, args)
         .spawn()
         .map_err(|err| format!("gh could not start: {}", err.kind()))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(GH_SECS);
@@ -1324,6 +1326,8 @@ pub enum LandError {
     UnknownWaiter,
     /// The pull request's landing is being cancelled, so nothing joins it. 409.
     Cancelling,
+    /// The local key is occupied by a different pull request URL. 409.
+    DifferentUrl,
     /// The forge could not be read. 502.
     Forge(String),
     /// The store failed. 500.
@@ -1338,7 +1342,7 @@ impl LandError {
             Self::UnknownSession | Self::UnknownLanding | Self::UnknownWaiter => {
                 StatusCode::NOT_FOUND
             }
-            Self::Cancelling => StatusCode::CONFLICT,
+            Self::Cancelling | Self::DifferentUrl => StatusCode::CONFLICT,
             Self::Forge(_) => StatusCode::BAD_GATEWAY,
             Self::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -1356,6 +1360,9 @@ impl std::fmt::Display for LandError {
             }
             Self::UnknownLanding => f.write_str("no landing has this id"),
             Self::UnknownWaiter => f.write_str("no active waiter has this id"),
+            Self::DifferentUrl => f.write_str(
+                "Vapor already watches this repository and number on a different host or at a different URL. Check `vapor land --list` before changing the watch.",
+            ),
             Self::Cancelling => f.write_str(
                 "the landing of this pull request is being cancelled; run `vapor land` again once `vapor land --list` shows it ended",
             ),
@@ -1375,7 +1382,71 @@ fn store_error(err: impl std::fmt::Display) -> LandError {
 
 /// The address of a pull request on GitHub.
 fn pr_url(repo: &str, pr: u64) -> String {
-    format!("https://github.com/{repo}/pull/{pr}")
+    vapor_core::forge::canonical_change_request_url(vapor_proto::ForgeKind::GitHub, "", repo, pr)
+}
+
+fn landing_target(req: &LandRequest) -> Result<(String, String), LandError> {
+    if req.pr == 0 || req.pr > MAX_PR {
+        return Err(LandError::Invalid(
+            "pr must be a pull request number".into(),
+        ));
+    }
+    let (repo, url) = if req.url.trim().is_empty() {
+        if !valid_repo(&req.repo) {
+            return Err(LandError::Invalid(
+                "repo must be owner/name, as GitHub writes it".into(),
+            ));
+        }
+        let repo = req.repo.to_ascii_lowercase();
+        let url = pr_url(&repo, req.pr);
+        (repo, url)
+    } else {
+        let parsed =
+            vapor_core::forge::parse_change_request_url(req.url.trim(), None).map_err(|_| {
+                LandError::Invalid(format!(
+                    "url must be a GitHub pull request URL: {}",
+                    req.url
+                ))
+            })?;
+        if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
+            return Err(LandError::Invalid(format!(
+                "url {} does not match repo {}#{}",
+                parsed.url, req.repo, req.pr
+            )));
+        }
+        (parsed.repo, parsed.url)
+    };
+    Ok((repo, url))
+}
+
+/// Refuse a conflict before contacting the forge. The store checks again
+/// inside the transaction in case another registration won during the read.
+fn active_landing(
+    db: &VaporStore,
+    host: &str,
+    repo: &str,
+    pr: u64,
+    url: &str,
+) -> Result<Option<LandingRow>, LandError> {
+    let active = db
+        .landing_for_pr(host, repo, pr)
+        .map_err(store_error)?
+        .filter(|row| row.next_poll.is_some());
+    if active.as_ref().is_some_and(|row| row.url != url) {
+        return Err(LandError::DifferentUrl);
+    }
+    Ok(active)
+}
+
+fn joined(result: Result<LandingJoin, String>) -> Result<(LandingRow, bool), LandError> {
+    match result.map_err(store_error)? {
+        LandingJoin::Joined(row, created) => Ok((*row, created)),
+        LandingJoin::DifferentUrl => Err(LandError::DifferentUrl),
+        LandingJoin::Cancelling => Err(LandError::Cancelling),
+        LandingJoin::ForeignSession => Err(LandError::Forbidden(
+            "another session owns the active landing for this pull request".into(),
+        )),
+    }
 }
 
 /// A new landing id: `l-` and 16 hex digits from the system's random source.
@@ -2180,40 +2251,12 @@ impl DaemonState {
     /// or signed-out `gh` refuses the request while the agent that asked is in its
     /// turn and can watch the checks itself.
     pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {
-        if req.pr == 0 || req.pr > MAX_PR {
-            return Err(LandError::Invalid(
-                "pr must be a pull request number".into(),
-            ));
-        }
-        let (repo, url) = if req.url.trim().is_empty() {
-            if !valid_repo(&req.repo) {
-                return Err(LandError::Invalid(
-                    "repo must be owner/name, as GitHub writes it".into(),
-                ));
-            }
-            let repo = req.repo.to_ascii_lowercase();
-            let url = pr_url(&repo, req.pr);
-            (repo, url)
-        } else {
-            let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
-                .map_err(|_| {
-                    LandError::Invalid(format!(
-                        "url must be a GitHub pull request URL: {}",
-                        req.url
-                    ))
-                })?;
-            if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
-                return Err(LandError::Invalid(format!(
-                    "url {} does not match repo {}#{}",
-                    parsed.url, req.repo, req.pr
-                )));
-            }
-            (parsed.repo, parsed.url)
-        };
+        let (repo, url) = landing_target(&req)?;
         let (session, wrapper) = self
             .landing_session(&req)
             .ok_or(LandError::UnknownSession)?;
         let db = self.landing_store()?;
+        let _ = active_landing(&db, &self.host_id().0, &repo, req.pr, &url)?;
         let recipient = db.landing_recipient(&session, wrapper.as_deref());
         // A wrapper that says it types its lines is believed before it first asks
         // for one: it asks only while its session is idle, and this one is not.
@@ -2252,12 +2295,8 @@ impl DaemonState {
         };
         // A cancel that waits to be carried out wins: nothing joins that landing,
         // and the pull request is landed again once it ended.
-        let LandingJoin::Joined(row, created) = db
-            .landing_join_after_lookup(&new, false, now, Some(recipient))
-            .map_err(store_error)?
-        else {
-            return Err(LandError::Cancelling);
-        };
+        let (row, created) =
+            joined(db.landing_join_after_lookup(&new, false, now, Some(recipient)))?;
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
             // The store decides the merge setting and strategy: a session that joined
             // to watch only or explicitly upgraded with `--merge` changed them, and the
@@ -2398,45 +2437,13 @@ impl DaemonState {
             }
             crate::tokens::Writer::Person => (self.landing_session(&req), false),
         };
-        if req.pr == 0 || req.pr > MAX_PR {
-            return Err(LandError::Invalid(
-                "pr must be a pull request number".into(),
-            ));
-        }
-        let (repo, url) = if req.url.trim().is_empty() {
-            if !valid_repo(&req.repo) {
-                return Err(LandError::Invalid(
-                    "repo must be owner/name, as GitHub writes it".into(),
-                ));
-            }
-            let repo = req.repo.to_ascii_lowercase();
-            let url = pr_url(&repo, req.pr);
-            (repo, url)
-        } else {
-            let parsed = vapor_core::forge::parse_change_request_url(req.url.trim(), None)
-                .map_err(|_| {
-                    LandError::Invalid(format!(
-                        "url must be a GitHub pull request URL: {}",
-                        req.url
-                    ))
-                })?;
-            if parsed.number != req.pr || !parsed.repo.eq_ignore_ascii_case(req.repo.trim()) {
-                return Err(LandError::Invalid(format!(
-                    "url {} does not match repo {}#{}",
-                    parsed.url, req.repo, req.pr
-                )));
-            }
-            (parsed.repo, parsed.url)
-        };
+        let (repo, url) = landing_target(&req)?;
         let db = self.landing_store()?;
         let host = self.host_id().0.clone();
+        let pre_row = active_landing(&db, &host, &repo, req.pr, &url)?;
         let recipient = bound
             .as_ref()
             .map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
-        let pre_row = db
-            .landing_for_pr(&host, &repo, req.pr)
-            .map_err(store_error)?
-            .filter(|r| r.next_poll.is_some());
         if forbid_foreign_session
             && let Some(ref active) = pre_row
             && !active.sessions.is_empty()
@@ -2490,18 +2497,12 @@ impl DaemonState {
             state_json: &state_json,
             session: session_pair,
         };
-        let (mut row, created) = match db
-            .landing_join_after_lookup(&new, forbid_foreign_session, now, recipient.clone())
-            .map_err(store_error)?
-        {
-            LandingJoin::Joined(joined, created) => (*joined, created),
-            LandingJoin::Cancelling => return Err(LandError::Cancelling),
-            LandingJoin::ForeignSession => {
-                return Err(LandError::Forbidden(
-                    "another session owns the active landing for this pull request".into(),
-                ));
-            }
-        };
+        let (mut row, created) = joined(db.landing_join_after_lookup(
+            &new,
+            forbid_foreign_session,
+            now,
+            recipient.clone(),
+        ))?;
         let explicit_expected = req.expected_head_sha.as_deref().filter(|s| valid_sha(s));
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_row.as_ref().and_then(|r| r.head_sha.as_deref());
@@ -3821,6 +3822,22 @@ mod tests {
         );
         assert!(parse_run_head(r#"{"headSha":"main"}"#).is_err());
         assert!(parse_run_head("").is_err());
+    }
+
+    #[test]
+    fn gh_uses_the_landings_host_even_for_github_com() {
+        for host in ["github.com", "git.example"] {
+            let url = format!("https://{host}/team/api/pull/7");
+            let selected = ghe_host_for_url(&url).unwrap();
+            let command = gh_command(Path::new("gh"), selected.as_deref(), &["pr", "view"]);
+            let mut env = command.as_std().get_envs();
+            assert_eq!(
+                env.find(|(key, _)| *key == "GH_HOST")
+                    .and_then(|(_, value)| value),
+                Some(std::ffi::OsStr::new(host))
+            );
+        }
+        assert!(ghe_host_for_url("https://gitlab.com/team/api/-/merge_requests/7").is_err());
     }
 
     #[test]

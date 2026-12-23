@@ -10,7 +10,9 @@
 use crate::VaporClient;
 use serde_json::{Value, json};
 use std::time::Duration;
-use vapor_core::forge::{FORGE_COVERAGE_MATRIX, parse_change_request_url};
+use vapor_core::forge::{
+    FORGE_COVERAGE_MATRIX, canonical_change_request_url, parse_change_request_url,
+};
 use vapor_core::landing::valid_repo;
 use vapor_proto::MergeMethod;
 
@@ -299,33 +301,29 @@ async fn view(pr: Option<u64>) -> Result<(String, u64, String), String> {
     Ok((repo, number, url))
 }
 
-/// The repository, number, and optional explicit URL a target names, asking `gh`
-/// only for what the arguments leave out.
+/// Resolve one canonical URL for both registration and cancellation.
 async fn resolve(
     target: Option<Target>,
     repo: Option<String>,
-) -> Result<(String, u64, Option<String>), String> {
+) -> Result<(String, u64, String), String> {
     match (target, repo) {
-        (Some(Target::Url { repo, pr, url }), _) => Ok((repo, pr, Some(url))),
-        (Some(Target::Number(pr)), Some(repo)) => Ok((repo, pr, None)),
-        (Some(Target::Number(pr)), None) => {
-            let (r, n, url) = view(Some(pr)).await?;
-            Ok((r, n, Some(url)))
+        (Some(Target::Url { repo, pr, url }), _) => Ok((repo, pr, url)),
+        (Some(Target::Number(pr)), Some(repo)) => {
+            let url = canonical_change_request_url(vapor_proto::ForgeKind::GitHub, "", &repo, pr);
+            Ok((repo, pr, url))
         }
+        (Some(Target::Number(pr)), None) => view(Some(pr)).await,
         (None, Some(repo)) => {
             let (found, pr, url) = view(None).await?;
             if found.eq_ignore_ascii_case(&repo) {
-                Ok((found, pr, Some(url)))
+                Ok((found, pr, url))
             } else {
                 Err(format!(
                     "The branch in this folder has its pull request in {found}, not {repo}."
                 ))
             }
         }
-        (None, None) => {
-            let (r, n, url) = view(None).await?;
-            Ok((r, n, Some(url)))
-        }
+        (None, None) => view(None).await,
     }
 }
 
@@ -392,9 +390,15 @@ async fn exchange_with_token(
 /// One landing as `--list` prints it.
 fn line(landing: &Value) -> String {
     let text = |key: &str| terminal_safe(landing[key].as_str().unwrap_or(""));
+    let mut repo = text("repo");
+    if let Ok(target) = parse_change_request_url(&text("url"), None)
+        && target.host != "github.com"
+    {
+        repo = format!("{}/{repo}", target.host);
+    }
     let mut out = format!(
         "{}#{}  {}  {}/{} checks",
-        text("repo"),
+        repo,
         landing["pr"].as_u64().unwrap_or(0),
         text("phase"),
         landing["checks_passed"].as_u64().unwrap_or(0),
@@ -427,13 +431,14 @@ fn running(landing: &Value) -> bool {
 }
 
 /// The id of the one running landing a `--cancel` names.
-fn pick(list: &[Value], target: Option<&(String, u64)>) -> Result<String, String> {
+fn pick(list: &[Value], target: Option<&(String, u64, String)>) -> Result<String, String> {
     let found: Vec<&Value> = list
         .iter()
         .filter(|l| running(l))
         .filter(|l| {
-            target.is_none_or(|(repo, pr)| {
-                l["pr"].as_u64() == Some(*pr)
+            target.is_none_or(|(repo, pr, url)| {
+                l["url"].as_str() == Some(url.as_str())
+                    && l["pr"].as_u64() == Some(*pr)
                     && l["repo"]
                         .as_str()
                         .is_some_and(|r| r.eq_ignore_ascii_case(repo))
@@ -600,7 +605,7 @@ fn parse_git_sha40(out: &str) -> Option<String> {
 async fn resolve_for_land(
     target: Option<Target>,
     repo: Option<String>,
-) -> Result<(String, u64, Option<String>, Option<String>), String> {
+) -> Result<(String, u64, String, Option<String>), String> {
     match target {
         None => {
             let (found, pr, url, head_sha) = view_with_head(None).await?;
@@ -611,11 +616,11 @@ async fn resolve_for_land(
                     "The branch in this folder has its pull request in {found}, not {repo}."
                 ));
             }
-            Ok((found, pr, Some(url), head_sha))
+            Ok((found, pr, url, head_sha))
         }
         Some(_) => {
-            let (found, pr, explicit_url) = resolve(target, repo).await?;
-            Ok((found, pr, explicit_url, None))
+            let (found, pr, url) = resolve(target, repo).await?;
+            Ok((found, pr, url, None))
         }
     }
 }
@@ -811,10 +816,10 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             // With no pull request named, only a landing this session registered.
             let (target, list) = match (&target, &repo) {
                 (None, None) => (None, own_landings(identity_from_env())?),
-                _ => {
-                    let (r, pr, _) = resolve(target, repo).await?;
-                    (Some((r, pr)), "/v1/landings".to_owned())
-                }
+                _ => (
+                    Some(resolve(target, repo).await?),
+                    "/v1/landings".to_owned(),
+                ),
             };
             let client = VaporClient::from_env()?;
             let (_, list) = exchange(&client, "GET", &list, None).await?;
@@ -843,10 +848,8 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             };
             let failed = |reason: String| format!("{reason} {FALLBACK}");
             let target_was_implicit_branch = target.is_none();
-            let (repo, pr, explicit_url, forge_head_sha) =
+            let (repo, pr, url, forge_head_sha) =
                 resolve_for_land(target, repo).await.map_err(failed)?;
-            let url =
-                explicit_url.unwrap_or_else(|| format!("https://github.com/{repo}/pull/{pr}"));
             let mut body = json!({
                 "repo": repo,
                 "pr": pr,
@@ -1338,7 +1341,12 @@ mod tests {
 
     #[test]
     fn cancel_picks_the_one_running_landing_it_names() {
-        let landing = |id: &str, repo: &str, pr: u64, phase: &str| json!({"id": id, "repo": repo, "pr": pr, "phase": phase, "merge": true});
+        let landing = |id: &str, repo: &str, pr: u64, phase: &str| {
+            json!({
+                "id": id, "repo": repo, "pr": pr, "phase": phase, "merge": true,
+                "url": format!("https://github.com/{repo}/pull/{pr}")
+            })
+        };
         let list = [
             landing("l-1", "a/b", 1, "merged"),
             landing("l-2", "a/b", 2, "checking"),
@@ -1346,9 +1354,34 @@ mod tests {
         ];
         assert_eq!(pick(&list[..2], None).unwrap(), "l-2");
         assert!(pick(&list, None).unwrap_err().starts_with("2 landings"));
-        assert_eq!(pick(&list, Some(&("C/D".into(), 2))).unwrap(), "l-3");
-        assert!(pick(&list, Some(&("a/b".into(), 1))).is_err());
+        let active = parse_any_url("https://github.com/C/D/pull/2").unwrap();
+        let merged = parse_any_url("https://github.com/a/b/pull/1").unwrap();
+        assert_eq!(pick(&list, Some(&active)).unwrap(), "l-3");
+        assert!(pick(&list, Some(&merged)).is_err());
         assert!(pick(&[], None).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancel_keeps_the_host_from_the_url_or_repo_flag() {
+        let mut list = [json!({
+            "id": "enterprise", "repo":"team/api", "pr":7, "phase":"checking",
+            "url":"https://git.example/team/api/pull/7"
+        })];
+        let public = resolve(Some(Target::Number(7)), Some("team/api".into()))
+            .await
+            .unwrap();
+        assert!(pick(&list, Some(&public)).is_err());
+        let enterprise = parse_any_url("https://Git.Example/Team/API/pull/7/files").unwrap();
+        assert_eq!(pick(&list, Some(&enterprise)).unwrap(), "enterprise");
+        assert!(line(&list[0]).contains("git.example"));
+        for url in [
+            "https://github.com/team/api/pull/7",
+            "https://gitlab.com/team/api/-/merge_requests/7",
+            "",
+        ] {
+            list[0]["url"] = url.into();
+            assert!(pick(&list, Some(&enterprise)).is_err());
+        }
     }
 
     #[tokio::test]

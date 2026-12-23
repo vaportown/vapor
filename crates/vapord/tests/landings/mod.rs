@@ -1699,6 +1699,56 @@ async fn a_web_page_and_a_request_without_the_token_reach_no_landing_route() {
     assert_eq!(send("POST", "/v1/landings".into(), own).await, 200);
 }
 
+#[tokio::test]
+async fn neither_registration_route_can_upgrade_a_watch_on_another_host() {
+    let mut world = World::new("different-host").await;
+    world.session("w1").await;
+    world.session("w2").await;
+    let enterprise = "https://git.example/vaportown/vapor/pull/84";
+    let watch = json!({
+        "repo": REPO, "pr": PR, "url": enterprise, "session_id": "w1", "merge": false
+    });
+    let (status, body) = world.call("POST", "/v1/landings", Some(watch)).await;
+    assert_eq!(status, 200, "{body}");
+    let id = serde_json::from_str::<Value>(&body).unwrap()["landing"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = world.state.vapor_store().unwrap();
+    let before = db.landing(&id).unwrap().unwrap();
+    let reads = world.forge.reads();
+    let mut request = json!({
+        "repo": REPO, "pr": PR, "session_id": "w2",
+        "merge": true, "upgrade_merge": true, "merge_method": "rebase"
+    });
+    for route in ["/v1/landings", "/v1/landings/wait"] {
+        for url in [
+            "",
+            "https://github.com/vaportown/vapor/pull/84",
+            "https://other.example/vaportown/vapor/pull/84",
+        ] {
+            request["url"] = url.into();
+            let (status, body) = world.call("POST", route, Some(request.clone())).await;
+            assert_eq!(status, 409, "{route} {url}: {body}");
+            assert!(body.contains("host"), "{body}");
+            assert_eq!(db.landing(&id).unwrap().unwrap(), before);
+        }
+    }
+    assert_eq!(world.forge.reads(), reads);
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+
+    request["url"] = "https://GIT.example/VaporTown/Vapor/pull/84/files".into();
+    request["session_id"] = "w1".into();
+    let (status, body) = world.call("POST", "/v1/landings", Some(request)).await;
+    assert_eq!(status, 200, "{body}");
+    let after = db.landing(&id).unwrap().unwrap();
+    assert!(after.merge);
+    assert_eq!(after.url, enterprise);
+    assert_eq!(after.merge_method, "rebase");
+}
+
 // One pull request has one landing, however its repository's name is typed.
 #[tokio::test]
 async fn a_repository_typed_in_another_case_joins_the_same_landing() {
