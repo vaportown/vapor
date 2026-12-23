@@ -263,6 +263,13 @@ fn hire() -> Value {
     json!([{"do": "start", "client": "claude", "model": "opus", "brief": brief}])
 }
 
+/// A daemon on the database in this folder.
+fn daemon(home: &Path) -> DaemonState {
+    let pool = Some(home.join("pool.json"));
+    let state = DaemonState::load_or_new(Default::default(), pool, None).unwrap();
+    state.with_home_dir(home.into())
+}
+
 struct Bed {
     home: tempfile::TempDir,
     desk: Desk,
@@ -273,8 +280,7 @@ struct Bed {
 impl Bed {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let state = DaemonState::new(Default::default(), None, None);
-        let state = state.with_home_dir(home.path().to_path_buf());
+        let state = daemon(home.path());
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -301,10 +307,8 @@ impl Bed {
 
     /// The daemon stops, and another one opens the same database.
     fn restart(&mut self) {
-        let old = self.desk.state.clone();
         self.desk.stop();
-        let state = old.restarted().with_home_dir(self.home.path().into());
-        state.reload_tasks();
+        let state = daemon(self.home.path());
         let (begins, begun) = mpsc::channel();
         let stand = Arc::new(Stand {
             state: state.clone(),
@@ -466,6 +470,7 @@ impl Bed {
 
 // ---- The five failures ----
 
+// [missions.recover]
 #[test]
 fn a_worker_that_crashes_goes_on_with_its_conversation() {
     let bed = Bed::new();
@@ -537,6 +542,7 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
     assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
 }
 
+// [missions.start-once]
 #[test]
 fn a_start_that_nobody_heard_of_happens_once() {
     let mut bed = Bed::new();
@@ -604,6 +610,7 @@ fn a_session_whose_new_pane_never_opens_can_still_open_later() {
     assert_eq!(bed.worker(&id).stage, Stage::Open);
 }
 
+// [missions.wait]
 #[test]
 fn nothing_runs_while_every_login_is_empty_and_whoever_waits_longest_goes_first() {
     let bed = Bed::new();

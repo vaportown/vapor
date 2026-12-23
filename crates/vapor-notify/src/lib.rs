@@ -9,7 +9,6 @@
 //! is unresolved, its key names no other unresolved record, so a need reported
 //! again updates the record it opened.
 
-pub mod form;
 pub mod machine;
 pub mod menu;
 pub mod record;
@@ -24,8 +23,6 @@ pub use record::{
 pub const NOTIFICATIONS_FEATURE: &str = "notifications";
 /// The feature a daemon lists that keeps the answer to a request for one permission.
 pub const DECISIONS_FEATURE: &str = "paired-session-decisions-v1";
-/// A local person can submit a mailbox answer bound to the displayed host and version.
-pub const LOCAL_ANSWER_FEATURE: &str = "local-notification-answer-v1";
 
 /// The key of the record a session's reported need opens: one per session and need,
 /// so the need reported again updates it.

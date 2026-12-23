@@ -6,12 +6,14 @@
 //! rely on. `checked_name_text` passes its text through until its callers let go of it.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
+use crate::events_v2::Guard;
 use crate::http::Peer;
 use crate::state::DaemonState;
+use crate::tokens::Writer;
 
 impl DaemonState {
     pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
@@ -69,6 +71,65 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
             "sessions are running and the daemon could not tell which process sent this request",
         )),
     }
+}
+
+/// The process of a session's wrapper, while it runs. `session` is the ID of its record or of
+/// its wrapper.
+pub(crate) fn wrapper(state: &DaemonState, session: &str) -> Option<u32> {
+    let task = state
+        .get_task(session)
+        .or_else(|| state.get_task(&state.task_id_for_session(session)?))?;
+    task.pid
+        .filter(|pid| vapor_os::process::is_alive(*pid) == Some(true))
+}
+
+/// Refuses a request that no program of this session sent: neither its wrapper nor anything
+/// that runs under it.
+pub(crate) fn from_session(
+    state: &DaemonState,
+    peer: Option<Peer>,
+    session: &str,
+) -> Result<(), Refused> {
+    // A request handed to the router in-process has no connection to look at.
+    let Some(peer) = peer else { return Ok(()) };
+    let own = wrapper(state, session).is_some_and(|wrapper| match peer {
+        Peer::Process(pid) => vapor_os::peer::descends_from(pid, &[wrapper]) == Some(true),
+        Peer::Tcp { server, client } => vapor_os::peer::held_under(wrapper, client, server),
+        Peer::Unknown => false,
+    });
+    if own {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        "only a program that runs in this session can do this",
+    ))
+}
+
+/// Refuses a request about what belongs to `session`, such as its inbox, unless that session
+/// or the person sends it. A wrapper sends no token here, so its process counts.
+pub(crate) fn from_itself_or_the_person(
+    state: &DaemonState,
+    guard: &Guard,
+    headers: &HeaderMap,
+    peer: Option<Peer>,
+    session: &str,
+) -> Result<(), Refused> {
+    let writer = guard.authenticated_writer(headers).ok();
+    let own = match &writer {
+        Some(Writer::Wrapper { session: by } | Writer::Session { session: by }) => by == session,
+        _ => peer.is_none_or(|peer| wrapper(state, session).is_some_and(|pid| peer.is(pid))),
+    };
+    if own {
+        return Ok(());
+    }
+    if writer == Some(Writer::Person) {
+        return not_from_a_session(state, peer.map(|peer| peer.named_by(headers)));
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        "only the session itself and the person at this computer can do this",
+    ))
 }
 
 #[cfg(test)]

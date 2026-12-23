@@ -14,7 +14,6 @@ use vapor_notify::{
     Answer, AnswerKind, AnswerPath, Content, DECISIONS_FEATURE, How, Kind, Need, Origin, Reason,
     Refs, Request, RequestAction, Resolution, State, Urgency,
 };
-use vapor_proto::panel::{Panel, Subject};
 
 const USAGE: &str =
     "Use `vapor ask --permission \"Describe one action and its target\" [--wait 1..300]`.";
@@ -61,7 +60,7 @@ impl Ask {
         })
     }
 
-    fn declaration(&self, subject: &Subject, expires: Timestamp) -> Content {
+    fn declaration(&self, expires: Timestamp) -> Content {
         Content {
             kind: Kind::NeedsYou,
             need: Some(Need::Permission),
@@ -74,10 +73,7 @@ impl Ask {
             body: None,
             detail: None,
             group: None,
-            refs: Refs {
-                session: Some(subject.id.clone()),
-                ..Refs::default()
-            },
+            refs: Refs::default(),
             request: Some(Request {
                 answer: Some(Answer {
                     kind: AnswerKind::Approval,
@@ -87,7 +83,7 @@ impl Ask {
                 expires: Some(expires),
                 purpose: None,
                 answer_action: None,
-                actions: [("allow_once", "Allow once"), ("reject_once", "Reject once")]
+                actions: [("allow_once", "Allow once"), ("reject_once", "Reject")]
                     .into_iter()
                     .map(|(id, label)| RequestAction {
                         id: id.into(),
@@ -163,30 +159,6 @@ impl Record {
     }
 }
 
-// The host checks the wrapper ID against the session credential and supplies
-// the attached record ID. Never accept a caller-supplied task or a person token.
-async fn subject(client: &VaporClient, wrapper: &str) -> Result<Subject, &'static str> {
-    let bytes = client
-        .actor_response(
-            "POST",
-            "/v1/panel/read",
-            Some(b"{}"),
-            client.bearer_token(),
-            Some(wrapper),
-            Box::new(|| Err(SESSION.into())),
-        )
-        .await
-        .map_err(|_| SESSION)?;
-    let panel: Panel = serde_json::from_slice(&bytes).map_err(|_| SESSION)?;
-    if !panel.subject.valid()
-        || panel.subject.kind != vapor_proto::panel::Kind::Session
-        || crate::mission::is_run_id(&panel.subject.id)
-    {
-        return Err(SESSION);
-    }
-    Ok(panel.subject)
-}
-
 fn now() -> Result<Timestamp, &'static str> {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -198,7 +170,6 @@ fn now() -> Result<Timestamp, &'static str> {
 }
 
 pub(super) async fn run(ask: &Ask) -> Result<i32, String> {
-    let wrapper = std::env::var(crate::swap::SESSION_ID_ENV).map_err(|_| SESSION)?;
     let client = VaporClient::local_from_env()?;
     let endpoint = client.endpoint().filter(|e| !e.is_tls()).ok_or(SESSION)?;
     // Only the private wrapper link can vouch for an endpoint override.
@@ -207,6 +178,7 @@ pub(super) async fn run(ask: &Ask) -> Result<i32, String> {
     {
         return Err(SESSION.into());
     }
+    // The daemon takes the session from its token. The person's token never asks for one.
     let token = session_access::for_delivery(endpoint)
         .await
         .map_err(|_| SESSION)?;
@@ -216,25 +188,17 @@ pub(super) async fn run(ask: &Ask) -> Result<i32, String> {
     {
         return Err(SESSION.into());
     }
-    let client = client.with_bearer_token(Some(token.to_string()));
-    let owner = subject(&client, &wrapper).await?;
-    if std::env::var_os("VAPOR_TASK_ID").is_some_and(|id| id != std::ffi::OsStr::new(&owner.id)) {
-        return Err(SESSION.into());
-    }
     let (status, bytes) = client
         .v2_get("/v2/meta", IO_TIMEOUT)
         .await
         .map_err(|_| SESSION)?;
     let meta: vapor_events::Meta = serde_json::from_slice(&bytes).map_err(|_| SESSION)?;
-    if status != 200
-        || meta.host != owner.host_id
-        || !meta.features.iter().any(|f| f.name == DECISIONS_FEATURE)
-    {
+    if status != 200 || !meta.features.iter().any(|f| f.name == DECISIONS_FEATURE) {
         return Err("This host does not offer one-time permission requests.".into());
     }
     match tokio::time::timeout(
         Duration::from_secs(ask.seconds),
-        exchange(ask, &client, &wrapper, &owner),
+        exchange(ask, &client, &meta.host),
     )
     .await
     {
@@ -246,33 +210,25 @@ pub(super) async fn run(ask: &Ask) -> Result<i32, String> {
     }
 }
 
-async fn exchange(
-    ask: &Ask,
-    client: &VaporClient,
-    wrapper: &str,
-    owner: &Subject,
-) -> Result<i32, &'static str> {
+async fn exchange(ask: &Ask, client: &VaporClient, host: &str) -> Result<i32, &'static str> {
     let mut random = [0; 16];
     vapor_os::secrets::fill_random(&mut random).map_err(|_| UNCONFIRMED)?;
     let nonce = format!("{:032x}", u128::from_be_bytes(random));
-    let key = format!("session/{}/ask/{nonce}", owner.id);
     let start = now()?;
     // The whole call ends by this deadline, and so does the request.
     let expires = Timestamp::from_millis(start.millis() + ask.seconds * 1000);
-    let expected = ask.declaration(owner, expires);
+    let mut expected = ask.declaration(expires);
     let body = json!({"request_id":nonce, "title":expected.title, "need":expected.need, "request":expected.request});
-    let (status, bytes) = client
-        .v2_send(
-            "POST",
-            "/v2/notifications",
-            Some(body.to_string().as_bytes()),
-            client.bearer_token(),
-            IO_TIMEOUT,
-        )
-        .await
-        .map_err(|_| UNCONFIRMED)?;
+    let body = body.to_string().into_bytes();
+    let path = "/v2/notifications";
+    let sent = crate::shared::send(client, "POST", path, Some(&body), IO_TIMEOUT);
+    let (status, bytes) = sent.await.map_err(|_| UNCONFIRMED)?;
     let opened: Opened = serde_json::from_slice(&bytes).map_err(|_| UNCONFIRMED)?;
     let first = opened.notification;
+    // The daemon names the session that the token belongs to.
+    let session = first.content.refs.session.clone().ok_or(UNCONFIRMED)?;
+    let key = format!("session/{session}/ask/{nonce}");
+    expected.refs.session = Some(session.clone());
     if status != 200
         || !opened.opened
         || !first.matches(&key, &expected)
@@ -294,7 +250,7 @@ async fn exchange(
         .v2_get(&format!("/v2/notifications/{}", first.id), IO_TIMEOUT)
         .await
         .map_err(|_| UNCONFIRMED)?;
-    if status != 200 || bytes.len() > RECORD_LIMIT || subject(client, wrapper).await? != *owner {
+    if status != 200 || bytes.len() > RECORD_LIMIT {
         return Err(UNCONFIRMED);
     }
     let record: Record = serde_json::from_slice(&bytes).map_err(|_| UNCONFIRMED)?;
@@ -314,7 +270,7 @@ async fn exchange(
     println!(
         "{}",
         json!({
-            "id": record.id, "host": owner.host_id, "session": owner.id,
+            "id": record.id, "host": host, "session": session,
             "title": record.content.title, "expires": expires, "resolution": record.resolution
         })
     );
@@ -355,16 +311,12 @@ mod tests {
     #[test]
     fn a_changed_or_ambiguous_record_cannot_confirm_permission() {
         let time = Timestamp::from_millis;
-        let subject = Subject {
-            kind: vapor_proto::panel::Kind::Session,
-            host_id: "host".into(),
-            id: "task".into(),
-        };
         let ask = Ask {
             title: "Write fixture.txt?".into(),
             seconds: 1,
         };
-        let content = ask.declaration(&subject, time(1100));
+        let mut content = ask.declaration(time(1100));
+        content.refs.session = Some("task".into());
         content.check().unwrap();
         let fresh = || Record {
             id: "ntf_fixture".into(),
