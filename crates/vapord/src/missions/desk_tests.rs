@@ -16,7 +16,8 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Family, MissionAct};
 use vapor_proto::missions::{Author, EntryKind, FACET, facet};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, SessionId,
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, NATIVE_SESSION_FACET, ProviderKind,
+    QuotaWindow, SessionId, UsageSnapshot,
 };
 use vapor_providers::rex_recovery::{Checkpoint, Options, eligible};
 use vapor_store::missions::NewMission;
@@ -253,7 +254,7 @@ impl Hands for Stand {
             command,
             input: job.prompt.into(),
             provider: ProviderKind::Claude,
-            brain: None,
+            forget: None,
         })
     }
 }
@@ -1349,6 +1350,31 @@ fn a_real_client_takes_a_turn() {
     let bed = Bed::new();
     let clock = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
     *lock(&bed.stand.now) = clock;
+    let providers = [
+        ("claude", ProviderKind::Claude),
+        ("codex", ProviderKind::Codex),
+        ("antigravity", ProviderKind::Antigravity),
+    ];
+    let mut login = bed.stand.logins().remove(0);
+    let meter = |hours, window_secs| QuotaWindow {
+        used: BasisPoints(4_000),
+        resets_at_secs: Some(clock + hours * 3_600),
+        window_secs,
+    };
+    login.usage = Some(UsageSnapshot {
+        observed_at_secs: clock,
+        five_hour: Some(meter(3, 18_000)),
+        weekly: Some(meter(80, 604_800)),
+        groups: Vec::new(),
+        earned_reset_available: false,
+    });
+    // The facts say which models have room for a worker.
+    for (name, provider) in providers {
+        login.id = AccountId(format!("{name}:known"));
+        login.provider = provider;
+        let known = bed.stand.state.upsert_account(login.clone());
+        bed.stand.tokio.block_on(known).unwrap();
+    }
     let app = bed.home.path().join("work");
     std::fs::create_dir_all(&app).unwrap();
     git(&app, &["init", "-q", "-b", "main"]);
@@ -1384,14 +1410,9 @@ fn a_real_client_takes_a_turn() {
         };
         bed.db().add_to_mission(&id, &entry, bed.now()).unwrap();
     }
-    let provider = match client {
-        "claude" => ProviderKind::Claude,
-        "codex" => ProviderKind::Codex,
-        _ => ProviderKind::Antigravity,
-    };
-    let mut login = bed.stand.logins().remove(0);
+    let mut providers = providers.into_iter();
+    login.provider = providers.find(|(name, _)| *name == client).unwrap().1;
     login.id = AccountId(format!("{client}:real"));
-    login.provider = provider;
     login.config_dir = Some(folder.into());
     bed.stand.world().real = Some(login);
     let before = bed.turns().len();

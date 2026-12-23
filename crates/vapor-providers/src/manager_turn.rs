@@ -3,10 +3,15 @@
 
 //! One turn of a mission's manager.
 //!
-//! A client runs once, without a screen, and ends with one answer in a fixed shape. It gets
-//! tools that read, the turn's own folder, and the mission's folder. Its environment holds no
-//! token of Vapor's, and it keeps no conversation. So a turn that fails, hangs, or answers
-//! nonsense has changed nothing, and the next one can run on any other login.
+//! A client runs once, without a screen, and ends with one answer in a fixed shape. Its
+//! environment holds no token of Vapor's, and it keeps no conversation. So a turn that fails,
+//! hangs, or answers nonsense has changed nothing, and the next one can run on any other login.
+//!
+//! A repository, or what a worker wrote, may hold words that ask for something else. So no
+//! client gets a tool that runs, writes, or fetches. Claude Code can read, because it keeps to
+//! the folders that it gets. Codex reads with a shell, which sees the whole disk, and
+//! Antigravity asks before it reads, which nobody can answer here. Both get no tools, and
+//! everything they need is in the prompt.
 
 mod facts;
 
@@ -23,6 +28,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 use vapor_core::missions::Outcome;
+use vapor_os::command_output::capture;
 use vapor_os::process::{kill_group, own_group};
 use vapor_proto::home::Secs;
 use vapor_proto::missions::ManagerAnswer;
@@ -30,6 +36,9 @@ use vapor_proto::{AccountRecord, ProviderKind, is_conversation_id};
 
 /// How often a running turn looks whether it has to stop.
 const TICK: Duration = Duration::from_millis(200);
+/// How long a client may take to remove a conversation. With 2,000 of them it took 2 to 12
+/// seconds.
+const CLEANING: Duration = Duration::from_secs(60);
 /// The longest line that can matter. A client may print the whole output of a command.
 const LINE: usize = 1024 * 1024;
 /// How much of an error matters.
@@ -103,14 +112,17 @@ const CODEX: &[&str] = &[
     "--skip-git-repo-check",
     "--no-subagents",
     "-c",
+    r#"approval_policy="never""#,
+    "-c",
     r#"web_search="disabled""#,
     "-c",
     "mcp_servers={}",
     "--json",
 ];
 
-/// Its shell stays, because it reads files with that. The sandbox keeps it from writing.
 const CODEX_OFF: &[&str] = &[
+    "shell_tool",
+    "unified_exec",
     "browser_use",
     "computer_use",
     "apps",
@@ -121,17 +133,37 @@ const CODEX_OFF: &[&str] = &[
     "goals",
 ];
 
+/// Without an agent of its own it would search the web and start other agents, which no rule
+/// here can stop. The rules are for what a later version may add. Paid credits stay unused.
 const ANTIGRAVITY: &[&str] = &[
     "--sandbox",
     "--no-server",
     "--disable-slash-commands",
+    "--agent",
+    "vapor-manager",
     "--settings",
-    r#"{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"allow":["read_file(*)"],"deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#,
+    r#"{"agentMode":"","toolPermission":"strict","useG1Credits":false,"allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}"#,
     "--input-format",
     "stream-json",
     "--output-format",
     "stream-json",
 ];
+
+/// That agent, for the file `vapor-manager.md` in the turn's folder.
+const AGENT: &str = r#"---
+name: vapor-manager
+description: "Decide what a mission does next"
+mainAgent: true
+subagent: false
+excludeDefaultComponents: true
+tools: []
+mcpServers: []
+model: inherit
+commandExecutionPolicy: "off"
+---
+
+Return only the requested JSON.
+"#;
 
 /// Whether this client is on this computer.
 pub fn installed(provider: ProviderKind) -> bool {
@@ -150,11 +182,11 @@ pub struct Job<'a> {
     pub model: &'a [String],
     /// Holds what [`Facts::write`] wrote.
     pub dir: &'a Path,
-    /// The mission's folder.
-    pub folder: &'a Path,
+    /// The folders of the mission and of its workers, for a client that can read.
+    pub folders: &'a [&'a Path],
     pub prompt: &'a str,
     /// From [`Facts::shape`].
-    pub shape: &'a Value,
+    pub shape: &'a str,
     /// The person's home folder.
     pub home: &'a Path,
 }
@@ -165,9 +197,16 @@ pub struct Call {
     /// What it reads from its standard input.
     pub input: String,
     pub provider: ProviderKind,
-    /// Where Antigravity keeps conversations. The one of this turn goes when it is over, so
-    /// that the person's own list stays theirs.
-    pub brain: Option<PathBuf>,
+    /// How to remove the conversation of this turn when the client keeps it, so that the
+    /// person's own list stays theirs.
+    pub forget: Option<Forget>,
+}
+
+/// Antigravity removes a conversation by itself when it is asked to by its ID.
+pub struct Forget {
+    command: Command,
+    /// The folders of all its conversations.
+    brain: PathBuf,
 }
 
 impl Job<'_> {
@@ -182,22 +221,26 @@ impl Job<'_> {
 
     fn call_with(&self, program: &Path, env: Vec<(String, String)>) -> Result<Call, String> {
         let provider = self.login.provider;
-        let mut command = Command::new(program);
-        clean(command.current_dir(self.dir), env);
+        let new = |env| {
+            let mut command = Command::new(program);
+            clean(command.current_dir(self.dir), env);
+            command
+        };
+        let mut command = new(env.clone());
         let mut input = self.prompt.to_owned();
-        let mut brain = None;
-        // A folder that is gone would stop the client. The manager reads that it is gone.
-        let folder = self.folder.is_dir().then_some(self.folder);
-        let folder = folder.into_iter().flat_map(|f| [Path::new("--add-dir"), f]);
+        let mut forget = None;
         match provider {
             ProviderKind::Claude => {
                 command.args(CLAUDE).args(self.model);
-                command.arg("--json-schema").arg(self.shape.to_string());
-                command.args(folder);
+                command.arg("--json-schema").arg(self.shape);
+                // A folder that is gone would stop the client.
+                for folder in self.folders.iter().filter(|folder| folder.is_dir()) {
+                    command.arg("--add-dir").arg(folder);
+                }
             }
             ProviderKind::Codex => {
                 let shape = self.dir.join("answer.json");
-                std::fs::write(&shape, self.shape.to_string()).map_err(|e| e.to_string())?;
+                std::fs::write(&shape, self.shape).map_err(|e| e.to_string())?;
                 command.args(CODEX);
                 command.args(CODEX_OFF.iter().flat_map(|off| ["--disable", *off]));
                 command.arg("--output-schema").arg(shape);
@@ -206,18 +249,25 @@ impl Job<'_> {
             // Its own way to fix the shape gets in the way of plain JSON, so it only gets the
             // words.
             ProviderKind::Antigravity => {
-                command.args(ANTIGRAVITY).args(self.model).args(folder);
+                let agents = self.dir.join(".agents/agents");
+                std::fs::create_dir_all(&agents)
+                    .and_then(|()| std::fs::write(agents.join("vapor-manager.md"), AGENT))
+                    .map_err(|e| e.to_string())?;
+                command.args(ANTIGRAVITY).args(self.model);
                 command.args(["--print", ""]);
                 let frame = json!({"event": "user", "message": {"content": self.prompt}});
                 input = format!("{frame}\n");
-                brain = Some(own_folder(self.login, self.home).join("brain"));
+                let mut command = new(env);
+                command.args(["conversations", "clean", "--yes"]);
+                let brain = own_folder(self.login, self.home).join("brain");
+                forget = Some(Forget { command, brain });
             }
         }
         Ok(Call {
             command,
             input,
             provider,
-            brain,
+            forget,
         })
     }
 }
@@ -316,19 +366,22 @@ impl Call {
             }
         };
         drop(running);
-        if let (Some(brain), Some(id)) = (&self.brain, &said.kept) {
-            forget(&brain.join(id), began);
+        if let (Some(forget), Some(id)) = (self.forget, &said.kept) {
+            forget.run(id, began);
         }
         outcome
     }
 }
 
-/// Removes the folder of a conversation that is newer than `began`.
-fn forget(conversation: &Path, began: SystemTime) {
-    let made = std::fs::symlink_metadata(conversation)
-        .and_then(|at| at.created().or_else(|_| at.modified()));
-    if made.is_ok_and(|made| made + Duration::from_secs(2) >= began) {
-        let _ = std::fs::remove_dir_all(conversation);
+impl Forget {
+    /// Removes the conversation `id` if it is newer than `began`.
+    fn run(mut self, id: &str, began: SystemTime) {
+        let made = std::fs::symlink_metadata(self.brain.join(id))
+            .and_then(|at| at.created().or_else(|_| at.modified()));
+        if made.is_ok_and(|made| made + Duration::from_secs(2) >= began) {
+            let until = Instant::now() + CLEANING;
+            let _ = capture(self.command.arg(id), LINE, || Instant::now() >= until);
+        }
     }
 }
 
@@ -396,7 +449,7 @@ impl Said {
             }
             (ProviderKind::Codex, Some("turn.completed"), _) => self.done = true,
             (ProviderKind::Antigravity, _, Some("init")) => {
-                let id = frame["session_id"].as_str();
+                let id = frame["conversation_id"].as_str();
                 self.kept = id.filter(|id| is_conversation_id(id)).map(str::to_owned);
             }
             (ProviderKind::Antigravity, _, Some("result")) => {
