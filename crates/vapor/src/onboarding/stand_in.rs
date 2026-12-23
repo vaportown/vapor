@@ -305,11 +305,29 @@ pub(crate) fn alone<F: Future<Output = ()>>(test: impl FnOnce(Home) -> F) {
     alone_in_shell(&[], test);
 }
 
+/// Like [`alone`], in a pane of Rex.
+pub(crate) fn alone_in_rex<F: Future<Output = ()>>(test: impl FnOnce(Home) -> F) {
+    let pane = [("TERM_PROGRAM", "rex"), ("REX_BLOCK", "pane")];
+    alone_with(|_| pane.map(|(name, value)| (name, value.into())), test);
+}
+
 /// Like [`alone`], in a shell that names folders below the home folder.
 pub(crate) fn alone_in_shell<F: Future<Output = ()>>(
     folders: &[(&str, &str)],
     test: impl FnOnce(Home) -> F,
 ) {
+    let below = |home: PathBuf| {
+        let folders = folders.iter();
+        folders.map(move |(name, folder)| (*name, home.join(folder)))
+    };
+    alone_with(below, test);
+}
+
+fn alone_with<'a, V, F>(variables: impl FnOnce(PathBuf) -> V, test: impl FnOnce(Home) -> F)
+where
+    V: IntoIterator<Item = (&'a str, PathBuf)>,
+    F: Future<Output = ()>,
+{
     const HOME: &str = "VAPOR_SIGN_IN_TEST_HOME";
     if let Some(home) = env::var_os(HOME) {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -324,11 +342,7 @@ pub(crate) fn alone_in_shell<F: Future<Output = ()>>(
         .env_clear()
         .envs(home.furnish(at))
         .env(HOME, &home.0)
-        .envs(
-            folders
-                .iter()
-                .map(|(name, below)| (name, home.0.join(below))),
-        )
+        .envs(variables(home.0.clone()))
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&ended.stdout);
