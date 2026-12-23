@@ -12183,14 +12183,20 @@ perl -0777 -e '
     }
 
     fn real_pty_follows_up_after_completed_turn_and_only_once() {
-        check_completed_followup(false);
+        check_completed_followup(false, false);
     }
 
     fn real_pty_a_split_clear_while_working_retires_the_launch_goal() {
-        check_completed_followup(true);
+        check_completed_followup(true, false);
     }
 
-    fn check_completed_followup(reset: bool) {
+    /// The client leaves the words in its editor at the first Enter. The session says that they
+    /// wait there until the next one works.
+    fn real_pty_a_followup_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter() {
+        check_completed_followup(false, true);
+    }
+
+    fn check_completed_followup(reset: bool, ignored: bool) {
         let dir = unique_temp_dir("auto-followup");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -12231,7 +12237,7 @@ perl -0777 -e '
                  cat '{idle}'\n\
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
                  cat '{draft}'\n\
-                 stty raw -echo min 0 time 9\n\
+                 {ignore}\n\
                  {read}\n\
                  cat '{working}'\n\
                  sleep 0.05\n\
@@ -12242,6 +12248,11 @@ perl -0777 -e '
                  exit 0\n",
                 size = expected_line.len(),
                 draft = frame_file(&dir, "echo", &draft),
+                ignore = if ignored {
+                    format!("stty raw -echo min 0 time 90\n{}", read_key("ignored"))
+                } else {
+                    "stty raw -echo min 0 time 9".into()
+                },
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
@@ -12260,6 +12271,9 @@ perl -0777 -e '
         config.pace = fast_pace();
         config.pace.idle_settle = Duration::from_millis(40);
         config.pace.idle_recheck = Duration::from_millis(30);
+        if ignored {
+            config.pace.text_waits = Duration::from_millis(200);
+        }
 
         let judge_calls = Arc::new(AtomicU64::new(0));
         let calls_ref = Arc::clone(&judge_calls);
@@ -12270,7 +12284,9 @@ perl -0777 -e '
         let (input, typed) = mpsc::channel();
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -12310,6 +12326,17 @@ perl -0777 -e '
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(saw_launch.load(Ordering::SeqCst), !reset);
+        let events = events.lock().unwrap();
+        let mut statuses = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => Some(attention.as_ref()),
+            _ => None,
+        });
+        let waits = "Text that Vapor typed waits in the editor. Press Enter to send it.";
+        let asked = statuses.any(|why| why.is_some_and(|why| why.message == waits));
+        assert_eq!(asked, ignored, "{events:?}");
+        if asked {
+            assert_eq!(statuses.next(), Some(None), "it was taken back: {events:?}");
+        }
         assert!(
             saw_remaining.load(Ordering::SeqCst),
             "judge prompt should carry the completed assistant response"
@@ -15541,6 +15568,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_rotation_resumes_a_reopened_session_on_the_next_harness,
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_a_split_clear_while_working_retires_the_launch_goal,
+        real_pty_a_followup_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_pro_quota_continues_once_on_codex,

@@ -16,7 +16,7 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, left, outlook, speed};
 use vapor_proto::home::{
-    Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window,
+    Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Outlook, Secs, Usage, Window,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -50,6 +50,8 @@ pub(super) struct Facts {
     pub claims: bool,
     /// Vapor signs a parked login in once the active one is empty.
     pub switches: bool,
+    /// The sessions of a client whose logins are all empty go on in another one.
+    pub crosses: bool,
     /// A mission is active, and its manager's reserve is held back.
     pub reserve: bool,
 }
@@ -169,21 +171,26 @@ impl Facts {
         };
         let mut grouped = logins.clone();
         grouped.sort_by_key(place);
+        // One login anywhere is enough for the managers.
+        let reserve = |mine: Client| {
+            let elsewhere =
+                |row: &AccountRecord| client(row.provider) != mine && holders.contains(&row.id);
+            self.reserve && !self.rows.iter().any(elsewhere)
+        };
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let (mine, meters) = (logins[0].client, &meters[&logins[0].client]);
-            // One login anywhere is enough for the managers.
-            let elsewhere =
-                |row: &AccountRecord| client(row.provider) != mine && holders.contains(&row.id);
-            let reserve = self.reserve && !self.rows.iter().any(elsewhere);
             ClientUse {
                 client: mine,
-                outlook: outlook(meters, now, reserve),
+                outlook: outlook(meters, now, reserve(mine)),
                 left: left(meters, now),
                 next: next(logins, self.switches).map(|login| login.id.clone()),
             }
         });
-        let clients = clients.collect();
+        let mut clients: Vec<_> = clients.collect();
+        if self.crosses {
+            count_moved_work(&mut clients, &meters, now, reserve);
+        }
         let meters: Vec<_> = meters.into_values().flatten().collect();
         Usage {
             outlook: outlook(&meters, now, self.reserve),
@@ -208,6 +215,39 @@ impl Facts {
         let unsure = *state == LoginState::Unknown && row.readiness != AccountReadiness::Ready;
         let known = self.trouble.get(&row.id).cloned();
         known.or_else(|| unsure.then(|| "Vapor couldn't tell who is signed in".into()))
+    }
+}
+
+/// The sessions of an empty client go on in the first one with room, Antigravity last. If that
+/// runs out before the other is back, it had to do the work of both.
+fn count_moved_work(
+    clients: &mut [ClientUse],
+    meters: &BTreeMap<Client, Vec<Meter>>,
+    now: Secs,
+    reserve: impl Fn(Client) -> bool,
+) {
+    let (mut work, mut back) = (Vec::new(), Secs::MAX);
+    for of in clients.iter() {
+        if let Outlook::Empty { resets, .. } = of.outlook {
+            let own = meters[&of.client].iter().cloned();
+            work.extend(own.map(|meter| Meter {
+                usable: false,
+                ..meter
+            }));
+            back = back.min(resets.unwrap_or(Secs::MAX));
+        }
+    }
+    let room = |of: &&mut ClientUse| {
+        of.left.is_some_and(|left| left > 0) && !matches!(of.outlook, Outlook::Empty { .. })
+    };
+    let takes = clients.iter_mut().filter(room);
+    let takes = takes.min_by_key(|of| of.client == Client::Antigravity);
+    if let Some(of) = takes.filter(|_| !work.is_empty()) {
+        work.extend_from_slice(&meters[&of.client]);
+        let both = outlook(&work, now, reserve(of.client));
+        if matches!(both, Outlook::Depleted { at, .. } if at < back) {
+            of.outlook = both;
+        }
     }
 }
 
@@ -372,7 +412,6 @@ mod tests {
     use vapor_core::contracts::RoutingPolicy;
     use vapor_core::lease::PoolLedger;
     use vapor_core::ranking::hold_readiness;
-    use vapor_proto::home::Outlook;
     use vapor_proto::{AcquireLeaseRequest, HostId, ModelTier, QuotaGroup, SessionId};
 
     const NOW: Secs = 1_800_000_000;
@@ -1068,15 +1107,17 @@ mod tests {
         let history = logins.map(|(id, _, _, before, resets)| {
             (AccountId(id.into()), vec![was(before, 3 * HOUR, resets)])
         });
-        let facts = Facts {
+        let history = History::from(history);
+        let mut facts = Facts {
             rows: rows.to_vec(),
             ..Default::default()
         };
-        let usage = facts.read(&History::from(history), NOW);
-        let clients = usage
-            .clients
-            .iter()
-            .map(|of| (of.client, of.left, of.outlook));
+        let read = |facts: &Facts| {
+            let usage = facts.read(&history, NOW);
+            let clients = usage.clients.iter();
+            let clients = clients.map(|of| (of.client, of.left, of.outlook));
+            (clients.collect::<Vec<_>>(), usage.outlook)
+        };
         let depleted = |quarters| Outlook::Depleted {
             at: NOW + quarters * HOUR / 4,
             resets: Some(NOW + 3 * DAY),
@@ -1091,15 +1132,44 @@ mod tests {
             resets: Some(NOW + monday),
             to_claim: 0,
         };
-        // Codex has 70% together, and spends 3% an hour.
-        let expected = [
+        // Codex has 70% together, and spends 3% an hour. The work of all logins is 11% an hour,
+        // and 164% are left for it.
+        let mut expected = [
             (Client::Codex, Some(23), depleted(93)),
             (Client::Antigravity, Some(94), expires),
             (Client::Claude, Some(0), back),
         ];
-        assert_eq!(clients.collect::<Vec<_>>(), expected);
-        // The two do the work of the empty ones as well, which is 11% an hour of 164%.
-        assert_eq!(usage.outlook, depleted(59));
+        assert_eq!(read(&facts), (expected.to_vec(), depleted(59)));
+
+        // The work of Claude goes to Codex first, so that is empty much earlier.
+        facts.crosses = true;
+        expected[0].2 = depleted(25);
+        assert_eq!(read(&facts), (expected.to_vec(), depleted(59)));
+
+        // At its five-hour limits, Claude is back before that matters.
+        let mut soon = facts.clone();
+        for row in &mut soon.rows[..3] {
+            let usage = row.usage.as_mut().unwrap();
+            usage.weekly = Some(window(100, monday));
+            usage.five_hour = Some(window(0, HOUR));
+        }
+        assert_eq!(read(&soon).0[0].2, depleted(93));
+
+        // Without room in Codex, it goes to Antigravity, which then does everything.
+        for row in &mut facts.rows[3..6] {
+            row.usage = Some(UsageSnapshot {
+                observed_at_secs: NOW,
+                weekly: Some(window(0, 3 * DAY)),
+                ..Default::default()
+            });
+        }
+        let (clients, all) = read(&facts);
+        let end = |outlook| match outlook {
+            Outlook::Depleted { at, .. } => at,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(clients[0].0, Client::Antigravity);
+        assert_eq!(end(clients[0].2), end(all));
     }
 
     #[test]
