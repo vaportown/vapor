@@ -197,6 +197,7 @@ fn say(words: &str) -> Did {
     Did::And(Then::Say(words.into()))
 }
 
+// [queue.first]
 #[test]
 fn the_first_item_stands_with_its_answers_above_the_count_of_the_rest() {
     let home = home([keys(), store(), name(), login()]);
@@ -264,6 +265,7 @@ fn a_long_answer_has_rows_of_its_own_and_is_not_cut() {
     assert_eq!(draw(&queue, &home, PHONE), phone);
 }
 
+// [queue.next]
 #[test]
 fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     let all = home([keys(), store()]);
@@ -410,6 +412,7 @@ fn ticks_go_together_with_the_persons_own_words() {
     assert!(draw(&queue, &home, WIDE).contains(drawn));
 }
 
+// [queue.show-all]
 #[test]
 fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     let mut long = keys();
@@ -446,6 +449,7 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     assert!(draw(&queue, &home, PHONE).contains(">Run ./scripts"));
 }
 
+// [queue.first]
 #[test]
 fn a_wide_pane_has_as_many_items_as_fit_with_their_answers() {
     let mut home = home([keys(), store(), name(), login()]);
@@ -590,6 +594,7 @@ fn script() -> Home {
     home
 }
 
+// [queue.show-all]
 #[test]
 fn a_long_request_stands_beside_its_answers() {
     let home = script();
@@ -766,6 +771,7 @@ fn a_refused_answer_is_still_in_its_field() {
     assert!(draw(&queue, &home, WIDE).contains("\n A\n"));
 }
 
+// [queue.person-answers]
 #[test]
 fn what_arrives_does_not_change_what_the_person_does() {
     let mut now = home([name()]);
@@ -861,6 +867,7 @@ fn asked(screen: &mut Screen) -> Vec<HomeRequest> {
     asked.collect()
 }
 
+// [screen.guard]
 #[test]
 fn a_new_item_ignores_enter_and_taps_for_a_moment() {
     for taps in [false, true] {
@@ -1085,6 +1092,7 @@ proptest! {
 
     // Whatever arrives and whatever the person presses, an answer goes out only by Enter or a
     // tap, for words that were all on screen and stood still, and it says what was on screen.
+    // [queue.person-answers] [queue.show-all]
     #[test]
     fn only_what_was_on_screen_is_answered(acts in proptest::collection::vec(act(), 1..60)) {
         prop_assert_eq!(follow(&acts).map_err(|why| format!("{why}, after {acts:?}")), Ok(()));
