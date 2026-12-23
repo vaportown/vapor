@@ -12,7 +12,7 @@ use crate::view::{
 };
 use vapor_core::usage_outlook::when;
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, LogKind, Mission, MissionAct, MissionState, Place, Secs, Session,
+    Home, HomeReply, HomeRequest, Mission, MissionAct, MissionState, Place, Secs, Session,
     SessionState,
 };
 
@@ -122,16 +122,17 @@ fn count(home: &Home) -> Option<String> {
     }
 }
 
+/// The mark of a session in the same state.
 fn mark(state: MissionState) -> Piece {
-    match state {
-        MissionState::Working => Piece::new(Tone::Working, "●"),
-        MissionState::NeedsYou => Piece::new(Tone::NeedsYou, "◆"),
-        MissionState::WaitingForUsage { .. } => Piece::new(Tone::Low, "◆"),
-        MissionState::Done => Piece::new(Tone::Done, "○"),
+    Piece::state(match state {
+        MissionState::Working => SessionState::Working,
+        MissionState::NeedsYou => SessionState::NeedsYou,
+        MissionState::WaitingForUsage { until } => SessionState::WaitingForUsage { until },
+        MissionState::Done => SessionState::Done,
         MissionState::Resting | MissionState::Paused | MissionState::Archived => {
-            Piece::new(Tone::Dim, "○")
+            return Piece::new(Tone::Dim, "○");
         }
-    }
+    })
 }
 
 /// What a mission does, such as `2 workers`, `no usage until 3pm`, or `paused`. Absent while
@@ -336,7 +337,10 @@ impl Missions {
             under(Line::new(id, vec![Piece::new(Tone::Text, row)]));
         }
         for session in open_workers(mission, home) {
-            let mut line = Line::new(id, vec![worker_mark(session), Piece::new(Tone::Text, " ")]);
+            let mut line = Line::new(
+                id,
+                vec![Piece::state(session.state), Piece::new(Tone::Text, " ")],
+            );
             line.left
                 .push(Piece::new(Tone::Text, session.title.as_str()));
             line.marked = cx.focused && self.at == Row::Worker(id.into(), session.id.clone());
@@ -359,12 +363,8 @@ impl Missions {
         for entry in mission.log.iter().skip(known.into()) {
             let (ago, by) = (age(cx.now, entry.at), cut(&entry.by, 9));
             let text = one_line(&entry.text);
-            let tone = match entry.kind {
-                LogKind::Problem => Tone::Low,
-                _ => Tone::Text,
-            };
             let head = Piece::new(Tone::Dim, format!("{ago:<4} {by:<9} "));
-            under(Line::new(id, vec![head, Piece::new(tone, text)]));
+            under(Line::new(id, vec![head, Piece::new(Tone::Text, text)]));
         }
         let mut actions = Line::new(id, Vec::new());
         for (n, action) in Action::of(mission.state).iter().enumerate() {
@@ -390,15 +390,6 @@ impl Missions {
             })),
             None => Did::Done,
         }
-    }
-}
-
-fn worker_mark(session: &Session) -> Piece {
-    match session.state {
-        SessionState::Working => Piece::new(Tone::Working, "●"),
-        SessionState::NeedsYou => Piece::new(Tone::NeedsYou, "◆"),
-        SessionState::WaitingForUsage { .. } => Piece::new(Tone::Low, "◆"),
-        SessionState::Done | SessionState::Closed => Piece::new(Tone::Done, "○"),
     }
 }
 
