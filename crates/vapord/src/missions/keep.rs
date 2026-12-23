@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
-use vapor_proto::home::Family;
+use vapor_proto::home::{Family, Secs};
 use vapor_proto::missions::{Act, Author, MissionRecord, Status};
 use vapor_store::missions::Managed;
 
