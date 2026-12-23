@@ -2566,6 +2566,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
 // ---- Voice ----
 
 const LISTENS: &str = r#"{"is":"listening"}"#;
+const LEVEL: &str = r#"{"is":"level","level":5}"#;
 const DRAFT: &str = r#"{"is":"draft","text":"settings"}"#;
 const WORDS: &str = r#"{"is":"words","text":"Settings and themes."}"#;
 const OVER: &str = r#"{"is":"over"}"#;
@@ -3056,7 +3057,7 @@ fn act() -> impl Strategy<Value = Act> {
     let items = proptest::collection::vec((0_usize..5, 0_usize..4), 0..5);
     prop_oneof![
         8 => key.prop_map(Act::Key),
-        4 => proptest::sample::select(vec![LISTENS, DRAFT, WORDS, OVER]).prop_map(Act::Hear),
+        4 => proptest::sample::select(vec![LISTENS, LEVEL, DRAFT, WORDS, OVER]).prop_map(Act::Hear),
         4 => (0_usize..40).prop_map(Act::Tap),
         1 => (turns, 0_u16..230).prop_map(|(by, col)| Act::Wheel(by, col)),
         2 => items.prop_map(Act::Feed),
@@ -3138,7 +3139,23 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
         all.extend(says(&spot.what).split_whitespace().map(str::to_owned));
         all.extend(spot.tap.iter().map(|tap| tap.0.clone()));
     }
+    all.extend(keys(frame));
     all
+}
+
+/// The keys of a voice in the last row, as one word.
+fn keys(frame: &Frame) -> Option<String> {
+    let mut rows = frame.rows.iter();
+    let row = rows.find(|row| row.which == Which::Queue && row.key == "foot")?;
+    let voice = |spot: &Spot| {
+        says(&spot.what)
+            .split_whitespace()
+            .any(|word| word == "Voice")
+    };
+    row.spots.iter().any(voice).then(|| {
+        let taps = row.spots.iter().filter(|spot| spot.tap.is_some());
+        taps.map(|spot| says(&spot.what)).collect()
+    })
 }
 
 /// What the last row says that Enter does. A narrow one says only that it does something.
@@ -3205,7 +3222,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
         let mut means = on.take().filter(|_| enter);
         let field = |on: &String| ["Write an answer", "Other…", "Send"].contains(&on.as_str());
         let mut sends = enter && means.as_ref().is_none_or(field);
-        let mut cancels = pressed(Code::Esc);
+        // Elsewhere, Esc has nothing to do with the words that are on their way.
+        let voiced = keys(screen.frame());
+        let mut cancels = pressed(Code::Esc) && voiced.is_some();
         match act {
             Act::Key(key) => screen.input(Input::Key(*key), ms),
             Act::Hear(line) => {
@@ -3227,7 +3246,10 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     let input = match act {
                         Act::Tap(_) => {
                             sends = ["↵ send", "↵", "Send"].contains(&says.as_str());
-                            cancels = says.starts_with("Esc");
+                            // Nobody taps on keys that have only just come.
+                            let since = voiced.as_ref().and_then(|keys| there.get(keys));
+                            let stood = since.is_some_and(|since| ms >= since + 400);
+                            cancels = says.starts_with("Esc") && stood;
                             means = Some(says.clone());
                             Input::Tap { col, row }
                         }
@@ -3425,6 +3447,28 @@ fn a_tap_on_send_sends_spoken_words_and_no_other_tap_does() {
     for place in [0, 1, 2, 3, 5, 6, 7] {
         assert_eq!(tapped(place), Ok(Vec::new()), "place {place}");
     }
+}
+
+/// The time and the meter of a recording change all the time, and a tap on a key beside them
+/// counts.
+// [screen.tap]
+#[test]
+fn a_tap_on_send_counts_while_the_meter_moves() {
+    let key = |code| Act::Key(Key::plain(code));
+    let meter = (0..8).flat_map(|_| [Act::Wait(100), Act::Hear(LEVEL)]);
+    let sent = |place| {
+        let mut acts = vec![
+            Act::Feed(vec![(0, 3)]),
+            key(Code::Down),
+            key(Code::F2),
+            Act::Hear(LISTENS),
+            Act::Hear(DRAFT),
+        ];
+        acts.extend(meter.clone());
+        acts.extend([Act::Tap(place), Act::Hear(WORDS), Act::Hear(OVER)]);
+        follow((160, 50), &acts) == Ok(vec!["n0".to_owned()])
+    };
+    assert_eq!((0..8).filter(|place| sent(*place)).count(), 1);
 }
 
 /// Walks that look wrong at first.
