@@ -3798,7 +3798,7 @@ mod tests {
     ];
 
     /// What a pane `rows` high shows of a request to delete `files` files.
-    fn tall(provider: VtProvider, files: usize, rows: u16) -> ApprovalRequest {
+    fn tall(provider: VtProvider, files: usize, rows: usize) -> ApprovalRequest {
         let mut screen = vapor_vt::VtScreen::new(rows, 80, 0);
         screen.feed(vapor_vt::samples::command_request(provider, files).as_bytes());
         vapor_vt::read_approval_request(provider, &screen).unwrap()
