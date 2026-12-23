@@ -585,6 +585,7 @@ async fn personal(action: Action, prompt: Option<&str>) -> Result<Option<Running
     };
     let root = account.wallet.0.as_path();
     let _ = secrets::protect_process();
+    vapor_os::process::adopt_orphans();
     match action {
         Action::Help
         | Action::Status { .. }
