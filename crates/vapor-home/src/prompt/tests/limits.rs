@@ -387,11 +387,11 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1_000))]
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
     /// Now and then the few walks above miss something, and somebody else finds it.
     #[test]
     #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
-    fn no_word_gets_lost_on_a_thousand_walks(acts in walk()) {
+    fn no_word_gets_lost_on_thousands_of_walks(acts in walk()) {
         every_word_stays(acts)?;
     }
 }
