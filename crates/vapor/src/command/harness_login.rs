@@ -8,7 +8,7 @@
 
 use crate::client::VaporClient;
 use crate::onboarding::logins::{self, Account, Place, Reading, hold, name, needed_sign_in};
-use crate::shared::terminal_safe;
+use crate::shared::{label, terminal_safe};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -157,7 +157,7 @@ impl SignIn {
                 self.discard(&progress).await;
                 return Err(why);
             }
-            println!("\n{why}");
+            println!("\n{}", terminal_safe(&why));
             let again = "Press Enter to try again, or Ctrl+C to stop.";
             if self.person.answer(again).await.is_none() {
                 self.discard(&progress).await;
@@ -192,7 +192,7 @@ impl SignIn {
         if !is_about_the_sign_in(reason) {
             println!(
                 "Vapor doesn't use this login, because it is on hold: {}",
-                terminal_safe(reason)
+                label(reason)
             );
             let question = "Press Enter to end the hold, or type n to keep it.";
             let answer = self.person.answer(question).await;

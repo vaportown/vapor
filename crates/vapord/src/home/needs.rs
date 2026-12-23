@@ -83,7 +83,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
         mission,
         text: text(content),
         detail: content.detail.clone(),
-        reply: reply(content.request.as_ref()),
+        reply: reply(content),
         since: row.life.opened.millis() / 1000,
         seen: row.life.updated.millis().to_string(),
     };
@@ -91,7 +91,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
         let pid = task.and_then(|task| task.pid);
         match state.notifications().menus.shown(session, pid) {
             Shown::Menu { menu, seen } => {
-                let answers = vec![say(ALLOW, "Allow once"), say(REJECT, "Reject")];
+                let answers = [ALLOW, REJECT].into_iter().filter_map(known).collect();
                 need.reply = wire::Reply::One { answers };
                 (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
             }
@@ -153,22 +153,42 @@ fn say(id: &str, label: &str) -> Answer {
     }
 }
 
+/// An answer that Vapor knows, called what it does.
+fn known(id: &str) -> Option<Answer> {
+    let label = match id {
+        ALLOW => "Allow once",
+        "allow_always" => "Always allow",
+        REJECT => "Reject",
+        "reject_always" => "Always reject",
+        "approve" => "Approve",
+        "decline" => "Decline",
+        _ => return None,
+    };
+    Some(say(id, label))
+}
+
 /// How a record can be answered. An option's ID is its place in the list.
-fn reply(request: Option<&Request>) -> wire::Reply {
+fn reply(content: &Content) -> wire::Reply {
+    let request = content.request.as_ref();
     let Some(request) = request.filter(|r| r.answer_path == AnswerPath::Mailbox) else {
         return wire::Reply::Pane;
     };
     let offers = |id: &str| request.actions.iter().any(|action| action.id == id);
-    let options = request.answer.iter().flat_map(|answer| &answer.options);
-    let mut answers: Vec<_> = options
-        .enumerate()
-        .map(|(n, option)| say(&n.to_string(), option))
+    // Only Vapor's own requests may have other words for an answer that it knows.
+    let ours = content.origin.signal == "daemon";
+    let actions = request.actions.iter();
+    let mut answers: Vec<_> = actions
+        .filter_map(|action| match known(&action.id) {
+            Some(_) if ours => Some(say(&action.id, &action.label)),
+            known => known,
+        })
         .collect();
-    for action in &request.actions {
-        match action.id.as_str() {
-            "choose" | "choose_many" | "reply" | "dismiss" | "open" | "view" => {}
-            id => answers.push(say(id, &action.label)),
-        }
+    // The asker's own words stand alone. Beside one of ours, they could say the opposite.
+    let several = answers.is_empty() && offers("choose_many");
+    if answers.is_empty() && (several || offers("choose")) {
+        let options = request.answer.iter().flat_map(|answer| &answer.options);
+        let options = options.enumerate();
+        answers.extend(options.map(|(n, option)| say(&n.to_string(), option)));
     }
     if offers("reply") {
         if answers.is_empty() {
@@ -181,7 +201,7 @@ fn reply(request: Option<&Request>) -> wire::Reply {
     }
     if answers.is_empty() {
         wire::Reply::Pane
-    } else if offers("choose_many") {
+    } else if several {
         wire::Reply::Several { answers }
     } else {
         wire::Reply::One { answers }

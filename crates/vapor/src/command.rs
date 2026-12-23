@@ -40,7 +40,7 @@ mod harness_login;
 mod opencode;
 mod session_marks;
 mod work_list;
-use crate::shared::{account_runway, format_task_state, session_table_header};
+use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -1131,7 +1131,7 @@ pub async fn run_from_env() -> ExitCode {
         Err(err) => {
             use std::io::Write;
             // The terminal that closed during the command can also own stderr.
-            let _ = writeln!(std::io::stderr(), "error: {err}");
+            let _ = writeln!(std::io::stderr(), "error: {}", terminal_safe(&err));
             telemetry.finish(crate::telemetry::Outcome::Failed);
             ExitCode::from(1)
         }
@@ -1176,14 +1176,14 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
             vapor_proto::QuotaWindowName::FiveHour => "5-hour",
             vapor_proto::QuotaWindowName::Weekly => "weekly",
         });
-        group.map_or_else(|| name.to_owned(), |g| format!("{g} {name}"))
+        group.map_or_else(|| name.to_owned(), |g| format!("{} {name}", label(g)))
     };
     let _ = writeln!(text, "Last {since_days} days");
     for row in &history.summaries {
         let _ = write!(
             text,
             "{}  {}  {}: {} resets",
-            row.account_id.0,
+            label(&row.account_id.0),
             row.provider.as_str(),
             window_name(row.window, row.group.as_deref()),
             row.resets
@@ -1211,7 +1211,7 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
             QuotaMarkKind::Reset => write!(
                 text,
                 "{when}  {}  {window} reset {} -> {}",
-                mark.account_id.0,
+                label(&mark.account_id.0),
                 percent(mark.used_before),
                 percent(mark.used_after)
             ),
@@ -1219,7 +1219,7 @@ fn quota_history_text(history: &vapor_proto::HarnessQuotaHistory, since_days: u6
                 write!(
                     text,
                     "{when}  {}  limit reached ({window})",
-                    mark.account_id.0
+                    label(&mark.account_id.0)
                 )
             }
         };
@@ -1244,7 +1244,8 @@ fn harness_health_row(row: &vapor_proto::HarnessHealthSummary) -> String {
         Some(ExclusiveSlotState::Switching) => " · switching slot",
         None => "",
     };
-    let mut text = format!("{}  {}{slot}", row.account_id.0, row.provider.as_str());
+    let id = label(&row.account_id.0);
+    let mut text = format!("{id}  {}{slot}", row.provider.as_str());
     let problems = [
         ("transient errors", row.transient_errors_5m),
         ("early rate limits", row.early_rate_limits_5m),
@@ -1616,7 +1617,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for acc in &snap.accounts {
                 let state = format_readiness(&acc.readiness);
                 let note = harness_notes(acc, snap.generated_at_secs);
-                println!(
+                let row = format!(
                     "{:<24} {:<12} {:<20} {:<10} {:<8} {}{note}",
                     acc.id.0,
                     acc.provider.as_str(),
@@ -1625,6 +1626,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     acc.active_sessions,
                     acc.config_dir.as_deref().unwrap_or("-")
                 );
+                println!("{}", label(&row));
             }
             Ok(0)
         }
@@ -1777,16 +1779,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Switching exclusive login slot to `{account_id}` via Vapor Browser...");
             let resp = client.activate_slot(&AccountId(account_id)).await?;
             if resp.switched {
-                match (&resp.previous_account_id, &resp.email) {
-                    (Some(prev), Some(email)) => println!(
+                let said = match (&resp.previous_account_id, &resp.email) {
+                    (Some(prev), Some(email)) => format!(
                         "Switched from `{}` to `{}` ({email}).",
                         prev.0, resp.account_id.0
                     ),
                     (None, Some(email)) => {
-                        println!("Activated `{}` ({email}).", resp.account_id.0);
+                        format!("Activated `{}` ({email}).", resp.account_id.0)
                     }
-                    _ => println!("Activated `{}`.", resp.account_id.0),
-                }
+                    _ => format!("Activated `{}`.", resp.account_id.0),
+                };
+                println!("{}", label(&said));
                 return Ok(0);
             }
             Err(resp
@@ -1832,7 +1835,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         .unwrap_or_else(|| row.provider.as_str());
                     println!(
                         "{} · {} · {}",
-                        name,
+                        label(name),
                         row.provider.as_str(),
                         import_outcome(row)
                     );
@@ -1843,7 +1846,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 println!("{}", imported_line(stored));
             }
             for skipped in &resp.skipped {
-                println!("Skipped  `{}` (already enrolled)", skipped.0);
+                println!("Skipped  `{}` (already enrolled)", label(&skipped.0));
             }
             let imported = resp.imported.len();
             println!(
@@ -1952,11 +1955,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Active leases:  {}", snap.leases.len());
             for account in &snap.accounts {
                 let note = harness_notes(account, snap.generated_at_secs);
-                println!(
+                let row = format!(
                     "  {} · {}{note}",
                     account.display_name(),
                     account_runway(account)
                 );
+                println!("{}", label(&row));
             }
             Ok(0)
         }
@@ -1971,7 +1975,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Status:    {}", format_claim_reset_status(resp.status));
             println!("Source:    {}", resp.source);
             if let Some(reason) = &resp.reason {
-                println!("Reason:    {reason}");
+                println!("Reason:    {}", label(reason));
             }
             if let Some(url) = &resp.claim_url {
                 println!("Claim URL: {url}");
@@ -2007,10 +2011,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let response = VaporClient::from_env()?
                 .search(&query, project.as_deref())
                 .await?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
-            );
+            let found = serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?;
+            println!("{}", terminal_safe(&found));
             Ok(0)
         }
         Command::RoutedDispatch {
@@ -2055,10 +2057,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let task = resp.task;
             let window = task.rex_window.as_deref().unwrap_or("-");
             let block = task.rex_block.as_deref().unwrap_or("-");
-            println!(
+            let said = format!(
                 "Dispatched `{}` -> {} / {} / {} ({})",
                 task.id, task.project, window, block, task.title
             );
+            println!("{}", label(&said));
             Ok(0)
         }
         Command::SessionResume { ids, all } => {
@@ -2085,16 +2088,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     return Ok(0);
                 }
                 println!("{}", session_table_header());
-                for t in &lost {
-                    println!(
-                        "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
-                        t.id,
-                        format_task_state(t.state),
-                        t.project,
-                        t.provider.as_str(),
-                        t.title,
-                        t.headline
-                    );
+                for task in &lost {
+                    println!("{}", session_row(task));
                 }
                 println!(
                     "\nResume one lost Claude session with `vapor sessions resume <session-id>`, or all with `--all`.\n{CODEX}"
@@ -2110,10 +2105,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             // One at a time: each opens its pane before the next is asked for.
             for id in targets {
                 match client.resume_task(&id).await {
-                    Ok(task) => println!("Resumed `{id}` as `{}` ({})", task.id, task.title),
+                    Ok(task) => {
+                        let said = format!("Resumed `{id}` as `{}` ({})", task.id, task.title);
+                        println!("{}", label(&said));
+                    }
                     Err(err) => {
                         failed += 1;
-                        eprintln!("vapor: {err}");
+                        eprintln!("vapor: {}", terminal_safe(&err));
                     }
                 }
             }
@@ -3187,12 +3185,12 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
 }
 
 fn imported_line(stored: &AccountRecord) -> String {
-    format!(
+    label(&format!(
         "Imported `{}` ({}) -> {}",
         stored.id.0,
         stored.provider.as_str(),
         stored.config_dir.as_deref().unwrap_or("-")
-    )
+    ))
 }
 
 fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {

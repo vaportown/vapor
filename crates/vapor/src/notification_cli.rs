@@ -10,7 +10,7 @@
 mod permission;
 
 use crate::VaporClient;
-use crate::shared::{answer, request_id, terminal_safe, token};
+use crate::shared::{answer, request_id, terminal_safe};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -52,10 +52,10 @@ While a question with the same --key is open, asking again finds it instead of o
 a second one. Once it is answered, the same key asks anew. Keys belong to the session
 that asks.
 
-Use --permission inside a session outside a Mission. Quote one action and its
+Use --permission inside a session outside a mission. Quote one action and its
 target. The person can allow or reject it once. The request expires after 300
 seconds or the --wait interval of 1 to 300 seconds. Only Allow once exits 0.
-Reject once exits 6. Stop on any other result. Vapor never performs the action or
+Reject exits 6. Stop on any other result. Vapor never performs the action or
 changes an approval setting.";
 
 const REPORT_HELP: &str = "Leave the person a report or a problem.
@@ -396,16 +396,10 @@ async fn serves(client: &VaporClient) -> Result<(), String> {
 }
 
 async fn send(client: &VaporClient, path: &str, body: &Value) -> Result<Value, String> {
-    let token = token(client).await?;
-    let (status, reply) = client
-        .v2_send(
-            "POST",
-            path,
-            Some(body.to_string().as_bytes()),
-            Some(&token),
-            Duration::from_secs(10),
-        )
-        .await?;
+    let body = body.to_string();
+    let wait = Duration::from_secs(10);
+    let sent = crate::shared::send(client, "POST", path, Some(body.as_bytes()), wait);
+    let (status, reply) = sent.await?;
     write_result(path, status, &reply)
 }
 
