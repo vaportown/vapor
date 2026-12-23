@@ -196,19 +196,7 @@ impl Eyes {
         let Ok((mut seen, turn, mut news)) = read else {
             return Vec::new();
         };
-        // A session may have closed or left the screen during the read.
-        match self.look.has_changed() {
-            Err(_) => {
-                self.visible.clear();
-                self.published.clear();
-                return Vec::new();
-            }
-            Ok(true) => {
-                let look = self.look.borrow();
-                self.visible.retain(|id, _| look.contains(id));
-            }
-            Ok(false) => {}
-        }
+        self.keep_visible();
         let mut cleared = self.clear_moved();
         seen.retain(|id, _| self.visible.contains_key(id));
         news.retain_mut(|recent| {
@@ -262,11 +250,27 @@ impl Eyes {
             .collect()
     }
 
+    /// A look can change while a read runs. Check it before sending either a
+    /// snapshot or the result, leaving the new look for `due` to schedule.
+    fn keep_visible(&mut self) {
+        match self.look.has_changed() {
+            Ok(false) => {}
+            Ok(true) => {
+                let look = self.look.borrow();
+                self.visible.retain(|id, _| look.contains(id));
+                self.seen.retain(|id, _| self.visible.contains_key(id));
+            }
+            Err(_) => {
+                self.visible.clear();
+                self.seen.clear();
+                self.published.clear();
+            }
+        }
+    }
+
     /// Everything that the screen shows, for when the whole state travels.
     pub(super) fn all(&mut self) -> Vec<Recent> {
-        if self.look.has_changed().is_err() {
-            return Vec::new();
-        }
+        self.keep_visible();
         let mut all = self.clear_moved();
         self.published.retain(|id, _| self.visible.contains_key(id));
         all.extend(self.visible.values().flatten().cloned());
