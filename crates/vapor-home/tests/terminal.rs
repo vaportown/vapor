@@ -333,7 +333,7 @@ fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
     let mut window = Window::open("busy", 80, 30, Some(&saved));
     window.until_shown("missions active");
     window.press(b"@sol Fix the login");
-    window.until_shown("Codex  Sol");
+    window.until_shown("Codex · Sol");
     window.until_shown("Fix the login");
     // What Rex sends when the person closes the tab.
     window.signal("-HUP");
@@ -344,7 +344,7 @@ fn the_next_start_shows_the_last_screen_before_the_daemon_says_anything() {
     let missions = "5 missions active";
     for words in [
         "Fix the login",
-        "Codex  Sol",
+        "Codex · Sol",
         "9 working · 3 done",
         missions,
     ] {
