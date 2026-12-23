@@ -118,7 +118,7 @@ fn drawn(lines: Vec<Line>) -> String {
                 ..
             } => format!("[{}]", text.trim()),
             Piece::Text { text, .. } => text.clone(),
-            Piece::Bar { .. } | Piece::Mark(_) => String::new(),
+            Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => String::new(),
         });
         words.collect()
     };
@@ -1294,7 +1294,7 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     let spots = rows.flat_map(|row| &row.spots);
     let words = spots.filter_map(|spot| match &spot.what {
         What::Words(text, _) => Some(text.as_str().split_whitespace()),
-        What::Bar { .. } | What::Mark(_) => None,
+        What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
     });
     words.flatten().map(str::to_owned).collect()
 }

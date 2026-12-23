@@ -6,7 +6,7 @@
 //! A run-out is an estimate, so it shows the hour. A reset is scheduled, so it keeps its
 //! minutes within a day.
 
-pub use vapor_core::usage_outlook::{about, day, when};
+pub use vapor_core::usage_outlook::{about, day, until, when};
 use vapor_proto::home::{Outlook, Secs};
 
 /// The line above the logins. Before the first login there is none: first run takes its place.
@@ -20,7 +20,7 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     };
     Some(match outlook {
         Outlook::NotSetUp => return None,
-        Outlook::NoneUsable => "All harnesses on hold or signed out".into(),
+        Outlook::NoneUsable => "Every login is on hold or signed out".into(),
         Outlook::NotRead => "Reading usage…".into(),
         Outlook::Depleted {
             at,
@@ -63,6 +63,7 @@ mod tests {
         line(outlook, NOW, 0).unwrap()
     }
 
+    // [usage.line]
     #[test]
     fn each_outlook_has_its_words() {
         let monday = NOW + 3 * DAY + 22 * HOUR;
@@ -110,7 +111,7 @@ mod tests {
         assert_eq!(says(Outlook::TooSoon { left }), "62% left, no forecast yet");
         assert_eq!(
             says(Outlook::NoneUsable),
-            "All harnesses on hold or signed out"
+            "Every login is on hold or signed out"
         );
         assert_eq!(says(Outlook::NotRead), "Reading usage…");
         assert_eq!(line(Outlook::NotSetUp, NOW, 0), None);

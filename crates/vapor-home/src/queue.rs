@@ -692,7 +692,7 @@ impl Queue {
             for line in &mut field {
                 let pieces = line.left.iter_mut().filter_map(|piece| match piece {
                     Piece::Text { tap, .. } => tap.as_mut(),
-                    Piece::Bar { .. } | Piece::Mark(_) => None,
+                    Piece::Bar { .. } | Piece::Curve(_) | Piece::Mark(_) => None,
                 });
                 for tap in line.tap.iter_mut().chain(pieces) {
                     tap.0 = format!("{} {}", tap.0, key(need));
