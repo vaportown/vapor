@@ -506,3 +506,148 @@ the team in the north wants to cook it, and by who eats what
     Continuing automatically at Dec 26 at 7:11pm · esc to cancel ·
     /usage-credits to continue now
   ⏸ manual mode on
+=== copy
+ ▐▛███▛█   Claude Code v2.1.357
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /…/north-team/copyq/run/limit-default-long-80-152048/work
+
+⚠ Cross-session messaging is off: its socket directory could not be set up ·
+  restart with --debug-file <path> to write a debug log explaining why
+
+❯ Say hello to the made-up reader.
+
+⏺ I went on and finished it.
+
+✻ Sautéed for 0s · done 7:20 PM
+
+❯ /rename Dinner plans for the week, with the prices of every dish and a list
+of what the kitchen no longer has, sorted by day, by who cooks it, and by who
+eats
+  ⎿  Session renamed to: Dinner plans for the week, with the prices of every
+     dish and a list of what the kitchen no longer has, sorted by day, by who
+     cooks it, and by who eats
+
+❯ And one more made-up line.
+  ⎿  You've hit your weekly limit · resets Dec 24 at 8:20pm (UTC)
+     /usage-credits to finish what you’re working on.
+
+────────────────────────────────────────────────────────────────────────────────
+  This session belongs to another account
+
+  Started as    another account
+  Logged in as  robin2@example.test
+
+  ❯ Exit Claude Code
+    Change login
+    Copy to robin2@example.test and continue
+
+
+  enter to confirm · esc to exit
+ Dinner plans for the week, with the prices of every dish and a list of what … ─
+=== copy-third
+ ▐▛███▛█   Claude Code v2.1.357
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /…/north-team/copyq/run/limit-default-long-80-152048/work
+
+⚠ Cross-session messaging is off: its socket directory could not be set up ·
+  restart with --debug-file <path> to write a debug log explaining why
+
+❯ Say hello to the made-up reader.
+
+⏺ I went on and finished it.
+
+✻ Sautéed for 0s · done 7:20 PM
+
+❯ /rename Dinner plans for the week, with the prices of every dish and a list
+of what the kitchen no longer has, sorted by day, by who cooks it, and by who
+eats
+  ⎿  Session renamed to: Dinner plans for the week, with the prices of every
+     dish and a list of what the kitchen no longer has, sorted by day, by who
+     cooks it, and by who eats
+
+❯ And one more made-up line.
+  ⎿  You've hit your weekly limit · resets Dec 24 at 8:20pm (UTC)
+     /usage-credits to finish what you’re working on.
+
+────────────────────────────────────────────────────────────────────────────────
+  This session belongs to another account
+
+  Started as    another account
+  Logged in as  robin2@example.test
+
+    Exit Claude Code
+    Change login
+  ❯ Copy to robin2@example.test and continue
+
+
+  enter to confirm · esc to exit
+ Dinner plans for the week, with the prices of every dish and a list of what … ─
+=== confirm
+ ▐▛███▛█   Claude Code v2.1.357
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /…/north-team/copyq/run/limit-default-long-80-152048/work
+
+⚠ Cross-session messaging is off: its socket directory could not be set up ·
+  restart with --debug-file <path> to write a debug log explaining why
+
+❯ Say hello to the made-up reader.
+
+⏺ I went on and finished it.
+
+✻ Sautéed for 0s · done 7:20 PM
+
+❯ /rename Dinner plans for the week, with the prices of every dish and a list
+of what the kitchen no longer has, sorted by day, by who cooks it, and by who
+eats
+  ⎿  Session renamed to: Dinner plans for the week, with the prices of every
+     dish and a list of what the kitchen no longer has, sorted by day, by who
+     cooks it, and by who eats
+
+❯ And one more made-up line.
+  ⎿  You've hit your weekly limit · resets Dec 24 at 8:20pm (UTC)
+     /usage-credits to finish what you’re working on.
+
+────────────────────────────────────────────────────────────────────────────────
+  Copy this session to robin2@example.test?
+
+  Continuing this conversation in a new account shares its history, including
+  the files that Claude read, with that account.
+
+    Continue
+  ❯ Go Back
+
+
+  enter to confirm · esc to cancel
+ Dinner plans for the week, with the prices of every dish and a list of what … ─
+=== copied
+ ▐▛███▛█   Claude Code v2.1.357
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /…/north-team/copyq/run/limit-default-long-80-152048/work
+
+⚠ Cross-session messaging is off: its socket directory could not be set up ·
+  restart with --debug-file <path> to write a debug log explaining why
+
+❯ Say hello to the made-up reader.
+
+⏺ I went on and finished it.
+
+✻ Sautéed for 0s · done 7:20 PM
+
+❯ /rename Dinner plans for the week, with the prices of every dish and a list
+of what the kitchen no longer has, sorted by day, by who cooks it, and by who
+eats
+  ⎿  Session renamed to: Dinner plans for the week, with the prices of every
+     dish and a list of what the kitchen no longer has, sorted by day, by who
+     cooks it, and by who eats
+
+❯ And one more made-up line.
+  ⎿  You've hit your weekly limit · resets Dec 24 at 8:20pm (UTC)
+     /usage-credits to finish what you’re working on.
+
+∷ Copied to robin2@example.test. The original stays with the account
+  that started it.
+
+──────────────────────────────────── Say hello to the made-up reader. (Branch) ─
+❯ 
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

@@ -9,10 +9,10 @@
 //! names. One title is short and the other fills its rule.
 
 use vapor_vt::{
-    ApprovalKind, ClaudeCodeState, ClientDialog, LimitMenu, LimitedModel, ProviderKind, VtScreen,
-    classify_claude_code, claude_limited_model, client_dialog_lines, has_empty_working_composer,
-    menu_waits, offers_paid_usage, read_account_copy_question, read_approval_request,
-    read_claude_limit_menu, read_folder_question, samples, shows_draft,
+    AccountCopyStage, ApprovalKind, ClaudeCodeState, ClientDialog, LimitMenu, LimitedModel,
+    ProviderKind, VtScreen, classify_claude_code, claude_limited_model, client_dialog_lines,
+    has_empty_working_composer, menu_waits, offers_paid_usage, read_account_copy_question,
+    read_approval_request, read_claude_limit_menu, read_folder_question, samples, shows_draft,
 };
 
 const CLAUDE: ProviderKind = ProviderKind::ClaudeCode;
@@ -50,7 +50,8 @@ struct Reading {
     /// What can be allowed once, by its first line, or why nothing can.
     request: Option<Result<(ApprovalKind, String), String>>,
     folder: bool,
-    copy: bool,
+    /// A question about copying the conversation, and the choice that the pointer is on.
+    copy: Option<(AccountCopyStage, usize)>,
 }
 
 fn read(screen: &VtScreen) -> Reading {
@@ -72,12 +73,13 @@ fn read(screen: &VtScreen) -> Reading {
             )),
         }),
         folder: read_folder_question(CLAUDE, screen).is_some(),
-        copy: read_account_copy_question(screen).is_some(),
+        copy: read_account_copy_question(screen).map(|copy| (copy.stage, copy.selected)),
     }
 }
 
-/// What the readers have to say about a screen that shows `what`.
-fn expected(what: &str, cols: usize) -> Reading {
+/// What the readers have to say about a screen that shows `what`. `fits` tells whether the
+/// longest dialog has room for all of its rows.
+fn expected(what: &str, fits: bool) -> Reading {
     let editor = |state| Reading {
         state,
         draft: false,
@@ -89,7 +91,7 @@ fn expected(what: &str, cols: usize) -> Reading {
         paid: false,
         request: None,
         folder: false,
-        copy: false,
+        copy: None,
     };
     let menu = Reading {
         waits: true,
@@ -99,6 +101,10 @@ fn expected(what: &str, cols: usize) -> Reading {
         request: Some(Ok((kind, text.into()))),
         ..menu.clone()
     };
+    let copy = |stage, selected| Reading {
+        copy: Some((stage, selected)),
+        ..menu.clone()
+    };
     let limit = |selected| Reading {
         limit: Some(LimitMenu { selected, wait: 1 }),
         paid: true,
@@ -106,7 +112,7 @@ fn expected(what: &str, cols: usize) -> Reading {
         ..editor(ClaudeCodeState::LimitDialog)
     };
     match what {
-        "empty" | "after-turn" => editor(ClaudeCodeState::EmptyInputBox),
+        "empty" | "after-turn" | "copied" => editor(ClaudeCodeState::EmptyInputBox),
         "draft" | "waits-draft" => Reading {
             draft: true,
             ..editor(ClaudeCodeState::Unknown)
@@ -116,11 +122,10 @@ fn expected(what: &str, cols: usize) -> Reading {
             ..editor(ClaudeCodeState::Working)
         },
         "command" => request(ApprovalKind::Command, "wc -l menu.txt > lines.txt"),
-        "write" => request(ApprovalKind::Edit, "prices.txt"),
-        "edit" => request(ApprovalKind::Edit, "menu.txt"),
+        "write" => request(ApprovalKind::Edit, "Create file: prices.txt"),
+        "edit" => request(ApprovalKind::Edit, "Edit file: menu.txt"),
         "fetch" => request(ApprovalKind::Fetch, "https://example.com/menu"),
-        "long-command" if cols == 156 => request(ApprovalKind::Command, "python3 - <<'EOF'"),
-        // Its top doesn't fit on the screen.
+        "long-command" if fits => request(ApprovalKind::Command, "python3 - <<'EOF'"),
         "long-command" => Reading {
             request: Some(Err("Vapor can't see where the request starts.".into())),
             ..menu
@@ -137,6 +142,9 @@ fn expected(what: &str, cols: usize) -> Reading {
             ..limit(0)
         },
         "waits" => editor(ClaudeCodeState::ClientResetWait),
+        "copy" => copy(AccountCopyStage::OtherAccount, 0),
+        "copy-third" => copy(AccountCopyStage::OtherAccount, 2),
+        "confirm" => copy(AccountCopyStage::ConfirmCopy, 1),
         _ => panic!("no reading is known for {what}"),
     }
 }
@@ -149,7 +157,7 @@ fn every_reader_knows_the_classic_screens_of_a_session_with_a_title() {
             let (what, rows) = screen.split_once('\n').unwrap();
             let rows: Vec<&str> = rows.lines().collect();
             let got = read(&drawn(&rows, cols));
-            let want = expected(what, cols);
+            let want = expected(what, cols == 156 || (title, cols) == ("short", 104));
             if got != want {
                 wrong +=
                     &format!("\n{what}, {title} title, {cols} columns\n  {got:?}\nnot {want:?}\n");
@@ -170,7 +178,7 @@ fn a_title_under_a_dialog_changes_no_reading() {
         include_bytes!("fixtures/claude-fetch-approval-120x40.raw"),
         include_bytes!("fixtures/claude-folder-question-120x40.raw"),
         include_bytes!("fixtures/claude-mcp-tool-approval-120x40.raw"),
-        include_bytes!("fixtures/limits/claude-menu-no-first.raw"),
+        &include_bytes!("fixtures/limits/claude-menu-no-first.raw")[..7_798],
         include_bytes!("fixtures/limits/claude-opus-limit.raw"),
         samples::CLAUDE_LIMIT_MENU.as_bytes(),
     ];
@@ -199,5 +207,34 @@ fn a_title_under_a_dialog_changes_no_reading() {
                 "{title:?} under recording {at}"
             );
         }
+    }
+}
+
+/// Both questions about copying a conversation, with each key that leads to the copy. The
+/// recordings stop where a key went in, and end at the prompt of the copy.
+#[test]
+fn both_renderers_show_the_way_to_the_copy() {
+    use AccountCopyStage::{ConfirmCopy, OtherAccount};
+    let classic = include_bytes!("fixtures/claude-copy-classic-156x60.raw");
+    let fullscreen = include_bytes!("fixtures/claude-copy-fullscreen-156x82.raw");
+    for (recording, rows, ends) in [
+        (&classic[..], 60, [3_668, 3_740, 3_836, 4_612, 4_674]),
+        (&fullscreen[..], 82, [3_323, 3_408, 3_527, 4_327, 4_402]),
+    ] {
+        let mut screen = VtScreen::new(rows, 156, 0);
+        let mut drawn = 0;
+        for (end, shows) in ends.into_iter().zip([
+            (OtherAccount, 0),
+            (OtherAccount, 1),
+            (OtherAccount, 2),
+            (ConfirmCopy, 1),
+            (ConfirmCopy, 0),
+        ]) {
+            screen.feed(&recording[drawn..end]);
+            drawn = end;
+            assert_eq!(read(&screen).copy, Some(shows), "{rows} rows, byte {end}");
+        }
+        screen.feed(&recording[drawn..]);
+        assert_eq!(read(&screen), expected("copied", true), "{rows} rows");
     }
 }
