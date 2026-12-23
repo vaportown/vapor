@@ -14,7 +14,7 @@
 //! it. Its numbers are those of the forecast, where 100% is a full week on every login that can
 //! take work.
 
-use super::{rows, week};
+use super::{back, rows};
 use crate::fit::{self, Token};
 use crate::forecast::{self, about, clock, when};
 use crate::tiles;
@@ -187,10 +187,7 @@ pub(super) fn plan(login: &Login) -> String {
 /// What the row of these logins had to shorten. That is one login, or several empty ones that
 /// share a row.
 pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
-    let resets = |login: &Login| {
-        let at = week(login).and_then(|week| week.resets);
-        at.filter(|at| *at > cx.now)
-    };
+    let resets = |login: &Login| back(login).filter(|at| *at > cx.now);
     if let [login] = logins {
         let live = match login.sessions {
             0 => String::new(),

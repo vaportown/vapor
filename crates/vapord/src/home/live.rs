@@ -35,6 +35,8 @@ pub(super) struct Facts {
     pub(super) change: Option<Change>,
     pub(super) steps: Vec<Live>,
     pub(super) pull: Option<Pull>,
+    /// What a terminal shows goes on right now. A record can know only what has ended.
+    pub(super) runs: Option<Doing>,
     pub(super) doing: Option<Doing>,
     pub(super) beside: u32,
 }
@@ -105,6 +107,7 @@ impl Lines {
             let Some(working) = self.working.get(id) else {
                 // The screen dropped the line with the session.
                 line.sent = None;
+                line.rest();
                 continue;
             };
             let Some(live) = line.live(*working, now, clock) else {
@@ -131,7 +134,7 @@ impl Lines {
 impl Line {
     fn live(&mut self, working: bool, now: Instant, clock: Secs) -> Option<Vec<Live>> {
         let facts = self.facts.as_ref()?;
-        let doing = facts.doing.as_ref();
+        let doing = facts.runs.as_ref().or(facts.doing.as_ref());
         let change = facts.change.as_ref();
         if let Some(change) = change.and_then(|change| change.live(doing, clock)) {
             // Nothing else goes on until it is through.
@@ -150,10 +153,18 @@ impl Line {
             live.extend(doing.map(Live::Doing));
             live.extend((facts.beside > 0).then_some(Live::Beside(facts.beside)));
         } else {
-            // It waits, for a prompt or for an answer. The next turn begins anew.
-            self.calm = Calm::default();
+            self.rest();
         }
         Some(live)
+    }
+
+    /// It waits, for a prompt or for an answer. The next turn begins anew, and with what is read
+    /// then: a client that died leaves its last call open in the record.
+    fn rest(&mut self) {
+        self.calm = Calm::default();
+        if let Some(facts) = &mut self.facts {
+            (facts.runs, facts.doing) = (None, None);
+        }
     }
 }
 

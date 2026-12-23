@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
-use crate::sample::{NOW, busy};
+use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
 use vapor_proto::settings::{Quality, Setting};
 
@@ -575,6 +575,89 @@ fn empty_logins_beside_each_other_share_a_row_until_enter_shows_each() {
     assert!(keys(&part, &home).ends_with("claude-c last"));
 }
 
+// [usage.login]
+#[test]
+fn a_login_with_two_empty_limits_is_back_after_the_later_reset() {
+    let mut home = drained();
+    let logins = &mut home.usage.logins;
+    // The week of the one resets first, and the five hours of the other.
+    for (login, hours) in logins[1..].iter_mut().zip([[1, 4], [3, 2]]) {
+        login.state = LoginState::Empty;
+        for (window, hours) in login.windows.iter_mut().zip(hours) {
+            (window.left, window.resets) = (0, Some(NOW + hours * HOUR));
+        }
+    }
+    let says = [1, 2].map(|n| summary(&home.usage.logins[n], &cx(76)));
+    assert_eq!(says, ["Empty until 7:20pm", "Empty until 6:20pm"]);
+    let (mut part, pane) = (Usage::default(), cx(76));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Down]);
+    let shown = text(&part.lines(&home, &pane));
+    let shared = shown.lines().find(|line| line.contains("2×0")).unwrap();
+    assert!(shared.contains(" 6:20pm "), "{shared}");
+    let both = "Claude A 7:20pm · Claude C 6:20pm  Enter show each";
+    assert_eq!(foot(&part, &home, 76), both);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    let shown = text(&part.lines(&home, &pane));
+    let own = shown.lines().find(|line| line.contains(" 7:20pm "));
+    assert!(own.is_some_and(|line| line.starts_with('>')), "{shown}");
+    let own = foot(&part, &home, 76);
+    assert!(own.contains(" · resets 7:20pm"), "{own}");
+}
+
+// [usage.login]
+#[test]
+fn the_five_hours_alone_are_never_taken_for_the_week() {
+    let home = one(|login| {
+        login.windows.remove(0);
+        (login.windows[0].left, login.state) = (0, LoginState::Empty);
+    });
+    let login = &home.usage.logins[0];
+    assert_eq!(summary(login, &cx(76)), "At its 5-hour limit until 5pm");
+    let row = Usage::default().lines(&home, &cx(76)).remove(0).text();
+    assert!(row.contains(" 0% ") && row.ends_with("5h limit"), "{row}");
+    // One with room shows them in its own row, once.
+    let home = one(|login| {
+        login.windows.remove(0);
+        login.windows[0].left = 5;
+        login.day = None;
+    });
+    let login = &home.usage.logins[0];
+    assert_eq!(summary(login, &cx(76)), "5% left, resets 5pm");
+    let shown = text(&Usage::default().lines(&home, &cx(76)));
+    assert_eq!(shown.matches(" 5% ").count(), 1, "{shown}");
+}
+
+// [usage.line] [usage.login]
+#[test]
+fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
+    let (part, home) = (Usage::default(), evening());
+    for (width, words) in [
+        (
+            95,
+            "Codex empty ~10pm · Antigravity empty ~Fri 6am · Claude back Mon 1pm",
+        ),
+        (
+            76,
+            "Codex ~10pm · Antigravity ~Fri 6am · Claude back Mon 1pm",
+        ),
+        (50, "Cdx ~10p · Agy ~Fri · Cld back Mon"),
+        (45, "Cdx ~10p · Agy ~Fri · Cld 0%"),
+    ] {
+        assert_eq!(heading(&part, &home, width), format!("◔ Usage  {words}"));
+    }
+    assert_eq!(
+        forecast::for_logins(&home.usage, NOW, 0).unwrap(),
+        "Depleted Fri 6am, resets Sun 5am"
+    );
+    let shown = text(&part.lines(&home, &cx(76)));
+    let row = shown.lines().find(|line| line.contains("3×0")).unwrap();
+    assert!(
+        row.contains(" Mon 1pm ") && row.ends_with("empty"),
+        "{shown}"
+    );
+}
+
 fn month() -> HarnessQuotaHistory {
     use vapor_proto::pool_governor::{LimitOutcome, SessionLimitSummary};
     use vapor_proto::{AccountId, HarnessQuotaMark, ProviderKind, QuotaResetCause};
@@ -793,6 +876,25 @@ fn a_speed_says_only_what_has_been_measured() {
     check(30, None, "3%/h over 3h");
     check(0, Some(0), "none in 2 days");
     check(0, Some(20), "none over 3h, 2%/h over 2 days");
+}
+
+// [usage.login]
+#[test]
+fn what_a_login_says_breaks_at_a_comma_where_that_takes_no_more_rows() {
+    let home = one(|_| {});
+    let rows = facts(&home.usage.logins[0], &home, false, 33, &cx(33));
+    let rows: Vec<_> = rows.iter().map(Line::text).collect();
+    let speed = rows.iter().position(|row| row.starts_with("Speed"));
+    let speed = speed.map(|at| [rows[at].trim(), rows[at + 1].trim()]);
+    assert_eq!(
+        speed,
+        Some(["Speed       3%/h over 3h,", "2%/h over 2 days"])
+    );
+    let says = "one two three four, five six seven, eight nine ten";
+    assert_eq!(
+        phrases(says, 26),
+        ["one two three four, five", "six seven, eight nine ten"]
+    );
 }
 
 #[test]

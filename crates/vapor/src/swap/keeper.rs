@@ -5,6 +5,7 @@
 //! output, permissions and human input between attempts.
 
 use super::*;
+use crate::autopilot::{TEXT_WAITS, enter_pause};
 use vapor_providers::interrupted::{HandoffProgress, handoff_progress, handoff_queued};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -35,6 +36,8 @@ pub(super) struct Keeper {
     first_record: Option<vapor_proto::TranscriptWatermark>,
     pub(super) entered: bool,
     empty: Option<Instant>,
+    /// Since when the text has stood in the editor.
+    shown: Option<Instant>,
     repeated: bool,
     expired: bool,
     dismissed_offer: bool,
@@ -87,6 +90,7 @@ impl Keeper {
             first_record: None,
             entered: false,
             empty: None,
+            shown: None,
             repeated: false,
             expired: false,
             dismissed_offer: false,
@@ -125,8 +129,7 @@ impl Keeper {
         if entered {
             // Delivery can pump several frames before it returns.
             let now = now.max(Instant::now());
-            let delay = [1, 3, 10, 30].get(self.retries).copied().unwrap_or(60);
-            self.retry = now + Duration::from_secs(delay);
+            self.retry = now + enter_pause(self.retries);
             self.retries += 1;
         }
     }
@@ -408,6 +411,10 @@ impl LivePty {
             self.keeper = Some(pending);
             return Ok(Update::Waiting);
         }
+        // A question that covers the editor comes first. The look below says again that the text
+        // waits there.
+        self.blocked_handoff
+            .take_if(|notice| notice.message == TEXT_WAITS);
         if (pending.expired && !unsent)
             || working
             || !complete
@@ -431,7 +438,9 @@ impl LivePty {
             // Escape is the only safe key here. Wait for a new editor frame
             // even when the client takes a long time to remove the picker.
             pending.empty = None;
-            if !pending.dismissed_offer && self.handoff_allowed(host, config.answer_status_query)? {
+            if !pending.dismissed_offer
+                && self.handoff_allowed(host, config.answer_status_query)? == Allowed::Yes
+            {
                 pending.dismissed_offer = self
                     .send_keys_if(b"\x1b", || {
                         untouched() && !input.router.has_draft() && self.codex_model_offer()
@@ -485,9 +494,21 @@ impl LivePty {
         if !clear {
             pending.empty = None;
         }
+        pending.shown = echo.then(|| pending.shown.unwrap_or(now));
+        if let Some(since) = pending.shown {
+            // The ten minutes are for text that is gone without a trace.
+            pending.expires = now + DEADLINE;
+            if now - since >= config.pace.text_waits {
+                self.blocked_handoff = Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Error,
+                    message: TEXT_WAITS.into(),
+                });
+            }
+        }
         let mut result = Update::Waiting;
         if echo && now >= pending.retry {
-            if self.handoff_allowed(host, config.answer_status_query)?
+            if self.handoff_allowed(host, config.answer_status_query)? == Allowed::Yes
                 && self.write_handoff_part(
                     b"\r",
                     host,

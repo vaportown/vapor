@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-"""A person who has Vapor 0.7.85 and updates it, in a home of the trial.
+"""A person who has Vapor 0.7.85, or a later release, and updates it, in a home of the trial.
 
     me = Person(home)                              0.7.85 from its public release, run by the system, with Rex and three logins
     writer = me.session("writer", "Write the text")
@@ -46,8 +46,8 @@ class Session:
 
 
 class Person:
-    def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False, **used):
-        """`used` is what these logins have used, as `home.login` takes it. With `moves`, the journey waits until sessions run
+    def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False, since="0.7.85", **used):
+        """`used` is what these logins have used, as `home.login` takes it. `since` is the release that the person has. With `moves`, the journey waits until sessions run
         the new program. Whoever builds the programs as a release holds them, without debug assertions and staged by
         `scripts/stage-runtime.sh`, sets VAPOR_TRIAL_ASSERTIONS to `off`."""
         if os.environ.get("VAPOR_TRIAL_ASSERTIONS") != "off":
@@ -55,7 +55,7 @@ class Person:
                 raise Skip("an update needs one program under the names vapor and vapord, as a release holds it, and these are two")
             if moves:
                 raise Skip("these programs were built with debug assertions, and then no session moves into an update")
-        self.home, self.old, self.target, self.system, self.screens = home, old.VERSION, old.TARGET, system, 0
+        self.home, self.old, self.target, self.system, self.screens = home, since, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
         # The programs under test become a release. Until the update, only Rex is there.
         programs, web = home.x / "programs", home.x / "web"
@@ -63,8 +63,10 @@ class Person:
         for file in list(home.bin.iterdir()):
             if file.name != "rex":
                 file.rename(programs / file.name)
-        old.fetch(web, Path(os.environ.get("VAPOR_TRIAL_CACHE") or home.x / "cache"))
         self.new = old.pack(web, programs)
+        if [int(n) for n in re.findall(r"\d+", self.new)] <= [int(n) for n in since.split(".")]:
+            raise Skip(f"these programs are {self.new}, and nobody updates to them from {since}")
+        old.fetch(web, Path(os.environ.get("VAPOR_TRIAL_CACHE") or home.x / "cache"), since)
         check = web / "vapor.town/api/update/check"
         check.parent.mkdir(parents=True)
         latest = {"version": self.old, "tag": f"v{self.old}", "manifestUrl": f"https://{old.PAGE}/v{self.old}/vapor-release.json", "critical": False}
@@ -89,7 +91,10 @@ class Person:
         for client in clients:
             home.login(client, **used)
         home.vapor("harness", "import")
-        self.act_old("/v1/history/auto-summaries", action="off")  # Its command wants port 7845.
+        if since == "0.7.85":
+            self.act_old("/v1/history/auto-summaries", action="off")  # Its command wants port 7845.
+        else:
+            home.act(do="set", to={"summarize-sessions": False}, confirm=True)
 
     def use_system(self):
         """The machine's own launchd or systemd runs the service, on the port that everybody uses. It is told where this home is."""
@@ -194,7 +199,7 @@ print(json.dumps(answer))'
         """Types `vapor` in a tab, which brings Vapor's own tab to the front. Returns one more of that screen, which the trial can read and tap."""
         self.screens += 1
         self.typed = self.home.screen(f"typed-{self.screens}", command=("vapor",))
-        self.home.front("Describe the work", within=60)
+        self.home.front("Describe the work", within=60, vapor=True)
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work")
         # The prompt comes first, and the rest a moment later.
