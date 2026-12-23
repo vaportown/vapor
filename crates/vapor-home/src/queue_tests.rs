@@ -375,6 +375,18 @@ fn what_arrives_does_not_change_what_the_person_does() {
 }
 
 #[test]
+fn the_highlight_comes_back_when_the_rest_is_gone() {
+    let mut now = home([keys(), store()]);
+    let mut queue = entered(&now);
+    press(&mut queue, &now, &[Code::Down]);
+    assert!(draw(&queue, &now, WIDE).ends_with(">1 more needs you"));
+    now.needs.pop();
+    queue.changed(&now, &cx(WIDE));
+    assert!(first_row(&queue, &now).starts_with('>'));
+    assert!(draw(&queue, &now, WIDE).contains("[Allow once]"));
+}
+
+#[test]
 fn a_changed_request_starts_at_its_first_answer() {
     let mut now = home([keys()]);
     let mut queue = entered(&now);

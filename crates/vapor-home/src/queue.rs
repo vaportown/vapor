@@ -238,6 +238,7 @@ fn title(need: &Need, cx: &Cx) -> Line {
     right.push(Piece::new(Tone::Dim, wait));
     Line {
         tap: Some(item(need)),
+        asks: true,
         ..Line::new(&need.id, vec![Piece::new(Tone::Title, &need.from)]).right(right)
     }
 }
@@ -444,6 +445,7 @@ impl Queue {
         }
         lines.extend(shown.text.iter().map(|row| Line {
             tap: Some(item(need)),
+            asks: true,
             ..Line::new(&need.id, vec![Piece::new(Tone::Text, row)])
         }));
         lines.extend(self.answers(&shown, &need.id, here, cx));
@@ -465,9 +467,11 @@ impl Queue {
                 true => end.clone(),
                 false => format!("{} {}", need.id, n / page(cx)),
             };
-            let mut line = Line::new(key, vec![Piece::new(Tone::Text, text)]);
-            line.marked = cx.focused && n == row;
-            lines.push(line);
+            lines.push(Line {
+                marked: cx.focused && n == row,
+                asks: true,
+                ..Line::new(key, vec![Piece::new(Tone::Text, text)])
+            });
         }
         let here = cx.focused && row == shown.text.len();
         let mut answers = self.answers(&shown, &end, here, cx);
@@ -516,8 +520,11 @@ impl Part for Queue {
                 continue;
             }
             let first = need.text.lines().next().unwrap_or_default();
-            let mut text = Line::new(&need.id, vec![Piece::new(Tone::Text, first)]);
-            text.tap = Some(item(need));
+            let mut text = Line {
+                tap: Some(item(need)),
+                asks: true,
+                ..Line::new(&need.id, vec![Piece::new(Tone::Text, first)])
+            };
             if need.reply == Reply::Pane && session(need).is_some() {
                 text.right.push(pill(Choice::Open, need, "Open", false));
             }
@@ -702,6 +709,7 @@ impl Part for Queue {
         self.written
             .retain(|id, _| needs.iter().any(|n| n.id == *id));
         let items = self.items(home, cx);
+        self.rest &= items.len() > 1;
         let Some((id, seen)) = self.at.clone() else {
             self.open &= !items.is_empty();
             return;
