@@ -195,6 +195,8 @@ impl Bench {
             summary: "Changed the form.".into(),
             mission: None,
             role: None,
+            login: None,
+            branch: None,
         }];
         let logins = [Login {
             id: "claude:sam@example.com".into(),
