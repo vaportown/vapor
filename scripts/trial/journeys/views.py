@@ -32,7 +32,7 @@ def still(me, columns):
     follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -46,7 +46,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "NEEDS YOU · 2", "3 working", "2 done", "Usage read now", within=40)
+    me.sees("1 active", "NEEDS YOU · 2", "3 working", "2 done", "Usage read now", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)

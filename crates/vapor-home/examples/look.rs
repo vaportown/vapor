@@ -37,7 +37,7 @@ use vapor_proto::home::{
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
-     [--state queue|needs|offline|prompt|started]
+     [--state queue|needs|offline|prompt|started|uncounted]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -130,7 +130,6 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("folders", "busy", "", "space @ f o l d e r enter", ""),
         ("sessions", "busy", "", "ctrl+f", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
-        ("missions", "busy", "missions active", "down right", ""),
         ("logins", "low", "Add a login", "esc", ""),
         ("login", "busy", "Claude B", "", ""),
         ("login-old", "low", "Claude B", "", ""),
@@ -210,6 +209,31 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 50, false),
         (156, 50, true),
     ];
+    // The missions as they are, all of them, and one with its details.
+    let missions = [
+        ("missions", "busy", "", "", ""),
+        ("missions-all", "busy", "5 active", "", ""),
+        (
+            "missions-details",
+            "busy",
+            "5 active",
+            "home down right",
+            "",
+        ),
+        ("missions-rough", "rough", "5 active", "", ""),
+        ("missions-uncounted", "uncounted", "5 active", "", ""),
+    ];
+    let lists = [
+        (36, 60, false),
+        (54, 40, false),
+        (54, 24, false),
+        (84, 45, false),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
+    ];
     // The list of the sessions in all of its forms, in panes that people have.
     let list = [
         ("list", "busy", "", "", ""),
@@ -269,6 +293,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         .chain(needs.iter().map(|view| (view, &beside[..])))
         .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
+        .chain(missions.iter().map(|view| (view, &lists[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
@@ -386,6 +411,7 @@ impl Shot {
             "needs" => (needs(), "Fix the flaky upload test"),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
+            "uncounted" => (uncounted(), ""),
             "careful" => (sample::careful(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
@@ -525,6 +551,15 @@ fn people() -> Home {
             effort: Some(Effort::Max),
             changed: false,
         });
+    }
+    home
+}
+
+/// Missions of a daemon that hasn't counted what they use.
+fn uncounted() -> Home {
+    let mut home = sample::busy();
+    for mission in &mut home.missions {
+        (mission.code, mission.fuel, mission.limit) = Default::default();
     }
     home
 }
