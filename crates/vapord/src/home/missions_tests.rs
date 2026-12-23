@@ -561,6 +561,67 @@ async fn a_session_reads_no_password_that_a_worker_asked_about() {
     assert_eq!(seen, [("another session", false), ("the chat", false)]);
 }
 
+/// The worker writes the options of its question too. The person only picks one.
+#[tokio::test]
+async fn a_session_reads_no_password_in_an_option_that_the_person_picked() {
+    use vapor_proto::home::{Given, HomeRequest};
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (_, worker) = session(&state, "s1", Some((&id, Role::Worker))).await;
+    let (_, stranger) = session(&state, "s2", None).await;
+    let own_words = Given::Text("TOKEN=hunter2\nKeep TOKEN=theirs.".into());
+    let picks = [
+        ("choice", "choose", Given::One("0".into())),
+        ("multi", "choose_many", Given::Several(vec!["0".into()])),
+        // The screen puts what the person ticked before their own words.
+        ("multi", "choose_many", own_words),
+    ];
+    let mut seen = Vec::new();
+    for (n, (kind, choose, given)) in picks.into_iter().enumerate() {
+        let title = format!("Which login does test {n} need?");
+        let actions = [choose, "reply", "dismiss", "open"];
+        // What `vapor ask --choice` sends.
+        let question = json!({"request_id": format!("a{n}"), "title": title, "request": {
+            "answer": {"kind": kind, "options": ["TOKEN=hunter2", "A new one"]},
+            "answer_path": "mailbox",
+            "actions": actions.map(|id| json!({"id": id, "label": id})),
+        }});
+        let request = axum::http::Request::post("/v2/notifications")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {worker}"))
+            .body(Body::from(question.to_string()))
+            .unwrap();
+        let app = crate::http::router(state.clone());
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+        let needs = crate::home::needs::read(&state);
+        let need = needs.into_iter().find(|need| need.text.contains(&title));
+        let need = need.unwrap();
+        let wrote = matches!(given, Given::Text(_));
+        let answer = HomeRequest::Answer {
+            need: need.id,
+            seen: need.seen,
+            given,
+        };
+        let reply = crate::home::carry_out(&state, answer).await;
+        assert_eq!(reply, HomeReply::Done);
+
+        let show = Request::Show {
+            mission: Some(id.clone()),
+            log: 1,
+        };
+        let shown = serde_json::to_string(&ask(&state, &stranger, &show).await).unwrap();
+        assert!(shown.contains(&title), "{shown}");
+        assert_eq!(shown.contains("TOKEN=theirs"), wrote, "{shown}");
+        seen.push((kind, wrote, shown.contains("hunter2")));
+    }
+    let none = [
+        ("choice", false, false),
+        ("multi", false, false),
+        ("multi", true, false),
+    ];
+    assert_eq!(seen, none);
+}
+
 #[test]
 fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
     let (opus, sol, terra) = (Family::Opus, Family::Sol, Family::Terra);
