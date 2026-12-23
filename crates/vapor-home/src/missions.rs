@@ -481,11 +481,6 @@ fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
     rows.into_iter().map(words)
 }
 
-/// The cells for a title in the heading above a preview of this width.
-fn headroom(width: u16) -> usize {
-    usize::from(Head::room(width)).saturating_sub(DOES)
-}
-
 /// The person finds their own words in a log.
 fn voice(entry: &LogLine) -> Tone {
     match &*entry.by {
@@ -1036,8 +1031,8 @@ impl Part for Missions {
     fn preview_head(&self, key: &str, home: &Home, cx: &Cx) -> Option<Head> {
         let mission = by_id(home, key)?;
         let title = one_line(&mission.title);
-        let least = title.width().min(headroom(cx.width));
-        let title = Token::title(Tone::Title, title, least);
+        let least = usize::from(Head::room(cx.width)).saturating_sub(DOES);
+        let title = Token::title(Tone::Title, &title, title.width().min(least));
         let head = Head::about(sign(mission.state), vec![title]).tap(format!("open {key}"));
         Some(head.right(vec![state(mission, cx)]))
     }
@@ -1050,7 +1045,10 @@ impl Part for Missions {
         let workers = open_workers(mission, home);
         let mut lines = Vec::new();
         // The list and the heading cut a long title, so here is the place to read it.
-        if one_line(&mission.title).width() > headroom(cx.width) {
+        let title = Piece::new(Tone::Title, one_line(&mission.title));
+        let head = self.preview_head(key, home, cx);
+        let head = head.map(|head| head.rows(cx.width, false, false));
+        if head.is_some_and(|rows| !rows[0].left.contains(&title)) {
             lines.extend(words_in(
                 Tone::Title,
                 tiles::start(&mission.title, width, 3),

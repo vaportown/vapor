@@ -1114,6 +1114,20 @@ fn a_long_title_is_whole_in_the_preview() {
             "   /src/vapor   next check in 20m   any model",
         ]
     );
+    // Where the heading has all of it, nobody needs to read it twice.
+    home.missions[3].title = "Move billing to its own service".into();
+    let below = |home: &Home, width| {
+        let shown = text(&Missions::default().preview("ship", home, &beside(width, 60)));
+        shown.starts_with("   Move billing to its own service\n")
+    };
+    assert_eq!(
+        above("ship", &home, 45),
+        " ● Move billing to its own service  working"
+    );
+    assert!(!below(&home, 45));
+    assert!(below(&home, 44));
+    home.missions[3].state = MissionState::NeedsYou;
+    assert!(below(&home, 45));
 }
 
 #[test]
