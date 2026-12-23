@@ -118,8 +118,8 @@ fn with_less_room_the_second_rows_go_first_and_then_the_names() {
         // Some are out of view.
         (11, 11),
         (3, 3),
-        // The heading says more than one title does.
-        (2, 0),
+        (2, 2),
+        (1, 1),
         (0, 0),
     ] {
         assert_eq!(rows(&home, room), takes, "{room}");
@@ -180,6 +180,10 @@ fn sessions_out_of_view_come_with_the_highlight() {
     }
     press(&mut part, &home, 6, Code::Up);
     assert_eq!(titles(&part), ["more ↑", "s6", "s7", "s8", "s9", "more ↓"]);
+    // Two rows have the session with the highlight, and say how many others there are.
+    let two = draw(&part, &home, 2);
+    assert!(two.starts_with(">○ Trim the install script"), "{two}");
+    assert!(two.ends_with("\n ↓ 5 more"), "{two}");
     // A tap on what is out of view opens the whole list.
     let more = part.lines(&home, &with(6)).remove(0);
     part.tap(&more.tap.unwrap(), &home, &with(6));
