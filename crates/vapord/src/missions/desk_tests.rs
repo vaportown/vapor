@@ -1418,6 +1418,69 @@ fn an_archived_mission_clears_the_tabs_of_all_its_sessions() {
     assert_eq!(bed.stand.world().cleared, [worker]);
 }
 
+// [missions.chat] [missions.stop]
+#[test]
+fn a_chat_opened_from_closed_returns_there_after_another_archive_or_a_close_in_rex() {
+    use crate::home::{missions, sessions};
+    use vapor_proto::home::HomeReply;
+
+    enum End {
+        Archive,
+        CloseInRex,
+        ArchiveBeforeLook,
+    }
+    for restart in [false, true] {
+        for end in [End::Archive, End::CloseInRex, End::ArchiveBeforeLook] {
+            let mut bed = Bed::new();
+            let id = bed.works("Uploads");
+            let chat = bed.mission(&id).0.chat.unwrap();
+            let archive = |bed: &Bed| {
+                let act = missions::act(&bed.desk.state, id.clone(), MissionAct::Archive);
+                bed.stand.tokio.block_on(act).unwrap();
+                bed.run();
+            };
+            let under_closed = |bed: &Bed| {
+                assert_eq!(bed.mission(&id).0.status, Status::Archived);
+                assert!(bed.stand.world().running.is_empty());
+                assert!(bed.db().managed_missions().unwrap().is_empty());
+                let find = sessions::find_closed(&bed.desk.state, String::new());
+                let HomeReply::Found { sessions, .. } = bed.stand.tokio.block_on(find).unwrap()
+                else {
+                    panic!("expected the list of closed sessions");
+                };
+                assert!(sessions.iter().any(|s| s.id == chat));
+            };
+            archive(&bed);
+            under_closed(&bed);
+
+            let open = missions::chat(&bed.desk.state, chat.clone());
+            let session = bed.stand.tokio.block_on(open).unwrap();
+            bed.stand.reopen(&session, "from-closed", None).unwrap();
+            if restart {
+                bed.restart();
+            }
+            // Both actions can reach the store before the daemon's next look.
+            if !matches!(end, End::ArchiveBeforeLook) {
+                bed.run();
+            }
+            let paused = bed.mission(&id).0;
+            assert_eq!((paused.status, paused.check_at), (Status::Paused, None));
+            assert_eq!(bed.stand.world().running, HashSet::from([chat.clone()]));
+            if matches!(end, End::CloseInRex) {
+                bed.close(&chat);
+                bed.run();
+                bed.wait(30);
+                assert_eq!(bed.mission(&id).0.status, Status::Paused);
+                bed.wait(30);
+            } else {
+                archive(&bed);
+            }
+            under_closed(&bed);
+            assert_eq!(bed.turns().len(), 1);
+        }
+    }
+}
+
 // ---- The rest ----
 
 /// After it restarts, Rex can bring back a session by itself. Those of a mission come back

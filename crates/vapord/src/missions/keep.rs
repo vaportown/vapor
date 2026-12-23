@@ -65,7 +65,14 @@ pub(crate) fn hold(state: &DaemonState, yes: bool) {
 /// from an unreadable manager. Leave the worker sessions alone.
 pub(super) fn manager(state: &DaemonState, found: &Managed, now: Secs) -> Result<Manager, String> {
     let why = match Manager::decode(&found.manager) {
-        Ok(manager) => return Ok(manager),
+        Ok(mut manager) => {
+            // If a settled archive needs attention again, the person reopened and
+            // archived it between looks. The old close no longer covers its chat.
+            if found.busy && !manager.busy(found.mission.status) {
+                manager.archived = false;
+            }
+            return Ok(manager);
+        }
         Err(why) => why,
     };
     let mission = &found.mission;
