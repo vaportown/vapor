@@ -199,7 +199,7 @@ print(json.dumps(answer))'
         """Types `vapor` in a tab, which brings Vapor's own tab to the front. Returns one more of that screen, which the trial can read and tap."""
         self.screens += 1
         self.typed = self.home.screen(f"typed-{self.screens}", command=("vapor",))
-        self.home.front("Describe the work", within=60)
+        self.home.front("Describe the work", within=60, vapor=True)
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work")
         # The prompt comes first, and the rest a moment later.
