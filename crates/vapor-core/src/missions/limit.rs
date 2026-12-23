@@ -255,9 +255,8 @@ impl Work<'_> {
             grouped(full.limit),
             weekday(full.until, self.view.now, week.utc_offset)
         );
-        let held = &mut self.step.manager.limit;
-        if before.is_none_or(|before| before.limit != full.limit) {
-            held.asked = None;
+        if before.is_none() {
+            self.step.manager.limit.asked = None;
             self.about_the_limit(text.clone());
         }
         self.ask_for_more(full, &week, &text);

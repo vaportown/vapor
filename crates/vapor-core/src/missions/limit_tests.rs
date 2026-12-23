@@ -56,11 +56,15 @@ impl Bed {
         self.look();
     }
 
-    fn types(&mut self, words: &str) {
+    fn typed(&mut self, words: &str) {
         let text = format!("Go on?\n\nAnswer: {words}");
         self.write(Author::Person, EntryKind::Answer, &text);
         let key = serde_json::json!([LIMIT, null, words]);
         self.log.last_mut().unwrap().key = Some(key.to_string());
+    }
+
+    fn types(&mut self, words: &str) {
+        self.typed(words);
         self.look();
     }
 
@@ -185,12 +189,16 @@ fn a_limit_that_is_still_too_low_asks_again() {
     assert_eq!(question.choices[0], "Raise it to 1,020");
     assert_eq!(bed.asks.len(), 2);
     assert!(bed.holds());
+    // For the manager, that is no news.
+    bed.wait(WRITING);
+    assert_eq!(bed.manager.turn, None);
 }
 
 #[test]
 fn a_person_who_chose_to_wait_isnt_asked_about_that_limit_again() {
     let mut bed = Bed::full();
     bed.chooses("Wait");
+    bed.wait(WRITING);
     assert!(bed.holds());
     assert_eq!(bed.manager.turn, None, "there is nothing to think about");
     // The mission goes on, and is at its limit again a day later.
@@ -258,10 +266,16 @@ fn an_answer_never_undoes_what_the_person_decided_after_it() {
     bed.sets(Some(600));
     assert_eq!(bed.mission.limit, Some(600));
 
-    let mut bed = Bed::full();
-    bed.choose(LIMIT, "Raise it to 1,000");
-    bed.sets(None);
-    assert_eq!((bed.mission.limit, bed.holds()), (None, false));
+    let answers: [fn(&mut Bed); 2] = [
+        |bed| bed.choose(LIMIT, "Raise it to 1,000"),
+        |bed| bed.typed("1,000"),
+    ];
+    for answer in answers {
+        let mut bed = Bed::full();
+        answer(&mut bed);
+        bed.sets(None);
+        assert_eq!((bed.mission.limit, bed.holds()), (None, false));
+    }
 }
 
 // [missions.limit]
@@ -295,9 +309,16 @@ fn a_chat_that_wants_more_asks_the_person() {
     bed.chooses("Take the limit away");
     assert_eq!((bed.mission.limit, bed.holds()), (None, false));
 
-    for limit in [Limit::Fuel(400), Limit::Fuel(500), Limit::Off] {
-        assert!(bed.view().wish(limit).is_err(), "nobody has to ask");
+    // Nobody has to ask for less, or for a first limit.
+    for limit in [None, Some(500)] {
+        bed.mission.limit = limit;
+        for fuel in [400, 500] {
+            assert!(bed.view().wish(Limit::Fuel(fuel)).is_err());
+        }
     }
+    bed.mission.status = Status::Archived;
+    let no = bed.view().wish(Limit::Fuel(800)).unwrap_err();
+    assert!(no.contains("archived"), "{no}");
 }
 
 #[test]
