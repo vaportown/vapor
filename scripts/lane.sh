@@ -61,7 +61,8 @@ case "$1" in
   mac)
     : > "$out"
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
-    step tests-mac cargo test --workspace --no-fail-fast ;;
+    step tests-mac cargo test --workspace --no-fail-fast
+    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor ;;
   test-daemon)
     : > "$out"; which=("${daemon[@]/#/--package=}")
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
