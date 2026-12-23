@@ -3198,6 +3198,26 @@ impl DaemonState {
         use_capacity(capacity)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn summary_meter_for_test(
+        &self,
+        account: &AccountRecord,
+    ) -> crate::trail::Capacity {
+        let mut ledger = self.inner.ledger.write().await;
+        ledger.upsert_account(account.clone());
+        let revision = ledger.account_revision(&account.id).unwrap();
+        let binding =
+            crate::trail::Binding::from_meter(account, "fixture".into(), revision).unwrap();
+        let meter = binding.capacity();
+        self.inner
+            .runtime
+            .trail_bindings
+            .write()
+            .await
+            .insert(account.id.clone(), binding);
+        meter
+    }
+
     pub(crate) async fn prepare_automatic_summary<T: Send + 'static, C: Send + 'static>(
         &self,
         id: &AccountId,
@@ -3224,9 +3244,19 @@ impl DaemonState {
                 if latest != meter {
                     return None;
                 }
-                state
-                    .approval_controls()
-                    .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
+                state.approval_controls().while_idle(&latest.idle, || {
+                    // The meter can stay the same while a mission resumes
+                    // or another login runs out of room.
+                    let now = Self::now_secs();
+                    let login = ledger.get_account(&id)?;
+                    let holders = crate::home::usage::reserve(&state, ledger.accounts(), now);
+                    if let Some(holders) = holders
+                        && !vapor_core::ranking::leaves_reserve(login, &holders, now)
+                    {
+                        return None;
+                    }
+                    Some(reserve(confirmed, now))
+                })?
             })
         };
         Ok(Box::new(move || {

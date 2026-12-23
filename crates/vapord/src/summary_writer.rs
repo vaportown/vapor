@@ -1557,6 +1557,74 @@ fn only_a_login_or_quota_gap_defers_admission() {
     ]));
 }
 
+// [missions.reserve]
+#[tokio::test]
+async fn a_mission_resuming_before_reservation_keeps_the_last_tenth() {
+    use vapor_proto::{BasisPoints, ModelTier, QuotaWindow, UsageSnapshot};
+
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let now = DaemonState::now_secs();
+    let mut login = account(AccountReadiness::Ready);
+    login.usage = Some(UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints::NINETY_PERCENT,
+            resets_at_secs: Some(now + 86_400),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    });
+    let meter = state.summary_meter_for_test(&login).await;
+    let lease = state
+        .acquire_lease(AcquireLeaseRequest {
+            session_id: SessionId("summary".into()),
+            host_id: state.host_id().clone(),
+            provider: login.provider,
+            tier: ModelTier::Standard,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 120,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let prepare = |may_spend: bool| {
+        let ledger = state.ledger().clone();
+        state.prepare_automatic_summary(
+            &login.id,
+            lease.token,
+            meter.clone(),
+            std::future::ready(Ok(())),
+            move |(), _| {
+                assert!(may_spend, "spent the managers' reserve");
+                assert!(ledger.try_write().is_err());
+                Ok(())
+            },
+        )
+    };
+
+    // The helper is ready. Only its final request for input remains.
+    let commit = prepare(false).await.unwrap();
+    state.mission_memory().note(true, 0);
+    assert_eq!(commit(), Err("capacity"));
+
+    let commit = prepare(true).await.unwrap();
+    state.mission_memory().note(false, 0);
+    assert_eq!(commit(), Ok(()));
+
+    // The same meter and lease are usable once another login holds the reserve.
+    state.mission_memory().note(true, 0);
+    let commit = prepare(true).await.unwrap();
+    let mut other = login.clone();
+    other.id.0 = "claude:other".into();
+    state.ledger().write().await.upsert_account(other);
+    assert_eq!(commit(), Ok(()));
+}
+
 #[tokio::test]
 async fn admission_rechecks_login_after_reading_the_turn() {
     let home = tempfile::tempdir().unwrap();
