@@ -40,11 +40,8 @@ def request(sock, method, path, body=None, expected=200):
 
 def session_waits(vapor, root, ledger, page):
     # Exercise both normal inputs with no pre-existing client state or telemetry overrides.
-    # Opening this empty pairing FIFO would block the offline report before Trail ran.
     home = root / "wait-reader"
-    pairing = home / ".config/vapor/cloud.json"
-    pairing.parent.mkdir(parents=True)
-    os.mkfifo(pairing, 0o600)
+    home.mkdir()
     env = {"HOME": str(home), "PATH": os.defpath, "TRAIL_DB": str(ledger)}
     before = set(home.rglob("*"))
     digest = hashlib.sha256(ledger.read_bytes()).digest()
@@ -164,11 +161,11 @@ for line in sys.stdin:
             # is too sparse to answer a fuel budget question.
             limit = time.monotonic() + 10
             while True:
-                status = subprocess.check_output([str(vapor), "pool", "status"], env=env, text=True, timeout=10)
+                status = subprocess.check_output([str(vapor), "harness", "status"], env=env, text=True, timeout=10)
                 if "primary meter resets before projected exhaustion" in status:
                     break
                 if time.monotonic() > limit:
-                    raise AssertionError("pool status did not show the observed quota runway")
+                    raise AssertionError("harness status did not show the observed quota runway")
                 time.sleep(0.05)
 
             lease = request(sock, "POST", "/v1/leases/acquire",

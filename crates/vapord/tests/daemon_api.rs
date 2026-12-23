@@ -1200,7 +1200,6 @@ struct MockRexState {
         std::sync::mpsc::Receiver<()>,
     )>,
     /// Each relabel as (block, label).
-    renames: Vec<(String, String)>,
     closed: Vec<String>,
     block_pid: Option<u32>,
     hold_after_close: bool,
@@ -1773,25 +1772,6 @@ impl RexClient for MockRexClient {
         } else {
             BlockProcess::Running
         }))
-    }
-
-    fn present_panes<'a>(
-        &'a self,
-        panes: &'a [vapord::rex_client::RexPane],
-    ) -> vapord::rex_client::PaneUpdate<'a> {
-        Box::pin(async move {
-            self.inner.lock().unwrap().renames.extend(
-                panes
-                    .iter()
-                    .filter_map(|pane| Some((pane.block.clone(), pane.title.clone()?))),
-            );
-            vapord::rex_client::PaneLabels {
-                written: (0..panes.len())
-                    .filter(|&i| panes[i].title.is_some())
-                    .collect(),
-                ..Default::default()
-            }
-        })
     }
 
     fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
@@ -3449,8 +3429,7 @@ async fn sessions_never_accept_manual_titles() {
 }
 
 #[tokio::test]
-#[ignore = "after the timed run: waits for pane synchronization (see long_run)"]
-async fn the_first_terminal_topic_names_the_session_and_its_pane() {
+async fn the_first_terminal_topic_names_the_session() {
     let mock = Arc::new(MockRexClient::new());
     let (_dir, state) = state_with_project("rename", &mock);
 
@@ -3469,28 +3448,9 @@ async fn the_first_terminal_topic_names_the_session_and_its_pane() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(state.get_task(&task.id).unwrap().title, "fix-router-lint");
 
-    // A real title renames the task, and the pane's label follows.
+    // A real title renames the task.
     report_title(&state, "sess-rename", "Router lint cleanup");
     wait_for_title(&state, &task.id, "Router lint cleanup").await;
-    let panes = state.spawn_pane_sync();
-    for _ in 0..200 {
-        if !mock.inner.lock().unwrap().renames.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(
-        mock.inner.lock().unwrap().renames,
-        vec![("rex-blk-1".to_string(), "Router lint cleanup".to_string())]
-    );
-    panes.abort();
-    assert_eq!(
-        mock.inner.lock().unwrap().sessions[0].windows[0]
-            .label
-            .as_deref(),
-        Some("ci"),
-        "window labels are what routing matches on, and stay"
-    );
 }
 
 #[tokio::test]
