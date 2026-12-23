@@ -6,6 +6,7 @@
 
 use crate::grid::Safe;
 use crate::view::{Line, Piece, Stick, Tap, Tone, Which};
+use std::ops::Range;
 use vapor_proto::home::Client;
 
 /// Beyond this width the eye loses the row on the way to a number at the right.
@@ -85,6 +86,8 @@ pub struct Cut {
 pub struct Frame {
     pub margins: Margins,
     pub rows: Vec<Row>,
+    /// The rows with a line at the right edge, which shows where in a longer list these are.
+    pub thumb: Range<usize>,
 }
 
 impl Frame {
@@ -311,11 +314,13 @@ impl Stack {
         // Whatever stands under the prompt, the highlight stays in view.
         let kept = highlight(&list).map_or(0, |_| list.len().min(4));
         top.truncate(rows.saturating_sub(kept).max(rows.min(2)));
-        let room = rows - top.len();
+        let above = top.len();
+        let (list, thumb) = view(list, rows - above, self.open, scroll);
         let whole = top.into_iter().map(|row| (row, Cut::default()));
-        let rows = whole.chain(view(list, room, self.open, scroll));
+        let rows = whole.chain(list);
         Frame {
             margins,
+            thumb: thumb.start + above..thumb.end + above,
             rows: rows
                 .map(|((which, line), cut)| Row {
                     cut,
@@ -326,8 +331,13 @@ impl Stack {
     }
 }
 
-/// The rows of the list that are in view.
-fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Vec<(Placed, Cut)> {
+/// The rows of the list that are in view, and which of them have the line at the edge.
+fn view(
+    list: Vec<Placed>,
+    room: usize,
+    open: bool,
+    scroll: &mut Scroll,
+) -> (Vec<(Placed, Cut)>, Range<usize>) {
     let (top, list): (Vec<_>, Vec<_>) = list
         .into_iter()
         .partition(|(_, l)| open && l.stick == Stick::Top);
@@ -377,11 +387,19 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Vec<
     };
     let cuts: Vec<_> = (at..end.min(list.len())).map(cut).collect();
     let from = shown.len();
+    let hidden = list.len().saturating_sub(room);
+    let thumb = if hidden > 0 && room > 0 {
+        let long = (room * room / list.len()).max(1);
+        let start = from + at * (room - long) / hidden;
+        start..start + long
+    } else {
+        0..0
+    };
     shown.extend(list.into_iter().skip(at).zip(cuts));
     if let Some(heading) = heading {
         shown[from] = (heading, Cut::default());
     }
-    shown
+    (shown, thumb)
 }
 
 /// This row belongs to the same item as the one above it.
@@ -683,6 +701,19 @@ mod tests {
     }
 
     #[test]
+    fn a_line_at_the_edge_shows_which_part_of_the_list_is_in_view() {
+        let thumb = |rows, offset| {
+            let mut scroll = Scroll { offset, free: true };
+            sessions().place(80, rows, &mut scroll).thumb
+        };
+        assert!(thumb(40, 0).is_empty(), "all of it is in view");
+        // Six rows stay at the top. Of the other 22, there is room for 14.
+        assert_eq!(thumb(20, 0), 6..14);
+        assert_eq!(thumb(20, 4), 9..17);
+        assert_eq!(thumb(20, 8), 12..20);
+    }
+
+    #[test]
     fn a_tall_board_scrolls_to_the_highlighted_model() {
         let mut board = lines(
             "",
@@ -755,6 +786,9 @@ mod tests {
                 prop_assert!(there.rows.iter().any(whole), "{row:?} {:?}", there.rows);
             }
             prop_assert!(frame.rows.len() <= usize::from(rows));
+            prop_assert!(frame.thumb.end <= usize::from(rows));
+            let cut = frame.rows.iter().any(|r| r.cut != Cut::default());
+            prop_assert!(!(cut && frame.thumb.is_empty()), "{frame:?}");
             for row in &frame.rows {
                 let mut free = 0;
                 for spot in &row.spots {

@@ -17,6 +17,7 @@ fn link(at: SocketAddr) -> Daemon {
         restarted: false,
         reply_within: PATIENCE,
         line_limit: 4096,
+        tries: u8::MAX,
     }
 }
 
@@ -76,9 +77,10 @@ fn next(from: &Receiver<FromDaemon>) -> FromDaemon {
     from.recv_timeout(PATIENCE).expect("the link went quiet")
 }
 
-fn offline(from: &Receiver<FromDaemon>) -> String {
+/// Why the daemon doesn't answer, and whether only the person can change that.
+fn offline(from: &Receiver<FromDaemon>) -> (String, bool) {
     match next(from) {
-        FromDaemon::Offline(words) => words,
+        FromDaemon::Offline { words, stuck } => (words, stuck),
         other => panic!("expected Offline, got {other:?}"),
     }
 }
@@ -117,7 +119,8 @@ fn a_dropped_cut_bad_or_long_line_says_offline_once_and_reads_again() {
     // The daemon restarts in the middle of a line.
     socket.write_all(b"{\"type\":\"cha").unwrap();
     drop(socket);
-    assert!(offline(&from).contains("Lost the daemon"));
+    let (words, stuck) = offline(&from);
+    assert!(words.contains("Lost the daemon") && !stuck, "{words}");
     for broken in [
         "not json\n".to_owned(),
         "x".repeat(5000) + "\n",
@@ -148,7 +151,7 @@ fn a_daemon_that_is_not_running_is_started_once_and_then_read() {
     daemon.token = Arc::new(move || read.lock().unwrap().clone().ok_or("no token yet".into()));
     let (into, from) = channel();
     daemon.listen(into);
-    assert_eq!(offline(&from), "Starting Vapor's daemon.");
+    assert_eq!(offline(&from), (WAITING.into(), false));
     starts.recv_timeout(PATIENCE).unwrap();
     // It comes up late, and writes its token.
     let listener = TcpListener::bind(at).unwrap();
@@ -159,6 +162,27 @@ fn a_daemon_that_is_not_running_is_started_once_and_then_read() {
     drop((socket, listener));
     offline(&from);
     assert!(starts.try_recv().is_err(), "started twice");
+}
+
+#[test]
+fn a_daemon_that_stays_away_needs_the_person() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let mut daemon = link(at);
+    daemon.tries = 1;
+    daemon.listen(into);
+    let (mut socket, ..) = accept(&listener);
+    answer(&mut socket, 200, &all());
+    assert!(is_all(next(&from)));
+    drop((socket, listener));
+    // It may only restart, so the person has nothing to do for a while.
+    assert!(!offline(&from).1);
+    assert_eq!(offline(&from), (WAITING.into(), false));
+    let (words, stuck) = offline(&from);
+    assert!(
+        words.contains("Run `vapor daemon start`") && stuck,
+        "{words}"
+    );
 }
 
 #[test]
@@ -177,7 +201,8 @@ fn another_format_restarts_the_screen_but_not_forever() {
     daemon.listen(into);
     let (mut socket, ..) = accept(&listener);
     answer(&mut socket, 426, "");
-    assert!(offline(&from).contains("vapor daemon restart"));
+    let (words, stuck) = offline(&from);
+    assert!(words.contains("vapor daemon restart") && stuck, "{words}");
     // Once it has read a feed, a later update restarts it again.
     let (mut socket, ..) = accept(&listener);
     answer(&mut socket, 200, &all());

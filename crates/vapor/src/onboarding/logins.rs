@@ -9,6 +9,7 @@ use crate::client::VaporClient;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use vapor_core::ranking::timed_hold;
 use vapor_os::private_file;
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, PoolSnapshot, ProviderKind};
 use vapor_providers::{claude, claude_auth, codex_rpc, host_identity, import};
@@ -250,6 +251,30 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
 pub(crate) fn address(row: &AccountRecord) -> Option<String> {
     vapor_proto::ExclusiveSlotMeta::email_for(row)
         .or_else(|| claude_auth::address_in_name(&row.label).map(str::to_ascii_lowercase))
+}
+
+/// Why somebody set this login aside with `vapor harness hold`.
+pub(crate) fn hold(readiness: &AccountReadiness) -> Option<&str> {
+    match readiness {
+        AccountReadiness::Held { reason } => Some(reason),
+        AccountReadiness::Limited { reason, .. } if timed_hold(readiness) => {
+            let why = reason.split_once(": ").map(|(_, why)| why);
+            Some(why.unwrap_or(reason))
+        }
+        _ => None,
+    }
+}
+
+/// Whether Vapor set this login aside until somebody signs in again.
+pub(crate) fn needed_sign_in(readiness: &AccountReadiness) -> bool {
+    match readiness {
+        AccountReadiness::SignedOut => true,
+        AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason,
+        } => reason == claude_auth::UNVERIFIED || reason == "Local login unavailable",
+        _ => false,
+    }
 }
 
 /// Saves the login in the folder that the person's shell names for Claude Code, and returns

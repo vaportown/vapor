@@ -17,7 +17,7 @@
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,12 +35,13 @@ pub enum Tone {
     On,
     /// Text that matched a search.
     Match,
-    /// The mark or word of something running, waiting for you, or finished. A piece that is
-    /// only `●` in this tone breathes.
+    /// Something runs. A piece that is only `●` in this tone breathes.
     Working,
+    /// Something has stopped, and only the person can get it going again. This is red, and
+    /// nothing else is: what goes on by itself, such as at the next reset, is dim.
     NeedsYou,
     Done,
-    /// Little usage left, a signed-out login, or something that failed.
+    /// The same red for words, such as those of a refused prompt or a signed-out login.
     Low,
 }
 
@@ -84,6 +85,18 @@ impl Piece {
             tone,
             tap: Some(Tap(tap.into())),
         }
+    }
+
+    /// The mark before the title of a session. A mission uses the same ones.
+    pub fn state(state: SessionState) -> Self {
+        let (tone, mark) = match state {
+            SessionState::Working => (Tone::Working, "●"),
+            SessionState::NeedsYou => (Tone::NeedsYou, "◆"),
+            SessionState::WaitingForUsage { .. } => (Tone::Dim, "◇"),
+            SessionState::Done => (Tone::Done, "○"),
+            SessionState::Closed => (Tone::Text, " "),
+        };
+        Self::new(tone, mark)
     }
 
     /// Cells it takes on screen.
@@ -250,13 +263,15 @@ impl Key {
     }
 }
 
-/// The parts, from top to bottom. First run takes the place of usage.
+/// The parts, from top to bottom. Setup shows what is left to do, and it stands in for usage
+/// while no login is set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Which {
     Prompt,
     Queue,
     Sessions,
     Missions,
+    Setup,
     Usage,
 }
 
