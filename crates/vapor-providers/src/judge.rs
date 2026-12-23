@@ -29,7 +29,9 @@ use vapor_core::followup::{
     DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS, FOLLOWUP_PROMPT_MARKER, FOLLOWUP_SCHEMA, FollowupVerdict,
     MAX_CONSECUTIVE_FOLLOWUPS_CAP, parse_followup_verdict,
 };
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ProviderKind};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ProviderKind, SessionActivity,
+};
 
 use crate::adapter_for;
 use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
@@ -345,11 +347,14 @@ pub const API_KEY_VARS: [&str; 15] = [
 ];
 
 type Preparation<W> = Box<dyn FnOnce() -> Option<W> + Send>;
+type OnReady<W> = Box<dyn Fn(&W) + Send>;
 type Current = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct StandbySlot<W> {
     generation: u64,
     ready: Option<W>,
+    on_ready: Option<OnReady<W>>,
+    resting: bool,
     queued: Option<Preparation<W>>,
     running: bool,
     // Set only on final shutdown. The last active holder drops this sender.
@@ -361,6 +366,8 @@ impl<W> StandbySlot<W> {
         Self {
             generation: 0,
             ready: None,
+            on_ready: None,
+            resting: false,
             queued: None,
             running: false,
             shutdown: None,
@@ -376,11 +383,15 @@ impl<W> StandbySlot<W> {
     // One active preparation and at most the latest replacement. A successful
     // fallback supersedes a slower initial lookup, even within one activation.
     fn queue(&mut self, generation: u64, job: Preparation<W>) -> bool {
-        if self.generation != generation {
+        if self.resting || self.generation != generation {
             return false;
         }
         self.queued = Some(job);
         !std::mem::replace(&mut self.running, true)
+    }
+
+    fn still_wanted(&self, generation: u64) -> bool {
+        !self.resting && self.generation == generation && self.queued.is_none()
     }
 
     fn drain(slot: &Mutex<Self>) {
@@ -406,7 +417,10 @@ fn prepare<W>(slot: &Mutex<StandbySlot<W>>, spawn: impl FnOnce() -> Option<W>) {
     };
     let Some(fresh) = spawn() else { return };
     let replaced = match slot.lock() {
-        Ok(mut state) if state.generation == generation && state.queued.is_none() => {
+        Ok(mut state) if state.still_wanted(generation) => {
+            if let Some(arm) = &state.on_ready {
+                arm(&fresh);
+            }
             state.ready.replace(fresh)
         }
         _ => Some(fresh),
@@ -485,16 +499,82 @@ impl JudgeStandby {
         self.clear();
     }
 
-    /// Prime one worker using the active oversight and fresh local capabilities.
-    pub fn activate(
-        &mut self,
-        config: JudgeConfig,
-        session: AccountId,
-        current: impl Fn() -> bool + Send + Sync + 'static,
-        lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
-    ) {
+    /// Install a new terminal policy without starting a process at an idle prompt.
+    pub fn enable(&mut self, current: impl Fn() -> bool + Send + Sync + 'static) {
         self.clear();
         self.current = Some(Arc::new(current));
+        if let Ok(mut state) = self.slot.lock() {
+            state.resting = true;
+        }
+    }
+
+    /// Return true once at the start of a turn. A permission prompt can
+    /// interrupt the working status while the review still needs the standby.
+    /// Reap unused workers off the terminal thread, outside the slot lock.
+    #[must_use]
+    pub fn begin_turn(
+        &self,
+        activity: Option<SessionActivity>,
+        now: Instant,
+        reap: impl FnOnce(Box<dyn FnOnce() + Send>),
+    ) -> bool {
+        let Ok(mut state) = self.slot.lock() else {
+            return false;
+        };
+        let started = state.resting && activity == Some(SessionActivity::Working);
+        match activity {
+            Some(SessionActivity::Working) => state.resting = false,
+            Some(SessionActivity::Idle) => {
+                state.resting = true;
+                state.queued = None;
+            }
+            Some(SessionActivity::NeedsYou) | None => {}
+        }
+        let unused = state.take_unused(now);
+        drop(state);
+        if let Some(worker) = unused {
+            reap(Box::new(move || drop(worker)));
+        }
+        started
+    }
+
+    /// The daemon has no session ticks. Arm its timer when a worker is ready,
+    /// including replacements prepared after the hook has returned. The arm
+    /// callback runs under the slot lock and must defer the cleanup.
+    pub fn set_expiry_timer(
+        &self,
+        arm: impl Fn(Instant, Box<dyn FnOnce() + Send>) + Send + 'static,
+    ) {
+        let Ok(mut state) = self.slot.lock() else {
+            return;
+        };
+        if state.on_ready.is_some() {
+            return;
+        }
+        let slot = Arc::downgrade(&self.slot);
+        state.on_ready = Some(Box::new(move |worker| {
+            let slot = slot.clone();
+            let at = worker.spawned_at + MAX_STANDBY_AGE;
+            arm(
+                at,
+                Box::new(move || {
+                    // An earlier timer may find a newer worker in the same slot.
+                    if let Some(slot) = slot.upgrade() {
+                        let unused = slot.lock().ok().and_then(|mut state| state.take_unused(at));
+                        drop(unused);
+                    }
+                }),
+            );
+        }));
+    }
+
+    /// Prime one worker using the active oversight and fresh local capabilities.
+    pub fn prewarm(
+        &self,
+        config: JudgeConfig,
+        session: AccountId,
+        lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
+    ) {
         self.ticket().schedule(lookup, move |accounts| {
             standby_choice(&config, &accounts, Some(&session))
         });
@@ -502,7 +582,7 @@ impl JudgeStandby {
 
     /// Prime one standby worker if this standby has not been activated yet.
     ///
-    /// Unlike [`Self::activate`], repeated calls keep the existing generation and any
+    /// Unlike [`Self::enable`], repeated calls keep the existing generation and any
     /// warm worker so concurrent reviews sharing a daemon-wide standby are never
     /// invalidated by later requests.
     pub fn ensure_activated(
@@ -513,7 +593,8 @@ impl JudgeStandby {
         lookup: impl FnOnce() -> Option<Vec<AccountRecord>> + Send + 'static,
     ) {
         if self.current.is_none() {
-            self.activate(config, session, current, lookup);
+            self.current = Some(Arc::new(current));
+            self.prewarm(config, session, lookup);
         }
     }
 }
@@ -733,6 +814,15 @@ struct StandbyWorker {
     agy_session_id: Option<Arc<Mutex<Option<String>>>>,
     process: ReviewProcess,
     _dir: PrivateTempDir,
+}
+
+impl StandbySlot<StandbyWorker> {
+    fn take_unused(&mut self, now: Instant) -> Option<StandbyWorker> {
+        let resting = self.resting;
+        self.ready.take_if(|worker| {
+            resting || now.saturating_duration_since(worker.spawned_at) >= MAX_STANDBY_AGE
+        })
+    }
 }
 
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
@@ -1805,18 +1895,14 @@ impl StandbyTicket {
         let ticket = self.clone();
         let job = Box::new(move || {
             let slot = ticket.slot.upgrade()?;
-            let current = || {
-                ticket.current()
-                    && slot
-                        .lock()
-                        .is_ok_and(|s| s.generation == ticket.generation && s.queued.is_none())
-            };
+            let current =
+                || ticket.current() && slot.lock().is_ok_and(|s| s.still_wanted(ticket.generation));
             // Recheck after the snapshot before consulting local enrollment.
             prepare_if_current(current, lookup, |snapshot| {
                 let (choice, account) = select(snapshot)?;
                 let stale = {
                     let mut state = slot.lock().ok()?;
-                    if state.generation != ticket.generation || state.queued.is_some() {
+                    if !state.still_wanted(ticket.generation) {
                         return None;
                     }
                     if state
@@ -3028,6 +3114,22 @@ mod tests {
             Some,
         );
         assert!(!owner.slot.lock().unwrap().running);
+    }
+
+    #[test]
+    fn a_new_turn_primes_once_without_retiring_a_review() {
+        let mut standby = JudgeStandby::default();
+        standby.enable(|| true);
+        let now = Instant::now();
+        let ticket = standby.ticket();
+        let tick = |activity, at| standby.begin_turn(Some(activity), at, |reap| reap());
+        assert!(!tick(SessionActivity::Idle, now));
+        assert!(tick(SessionActivity::Working, now));
+        assert!(!tick(SessionActivity::NeedsYou, now));
+        assert!(!tick(SessionActivity::Working, now + MAX_STANDBY_AGE));
+        assert!(!tick(SessionActivity::Idle, now + MAX_STANDBY_AGE));
+        assert!(tick(SessionActivity::Working, now + MAX_STANDBY_AGE));
+        assert_eq!(standby.ticket().generation, ticket.generation);
     }
 
     #[test]

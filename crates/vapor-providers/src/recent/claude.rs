@@ -3,7 +3,7 @@
 
 //! Claude Code writes a row for each block of a message, and one for each result.
 
-use super::{Shelf, came_back, edited, signed, unsuccessful_edit, whole};
+use super::{Shelf, came_back, edited, signed, unsuccessful, whole};
 use crate::claude::{extract_text_content, main_record, parse_claude_turn};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
@@ -74,6 +74,9 @@ fn call(shelf: &mut Shelf, block: &Value) {
     let file = file.map(|file| shelf.file(file));
     match (block["name"].as_str().unwrap_or_default(), file) {
         ("Bash" | "PowerShell", _) => {
+            if id.is_empty() {
+                return;
+            }
             let command = input["command"].as_str().unwrap_or_default();
             shelf.add(id, MomentKind::Ran, command)
         }
@@ -94,19 +97,19 @@ fn result(shelf: &mut Shelf, block: &Value, full: &Value) {
         return;
     };
     let text = extract_text_content(&block["content"]).unwrap_or_default();
-    if moment.kind == MomentKind::Edited {
-        let refused = [full.as_str().unwrap_or_default(), text.as_str()]
-            .iter()
-            .any(|message| {
-                message.starts_with("User rejected tool use")
-                    || message.starts_with("The user doesn't want to proceed with this tool use")
-            });
-        if refused || block["is_error"] == true {
-            return unsuccessful_edit(moment, refused);
-        }
+    let refused = |message: &str| {
+        message.starts_with("User rejected tool use")
+            || message.starts_with("The user doesn't want to proceed with this tool use")
+    };
+    let error = block["is_error"] == true;
+    if full.as_str().is_some_and(refused)
+        || ((error || !full["stdout"].is_string()) && refused(&text))
+    {
+        return unsuccessful(moment, true);
     }
     match moment.kind {
-        _ if block["is_error"] == true => came_back(moment, &text, LineKind::Failed),
+        MomentKind::Edited if error => return unsuccessful(moment, false),
+        _ if error => came_back(moment, &text, LineKind::Failed),
         MomentKind::Read => {}
         MomentKind::Edited if full["type"] == "create" => {
             edited(moment, whole(LineKind::Added, &full["content"]));
