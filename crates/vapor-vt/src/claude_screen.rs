@@ -602,7 +602,9 @@ impl crate::VtScreen {
         }
         let lines = self.visible_lines();
         let (top, bottom, _) = composer_bounds(&lines)?;
-        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside) {
+        if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside)
+            || below_editor(&lines, bottom).1
+        {
             return Some(true);
         }
         let editor = composer(&lines)?;
@@ -690,25 +692,32 @@ fn status_notice(status: &[String]) -> Option<ClaudeLimitNotice> {
     }
 }
 
-/// Whether the client says it in its classic renderer: below the editor, at the right end of its
-/// row of modes and keys, or in a narrow terminal on a row of its own under that. A single column
-/// can lie between the two. Nothing of a conversation stands there.
-fn pays_below(lines: &[String], bottom: usize) -> bool {
-    let edge = lines[bottom].trim_end().chars().count();
-    lines[bottom + 1..].iter().any(|row| {
-        let row = row.trim_end();
-        row.chars().count() + 2 == edge
-            && PAYS.iter().any(|pays| {
-                strip_suffix_norm(row, pays).is_some_and(|before| before.ends_with(' '))
-            })
-    })
+/// The same two things in the client's classic renderer, which says them below the editor: whether
+/// it pays, and whether a draft is put aside. They stand at the right end of its row of modes and
+/// keys, or in a narrow terminal on rows of their own under that. A single column can lie between
+/// the two sides. The words about a draft stand last, in the last row, and all others end before
+/// them. Nothing of a conversation stands there.
+fn below_editor(lines: &[String], bottom: usize) -> (bool, bool) {
+    const STASHED: &str = " · draft stashed";
+    let rows = || lines[bottom + 1..].iter().map(|row| row.trim_end());
+    let ends = |row: &str, at: usize, words: &str| {
+        row.chars().count() == at
+            && strip_suffix_norm(row, words).is_some_and(|before| before.ends_with(' '))
+    };
+    let edge = (lines[bottom].trim_end().chars().count()).saturating_sub(2);
+    let aside = rows().any(|row| ends(row, edge, "draft stashed"));
+    let edge = edge.saturating_sub(if aside { STASHED.chars().count() } else { 0 });
+    let pays = rows()
+        .map(|row| strip_suffix_norm(row, STASHED).unwrap_or(row))
+        .any(|row| PAYS.iter().any(|pays| ends(row, edge, pays)));
+    (pays, aside)
 }
 
 /// What the client says about itself around the editor, whatever its conversation says.
 fn live_notice(lines: &[String], top: usize, bottom: usize) -> Option<ClaudeLimitNotice> {
     status_notice(&lines[bottom + 1..]).or_else(|| {
         let above = above_editor(lines, top, bottom);
-        (above.is_some_and(|(notice, _)| pays_above(notice)) || pays_below(lines, bottom))
+        (above.is_some_and(|(notice, _)| pays_above(notice)) || below_editor(lines, bottom).0)
             .then_some(ClaudeLimitNotice::UsageCredits)
     })
 }
@@ -898,13 +907,18 @@ fn inline_limit_notice(above: &[String]) -> Option<&[String]> {
     last_inline_limit(above, 4)
 }
 
-/// What Claude Code draws after a request fails for a reason a resend can cure (a dropped
-/// connection, an overloaded or failed server). Like the welcome example, it stands in for
-/// an empty draft.
-const RESEND_HINT: &str = "Resend your message to try again";
+/// What Claude Code draws in its empty editor after a request fails. The first: another try
+/// can cure it (a dropped connection, an overloaded or failed server). The second: the
+/// person has to fix something first, such as the sign-in. The last: earlier clients. Like
+/// the welcome example, each stands in for an empty draft.
+const FAILURE_HINTS: [&str; 3] = [
+    "Send a message to try again",
+    "Once fixed, send a message",
+    "Resend your message to try again",
+];
 
-/// One of Claude Code's own placeholders for an empty editor: the welcome example or the
-/// resend hint. Claude Code sets a no-break space after its mark; older clients drew a
+/// One of Claude Code's own placeholders for an empty editor: the welcome example or a
+/// failure hint. Claude Code sets a no-break space after its mark; older clients drew a
 /// plain one.
 ///
 /// Missing for lack of ink: the client draws its placeholder dim, and the grid does not
@@ -922,7 +936,7 @@ fn placeholder(prompt: &str) -> bool {
     else {
         return false;
     };
-    eq_norm_words(text, RESEND_HINT)
+    FAILURE_HINTS.iter().any(|hint| eq_norm_words(text, hint))
         || strip_prefix_norm(text, "Try \"")
             .and_then(|example| strip_suffix_norm(example, "\""))
             .is_some_and(|example| {
@@ -970,7 +984,7 @@ pub fn claude_limit_in_history(lines: &[String]) -> bool {
 /// The notice is read on the first row under the composer, or as the client's `<synthetic>`
 /// `⎿` limit response directly above an idle composer's top rule. That the client goes on
 /// with credits is read above the composer too ([`pays_above`]), and at the right end of a row
-/// below it ([`pays_below`]).
+/// below it ([`below_editor`]).
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_with_status(lines).map(|(editor, _)| editor)
 }
@@ -1843,6 +1857,8 @@ mod tests {
         for (placeholder, column) in [
             ("❯\u{a0}Try \"fix lint errors\"", 2),
             ("❯ Try \"how does main.rs work?\"", 2),
+            ("❯\u{a0}Send a message to try again", 2),
+            ("❯\u{a0}Once fixed, send a message", 2),
             ("❯ Resend your message to try again", 2),
             (" ❯ Try \"fix lint errors\"", 3),
         ] {
@@ -1863,6 +1879,8 @@ mod tests {
             &["❯ Press up to edit queued messages"],
             &["❯ Try \"a\" and \"b\""],
             &["❯ Try this"],
+            &["❯ Send a message to try again tomorrow"],
+            &["❯ Once fixed, send a message to the group"],
             &["! ls -la"],
             &["# remember this"],
         ] {

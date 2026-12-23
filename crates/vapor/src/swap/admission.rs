@@ -79,7 +79,6 @@ pub(super) fn wait_for_replacement_admission(
     let (mut drew, mut ended) = (None, None);
     let mut view = ScreenView::default();
     let mut last = Instant::now();
-    let admitted_policy = gate.current();
     let mut starting = true;
     let mut pending_output = None;
     let mut switching = settings::Watch::default();
@@ -176,17 +175,22 @@ pub(super) fn wait_for_replacement_admission(
         if !rep.check_launch_settings(&view, &mut answerer, &mut pending_output) {
             continue;
         }
-        let permitted = gate.if_current(admitted_policy, || {
+        let policy = gate.current();
+        gate.if_current(policy, || {
             rep.answer_folder(now, &mut answerer, view.folder_question.as_ref(), None);
             rep.answer_copy(now, view.account_copy.as_ref(), None);
         });
         // No person can answer on the hidden terminal. Wait for a redraw
         // after Enter and consume any newer output before giving up.
-        let cannot_answer_folder = view.folder_question.is_some()
+        let cannot_answer_folder = policy.known
+            && view.folder_question.is_some()
             && !answerer.engaged()
             && !answerer.answered()
             && rep.output_current();
-        if (permitted.is_none() && (view.folder_question.is_some() || view.account_copy.is_some()))
+        // Only the person turns answers off. While the service is away, the question waits.
+        let refused = policy.setting() == Some(false)
+            && (view.folder_question.is_some() || view.account_copy.is_some());
+        if refused
             || cannot_answer_folder
             || (view.account_copy.is_some() && rep.copier.left_to_person().is_some())
         {
