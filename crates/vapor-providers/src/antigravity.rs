@@ -137,12 +137,14 @@ pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
 
 const MAX_RECENT_TURNS: usize = 20;
 
-const PRIVATE_TRANSCRIPT_MARKERS: &[&str] = &[
-    ".gemini/antigravity-cli/brain",
+/// The folder of all conversations: their logs, and the documents that the agent writes.
+const PRIVATE_FOLDER: &str = ".gemini/antigravity-cli/brain";
+const LOG_PATHS: [&str; 3] = [
     ".system_generated/logs",
     "transcript_full.jsonl",
     "transcript.jsonl",
 ];
+const REDACTED_PATH: &str = "[redacted private transcript path]";
 
 /// A model entry parsed from tab-separated `agy models` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -733,12 +735,24 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Returns `true` if `value` references a private Antigravity transcript path.
-pub fn contains_private_transcript_path(value: &str) -> bool {
+fn names_a_log(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    PRIVATE_TRANSCRIPT_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
+    LOG_PATHS.iter().any(|path| lower.contains(path))
+}
+
+fn contains_private_transcript_path(value: &str) -> bool {
+    value.to_ascii_lowercase().contains(PRIVATE_FOLDER) || names_a_log(value)
+}
+
+/// Takes the paths of Antigravity's logs out of a request. All other words stay, also the path
+/// of a document in the same folder: the agent was asked to read it.
+pub fn without_log_paths(request: &str) -> String {
+    let words = request.split_inclusive(char::is_whitespace);
+    let public = words.map(|word| match word.trim_end() {
+        path if names_a_log(path) => word.replace(path, REDACTED_PATH),
+        _ => word.to_owned(),
+    });
+    public.collect()
 }
 
 /// Redacts lines referencing private Antigravity transcript paths from a screen tail.
@@ -746,7 +760,7 @@ pub fn sanitize_public_screen_tail(screen_tail: &str) -> String {
     let mut lines = Vec::new();
     for line in screen_tail.lines() {
         if contains_private_transcript_path(line) {
-            lines.push("[redacted private transcript path]".to_string());
+            lines.push(REDACTED_PATH.to_string());
         } else {
             lines.push(line.to_string());
         }
@@ -793,7 +807,7 @@ impl AntigravityAdapter {
         let background_note = unread.or(inherited);
         let (mut recent_turns, last_final_answer_index) = history.finish();
         for turn in &mut recent_turns {
-            turn.text = sanitize_public_screen_tail(&turn.text);
+            turn.text = without_log_paths(&turn.text);
         }
 
         let redacted_screen_tail = sanitize_public_screen_tail(screen_tail);
@@ -817,7 +831,7 @@ impl AntigravityAdapter {
             source_account: source_account.id.clone(),
             target_provider: target_account.provider,
             target_account: target_account.id.clone(),
-            active_prompt: active_prompt.as_deref().map(sanitize_public_screen_tail),
+            active_prompt: active_prompt.as_deref().map(without_log_paths),
             recent_turns,
             last_final_answer_index,
             background_note,
@@ -1541,6 +1555,7 @@ mod tests {
         let failed = |error: &str| json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":error});
         let stopped = || json!({"type":"GENERIC","source":"MODEL","status":"CANCELED"});
         let build = || asked("Build it.");
+        let document = "Build what ~/.gemini/antigravity-cli/brain/1/plan.md says.";
         for (work, open) in [
             (vec![build(), tool()], "Build it."),
             (
@@ -1589,10 +1604,12 @@ mod tests {
                 vec![build(), said(), asked("Vapor follow-up: Test it."), tool()],
                 "Vapor follow-up: Test it.",
             ),
+            // Only the path of a log stays out of a request.
             (
-                vec![asked("Read this:\n/work/transcript.jsonl\nThen build it.")],
-                "Read this:\n[redacted private transcript path]\nThen build it.",
+                vec![asked("Read /work/transcript.jsonl, then\nbuild it.")],
+                "Read [redacted private transcript path] then\nbuild it.",
             ),
+            (vec![asked(document)], document),
         ] {
             write(&path, &[work, vec![failed("quota exceeded")]].concat());
             let bundle = handoff();

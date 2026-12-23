@@ -5,8 +5,9 @@
 
 use super::{
     CONTINUE_PROMPT, CompletedTurn, FailureKind, FailureReader, HandoffBundle, PendingHandoff,
-    QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
+    ProviderKind, QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
 };
+use vapor_providers::antigravity::without_log_paths;
 
 /// What is typed into a client that has opened the same conversation. It finds the request
 /// there. It only has to hear that the turn was cut off, and which background work ended with
@@ -73,16 +74,10 @@ pub(super) fn keep_launch_request(
     if asked.any(|(i, turn)| Some(i) > answered || turn.text.trim() == request.trim()) {
         return Ok(false);
     }
-    // Keep Antigravity's private log paths out of its public handoff.
-    bundle.active_prompt = Some(
-        if bundle.source_provider == vapor_proto::ProviderKind::Antigravity
-            && vapor_providers::antigravity::contains_private_transcript_path(request)
-        {
-            vapor_providers::antigravity::sanitize_public_screen_tail(request)
-        } else {
-            request.to_owned()
-        },
-    );
+    bundle.active_prompt = Some(match bundle.source_provider {
+        ProviderKind::Antigravity => without_log_paths(request),
+        ProviderKind::Claude | ProviderKind::Codex => request.to_owned(),
+    });
     let note = bundle.background_note.get_or_insert_default();
     if !note.is_empty() {
         note.push(' ');
