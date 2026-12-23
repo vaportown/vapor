@@ -23,9 +23,12 @@ const LONG: Duration = Duration::from_millis(50);
 /// How long to wait before looking again for a record that wasn't there.
 const MISSING: Duration = Duration::from_secs(2);
 
-/// The sessions that each open screen has in view. A screen is known by its process.
+/// A screen, known by its process, and the sessions that it has in view.
+type Look = (Option<Peer>, watch::Sender<Vec<String>>);
+
+/// What the open screens have in view.
 #[derive(Debug, Default)]
-pub(super) struct Looks(Mutex<Vec<(Option<Peer>, watch::Sender<Vec<String>>)>>);
+pub(super) struct Looks(Mutex<Vec<Look>>);
 
 impl Looks {
     /// A screen that opens has nothing in view until it says so.
