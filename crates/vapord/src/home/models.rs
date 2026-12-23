@@ -220,7 +220,9 @@ impl Shelf {
         }
         Some(Model {
             family,
-            name: known.then(|| display_name(first)),
+            name: known
+                .then(|| display_name(first))
+                .and_then(Model::plain_name),
             cost: Some(Cost::for_family(family)),
             release: Some(first.release.clone()).filter(|id| known && !id.is_empty()),
             newest: newest.filter(newer).map(|o| o.release.clone()),
@@ -248,7 +250,7 @@ fn display_name(offer: &Offer) -> String {
             .unwrap_or(&offer.release);
         let (model, tag) = id.split_at(id.find(':').unwrap_or(id.len()));
         let mut label = String::new();
-        for word in model.split('-').filter(|word| !word.is_empty()) {
+        for word in model.split(['-', '_']).filter(|word| !word.is_empty()) {
             if !label.is_empty() {
                 label.push(' ');
             }
@@ -256,7 +258,7 @@ fn display_name(offer: &Offer) -> String {
             label.push(letters.next().unwrap().to_ascii_uppercase());
             label.push_str(letters.as_str());
         }
-        label.push_str(tag);
+        label.push_str(&tag.replace('_', " "));
         return label;
     }
     if offer.family.client() == Client::OpenCode {
@@ -622,6 +624,23 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
     assert_eq!(row.models[1].name(), "Choose in pane");
     shelf.opencode[1].release = "qwen3-coder:latest".into();
     assert_eq!(shelf.model(Family::Local).unwrap().name(), "Qwen3 Coder");
+    shelf.opencode[1].release = "qwen3_coder:30b_q4".into();
+    assert_eq!(
+        shelf.model(Family::Local).unwrap().name(),
+        "Qwen3 Coder:30b q4"
+    );
+
+    let exact = "a".repeat(40);
+    shelf.opencode[1].release.clone_from(&exact);
+    assert_eq!(
+        shelf.model(Family::Local).unwrap().name(),
+        format!("A{}", "a".repeat(39))
+    );
+    let id = format!("{exact}:30b");
+    shelf.opencode[1].release.clone_from(&id);
+    let local = shelf.model(Family::Local).unwrap();
+    assert_eq!(local.name(), format!("A{}…", "a".repeat(38)));
+    assert_eq!(local.release.as_ref(), Some(&id));
 }
 
 #[cfg(test)]

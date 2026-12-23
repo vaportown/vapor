@@ -225,7 +225,11 @@ impl Cost {
 pub struct Model {
     pub family: Family,
     /// The name to show, such as `Opus 5.6`. Older daemons send neither name nor cost.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "decode_model_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
@@ -247,7 +251,35 @@ pub struct Model {
     pub room: Room,
 }
 
+fn decode_model_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(Model::plain_name))
+}
+
 impl Model {
+    /// Keep the release ID separate. If a label contains instructions for the terminal
+    /// or markup, use the family instead of guessing which part was the name.
+    pub fn plain_name(mut name: String) -> Option<String> {
+        const LIMIT: usize = 40;
+        let mut used = 0;
+        let mut end = 0;
+        for (at, c) in name.char_indices() {
+            if !c.is_alphanumeric() && !" .-:/…".contains(c) {
+                return None;
+            }
+            // Catalog IDs are ASCII. Reserve two cells for other letters on a newer feed.
+            used += if c.is_ascii() || c == '…' { 1 } else { 2 };
+            if used > LIMIT {
+                name.truncate(end);
+                name.push('…');
+                break;
+            }
+            if used < LIMIT {
+                end = at + c.len_utf8();
+            }
+        }
+        name.chars().any(char::is_alphanumeric).then_some(name)
+    }
+
     pub fn name(&self) -> &str {
         self.name.as_deref().unwrap_or_else(|| self.family.name())
     }
@@ -1338,6 +1370,40 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_name_cannot_add_terminal_commands_markup_or_a_price() {
+        let read = |name: &str| {
+            serde_json::from_value::<Model>(serde_json::json!({
+                "family": "deepseek", "room": "ready", "name": name
+            }))
+            .unwrap()
+        };
+        for name in [
+            "",
+            "   ",
+            "A\nB",
+            "A\tB",
+            "\x1b[31mFree",
+            "\u{9b}2J",
+            "ABC\u{202e}123",
+            "A\u{200b}B",
+            "**Free**",
+            "<b>Free</b>",
+            "[Free](link)",
+            "DeepSeek$",
+        ] {
+            let model = read(name);
+            assert_eq!(model.name, None, "{name:?}");
+            assert_eq!(model.name(), "DeepSeek");
+            assert_eq!(model.cost(), Cost::PerRequest);
+        }
+        let wide = "界".repeat(20);
+        assert_eq!(read(&wide).name(), wide);
+        let longer = read(&format!("A{wide}"));
+        assert_eq!(longer.name(), format!("A{}…", "界".repeat(19)));
+        assert_eq!(read(longer.name()), longer);
+    }
 
     #[test]
     fn screens_and_daemons_can_update_in_either_order() {
