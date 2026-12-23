@@ -17,7 +17,7 @@ use vapor_proto::home::{Files, Uses};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind, Sharing};
 use vapor_providers::claude_auth::same_folder;
 use vapor_providers::model_cache::client as shown;
-use vapor_providers::sharing::{self, Own};
+use vapor_providers::sharing::{self, Own, giver, in_home};
 
 /// What the key of the question begins with. The client follows.
 const ASKED: &str = "login-files:";
@@ -33,7 +33,22 @@ struct Open {
     /// Nothing changes for the person when these use them.
     alike: Vec<AccountRecord>,
     /// These have something of their own, or a folder that the person made.
-    ask: Vec<(AccountRecord, Own)>,
+    ask: Vec<Asked>,
+}
+
+struct Asked {
+    login: AccountRecord,
+    has: Own,
+    lacks: Own,
+}
+
+impl Asked {
+    /// The largest difference comes first.
+    fn weight(&self) -> (bool, bool, bool) {
+        let (has, lacks) = (&self.has, &self.lacks);
+        let named = |own: &Own| !own.names.is_empty();
+        (has.instructions, named(has), named(lacks))
+    }
 }
 
 /// Asks about the logins that nobody has decided about, and brings the files of the others in
@@ -93,7 +108,7 @@ async fn decide(state: &DaemonState, client: ProviderKind, yes: bool) {
     let decided = blocking::run(move || {
         let (home, logins) = known(&here)?;
         let open = open(&logins, client, &home);
-        let ask = open.ask.into_iter().map(|(login, _)| login);
+        let ask = open.ask.into_iter().map(|asked| asked.login);
         Some(match yes {
             true => with(ask, &open.from),
             false => ask.map(|login| now(login, Sharing::Kept)).collect(),
@@ -208,20 +223,6 @@ fn failed(
     item(Some(&login.id), title, body, None)
 }
 
-/// The folder with the files that this login uses or could use. Its own, when the others could
-/// use those.
-fn giver(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<PathBuf> {
-    if let Sharing::With(from) = login.sharing() {
-        return Some(from.into());
-    }
-    // What the person said about this login before doesn't matter for what it could do.
-    let rows = logins.iter().map(|other| match other.id == login.id {
-        true => now(other.clone(), Sharing::Undecided),
-        false => other.clone(),
-    });
-    sharing::source(&rows.collect::<Vec<_>>(), login.provider, home)
-}
-
 /// What the login's page says about its files.
 fn uses(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<Uses> {
     let folder = sharing::folder(login, home)?;
@@ -258,13 +259,6 @@ fn of_folder<'a>(
     })
 }
 
-fn in_home(folder: &Path, home: &Path) -> String {
-    match folder.strip_prefix(home) {
-        Ok(folder) => format!("~/{}", folder.display()),
-        Err(_) => folder.display().to_string(),
-    }
-}
-
 fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
     let Some(from) = sharing::source(logins, client, home) else {
         return Open::default();
@@ -280,73 +274,83 @@ fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
         let Some(folder) = folder.filter(|folder| !same_folder(folder, &open.from)) else {
             continue;
         };
-        let own = sharing::own(client, &folder, &open.from);
+        let has = sharing::own(client, &folder, &open.from);
+        let login = login.clone();
         // An older version forgets the answer when it saves a login, and leaves the links.
-        if sharing::is_shared(&folder) || own.is_empty() && sharing::made_by_vapor(&folder, home) {
-            open.alike.push(login.clone());
-        } else if !sharing::own(client, &open.from, &folder).is_empty() {
-            open.ask.push((login.clone(), own));
+        if sharing::is_shared(&folder) || has.is_empty() && sharing::made_by_vapor(&folder, home) {
+            open.alike.push(login);
+            continue;
+        }
+        let lacks = sharing::own(client, &open.from, &folder);
+        if !lacks.is_empty() {
+            open.ask.push(Asked { login, has, lacks });
         }
     }
-    // One question at a time, and the one about instructions first.
-    let weight = |own: &Own| (own.instructions, !own.names.is_empty());
-    let most = open.ask.iter().map(|(_, own)| weight(own)).max();
-    open.ask.retain(|(_, own)| Some(weight(own)) == most);
+    // One question at a time.
+    let most = open.ask.iter().map(Asked::weight).max();
+    open.ask.retain(|asked| Some(asked.weight()) == most);
     open
 }
 
 fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Content> {
-    let (first, own) = open.ask.first()?;
-    let names = open.ask.iter().map(|(login, _)| name(login, logins));
+    let first = open.ask.first()?;
+    let names = open.ask.iter().map(|asked| name(&asked.login, logins));
     let names: Vec<_> = names.collect();
-    let client = shown(first.provider).name();
+    let client = shown(first.login.provider).name();
     let (who, one) = match names.as_slice() {
         [name] => (name.clone(), true),
         [_, _] => (series(&names), false),
         _ => (format!("{} {client} logins", names.len()), false),
     };
-    let giver = of_folder(first.provider, &open.from, logins, home);
+    let giver = of_folder(first.login.provider, &open.from, logins, home);
     let giver = giver.map_or_else(|| in_home(&open.from, home), |login| name(login, logins));
-    let (has, its) = match one {
-        true => ("has", "its"),
-        false => ("have", "their"),
+    let (has_its, lacks) = match one {
+        true => ("has its", "lacks"),
+        false => ("have their", "lack"),
     };
-    let (title, moved) = match (own.instructions, own.names.is_empty()) {
-        (true, _) => (
-            format!("{who} {has} {its} own instructions. Use those of {giver}?"),
-            "A session that moves there works by other rules.",
+    let (title, moved) = match first.weight() {
+        (true, ..) => (
+            format!("{who} {has_its} own instructions. Use those of {giver}?"),
+            "A session that moves there works by other rules.".to_owned(),
         ),
-        (_, false) => (
-            format!("{who} {has} {its} own settings. Use the instructions and tools of {giver}?"),
-            "A session that moves there goes on with other settings and tools.",
+        (_, true, _) => (
+            format!("{who} {has_its} own settings. Use the instructions and tools of {giver}?"),
+            "A session that moves there goes on with other settings and tools.".to_owned(),
         ),
-        (_, true) => {
-            let own = if one { "its own" } else { "their own" };
-            (
-                format!("{who} {has} no instructions of {own}. Use those of {giver}?"),
-                "A session that moves there goes on without them.",
-            )
+        (.., true) => (
+            format!("{who} {lacks} instructions and tools of {giver}. Use them there?"),
+            "A session that moves there goes on without them.".to_owned(),
+        ),
+        _ => (
+            format!("{who} {has_its} own memory. Use that of {giver}?"),
+            format!(
+                "A session that moves there doesn't know what {client} learned about your \
+                 projects on {giver}."
+            ),
+        ),
+    };
+    let mut body = moved;
+    for (asked, name) in open.ask.iter().zip(&names) {
+        let (has, lacks) = (asked.has.in_short(), asked.lacks.in_short());
+        if !has.is_empty() {
+            body.push_str(&format!(" {name} has its own {has}."));
+        } else if !lacks.is_empty() {
+            body.push_str(&format!(" {name} lacks {lacks}."));
         }
-    };
-    let mut body = moved.to_owned();
-    let with_files = open.ask.iter().zip(&names);
-    for ((_, own), name) in with_files.filter(|((_, own), _)| !own.names.is_empty()) {
-        let files = in_short(&own.names);
-        body.push_str(&format!(" {name} has its own {files}."));
     }
-    if open.ask.iter().any(|(_, own)| !own.names.is_empty()) {
+    if open.ask.iter().any(|asked| !asked.has.names.is_empty()) {
         body.push_str(
             " With “Use them”, Vapor puts these aside in the folder before-sharing and deletes \
              nothing.",
         );
     }
-    if open.ask.iter().any(|(_, own)| own.memory) {
+    if open.ask.iter().any(|asked| asked.has.memory) {
         body.push_str(&format!(
             " What {client} learned there about your projects is added to what it knows on {giver}.",
         ));
     }
     body.push_str(" The change waits until no session runs there.");
-    let login = one.then_some(&first.id);
+    let login = one.then_some(&first.login.id);
     let mut content = item(login, title, body, Some("Use them"));
     if let Some(request) = &mut content.request
         && let Some(keep) = request.actions.last_mut()
@@ -354,23 +358,6 @@ fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Conten
         (keep.id, keep.label) = ("decline".into(), "Keep".into());
     }
     Some(content)
-}
-
-/// The files of one kind count together: “CLAUDE.md, settings.json, and 10 skills”.
-fn in_short(names: &[String]) -> String {
-    let mut kinds: Vec<(&str, &str, usize)> = Vec::new();
-    for name in names {
-        let kind = name.split('/').next().unwrap_or(name);
-        match kinds.iter_mut().find(|(other, ..)| *other == kind) {
-            Some((_, _, count)) => *count += 1,
-            None => kinds.push((kind, name, 1)),
-        }
-    }
-    let kinds = kinds.into_iter().map(|(kind, name, count)| match count {
-        1 => name.to_owned(),
-        _ => format!("{count} {kind}"),
-    });
-    series(&kinds.collect::<Vec<_>>())
 }
 
 #[cfg(test)]

@@ -677,6 +677,58 @@ fn only_what_the_first_login_lacks_is_the_logins_own() {
 }
 
 #[test]
+fn files_of_one_kind_count_together() {
+    let short = |names: &[&str]| {
+        let names = names.iter().map(|name| name.to_string()).collect();
+        let own = Own {
+            names,
+            ..Own::default()
+        };
+        own.in_short()
+    };
+    assert_eq!(short(&["AGENTS.md"]), "AGENTS.md");
+    assert_eq!(short(&["skills/a", "rules"]), "skills/a and rules");
+    let many = [
+        "CLAUDE.md",
+        "settings.json",
+        "skills/a",
+        "skills/b",
+        "skills/c",
+    ];
+    assert_eq!(short(&many), "CLAUDE.md, settings.json, and 3 skills");
+}
+
+#[test]
+fn settings_that_stay_with_their_login_are_named_when_they_differ() {
+    let rules = r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#;
+    let key = r#"{"apiKeyHelper": "key"}"#;
+    for (first, second, apart) in [
+        (rules, key, true),
+        (key, rules, true),
+        ("{}", key, true),
+        (key, "{}", true),
+        (key, key, false),
+        (rules, "{}", false),
+    ] {
+        let two = Two::claude(&[("settings.json", first)], &[("settings.json", second)]);
+        let own = two.own();
+        assert_eq!(!own.apart.is_empty(), apart, "{first} and {second}");
+        assert!(own.is_empty(), "{own:?}");
+    }
+}
+
+#[test]
+fn a_server_that_only_one_login_has_is_known_by_its_name() {
+    let first =
+        r#"{"mcpServers": {"notes": {}}, "projects": {"/a": {"mcpServers": {"site": {}}}}}"#;
+    let second = r#"{"mcpServers": {"notes": {}, "mail": {"env": {"KEY": "secret"}}},
+                     "projects": {"/b": {"mcpServers": {"site": {}, "tickets": {}}}}}"#;
+    let two = Two::claude(&[(".claude.json", first)], &[(".claude.json", second)]);
+    assert_eq!(own_servers(&two.second, &two.first), ["mail", "tickets"]);
+    assert!(own_servers(&two.first, &two.second).is_empty());
+}
+
+#[test]
 fn codex_gets_every_file_that_its_settings_name() {
     let settings = "model_instructions_file = \"./notes/base.md\"\n\
         model_catalog_json = \"/work/models.json\"\n\

@@ -19,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use toml_edit::{Document, Item};
+use vapor_core::usage_outlook::series;
 use vapor_os::private_file;
 use vapor_proto::{AccountRecord, ProviderKind, Sharing};
 
@@ -32,6 +33,7 @@ mod tests;
 
 pub use launch::apply;
 pub(crate) use launch::{added_words, is_trust};
+pub use servers::only_in as own_servers;
 
 /// Has what the login had before it shared.
 const BEFORE: &str = "before-sharing";
@@ -111,11 +113,31 @@ pub struct Own {
     pub instructions: bool,
     /// Whether Claude Code learned something here that the first login's notes lack.
     pub memory: bool,
+    /// Settings that each login keeps, because one of the two files has something for one login
+    /// only, such as a key or a service.
+    pub apart: Vec<String>,
 }
 
 impl Own {
     pub fn is_empty(&self) -> bool {
         self.names.is_empty() && !self.memory
+    }
+
+    /// Files of one kind count together: “CLAUDE.md, settings.json, and 10 skills”.
+    pub fn in_short(&self) -> String {
+        let mut kinds: Vec<(&str, &str, usize)> = Vec::new();
+        for name in &self.names {
+            let kind = name.split('/').next().unwrap_or(name);
+            match kinds.iter_mut().find(|(other, ..)| *other == kind) {
+                Some((_, _, count)) => *count += 1,
+                None => kinds.push((kind, name, 1)),
+            }
+        }
+        let kinds = kinds.into_iter().map(|(kind, name, count)| match count {
+            1 => name.to_owned(),
+            _ => format!("{count} {kind}"),
+        });
+        series(&kinds.collect::<Vec<_>>())
     }
 }
 
@@ -147,6 +169,22 @@ pub fn source(rows: &[AccountRecord], client: ProviderKind, home: &Path) -> Opti
     first.map(|(_, folder)| folder)
 }
 
+/// The folder with the files that this login uses or could use. Its own, when the others could
+/// use those. `rows` are all logins on this computer.
+pub fn giver(login: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<PathBuf> {
+    if let Sharing::With(from) = login.sharing() {
+        return Some(from.into());
+    }
+    // What the person said about this login before doesn't matter for what it could do.
+    let rows = rows.iter().cloned().map(|mut row| {
+        if row.id == login.id {
+            row.set_sharing(Sharing::Undecided);
+        }
+        row
+    });
+    source(&rows.collect::<Vec<_>>(), login.provider, home)
+}
+
 fn usual_folder(client: ProviderKind, home: &Path) -> Option<PathBuf> {
     match client {
         ProviderKind::Claude => Some(home.join(".claude")),
@@ -162,6 +200,14 @@ pub fn folder(login: &AccountRecord, home: &Path) -> Option<PathBuf> {
     Some(own.map_or(usual, PathBuf::from))
 }
 
+/// How a login's folder is shown, such as `~/.claude`.
+pub fn in_home(folder: &Path, home: &Path) -> String {
+    match folder.strip_prefix(home) {
+        Ok(folder) => format!("~/{}", folder.display()),
+        Err(_) => folder.display().to_string(),
+    }
+}
+
 /// Whether Vapor made this folder for a login that it added.
 pub fn made_by_vapor(folder: &Path, home: &Path) -> bool {
     folder.starts_with(home.join(".config/vapor/profiles"))
@@ -170,6 +216,13 @@ pub fn made_by_vapor(folder: &Path, home: &Path) -> bool {
 /// Whether the login in `folder` uses the files of another one.
 pub fn is_shared(folder: &Path) -> bool {
     is_folder(&folder.join(BEFORE))
+}
+
+/// The folder with the files that gave way to shared ones while the login shared, if there are
+/// any.
+pub fn put_aside(folder: &Path) -> Option<PathBuf> {
+    let aside = folder.join(WHILE);
+    (!names(&aside).is_empty()).then_some(aside)
 }
 
 /// Makes the login in `folder` use the instructions and tools of the one in `from`. What Claude
@@ -230,12 +283,18 @@ pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {
         memory: notes::any(folder, from),
         ..Own::default()
     };
+    let other = Login::new(client, from, folder);
     for place in login.places() {
-        if place.starts_with(PLUGINS)
-            || matches!(login.usable(&place), Ok(false))
-            || login.leads_there(&place)
-            || !login.is_own(&place)
-        {
+        if place.starts_with(PLUGINS) || login.leads_there(&place) {
+            continue;
+        }
+        if matches!(login.usable(&place), Ok(false)) {
+            if login.is_own(&place) || other.is_own(&place) {
+                own.apart.push(place.display().to_string());
+            }
+            continue;
+        }
+        if !login.is_own(&place) {
             continue;
         }
         own.instructions |= match client {

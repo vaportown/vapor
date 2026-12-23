@@ -298,6 +298,9 @@ async fn a_login_that_keeps_its_own_is_never_asked_about_again() {
     )
     .await;
     bed.add("claude:bare", Some("bare"), &[]).await;
+    bed.add("claude:same", Some("same"), RULES).await;
+    let notes = ("projects/-work/memory/MEMORY.md", "First.");
+    bed.add("claude:first", None, &[notes]).await;
     // One question for each kind of login, and the most important first.
     for (question, id) in [
         (
@@ -309,12 +312,21 @@ async fn a_login_that_keeps_its_own_is_never_asked_about_again() {
             "claude:tools",
         ),
         (
-            "Claude bare has no instructions of its own. Use those of Claude first?",
+            "Claude bare lacks instructions and tools of Claude first. Use them there?\n\
+             A session that moves there goes on without them. Claude bare lacks CLAUDE.md and \
+             skills/review. The change waits until no session runs there.",
             "claude:bare",
+        ),
+        (
+            "Claude same has its own memory. Use that of Claude first?\n\
+             A session that moves there doesn't know what Claude learned about your projects on \
+             Claude first. The change waits until no session runs there.",
+            "claude:same",
         ),
     ] {
         look(&bed.state).await;
-        assert_eq!(bed.asked()[0].lines().next().unwrap(), question);
+        let asked = bed.asked().remove(0);
+        assert!(asked.starts_with(question), "{asked}");
         bed.press("Keep").await;
         assert_eq!(bed.uses(id).await, "its own");
     }
@@ -428,22 +440,4 @@ async fn a_failure_changes_nothing_and_says_why() {
     look(&bed.state).await;
     assert!(bed.asked().is_empty());
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
-}
-
-#[test]
-fn files_of_one_kind_count_together() {
-    let short = |names: &[&str]| {
-        let names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
-        in_short(&names)
-    };
-    assert_eq!(short(&["AGENTS.md"]), "AGENTS.md");
-    assert_eq!(short(&["skills/a", "rules"]), "skills/a and rules");
-    let many = [
-        "CLAUDE.md",
-        "settings.json",
-        "skills/a",
-        "skills/b",
-        "skills/c",
-    ];
-    assert_eq!(short(&many), "CLAUDE.md, settings.json, and 3 skills");
 }

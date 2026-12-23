@@ -65,6 +65,24 @@ pub(super) fn option(
     Some(format!("{OPTION}{}", file.to_str()?))
 }
 
+/// The names of the servers that the person added to the login in `folder`, for any project, and
+/// not to the one in `from`.
+pub fn only_in(folder: &Path, from: &Path) -> Vec<String> {
+    let all = |folder| {
+        let text = fs::read(settings_file(folder)).unwrap_or_default();
+        let settings: Value = serde_json::from_slice(&text).unwrap_or_default();
+        let projects = settings.get("projects").and_then(Value::as_object);
+        let projects = projects.into_iter().flat_map(|projects| projects.values());
+        let places = projects.chain([&settings]);
+        let names = places.flat_map(|place| servers_of(place).into_iter());
+        names.map(|(name, _)| name).collect::<BTreeSet<_>>()
+    };
+    let theirs = all(from);
+    let mut names = all(folder);
+    names.retain(|name| !theirs.contains(name));
+    names.into_iter().collect()
+}
+
 /// Whether `word` is the option from [`option`].
 pub(super) fn is_option(word: &str) -> bool {
     let file = word
