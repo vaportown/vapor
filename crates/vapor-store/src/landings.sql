@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS landings (
     -- A person can wait without registering a session.
     person_watch INTEGER NOT NULL DEFAULT 0,
     person_merge INTEGER NOT NULL DEFAULT 0,
+    -- A session can leave while a registration waits on GitHub.
+    withdrawals INTEGER NOT NULL DEFAULT 0,
     UNIQUE(host, repo, pr)
 );
 CREATE INDEX IF NOT EXISTS landings_due ON landings(host, next_poll) WHERE next_poll IS NOT NULL;

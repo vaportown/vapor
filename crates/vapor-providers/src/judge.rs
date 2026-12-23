@@ -1486,6 +1486,141 @@ fn run_one(
     Ok(verdict)
 }
 
+/// Recover the private folders left by killed wrappers when the daemon starts.
+#[cfg(unix)]
+pub fn sweep_standby_folders() {
+    standby_folders::sweep(&std::env::temp_dir(), SystemTime::now());
+}
+
+#[cfg(unix)]
+mod standby_folders {
+    use std::fs;
+    use std::io::{self, Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use vapor_os::private_file;
+
+    pub(super) const MARK: &str = ".vapor-standby";
+
+    fn identity(name: &str, dir: &fs::Metadata, work: &fs::Metadata) -> String {
+        format!(
+            "{name} {} {} {} {} ",
+            dir.dev(),
+            dir.ino(),
+            work.dev(),
+            work.ino()
+        )
+    }
+
+    // Other helpers share PrivateTempDir. Bind the mark to this exact folder
+    // and its name, which contains the wrapper's pid, not the reviewer's.
+    pub(super) fn mark(dir: &Path, group: u32) -> io::Result<()> {
+        let meta = fs::symlink_metadata(dir)?;
+        let work = fs::symlink_metadata(dir.join("work"))?;
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut file = private_file::open(&dir.join(MARK), private_file::Create::New)?;
+        write!(file, "{}{group}", identity(name, &meta, &work))
+    }
+
+    pub(super) fn sweep(base: &Path, now: SystemTime) {
+        if !base.is_absolute() {
+            return;
+        }
+        let Some(cutoff) = now.checked_sub(Duration::from_secs(86400)) else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(base) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                let _ = remove_if_unused(base, name, cutoff);
+            }
+        }
+    }
+
+    fn remove_if_unused(base: &Path, name: &str, cutoff: SystemTime) -> Option<()> {
+        let mut parts = name.strip_prefix("vapor-claude-usage-")?.split('-');
+        let owner = parts.next()?.parse::<u32>().ok()?;
+        let nanos = parts.next()?.parse::<u128>().ok()?;
+        let seq = parts.next()?.parse::<u64>().ok()?;
+        if name != format!("vapor-claude-usage-{owner}-{nanos}-{seq}")
+            || owner <= 1
+            || owner > i32::MAX as u32
+            || nanos > cutoff.duration_since(UNIX_EPOCH).ok()?.as_nanos()
+            || vapor_os::process::is_alive(owner) != Some(false)
+        {
+            return None;
+        }
+        let dir = base.join(name);
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)
+            .ok()?;
+        let meta = folder.metadata().ok()?;
+        if private_file::is_private(&meta) != Some(true) || meta.modified().ok()? > cutoff {
+            return None;
+        }
+        let file = private_file::open_regular_below(base, &Path::new(name).join(MARK)).ok()?;
+        let marker = file.metadata().ok()?;
+        if !private_file::owned_private_regular(&file).ok()?
+            || marker.len() > 256
+            || marker.nlink() != 1
+            || marker.uid() != meta.uid()
+            || marker.modified().ok()? > cutoff
+        {
+            return None;
+        }
+        file.try_lock().ok()?;
+        let mut text = String::new();
+        (&file).take(256).read_to_string(&mut text).ok()?;
+        let work = fs::symlink_metadata(dir.join("work")).ok()?;
+        let prefix = identity(name, &meta, &work);
+        let id = text.strip_prefix(&prefix)?;
+        let group = id.parse::<i32>().ok()?;
+        // Children may still be using work after both their parent and the
+        // wrapper have gone. Only ESRCH proves that the group is gone.
+        // SAFETY: signal zero checks existence without sending a signal.
+        if group <= 1
+            || id.starts_with(['0', '+'])
+            || unsafe { libc::killpg(group, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        {
+            return None;
+        }
+        if !work.is_dir()
+            || work.uid() != meta.uid()
+            || work.modified().ok()? > cutoff
+            || fs::read_dir(&dir).ok()?.take(3).count() != 2
+        {
+            return None;
+        }
+        // Never descend into a client's files. Remove only an empty work
+        // folder and our mark, relative to the directory we verified.
+        let fd = folder.as_raw_fd();
+        // SAFETY: the descriptor stays open and both names are fixed C strings.
+        unsafe {
+            if libc::unlinkat(fd, c"work".as_ptr(), libc::AT_REMOVEDIR) != 0
+                || libc::unlinkat(fd, c".vapor-standby".as_ptr(), 0) != 0
+            {
+                return None;
+            }
+        }
+        if private_file::directory_identity(&fs::symlink_metadata(&dir).ok()?)
+            == private_file::directory_identity(&meta)
+        {
+            fs::remove_dir(dir).ok()?;
+        }
+        Some(())
+    }
+}
+
 fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<StandbyWorker, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
@@ -1516,6 +1651,8 @@ fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<Standb
             .stderr(Stdio::null()),
     )
     .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
+    #[cfg(unix)]
+    let _ = standby_folders::mark(dir.path(), process.child.id());
     let (mut process, agy_session_id) = if choice.provider == ProviderKind::Antigravity {
         process.with_agy_account(account)
     } else {
@@ -3114,22 +3251,6 @@ mod tests {
             Some,
         );
         assert!(!owner.slot.lock().unwrap().running);
-    }
-
-    #[test]
-    fn a_new_turn_primes_once_without_retiring_a_review() {
-        let mut standby = JudgeStandby::default();
-        standby.enable(|| true);
-        let now = Instant::now();
-        let ticket = standby.ticket();
-        let tick = |activity, at| standby.begin_turn(Some(activity), at, |reap| reap());
-        assert!(!tick(SessionActivity::Idle, now));
-        assert!(tick(SessionActivity::Working, now));
-        assert!(!tick(SessionActivity::NeedsYou, now));
-        assert!(!tick(SessionActivity::Working, now + MAX_STANDBY_AGE));
-        assert!(!tick(SessionActivity::Idle, now + MAX_STANDBY_AGE));
-        assert!(tick(SessionActivity::Working, now + MAX_STANDBY_AGE));
-        assert_eq!(standby.ticket().generation, ticket.generation);
     }
 
     #[test]
@@ -5273,10 +5394,263 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn startup_removes_only_abandoned_standby_folders_after_a_day() {
+        use super::standby_folders::{MARK, mark, sweep};
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let gone = standby_fixture("printf x >&2; read -r line");
+        let dead = gone.process.child.id();
+        drop(gone);
+        let live = standby_fixture("printf x >&2; read -r line");
+        let make = |pid, seq| {
+            let dir = base.join(format!("vapor-claude-usage-{pid}-1000-{seq}"));
+            vapor_os::private_file::create_dir(&dir, false).unwrap();
+            fs::create_dir(dir.join("work")).unwrap();
+            dir
+        };
+        let abandoned = make(dead, 0);
+        let wrapper = make(std::process::id(), 1);
+        let reviewer = make(dead, 2);
+        let unmarked = make(dead, 3);
+        let copied = make(dead, 4);
+        let extra = make(dead, 5);
+        let linked = make(dead, 6);
+        let locked = make(dead, 7);
+        let recent = make(dead, 8);
+        let replaced = make(dead, 9);
+        for dir in [
+            &abandoned, &wrapper, &extra, &linked, &locked, &recent, &replaced,
+        ] {
+            mark(dir, dead).unwrap();
+        }
+        fs::rename(replaced.join("work"), base.join("original")).unwrap();
+        fs::create_dir(replaced.join("work")).unwrap();
+        mark(&reviewer, live.process.child.id()).unwrap();
+        let contents = fs::read(abandoned.join(MARK)).unwrap();
+        let mut duplicate =
+            vapor_os::private_file::open(&copied.join(MARK), vapor_os::private_file::Create::New)
+                .unwrap();
+        io::Write::write_all(&mut duplicate, &contents).unwrap();
+        fs::write(extra.join("work/keep"), "keep").unwrap();
+        fs::remove_dir(linked.join("work")).unwrap();
+        symlink(unmarked.join("work"), linked.join("work")).unwrap();
+        let lock = fs::File::open(locked.join(MARK)).unwrap();
+        lock.try_lock().unwrap();
+        let day = Duration::from_secs(86400);
+        let cutoff = fs::metadata(&linked).unwrap().modified().unwrap() + day;
+        let stamp = fs::File::open(&recent).unwrap();
+        stamp.set_modified(cutoff + Duration::from_secs(1)).unwrap();
+        sweep(base, cutoff + day);
+        assert!(!abandoned.try_exists().unwrap());
+        for dir in [
+            &wrapper, &reviewer, &unmarked, &copied, &extra, &linked, &locked, &recent, &replaced,
+        ] {
+            assert!(dir.join("work").is_dir(), "{dir:?}");
+        }
+        assert_eq!(fs::read(extra.join("work/keep")).unwrap(), b"keep");
+        drop(lock);
+        drop(live);
+        sweep(base, cutoff + day + Duration::from_secs(1));
+        for dir in [reviewer, locked, recent] {
+            assert!(!dir.try_exists().unwrap());
+        }
+        assert!(wrapper.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn each_turn_primes_once_and_unused_reviewers_leave_with_their_children() {
+        use vapor_proto::SessionActivity::{Idle, NeedsYou, Working};
+
+        let mut standby = JudgeStandby::default();
+        standby.enable(|| true);
+        let ticket = standby.ticket();
+        let mut starts = 0;
+        let mut tick = |activity, now| {
+            if standby.begin_turn(Some(activity), now, |reap| reap()) {
+                starts += 1;
+                prepare(&standby.slot, || {
+                    // The child holds stdout open and waits for input even if
+                    // the parent is killed. Its marker confirms it has started.
+                    let mut worker =
+                        standby_fixture("exec 3<&0; (printf x >&2; IFS= read -r line <&3) & wait");
+                    worker.spawned_at = now;
+                    Some(worker)
+                });
+            }
+            starts
+        };
+        let start = Instant::now();
+        let hour = Duration::from_secs(3600);
+        for h in 0..6 {
+            assert_eq!(tick(Idle, start + hour * h), 0);
+        }
+        let working = start + hour * 6;
+        assert_eq!(tick(Working, working), 1);
+        let (pid, dir, _input, mut output) = {
+            let mut state = standby.slot.lock().unwrap();
+            let worker = state.ready.as_mut().unwrap();
+            (
+                worker.process.child.id(),
+                worker._dir.path().to_owned(),
+                worker.stdin.take().unwrap(),
+                worker.process.child.stdout.take().unwrap(),
+            )
+        };
+        let expires = working + Duration::from_secs(300);
+        assert_eq!(tick(NeedsYou, expires - Duration::from_millis(1)), 1);
+        assert_eq!(vapor_os::process::is_alive(pid), Some(true));
+        assert!(dir.is_dir());
+        assert!(!vapor_os::process::wait_readable(&output, Duration::ZERO).unwrap());
+        assert_eq!(tick(Working, expires), 1);
+        assert_eq!(vapor_os::process::is_alive(pid), Some(false));
+        assert!(vapor_os::process::wait_readable(&output, Duration::from_secs(5)).unwrap());
+        assert_eq!(output.read(&mut [0]).unwrap(), 0);
+        assert!(!dir.try_exists().unwrap());
+        assert!(standby.slot.lock().unwrap().ready.is_none());
+        assert_eq!(tick(Working, working + hour), 1);
+        assert_eq!(tick(Idle, working + hour), 1);
+        assert_eq!(tick(Working, working + hour * 2), 2);
+        assert_eq!(tick(Working, working + hour * 2), 2);
+        assert!(standby.slot.lock().unwrap().ready.is_some());
+        assert_eq!(tick(Idle, working + hour * 2 + Duration::from_secs(1)), 2);
+        assert!(standby.slot.lock().unwrap().ready.is_none());
+        // A late verdict cannot refill the slot during a long rest.
+        assert!(!standby.slot.lock().unwrap().queue(
+            ticket.generation,
+            Box::new(|| panic!("preparing a reviewer at rest"))
+        ));
+        for h in 3..9 {
+            assert_eq!(tick(Idle, working + hour * h), 2);
+        }
+        assert!(standby.slot.lock().unwrap().ready.is_none());
+        assert_eq!(standby.ticket().generation, ticket.generation);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_reviews_survive_the_shared_standby_timer() {
+        const CHILD: &str = "VAPOR_TEST_STANDBY_CHILD";
+        const CLIENT: &str = r#"#!/bin/sh
+IFS= read -r line || [ -n "$line" ] || exit 1
+case "$line" in
+    *initialize*)
+        IFS= read -r line || exit 2
+        case "$line" in *first*) answer=warm ;; *) exit 3 ;; esac ;;
+    second) answer=cold ;;
+    *) exit 4 ;;
+esac
+printf '{"type":"result","structured_output":{"decision":"approve","rationale":"%s"}}\n' "$answer"
+"#;
+        // Keep client lookup inside a child whose PATH contains only the fixture.
+        if std::env::var_os(CHILD).is_none() {
+            let dir = PrivateTempDir::create().unwrap();
+            let home = dir.path().canonicalize().unwrap();
+            vapor_test_support::write_executable(home.join("claude"), CLIENT, 0o700);
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "judge::tests::concurrent_reviews_survive_the_shared_standby_timer",
+                ])
+                .current_dir(&home)
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOSTNAME", "fixture")
+                .env("HOME", &home)
+                .env("TMPDIR", &home)
+                .env("PATH", std::env::join_paths([&home]).unwrap());
+            let start = Instant::now();
+            let out = vapor_os::command_output::capture(&mut command, 65536, || {
+                start.elapsed() > Duration::from_secs(25)
+            })
+            .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+        let home = std::env::current_dir().unwrap();
+        for key in ["HOME", "TMPDIR", "PATH"] {
+            assert_eq!(std::env::var_os(key).as_deref(), Some(home.as_os_str()));
+        }
+        assert_eq!(fs::read("claude").unwrap(), CLIENT.as_bytes());
+        let accounts = [account("fixture", ProviderKind::Claude)];
+        let config = JudgeConfig {
+            judges: vec![default_judges()[0].clone()],
+            ..JudgeConfig::default()
+        };
+        let mut standby = JudgeStandby::default();
+        let (armed, timers) = mpsc::channel();
+        standby.set_expiry_timer(move |at, expire| armed.send((at, expire)).unwrap());
+        let snapshot = accounts.to_vec();
+        standby.ensure_activated(
+            config.clone(),
+            accounts[0].id.clone(),
+            || true,
+            move || Some(snapshot),
+        );
+        let wait = Duration::from_secs(5);
+        let next_timer = || {
+            let (at, expire) = timers.recv_timeout(wait).unwrap();
+            let slot = standby.slot.lock().unwrap();
+            let worker = slot.ready.as_ref().unwrap();
+            assert!(worker._dir.path().join(standby_folders::MARK).is_file());
+            assert_eq!(at, worker.spawned_at + Duration::from_secs(300));
+            (worker._dir.path().to_owned(), expire)
+        };
+        let (first_dir, expire_first) = next_timer();
+        let first = standby.ticket();
+        let second = standby.ticket();
+        let (taken, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        thread::scope(|scope| {
+            let warm = scope.spawn(|| {
+                // Pause after take, before delivery. No other review can use
+                // this worker or wait for it to return to the slot.
+                let once = std::cell::Cell::new(Some(paused));
+                first.review_while(&config, &accounts, None, "first", || {
+                    let in_use = standby.slot.lock().unwrap().ready.is_none();
+                    if in_use && let Some(paused) = once.take() {
+                        taken.send(()).unwrap();
+                        paused.recv_timeout(wait).unwrap();
+                    }
+                    true
+                })
+            });
+            started.recv_timeout(wait).unwrap();
+            let (cold, _) = second
+                .review_while(&config, &accounts, None, "second", || true)
+                .unwrap();
+            assert_eq!(cold.rationale(), "cold");
+            let (replacement, expire_replacement) = next_timer();
+            expire_first();
+            assert!(replacement.is_dir());
+            expire_replacement();
+            assert!(!replacement.try_exists().unwrap());
+            assert!(first_dir.is_dir());
+            resume.send(()).unwrap();
+            let (verdict, _) = warm.join().unwrap().unwrap();
+            assert_eq!(verdict.rationale(), "warm");
+        });
+        assert!(!first_dir.try_exists().unwrap());
+        let (last, expire) = next_timer();
+        expire();
+        assert!(!last.try_exists().unwrap());
+        assert!(standby.slot.lock().unwrap().ready.is_none());
+    }
+
     fn standby_fixture(script: &str) -> StandbyWorker {
+        let dir = PrivateTempDir::create().unwrap();
+        let work = dir.path().join("work");
+        fs::create_dir(&work).unwrap();
         let mut process = ReviewProcess::spawn(
             Command::new("sh")
                 .env_clear()
+                .current_dir(work)
                 .args(["-c", script])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -5298,7 +5672,7 @@ mod tests {
             stdin: process.child.stdin.take(),
             agy_session_id: None,
             process,
-            _dir: PrivateTempDir::create().unwrap(),
+            _dir: dir,
         }
     }
 
