@@ -414,6 +414,35 @@ impl Bed {
         self.run();
     }
 
+    /// Stop after the scheduler approves a worker, before it asks Rex.
+    fn pending_start(&self) -> Task {
+        self.clients([says("w1 has it.", self.now() + DAY, hire())]);
+        *lock(&self.stand.now) += 120;
+        let turn = self
+            .desk
+            .look(self.clock())
+            .unwrap()
+            .into_iter()
+            .find(|task| matches!(task, Task::Think { .. }))
+            .expect("the manager's turn");
+        let answer = self.desk.carry_out(&turn, self.clock());
+        self.desk.hear(answer, self.clock());
+        self.desk
+            .look(self.clock())
+            .unwrap()
+            .into_iter()
+            .find(|task| {
+                matches!(
+                    task,
+                    Task::Do {
+                        what: Do::Open { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("the start")
+    }
+
     /// A mission whose manager started a worker, which is at work.
     fn works(&self, title: &str) -> String {
         let id = self.start(title);
@@ -550,28 +579,14 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
 fn a_start_that_nobody_heard_of_happens_once() {
     let mut bed = Bed::new();
     let id = bed.start("Uploads");
-    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
-    *lock(&bed.stand.now) += 120;
-    let opens = |task: &Task| {
-        let open = |what: &Do| matches!(what, Do::Open { .. });
-        matches!(task, Task::Do { what, .. } if open(what))
-    };
-    let mut left = None;
-    while left.is_none() {
-        for task in bed.desk.look(bed.clock()).unwrap() {
-            if opens(&task) {
-                left = Some(task);
-                break;
-            }
-            let news = bed.desk.carry_out(&task, bed.clock());
-            bed.desk.hear(news, bed.clock());
-        }
-    }
+    let left = bed.pending_start();
     // The first daemon stops before it asks Rex, the second one before it hears the answer.
     bed.restart();
     let again = bed.desk.look(bed.clock()).unwrap();
-    let again = again.iter().find(|task| opens(task)).expect("the start");
-    assert_eq!(again.key(), left.unwrap().key());
+    let again = again
+        .iter()
+        .find(|task| task.key() == left.key())
+        .expect("the same start");
     let _unheard = bed.desk.carry_out(again, bed.clock());
     bed.restart();
     bed.wait(30);
@@ -856,19 +871,61 @@ fn three_managers_think_at_a_time_and_none_begins_while_an_update_waits() {
     assert_eq!(ids.iter().filter(|id| left(id)).count(), 1);
 }
 
+fn git(at: &Path, args: &[&str]) {
+    let own = [
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    let mut git = Command::new("git");
+    let done = git.arg("-C").arg(at).args(own).args(args).output();
+    assert!(done.unwrap().status.success(), "git {args:?}");
+}
+
+fn repository(bed: &Bed) -> PathBuf {
+    let app = bed.home.path().join("work");
+    std::fs::create_dir_all(&app).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
+    app
+}
+
+#[test]
+fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+
+    // Git stops recognizing the repository after the scheduler allowed a worktree.
+    let head = app.join(".git/HEAD");
+    let saved = app.join(".git/saved");
+    std::fs::rename(&head, &saved).unwrap();
+    let news = bed.desk.carry_out(&start, bed.clock());
+    assert!(news.is_later());
+    bed.desk.hear(news, bed.clock());
+    assert!(bed.panes().is_empty());
+
+    // Even without the first probe in memory, an unreadable repository must wait.
+    bed.restart();
+    bed.wait(30);
+    assert!(bed.panes().is_empty());
+    std::fs::rename(saved, head).unwrap();
+    bed.wait(60);
+    assert_eq!(bed.panes(), [start.key()]);
+    let session = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&session).unwrap();
+    let copy = PathBuf::from(task.cwd);
+    assert!(copy != app && copy.join(".git").is_file());
+}
+
 #[test]
 fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     let bed = Bed::new();
-    let app = bed.home.path().join("work");
-    std::fs::create_dir_all(&app).unwrap();
-    let git = |at: &Path, args: &[&str]| {
-        let own = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
-        let mut git = Command::new("git");
-        let done = git.arg("-C").arg(at).args(own).args(args).output();
-        assert!(done.unwrap().status.success(), "git {args:?}");
-    };
-    git(&app, &["init", "-q", "-b", "main"]);
-    git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
+    let app = repository(&bed);
     let id = bed.works("Uploads");
     let worker = bed.worker(&id).session.unwrap();
     let task = bed.stand.state.get_task(&worker).unwrap();

@@ -49,6 +49,8 @@ pub(super) enum Task {
     Do {
         mission: String,
         what: Do,
+        /// The folder and the decision that allowed this worker to start.
+        folder: (String, Folder),
     },
     /// Runs a turn of the manager.
     Think {
@@ -193,6 +195,7 @@ impl Desk {
             tasks.extend(known.view(clock).todo().into_iter().map(|what| Task::Do {
                 mission: mission.clone(),
                 what,
+                folder: (known.managed.mission.folder.clone(), known.seen.folder),
             }));
         }
         lock(&self.eyes).keep(&sessions);
@@ -363,17 +366,21 @@ impl Desk {
     /// those of other missions in the same folder.
     fn folder(&self, mission: &MissionRecord, clock: Clock) -> Folder {
         let folder = Path::new(&mission.folder);
-        if lock(&self.eyes).has_commit(folder, clock) {
-            return Folder::Own;
+        match lock(&self.eyes).has_commit(folder, clock) {
+            Some(true) => return Folder::Own,
+            Some(false) => {}
+            None => return Folder::Shared { taken: true },
         }
-        let all = self.db().and_then(|db| db.managed_missions());
+        let Ok(all) = self.db().and_then(|db| db.managed_missions()) else {
+            return Folder::Shared { taken: true };
+        };
         let same = |m: &Managed| m.mission.id != mission.id && m.mission.folder == mission.folder;
         let works = |m: Managed| {
             let manager = Manager::read(&m.manager, 0).0;
             let sessions = self.sessions(&m.mission, &manager, clock);
             manager.works(&sessions)
         };
-        let mut others = all.unwrap_or_default().into_iter().filter(same);
+        let mut others = all.into_iter().filter(same);
         Folder::Shared {
             taken: others.any(works),
         }
@@ -387,7 +394,11 @@ impl Desk {
                 self.tidy();
                 News::Nothing
             }
-            Task::Do { mission, what } => self.act(mission, what, clock),
+            Task::Do {
+                mission,
+                what,
+                folder,
+            } => self.act(mission, what, folder, clock),
             Task::Think {
                 mission,
                 turn,
@@ -400,7 +411,7 @@ impl Desk {
         }
     }
 
-    fn act(&self, mission: &str, what: &Do, clock: Clock) -> News {
+    fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
         if let Do::Open { session, .. } | Do::OpenChat { session, .. } = what
             && session.as_ref().is_some_and(|id| self.ends(id, clock))
         {
@@ -425,7 +436,25 @@ impl Desk {
                 session,
             } => match self.worker(mission, worker) {
                 Ok(Some((mission, worker))) if worker.key == *key => {
-                    asked(key, self.open(&mission, &worker, session.as_deref()))
+                    if mission.folder != folder.0 {
+                        return News::Again;
+                    }
+                    let copy = match folder.1 {
+                        // An opening can survive a daemon restart. Wait for a fresh
+                        // decision if the folder couldn't be read or is in use.
+                        Folder::Shared { taken: true } => return News::Again,
+                        Folder::Shared { taken: false } => None,
+                        Folder::Own => {
+                            let state = folder_of(&self.state);
+                            let _copying = lock(&self.copying);
+                            let at = Path::new(&mission.folder);
+                            match git::copy(&state, at, &mission.id, &worker.name) {
+                                Ok(copy) => Some(copy),
+                                Err(why) => return news(key, Pane::Later(why)),
+                            }
+                        }
+                    };
+                    asked(key, self.open(&mission, &worker, session.as_deref(), copy))
                 }
                 Ok(_) => News::Nothing,
                 Err(why) => {
@@ -492,16 +521,8 @@ impl Desk {
         mission: &MissionRecord,
         worker: &Worker,
         session: Option<&str>,
+        copy: Option<git::Copy>,
     ) -> Result<String, No> {
-        let failed = |why| No::new(Refusal::Failed, why);
-        let folder = Path::new(&mission.folder);
-        let copy = if git::repository(folder).is_some() && git::has_commit(folder) {
-            let state = folder_of(&self.state);
-            let _copying = lock(&self.copying);
-            Some(git::copy(&state, folder, &mission.id, &worker.name).map_err(failed)?)
-        } else {
-            None
-        };
         let prompt = match (&worker.say, worker.ran) {
             (Some(say), true) => say.clone(),
             _ => super::keep::prompt(mission, worker, copy.as_ref()),
