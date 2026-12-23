@@ -5,7 +5,7 @@
 //! output, permissions and human input between attempts.
 
 use super::*;
-use vapor_providers::interrupted::{HandoffProgress, handoff_progress};
+use vapor_providers::interrupted::{HandoffProgress, handoff_progress, handoff_queued};
 
 const SECOND: Duration = Duration::from_secs(1);
 pub(super) const DEADLINE: Duration = Duration::from_secs(600);
@@ -224,15 +224,14 @@ impl Keeper {
             && records.len() as u64 >= appended
             && !records.contains('\u{fffd}');
         for row in records.split_inclusive('\n').rev() {
-            if !row.ends_with('\n')
-                || !serde_json::from_str::<serde_json::Value>(row)
-                    .is_ok_and(|v| v["type"].is_string())
-            {
+            let value = serde_json::from_str::<serde_json::Value>(row).unwrap_or_default();
+            if !row.ends_with('\n') || !value["type"].is_string() {
                 complete = false;
                 continue;
             }
             if handoff_progress(provider, row, &self.line, self.since_ms)
                 == HandoffProgress::PromptOnly
+                || handoff_queued(&value, &self.line, self.since_ms)
             {
                 return Receipt::Found;
             }

@@ -677,7 +677,10 @@ impl Page<'_> {
     fn list(&mut self, list: &List, sent: bool) {
         let rows = list.rows(self.cx, usize::from(self.cx.rows).saturating_sub(2), false);
         self.lines.extend(rows.lines);
-        self.gap();
+        // The space above the button goes when that brings all of it into view.
+        if self.lines.len() + 1 != usize::from(self.cx.rows) {
+            self.gap();
+        }
         let button = self.lines.len();
         let mut price = button;
         for (item, at) in list.items.iter().zip(rows.at) {
@@ -716,7 +719,7 @@ impl Page<'_> {
 impl Part for FirstRun {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         self.page(home, cx, |page| {
-            is_list(&page.stops).then(|| settings::head("Vapor defaults"))
+            is_list(&page.stops).then(|| settings::head("Vapor defaults", "Esc later"))
         })
     }
 
