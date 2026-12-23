@@ -7,6 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PYTHONDONTWRITEBYTECODE=1
 
 python3 -IB scripts/spec.py
+python3 -IB scripts/check-docs.py
 python3 -IB scripts/generate-surface.py --check
 python3 -IB scripts/test-check-tracked-files.py
 python3 -IB scripts/check-tracked-files.py
