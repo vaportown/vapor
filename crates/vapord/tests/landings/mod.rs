@@ -1597,15 +1597,18 @@ async fn fail_another_118_times(world: &World, first: u64) {
 #[tokio::test]
 async fn a_recall_timeout_survives_restart_and_warns_the_person_without_a_session() {
     let mut world = World::on_disk("recall-timeout").await;
-    world.session("w1").await;
+    let record = world.session("w1").await;
     let id = world.land("w1").await;
     world.forge.head(SHA_A, Bucket::Pass);
     world.tick().await;
     world.end_session("w1");
+    // SessionEnded saves in the background. Restart only after the removal is on disk.
+    world.state.persist_tasks().await.unwrap();
     world.forge.set(|a| a.pr = Err("offline".into()));
     let first = world.now + vapor_core::landing::MAX_AGE_SECS;
     world.state.landing_tick(first).await.unwrap();
     let world = world.restart().await;
+    assert!(world.state.get_task(&record).is_none());
     let db = world.state.vapor_store().unwrap();
     let key = format!("landing-recall/{id}/{first}");
     fail_another_118_times(&world, first).await;
