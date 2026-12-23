@@ -1307,10 +1307,10 @@ impl VtScreen {
         let cells = self.cursor_col..self.cursor_col + text.len();
         let halves = self.split(row, cells.start) | self.split(row, cells.end);
         let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
-        self.states[row].mixed |= text.len() > 1;
+        let (line, state) = (&mut self.grid[row], &mut self.states[row]);
+        state.mixed |= text.len() > 1;
         for (at, &ch) in cells.clone().zip(text) {
-            let line = &mut self.grid[row];
-            let was_dim = self.states[row].ink(line, at, self.dim);
+            let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);
             // The same letter in ordinary ink: a person can have taken over the client's own words.
             changes += u64::from(old != ch || (was_dim && !self.dim && ch != ' '));
@@ -1598,6 +1598,34 @@ mod kani_proofs {
             "cursor reaches corner"
         );
         kani::cover!(final_byte == b'J' && p0 == 2, "full display erase command");
+
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// Any letter in any ink, in a row that can have a part in dim ink.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_ink_of_a_letter_invariants() {
+        let rows = 1;
+        let cols = 3;
+        let max_scrollback = 0;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        let prev_epoch = screen.screen_epoch;
+        let whole =
+            |(start, end): (usize, usize)| (start, end) == (0, 0) || (start < end && end <= cols);
+        let dim = (kani::any(), kani::any());
+        kani::assume(whole(dim));
+        screen.states[0].dim = dim;
+        let row: [char; 3] = kani::any();
+        screen.states[0].ink(&row, kani::any_where(|col| *col < cols), kani::any());
+        assert!(whole(screen.states[0].dim));
+        kani::cover!(
+            dim == (0, 1) && screen.states[0].dim == (0, 3),
+            "a letter joins the part over a blank"
+        );
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
