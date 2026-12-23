@@ -1286,6 +1286,39 @@ fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
 }
 
 #[test]
+fn claude_can_describe_its_surroundings_behind_the_handoff_before_a_refusal() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    let prompt = "Read the handoff.";
+    let beside =
+        |attachment: Value| claude(7_000, json!({"type":"attachment","attachment":attachment}));
+    let queued = |kind: &str| json!({"type":"queued_command","commandMode":"prompt","origin":{"kind":kind},"prompt":"Fix the lint."});
+    for (attachment, seen) in [
+        (
+            json!({"type":"environment","content":"A folder"}),
+            PromptOnly,
+        ),
+        (json!({"type":"date","date":"2026-12-23"}), PromptOnly),
+        (queued("human"), Advanced),
+        (queued("peer"), Unknown),
+    ] {
+        let rows = [
+            claude(
+                8_000,
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+            ),
+            beside(attachment.clone()),
+            usage_limit(),
+        ];
+        let claude = vapor_proto::ProviderKind::Claude;
+        assert_eq!(
+            handoff_progress(claude, &lines(&rows), prompt, NOW_MS - 10_000),
+            seen,
+            "{attachment}"
+        );
+    }
+}
+
+#[test]
 fn a_later_refusal_does_not_replay_over_work_or_another_request() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind;

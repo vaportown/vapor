@@ -1394,6 +1394,9 @@ pub fn handoff_progress(
                 {
                     progress
                 }
+                // Behind a prompt the client tells the agent about the folder, the date, and
+                // its tools. Only a message that waited in the queue is somebody's words.
+                Some("attachment") if row["attachment"]["type"] != "queued_command" => continue,
                 Some("user" | "attachment") => crate::claude::request_text(&row)
                     .as_deref()
                     .map_or(Unknown, request),

@@ -48,10 +48,7 @@ pub(super) fn waiting(
             text: if message.typed {
                 message.text.clone()
             } else {
-                format!(
-                    "Vapor: this waited in the previous client. The person did not write it. {}",
-                    message.text
-                )
+                format!("{} {}", claude::WAITED, message.text)
             },
             has_images: false,
             queued_at_secs: now_secs(),

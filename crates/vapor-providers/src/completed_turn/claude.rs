@@ -59,6 +59,9 @@ pub(super) struct Fold {
     asked: HashSet<String>,
     /// What the client holds beside the rows: work that runs, and messages that wait.
     jobs: BackgroundTracker,
+    /// Shells and monitors that an earlier request left running. One can be a server that
+    /// never ends, so no answer waits for them.
+    left: HashSet<String>,
     inbox: Inbox,
 }
 
@@ -101,7 +104,10 @@ impl KeptRows for Fold {
 
     /// The kept rows in the file's order.
     fn text(&self) -> String {
-        let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
+        let jobs: Vec<_> = (self.jobs.running().iter())
+            .filter(|job| !self.left.contains(&job.id))
+            .collect();
+        let waiting = self.inbox.waiting();
         let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
             let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
             (u64::MAX, row.to_string().into())
@@ -232,10 +238,13 @@ impl Fold {
         let kept = self.keep(row, true);
         self.last = Some(kept.clone());
         self.requests.push(kept);
-        // The person's next request takes back every question before it.
+        // The person's next request takes back every question before it, and leaves the servers
+        // of the last one alone.
         if request.is_some_and(|text| !vapor_core::followup::is_vapor_automated_prompt(&text)) {
             self.forms.clear();
             self.asked.clear();
+            let left = self.jobs.running().iter().filter(|job| !job.is_agent());
+            self.left.extend(left.map(|job| job.id.clone()));
         }
     }
 
@@ -351,9 +360,12 @@ fn slim(row: &Value, words: bool) -> Value {
     ) {
         kept["content"] = row["content"].clone();
     }
-    if words && row["type"] == "attachment" {
-        kept["attachment"] = json!({"type": "queued_command", "commandMode": "prompt",
-            "prompt": request_text(row)});
+    if row["type"] == "attachment" {
+        kept["attachment"] = if words {
+            json!({"type": "queued_command", "commandMode": "prompt", "prompt": request_text(row)})
+        } else {
+            pick(&row["attachment"], &["type"])
+        };
     }
     let message = &row["message"];
     if message.is_object() {
@@ -802,6 +814,9 @@ pub(super) mod tests {
                 "stopped",
                 json!({"task_id": "job1", "task_type": "local_bash"}),
             ),
+            request(
+                "<task-notification>\n<task-id>job0</task-id>\n<task-id>job1</task-id>\n<status>stopped</status>\n<summary>2 background shell commands didn't finish.</summary>\n</task-notification>",
+            ),
         ] {
             assert!(!running(std::slice::from_ref(&end)), "{end}");
         }
@@ -815,6 +830,65 @@ pub(super) mod tests {
             ),
         ] {
             assert!(running(std::slice::from_ref(&other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_agent_that_a_message_woke_up_runs_until_its_next_notice() {
+        let ended = NOTICE.replace("job1", "one");
+        let rows = [
+            request("Review it."),
+            call("a", "Agent", json!({"prompt": "Read the change."})),
+            result(
+                "a",
+                "started",
+                json!({"agentId": "one", "status": "async_launched"}),
+            ),
+            request(&ended),
+            call("m", "SendMessage", json!({"to": "one"})),
+            result(
+                "m",
+                "Resuming the agent.",
+                json!({"success": true, "resumedAgentId": "one"}),
+            ),
+            request(&ended),
+        ];
+        for (seen, runs) in [(3, true), (4, false), (6, true), (7, false)] {
+            let rows = [&rows[..seen], &[answer("Two findings.")]].concat();
+            let turn = claude_completed_turn(&text(&rows)).unwrap();
+            assert_eq!(turn.has_active_background, runs, "after {seen} rows");
+        }
+    }
+
+    #[test]
+    fn an_answer_waits_for_an_earlier_requests_agent_but_not_for_its_server() {
+        let running = |rows: &[Value]| {
+            let turn = claude_completed_turn(&text(rows)).unwrap();
+            turn.has_active_background
+        };
+        for (tool, outcome, waits) in [
+            ("Bash", json!({"backgroundTaskId": "job1"}), false),
+            ("Monitor", json!({"taskId": "job1"}), false),
+            (
+                "Agent",
+                json!({"agentId": "job1", "status": "async_launched"}),
+                true,
+            ),
+        ] {
+            let rows = [
+                request("Show me the page."),
+                call("c", tool, json!({"run_in_background": true})),
+                result("c", "started", outcome),
+                answer("Here it is."),
+                request("Now test it."),
+                answer("All tests pass."),
+            ];
+            assert!(running(&rows[..4]), "{tool}");
+            assert_eq!(running(&rows), waits, "{tool}");
+            // Vapor's word to go on is no request of its own.
+            let go_on = request(crate::interrupted::CONTINUE_PROMPT);
+            let rows = [&rows[..3], &[go_on, answer("It still runs.")]].concat();
+            assert!(running(&rows), "{tool}");
         }
     }
 

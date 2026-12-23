@@ -19,8 +19,8 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 mod branches;
 mod inbox;
 pub use branches::{GoesOn, goes_on};
-pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
+pub use inbox::{WAITED, Waiting};
 
 const MAX_RECENT_TURNS: usize = 20;
 
@@ -789,6 +789,16 @@ pub struct BackgroundWork {
     pub run_id: Option<String>,
 }
 
+impl BackgroundWork {
+    /// Another agent, or a script that starts agents. Its result belongs to what was asked.
+    pub(crate) fn is_agent(&self) -> bool {
+        matches!(
+            self.kind,
+            BackgroundWorkKind::Agent | BackgroundWorkKind::Workflow
+        )
+    }
+}
+
 /// The most background work a handoff names.
 const MAX_BACKGROUND: usize = 20;
 
@@ -939,13 +949,23 @@ impl BackgroundTracker {
             }
             return;
         }
-        let (note, stopped) = (&record["attachment"], &record["toolUseResult"]);
+        let (note, result) = (&record["attachment"], &record["toolUseResult"]);
         // Some work ends without a notice of its own: the agent stopped it, or the client
         // lists it as done after it compacted the conversation.
-        if let Some(id) = stopped["task_id"].as_str()
-            && !stopped["task_type"].is_null()
+        if let Some(id) = result["task_id"].as_str()
+            && !result["task_type"].is_null()
         {
             self.end(id);
+        }
+        // A message wakes an agent up that had ended.
+        if let Some(id) = result["resumedAgentId"].as_str() {
+            self.ended.remove(id);
+            self.start(BackgroundWork {
+                kind: BackgroundWorkKind::Agent,
+                id: id.to_owned(),
+                name: None,
+                run_id: None,
+            });
         }
         if let Some(id) = note["taskId"].as_str()
             && has_ended(note["status"].as_str())
@@ -976,7 +996,6 @@ impl BackgroundTracker {
                     }
                 }
                 Some("tool_result") => {
-                    let result = &record["toolUseResult"];
                     let Some(kind) = block["tool_use_id"]
                         .as_str()
                         .and_then(|call| self.asked.remove(call))
@@ -1024,13 +1043,15 @@ impl BackgroundTracker {
                         .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
                         .map(|(value, _)| value.trim())
                 };
-                let Some(id) = field("task-id") else {
-                    continue;
-                };
                 let monitor_expired =
                     field("event").is_some_and(|event| event.contains("Monitor expired"));
                 if has_ended(field("status")) || monitor_expired {
-                    self.end(id);
+                    // A client that opens a conversation again names all the shells that ended
+                    // with the earlier one in a single notice.
+                    let ids = note.split("<status>").next().unwrap_or_default();
+                    for id in ids.split("<task-id>").skip(1) {
+                        self.end(id.split('<').next().unwrap_or_default().trim());
+                    }
                 }
             }
         }

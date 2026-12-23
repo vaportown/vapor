@@ -1452,6 +1452,10 @@ esac
         antigravity_quota_to_codex(AgyTurn::RecapOnly, b"");
     }
 
+    fn real_pty_antigravity_quota_after_a_long_turn_continues_the_unfinished_request() {
+        antigravity_quota_to_codex(AgyTurn::LongWork, b"");
+    }
+
     fn real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log() {
         antigravity_quota_to_codex(AgyTurn::Completed, b"");
     }
@@ -1572,6 +1576,7 @@ esac
         Interrupted,
         SignInExpired,
         AccountHeld,
+        LongWork,
         RecapOnly,
         Completed,
         ShortAnswer,
@@ -1654,6 +1659,7 @@ esac
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
                     | AgyTurn::ShortAnswer
@@ -1695,6 +1701,19 @@ esac
         };
         let log = if late || writer.is_empty() {
             String::new()
+        } else if matches!(turn, AgyTurn::LongWork) {
+            // An answer, a request, and three megabytes of work on it.
+            format!(
+                r#"{writer}
+stamp=$({STAMP})
+step() {{ printf '{{"step_index":%s,"created_at":"%s","type":"%s","source":"%s","status":"DONE","content":"%s"}}\n' "$1" "$stamp" "$2" "$3" "$4" >&3; }}
+step 1 PLANNER_RESPONSE MODEL 'private answer'
+step 2 USER_INPUT USER_EXPLICIT 'private request'
+printf '{{"step_index":3,"created_at":"%s","type":"GENERIC","source":"MODEL","status":"DONE","content":"' "$stamp" >&3
+head -c 3000000 /dev/zero | tr '\0' x >&3
+printf '"}}\n' >&3
+step 4 GENERIC MODEL 'private edit'"#
+            )
         } else if matches!(turn, AgyTurn::SignInExpired | AgyTurn::AccountHeld) {
             let error = if matches!(turn, AgyTurn::AccountHeld) {
                 "Service error: PERMISSION_DENIED (code 403): Your account is blocked due to a Terms of Service violation. Submit an appeal: https://forms.gle/ExampleAppeal"
@@ -1956,6 +1975,7 @@ perl -MTime::HiRes=sleep -e '
             !matches!(
                 turn,
                 AgyTurn::Interrupted
+                    | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
                     | AgyTurn::LateHistory
@@ -12635,6 +12655,7 @@ exit 8
         real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original,
         real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
+        real_pty_antigravity_quota_after_a_long_turn_continues_the_unfinished_request,
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
         real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,
