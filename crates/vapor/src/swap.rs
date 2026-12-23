@@ -1597,10 +1597,12 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account",
             ))
-        } else if !self.native_status && view.command_prompt() && view.approval.is_none() {
-            // A clipped menu can identify the question without establishing
-            // the action. Keep its wait out of the client's cached activity.
-            Some(ScreenQuestion::Permission("Waiting to approve a command"))
+        } else if view.menu
+            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            && (self.reported.as_ref())
+                .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
+        {
+            Some(ScreenQuestion::Permission("Waiting for your answer"))
         } else {
             None
         }
@@ -8245,6 +8247,8 @@ struct ScreenView {
     approval: Option<ApprovalRequest>,
     /// Claude Code's question about a conversation another account started.
     account_copy: Option<AccountCopyQuestion>,
+    /// The client waits at a menu or a form that no reader above can name.
+    menu: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -8261,6 +8265,7 @@ impl Default for ScreenView {
             recap_card: false,
             approval: None,
             account_copy: None,
+            menu: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -8294,6 +8299,7 @@ impl ScreenView {
             || self.folder_question.is_some()
             || self.account_copy.is_some()
             || self.model_change
+            || self.menu
             || (claude && self.person_question())
     }
 
@@ -8347,6 +8353,7 @@ impl ScreenView {
                 recap_card: false,
                 approval: None,
                 account_copy: None,
+                menu: false,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -8371,7 +8378,7 @@ impl ScreenView {
             pty.stop_screen.set(Some(StopScreen::Taken));
         }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
-        Self {
+        let view = Self {
             classification,
             dialog,
             folder_question: read_folder_question_lines(provider, &lines, cols),
@@ -8387,8 +8394,20 @@ impl ScreenView {
             working_session: (dialog.is_none() && pty.provider == ProviderKind::Codex)
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
+            menu: false,
             at_empty_working_composer: dialog.is_none()
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
+        };
+        let known = view.approval.is_some()
+            || view.folder_question.is_some()
+            || view.account_copy.is_some()
+            || view.model_change
+            || view.person_question()
+            || is_limit_state(classification).is_some()
+            || at_work(classification);
+        Self {
+            menu: !known && vapor_vt::menu_waits(provider, &lines, cols),
+            ..view
         }
     }
 }

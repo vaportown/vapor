@@ -11,6 +11,7 @@ mod claude_screen;
 mod codex_screen;
 mod dialog;
 pub mod folder_question;
+mod menu_end;
 pub mod osc7501;
 mod rows;
 pub mod samples;
@@ -44,6 +45,7 @@ pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
 };
+pub use menu_end::menu_waits;
 pub use osc7501::{
     BlockedKind, CAPABILITY_REPLY, ProgramStatus, StatusFrame, StatusReport, VAPOR_APP_NAME,
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,

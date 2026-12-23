@@ -13,7 +13,7 @@ mod allocations;
 use allocations::allocations;
 use vapor_vt::{
     ProviderKind, classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    read_folder_question_lines, samples,
+    menu_waits, read_folder_question_lines, samples,
 };
 
 #[test]
@@ -65,17 +65,18 @@ fn reading_a_screen_allocates_next_to_nothing() {
         ProviderKind::Antigravity,
     ];
     // The screens a session spends its life on.
-    for frame in [
-        samples::CLAUDE_IDLE,
-        samples::CLAUDE_WORKING,
-        samples::CODEX_IDLE,
-        samples::CODEX_WORKING,
-        samples::ANTIGRAVITY_IDLE,
-        samples::ANTIGRAVITY_WORKING,
-        samples::ANTIGRAVITY_USAGE_LIMIT,
+    for (client, frame) in [
+        (ProviderKind::ClaudeCode, samples::CLAUDE_IDLE),
+        (ProviderKind::ClaudeCode, samples::CLAUDE_WORKING),
+        (ProviderKind::Codex, samples::CODEX_IDLE),
+        (ProviderKind::Codex, samples::CODEX_WORKING),
+        (ProviderKind::Antigravity, samples::ANTIGRAVITY_IDLE),
+        (ProviderKind::Antigravity, samples::ANTIGRAVITY_WORKING),
+        (ProviderKind::Antigravity, samples::ANTIGRAVITY_USAGE_LIMIT),
     ] {
         let lines = rows(frame);
         let counted = allocations(|| {
+            std::hint::black_box(menu_waits(client, &lines, 120));
             std::hint::black_box(classify_claude_code_lines(&lines));
             std::hint::black_box(classify_codex_lines(&lines));
             std::hint::black_box(classify_antigravity_lines(&lines));
@@ -105,6 +106,7 @@ fn reading_a_screen_allocates_next_to_nothing() {
             std::hint::black_box(classify_codex_lines(&lines));
             std::hint::black_box(classify_antigravity_lines(&lines));
             for provider in providers {
+                std::hint::black_box(menu_waits(provider, &lines, 120));
                 std::hint::black_box(read_folder_question_lines(provider, &lines, 120));
             }
         });
