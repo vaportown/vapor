@@ -1790,8 +1790,20 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::PoolImport => {
             let client = VaporClient::from_env()?;
+            // The daemon doesn't see this shell's CLAUDE_CONFIG_DIR, so save it from here.
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or("Set HOME first.")?;
+            let saved = crate::onboarding::logins::save_shell_folder(&client, &home).await?;
+            if let Some(stored) = &saved {
+                println!("{}", imported_line(stored));
+            }
             let resp = client.import_accounts().await?;
-            if resp.imported.is_empty() && resp.skipped.is_empty() && resp.inventory.is_empty() {
+            if saved.is_none()
+                && resp.imported.is_empty()
+                && resp.skipped.is_empty()
+                && resp.inventory.is_empty()
+            {
                 println!(
                     "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor harness import` again."
                 );
@@ -1823,12 +1835,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 return Ok(0);
             }
             for stored in &resp.imported {
-                println!(
-                    "Imported `{}` ({}) -> {}",
-                    stored.id.0,
-                    stored.provider.as_str(),
-                    stored.config_dir.as_deref().unwrap_or("-")
-                );
+                println!("{}", imported_line(stored));
             }
             for skipped in &resp.skipped {
                 println!("Skipped  `{}` (already enrolled)", skipped.0);
@@ -3163,6 +3170,15 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
     } else {
         format!("  ({})", notes.join(" · "))
     }
+}
+
+fn imported_line(stored: &AccountRecord) -> String {
+    format!(
+        "Imported `{}` ({}) -> {}",
+        stored.id.0,
+        stored.provider.as_str(),
+        stored.config_dir.as_deref().unwrap_or("-")
+    )
 }
 
 fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
