@@ -64,7 +64,10 @@ pub(crate) struct Board {
 impl Board {
     pub(crate) fn of(&self, mission: &str) -> Shown {
         let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        shown.get(mission).cloned().unwrap_or_default()
+        let mut its = shown.get(mission).cloned().unwrap_or_default();
+        // The last count is too old to say whether the mission is at its limit.
+        its.week = its.week.filter(|_| !self.fails());
+        its
     }
 
     /// Whether Vapor has tried for minutes and couldn't count.
@@ -123,6 +126,7 @@ pub(crate) async fn keep(state: DaemonState) {
             Err(why) => (Books::default(), Err(why.to_string())),
         };
         books = back;
+        state.used().ended(books.whole);
         let (more, why) = match looked {
             Ok(more) => (more, String::new()),
             Err(why) => (false, why),
@@ -263,6 +267,7 @@ impl Books {
 
     /// Says whether there is more to read.
     fn look(&mut self, db: &VaporStore, at: &At<'_>, ask: &mut Ask<'_>) -> Result<bool, String> {
+        self.whole = false;
         let (mut missions, began) = db.counted_missions(at.now)?;
         letters::keep(db, &mut missions)?;
         let today = day(at.now, (at.offset)(at.now));
@@ -306,6 +311,7 @@ impl Books {
             self.shown
                 .insert(mission.id.clone(), Shown { code, fuel, week });
         }
+        self.whole = true;
         // Without prices there may be nothing to show, and then the next look tries again.
         self.today = answers.then_some(today);
         match why {

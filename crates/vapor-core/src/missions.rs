@@ -1196,7 +1196,7 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
-        let new_work = manager.limit.full.is_none() && !self.uncounted();
+        let new_work = manager.limit.full.is_none() && !self.uncounted(manager);
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -1706,7 +1706,7 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && !self.view.uncounted();
+        let ready = self.active() && !self.view.uncounted(&self.step.manager);
         let ready = ready && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
         let ready = ready && manager.limit.full.is_none();
@@ -1923,8 +1923,9 @@ impl<'a> Work<'a> {
 
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
-        let full = self.step.manager.limit.full.is_some() || self.view.uncounted();
-        if !self.view.seen.rex || full {
+        let manager = &self.step.manager;
+        let held = manager.limit.full.is_some() || self.view.uncounted(manager);
+        if !self.view.seen.rex || held {
             return;
         }
         loop {

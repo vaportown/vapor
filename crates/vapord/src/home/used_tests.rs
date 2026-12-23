@@ -360,7 +360,7 @@ fn a_count_that_fails_again_and_again_is_no_count() {
     assert!(look(&mut bed));
     let counted = |board: &Board| board.of(&id).week.map(|week| week.fuel());
     assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
-    bed.sql("ALTER TABLE used_days RENAME TO elsewhere");
+    bed.sql("ALTER TABLE used_days RENAME COLUMN output TO elsewhere");
     for _ in 1..TRIES {
         assert!(!look(&mut bed));
         assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
@@ -369,7 +369,7 @@ fn a_count_that_fails_again_and_again_is_no_count() {
     assert_eq!((counted(&board), board.fails()), (None, true));
     // The screen keeps the last number that it had.
     assert_eq!(board.of(&id).fuel, Some(exactly(ALL)));
-    bed.sql("ALTER TABLE elsewhere RENAME TO used_days");
+    bed.sql("ALTER TABLE used_days RENAME COLUMN elsewhere TO output");
     assert!(look(&mut bed));
     assert_eq!((counted(&board), board.fails()), (Some(ALL), false));
 }
