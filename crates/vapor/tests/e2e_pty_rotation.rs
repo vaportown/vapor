@@ -3751,11 +3751,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
         assert_eq!(outcome.active_account_id, AccountId("claude:c".to_string()));
-        let a = AccountId("claude:a".into());
-        let b = AccountId("claude:b".into());
+        let [a, b, c] = ["claude:a", "claude:b", "claude:c"].map(|id| AccountId(id.into()));
+        // Each request names one login, by leaving out the others.
         assert_eq!(
             *exclusions.lock().unwrap(),
-            [vec![], vec![a.clone()], vec![a.clone(), b]]
+            [vec![], vec![a.clone(), c], vec![a.clone(), b]]
         );
         let [receipt] = outcome.handoff_receipts.as_slice() else {
             panic!("expected one commit, got {:?}", outcome.handoff_receipts)
@@ -8630,9 +8630,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             assert_eq!(outcome.active_account_id, a);
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert!(outcome.handoff_receipts.is_empty());
+            let [b, c] = ["b", "c"].map(|id| AccountId(id.into()));
             assert_eq!(
                 *exclusions.lock().unwrap(),
-                [vec![], vec![a.clone()], vec![a, AccountId("b".into())]]
+                [vec![], vec![a.clone(), c], vec![a, b]]
             );
             for path in ["second-input", "third-input"] {
                 let received = fs::read(dir.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));

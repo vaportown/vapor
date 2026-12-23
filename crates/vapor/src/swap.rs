@@ -7465,8 +7465,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // The lease has to be for this login.
             if let Some(own) = &own {
                 let others = before.accounts.iter().map(|login| &login.id);
-                let others = others.filter(|id| *id != own).cloned();
-                request.exclude_accounts.extend(others);
+                let others = others.filter(|id| *id != own && !req.exclude_accounts.contains(id));
+                request.exclude_accounts.extend(others.cloned());
             }
             let excluded = request.exclude_accounts.clone();
             let lease = if at_limit {

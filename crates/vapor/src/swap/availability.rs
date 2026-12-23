@@ -1122,7 +1122,7 @@ mod tests {
         let mut current = account("claude:a");
         current.provider = ProviderKind::Claude;
         let mut watch = Watch::new(&runner, &current, true, &Snapshot::default());
-        let mut poll =
+        let poll =
             |watch: &mut Watch, row: &AccountRecord| poll(&runner, watch, &current, row, false);
         other.supports_images = false;
         assert!(!poll(&mut watch, &other));
