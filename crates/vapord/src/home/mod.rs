@@ -7,11 +7,12 @@
 //! part's data changes, its code calls [`touch`]. The feed then reads every part again and
 //! sends what differs, so no part needs to work out its own changes.
 //!
-//! Only `recent` differs. Nobody tells the daemon when a client writes into its own record, so
-//! each feed looks for itself, and only at the sessions in view.
+//! Only `recent` and `live` differ. Nobody tells the daemon when a client writes into its own
+//! record, so each feed looks for itself, and only at the sessions in view.
 
 pub(crate) mod actions;
 mod feed;
+mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
 pub(crate) mod needs;
@@ -97,13 +98,16 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
-    if let HomeRequest::Look { sessions, .. } = &request {
+    if let HomeRequest::Look { sessions, rows } = &request {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
-        state
-            .home_signal()
-            .looks
-            .update(screen, sessions.clone(), headers.get("x-vapor-look"));
+        let view = recent::View {
+            tiles: sessions.clone(),
+            rows: rows.clone(),
+            count: 0,
+        };
+        let looks = &state.home_signal().looks;
+        looks.update(screen, view, headers.get("x-vapor-look"));
     }
     Json(carry_out(&state, request).await).into_response()
 }
@@ -137,13 +141,22 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         } => crate::settings::set_choices(state, to, quality, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } => Ok(HomeReply::Done),
-        HomeRequest::Show { from, folder } => {
+        HomeRequest::Show {
+            from,
+            folder,
+            front,
+        } => {
             // First, so that the prompt has the folder when the person arrives.
             if let Some(folder) = folder {
                 models::typed_in(state, folder);
             }
-            crate::rex_link::show(state, from).await
+            crate::rex_link::show(state, from, front).await
         }
+        HomeRequest::Run {
+            client,
+            args,
+            folder,
+        } => crate::rex_link::run(state, client, args, folder).await,
     };
     result.unwrap_or_else(|no| HomeReply::Refused {
         why: no.0,

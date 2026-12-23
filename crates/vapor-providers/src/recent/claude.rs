@@ -3,7 +3,7 @@
 
 //! Claude Code writes a row for each block of a message, and one for each result.
 
-use super::{Shelf, came_back, edited, signed, stopped, unsuccessful, whole};
+use super::{Shelf, came_back, doing, edited, signed, stopped, unsuccessful, whole};
 use crate::claude::{extract_text_content, main_record, parse_claude_turn};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
@@ -22,13 +22,55 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             asked(shelf, &turn.text);
         }
     }
-    for block in row["message"]["content"].as_array().into_iter().flatten() {
+    let blocks = || row["message"]["content"].as_array().into_iter().flatten();
+    let is_result = |block: &Value| block["type"] == "tool_result";
+    match row["type"].as_str() {
+        Some("assistant") => {
+            let id = row["message"]["id"].as_str();
+            shelf.calls.message(id.unwrap_or_default());
+        }
+        // A request or an interruption. What is typed while a call runs has another type.
+        Some("user") if !blocks().any(is_result) => shelf.calls.stop(),
+        _ => {}
+    }
+    for block in blocks() {
         match block["type"].as_str() {
-            Some("tool_use") => call(shelf, block),
-            Some("tool_result") => result(shelf, block, &row["toolUseResult"]),
+            Some("tool_use") => {
+                let id = block["id"].as_str().unwrap_or_default();
+                shelf.calls.begin(id, does(block), shelf.now);
+                call(shelf, block);
+            }
+            Some("tool_result") => {
+                let id = block["tool_use_id"].as_str().unwrap_or_default();
+                shelf.calls.end(id, shelf.now);
+                result(shelf, block, &row["toolUseResult"]);
+            }
             _ => {}
         }
     }
+}
+
+/// What a call does, for the line under its session. A tool that isn't here says nothing about
+/// the work, such as the one that asks the person.
+fn does(block: &Value) -> Option<String> {
+    let input = &block["input"];
+    let file = |verb| {
+        let path = input["file_path"].as_str();
+        doing::file(verb, path.or(input["notebook_path"].as_str()))
+    };
+    Some(match block["name"].as_str()? {
+        "Bash" => doing::command(input["command"].as_str().unwrap_or_default()),
+        // Its rules aren't those of the other shells.
+        "PowerShell" => "Running a command".into(),
+        "Read" => file("Reading"),
+        "Edit" | "MultiEdit" | "NotebookEdit" => file("Editing"),
+        "Write" => file("Writing"),
+        "Grep" | "Glob" | "LS" => "Searching files".into(),
+        "WebSearch" => "Searching the web".into(),
+        "WebFetch" => "Reading a web page".into(),
+        "Agent" | "Task" => doing::agent(),
+        name => doing::server(name)?,
+    })
 }
 
 /// Other agents and finished tasks write to a session, too. Earlier versions don't say who did.

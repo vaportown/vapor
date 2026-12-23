@@ -299,6 +299,7 @@ pub(crate) async fn start(
                 effort: None,
                 ultra: false,
                 folder: Some(new.folder),
+                login: None,
             };
             models::started(&daemon, &choice);
         }
@@ -448,6 +449,7 @@ pub(crate) async fn fresh_chat(
         effort: choice.effort,
         ultra: choice.ultra == Some(true),
         folder: mission.folder,
+        login: None,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await
