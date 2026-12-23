@@ -18,7 +18,8 @@ use vapor_files::{
     library::{Admission, Library},
     manifest,
 };
-use vapor_os::rusqlite::{Connection, types::Value};
+use vapor_os::rusqlite::types::Value;
+use vapor_store::sqlite_ffi::open_raw_for_tests;
 
 /// The tables the removed features wrote, as the last version that had them made them.
 const OLD_TABLES: &str = "
@@ -52,7 +53,7 @@ fn folder(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 
 /// Every saved row, and the schema that holds it.
 fn saved(path: &Path) -> Vec<String> {
-    let db = Connection::open(path).unwrap();
+    let db = open_raw_for_tests(path).unwrap();
     let strings = |sql: &str| -> Vec<String> {
         let mut query = db.prepare(sql).unwrap();
         let rows = query.query_map([], |row| row.get(0)).unwrap();
@@ -139,7 +140,7 @@ fn a_start_and_a_stop_leave_saved_files_and_links_as_they_were() {
     // A library with one file in the trash long enough ago that the old daemon
     // would have worked on it at its next start.
     let key = [7; 32];
-    let mut db = Connection::open(&database).unwrap();
+    let mut db = open_raw_for_tests(&database).unwrap();
     let library = Library::open(&data, &mut db, key).unwrap();
     let (file, _) = library
         .ingest(
@@ -185,7 +186,7 @@ fn a_start_and_a_stop_leave_saved_files_and_links_as_they_were() {
     assert_eq!(saved(&database), rows);
     // The database still opens, and the library still gives the file back.
     drop(vapor_store::VaporStore::open(&database, "fixture").unwrap());
-    let mut db = Connection::open(&database).unwrap();
+    let mut db = open_raw_for_tests(&database).unwrap();
     let library = Library::open(&data, &mut db, key).unwrap();
     let kept = manifest::get(&db, &file.id).unwrap().unwrap();
     let mut bytes = Vec::new();

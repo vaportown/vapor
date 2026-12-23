@@ -4,7 +4,9 @@
 //! Private pipe protocol for the packaged CLI. Bearers never enter argv or the environment.
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use vapor_app_core::{SurfaceSession, surface_request};
+use vapor_app_core::network_session::{
+    SurfaceError, SurfaceSession, is_connection_denied, surface_request,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,13 +19,13 @@ struct Target {
 /// Maps a surface request error to a private pipe status below 100, distinct
 /// from every HTTP reply: 0 = unavailable, 1 = invalid request or target,
 /// 2 = connection denied (for example by an OS sandbox).
-fn surface_error_pipe_status(error: &vapor_app_core::bindings::SurfaceError) -> u16 {
-    if vapor_app_core::network_session::is_connection_denied(error) {
+fn surface_error_pipe_status(error: &SurfaceError) -> u16 {
+    if is_connection_denied(error) {
         return 2;
     }
     match error {
-        vapor_app_core::bindings::SurfaceError::Unavailable { .. } => 0,
-        vapor_app_core::bindings::SurfaceError::Invalid { .. } => 1,
+        SurfaceError::Unavailable { .. } => 0,
+        SurfaceError::Invalid { .. } => 1,
     }
 }
 
@@ -120,8 +122,7 @@ pub async fn run(resource: Option<&str>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::surface_error_pipe_status;
-    use vapor_app_core::bindings::SurfaceError;
+    use super::{SurfaceError, surface_error_pipe_status};
 
     #[test]
     fn surface_error_pipe_status_distinguishes_denied_from_invalid() {
