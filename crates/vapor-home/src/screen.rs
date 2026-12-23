@@ -811,7 +811,7 @@ impl Screen {
         self.beside();
         self.replaced(last);
         self.want();
-        if let Some(tap) = self.parts[Which::Prompt as usize].flashes() {
+        if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
             let mut rows = self.frame.rows.iter();
             let spot = rows.find_map(|row| {
                 let mut spots = row.spots.iter();
