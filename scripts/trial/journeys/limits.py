@@ -222,7 +222,7 @@ def worktree(home):
     home.check(not home.calls("chose"), "Claude asks about a repository that this login trusts")
     goes_on = comes(lambda: len(home.calls("prompt")) == 4, 60)
     me.picture("after")
-    home.check(goes_on, f"not both go on: {[(c['login'], c['state'], str(c['said'])[-90:]) for c in home.clients()]}", finding=81)
+    home.check(goes_on, f"not both go on: {[(c['login'], c['state'], str(c['said'])[-90:]) for c in home.clients()]}")
     if goes_on:
         yes = [r for r in home.calls("chose") if r["choice"] == "Yes, I trust this repository"]
         home.check(len(yes) == 2, f"{len(yes)} of 2 say yes to the repository")
