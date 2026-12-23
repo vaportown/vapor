@@ -1651,3 +1651,22 @@ fn look_b_settings_behind_a_relative_link_count_while_the_login_shares() {
         "for a relative link and a full one: how long conversations stay, and Codex's record"
     );
 }
+
+/// Names from Claude Code's own list of variables. `claude_payer.rs` knows the first one.
+#[test]
+fn look_b_settings_that_name_a_profile_or_a_newer_service_stay_with_their_login() {
+    let names = [
+        "ANTHROPIC_PROFILE",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        "CLAUDE_CODE_USE_MANTLE",
+    ];
+    let shared = names.into_iter().filter(|name| {
+        let text = format!(r#"{{"env":{{"{name}":"1"}}}}"#);
+        let two = Two::claude(&[("settings.json", &text)], &[]);
+        two.share().unwrap();
+        is_there(&two.second.join("settings.json"))
+    });
+    let shared: Vec<_> = shared.collect();
+    assert!(shared.is_empty(), "every other login gets {shared:?}, too");
+}
