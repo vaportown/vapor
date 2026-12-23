@@ -281,6 +281,19 @@ fn the_title_of_a_closed_session_is_dim_in_a_list_only() {
 }
 
 #[test]
+fn a_closed_session_says_when_it_ended() {
+    let ended = |ago| {
+        let closed = Session {
+            updated: NOW - ago,
+            ..session(SessionState::Closed)
+        };
+        text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
+    };
+    assert_eq!(ended(11 * 60), "  Fix the flaky upload test  3:09pm");
+    assert_eq!(ended(2 * 86_400), "  Fix the flaky upload test  22 Dec");
+}
+
+#[test]
 fn the_preview_has_the_chapters_and_the_whole_record() {
     let home = busy();
     let session = session(SessionState::Working);
@@ -424,6 +437,29 @@ fn a_pasted_text_takes_a_few_rows() {
 }
 
 #[test]
+fn a_long_edit_says_how_many_of_its_lines_are_missing() {
+    let line = |n| MomentLine {
+        kind: LineKind::Added,
+        text: format!("line {n}"),
+    };
+    let last = |added, rows| {
+        let edit = Moment {
+            lines: (1..=24).map(line).collect(),
+            added: Some(added),
+            removed: Some(0),
+            ..moment(MomentKind::Edited, "notes.md")
+        };
+        let rows = text(&record(&[edit], 64, rows, false));
+        rows[rows.len() - 2].clone()
+    };
+    assert_eq!(last(24, 90), "        + line 24");
+    assert_eq!(last(25, 90), "        1 more line");
+    assert_eq!(last(200, 90), "        176 more lines");
+    // The same count when the preview has no room for the ones that came.
+    assert_eq!(last(200, 12), "        192 more lines");
+}
+
+#[test]
 fn the_signs_of_markdown_go_and_everything_else_stays() {
     for (text, shown) in [
         ("**Result:** it works.", "Result: it works."),
@@ -498,6 +534,19 @@ fn any_moment() -> impl Strategy<Value = Moment> {
     })
 }
 
+#[test]
+fn a_text_never_ends_early_without_a_sign() {
+    // Arabic with its vowels, and a letter that macOS writes as three characters.
+    for word in [
+        "long ",
+        "\u{627}\u{62e}\u{652}\u{62a}\u{650}\u{628}\u{64e} ",
+        "e\u{302}\u{309}m ",
+    ] {
+        let rows = start(&word.repeat(60), 20, 3);
+        assert_eq!((rows.len(), rows[2].ends_with('…')), (3, true), "{rows:?}");
+    }
+}
+
 proptest! {
     #[test]
     fn any_record_fits(
@@ -521,7 +570,7 @@ proptest! {
         let fits = width >= 14 && usize::from(rows) >= above + 5;
         let happened = past(&session, Some(&recent));
         if let Some(last) = happened.last().filter(|_| fits) {
-            let newest = &text(&told(last, usize::from(width).saturating_sub(4)))[0];
+            let newest = &text(&told(last, usize::from(width).saturating_sub(4)).0)[0];
             prop_assert!(text(&shown).contains(newest), "{newest:?} {:?}", text(&shown));
         }
     }
