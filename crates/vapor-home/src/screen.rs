@@ -54,15 +54,19 @@ const LOOK: u64 = 100;
 const FOOT: u16 = 12;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
-/// Two line breaks in one burst cannot confirm a start.
-const AGAIN: u64 = 300;
+const END_PASTE: &str = "end-paste";
 
-#[derive(Clone, Copy)]
-enum Paste {
-    Complete,
-    Stopped,
-    /// When the last Enter arrived, even if the terminal was slow to draw it.
-    LineBreak(u64),
+/// A carriage return arrives as Enter and a line feed as Ctrl+J.
+fn pasted_letter(input: &Input) -> Option<char> {
+    let Input::Key(key) = input else {
+        return None;
+    };
+    match key.code {
+        Code::Enter => Some('\r'),
+        Code::Tab => Some('\t'),
+        Code::Char('j') if key.ctrl => Some('\n'),
+        _ => key.letter(),
+    }
 }
 
 /// The parts that ship.
@@ -178,7 +182,7 @@ pub struct Screen {
     ms: u64,
 
     said: Option<Said>,
-    paste_state: Paste,
+    paste_stopped: bool,
     away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
@@ -259,7 +263,7 @@ impl Screen {
             utc_offset: 0,
             ms: 0,
             said: None,
-            paste_state: Paste::Complete,
+            paste_stopped: false,
             away: None,
             quitting: false,
             touched: false,
@@ -612,13 +616,16 @@ impl Screen {
         let mut words = Vec::new();
         let mut say = |key: &str, tone, text: &str| {
             let rows = few(text, width, most).into_iter();
-            words.extend(rows.map(|row| Line::new(key, vec![Piece::new(tone, row)])));
+            words.extend(rows.map(|row| Line {
+                tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
+                ..Line::new(key, vec![Piece::new(tone, row)])
+            }));
         };
-        if matches!(self.paste_state, Paste::LineBreak(_)) {
+        if self.paste_stopped {
             say(
-                CHOICE,
+                END_PASTE,
                 Tone::Text,
-                "The paste stopped halfway. Enter again starts it.",
+                "The paste stopped halfway. Esc ends it.",
             );
         } else if let Some(said) = &self.said {
             say(CHOICE, Tone::Text, &said.words);
@@ -986,6 +993,16 @@ impl Screen {
 
     /// Only the guard uses the arrival time. Timers keep running while input waits.
     pub(crate) fn input_at(&mut self, input: Input, ms: u64, arrived: u64) {
+        self.input_with(input, ms, arrived, &mut std::iter::empty().peekable());
+    }
+
+    pub(crate) fn input_with(
+        &mut self,
+        input: Input,
+        ms: u64,
+        arrived: u64,
+        more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
+    ) {
         self.ms = ms;
         self.tell_in_view(arrived);
         // Keys that arrive together each act on what the one before them did.
@@ -995,11 +1012,34 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
+        if self.paste_stopped {
+            if input == Input::Key(Key::plain(Code::Esc)) {
+                self.paste_stopped = false;
+                return;
+            }
+            // A slow connection can bring the rest a page at a time. Insert each
+            // piece together so we don't lay out the screen for every letter.
+            if let Some(first) = pasted_letter(&input) {
+                let mut text = String::from(first);
+                while let Some(letter) = more.peek().and_then(pasted_letter) {
+                    text.push(letter);
+                    more.next();
+                }
+                self.paste(&text);
+                return;
+            }
+        }
         match input {
             Input::Key(key) => self.key(key, arrived),
-            Input::Paste(text) => self.paste(&text, Paste::Complete),
-            Input::PasteStopped(text) => self.paste(&text, Paste::Stopped),
-            Input::PasteEnd => self.paste_state = Paste::Complete,
+            Input::Paste(text) => {
+                self.paste(&text);
+                self.paste_stopped = false;
+            }
+            Input::PasteStopped(text) => {
+                self.paste_stopped = true;
+                self.paste(&text);
+            }
+            Input::PasteEnd => self.paste_stopped = false,
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
@@ -1047,22 +1087,6 @@ impl Screen {
 
     fn key(&mut self, key: Key, arrived: u64) {
         let plain = key == Key::plain(key.code);
-        match (self.paste_state, key.code) {
-            (Paste::Complete, _) => {}
-            (_, Code::Esc) if plain => {
-                self.paste_state = Paste::Complete;
-                return;
-            }
-            (Paste::LineBreak(at), Code::Enter) if plain && arrived >= at + AGAIN => {
-                self.paste_state = Paste::Complete;
-            }
-            (_, Code::Enter) => {
-                // Give each field a pasted line end before it can accept a choice.
-                self.paste("\n", Paste::LineBreak(arrived));
-                return;
-            }
-            _ => {}
-        }
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
         // These parts also press the button on Shift+Enter. In a field it types a newline.
@@ -1216,8 +1240,7 @@ impl Screen {
         self.parts[which as usize].key(key, &self.home, &cx)
     }
 
-    fn paste(&mut self, text: &str, state: Paste) {
-        self.paste_state = state;
+    fn paste(&mut self, text: &str) {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         self.pressed = None;
@@ -1226,13 +1249,19 @@ impl Screen {
         self.tiles.scroll.follow();
         self.side.pointed = None;
         self.hush();
-        let mut cx = self.cx(self.focus);
-        let mut did = self.parts[self.focus as usize].paste(text, &self.home, &cx);
-        if did == Did::Pass && self.focus != Which::Prompt && !matches!(state, Paste::LineBreak(_))
-        {
+        let insert = |screen: &mut Self| {
+            let cx = screen.cx(screen.focus);
+            let field = &mut screen.parts[screen.focus as usize];
+            if screen.paste_stopped {
+                field.paste_fragment(text, &screen.home, &cx)
+            } else {
+                field.paste(text, &screen.home, &cx)
+            }
+        };
+        let mut did = insert(self);
+        if did == Did::Pass && self.focus != Which::Prompt {
             self.move_to(Which::Prompt);
-            cx = self.cx(Which::Prompt);
-            did = self.parts[Which::Prompt as usize].paste(text, &self.home, &cx);
+            did = insert(self);
         }
         self.done(self.focus, did);
     }
@@ -1240,9 +1269,17 @@ impl Screen {
     fn tap(&mut self, col: u16, row: u16, arrived: u64) {
         self.still_until = self.ms + HOLD;
         self.touched = true;
+        let hit = targets::hit(&self.frame, col, row);
+        if self.paste_stopped {
+            // Keep the rest in this field. Ending the paste doesn't count as pressing Enter.
+            if hit.is_some_and(|hit| hit.which == Which::Prompt && hit.tap.0 == END_PASTE) {
+                self.paste_stopped = false;
+            }
+            return;
+        }
         self.pressed = Some(arrived);
         self.quitting = false;
-        let Some(hit) = targets::hit(&self.frame, col, row) else {
+        let Some(hit) = hit else {
             return;
         };
         let again = self
