@@ -1286,6 +1286,59 @@ mod tests {
         assert!(matches!(reply, HookDecision::Ask(r) if r.decision == "ask"));
     }
 
+    // Claude Code ends a hook after the person's no. After their yes it lets the hook run on.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_the_person_answered_gets_no_approval() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::state::DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.path().to_path_buf());
+        let session = state.adopt_session(vapor_proto::AdoptSessionRequest {
+            native_session_id: None,
+            pid: std::process::id(),
+            host_id: Some(state.host_id().clone()),
+            session_id: SessionId("s".into()),
+            account_id: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/w".into(),
+            rex_session: None,
+            rex_block: None,
+        });
+        session.await.unwrap();
+        let hook = async |kind: &str, summary: &str| {
+            let request = ApproveHookRequest {
+                provider: ProviderKind::Claude,
+                tool_name: kind.into(),
+                kind: kind.into(),
+                summary: summary.into(),
+                cwd: Some("/w".into()),
+                reason: None,
+                user_input: None,
+            };
+            let person = Extension(crate::tokens::Writer::Person);
+            let reply = evaluate_hook(
+                State(state.clone()),
+                person,
+                Path("s".into()),
+                Json(request),
+            );
+            reply.await.unwrap().0.decision
+        };
+        for (n, kind, asked, shown) in [
+            (1, "command", "cargo test", "cargo test"),
+            (2, "edit", "/w/src/main.rs", "Edit file: src/main.rs"),
+        ] {
+            assert_eq!(hook(kind, asked).await, "allow", "{asked}");
+            let answer = ApprovalRecord {
+                summary: shown.into(),
+                decided_at_secs: Some(crate::state::DaemonState::now_secs()),
+                ..record("s", n, ApprovalState::Answered)
+            };
+            state.emit_event(PoolEvent::ApprovalUpdated(answer));
+            assert_eq!(hook(kind, asked).await, "ask", "{asked}");
+        }
+        assert_eq!(hook("command", "cargo test --workspace").await, "allow");
+    }
+
     #[tokio::test]
     async fn approve_hook_endpoint_enforces_guard_floor_cwd_settings_and_session_toggle() {
         let dir = tempfile::tempdir().unwrap();
