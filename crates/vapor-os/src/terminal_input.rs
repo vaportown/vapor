@@ -172,10 +172,15 @@ mod tests {
         assert_eq!(tty.read(&mut buf).unwrap(), 0);
         drop(writer);
         drop(pair.master);
-        // A program that another test starts at this moment has a copy of it for an instant.
-        assert_eq!(
-            input.wait(Duration::from_secs(10)).unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        // A program that another test starts at this moment has a copy of it for an instant, and
+        // a signal that another test sends ends a wait early.
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        let why = loop {
+            match input.wait(Duration::from_millis(50)) {
+                Err(why) => break why,
+                Ok(_) => assert!(std::time::Instant::now() < end, "the terminal is open"),
+            }
+        };
+        assert_eq!(why.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
