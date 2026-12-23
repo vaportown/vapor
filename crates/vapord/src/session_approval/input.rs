@@ -526,7 +526,7 @@ impl Offer {
                     && self.steer_turn == send.steer_turn
                     && self.prompt_revision == send.prompt_revision;
                 let (receipt, fresh) = state
-                    .with_forum_quote_check(|check| {
+                    .with_text_check(|check| {
                         let allowed = current && check(&send.text)?;
                         Ok(db.reserve_steer(&send, allowed, now))
                     })
@@ -551,7 +551,7 @@ impl Offer {
                     return Err(Error::CONFLICT);
                 }
                 let receipt = state
-                    .with_forum_quote_check(|check| {
+                    .with_text_check(|check| {
                         if !check(&send.text)? {
                             return Ok(Err(Refusal::Unavailable));
                         }
@@ -587,7 +587,7 @@ impl Offer {
                         && self.steer_turn == send.steer_turn
                         && self.prompt_revision == send.prompt_revision
                         && state
-                            .with_forum_quote_check(|check| check(&send.text))
+                            .with_text_check(|check| check(&send.text))
                             .unwrap_or(false);
                     if !permitted {
                         db.settle_input(
@@ -613,7 +613,7 @@ impl Offer {
                     return Ok(answer(None::<ClaimedInput>));
                 }
                 let claim = state
-                    .with_forum_quote_check(|check| {
+                    .with_text_check(|check| {
                         Ok(db.claim_input(&self.target, &p.binding, now, check))
                     })
                     .map_err(|_| Error::SERVICE_UNAVAILABLE)?
