@@ -6,6 +6,8 @@ import json
 import re
 import sqlite3
 import time
+from collections import Counter
+from pathlib import Path
 
 from home import comes, until
 from journeys import journey
@@ -164,6 +166,82 @@ def four_panes(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
 
 
+@journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
+def five_to_codex(home):
+    """Every login of Claude is used up, three of Codex have little room, and Antigravity has much and the earliest reset. Five sessions reach
+    the limit together. Nobody touches a key, and each goes on in Codex once, with what it did, spread over the logins. Then one of these is
+    used up, and its sessions go on with another. Antigravity gets them only when no login of Codex has room."""
+    home.login("codex", week=86, week_resets=60)
+    home.login("agy", five=4, week=6, week_resets=50)
+    claudes(home, "ben", "cem", week=95, week_resets=108, more={"week": 100, "week_resets": 107})
+    for name, week, resets in (("dan", 85, 66), ("eva", 84, 72)):
+        folder = home.login("codex", f"{name}@example.com", f".codex-{name}", week=week, week_resets=resets)
+        home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(folder), "--email", f"{name}@example.com")
+    names = ["Sort the photos", "Name the parts", "Test the door", "Fix the upload", "Draw the map"]
+    helps = {names[0]: [["helpers", [["Check part 1", 11], ["Check part 2", 14]], "sleep 600"]], names[1]: [["helpers", [], "sleep 600"]]}
+    home.plan(**{"handoff bundle": [["work", 900]], "ontinu": [["work", 900]],
+                 **{name: [["work", 1], ["say", f"{name}: the first half is done."], *helps.get(name, []), ["work", 900]] for name in names}})
+    me = home.screen()
+    for name in names:
+        home.start_session(name, "opus", "max")
+    until(lambda: len([r for r in home.calls("step") if r["step"] == "say"]) == 5, "not all five are at work")
+    time.sleep(3)
+    old = {c["session"]: c for c in home.clients()}
+    for name in names:
+        home.tell(name, "steps", steps=[["limit", "week", 108 * 3600]])
+
+    def all_in(client, *without):
+        """The five sessions, when each has this client, on a login with room, and it has heard what to do."""
+        since = time.time()
+
+        def there():
+            told, now = {r["pid"] for r in home.calls("prompt")}, home.clients()
+            ready = [c for c in now if c["client"] == client and c["login"] not in without and c["pid"] in told]
+            return {c["session"]: c for c in now} if len(now) == len(ready) == 5 else None
+        found = until(there, lambda: f"not all five go on in {client}: {[(c['client'], c['login'], c['state'], (c['first'] or '')[:20]) for c in home.clients()]}", 80)
+        home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in home.calls("prompt") if r["at"] > since), "with", *(c["login"] for c in found.values()))
+        home.check(found.keys() == old.keys(), "a session was lost, or a new one came")
+        return found
+
+    def with_their_work(clients):
+        for session, c in clients.items():
+            name = old[session]["first"]
+            prompt = next(r["prompt"] for r in home.calls("prompt") if r["pid"] == c["pid"])
+            given = Path(re.search(r"/[^\s\"']+/handoffs/[\w-]+\.json", prompt)[0]).read_text()
+            home.check(f"{name}: the first half is done." in given, f"“{name}” goes on in {c['client']} without its work")
+            home.check(not any(f"{other}: the" in given for other in names if other != name), f"“{name}” has the work of another session")
+    new = all_in("codex")
+    with_their_work(new)
+    home.check(len({c["login"] for c in new.values()}) > 1, "all five crowd on one login, which can't carry them for an hour")
+    for c in new.values():
+        home.check("astra" in c["model"] and 'effort="max"' in " ".join(c["args"]), f"a session is weaker: {c['model']} {c['args'][-6:]}")
+    me.sees("5 working")
+    me.picture("in-codex")
+    me.tap(names[0])
+    home.front("Continued in Codex", picture="continued")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 10, 6), f"{len(home.calls('prompt')) - 5} texts for five sessions")
+
+    full = Counter(c["login"] for c in new.values()).most_common(1)[0][0]
+    gone = {session: c for session, c in new.items() if c["login"] == full}
+    for c in gone.values():
+        home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
+    last = all_in("codex", full)
+    for session, c in new.items():
+        home.check(last[session]["id"] == c["id"], f"“{old[session]['first']}” goes on with another conversation")
+        home.check(session in gone or last[session]["pid"] == c["pid"], f"“{old[session]['first']}” moved, although its login has room")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 10 + len(gone), 6), f"{len(home.calls('prompt')) - 10} texts for {len(gone)} sessions")
+
+    for c in last.values():
+        home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
+    end = all_in("agy")
+    with_their_work(end)
+    for c in end.values():
+        home.tell(c["pid"], "steps", steps=[["say", "It is done."], ["wait"]])
+    me.sees("5 done", within=60)
+    me.picture("after")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 15 + len(gone), 6), f"{len(home.calls('prompt')) - 10 - len(gone)} texts for five sessions")
+
+
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True, classic=True)
 def copied_twice(home):
     """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
@@ -179,18 +257,20 @@ def copied_twice(home):
     second = home.client(second["pid"])  # Its new ID comes with the copy.
     home.plan(ontinu=[["work", 2], ["say", "Step 3 is done."]])
     last = moved(home, second, "claude")
-    me.sees("1 done", within=40)
+    until(lambda: home.calls("prompt")[2:], "nobody tells the third one to go on")
     last = home.client(last["pid"])
-    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
-    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
-    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
-    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
-    drawn_as_recorded(home)
 
     def words():
         """What the newest copy has of the work, in its order."""
         text = next(home.root.glob(f".claude*/projects/*/{last['id']}.jsonl")).read_text()
         return re.findall(r'"text": "(Step \d is done\.)"', text)
+    until(lambda: words()[2:], lambda: f"the newest copy has {words()}", 40)  # The list says "1 done" for a moment in every switch.
+    me.sees("1 done")
+    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
+    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
+    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
+    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
+    drawn_as_recorded(home)
     home.check(words() == [f"Step {n} is done." for n in (1, 2, 3)], f"the newest copy has {words()}")
     until(lambda: recorded(home) == {last["id"]}, "Vapor has an older conversation on record", 20)
     home.check("(Branch)" not in me.text(), "the list shows Claude's name for the copy")

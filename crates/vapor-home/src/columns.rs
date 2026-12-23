@@ -103,6 +103,18 @@ impl Columns {
         }
     }
 
+    /// Where the words of the last row stand: under the lists, and under the preview on a day
+    /// that fills it, because it is about the same item.
+    pub fn foot(&self, preview: bool) -> Margins {
+        let main = self.main;
+        let side = self.side.filter(|_| preview);
+        side.map_or(main, |side| Margins {
+            cols: side.end(),
+            width: side.left + side.width - main.left,
+            ..main
+        })
+    }
+
     /// The column that this cell belongs to.
     pub const fn region(&self, col: u16) -> Region {
         match (self.side, self.tiles) {
@@ -503,6 +515,17 @@ mod tests {
     }
 
     // [screen.rows]
+    #[test]
+    fn the_last_row_ends_where_the_preview_does() {
+        let words = |cols, preview| {
+            let foot = Columns::of(cols).foot(preview);
+            foot.left..foot.left + foot.width
+        };
+        let all = [54, 104, 219].map(|cols| words(cols, true));
+        assert_eq!(all, [3..53, 3..103, 3..113]);
+        assert_eq!(words(219, false), 3..53, "nothing stands beside the lists");
+    }
+
     #[test]
     fn tiles_are_as_high_as_the_pane_allows() {
         // The large window has four columns. What can wait stands beside the last tile.

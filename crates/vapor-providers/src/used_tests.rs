@@ -16,8 +16,19 @@ fn read(writer: Writer, rows: &[Value]) -> Vec<Answer> {
     let mut memory = Memory::default();
     let lines = rows.iter().map(Value::to_string);
     lines
-        .filter_map(|line| writer.read(line.as_bytes(), OWN, &mut memory))
+        .flat_map(|line| writer.read(line.as_bytes(), OWN, &mut memory))
         .collect()
+}
+
+/// One of the calls that an answer took.
+fn call_of(kind: &str, model: Option<&str>, read: u64, output: u64) -> Value {
+    json!({
+        "type": kind, "model": model, "input_tokens": 3, "output_tokens": output,
+        "cache_read_input_tokens": read, "cache_creation_input_tokens": 1000,
+        "cache_creation": {
+            "ephemeral_1h_input_tokens": 900, "ephemeral_5m_input_tokens": 100
+        }
+    })
 }
 
 fn claude_row(request: &str, block: &str) -> Value {
@@ -35,7 +46,7 @@ fn claude_row(request: &str, block: &str) -> Value {
                 "cache_creation": {
                     "ephemeral_1h_input_tokens": 900, "ephemeral_5m_input_tokens": 100
                 },
-                "iterations": [{"type": "message", "input_tokens": 3, "output_tokens": 700}]
+                "iterations": [call_of("message", None, 50_000, 700)]
             }
         }
     })
@@ -66,6 +77,62 @@ fn every_line_of_an_answer_has_the_same_id_and_the_same_numbers() {
 }
 
 #[test]
+fn every_call_that_an_answer_took_counts_for_the_model_that_took_it() {
+    let took = |calls: Value| {
+        let mut row = claude_row("req-1", "a");
+        row["message"]["usage"]["iterations"] = calls;
+        read(Writer::Claude, &[row])
+    };
+    let usual = read(Writer::Claude, &[claude_row("req-1", "a")]);
+    // An older Claude Code writes no list, and a newer one may write another.
+    assert_eq!(took(json!([])), usual);
+    assert_eq!(took(json!({"message": 1})), usual);
+
+    // The conversation got shorter on the way to the answer.
+    let answers = took(json!([
+        call_of("compaction", None, 190_000, 3_500),
+        call_of("message", None, 50_000, 700),
+    ]));
+    let tokens = Tokens {
+        input: 6,
+        cache_read: 240_000,
+        cache_write: 200,
+        cache_write_hour: 1_800,
+        output: 4_200,
+    };
+    assert_eq!((answers.len(), answers[0].id), (1, usual[0].id));
+    assert_eq!(answers[0].tokens, Some(tokens));
+
+    // Another model declined, and wrote a little before it did.
+    let answers = took(json!([
+        call_of("message", Some("claude-fable-5-2"), 40_000, 90),
+        call_of("fallback_message", Some("claude-opus-5-6"), 50_000, 700),
+    ]));
+    assert_eq!((answers.len(), &answers[0]), (2, &usual[0]));
+    let other = &answers[1];
+    assert_eq!(other.model, "claude-fable-5-2");
+    let tokens = other.tokens.unwrap();
+    assert_eq!((tokens.cache_read, tokens.output), (40_000, 90));
+    assert_ne!(other.id, usual[0].id);
+}
+
+#[test]
+fn an_answer_with_only_zeros_beside_its_calls_used_what_they_did() {
+    let mut row = claude_row("req-1", "a");
+    let usage = &mut row["message"]["usage"];
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ] {
+        usage[key] = json!(0);
+    }
+    let usual = read(Writer::Claude, &[claude_row("req-1", "a")]);
+    assert_eq!(read(Writer::Claude, &[row]), usual);
+}
+
+#[test]
 fn what_claude_code_wrote_itself_used_nothing() {
     let mut own_error = claude_row("req-1", "a");
     own_error["message"]["model"] = json!("<synthetic>");
@@ -90,11 +157,62 @@ fn a_shortened_conversation_or_an_answer_without_numbers_says_that_something_is_
         "type": "system", "subtype": "compact_boundary", "uuid": "c-1", "timestamp": NOON,
         "compactMetadata": {"trigger": "auto", "preTokens": 190_000, "postTokens": 9_000}
     });
-    let mut silent = claude_row("req-1", "a");
-    silent["message"]["usage"].take();
-    let answers = read(Writer::Claude, &[boundary, silent]);
-    assert_eq!(answers.len(), 2);
+    let silent = |usage: Option<Value>| {
+        let mut row = claude_row("req-1", "a");
+        let message = row["message"].as_object_mut().unwrap();
+        message.remove("usage");
+        message.extend(usage.map(|usage| ("usage".into(), usage)));
+        row
+    };
+    let zeros = json!({"input_tokens": 0, "output_tokens": 0, "iterations": null});
+    let rows = [
+        boundary,
+        silent(None),
+        silent(Some(Value::Null)),
+        silent(Some(zeros)),
+    ];
+    let answers = read(Writer::Claude, &rows);
+    assert_eq!(answers.len(), 4);
     assert!(answers.iter().all(|answer| answer.tokens.is_none()));
+    let zeros = read(Writer::Codex, &[codex_record(OWN, "resp-1", 0, 0, 0)]);
+    assert_eq!((zeros.len(), zeros[0].tokens), (1, None));
+}
+
+#[test]
+fn a_fast_answer_costs_more_than_its_tokens_say() {
+    let usual = claude_row("req-1", "a");
+    let mut fast = usual.clone();
+    fast["message"]["usage"]["speed"] = json!("fast");
+    let answers = read(Writer::Claude, &[fast.clone(), fast]);
+    let [first, more, again @ ..] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(first, &read(Writer::Claude, &[usual])[0]);
+    assert_eq!((more.tokens, &more.model), (None, &first.model));
+    assert_eq!(again, [first.clone(), more.clone()]);
+
+    // Codex says once how fast it is from then on. A helper starts with a copy of its parent.
+    let from_here = |thread: &str, tier: &str| {
+        json!({"timestamp": NOON, "type": "event_msg", "payload": {
+            "type": "thread_settings_applied", "thread_id": thread,
+            "thread_settings": {"model": "gpt-6.3-astra", "service_tier": tier}
+        }})
+    };
+    let answer = |response: &str| codex_record(OWN, response, 1_000, 900, 40);
+    let rows = [
+        from_here(OWN, "default"),
+        answer("resp-1"),
+        from_here(OWN, "priority"),
+        from_here("another", "default"),
+        answer("resp-2"),
+        from_here(OWN, "flex"),
+        answer("resp-3"),
+    ];
+    let answers = read(Writer::Codex, &rows);
+    let missing: Vec<_> = answers.iter().map(|a| a.tokens.is_none()).collect();
+    assert_eq!(missing, [false, false, true, false]);
+    let ids: std::collections::BTreeSet<_> = answers.iter().map(|a| a.id).collect();
+    assert_eq!(ids.len(), 4);
 }
 
 /// One call that shortens a conversation: the model, what it was asked, and what came.
@@ -144,6 +262,18 @@ fn a_call_that_shortens_a_conversation_has_the_model_it_was_sent_to() {
     // If Claude Code ever writes such a call into the conversation too, it is the same answer.
     let there = read(Writer::Claude, &[claude_row("req-9", "a")]);
     assert_eq!(there[0].id, answers[0].id);
+}
+
+#[test]
+fn a_call_that_was_stopped_before_its_numbers_came_says_that_something_is_missing() {
+    let stopped = json!({"requestId": "req-7", "isAnswered": false, "isAborted": true});
+    let mut refused = stopped.clone();
+    refused["isAborted"] = json!(false);
+    refused["status"] = json!(529);
+    let rows = [call("a", stopped), call("b", refused)].concat();
+    let answers = read(Writer::ClaudeCalls, &rows);
+    assert_eq!((answers.len(), answers[0].tokens), (1, None));
+    assert_eq!(answers[0].model, "claude-opus-5-6");
 }
 
 #[test]
@@ -237,30 +367,38 @@ fn a_codex_that_only_writes_totals_leaves_one_gap() {
     assert_eq!(read(Writer::Codex, &[empty]), []);
 }
 
+fn step(index: u64, kind: &str, more: Value) -> Value {
+    let mut row = json!({
+        "step_index": index, "source": "MODEL", "type": kind, "status": "DONE",
+        "created_at": NOON, "content": "made up"
+    });
+    let all = row.as_object_mut().unwrap();
+    all.extend(more.as_object().unwrap().clone());
+    row
+}
+
 #[test]
 fn antigravity_numbers_each_step_of_a_conversation() {
-    let step = |index: u64, kind: &str, more: Value| {
-        let mut row = json!({
-            "step_index": index, "source": "MODEL", "type": kind, "status": "DONE",
-            "created_at": NOON, "content": "made up"
-        });
-        row.as_object_mut()
-            .unwrap()
-            .extend(more.as_object().unwrap().clone());
-        row
-    };
     let used = json!({"input_tokens": 400, "cache_read_tokens": 9_000, "output_tokens": 30});
     let mut planned = used.clone();
     planned["model"] = json!("gemini-4-neon-xhigh");
     let rows = [
-        step(1, "USER_INPUT", json!({})),
+        // No model answers in such a step, whatever it says.
+        step(1, "USER_INPUT", json!({"content": "PLANNER_RESPONSE"})),
         step(2, "PLANNER_RESPONSE", planned),
         // The client shortened the conversation and doesn't say with which model.
         step(3, "CHECKPOINT", used),
+        // A model answered, and nobody wrote down how much it used.
+        step(
+            4,
+            "PLANNER_RESPONSE",
+            json!({"model": "gemini-4-neon-xhigh"}),
+        ),
     ];
     let answers = read(Writer::Antigravity, &rows);
     let models: Vec<_> = answers.iter().map(|answer| answer.model.as_str()).collect();
-    assert_eq!(models, ["gemini-4-neon-xhigh", ""]);
+    assert_eq!(models, ["gemini-4-neon-xhigh", "", "gemini-4-neon-xhigh"]);
+    assert_eq!(answers[2].tokens, None);
     let tokens = Tokens {
         input: 400,
         cache_read: 9_000,
@@ -271,7 +409,7 @@ fn antigravity_numbers_each_step_of_a_conversation() {
     let mut memory = Memory::default();
     let line = rows[1].to_string();
     let other = Writer::Antigravity.read(line.as_bytes(), "another", &mut memory);
-    assert_ne!(other.unwrap().id, answers[0].id);
+    assert_ne!(other[0].id, answers[0].id);
 }
 
 /// Reads a file to its end, in parts of about `limit` bytes.
@@ -395,6 +533,25 @@ proptest! {
                 writer.read(row.to_string().as_bytes(), OWN, &mut Memory::default());
             }
         }
+    }
+
+    /// Numbers of another form are missing numbers, and no zero that nobody notices.
+    #[test]
+    fn an_answer_whose_numbers_changed_their_form_still_counts(
+        row in 0..4usize, at in any::<prop::sample::Index>(), value in any_value(),
+    ) {
+        let used = json!({"input_tokens": 9, "output_tokens": 5});
+        let [_, _, came] = call("a", json!({"requestId": "r", "usage": used}));
+        let (writer, mut row, numbers) = [
+            (Writer::Claude, claude_row("r", "a"), "/message/usage"),
+            (Writer::ClaudeCalls, came, "/attachment/came/usage"),
+            (Writer::Codex, codex_record(OWN, "r", 9, 8, 7), "/payload/usage"),
+            (Writer::Antigravity, step(1, "PLANNER_RESPONSE", used), "/input_tokens"),
+        ][row].clone();
+        let mut paths = vec![numbers.to_owned()];
+        fields(row.pointer(numbers).unwrap(), numbers.into(), &mut paths);
+        *row.pointer_mut(at.get(&paths)).unwrap() = value;
+        prop_assert!(!read(writer, &[row]).is_empty());
     }
 }
 
