@@ -22,13 +22,14 @@ use vapor_core::ranking::{
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Choices, Client, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room,
-    Secs, Target, TypedIn,
+    Choice, Choices, Client, Cost, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role,
+    Room, Secs, Target, TypedIn,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::{AccountId, AccountRecord};
 use vapor_providers::mission_routing::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
+use vapor_providers::opencode::routing::REVIEWED;
 use vapor_telemetry::fsutil::write_private_atomic;
 
 /// OpenCode has no login record. Its wrapper uses this name too.
@@ -205,6 +206,8 @@ impl Shelf {
         }
         Some(Model {
             family,
+            name: known.then(|| display_name(first)),
+            cost: Some(Cost::for_family(family)),
             release: Some(first.release.clone()).filter(|id| known && !id.is_empty()),
             newest: newest.filter(newer).map(|o| o.release.clone()),
             order,
@@ -216,6 +219,30 @@ impl Shelf {
             },
         })
     }
+}
+
+fn display_name(offer: &Offer) -> String {
+    let name = offer.family.name();
+    if offer.family.client() == Client::OpenCode {
+        return REVIEWED
+            .iter()
+            .find(|model| model.id == offer.release)
+            .map_or(name, |model| model.name)
+            .to_owned();
+    }
+    let mut parts = version(offer).unwrap_or_default();
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    if parts.is_empty() {
+        return name.into();
+    }
+    let number = parts
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    format!("{name} {number}")
 }
 
 /// Without the date, because a later snapshot isn't a newer release.
@@ -498,6 +525,51 @@ pub(crate) fn typed_in(state: &DaemonState, folder: String) {
     if change(state, |saved| saved.choices.typed = typed).is_ok() {
         super::touch(state);
     }
+}
+
+#[test]
+fn a_model_shows_its_release_without_the_snapshot_date() {
+    for (family, id, expected) in [
+        (Family::Opus, "claude-opus-5-6-20261201", "Opus 5.6"),
+        (Family::Astra, "gpt-6.3-astra", "Astra 6.3"),
+        (Family::Neon, "gemini-4-neon", "Neon 4"),
+        (Family::Helium, "gemini-helium", "Helium"),
+        (Family::Opus, "claude-opus-5-0-1", "Opus 5.0.1"),
+        (Family::Opus, "claude-opus-5-6-preview", "Opus"),
+    ] {
+        let offer = Offer {
+            login: AccountId("example".into()),
+            family,
+            release: id.into(),
+            efforts: vec![],
+        };
+        assert_eq!(display_name(&offer), expected);
+        assert_eq!(Cost::for_family(family), Cost::Included);
+    }
+}
+
+#[test]
+fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
+    let shelf = Shelf {
+        lists: Lists::default(),
+        logins: vec![],
+        choices: Home::empty().choices,
+        opencode: vec![
+            Family::Kimi,
+            Family::DeepSeek,
+            Family::Mistral,
+            Family::Local,
+        ],
+        reserve: None,
+        now: 1,
+    };
+    for (&family, reviewed) in shelf.opencode.iter().zip(REVIEWED) {
+        let model = shelf.model(family).unwrap();
+        assert_eq!(model.release.as_deref(), Some(reviewed.id));
+        assert_eq!(model.name(), reviewed.name);
+        assert_eq!(model.cost, Some(Cost::PerRequest));
+    }
+    assert_eq!(shelf.model(Family::Local).unwrap().cost, Some(Cost::Local));
 }
 
 #[cfg(test)]
