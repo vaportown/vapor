@@ -8,7 +8,7 @@ use std::fs;
 use std::time::Duration;
 use tempfile::TempDir;
 use vapor_proto::home::{Given, LoginAct, Reply};
-use vapor_proto::{HostId, TaskState};
+use vapor_proto::{HostId, PoolEvent, SessionId, TaskState};
 
 type Texts<'a> = &'a [(&'a str, &'a str)];
 
@@ -92,11 +92,26 @@ impl Bed {
     /// A session on this login whose process is there.
     fn task(&self, id: &str, now: TaskState) {
         let mut task = crate::missions::bench::task("t-1");
+        task.session_id = Some(SessionId("s-1".into()));
         task.account_id = Some(AccountId(id.into()));
         task.pid = Some(std::process::id());
         task.host_id = Some(self.state.host_id().clone());
         task.state = now;
         self.state.hold_tasks().upsert(task);
+    }
+
+    /// The wrapper says that the session of [`Self::task`] is over.
+    fn ends(&self, id: &str) {
+        let task = self.state.get_task("t-1").unwrap();
+        self.state.emit_event(PoolEvent::SessionEnded {
+            session_id: task.session_id.unwrap(),
+            account_id: AccountId(id.into()),
+            provider: ProviderKind::Claude,
+            cwd: String::new(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 1,
+        });
     }
 
     /// Presses a button on the login's page.
@@ -508,6 +523,37 @@ async fn a_separate_login_stays_apart_after_an_older_version_saved_it() {
     }
 }
 
+/// A session that 0.8.1 started goes on with that version's code until it is idle. At a limit
+/// it would put the first login's settings in place of those that this login keeps.
+#[tokio::test(start_paused = true)]
+async fn a_session_of_an_earlier_version_does_not_find_whose_files_a_login_uses() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[]).await;
+    let id = AccountId("claude:work".into());
+    let mut saved = bed.state.account(&id).await.unwrap();
+    let first = bed.home.path().join(".claude");
+    let earlier = serde_json::json!({"mode": "shared", "from": first});
+    saved.facets.insert(vapor_proto::SHARING.into(), earlier);
+    bed.state.remove_account(&id, true).await.unwrap();
+    bed.state.upsert_account(saved).await.unwrap();
+    look(&bed.state).await;
+    assert_eq!(bed.uses("claude:work").await, ".claude");
+    let saved = bed.state.account(&id).await.unwrap();
+    assert!(!saved.has_earlier_sharing());
+}
+
+/// An agent asks which login has room for a task.
+#[tokio::test(start_paused = true)]
+async fn the_advice_for_a_task_leaves_a_separate_login_out() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[]).await;
+    let ask = || bed.state.trail_advice(ProviderKind::Claude, 1.0, None);
+    let logins = |advice: serde_json::Value| advice["candidates"].as_array().unwrap().len();
+    assert_eq!(logins(ask().await), 2);
+    bed.act("claude:work", LoginAct::KeepSeparate).await;
+    assert_eq!(logins(ask().await), 1);
+}
+
 /// The folder of the person's own login gets no file from Vapor.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_written_down_in_the_clients_own_folder() {
@@ -617,8 +663,9 @@ async fn files_stay_as_they_are_while_a_sessions_process_lives() {
     look(&bed.state).await;
     bed.settle().await;
     assert_eq!(bed.read("work/CLAUDE.md"), "Work.", "the session runs");
-    bed.task("claude:work", TaskState::Exited);
-    look(&bed.state).await;
+    // Nobody else asks for another look.
+    bed.ends("claude:work");
+    bed.settle().await;
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
 }
 

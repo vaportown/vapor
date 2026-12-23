@@ -12,6 +12,13 @@ pub const NATIVE_LOGIN: &str = "vapor-native-login";
 /// The facet that holds a login's [`Sharing`].
 pub const SHARING: &str = "vapor-sharing";
 
+/// Where a login's sharing names the folder whose files it uses. Up to 0.8.1 the name was
+/// [`EARLIER`]. A session that such a version started goes on with that version's code until it
+/// is idle. At a limit it would give the next login the first one's files again, also in place of
+/// settings that the login keeps. It doesn't know this name, and leaves the files alone.
+const USES: &str = "uses";
+const EARLIER: &str = "from";
+
 /// The facet of a session that has to start on one login, with the login's ID. Later moves
 /// follow the usual rules.
 pub const FIRST_LOGIN: &str = "vapor.first_login";
@@ -124,28 +131,38 @@ impl AccountRecord {
     /// The folder whose files it uses, or used last. The links there stay until no session runs
     /// on the login.
     pub fn shared_with(&self) -> Option<&str> {
-        let folder = self.facets.get(SHARING)?.get("from")?.as_str()?;
+        let saved = self.facets.get(SHARING)?;
+        // This version takes the earlier name away. Where it is there, it was written last.
+        let folder = saved.get(EARLIER).or_else(|| saved.get(USES))?.as_str()?;
         (!folder.is_empty()).then_some(folder)
+    }
+
+    /// Whether a version up to 0.8.1 wrote down whose files this login uses.
+    pub fn has_earlier_sharing(&self) -> bool {
+        let saved = self.facets.get(SHARING);
+        saved.is_some_and(|saved| saved.get(EARLIER).is_some())
     }
 
     /// Changes only what this version knows, so that a later one finds the rest again.
     pub fn set_sharing(&mut self, sharing: Sharing<'_>) {
-        let (mode, from) = match sharing {
+        let (mode, folder) = match sharing {
             Sharing::Undecided => {
                 self.facets.remove(SHARING);
                 return;
             }
             Sharing::With(folder) => ("shared", Some(folder)),
-            Sharing::Kept => ("kept", None),
-            Sharing::Separate => ("separate", None),
+            Sharing::Kept => ("kept", self.shared_with()),
+            Sharing::Separate => ("separate", self.shared_with()),
         };
+        let folder = folder.map(str::to_owned);
         let mut saved = match self.facets.remove(SHARING) {
             Some(serde_json::Value::Object(saved)) => saved,
             _ => Default::default(),
         };
         saved.insert("mode".into(), mode.into());
-        if let Some(folder) = from {
-            saved.insert("from".into(), folder.into());
+        saved.remove(EARLIER);
+        if let Some(folder) = folder {
+            saved.insert(USES.into(), folder.into());
         }
         self.facets.insert(SHARING.into(), json!(saved));
     }
@@ -239,12 +256,33 @@ mod tests {
         let text = serde_json::to_string(&later).unwrap();
         let again: AccountRecord = serde_json::from_str(&text).unwrap();
         let from = "/Users/dev/.claude";
-        let saved = json!({"mode": "separate", "from": from, "team": {"name": "work"}});
+        let saved = json!({"mode": "separate", "uses": from, "team": {"name": "work"}});
         assert_eq!(again.facets[SHARING], saved);
         assert_eq!(again.shared_with(), Some(from));
         // Without its folder, "shared" decides nothing.
         let broken = login("claude:c", Some(json!({"mode": "shared"})));
         assert_eq!(broken.sharing(), Sharing::Undecided);
+    }
+
+    #[test]
+    fn an_earlier_version_does_not_find_the_folder_and_this_one_finds_what_it_wrote() {
+        let (old, new) = ("/Users/dev/.claude", "/Users/dev/work");
+        let mut login = login("claude:b", Some(json!({"mode": "shared", "from": old})));
+        assert_eq!(login.sharing(), Sharing::With(old));
+        assert!(login.has_earlier_sharing());
+        login.set_sharing(Sharing::With(old));
+        assert_eq!(
+            login.facets[SHARING],
+            json!({"mode": "shared", "uses": old})
+        );
+        assert_eq!(login.sharing(), Sharing::With(old));
+        assert!(!login.has_earlier_sharing());
+        // The person went back to 0.8.1, chose again there, and came back.
+        login.facets.get_mut(SHARING).unwrap()["from"] = json!(new);
+        assert_eq!(login.sharing(), Sharing::With(new));
+        login.set_sharing(Sharing::Kept);
+        assert_eq!(login.shared_with(), Some(new));
+        assert!(!login.has_earlier_sharing());
     }
 
     #[test]

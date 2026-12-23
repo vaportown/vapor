@@ -12,6 +12,7 @@ use crate::resets::{YES, item};
 use crate::state::DaemonState;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use vapor_core::usage_outlook::series;
 use vapor_notify::Content;
 use vapor_proto::home::{Files, Uses};
@@ -236,6 +237,10 @@ fn correct(state: &DaemonState, logins: &mut [AccountRecord], home: &Path) -> Ve
         let Some(folder) = login.config_dir.clone().map(PathBuf::from) else {
             continue;
         };
+        // Saving it once more takes away the name that sessions of an earlier version read.
+        if login.has_earlier_sharing() {
+            corrected.push(login.clone());
+        }
         let sharing = match login.sharing() {
             Sharing::Undecided if sharing::is_noted_separate(&folder) => Sharing::Separate,
             // The links lead nowhere. With its own things back, the login is like a new one.
@@ -267,6 +272,8 @@ fn is_busy(
     logins: &[AccountRecord],
     home: &Path,
 ) -> bool {
+    // Before the sessions are read, so that the end of one of them starts another look.
+    state.usage_notes().waits.store(true, Ordering::SeqCst);
     let folder = sharing::folder(login, home);
     let has_it = |other: &&AccountRecord| {
         let its = sharing::folder(other, home);
