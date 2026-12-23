@@ -5,7 +5,7 @@
 //! work there, and the free reset that Vapor may claim or is claiming.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
@@ -93,17 +93,21 @@ impl DaemonState {
     }
 
     /// The sessions in a turn on each login. One that has just come hasn't said what it does
-    /// yet, and it came to work.
+    /// yet, and it came to work, also when it still waits at the limit of another login.
     fn at_work(&self, leases: &[Lease]) -> BTreeMap<AccountId, u32> {
         let resting = self.with_tasks(|tasks| {
             let rests = |state| matches!(state, TaskState::Waiting | TaskState::Idle);
             let tasks = tasks.records().filter(|task| rests(task.state));
-            let sessions = tasks.filter_map(|task| task.session_id.clone());
-            sessions.collect::<BTreeSet<_>>()
+            let on = tasks.filter_map(|t| Some((t.session_id.clone()?, t.account_id.clone())));
+            on.collect::<BTreeMap<_, _>>()
         });
         let resting = resting.unwrap_or_default();
+        let rests = |lease: &Lease| {
+            let on = resting.get(&lease.session_id);
+            on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
+        };
         let mut at_work = BTreeMap::new();
-        for lease in leases.iter().filter(|l| !resting.contains(&l.session_id)) {
+        for lease in leases.iter().filter(|lease| !rests(lease)) {
             *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
         }
         at_work
@@ -218,10 +222,11 @@ mod tests {
         }))
         .unwrap();
         let sessions = [
-            ("works", Some(TaskState::Working)),
-            ("starts", Some(TaskState::Launching)),
-            ("rests", Some(TaskState::Idle)),
-            ("asks", Some(TaskState::Waiting)),
+            ("works", Some((TaskState::Working, "codex:a"))),
+            ("starts", Some((TaskState::Launching, "codex:a"))),
+            ("rests", Some((TaskState::Idle, "codex:a"))),
+            ("asks", Some((TaskState::Waiting, "codex:a"))),
+            ("waited-elsewhere", Some((TaskState::Waiting, "codex:b"))),
             ("has-just-come", None),
         ];
         let lease = |(at, (id, _)): (usize, &(&str, _))| Lease {
@@ -236,9 +241,10 @@ mod tests {
         };
         let leases = sessions.iter().enumerate().map(lease).collect();
         for (id, session) in sessions {
-            let Some(session) = session else { continue };
+            let Some((does, on)) = session else { continue };
             let mut task = task(id);
-            (task.state, task.session_id) = (session, Some(SessionId(id.into())));
+            (task.state, task.session_id) = (does, Some(SessionId(id.into())));
+            task.account_id = Some(AccountId(on.into()));
             state.hold_tasks().upsert(task);
         }
         {
@@ -247,7 +253,7 @@ mod tests {
             ledger.restore_leases(leases, now);
         }
         let row = state.local_snapshot().await.accounts.remove(0);
-        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (5, 3));
+        assert_eq!((row.active_sessions, Notes::of(&row).at_work), (6, 4));
         // Another machine doesn't hear of it.
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());

@@ -409,6 +409,9 @@ pub type ClaimResetCallback =
 /// Optional callback invoked when launch-time verification observes a signed-out Claude harness.
 pub type ClaudeSignedOutCallback = Arc<dyn Fn(&AccountId) + Send + Sync>;
 
+/// The title of the running session that has the conversation with this ID open.
+type OpenIn = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[cfg(test)]
 type ClaudeAuthCheck = Arc<dyn Fn(&AccountRecord) -> Option<bool> + Send + Sync>;
 
@@ -518,8 +521,8 @@ pub struct RunnerConfig {
     pub allow_cross_provider: bool,
     /// Start on the explicitly selected provider. Later swaps follow rotation policy.
     pub pin_initial_provider: bool,
-    /// Start on this login, and never on another one in its place. Later swaps follow the
-    /// usual policy.
+    /// Start on this login. With `pin_initial_provider` the person chose it, and no other one
+    /// takes its place. Later swaps follow the usual policy.
     pub first_login: Option<AccountId>,
     /// A worker of a mission. It leaves a login that is billed per token to the person.
     pub worker: bool,
@@ -890,6 +893,10 @@ struct Launch {
 }
 
 const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
+const HOLDS_A_MESSAGE: &str = "Codex holds a message that it hasn't sent. Take it back, then \
+                               send or delete it. Vapor goes on after that.";
+const NEW_CONVERSATION: &str =
+    "Codex refused the conversation of another login. The work goes on in a new one.";
 
 impl LivePty {
     fn spawn(
@@ -2763,6 +2770,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     followup_judge: Option<FollowupJudgeFn>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
+    open_in: Option<OpenIn>,
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
     #[cfg(test)]
@@ -2851,6 +2859,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             followup_judge: None,
             on_claim_reset: None,
             on_claude_signed_out: None,
+            open_in: None,
             #[cfg(test)]
             claude_auth_check: None,
             #[cfg(test)]
@@ -3013,6 +3022,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches the question which running session has a conversation open.
+    pub fn with_open_conversations(
+        mut self,
+        f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.open_in = Some(Box::new(f));
         self
     }
 
@@ -3247,6 +3265,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Some(handed) => self.adopt_handed(handed)?,
             None => {
                 let notice = self.name_what_continues()?;
+                self.opens_it_alone()?;
                 let (lease, mut active) = self.lease_and_spawn()?;
                 active.launch_notice = active.launch_notice.or(notice);
                 (lease, active)
@@ -3362,11 +3381,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    /// The login that the person chose for this session's start. A conversation that opens
-    /// again goes to its own login instead.
-    fn only_login(&self) -> Option<AccountId> {
+    /// The login on which this session starts. A conversation that opens again goes to its own
+    /// login instead.
+    fn first_login(&self) -> Option<AccountId> {
         let first = self.config.first_login.clone();
         first.filter(|_| self.opens().is_none())
+    }
+
+    /// The same, if the person chose it. Otherwise it stands in for the session's own client
+    /// while that has no room, and any other login that has some does so too.
+    fn only_login(&self) -> Option<AccountId> {
+        let first = self.first_login();
+        first.filter(|_| self.config.pin_initial_provider)
     }
 
     fn no_login_to_start(&self) -> String {
@@ -3463,6 +3489,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }),
             None => self.config.resume.clone(),
         }
+    }
+
+    /// Two clients never write to one conversation. A copy that the person asks for with
+    /// `--fork-session` has a file of its own, and a script means what it says.
+    fn opens_it_alone(&self) -> Result<(), String> {
+        let args = &self.config.extra_args;
+        if self.config.provider == ProviderKind::Claude
+            && self.opens().is_none()
+            && !claude::prints(args)
+            && let Some((_, id)) = claude::resumed_conversation(args)
+            && let Some(title) = self.open_in.as_ref().and_then(|open_in| open_in(&id))
+        {
+            return Err(format!(
+                "A running session has this conversation open: {title}. Go to it in Sessions on \
+                 the Vapor screen, or close it first."
+            ));
+        }
+        Ok(())
     }
 
     /// The conversation that this session starts from, also one that the person named.
@@ -3605,6 +3649,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut last_osc_status = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut parked_transcript_failure: Option<String> = None;
+        // Whether this client runs a new conversation because the last one was refused.
+        let mut began_anew = false;
         let mut consumed_transcript_failures: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut reset_tried_epoch: Option<u64> = None;
@@ -4283,11 +4329,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && router
                     .since_last_typed()
                     .is_none_or(|ago| ago >= self.config.pace.idle_settle)
-                // Codex reads its limits again after a refusal, which can take 15 seconds. Then
-                // it sends the person's next message. Until then only the client has that one.
-                && !(now_for_limit.duration_since(active.last_change) < self.config.pace.person_left
-                    && active.provider == ProviderKind::Codex
-                    && vapor_vt::codex_holds_messages(&active.screen.visible_lines()))
             {
                 failures
                     .read_fresh_failure(active.last_change)
@@ -4299,7 +4340,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             } else {
                 None
             };
-            let (transcript_limit, transcript_error) = split_failure(transcript_failure);
+            // Codex reads its limits again after a refusal, which can take 15 seconds. Then it
+            // sends the person's next message. Until then only the client has that one, and it
+            // would be gone with the client.
+            let holds = transcript_failure.is_some()
+                && active.provider == ProviderKind::Codex
+                && vapor_vt::codex_holds_messages(&active.screen.visible_lines());
+            if holds
+                && now_for_limit.duration_since(active.last_change) >= self.config.pace.person_left
+            {
+                let why = Status::needs_you(AttentionKind::Error, HOLDS_A_MESSAGE);
+                tracker.set_hold(Some(why));
+            }
+            let transcript_failure = transcript_failure.filter(|_| !holds);
+            let refused = |f: &TurnFailure| f.kind == FailureKind::ConversationRefused;
+            let anew = transcript_failure.as_ref().is_some_and(refused) && !began_anew;
+            let (transcript_limit, transcript_error) =
+                split_failure(transcript_failure.map(|mut failure| {
+                    // The new conversation is refused too. One more wouldn't help.
+                    if refused(&failure) && began_anew {
+                        failure.kind = FailureKind::Unrecognized;
+                    }
+                    failure
+                }));
             let login_blocked = transcript_limit
                 .as_ref()
                 .is_some_and(|failure| failure.kind.login_blocked());
@@ -4715,7 +4778,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported && !login_blocked {
+                // The login has room. Only this conversation is of no use there.
+                let no_limit = advisory_only || anew;
+                if !no_limit && !limit.reported && !login_blocked {
                     self.start_limit(&active, selection);
                 }
                 // Inline Codex earned-reset redemption: try claiming before rotating.
@@ -4730,7 +4795,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 if active.provider == ProviderKind::Codex
                     && !login_blocked
-                    && !advisory_only
+                    && !no_limit
                     && !limit.reported
                     && attempts.refusals == 0
                     && (earned_reset_hint || self.on_claim_reset.is_some())
@@ -4815,7 +4880,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
 
-                if !advisory_only && !limit.reported {
+                if !no_limit && !limit.reported {
                     let refused_at = match active.provider {
                         ProviderKind::Codex => limit
                             .codex_limit
@@ -4934,6 +4999,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         previous: pending.map(|p| p.bundle.as_ref()),
                     },
                     warning,
+                    anew,
                     failure_id: transcript_failure_id.as_deref(),
                     reader: &failures,
                     use_reserve: limit.reserve_at.take()
@@ -5033,6 +5099,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
+                    began_anew = anew;
                     attempts = Default::default();
                     self.own_wait.take();
                     active.heartbeat = Some(Arc::clone(&heartbeat.shared));
@@ -6804,7 +6871,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Work that was cut off never waits for that. When the conversation opened neither
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
-        let mut anew = false;
+        let mut anew = evidence.anew;
+        if anew {
+            unopened.push(active.account.id.clone());
+        }
         // Whether the replacement opens the same conversation, which needs no file to read. One
         // that never worked on the handoff it got has to hear of it again.
         let mut goes_on = false;
@@ -7345,9 +7415,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.note_limited(&active.account, now_secs());
                     }
 
-                    let replacement = pending_pty
+                    let mut replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
+                    if evidence.anew {
+                        replacement.launch_notice = Some(NEW_CONVERSATION);
+                    }
                     let waiting = active
                         .keeper
                         .take()
@@ -7625,16 +7698,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .as_ref()
             .map(|resume| resume.account.clone())
             .filter(|_| self.config.provider != ProviderKind::Antigravity)
-            .or_else(|| only.clone());
+            .or_else(|| self.first_login().filter(|_| initial));
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
-        // A worker starts on a login billed per token by its name, and opens again on its own.
+        let tried = req.exclude_accounts.clone();
+        // A worker starts on a login billed per token by its name.
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            own_login.as_ref() != Some(&login.id)
-                && (now.person_only(&self.config, login) || self.runs_less_on(login, &lists))
+            if own_login.as_ref() == Some(&login.id) {
+                return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
+            }
+            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
@@ -9287,13 +9363,13 @@ impl BeforeSwap {
         // its last exchange, before checking the original and locking input.
         let switching = active.switching_allowed(host_out)?;
 
-        // A rollout can reopen while the replacement starts. A
-        // handoff prepared without it has no watermark. Withdraw
+        // A rollout can reopen while the replacement starts, or another
+        // conversation can be the one on the screen by now. Withdraw
         // that attempt and stage from the live writer on the next
         // observation, before sending the replacement any text.
-        let writer_appeared = active.provider == ProviderKind::Codex
-            && evidence.source.path.is_none()
-            && evidence.reader.current_writer().is_some();
+        let writer_changed = active.provider == ProviderKind::Codex
+            && (evidence.reader.current_writer())
+                .is_some_and(|now| evidence.source.path != Some(now.as_path()));
         let transcript_confirmed = evidence
             .failure_id
             .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
@@ -9374,7 +9450,7 @@ impl BeforeSwap {
         let agy_changed = evidence.agy_snapshot.is_some_and(|logs| !logs.unchanged());
         let transcript_advanced = conversation_changed
             || agy_changed
-            || writer_appeared
+            || writer_changed
             || match change {
                 Some(change) => change != stage::TranscriptChange::Unchanged,
                 None => {
@@ -9429,6 +9505,8 @@ struct WalkEvidence<'a> {
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
     source: stage::HandoffSource<'a>,
     warning: bool,
+    /// The running conversation is of no use on its login. A new one is, there too.
+    anew: bool,
     failure_id: Option<&'a str>,
     reader: &'a FailureReader,
     input_at_detection: u64,
@@ -15261,6 +15339,7 @@ mod tests {
                     failure_id: None,
                     reader: &failures,
                     use_reserve: false,
+                    anew: false,
                     input_at_detection: 0,
                 },
             )
@@ -15549,6 +15628,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -15782,6 +15862,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )
@@ -16199,6 +16280,7 @@ mod tests {
                         failure_id: None,
                         reader: &failures,
                         use_reserve: false,
+                        anew: false,
                         input_at_detection: router.input_generation(),
                     },
                 )

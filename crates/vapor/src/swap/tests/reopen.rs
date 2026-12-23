@@ -497,13 +497,17 @@ fn a_typed_id_from_before_a_move_leads_to_where_the_conversation_went_on() {
         let rows: Vec<_> = rows.iter().map(|row| format!("{row}\n")).collect();
         fs::write(path, rows.concat()).unwrap();
     };
-    let typed = |words: &[&str]| {
+    let beside = |open: &str, words: &[&str]| {
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.extra_args = words.iter().map(|word| word.to_string()).collect();
-        let mut runner = PtySessionRunner::new(config, pool(&logins));
+        let open = open.to_owned();
+        let mut runner = PtySessionRunner::new(config, pool(&logins))
+            .with_open_conversations(move |id| (id == open).then(|| "Fix the tests".into()));
         let told = runner.name_what_continues()?.is_some();
+        runner.opens_it_alone()?;
         Ok::<_, String>((told, runner.config.extra_args.join(" ")))
     };
+    let typed = |words: &[&str]| beside("", words);
     write(&logins[0], CONVERSATION, "one", None);
     write(&logins[1], copy, "two", Some("2026-12-23T12:00:00.000Z"));
     // The person made this one with `/branch`, and can go back to the original.
@@ -517,6 +521,12 @@ fn a_typed_id_from_before_a_move_leads_to_where_the_conversation_went_on() {
     for option in ["--print", "--fork-session"] {
         let words = [option, "--resume", CONVERSATION];
         assert_eq!(typed(&words), Ok((false, words.join(" "))));
+        assert_eq!(beside(CONVERSATION, &words), typed(&words));
+    }
+    // A second client would write into the file that a running session has open.
+    for words in [&["--resume", CONVERSATION][..], &["--resume", copy]] {
+        let refused = beside(copy, words).unwrap_err();
+        assert!(refused.contains("open: Fix the tests. "), "{refused}");
     }
     write(&logins[0], other, "three", Some("2026-12-23T16:00:00.000Z"));
     let ask = typed(&["--resume", CONVERSATION]).unwrap_err();

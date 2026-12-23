@@ -250,7 +250,15 @@ async fn the_screen_hears_the_new_session() {
             login: None,
         };
         let prompt = "Look around".into();
-        start(&state, key.into(), prompt, Family::Fable, choice, None).await
+        start(
+            &state,
+            key.into(),
+            prompt,
+            (Family::Fable, choice),
+            None,
+            None,
+        )
+        .await
     };
     let id = "0123456789abcdef0123456789abcdef";
     let started = HomeReply::Started { id: id.into() };
@@ -310,6 +318,99 @@ async fn a_start_on_a_chosen_login_never_becomes_one_on_another() {
         panic!("expected the prompt")
     };
     assert_eq!(choice.login.as_deref(), Some("claude:a"));
+}
+
+// [prompt.default]
+#[tokio::test]
+async fn another_model_starts_for_the_default_only_as_the_person_saw_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeRex::new();
+    // It has to keep the recent choices.
+    let pool = Some(dir.path().join("pool.json"));
+    let state = fake.give(DaemonState::new(Default::default(), pool, None));
+    let state = with_logins(state).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let week = async |login: &str, used: u16| {
+        let mut row = state.accounts().await;
+        row.retain(|row| row.id.0 == login);
+        let mut row = row.remove(0);
+        let now = DaemonState::now_secs();
+        row.usage = Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(used),
+                resets_at_secs: Some(now + 90_000),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        state.upsert_account(row).await.unwrap();
+    };
+    let choice = |family, effort| Choice {
+        target: Target::Model(family),
+        effort: Some(effort),
+        ultra: false,
+        folder: Some("/".into()),
+        login: None,
+    };
+    let opus = choice(Family::Opus, Effort::Max);
+    let ask = async |key: char, runs: Choice| {
+        let key = String::from(key).repeat(32);
+        let Target::Model(family) = runs.target else {
+            unreachable!()
+        };
+        let default = Some(opus.clone());
+        let prompt = "Fix the build".into();
+        let reply = start(&state, key.clone(), prompt, (family, runs), None, default).await;
+        (reply.map(|_| ()), state.get_task(&key))
+    };
+    let changed = |say: &str| Err(No::new(Refusal::Changed, say));
+    week("claude:a", 4_000).await;
+    week("codex:a", 4_000).await;
+    let again = "Opus has room again. Press Enter to start it.";
+    let astra = choice(Family::Astra, Effort::Max);
+    assert_eq!(ask('a', astra.clone()).await, (changed(again), None));
+
+    // Something else than what the person saw would start.
+    week("claude:a", 10_000).await;
+    let other = "What stands in for Opus has changed. Check it before you press Enter.";
+    for runs in [
+        choice(Family::Astra, Effort::High),
+        choice(Family::Neon, Effort::Xhigh),
+    ] {
+        assert_eq!(ask('b', runs).await, (changed(other), None));
+    }
+    assert!(rex.lock().unwrap().is_empty());
+
+    // It stays a session of Opus, and begins on the other client.
+    let (reply, task) = ask('c', astra.clone()).await;
+    assert_eq!(reply, Ok(()));
+    let mut task = task.unwrap();
+    let wish = Started::of(&task).unwrap();
+    assert_eq!(
+        (wish.family, wish.effort),
+        (Family::Opus, Some(Effort::Max))
+    );
+    assert_eq!(task.provider, ProviderKind::Claude);
+    assert_eq!(task.facets[FIRST_LOGIN], "codex:a");
+    assert_eq!(task.facets[ONE_CLIENT], false);
+    assert!(opened_here(&task));
+    let recent = &models::choices(&state).recent;
+    assert!(vapor_core::choice::same(&recent[0], &opus), "{recent:?}");
+    assert_eq!(recent.len(), 1);
+
+    // It never got a conversation. Then the prompt asks for the default again.
+    task.state = TaskState::Exited;
+    let id = task.id.clone();
+    state.hold_tasks().upsert(task);
+    let HomeReply::Draft { choice, .. } = open(&state, id, None).await.unwrap() else {
+        panic!("expected the prompt")
+    };
+    assert!(vapor_core::choice::same(&choice, &opus), "{choice:?}");
+
+    week("codex:a", 10_000).await;
+    assert_eq!(ask('d', astra).await, (changed(other), None));
 }
 
 #[tokio::test]
@@ -1618,17 +1719,31 @@ async fn second_look_a_request_that_never_started_comes_back_with_the_usual_help
         login: None,
     };
     let prompt = "Check the build".to_owned();
-    start(&state, first.into(), prompt, Family::Fable, choice, None)
-        .await
-        .unwrap_err();
+    start(
+        &state,
+        first.into(),
+        prompt,
+        (Family::Fable, choice),
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
     let reply = open(&state, first.into(), None).await.unwrap();
     let HomeReply::Draft { prompt, choice } = reply else {
         panic!("the request didn't come back: {reply:?}")
     };
     let from = Some(first.to_owned());
-    start(&state, second.into(), prompt, Family::Fable, choice, from)
-        .await
-        .unwrap();
+    start(
+        &state,
+        second.into(),
+        prompt,
+        (Family::Fable, choice),
+        from,
+        None,
+    )
+    .await
+    .unwrap();
     let task = state.get_task(second).unwrap();
     let options = task.facets.get(OPTIONS);
     assert!(
