@@ -9,11 +9,12 @@ use futures_util::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
+use std::future::Future;
 use std::sync::Arc;
-use std::{future::Future, sync::Mutex};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use vapor_proto::chapters::PendingTurn;
 use vapor_search::history::DigestSource;
+use vapor_store::locks::Mutex;
 use vapor_store::summaries::digest::Reserved;
 
 /// Preparing the reservation does not spend anything. The worker that owns

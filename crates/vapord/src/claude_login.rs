@@ -16,9 +16,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::json;
 use vapor_events::Trust;
@@ -29,6 +29,7 @@ use vapor_proto::{AccountId, AccountRecord, ProviderKind, RenewSignInResponse};
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
 use vapor_providers::claude_auth;
 use vapor_providers::claude_login::{self as login, CliLogin, Expiry, Progress, Renewal, Signer};
+use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{Step, Write, fresh_id};
 
 use crate::state::DaemonState;
@@ -76,7 +77,7 @@ pub(crate) struct LoginNotes {
     auto: AtomicBool,
 }
 
-fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &StdMutex<T>) -> vapor_store::locks::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 

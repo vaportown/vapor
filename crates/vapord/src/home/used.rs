@@ -16,7 +16,6 @@ use crate::state::DaemonState;
 use crate::tasks::EARLIER;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 use vapor_core::missions::{FUEL, Week, whole};
@@ -25,6 +24,7 @@ use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, 
 use vapor_providers::manager_turn::transcript;
 use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
 use vapor_store::VaporStore;
+use vapor_store::locks::Mutex;
 use vapor_store::used::{Counted, Tokens, UsedAnswer, UsedDay, UsedFile};
 
 const LOOK: Duration = Duration::from_secs(30);

@@ -8,13 +8,13 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Mutex, MutexGuard};
 
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use vapor_proto::{HostId, SessionId};
+use vapor_store::locks::{Mutex, MutexGuard};
 
 use crate::events_v2::{Guard, HostRule};
 use crate::http::Peer;

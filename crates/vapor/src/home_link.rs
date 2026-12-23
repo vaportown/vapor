@@ -93,7 +93,7 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let exit = vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())?;
     if let Some(marker) = exit.restart_marker() {
         drop(release);
-        return Err(start_again(&marker));
+        return Err(start_again(&marker).await);
     }
     Ok(())
 }
@@ -315,15 +315,26 @@ impl Daemon {
     }
 }
 
+/// Whether the installed release shows this screen from now on. After an update it is newer.
+/// After the way back it is older, and only the service of its own version can serve it. It
+/// takes over once, because after that it is the one that runs.
+fn takes_over(installed: &Version, running: &Version, service: Option<&Version>) -> bool {
+    installed > running || (installed < running && service == Some(installed))
+}
+
 /// Replaces this process with the installed release. Returns only when that fails.
-fn start_again(marker: &str) -> String {
-    let newer = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
+async fn start_again(marker: &str) -> String {
+    let service = async { Daemon::local().ok()?.version().await };
+    let service = tokio::time::timeout(ANSWERS_WITHIN, service).await;
+    let installed = vapor_update::Context::discover(env!("CARGO_PKG_VERSION"))
         .ok()
         .and_then(|ctx| {
             let release = ctx.layout.current()?;
-            (release.version > ctx.running).then(|| ctx.layout.release_dir(&release).join("vapor"))
+            let service = service.ok().flatten();
+            takes_over(&release.version, &ctx.running, service.as_ref())
+                .then(|| ctx.layout.release_dir(&release).join("vapor"))
         });
-    let error = match newer.map_or_else(vapor_os::update::running_program, Ok) {
+    let error = match installed.map_or_else(vapor_os::update::running_program, Ok) {
         Ok(program) => {
             let mut command = std::process::Command::new(program);
             command

@@ -17,7 +17,7 @@ use axum::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -25,6 +25,7 @@ use vapor_proto::{
     TaskRecord, TaskState,
     session_approval::{Change, Limits, Status, Subject, Synchronize, valid_instance},
 };
+use vapor_store::locks::Mutex;
 
 mod enrollment;
 pub(crate) mod input;

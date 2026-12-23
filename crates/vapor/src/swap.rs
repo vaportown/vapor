@@ -643,6 +643,15 @@ pub struct SessionOutcome {
     pub handoff_receipts: Vec<HandoffReceipt>,
 }
 
+/// What became of a key for a question at a client's start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchKey {
+    Sent,
+    /// The client had written something that nobody has read yet.
+    Deferred,
+    Withheld,
+}
+
 enum PtyEvent {
     Output(Vec<u8>),
     /// Wakes the session loop immediately when an off-thread approval verdict arrives.
@@ -746,9 +755,9 @@ struct LivePty {
     /// A full reset withdrew screen-based questions since the last supervision pass.
     screen_reset: bool,
     /// Set while nobody has asked this client for anything since it opened a conversation:
-    /// the number of the person's Enters when it came on the screen. Until then a refusal in
-    /// the conversation is an old one.
-    opening_history: Option<u64>,
+    /// the number of the person's Enters when it came on the screen, and of Vapor's. Until
+    /// then a refusal in the conversation is an old one.
+    opening_history: Option<(u64, u64)>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
     keeper: Option<Box<keeper::Keeper>>,
@@ -998,7 +1007,7 @@ impl LivePty {
             ProviderKind::Codex => codex::only_opens(&spec.argv),
             ProviderKind::Antigravity => false,
         };
-        pty.opening_history = opens.then_some(0);
+        pty.opening_history = opens.then_some((0, 0));
         pty.launch_notice = notice;
         Ok(pty)
     }
@@ -1034,7 +1043,7 @@ impl LivePty {
         pty.review_route = carry.review_route.into();
         pty.resumed = carry.resumed.clone();
         pty.forks = carry.forks;
-        pty.opening_history = carry.only_opened.then_some(0);
+        pty.opening_history = carry.only_opened.then_some((0, 0));
         Ok(pty)
     }
 
@@ -1062,7 +1071,8 @@ impl LivePty {
 
     /// Whether this client opened a conversation, and nobody has asked it for anything yet.
     fn only_opened(&self) -> bool {
-        self.opening_history.is_some() && self.enters_written.get() == 0
+        let since = self.opening_history.map(|(_, written)| written);
+        since == Some(self.enters_written.get())
     }
 
     fn assemble(
@@ -1347,12 +1357,13 @@ impl LivePty {
         }
     }
 
-    fn send_launch_key(
-        &mut self,
-        key: &[u8],
-        selection: Option<MenuSelection<'_>>,
-    ) -> io::Result<bool> {
-        let result = self.send_keys_if(key, || selection.is_none_or(MenuSelection::current));
+    fn send_launch_key(&mut self, key: &[u8], selection: Option<MenuSelection<'_>>) -> LaunchKey {
+        let mut unread = false;
+        let current = || selection.is_none_or(MenuSelection::current);
+        let result = self.send_keys_or_defer(key, current, || unread = true);
+        if unread {
+            return LaunchKey::Deferred;
+        }
         if key == b"\r" {
             if matches!(result, Ok(true)) {
                 self.pressed_enter();
@@ -1360,7 +1371,11 @@ impl LivePty {
             self.choice_audit
                 .entered(&result, selection.map_or(0, |seen| seen.generation));
         }
-        result
+        if matches!(result, Ok(true)) {
+            LaunchKey::Sent
+        } else {
+            LaunchKey::Withheld
+        }
     }
 
     /// Both the visible client and a hidden replacement can ask these questions.
@@ -1414,9 +1429,12 @@ impl LivePty {
             now.duration_since(self.last_output),
             selection.is_some_and(|seen| seen.generation != 0 || !seen.current()),
             &self.modes,
-        ) && !matches!(self.send_launch_key(key, selection), Ok(true))
-        {
-            answerer.key_withheld();
+        ) {
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => answerer.key_deferred_for_output(),
+                LaunchKey::Withheld => answerer.key_withheld(),
+            }
         }
     }
 
@@ -1456,9 +1474,12 @@ impl LivePty {
             person_typed,
             &self.modes,
         ) && let Some(question) = question
-            && !matches!(self.send_launch_key(key, selection), Ok(true))
         {
-            self.copier.key_withheld(question.stage);
+            match self.send_launch_key(key, selection) {
+                LaunchKey::Sent => {}
+                LaunchKey::Deferred => self.copier.key_deferred_for_output(question.stage),
+                LaunchKey::Withheld => self.copier.key_withheld(question.stage),
+            }
         }
     }
 
@@ -3876,7 +3897,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The person has asked for something, so a refusal counts from here on.
                     active
                         .opening_history
-                        .take_if(|enters| *enters != router.enters());
+                        .take_if(|(enters, _)| *enters != router.enters());
 
                     view = ScreenView::read(&active);
                     grace_reread_at = None;
@@ -4269,6 +4290,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 !view.person_question()
                     && !(codex_limit
                         && suppressed_limit_epoch == Some(active.screen.screen_epoch()))
+                    // Another conversation came on the screen. Its refusal can be an old one.
+                    && !(active.provider == ProviderKind::Claude
+                        && active.native_id.is_some()
+                        && failures.claude_session().is_some_and(|session| {
+                            active.native_id.as_ref() != Some(&session.id)
+                        }))
             });
             let now_for_limit = Instant::now();
             // The suggestion appears after completed turns too. Wait for the
@@ -4651,6 +4678,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if finished && active.paid.waits() {
                     active.paid.forget_stop();
                     view = ScreenView::read(&active);
+                    continue;
+                }
+                // Claude Code can draw a refusal before it saves the request. The file ends with an
+                // older answer then, and a move from there would have to start again.
+                if active.provider == ProviderKind::Claude
+                    && transcript_failure_id.is_none()
+                    && was_answered
+                    && misses < 4
+                {
+                    writer_recheck = look_again();
                     continue;
                 }
                 if codex_limit
@@ -5594,7 +5631,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         id: session.id.clone(),
                         account: active.account.id.clone(),
                     }));
-                    active.native_id = Some(session.id);
+                    // `/resume` can open one that stopped at a limit, a minute ago in another
+                    // pane. Nobody has asked this login for anything there.
+                    if active.native_id.replace(session.id).is_some() {
+                        failures.opened_at = Some(SystemTime::now());
+                        let written = active.enters_written.get();
+                        active.opening_history = Some((router.enters(), written));
+                        view = ScreenView::read(&active);
+                    }
                     copied = true;
                 }
             }
@@ -7444,7 +7488,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         retargeted_at.unwrap_or_else(Instant::now),
                         host_out,
                     )?;
-                    active.opening_history = active.opening_history.map(|_| router.enters());
+                    if let Some((enters, _)) = &mut active.opening_history {
+                        *enters = router.enters();
+                    }
                     turn = None;
 
                     // The previous client gets no more messages. What reached it after the copy
@@ -9642,6 +9688,8 @@ struct FailureReader {
     wake_tx: mpsc::Sender<PtyEvent>,
     cwd: String,
     started_at: SystemTime,
+    /// When this client opened the conversation that it has open now, if that isn't its first.
+    opened_at: Option<SystemTime>,
     probed_output: Option<Instant>,
     probe: Option<ConversationProbe>,
     probe_finished: Option<Instant>,
@@ -9676,6 +9724,7 @@ impl FailureReader {
             wake_tx: pty.wake_tx.clone(),
             cwd: cwd.to_string(),
             started_at: pty.started_at,
+            opened_at: None,
             probed_output: None,
             probe: None,
             probe_finished: None,
@@ -10086,7 +10135,8 @@ impl FailureReader {
         }
         // File modification time can change when a conversation is copied.
         // Require the failure itself to be stamped after this client started.
-        if len == 0 || failure.at_ms <= unix_ms(self.started_at) {
+        let since = self.opened_at.unwrap_or(self.started_at);
+        if len == 0 || failure.at_ms <= unix_ms(since) {
             return None;
         }
         match self.provider {
@@ -19648,7 +19698,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             (CLAUDE_LIMIT_WAIT, true, false),
         ] {
             let (mut client, tx, _, _) = idle_handoff_client();
-            client.opening_history = opened.then_some(0);
+            client.opening_history = opened.then_some((0, 0));
             tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
                 .unwrap();
             let result = wait_for_replacement_admission(

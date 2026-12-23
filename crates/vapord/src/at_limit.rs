@@ -10,13 +10,17 @@ use std::collections::BTreeMap;
 use vapor_core::lease::{LeaseSelection, PoolLedger};
 use vapor_core::order::{FreeReset, has_room};
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, TaskState,
+    AccountId, AccountRecord, AcquireLeaseRequest, Lease, PoolSnapshot, ProviderKind, SessionId,
+    TaskState,
 };
 use vapor_providers::at_limit::{Notes, describe};
 use vapor_providers::codex_rpc::automatic_claim_blocked;
 
 use crate::auto_claim::unattended_allowed;
 use crate::state::DaemonState;
+
+/// The sessions between two turns, each with its login.
+pub(crate) type Resting = BTreeMap<SessionId, Option<AccountId>>;
 
 /// Tells every session that a claim of this login is under way, for as long as it lives.
 pub(crate) struct Claiming {
@@ -48,7 +52,7 @@ impl DaemonState {
 
     pub(crate) fn note_for_limits(&self, snapshot: &mut PoolSnapshot) {
         let now = snapshot.generated_at_secs;
-        let at_work = self.at_work(&snapshot.leases);
+        let at_work = at_work(&snapshot.leases, &self.resting());
         let may_claim = self.claims_resets();
         for row in &mut snapshot.accounts {
             let notes = Notes {
@@ -62,16 +66,18 @@ impl DaemonState {
     /// Leases a login of the request's own client, else of another one, and of Antigravity last,
     /// because one login serves all of its sessions. Of those that can carry one more session
     /// for a while, the pool takes the one that resets first. After them, each session gets
-    /// about as much as the others. So many sessions don't crowd on one login.
+    /// about as much as the others. So many sessions don't crowd on one login. `resting` is
+    /// read before the ledger is locked, or a wait for the sessions would hold up every lease.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
         req: &AcquireLeaseRequest,
         now: u64,
         selection: LeaseSelection<'_>,
+        resting: &Resting,
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
-        let at_work = self.at_work(&leases.cloned().collect::<Vec<_>>());
+        let at_work = at_work(&leases.cloned().collect::<Vec<_>>(), resting);
         let mut places = BTreeMap::<_, Vec<AccountId>>::new();
         for row in ledger.accounts() {
             let mut login = describe(row, None, now);
@@ -92,25 +98,14 @@ impl DaemonState {
         })
     }
 
-    /// The sessions in a turn on each login. One that has just come hasn't said what it does
-    /// yet, and it came to work, also when it still waits at the limit of another login.
-    fn at_work(&self, leases: &[Lease]) -> BTreeMap<AccountId, u32> {
+    pub(crate) fn resting(&self) -> Resting {
         let resting = self.with_tasks(|tasks| {
             let rests = |state| matches!(state, TaskState::Waiting | TaskState::Idle);
             let tasks = tasks.records().filter(|task| rests(task.state));
             let on = tasks.filter_map(|t| Some((t.session_id.clone()?, t.account_id.clone())));
-            on.collect::<BTreeMap<_, _>>()
+            on.collect()
         });
-        let resting = resting.unwrap_or_default();
-        let rests = |lease: &Lease| {
-            let on = resting.get(&lease.session_id);
-            on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
-        };
-        let mut at_work = BTreeMap::new();
-        for lease in leases.iter().filter(|lease| !rests(lease)) {
-            *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
-        }
-        at_work
+        resting.unwrap_or_default()
     }
 
     fn free_reset(&self, row: &AccountRecord, may_claim: bool, now: u64) -> Option<FreeReset> {
@@ -135,11 +130,25 @@ impl DaemonState {
     }
 }
 
+/// The sessions in a turn on each login. One that has just come hasn't said what it does yet,
+/// and it came to work, also when it still waits at the limit of another login.
+fn at_work(leases: &[Lease], resting: &Resting) -> BTreeMap<AccountId, u32> {
+    let rests = |lease: &Lease| {
+        let on = resting.get(&lease.session_id);
+        on.is_some_and(|login| login.as_ref().is_none_or(|id| *id == lease.account_id))
+    };
+    let mut at_work = BTreeMap::new();
+    for lease in leases.iter().filter(|lease| !rests(lease)) {
+        *at_work.entry(lease.account_id.clone()).or_insert(0) += 1;
+    }
+    at_work
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::missions::bench::task;
-    use vapor_proto::{LeaseToken, ModelTier, SessionId};
+    use vapor_proto::{LeaseToken, ModelTier};
 
     // [limit.switch] [limit.other-client] [usage.order] Many sessions reach a limit at once.
     #[tokio::test]
@@ -257,5 +266,24 @@ mod tests {
         // Another machine doesn't hear of it.
         let row = state.snapshot().await.accounts.remove(0);
         assert_eq!(Notes::of(&row), Notes::default());
+
+        // Whoever has the ledger doesn't wait for a change of the sessions.
+        let resting = state.resting();
+        let mut ledger = state.ledger().try_write().unwrap();
+        let _change = state.hold_tasks();
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("next".into()),
+            host_id: state.host_id().clone(),
+            provider: login.provider,
+            tier: ModelTier::Standard,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let selection = LeaseSelection::default();
+        let lease = state.lease_in_order(&mut ledger, &request, now, selection, &resting);
+        assert_eq!(lease.unwrap().account_id, login.id);
     }
 }
