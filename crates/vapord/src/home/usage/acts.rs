@@ -306,21 +306,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_program_refuses_sign_in_before_asking_rex() {
+    async fn a_missing_program_refuses_sign_in_and_the_screen_before_asking_rex() {
         struct Missing;
         impl crate::rex_client::RexClient for Missing {
             fn try_vapor_command(&self, _: &[&str]) -> Result<Vec<String>, &'static str> {
                 Err("Run vapor update.")
             }
         }
-        let home = tempfile::tempdir().unwrap();
-        let state = DaemonState::new(Default::default(), None, None)
-            .with_home_dir(home.path().to_owned())
+        let fake = FakeRex::new();
+        let connected = fake.daemon();
+        let rex = fake.serve(groups(), willing);
+        until(&connected, Rex::Connected).await;
+        let state = connected
+            .clone()
             .with_rex_client(std::sync::Arc::new(Missing));
-        let no = sign_in(&state, "Sign in".into(), "claude".into())
-            .await
-            .unwrap_err();
-        assert_eq!(no, No::new(Refusal::Failed, "Run vapor update."));
+        let no = No::new(Refusal::Failed, "Run vapor update.");
+        assert_eq!(
+            sign_in(&state, "Sign in".into(), "claude".into()).await,
+            Err(no.clone())
+        );
+        assert_eq!(rex_link::show(&state, None).await, Err(no));
+        assert!(rex.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -625,20 +625,35 @@ async fn launch(
 pub(crate) fn finish_starts(state: &DaemonState) {
     let state = state.clone();
     crate::spawn_background(async move {
-        let ids = state.with_tasks(|tasks| {
+        let remaining = |task: &TaskRecord| {
+            let age = DaemonState::now_secs().saturating_sub(task.updated_at_secs);
+            STARTING.saturating_sub(Duration::from_secs(age))
+        };
+        let pending = state.with_tasks(|tasks| {
             let left = tasks.records().filter(|task| starting(task));
-            left.map(|task| task.id.clone()).collect::<Vec<_>>()
+            left.filter_map(|task| {
+                let rest = remaining(task);
+                if task.rex_block.is_some() || rest.is_zero() {
+                    settle_later(&state, task, rest);
+                    return None;
+                }
+                Some((task.id.clone(), task.facets.get(OPENING).cloned()))
+            })
+            .collect::<Vec<_>>()
         });
-        for id in ids.unwrap_or_default() {
+        for (id, opening) in pending.unwrap_or_default() {
+            let program = session_program(&state).await;
             let _turn = state.session_turn().lock().await;
             let Some(task) = state.get_task(&id).filter(starting) else {
                 continue;
             };
-            let age = DaemonState::now_secs().saturating_sub(task.updated_at_secs);
-            let rest = STARTING.saturating_sub(Duration::from_secs(age));
+            if task.facets.get(OPENING) != opening.as_ref() {
+                continue;
+            }
+            let rest = remaining(&task);
             if task.rex_block.is_none() && !rest.is_zero() {
                 // Rex knows the key if it opened a pane for it, and brings that one.
-                match session_program(&state).await {
+                match program {
                     Ok(program) => {
                         let _ = launch(&state, &task, None, program).await;
                     }
