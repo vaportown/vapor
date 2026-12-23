@@ -801,16 +801,18 @@ fn a_manager_raises_only_the_level_after_two_repairs() {
     );
 }
 
-// [missions.wait] The last readings of both logins of Claude Code still showed room.
+// [missions.wait] The last readings of all three logins of Claude Code still showed room. Three
+// failures would stop the manager for an hour.
 #[test]
 fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
     let bed = Bed::new();
-    bed.stand.world().logins.push(("codex:a", None));
+    let more = [("claude:c", None), ("codex:a", None)];
+    bed.stand.world().logins.extend(more);
     let id = bed.start("Uploads");
     let looked = says("Looked at it.", T0 + DAY, json!([]));
-    bed.clients([at_its_limit(), at_its_limit(), looked]);
+    bed.clients([at_its_limit(), at_its_limit(), at_its_limit(), looked]);
     bed.wait(120);
-    assert_eq!(bed.turns(), ["claude:a", "claude:b", "codex:a"]);
+    assert_eq!(bed.turns(), ["claude:a", "claude:b", "claude:c", "codex:a"]);
     let model = bed.stand.world().manager_args[1].clone();
     assert!(model.contains("astra"), "{model}");
     let (mission, manager) = bed.mission(&id);
