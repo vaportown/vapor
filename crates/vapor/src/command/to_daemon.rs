@@ -115,11 +115,12 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     /// Answers one request with `status`, and returns the pid that it registers.
     async fn answers(listener: &TcpListener, status: u16) -> u64 {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(stream);
+        let asked = timeout(Duration::from_secs(10), listener.accept()).await;
+        let mut stream = BufReader::new(asked.unwrap().unwrap().0);
         let (mut line, mut length) = (String::new(), 0);
         stream.read_line(&mut line).await.unwrap();
         assert!(line.starts_with("POST /v1/sessions/adopt "), "{line}");
