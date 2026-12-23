@@ -1590,9 +1590,8 @@ impl Part for Queue {
             return self.key(Key::plain(*code), home, cx);
         }
         if let Some(index) = self.sends_spoken(tap, home, cx) {
-            let cx = &under(cx);
-            if !self.is_at(self.items(home, cx)[index]) {
-                self.stand(index, home, cx);
+            if !self.is_at(self.items(home, &under(cx))[index]) {
+                self.stand(index, home, &under(cx));
             }
             return self.key(Key::plain(Code::Enter), home, cx);
         }
