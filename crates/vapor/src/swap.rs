@@ -3204,8 +3204,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let (initial_lease, active) = match &handover {
             Some(handed) => self.adopt_handed(handed)?,
             None => {
-                self.name_what_continues();
-                self.lease_and_spawn()?
+                let notice = self.name_what_continues()?;
+                let (lease, mut active) = self.lease_and_spawn()?;
+                active.launch_notice = active.launch_notice.or(notice);
+                (lease, active)
             }
         };
         self.run_active(host_out, host_in, handover, initial_lease, active)
