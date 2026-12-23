@@ -39,6 +39,20 @@ CREATE TABLE IF NOT EXISTS landing_sessions (
     wants_merge INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(landing_id, session)
 ) WITHOUT ROWID;
+-- The waiter gets first chance to acknowledge a line. A restart loses
+-- the lease, so the supervisor moves the line to the wrapper's inbox.
+CREATE TABLE IF NOT EXISTS landing_wait_messages (
+    host TEXT NOT NULL,
+    landing_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    wrapper_session TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    merge_only INTEGER NOT NULL,
+    created INTEGER NOT NULL,
+    PRIMARY KEY(landing_id, session, message_id)
+);
 -- One row per message. The id is the sender's key: a message stored twice under
 -- one key is sent once.
 CREATE TABLE IF NOT EXISTS session_inbox (
