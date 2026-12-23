@@ -71,7 +71,7 @@ def there_and_back(home):
     home.meter("claude", five=5, five_resets=4, week=7)
     home.act(do="login", id="claude:ana-example", act="read_again")
     me.sees("93%")
-    me.tap("Fix the upload")
+    home.front("Step 2 is done.")
     home.app.type("Go on")
     home.app.key("enter")
     last = moved(home, third, "claude")
