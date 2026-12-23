@@ -25,6 +25,9 @@ const MAX_RECENT_TURNS: usize = 20;
 /// Codex takes the later one, so these words go first, and the person's own win.
 pub const NO_UPDATE_QUESTION: [&str; 2] = ["-c", "check_for_update_on_startup=false"];
 
+/// Keep the current model when Codex approaches its usage limit.
+pub const NO_MODEL_NUDGE: [&str; 2] = ["-c", "notice.hide_rate_limit_model_nudge=true"];
+
 /// Provider adapter for OpenAI's Codex CLI.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CodexAdapter;
@@ -1002,6 +1005,36 @@ pub fn build_session_handoff(
         .map_err(|err| format!("failed to write Codex handoff JSON: {err}"))
 }
 
+// Accept dotted and quoted keys, [notice] and inline tables. A possible
+// override always takes precedence over Vapor's default.
+fn sets_model_nudge(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or_default();
+    let key = "hide_rate_limit_model_nudge";
+    line.match_indices(key).any(|(at, _)| {
+        let before = line[..at].trim_end_matches(['"', '\'']).trim_end();
+        (before.is_empty() || before.ends_with(['.', '{', ',']))
+            && line[at + key.len()..]
+                .trim_start_matches(['"', '\''])
+                .trim_start()
+                .starts_with('=')
+    })
+}
+
+fn chooses_model_nudge(login: Option<&str>, cwd: &str, options: &[String]) -> bool {
+    if crate::primer::codex_override(options, |arg| sets_model_nudge(arg.trim_start_matches('='))) {
+        return true;
+    }
+    let home = std::env::var_os("HOME");
+    crate::primer::codex_config_folders(login, home.as_deref().map(Path::new), cwd)
+        .into_iter()
+        .any(
+            |folder| match fs::read_to_string(folder.join("config.toml")) {
+                Ok(text) => text.lines().any(sets_model_nudge),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            },
+        )
+}
+
 /// Whether the person's own settings for this login say if Codex asks about updates.
 fn chooses_update_question(login_folder: &str) -> bool {
     let settings = fs::read_to_string(Path::new(login_folder).join("config.toml"));
@@ -1040,6 +1073,9 @@ impl ProviderAdapter for CodexAdapter {
         let mut argv = Vec::new();
         if !own.is_some_and(chooses_update_question) {
             argv.extend(NO_UPDATE_QUESTION.map(String::from));
+        }
+        if !chooses_model_nudge(own, cwd, extra_args) {
+            argv.extend(NO_MODEL_NUDGE.map(String::from));
         }
         if let Some(model_id) = model.map(str::trim).filter(|m| !m.is_empty()) {
             argv.push("--model".to_string());
@@ -1157,7 +1193,8 @@ mod tests {
 
         assert_eq!(spec.program, "codex");
         assert_eq!(spec.argv[..2], NO_UPDATE_QUESTION);
-        assert_eq!(spec.argv[2..], ["--model", "gpt-5.4", "--full-auto"]);
+        assert_eq!(spec.argv[2..4], NO_MODEL_NUDGE);
+        assert_eq!(spec.argv[4..], ["--model", "gpt-5.4", "--full-auto"]);
         assert_eq!(
             spec.env,
             vec![("CODEX_HOME".to_string(), "/tmp/codex-home-1".to_string())]
@@ -1187,15 +1224,68 @@ mod tests {
             spec.unwrap().argv
         };
         for other in ["", "model = \"m\"\n# check_for_update_on_startup = true\n"] {
-            assert_eq!(options(other), NO_UPDATE_QUESTION, "{other}");
+            assert_eq!(
+                options(other),
+                [NO_UPDATE_QUESTION, NO_MODEL_NUDGE].concat(),
+                "{other}"
+            );
         }
         for theirs in [
             "check_for_update_on_startup = true",
             "check_for_update_on_startup=false",
         ] {
             let settings = format!("model = \"m\"\n{theirs}\n");
-            assert!(options(&settings).is_empty(), "{theirs}");
+            assert_eq!(options(&settings), NO_MODEL_NUDGE, "{theirs}");
         }
+    }
+
+    #[test]
+    fn codex_keeps_the_model_unless_the_owner_configured_the_offer() {
+        let home = tempfile::tempdir().unwrap();
+        let login = account_for(ProviderKind::Codex, "codex:one", Some(home.path()));
+        let cwd = home.path().to_str().unwrap();
+        let launch = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let spec = CodexAdapter::new()
+                .build_spawn_spec(&login, cwd, None, &args)
+                .unwrap();
+            spec.argv[2..].to_vec()
+        };
+        for options in [
+            &["-c", "notice.hide_rate_limit_model_nudge=false"][..],
+            &["--config", "notice.'hide_rate_limit_model_nudge' = true"],
+            &["--config=notice.hide_rate_limit_model_nudge=false"],
+            &["-cnotice.hide_rate_limit_model_nudge=true"],
+            &["-c=notice.hide_rate_limit_model_nudge=false"],
+        ] {
+            assert_eq!(launch(options), options);
+        }
+        assert_eq!(
+            launch(&["--", "-c", "notice.hide_rate_limit_model_nudge=false"])[..2],
+            NO_MODEL_NUDGE
+        );
+        let config = home.path().join("config.toml");
+        for settings in [
+            "[notice]\nhide_rate_limit_model_nudge = false",
+            "notice.hide_rate_limit_model_nudge = true",
+            "notice = { hide_rate_limit_model_nudge = false }",
+        ] {
+            fs::write(&config, settings).unwrap();
+            assert!(launch(&[]).is_empty(), "{settings}");
+        }
+        fs::write(&config, "# notice.hide_rate_limit_model_nudge = false").unwrap();
+        assert_eq!(
+            launch(&[]),
+            ["-c", "notice.hide_rate_limit_model_nudge=true"]
+        );
+        let project = home.path().join(".codex");
+        fs::create_dir(&project).unwrap();
+        fs::write(
+            project.join("config.toml"),
+            "[notice]\nhide_rate_limit_model_nudge = false",
+        )
+        .unwrap();
+        assert!(launch(&[]).is_empty());
     }
 
     #[test]
