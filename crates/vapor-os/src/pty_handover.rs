@@ -87,7 +87,7 @@ pub type Adopted = (Box<dyn MasterPty + Send>, Box<dyn Child + Send + Sync>);
 
 /// Takes over the terminal `master_fd` and the child `child_pid` a previous program in
 /// this process started. Refuses a descriptor that is not a terminal and a process that
-/// is not this process's live child.
+/// is not this process's child. A child that ended meanwhile keeps its exit status.
 pub fn adopt(master_fd: i32, child_pid: u32) -> io::Result<Adopted> {
     #[cfg(unix)]
     {
@@ -192,15 +192,8 @@ mod imp {
         }
         let pid = libc::pid_t::try_from(child_pid)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "bad child process id"))?;
-        let mut status = 0;
-        // SAFETY: WNOHANG polls this process's own child without blocking.
-        let polled = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if polled != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the handed child is not a live child of this process",
-            ));
-        }
+        let mut child = AdoptedChild { pid, status: None };
+        child.try_wait()?;
         // SAFETY: the descriptor was inherited across exec and is owned from here on.
         let fd = unsafe { OwnedFd::from_raw_fd(master_fd) };
         set_cloexec(fd.as_raw_fd(), true)?;
@@ -208,7 +201,6 @@ mod imp {
             fd,
             took_writer: AtomicBool::new(false),
         };
-        let child = AdoptedChild { pid, status: None };
         Ok((Box::new(master), Box::new(child)))
     }
 
@@ -385,6 +377,28 @@ mod tests {
         let fd = payload_pipe(&[b'x'; 32]).unwrap();
         assert!(read_payload(fd, 16).is_err());
         assert!(payload_pipe(&[0; 8192]).is_err());
+    }
+
+    /// The client can end while the next program starts. Its session then ends as usual.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_ended_keeps_its_exit_status() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(Default::default())
+            .unwrap();
+        let mut command = portable_pty::CommandBuilder::new("sh");
+        command.args(["-c", "exit 5"]);
+        let ended = pair.slave.spawn_command(command).unwrap();
+        let ended = ended.process_id().unwrap();
+        let mut info = std::mem::MaybeUninit::zeroed();
+        let leave = libc::WEXITED | libc::WNOWAIT;
+        // SAFETY: waits for this test's own child, and leaves its status to be read below.
+        let waited = unsafe { libc::waitid(libc::P_PID, ended, info.as_mut_ptr(), leave) };
+        assert_eq!(waited, 0);
+        // SAFETY: the copy of the descriptor belongs to the adopted terminal.
+        let master = unsafe { libc::dup(pair.master.as_raw_fd().unwrap()) };
+        let (_terminal, mut child) = adopt(master, ended).unwrap();
+        assert_eq!(child.wait().unwrap().exit_code(), 5);
     }
 
     #[test]
