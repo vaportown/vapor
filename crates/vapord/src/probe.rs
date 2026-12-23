@@ -466,22 +466,24 @@ pub(crate) async fn probe_observations(
             };
             // A cached meter is never evidence for spending a reset credit.
             let native = observed.is_some();
+            // The file may not say when its numbers were read. Those stand in only for a
+            // harness that has no others and no limit in force.
+            let undated = (!local_claude
+                && account.usage.is_none()
+                && vapor_core::lease::account_quota_deadline(&account, now_secs).is_none())
+            .then_some(now_secs);
             let result = observed.or_else(|| {
-                let cached = extract_capacity_usage(
-                    fallback.as_ref().as_ref()?,
-                    &account,
-                    (!local_claude).then_some(now_secs),
-                )?;
-                if account.provider == ProviderKind::Claude && cached.observed_at_secs > now_secs {
+                let cached =
+                    extract_capacity_usage(fallback.as_ref().as_ref()?, &account, undated)?;
+                if cached.observed_at_secs > now_secs {
                     return None;
                 }
-                // A local cache has no payer proof. It cannot refill a cleared slot or
-                // replace a meter with one that predates the new login's first reading.
-                (!local_claude
-                    || account
-                        .usage
-                        .as_ref()
-                        .is_some_and(|last| cached.observed_at_secs > last.observed_at_secs))
+                // It names no payer either. It cannot refill a cleared slot or replace a
+                // newer reading.
+                match &account.usage {
+                    Some(last) => cached.observed_at_secs > last.observed_at_secs,
+                    None => !local_claude,
+                }
                 .then_some((cached, None))
             });
             let Some((mut usage, identity)) = result else {
@@ -1634,6 +1636,60 @@ mod tests {
             Some(1_700_010_000)
         );
 
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    // Regression: after one failed native read, a file without a date reopened a harness
+    // whose limit was in force until the next day.
+    #[tokio::test]
+    async fn a_cached_meter_cannot_replace_a_newer_reading_or_end_a_limit() {
+        const NOW: u64 = 1_700_000_000;
+        let home = unique_temp_dir("capacity-age");
+        let config = home.join(".config/vapor");
+        fs::create_dir_all(&config).unwrap();
+        let used = |used: u16| QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(NOW + 86_400),
+            window_secs: WEEKLY_WINDOW_SECS,
+        };
+        let full = AccountRecord {
+            usage: Some(UsageSnapshot {
+                observed_at_secs: NOW - 180,
+                five_hour: None,
+                weekly: Some(used(10_000)),
+                groups: vec![],
+                earned_reset_available: false,
+            }),
+            ..codex_account(&home, "work")
+        };
+        let mut ledger = vapor_core::PoolLedger::new();
+        let unread = codex_account(&home, "work");
+        ledger.upsert_account(unread.clone());
+        let limited = ledger
+            .note_account_limit(&unread.id, NOW + 86_400, NOW - 10)
+            .unwrap();
+        for (account, checked, replaces) in [
+            (&full, None, false),
+            (&full, Some(NOW - 181), false),
+            (&full, Some(NOW + 60), false),
+            (&full, Some(NOW - 60), true),
+            (&limited, None, false),
+            (&unread, None, true),
+        ] {
+            let cache = serde_json::json!({
+                "checkedAt": checked,
+                "providers": {"codex": {"accounts": [
+                    {"id": "work", "weekly": {"usedPercent": 20, "resetAt": NOW + 86_400}}
+                ]}},
+            });
+            fs::write(config.join("usage.json"), cache.to_string()).unwrap();
+            let accounts = [account.clone()];
+            let updated =
+                probe_local_usage_with_bins(&accounts, &home, NOW, "missing", "missing", "missing")
+                    .await;
+            let read = updated.first().map(|row| row.usage.clone().unwrap().weekly);
+            assert_eq!(read, replaces.then(|| Some(used(2_000))), "{checked:?}");
+        }
         let _ = fs::remove_dir_all(&home);
     }
 
