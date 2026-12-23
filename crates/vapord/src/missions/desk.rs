@@ -24,7 +24,7 @@ use vapor_core::missions::{
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Act, MissionRecord, Status};
-use vapor_proto::{LandingPhase, TaskRecord, TaskState};
+use vapor_proto::{AccountId, LandingPhase, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
 use vapor_store::VaporStore;
@@ -371,9 +371,11 @@ impl Desk {
         clock: Clock,
     ) -> BTreeMap<String, SeenSession> {
         let home = self.state.effective_home_dir();
-        let login = |task: &TaskRecord| {
-            let id = task.conversation_account()?;
-            self.hands.logins().into_iter().find(|login| login.id == id)
+        let login = |id: &AccountId| {
+            self.hands
+                .logins()
+                .into_iter()
+                .find(|login| &login.id == id)
         };
         let workers = manager.workers.iter().filter_map(|w| w.session.as_ref());
         let mut eyes = lock(&self.eyes);
