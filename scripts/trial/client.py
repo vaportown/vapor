@@ -661,8 +661,9 @@ class Client:
                 save(v, PROFILE)
                 self.come_up()
             what = "folder" if root == CWD else "repository"
-            return self.asks(lambda w: ["─" * w, *folded(w, " ", f"Trust this {what}?", "", root, *([f"Opened from {top}"] if top != root else []), "",
-                                                         "Files here can run code without asking.", "")],
+            beside = [f"Opened from {CWD}"] if top != root and not top.startswith(f"{root}/") else []
+            return self.asks(lambda w: ["", "─" * w, *folded(w, " ", f"Trust this {what}?", "", root, *beside, "", "Files here can run code without "
+                                                             "asking. Learn more: https://code.claude.com/docs/en/permissions", "")],
                              ["No, exit", f"Yes, I trust this {what}"], 0, " Enter to confirm · Esc to cancel", yes)
         if NAME == "claude" and self.old and self.whose not in (None, self.owner()["accountUuid"]):
             def other(chosen):
