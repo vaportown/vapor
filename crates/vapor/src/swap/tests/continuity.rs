@@ -898,6 +898,7 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     let now = Instant::now();
     let mut keep = keeper::Keeper::new(keeper::Kind::Own, CONTINUE_PROMPT, 0, now);
     keep.wrote(Some(pty.last_change), false, now);
+    keep.rest = [waiting_message()].into();
     pty.keeper = Some(Box::new(keep));
     let mut tick = |pty: &mut LivePty, seconds| {
         pty.keep_prompt(
@@ -939,8 +940,89 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     router.forward(b"x");
     assert!(tick(&mut pty, 225) == keeper::Update::Notice);
     assert!(pty.blocked_handoff.is_some());
-    assert!(pty.keeper.is_none());
     assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
+    // The message behind that text still waits.
+    assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
+}
+
+fn waiting_message() -> QueuedPrompt {
+    QueuedPrompt {
+        id: "waiting-0".into(),
+        text: "Also cover the timeout.".into(),
+        has_images: false,
+        queued_at_secs: 0,
+    }
+}
+
+/// The client takes Vapor's text with the Enter. A key after that belongs to the person's next
+/// message, and what waits behind Vapor's text waits for that message too.
+#[test]
+fn a_key_after_enter_ends_neither_the_delivery_nor_what_waits_behind_it() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, CONTINUE_PROMPT, 0, now);
+    keep.rest = [waiting_message()].into();
+    keep.wrote(Some(pty.last_change), true, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.typing(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    let draft = CLAUDE_IDLE.replace("❯ ", "❯ x");
+    router.forward(b"x");
+    pty.draw(draft.as_bytes());
+    for second in 0..5 {
+        assert!(tick(&mut pty, second) == keeper::Update::Waiting);
+    }
+    pty.draw(CLAUDE_WORKING.as_bytes());
+    let accepted = keeper::Update::Accepted(keeper::Kind::Handoff);
+    assert!(tick(&mut pty, 5) == accepted);
+    pty.draw(draft.as_bytes());
+    for minute in 1..=60 {
+        assert!(tick(&mut pty, minute * 60) == keeper::Update::Waiting);
+    }
+    assert!(pty.blocked_handoff.is_none());
+    assert_eq!(written.text(), "x");
+    router.forward(b"\x7f");
+    pty.draw(CLAUDE_IDLE.as_bytes());
+    for second in 1..=2 {
+        tick(&mut pty, 3600 + second);
+        assert_eq!(written.text(), "x\x7f", "a second after the last key");
+    }
+    tick(&mut pty, 3605);
+    let sent = written.text();
+    assert!(sent.starts_with("x\x7fAlso cover the timeout."), "{sent}");
+}
+
+/// The person can also type while Vapor waits for the new client's editor.
+#[test]
+fn a_person_who_types_first_loses_no_message_that_waits() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    let now = Instant::now();
+    let first = keeper::Keeper::message(waiting_message(), 0, now);
+    let took = PromptDelivery::PersonTook { typed: false };
+    assert!(first.stopped(took, &mut pty, now) == keeper::Update::Waiting);
+    assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
+    assert!(pty.blocked_handoff.is_none());
+
+    let mut handoff = keeper::Keeper::new(keeper::Kind::Handoff, CONTINUE_PROMPT, 0, now);
+    handoff.rest = [waiting_message()].into();
+    let took = PromptDelivery::PersonTook { typed: false };
+    assert!(handoff.stopped(took, &mut pty, now) == keeper::Update::Notice);
+    assert!(pty.keeper.take().is_some_and(|keep| keep.unsent()));
+    assert!(pty.blocked_handoff.is_some());
 }
 
 /// The ten minutes are for a client that doesn't take the message, not for a long turn.
@@ -953,13 +1035,8 @@ fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
     let mut config = RunnerConfig::new(pty.provider, "/work");
     config.pace = pace;
     let now = Instant::now();
-    let text = "Also cover the timeout.";
-    let message = QueuedPrompt {
-        id: "waiting-0".into(),
-        text: text.into(),
-        has_images: false,
-        queued_at_secs: 0,
-    };
+    let message = waiting_message();
+    let text = message.text.clone();
     pty.keeper = Some(Box::new(keeper::Keeper::message(message, 0, now)));
     let mut tick = |pty: &mut LivePty, seconds| {
         pty.keep_prompt(
@@ -979,7 +1056,7 @@ fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
     assert!(written.text().is_empty());
     pty.draw(CLAUDE_IDLE.as_bytes());
     tick(&mut pty, 180 * 60 + 1);
-    assert!(written.text().starts_with(text), "{}", written.text());
+    assert!(written.text().starts_with(&text), "{}", written.text());
 }
 
 #[test]
@@ -1220,6 +1297,55 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
             keeper::Update::Accepted(keeper::Kind::Handoff)
         ));
         assert!(pty.keeper.is_none());
+        assert!(written.text().is_empty());
+    }
+}
+
+/// Claude queues a message that comes while it is busy, and the editor is empty again. Vapor would
+/// type the message a second time.
+#[test]
+fn a_message_in_the_clients_own_queue_counts_as_delivered() {
+    let text = "Read the saved answer.";
+    for (queued_at, delivered) in [
+        ("2100-01-01T00:00:00.000Z", true),
+        // The same words from before the paste belong to an earlier message.
+        ("2026-01-01T00:00:00.000Z", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let id = "11111111-2222-4333-8444-000000000005";
+        let project = dir
+            .path()
+            .join("projects")
+            .join(claude::slug_for_cwd(&pty.cwd));
+        fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"type":"queue-operation","operation":"enqueue",
+            "timestamp":queued_at,"sessionId":id,"content":text});
+        fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+        let mut reader = FailureReader::new(&pty, &pty.cwd);
+        reader.child_pid = None;
+        reader.native_id = Some(id.into());
+        reader.config_dir = Some(dir.path().to_owned());
+        let now = Instant::now();
+        let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
+        keep.wrote(Some(pty.last_change), true, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let result = pty
+            .keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(5),
+            )
+            .unwrap();
+        let accepted = result == keeper::Update::Accepted(keeper::Kind::Handoff);
+        assert_eq!(accepted, delivered);
+        assert_eq!(pty.keeper.is_none(), delivered);
         assert!(written.text().is_empty());
     }
 }

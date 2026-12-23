@@ -6,6 +6,7 @@
 pub mod agy_login;
 pub mod antigravity;
 pub mod approval_hook;
+pub mod at_limit;
 pub mod browser;
 pub mod claude;
 pub mod claude_auth;
@@ -23,6 +24,7 @@ pub mod codex_running;
 pub mod completed_turn;
 pub mod conversation;
 pub mod digest;
+pub mod folder_trust;
 pub mod host_identity;
 pub mod import;
 pub mod interrupted;

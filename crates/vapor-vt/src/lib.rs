@@ -46,6 +46,7 @@ pub use codex_screen::{
 pub use dialog::{ClientDialog, client_dialog_lines};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
+    trust_can_be_declined,
 };
 pub use menu_end::menu_waits;
 pub use osc7501::{

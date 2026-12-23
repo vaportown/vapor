@@ -5,7 +5,9 @@
 //!
 //! Claude Code, Codex and Antigravity each draw it differently, and each layout has its own
 //! reader. What an answer needs is the same for all three: how many choices there are, the
-//! one that grants access, the one the pointer is on, and the folders the question names.
+//! one that grants access, the one the pointer is on, the folder the question names, and the
+//! repository that the answer covers with it. In a subfolder and in a worktree, Claude Code
+//! and Codex save the answer for the whole repository.
 //!
 //! A reading is structural. The question must be what the terminal is waiting on: the last
 //! block on the screen, drawn in full, with exactly one pointer and an accepting choice in
@@ -24,7 +26,9 @@
 //! act once per distinct reading and so never repeats a key the client has not drawn yet.
 //!
 //! Before answering, check [`FolderQuestion::names_only`] against the folder the session
-//! was started in.
+//! was started in and the repositories it may answer for.
+
+use std::path::Path;
 
 use crate::classify::ProviderKind;
 use crate::screen::VtScreen;
@@ -35,12 +39,14 @@ use crate::{antigravity_screen, claude_screen, codex_screen};
 pub struct FolderQuestion {
     /// The client whose layout was read.
     pub provider: ProviderKind,
-    /// Folder paths the dialog names, so the caller can verify it is the session's own cwd.
-    /// Claude Code and Antigravity name one. Codex names the session's folder and, below a
-    /// repository's root, the root its answer is saved for; a short terminal can leave it
-    /// with one name or none. Codex names are stored without whitespace and may be
-    /// shortened with an ellipsis: compare them with [`FolderQuestion::names_only`].
-    pub folders: Vec<String>,
+    /// The folder the client works in, as the question names it. Claude Code names only the
+    /// repository's root when the folder lies below that root, and a short terminal can make
+    /// Codex drop the folder. Codex names are stored without whitespace and may be shortened
+    /// with an ellipsis: compare them with [`FolderQuestion::names_only`].
+    pub folder: Option<String>,
+    /// The root of the repository that the answer covers, when it covers more than the
+    /// folder: below a repository's root, and in a worktree, whose root can lie anywhere.
+    pub repository: Option<String>,
     /// Index of the choice the pointer is on.
     pub selected: usize,
     /// Index of the choice that accepts.
@@ -84,27 +90,43 @@ impl FolderQuestion {
         }
     }
 
-    /// Whether every folder the question shows is one of `allowed`. `None` when it shows
-    /// none, which leaves the folder unverified.
+    /// Whether an answer covers nothing past `folders` and `repositories`. `None` when the
+    /// question names nothing, which leaves it unverified.
     ///
-    /// Pass the folder the session was started in, in each spelling the client may print
-    /// (as given and resolved, such as `/tmp/x` and `/private/tmp/x`), and for Codex the
-    /// root of the repository that folder belongs to. A trailing slash is ignored. Claude
-    /// Code and Antigravity names are compared exactly; Codex names are compared without
-    /// whitespace and may be shortened in the middle.
+    /// `folders` is the folder the session was started in, in each spelling the client may
+    /// print (as given and resolved, such as `/tmp/x` and `/private/tmp/x`), and
+    /// `repositories` the roots the session may answer for. A question that names a root and
+    /// no folder is about a folder below that root, so it has to be above the session's own.
+    /// A trailing slash is ignored. Claude Code and Antigravity names are compared exactly;
+    /// Codex names are compared without whitespace. A folder's may be shortened in the
+    /// middle, a root's not.
     #[must_use]
-    pub fn names_only<S: AsRef<str>>(&self, allowed: &[S]) -> Option<bool> {
-        if self.folders.is_empty() {
+    pub fn names_only<S: AsRef<str>>(&self, folders: &[S], repositories: &[S]) -> Option<bool> {
+        if self.folder.is_none() && self.repository.is_none() {
             return None;
         }
-        Some(self.folders.iter().all(|name| {
-            allowed.iter().any(|folder| match self.provider {
-                ProviderKind::Codex => codex_shows(name, folder.as_ref()),
-                ProviderKind::ClaudeCode | ProviderKind::Antigravity => {
-                    name.trim_end_matches('/') == folder.as_ref().trim_end_matches('/')
-                }
-            })
-        }))
+        let shows = |name: &str, folder: &S| match self.provider {
+            ProviderKind::Codex => codex_shows(name, folder.as_ref()),
+            ProviderKind::ClaudeCode | ProviderKind::Antigravity => {
+                name.trim_end_matches('/') == folder.as_ref().trim_end_matches('/')
+            }
+        };
+        let holds_the_session = |root: &S| {
+            folders
+                .iter()
+                .any(|folder| Path::new(folder.as_ref()).starts_with(root.as_ref()))
+        };
+        let own = self
+            .folder
+            .as_deref()
+            .is_none_or(|name| folders.iter().any(|folder| shows(name, folder)));
+        let covered = self.repository.as_deref().is_none_or(|name| {
+            repositories
+                .iter()
+                .any(|root| shows(name, root) && (self.folder.is_some() || holds_the_session(root)))
+                && !name.contains('…')
+        });
+        Some(own && covered)
     }
 }
 
@@ -153,6 +175,27 @@ pub fn read_folder_question_lines(
     read(provider, lines, Some(cols))
 }
 
+/// Whether a client asks about trust and offers to go on without it: Claude Code about a
+/// repository or its settings after an earlier yes, and Codex about a folder it was told not
+/// to trust. No reader above names these questions, and the screen after them doesn't show
+/// what the person said.
+#[must_use]
+pub fn trust_can_be_declined(provider: ProviderKind, lines: &[String]) -> bool {
+    let declining = match provider {
+        ProviderKind::ClaudeCode => "No, continue",
+        ProviderKind::Codex => "Open restricted",
+        ProviderKind::Antigravity => return false,
+    };
+    lines.iter().any(|row| {
+        let choice = row.trim_start().trim_start_matches(['❯', '›']).trim_start();
+        let label = choice
+            .split_once(". ")
+            .filter(|(number, _)| number.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(choice, |(_, label)| label);
+        label.starts_with(declining)
+    })
+}
+
 /// The folder question on a terminal `columns` wide, or of unknown width. A reading without
 /// the width cannot tell whether a row reaches the last column.
 pub(crate) fn read(
@@ -165,7 +208,8 @@ pub(crate) fn read(
             let question = claude_screen::folder_question(lines, columns)?;
             Some(FolderQuestion {
                 provider,
-                folders: vec![question.folder],
+                folder: question.folder,
+                repository: question.repository,
                 selected: question.selected,
                 accept: question.accept,
                 choice_count: 2,
@@ -175,7 +219,8 @@ pub(crate) fn read(
             let question = codex_screen::folder_question(lines)?;
             Some(FolderQuestion {
                 provider,
-                folders: question.own.into_iter().chain(question.root).collect(),
+                folder: question.own,
+                repository: question.root,
                 selected: question.selected,
                 accept: question.accept,
                 choice_count: question.choice_count,
@@ -185,7 +230,8 @@ pub(crate) fn read(
             let question = antigravity_screen::folder_question(lines, columns)?;
             Some(FolderQuestion {
                 provider,
-                folders: vec![question.folder.to_owned()],
+                folder: Some(question.folder.to_owned()),
+                repository: None,
                 selected: question.selected,
                 accept: antigravity_screen::FOLDER_ACCEPT,
                 choice_count: 2,
@@ -201,7 +247,8 @@ mod tests {
     fn asked(provider: ProviderKind, selected: usize, accept: usize) -> FolderQuestion {
         FolderQuestion {
             provider,
-            folders: Vec::new(),
+            folder: None,
+            repository: None,
             selected,
             accept,
             choice_count: 2,
@@ -230,42 +277,132 @@ mod tests {
     #[test]
     fn every_folder_a_question_shows_has_to_be_one_the_session_may_accept() {
         let mut question = asked(ProviderKind::ClaudeCode, 0, 1);
-        assert_eq!(question.names_only(&["/work/app"]), None);
-        question.folders = vec!["/work/app".into()];
-        assert_eq!(question.names_only(&["/work/app"]), Some(true));
-        assert_eq!(question.names_only(&["/work/app/"]), Some(true));
+        assert_eq!(question.names_only(&["/work/app"], &["/work"]), None);
+        question.folder = Some("/work/app".into());
+        assert_eq!(question.names_only(&["/work/app"], &[]), Some(true));
+        assert_eq!(question.names_only(&["/work/app/"], &[]), Some(true));
         assert_eq!(
-            question.names_only(&["/private/work/app", "/work/app"]),
+            question.names_only(&["/private/work/app", "/work/app"], &[]),
             Some(true)
         );
-        assert_eq!(question.names_only(&["/work/other"]), Some(false));
-        assert_eq!(question.names_only::<&str>(&[]), Some(false));
+        assert_eq!(question.names_only(&["/work/other"], &[]), Some(false));
+        assert_eq!(question.names_only::<&str>(&[], &[]), Some(false));
+        // A repository the session may answer for is not the folder it works in.
+        assert_eq!(
+            question.names_only(&["/work/other"], &["/work/app"]),
+            Some(false)
+        );
         // A space within Claude's reconstructed path distinguishes two folders.
-        question.folders = vec!["/work/alongname/app".into()];
-        assert_eq!(question.names_only(&["/work/a long name/app"]), Some(false));
+        question.folder = Some("/work/alongname/app".into());
+        assert_eq!(
+            question.names_only(&["/work/a long name/app"], &[]),
+            Some(false)
+        );
 
         // Codex names the repository its answer is saved for. Both names have to fit.
         question.provider = ProviderKind::Codex;
-        question.folders = vec!["/work/app/pkg".into(), "/work/app".into()];
+        question.folder = Some("/work/app/pkg".into());
+        question.repository = Some("/work/app".into());
         assert_eq!(
-            question.names_only(&["/work/app/pkg", "/work/app"]),
+            question.names_only(&["/work/app/pkg"], &["/work/app"]),
             Some(true)
         );
-        assert_eq!(question.names_only(&["/work/app/pkg"]), Some(false));
-        assert_eq!(question.names_only(&["/work/app"]), Some(false));
+        assert_eq!(question.names_only(&["/work/app/pkg"], &[]), Some(false));
+        assert_eq!(
+            question.names_only(&["/work/app"], &["/work/app"]),
+            Some(false)
+        );
         // A short terminal drops the session's own folder and keeps the repository.
-        question.folders = vec!["/work/app".into()];
+        question.folder = None;
         assert_eq!(
-            question.names_only(&["/work/app/pkg", "/work/app"]),
+            question.names_only(&["/work/app/pkg"], &["/work/app"]),
             Some(true)
         );
         assert_eq!(
-            question.names_only(&["/work/app/pkg", "/work/other"]),
+            question.names_only(&["/work/app/pkg"], &["/work/other"]),
+            Some(false)
+        );
+        // One that Codex shortened could be another repository's. Its own folder the session
+        // knows.
+        question.folder = Some("/work/…/app/pkg".into());
+        assert_eq!(
+            question.names_only(&["/work/code/app/pkg"], &["/work/code/app"]),
+            Some(false)
+        );
+        question.repository = Some("/work/code/app".into());
+        assert_eq!(
+            question.names_only(&["/work/code/app/pkg"], &["/work/code/app"]),
+            Some(true)
+        );
+        question.repository = Some("/work/…/app".into());
+        assert_eq!(
+            question.names_only(&["/work/code/app/pkg"], &["/work/code/app"]),
             Some(false)
         );
         // Codex shows a name without its whitespace.
-        question.folders = vec!["/work/alongname/app".into()];
-        assert_eq!(question.names_only(&["/work/a long name/app"]), Some(true));
+        question.folder = Some("/work/alongname/app".into());
+        question.repository = None;
+        assert_eq!(
+            question.names_only(&["/work/a long name/app"], &[]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_question_about_trust_that_can_be_declined_is_known_by_its_choice() {
+        let declinable = |provider, row: &str| trust_can_be_declined(provider, &[row.to_owned()]);
+        for row in [
+            " ❯ No, continue without trusting the repository",
+            "   No, continue without its permissions",
+            "   No, continue without this folder's plugins and agent hooks",
+        ] {
+            assert!(declinable(ProviderKind::ClaudeCode, row), "{row}");
+            assert!(!declinable(ProviderKind::Codex, row), "{row}");
+        }
+        for row in ["› 1. Open restricted", "  2. Open restricted"] {
+            assert!(declinable(ProviderKind::Codex, row), "{row}");
+            assert!(!declinable(ProviderKind::ClaudeCode, row), "{row}");
+        }
+        for provider in [
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            for row in ["", " ❯ No, exit", "› 1. Trust and continue", "  2. Quit"] {
+                assert!(!declinable(provider, row), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_root_that_is_not_above_the_session_needs_the_sessions_folder_beside_it() {
+        for provider in [ProviderKind::ClaudeCode, ProviderKind::Codex] {
+            let mut question = asked(provider, 0, 1);
+            question.repository = Some("/work/app".into());
+            // Below the root the client names the root alone.
+            assert_eq!(
+                question.names_only(&["/work/app/pkg"], &["/work/app"]),
+                Some(true)
+            );
+            // A worktree lies somewhere else. Then the question has to name it.
+            for elsewhere in ["/trees/one", "/work/app-two"] {
+                question.folder = None;
+                assert_eq!(
+                    question.names_only(&[elsewhere], &["/work/app"]),
+                    Some(false)
+                );
+                question.folder = Some(elsewhere.into());
+                assert_eq!(
+                    question.names_only(&[elsewhere], &["/work/app"]),
+                    Some(true)
+                );
+                question.folder = Some("/trees/another".into());
+                assert_eq!(
+                    question.names_only(&[elsewhere], &["/work/app"]),
+                    Some(false)
+                );
+            }
+        }
     }
 
     #[test]

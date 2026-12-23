@@ -35,7 +35,8 @@ const NEWEST: usize = 6;
 
 /// Cells of the bar, and in a narrow row.
 const BAR: [u16; 2] = [12, 6];
-/// Cells that a title leaves for what the mission does, in the first of two rows.
+/// Cells that a title leaves in the first of two rows: for the sign, two gaps, and the shortest
+/// words for what the mission does, such as `Thu 12:47a`.
 const DOES: usize = 14;
 /// Cells for what a mission does, enough for `needs you`. The column never gets narrower, so
 /// nothing beside it moves when a mission begins to wait.
@@ -301,7 +302,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         false => short(at, cx.now, cx.utc_offset),
     };
     let dim = |words: String| Token::new(Tone::Dim, words);
-    let token = match (mission.state, close(mission)) {
+    match (mission.state, close(mission)) {
         (MissionState::NeedsYou, _) => Token::new(Tone::NeedsYou, "needs you"),
         (MissionState::WaitingForUsage { until: Some(at) }, _) if at > cx.now => {
             let at = time(at);
@@ -320,8 +321,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         (MissionState::Resting, _) => mission
             .next_check
             .map_or_else(Token::none, |at| dim(time(at))),
-    };
-    token.cells(STATE).ends()
+    }
 }
 
 /// What the rows of a list have in common.
@@ -353,11 +353,8 @@ impl Scale {
 }
 
 const fn bar(left: u8, cells: u16) -> Piece {
-    Piece::Bar {
-        left,
-        cells,
-        pace: None,
-    }
+    let tone = Tone::Text;
+    Piece::Bar { left, cells, tone }
 }
 
 /// The tone of what a mission used. It warns before the limit.
@@ -397,23 +394,21 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
             fuel.unwrap_or_else(Token::none)
                 .gap(scale.most.map_or("  ", |_| " ")),
         ];
-        (left, vec![state(mission, cx)])
+        (left, vec![state(mission, cx).cells(STATE).ends()])
     };
     fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
 }
 
-/// The first of two rows for each of these: the title, and what the mission does. That has
-/// shorter words before a title is cut.
-fn titles(missions: &[&Mission], cx: &Cx) -> Vec<Line> {
-    let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
-    let least = usize::from(cx.width).saturating_sub(DOES);
-    let least = least.min(longest.unwrap_or(0));
-    let row = |mission: &&Mission| {
-        let title = Token::title(Tone::Title, one_line(&mission.title), least);
-        let left = vec![Token::of(sign(mission.state)), title];
-        (left, vec![state(mission, cx)])
-    };
-    fit::table(&missions.iter().map(row).collect::<Vec<_>>(), cx.width)
+/// The first of two rows: the title, and what the mission does. That has shorter words before
+/// the title is cut. Nothing stands in columns here, so the title gets all the other cells.
+fn titled(mission: &Mission, cx: &Cx) -> Line {
+    let title = one_line(&mission.title);
+    let least = title
+        .width()
+        .min(usize::from(cx.width).saturating_sub(DOES));
+    let title = Token::title(Tone::Title, title, least).gap(" ");
+    let left = vec![Token::of(sign(mission.state)), title];
+    fit::line(left, vec![state(mission, cx)], cx.width)
 }
 
 /// The second row: where it works, what it used, and these words, as many as fit.
@@ -703,11 +698,11 @@ impl Missions {
     }
 
     /// With two rows, a title has nearly the whole width, and nobody needs to read it twice.
-    fn is_whole(&self, title: &str, home: &Home, cx: &Cx) -> bool {
-        let missions = in_order(home, false);
-        let title = Piece::new(Tone::Title, title);
-        let has = |row: &Line| row.left.contains(&title);
-        self.shown(&missions, cx).0 == 2 && titles(&missions, cx).iter().any(has)
+    fn is_whole(&self, mission: &Mission, home: &Home, cx: &Cx) -> bool {
+        let title = Piece::new(Tone::Title, one_line(&mission.title));
+        mission.state != MissionState::Archived
+            && self.shown(&in_order(home, false), cx).0 == 2
+            && titled(mission, cx).left.contains(&title)
     }
 
     /// All rows of a mission. `scale` is there when each one takes two.
@@ -865,7 +860,10 @@ impl Part for Missions {
         // All of them make the columns, so nothing moves when the list opens.
         let scale = Scale::of(&missions);
         let (mut rows, two) = match each {
-            2 => (titles(&missions, cx), Some(scale)),
+            2 => (
+                missions.iter().map(|m| titled(m, cx)).collect(),
+                Some(scale),
+            ),
             _ => (table(&missions, scale, cx), None),
         };
         let mut lines = Vec::new();
@@ -922,7 +920,7 @@ impl Part for Missions {
         };
         let mut left = Vec::new();
         let title = one_line(&mission.title);
-        if !self.is_whole(&title, home, cx) {
+        if !self.is_whole(mission, home, cx) {
             // Everything else gives way before a cell of it does.
             let least = title.width().min(usize::from(cx.width).saturating_sub(3));
             left.push(Token::title(Tone::Text, title, least));
