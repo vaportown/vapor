@@ -3,7 +3,7 @@
 
 //! Starts sessions and brings their panes forward.
 
-use super::{No, Reply};
+use super::{No, Reply, models};
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
 use crate::state::DaemonState;
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
@@ -89,19 +89,22 @@ pub(crate) async fn start(
     key: String,
     prompt: String,
     family: Family,
-    choice: Choice,
+    mut choice: Choice,
 ) -> Reply {
-    let home = || state.effective_home_dir().to_string_lossy().into_owned();
+    let folder = choice.folder.take();
+    let folder = folder.unwrap_or_else(|| models::last_folder(state));
+    choice.folder = Some(folder.clone());
     let new = NewSession {
         key,
         prompt,
         title: None,
         family,
         effort: choice.effort,
-        folder: choice.folder.unwrap_or_else(home),
+        folder,
         mission: None,
     };
     let id = begin(state, new).await?;
+    models::started(state, &choice);
     Ok(HomeReply::Started { id })
 }
 
@@ -153,10 +156,13 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
         if known.as_ref().is_some_and(TaskRecord::has_launch_evidence) {
             return Ok(id);
         }
+        let family = new.family;
         let mut task = record(&state, id, new).await?;
         if let Some(key) = known.as_ref().and_then(|known| known.facets.get(OPENING)) {
             task.facets.insert(OPENING.into(), key.clone());
         }
+        // A model that is used up or signed out must not start as another one.
+        models::launch(&state, family)?;
         rex_link::ready(&state).await?;
         if known.is_some() {
             // Rex refused the first try. The person may have changed the prompt since.
