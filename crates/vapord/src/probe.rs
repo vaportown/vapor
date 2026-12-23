@@ -3429,7 +3429,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     }
 
     #[test]
-    fn stale_codex_session_limit_needs_a_drop_and_room_on_all_meters() {
+    fn stale_codex_session_limit_needs_a_drop_and_room_on_the_shared_meters() {
         let stale_codex_session_limit = |readiness: &AccountReadiness,
                                          previous: Option<&UsageSnapshot>,
                                          fresh: &UsageSnapshot,
@@ -3589,7 +3589,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             ));
         }
 
-        // Per-model group limits must never be cleared while any group window is full or matches.
         let full_group = UsageSnapshot {
             groups: vec![vapor_proto::QuotaGroup {
                 name: "Codex-Spark".into(),
@@ -3603,12 +3602,22 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             }],
             ..open_other.clone()
         };
-        assert!(!stale_codex_session_limit(
-            &limit_seen,
-            Some(&capped_week),
-            &full_group,
-            now
-        ));
+        // [limit.wait] One model's own limit closes the login only for that model. It can't
+        // keep the login shut, and its end opens nothing.
+        let mut both_capped = capped_week.clone();
+        both_capped.groups.clone_from(&full_group.groups);
+        for (prior, fresh, open) in [
+            (&capped_week, &full_group, true),
+            (&both_capped, &full_group, true),
+            (&both_capped, &open_other, true),
+            (&full_group, &open_other, false),
+        ] {
+            assert_eq!(
+                stale_codex_session_limit(&limit_seen, Some(prior), fresh, now),
+                open,
+                "from {prior:?} to {fresh:?}"
+            );
+        }
 
         // The weekly meter can renew while a different meter remains capped.
         let mut rolling = open_other.clone();
@@ -3628,32 +3637,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 now + 11
             ));
         }
-
-        // A model cap survives even if the ordinary meter also changed.
-        let mut both_capped = capped_week.clone();
-        both_capped.groups.clone_from(&full_group.groups);
-        assert!(!stale_codex_session_limit(
-            &limit_seen,
-            Some(&both_capped),
-            &open_other,
-            now
-        ));
-        let mut reopened = full_group.clone();
-        let primary = reopened.groups[0].five_hour.as_mut().unwrap();
-        primary.used = BasisPoints(9_900);
-        assert!(!stale_codex_session_limit(
-            &limit_seen,
-            Some(&both_capped),
-            &reopened,
-            now
-        ));
-        reopened.groups[0].five_hour.as_mut().unwrap().used = BasisPoints(800);
-        assert!(stale_codex_session_limit(
-            &limit_seen,
-            Some(&both_capped),
-            &reopened,
-            now
-        ));
 
         let full_other = UsageSnapshot {
             weekly: Some(QuotaWindow {

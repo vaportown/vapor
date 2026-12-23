@@ -47,6 +47,7 @@ use vapor_core::approval::{OversightLevel, oversight_for_model};
 use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
+use vapor_core::ranking;
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_os::process::{WriterScan, tree_writer_scan};
@@ -3266,10 +3267,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    /// Remembers that the client refused a turn. One model's own limit leaves the login open
+    /// for the others, and that model's meter keeps the session away from it.
+    fn note_refusal(&self, active: &LivePty, now: u64) {
+        let of_a_model = active.provider == ProviderKind::Claude
+            && matches!(
+                claude_limited_model(&active.screen),
+                Some(LimitedModel::Named(_))
+            );
+        if !of_a_model {
+            self.note_limited(&active.account, now);
+        }
+    }
+
     /// Remembers that `account` showed a usage limit, until the reset its meters name, or
     /// for [`Pace::rewalk_unknown`] when they name none.
     fn note_limited(&self, account: &AccountRecord, now: u64) {
-        let until = limit_lifts_at(account, now).unwrap_or_else(|| {
+        let until = ranking::limit_lifts_at(account, now).unwrap_or_else(|| {
             now.saturating_add(self.config.pace.rewalk_unknown.as_secs().max(1))
         });
         let mut limited = self.limited.borrow_mut();
@@ -5235,7 +5249,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     // The login refused the turn, whatever ended the question about the others.
-                    self.note_limited(&active.account, refused_at);
+                    self.note_refusal(&active, refused_at);
                     if !answered {
                         limit.read(
                             view.classification,
@@ -10394,26 +10408,6 @@ impl Park {
     }
 }
 
-/// When a harness's usage limit lifts, by its meters: the latest reset among its full
-/// windows, all-model or per model. `None` when no meter is full or none names a reset.
-fn limit_lifts_at(account: &AccountRecord, now: u64) -> Option<u64> {
-    let usage = account.usage.as_ref()?;
-    usage
-        .five_hour
-        .iter()
-        .chain(&usage.weekly)
-        .chain(
-            usage
-                .groups
-                .iter()
-                .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
-        )
-        .filter(|window| window.used >= vapor_proto::BasisPoints::FULL)
-        .filter_map(|window| window.resets_at_secs)
-        .filter(|at| *at > now)
-        .max()
-}
-
 /// How long to wait before walking the pool again, given the time until the earliest known
 /// reset, if any.
 fn rewalk_delay(until_reset: Option<Duration>, pace: Pace) -> Duration {
@@ -10943,8 +10937,6 @@ fn no_eligible_harness_error(
     now_secs: u64,
     utc_offset: i32,
 ) -> String {
-    use vapor_core::ranking;
-
     let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
     if matching.is_empty() {
         return format!(
@@ -19731,41 +19723,32 @@ esac
         account
     }
 
+    // [limit.wait] The other models can go on with a login whose client names the one that is
+    // used up.
     #[test]
-    fn a_limit_lifts_at_the_latest_reset_among_full_meters_model_meters_included() {
-        // Regression: a login whose all-model weekly meter had room but whose Fable meter
-        // was full read as having room, so sessions kept moving to it.
-        let dir = unique_temp_dir("limit-lifts");
-        let now = 1_000;
-        let usage = UsageSnapshot {
-            observed_at_secs: now,
-            five_hour: Some(window(10_000, Some(now + 600))),
-            weekly: Some(window(5_100, Some(now + 90_000))),
-            groups: vec![vapor_proto::QuotaGroup {
-                name: "fable".into(),
-                models: vec!["fable".into()],
-                five_hour: None,
-                weekly: Some(window(10_000, Some(now + 50_000))),
-            }],
-            earned_reset_available: false,
-        };
-        let account = metered("claude:a", &dir, usage.clone());
-        assert_eq!(limit_lifts_at(&account, now), Some(now + 50_000));
-        // A full meter whose reset has passed, or that names none, says nothing.
-        let mut passed = usage;
-        passed.five_hour = Some(window(10_000, Some(now - 1)));
-        passed.groups[0].weekly = Some(window(10_000, None));
-        assert_eq!(
-            limit_lifts_at(&metered("claude:a", &dir, passed), now),
-            None
-        );
-        assert_eq!(
-            limit_lifts_at(
-                &claude_account("claude:b", &dir, AccountReadiness::Ready),
-                now
-            ),
-            None
-        );
+    fn a_refusal_that_names_a_model_keeps_no_login_out() {
+        for (limit, listed) in [("Fable", false), ("weekly", true)] {
+            let (mut active, ..) = idle_handoff_client();
+            let rule = "─".repeat(56);
+            active.draw(
+                format!(
+                    "\x1b[2J\x1b[H  ⎿  You've hit your {limit} limit · resets Dec 21 at 11pm\r\n\
+                     {rule}\r\n What do you want to do?\r\n\r\n \
+                     ❯ 1. Stop and wait for limit to reset\r\n   \
+                     2. Wait here, then continue automatically at Dec 21 at 11pm\r\n   \
+                     3. Add funds to continue with usage credits\r\n\r\n \
+                     enter to confirm · esc to cancel"
+                )
+                .as_bytes(),
+            );
+            let runner = PtySessionRunner::new(
+                RunnerConfig::new(ProviderKind::Claude, "/work"),
+                LocalPoolStore::in_memory(),
+            );
+            runner.note_refusal(&active, now_secs());
+            let limited = runner.limited.borrow();
+            assert_eq!(limited.contains_key(&active.account.id), listed, "{limit}");
+        }
     }
 
     #[test]

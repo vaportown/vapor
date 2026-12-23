@@ -106,30 +106,24 @@ pub fn reset_evidence(
     }
 }
 
-fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow> {
-    usage.five_hour.iter().chain(&usage.weekly).chain(
-        usage
-            .groups
-            .iter()
-            .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
-    )
-}
-
 /// After a refusal, a newer reading for the same login can show a reset
 /// even if the service keeps the old end or omits it on an idle meter.
 /// The caller checks the reading time against the refusal.
+///
+/// The meter of one model closes a login only for that model, so it can neither
+/// keep the login shut nor open it.
 pub fn session_renewed(
     provider: ProviderKind,
     previous: &UsageSnapshot,
     fresh: &UsageSnapshot,
     now_secs: u64,
 ) -> bool {
-    // Reopening the shared five-hour allowance doesn't reopen a full Fable week.
-    let claude = provider == ProviderKind::Claude;
-    let room = if claude && !fresh.groups.is_empty() {
+    let room = if provider == ProviderKind::Claude && !fresh.groups.is_empty() {
+        // With every model's week full, the shared room is of no use.
         crate::claude_usage::has_model_room(fresh, now_secs)
     } else {
-        all_usage_windows(fresh)
+        let mut shared = fresh.five_hour.iter().chain(&fresh.weekly);
+        shared
             .all(|w| w.used < BasisPoints::FULL && w.resets_at_secs.is_none_or(|at| at > now_secs))
     };
     if !room {
@@ -137,27 +131,15 @@ pub fn session_renewed(
     }
     let mut changed =
         reset_evidence(previous, fresh, now_secs, ResetScope::Unknown) == Some(MeterChange::Reset);
-    let shared = [
-        (previous.five_hour.as_ref(), fresh.five_hour.as_ref()),
-        (previous.weekly.as_ref(), fresh.weekly.as_ref()),
-    ];
-    // Only a reading for the same model can replace its full window.
-    let models = previous.groups.iter().filter(|_| !claude).flat_map(|old| {
-        let new = fresh.groups.iter().find(|g| g.name == old.name);
-        [
-            (
-                old.five_hour.as_ref(),
-                new.and_then(|g| g.five_hour.as_ref()),
-            ),
-            (old.weekly.as_ref(), new.and_then(|g| g.weekly.as_ref())),
-        ]
-    });
-    for (old, new) in shared.into_iter().chain(models) {
+    for (old, new) in [
+        (&previous.five_hour, &fresh.five_hour),
+        (&previous.weekly, &fresh.weekly),
+    ] {
         let Some(old) = old else { continue };
         if old.used < BasisPoints::FULL || old.resets_at_secs.is_some_and(|at| at <= now_secs) {
             continue;
         }
-        if !new.is_some_and(|new| {
+        if !new.as_ref().is_some_and(|new| {
             new.window_secs == old.window_secs && meter_change(old, new) == MeterChange::Reset
         }) {
             return false;

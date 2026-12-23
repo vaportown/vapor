@@ -95,7 +95,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || availability::reserved(login);
         let provider = login.provider;
         let full = self.model_in(provider).map_or_else(
-            || limit_lifts_at(login, now).is_some(),
+            || {
+                // Any full meter can be the one of a model that Vapor doesn't know.
+                login.usage.as_ref().is_some_and(|usage| {
+                    availability::windows(usage)
+                        .any(|w| ranking::window_limited(w, usage.observed_at_secs, now))
+                })
+            },
             |model| model_cache::room(login, model.family, now) != Room::Ready,
         );
         let reading = login

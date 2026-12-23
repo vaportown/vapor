@@ -276,7 +276,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     ..
                 } => consider(*at),
                 AccountReadiness::Ready => {
-                    if let Some(at) = limit_lifts_at(account, now) {
+                    // The week of the session's own model can end later than the login's.
+                    let ends = match self.model_in(account.provider) {
+                        Some(model) => match model_cache::room(account, model.family, now) {
+                            Room::UsedUp { until } => until,
+                            Room::Ready | Room::NoLogin => None,
+                        },
+                        None => ranking::limit_lifts_at(account, now),
+                    };
+                    if let Some(at) = ends {
                         consider(at);
                     }
                 }
@@ -789,6 +797,90 @@ mod tests {
         tx.send(pool(0, now + 604_800)).unwrap();
         watch.pending = Some(rx);
         assert!(watch.changed(Instant::now(), &runner, &current));
+    }
+
+    // [limit.wait] The shared limit ends long before the full week of one Claude model. The other
+    // models have room again, and a session on the full one is kept away by that model's meter.
+    #[test]
+    fn a_full_week_of_one_model_keeps_no_login_out() {
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let now = 1_800_000_000;
+        let refused = now - 4 * 3_600;
+        let monday = now + 3 * 86_400;
+        let window = |used, end, span| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(end),
+                window_secs: span,
+            })
+        };
+        let reading = |at, five_hours, end| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(five_hours, end, 18_000),
+            weekly: window(4_000, monday, 604_800),
+            groups: vec![vapor_proto::QuotaGroup {
+                name: "fable".into(),
+                models: vec!["fable".into()],
+                five_hour: None,
+                weekly: window(10_000, monday, 604_800),
+            }],
+            ..Default::default()
+        };
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(refused - 60, 10_000, now - 3_600));
+        runner.note_limited(&login, refused);
+        // The daemon's last reading is from before the refusal. The end alone opens the login.
+        let pool = |at| Snapshot {
+            accounts: vec![login.clone()],
+            at,
+            ..Default::default()
+        };
+        assert_eq!(pool(now - 3_601).still_limited(&runner), [login.id.clone()]);
+        assert!(pool(now).still_limited(&runner).is_empty());
+    }
+
+    // [limit.wait] A login with room can have used up the week of the session's own model. The
+    // week of another model says nothing about it.
+    #[test]
+    fn a_parked_session_waits_for_its_own_model_only() {
+        let mut runner = runner();
+        runner.config.provider = ProviderKind::Claude;
+        let opus = vapor_proto::dispatch::Started {
+            family: vapor_proto::home::Family::Opus,
+            effort: None,
+        };
+        runner.config.started = Some(("/home".into(), opus));
+        let mut current = account("claude:a");
+        current.provider = ProviderKind::Claude;
+        for (model, known) in [("opus", true), ("fable", false)] {
+            let now = now_secs();
+            let mut other = account("claude:b");
+            other.provider = ProviderKind::Claude;
+            other.usage = Some(UsageSnapshot {
+                observed_at_secs: now,
+                groups: vec![vapor_proto::QuotaGroup {
+                    name: model.into(),
+                    models: vec![model.into()],
+                    five_hour: None,
+                    weekly: Some(QuotaWindow {
+                        used: BasisPoints::FULL,
+                        resets_at_secs: Some(now + 7_200),
+                        window_secs: 604_800,
+                    }),
+                }],
+                ..Default::default()
+            });
+            let before = Snapshot {
+                accounts: vec![other],
+                at: now,
+                ..Default::default()
+            };
+            let (_, wait) = runner.park_at_limit(&current, false, 1, &before);
+            let unknown = runner.config.pace.rewalk_unknown;
+            assert_eq!(wait > unknown, known, "{model}: {wait:?}");
+        }
     }
 
     // [limit.wait] Claude confirmed a free reset before it showed the new numbers.
