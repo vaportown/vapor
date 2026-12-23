@@ -136,6 +136,14 @@ fn a_word_that_nobody_said_starts_nothing() {
     t.words(&voice, "");
     t.hear(&voice, OVER);
     assert_eq!(t.prompts(), ["Fix it."]);
+
+    // Nobody confirms it either way, so the person looks at the prompt first.
+    let (mut t, voice) = listening("Fix it.");
+    t.draft(&voice, "no");
+    t.press("enter");
+    t.hear(&voice, OVER);
+    assert_eq!((t.text(), t.sent.len()), ("Fix it.", 0));
+    assert!(!t.head().starts_with("● Voice"), "{}", t.head());
 }
 
 #[test]
