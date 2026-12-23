@@ -1432,13 +1432,18 @@ mod tests {
         ));
     }
 
-    /// What went out to the daemon after these reads of the terminal.
+    /// What went out after these reads of the terminal, to a daemon that says yes to everything.
     fn sent(home: Home, reads: &[(u64, &str)]) -> Vec<HomeRequest> {
         let home = HomeEvent::All(Box::new(home));
         let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
         events.extend(reads.iter().map(|&(ms, read)| (ms, Event::bytes(read))));
-        let played = play(events, reads.last().unwrap().0 + 500);
-        let mut requests = played.requests;
+        let last = reads.last().unwrap().0;
+        for number in 1..=9 {
+            let id = format!("s{number}");
+            let reply = FromDaemon::Reply(number, HomeReply::Started { id });
+            events.push((last + number * 100, Event::Daemon(0, reply)));
+        }
+        let mut requests = play(events, last + 1_000).requests;
         requests.retain(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }));
         requests
     }
