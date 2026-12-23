@@ -69,7 +69,7 @@ fn footer_model(row: &str) -> Option<(&str, &str)> {
         .map(str::trim)
         .find_map(|part| {
             let named = ends_in_mode(before)
-                || ["Gemini ", "Claude ", "GPT ", "GPT-"]
+                || ["Gemini ", "Claude ", "GPT ", "GPT-OSS "]
                     .iter()
                     .any(|name| starts_with_ci(part, name));
             let found = (named && !part.is_empty()).then_some((before, part));
@@ -1404,6 +1404,8 @@ mod tests {
             "medium",
             "auto ·  · medium",
             "The Gemini models",
+            // Codex's last row.
+            "GPT-6.2-Astra high · ~/work",
             "",
         ] {
             assert!(!model_footer(row), "{row}");
