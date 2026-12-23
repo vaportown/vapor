@@ -1,6 +1,6 @@
 # Trace a session or a decision in the event log
 
-Did someone see a question, or did they answer it? Look for two event types on the host where the question came from.
+To tell whether someone saw a question or answered it, check the notification events on the machine where it came from.
 
 ```sh
 vapor event ls --type notification.
@@ -28,7 +28,7 @@ vapor event ls --after 9 --limit 2
 
 The second command starts after position 9, so the first event in this example is the resolution at 10. Save the last position you processed together with the log’s identity. Another machine can have an unrelated event at the same position.
 
-Use `vapor event types` to see the event names this host understands. For an exact match use `--type session.ended`. A trailing dot selects a family. For example, `vapor event tail --type harness.` follows changes to subscriptions.
+For an exact match use `--type session.ended`. A trailing dot selects a family. For example, `vapor event tail --type harness.` follows changes to subscriptions.
 
 ## What an event holds
 
@@ -166,7 +166,7 @@ A 503 can happen at two points. If the store can't tell whether it already holds
 
 ## Report ownership
 
-A wrapper may report only for its own session. A session cannot submit lifecycle events. Use [the notification commands](notifications.md) to ask or answer a question. Never include credentials in an event, test fixture, or report.
+A wrapper may report only for its own session. A session cannot submit lifecycle events. A session can [ask a question](notifications.md) with `vapor ask`. Only the person can answer it. Never include credentials in an event, test fixture, or report.
 
 ## What the tokens protect
 

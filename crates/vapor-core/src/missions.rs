@@ -89,9 +89,11 @@ pub struct Manager {
     /// How many workers there were, so that a name is never used twice.
     pub hired: u32,
     pub chat: Chat,
-    /// The turn that runs.
+    /// The turn that waits for a place or runs.
     pub turn: Option<Turn>,
-    /// How many turns there were.
+    /// The daemon has yet to confirm this turn's login and charge it.
+    pub queued: bool,
+    /// Last turn ID. Even a cancelled turn keeps its ID.
     pub turns: u64,
     /// When the last six turns counted against the limit, oldest first.
     pub began: Vec<Secs>,
@@ -618,6 +620,24 @@ impl Manager {
         serde_json::to_string(self).expect("a manager is plain data")
     }
 
+    fn charge(&mut self, now: Secs) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        self.queued = false;
+        turn.since = now;
+        // A clock correction must neither erase a turn nor backdate a new one.
+        let charged = now.max(self.began.last().copied().unwrap_or_default());
+        self.began.retain(|at| now.saturating_sub(*at) < HOUR);
+        self.began.push(charged);
+        let older = self.began.len().saturating_sub(TURNS_AN_HOUR);
+        self.began.drain(..older);
+        self.started_through = turn.read;
+        if turn.reserve {
+            self.reserve_at = Some(charged);
+        }
+    }
+
     /// Whether a turn of this mission may use the usage that is held back for managers.
     pub fn may_use_reserve(&self, now: Secs) -> bool {
         self.reserve_free(now).is_none()
@@ -713,8 +733,17 @@ impl<'a> View<'a> {
         })
     }
 
-    /// Time passed, or something happened. Nothing means that nothing changes.
+    /// A look when a new turn can start immediately, as in the simulation.
     pub fn look(self) -> Option<Step> {
+        let mut step = self.plan()?;
+        if step.manager.turns != self.manager.turns {
+            step.manager.charge(self.now);
+        }
+        Some(step)
+    }
+
+    /// Time passed, or something happened. A new turn waits for a place.
+    pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
         work.tidy();
         work.chat();
@@ -727,6 +756,33 @@ impl<'a> View<'a> {
             work.start_workers();
             work.ask();
         }
+        work.finish()
+    }
+
+    /// Charge a queued turn just before its client starts. If the choice
+    /// changed, the next look can choose again with the full budget.
+    pub fn begin(self, id: u64) -> Option<Step> {
+        let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
+        if !self.manager.queued
+            || self.seen.turn != Some(id)
+            || self.mission.status != Status::Active
+        {
+            return None;
+        }
+        let login = match &self.seen.room {
+            Room::Free(login) if !turn.reserve => login,
+            Room::Reserve(login) if turn.reserve && self.manager.may_use_reserve(self.now) => login,
+            _ => return None,
+        };
+        let mut work = Work::new(self);
+        if login.id != turn.login
+            || login.client != turn.model.client()
+            || work.void(turn)
+            || work.held_back().is_some()
+        {
+            return None;
+        }
+        work.step.manager.charge(self.now);
         work.finish()
     }
 
@@ -1700,16 +1756,7 @@ impl<'a> Work<'a> {
             self.wait = Some(now + HOUR / 2);
             return;
         };
-        // A clock correction must neither erase a turn nor backdate a new one.
-        let charged = now.max(manager.began.last().copied().unwrap_or_default());
-        manager.began.retain(|at| now.saturating_sub(*at) < HOUR);
-        manager.began.push(charged);
-        let older = manager.began.len().saturating_sub(TURNS_AN_HOUR);
-        manager.began.drain(..older);
-        manager.started_through = mission.last_line;
-        if reserve {
-            manager.reserve_at = Some(charged);
-        }
+        manager.queued = true;
         manager.turns += 1;
         let mut why = reasons(due, &waking);
         let omitted = mission
@@ -1779,6 +1826,8 @@ impl<'a> Work<'a> {
     /// A turn failed. It runs again on another login. After three failures, the person gets
     /// an item, the program carries on without a model, and the next try waits.
     fn trouble(&mut self, turn: &Turn, why: String) {
+        // Even a failure writing the prompt uses the request's first try.
+        self.step.manager.started_through = turn.read;
         let trouble = &mut self.step.manager.trouble;
         trouble.failed += 1;
         // An edit that arrived during this attempt still needs its first try.
@@ -2030,6 +2079,9 @@ impl<'a> Work<'a> {
             !drop
         });
         let manager = &mut self.step.manager;
+        if manager.turn.is_none() {
+            manager.queued = false;
+        }
         let next = match &manager.turn {
             Some(turn) => turn.since + TURN,
             None => self.wait.or(manager.look_at).unwrap_or(self.view.now),

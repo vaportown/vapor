@@ -1,0 +1,653 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The free resets of Claude logins: when Vapor looks for them, claims one, and asks the person.
+//!
+//! Claude shows them only on claude.ai, so this needs Vapor Browser. After each pass over the
+//! logins, Vapor looks after one login at a time. It claims a reset just before the login
+//! reaches its limit, or before the offer ends, and reads the login again to see what came of
+//! it. What Vapor can't or may not claim becomes one item in the person's queue, with the
+//! address. So does a page that has changed, when a login is about to run out. Vapor doesn't
+//! come back to an offer that it couldn't find there.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::Duration;
+
+use serde_json::Value;
+use vapor_core::usage_outlook::{day, day_and_time};
+use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
+    PoolEvent, ProviderKind, UsageSnapshot,
+};
+use vapor_providers::claude_auth;
+use vapor_providers::claude_reset::{Offer, Problem, Seats, USAGE_PAGE, Visit, tried};
+use vapor_providers::claude_usage::ClaudeUsageReport;
+use vapor_providers::codex_rpc::ClaimRequester;
+use vapor_providers::onboarding::duplicate_readiness;
+
+use crate::auto_claim::unattended_allowed;
+use crate::claude_login::{BrowserFactory, default_browser, local_profile, settle, tell};
+use crate::home::usage::Banked;
+use crate::state::DaemonState;
+
+const HOUR: u64 = 3_600;
+const DAY: u64 = 24 * HOUR;
+/// An offer usually stays for days, and each look opens tabs.
+const LOOK_EVERY: u64 = 6 * HOUR;
+/// After a look or a claim that something stopped.
+const TRY_AGAIN: u64 = HOUR / 4;
+/// A person's command waits a minute for the answer, of which Claude Code can take a quarter.
+pub(crate) const TURN_WITHIN: Duration = Duration::from_secs(10);
+const PERSON_WITHIN: Duration = Duration::from_secs(30);
+const VISIT_WITHIN: Duration = Duration::from_secs(180);
+/// The pauses before each reading after a claim. Claude may take a while to count it.
+const READ_AFTER: [u64; 4] = [0, 20, 40, 120];
+
+/// What the keys of a login's two items in the queue begin with. Its ID follows.
+const ASK: &str = "claude-reset:";
+const RESULT: &str = "claude-reset-result:";
+/// Vapor's action IDs are fixed, and this one fits "Claim it".
+const CLAIM: &str = "approve";
+
+/// What the daemon remembers about the resets, apart from the offers in
+/// [`crate::home::usage::Notes`].
+#[derive(Default)]
+pub(crate) struct Notes {
+    /// One login at a time, because two claims at once could use two resets.
+    turn: tokio::sync::Mutex<()>,
+    /// One pass over the logins at a time.
+    round: tokio::sync::Mutex<()>,
+    seats: Arc<StdMutex<Seats>>,
+    logins: StdMutex<BTreeMap<AccountId, Seen>>,
+    #[cfg(test)]
+    stand_in: StdMutex<Option<tests::StandIn>>,
+}
+
+/// What Vapor remembers about one login.
+#[derive(Debug, Clone, Copy, Default)]
+struct Seen {
+    /// When to look for offers again.
+    look: u64,
+    /// When a claim that something stopped may be tried again.
+    claim: u64,
+    /// The login was nearly empty at the last look.
+    nearly_empty: bool,
+    /// The end of the offer that the person has answered about, if it has one.
+    answered: Option<Option<u64>>,
+    /// The end of the offer that Vapor couldn't claim, because the page has changed.
+    left: Option<Option<u64>>,
+    /// Why the last look can't tell whether there is an offer.
+    unread: Option<Problem>,
+}
+
+fn lock<T>(notes: &StdMutex<T>) -> MutexGuard<'_, T> {
+    notes.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Notes {
+    fn seen(&self, id: &AccountId) -> Seen {
+        lock(&self.logins).get(id).copied().unwrap_or_default()
+    }
+
+    fn note(&self, id: &AccountId, change: impl FnOnce(&mut Seen)) {
+        change(lock(&self.logins).entry(id.clone()).or_default());
+    }
+
+    /// Vapor looks at every login and every profile again after the next pass, because the
+    /// person may have signed in somewhere.
+    pub(crate) fn look_again(&self) {
+        lock(&self.seats).clear();
+        for seen in lock(&self.logins).values_mut() {
+            (seen.look, seen.claim) = (0, 0);
+        }
+    }
+}
+
+/// Why Vapor didn't press the button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Busy,
+    OnHold,
+    Off,
+    NotDue,
+    NoAnswer,
+    Page(Problem),
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let says = match self {
+            Self::Busy => "Vapor is busy with the reset of another login",
+            Self::OnHold => "Vapor isn't using this login, so it leaves this to you",
+            Self::Off => "Automatic claims are off, so Vapor leaves this to you",
+            Self::NotDue => "This login has enough left, so Vapor keeps the reset",
+            Self::NoAnswer => "Vapor couldn't read what is left on this login",
+            Self::Page(problem) => return write!(f, "{problem}"),
+        };
+        f.write_str(says)
+    }
+}
+
+fn utc_offset(at: u64) -> i32 {
+    vapor_os::terminal::utc_offset(at).unwrap_or(0)
+}
+
+/// The share of the week that is used, and when the week resets by itself.
+fn week(usage: Option<&UsageSnapshot>, now: u64) -> (BasisPoints, Option<u64>) {
+    let week = usage.and_then(|usage| usage.weekly.as_ref());
+    let week = week.filter(|week| week.resets_at_secs.is_none_or(|at| at > now));
+    week.map_or((BasisPoints::ZERO, None), |week| {
+        (week.used, week.resets_at_secs)
+    })
+}
+
+/// Several sessions use a few percent between two readings.
+fn nearly_empty(used: BasisPoints, sessions: u32) -> bool {
+    used.0 >= if sessions > 1 { 9_700 } else { 9_900 }
+}
+
+/// Whether to use a reset now: just before the limit, or else before the offer ends if at least
+/// a third of the week comes back. Near the week's own reset, the offer waits for the next week.
+fn due(
+    (used, resets): (BasisPoints, Option<u64>),
+    sessions: u32,
+    ends: Option<u64>,
+    now: u64,
+    utc_offset: fn(u64) -> i32,
+) -> bool {
+    let over = |secs| resets.is_none_or(|at| at > now + secs);
+    let last_call = ends.is_some_and(|ends| now >= last_call(ends, utc_offset));
+    (nearly_empty(used, sessions) && over(DAY)) || (last_call && used.0 >= 3_333 && over(HOUR))
+}
+
+/// The last sensible time to use an offer: two hours before it ends, or 9pm before a night in
+/// which the Mac may sleep.
+fn last_call(ends: u64, utc_offset: fn(u64) -> i32) -> u64 {
+    let at = ends.saturating_sub(2 * HOUR);
+    let time = at.saturating_add_signed(utc_offset(at).into()) % DAY;
+    match time / HOUR {
+        0..8 => at.saturating_sub(time + 3 * HOUR),
+        22.. => at.saturating_sub(time - 21 * HOUR),
+        _ => at,
+    }
+}
+
+fn organization(status: &Value) -> Option<String> {
+    let org = status["orgId"].as_str().filter(|org| !org.is_empty())?;
+    (status["loggedIn"] == true).then(|| org.to_owned())
+}
+
+fn key(item: &str, id: &AccountId) -> String {
+    format!("{item}{}", id.0)
+}
+
+/// What the screen calls this login, with its whole address.
+fn name(row: &AccountRecord) -> String {
+    let name = row.display_name();
+    let start = name.get(..6).unwrap_or_default();
+    if start.eq_ignore_ascii_case("claude") {
+        name.into()
+    } else {
+        format!("Claude {name}")
+    }
+}
+
+fn item(login: &AccountId, title: String, body: String, claim: bool) -> Content {
+    let action = |id: &str, label: &str| RequestAction {
+        id: id.into(),
+        label: label.into(),
+        surfaces: Vec::new(),
+    };
+    let claim = claim.then(|| action(CLAIM, "Claim it"));
+    Content {
+        need: Need::Limit,
+        origin: Origin {
+            how: How::Declared,
+            signal: "daemon".into(),
+        },
+        urgency: Urgency::Active,
+        title,
+        body: Some(body),
+        detail: None,
+        request: Some(Request {
+            answer: None,
+            actions: claim
+                .into_iter()
+                .chain([action("dismiss", "Dismiss")])
+                .collect(),
+            answer_path: AnswerPath::Mailbox,
+            expires: None,
+        }),
+        group: None,
+        refs: Refs {
+            harness: Some(login.0.clone()),
+            ..Refs::default()
+        },
+    }
+}
+
+/// The item for an offer that Vapor doesn't claim by itself. Its words stay the same from one
+/// pass to the next.
+fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
+    let until = ends.map_or_else(String::new, |at| {
+        let offset = utc_offset(at);
+        if at < now + 7 * DAY {
+            format!(" until {}", day_and_time(at, offset))
+        } else {
+            format!(" until {}", day(at, offset))
+        }
+    });
+    let title = format!("{} has a free reset{until}", name(row));
+    match why {
+        Stop::OnHold | Stop::Off => item(
+            &row.id,
+            format!("{title}. Claim it?"),
+            format!("{why}."),
+            true,
+        ),
+        _ => {
+            let body = format!("{why}. You can claim it on {USAGE_PAGE}.");
+            item(&row.id, title, body, false)
+        }
+    }
+}
+
+/// The item for a login that is about to run out while Vapor can't read the page.
+fn unsure(row: &AccountRecord, problem: Problem) -> Content {
+    let title = format!("{} may have a free reset", name(row));
+    let body = format!("{problem}. Look at {USAGE_PAGE}.");
+    item(&row.id, title, body, false)
+}
+
+impl DaemonState {
+    /// Vapor Browser, if there is a file in which to note claims. A test never opens the one of
+    /// whoever runs it.
+    fn reset_browser(&self) -> Option<BrowserFactory> {
+        self.state_path()?;
+        #[cfg(test)]
+        if let Some(stand_in) = &*lock(&self.resets().stand_in) {
+            return Some(Arc::clone(&stand_in.browser));
+        }
+        (!vapor_os::secrets::TEST_BUILD).then(default_browser)
+    }
+
+    /// Looks after the resets of every login. Each pass over the logins ends with this.
+    pub(crate) fn look_after_resets(&self, bin: &str) {
+        if self.reset_browser().is_none() {
+            return;
+        }
+        let (state, bin) = (self.clone(), bin.to_owned());
+        crate::spawn_background(async move {
+            let Ok(_round) = state.resets().round.try_lock() else {
+                return;
+            };
+            for row in state.accounts().await {
+                state.look_after(&row.id, false, &bin).await;
+            }
+        });
+    }
+
+    /// A session has reached a limit on this login, which its meters can show minutes later.
+    pub(crate) fn reset_at_limit(&self, id: &AccountId) {
+        let offer = self.usage_notes().offer(id, Self::now_secs());
+        if offer.is_none() || self.reset_browser().is_none() {
+            return;
+        }
+        let (state, id) = (self.clone(), id.clone());
+        crate::spawn_background(async move {
+            state.look_after(&id, true, &claude_auth::bin()).await;
+        });
+    }
+
+    /// Looks for offers when it's time to, and uses one or asks the person when it's time for
+    /// that.
+    async fn look_after(&self, id: &AccountId, at_limit: bool, bin: &str) {
+        let notes = self.resets();
+        let _turn = notes.turn.lock().await;
+        let Some(row) = self.account(id).await.filter(|row| {
+            row.provider == ProviderKind::Claude
+                && crate::trail::local_enrollment(row, self.host_id())
+                && row.readiness != AccountReadiness::SignedOut
+                && !duplicate_readiness(&row.readiness)
+        }) else {
+            return;
+        };
+        let (now, seen) = (Self::now_secs(), notes.seen(id));
+        let week = week(row.usage.as_ref(), now);
+        let nearly_empty = nearly_empty(week.0, row.active_sessions);
+        if !at_limit && (seen.look <= now || (nearly_empty && !seen.nearly_empty)) {
+            let found = self.look(&row, bin).await;
+            let (wait, unread) = match &found {
+                Ok(_) => (LOOK_EVERY, None),
+                // The person has to do something first.
+                Err(Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => (HOUR, None),
+                // A page that has changed stays like that.
+                Err(Stop::Page(Problem::OtherWords)) => (LOOK_EVERY, Some(Problem::OtherWords)),
+                Err(Stop::Page(problem)) => (TRY_AGAIN, Some(*problem)),
+                Err(_) => (TRY_AGAIN, seen.unread),
+            };
+            notes.note(id, |seen| {
+                (seen.look, seen.nearly_empty) = (now + wait, nearly_empty);
+                seen.unread = unread;
+            });
+            if let Ok(offers) = found {
+                self.show_offers(id, offers).await;
+            }
+        }
+        let seen = notes.seen(id);
+        let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
+            if week.0.0 < 5_000 {
+                settle(self, &key(RESULT, id));
+                notes.note(id, |seen| seen.answered = None);
+            }
+            let matters = due(week, row.active_sessions, None, now, utc_offset);
+            match seen.unread.filter(|_| matters) {
+                None => settle(self, &key(ASK, id)),
+                Some(_) if seen.answered == Some(None) => {}
+                Some(problem) => tell(self, &key(ASK, id), unsure(&row, problem)),
+            }
+            return;
+        };
+        let due = at_limit || due(week, row.active_sessions, ends, now, utc_offset);
+        if !due || self.has_tried(id, ends, now) {
+            return settle(self, &key(ASK, id));
+        }
+        let why = if !by_vapor {
+            Stop::Page(Problem::OtherWords)
+        } else if let Err(why) = self.may_claim(&row) {
+            why
+        } else if seen.claim > now {
+            return;
+        } else {
+            match self.claim(&row, ClaimRequester::Unattended, bin).await {
+                Ok(()) | Err(Stop::NotDue | Stop::Page(Problem::NoOffer | Problem::Tried)) => {
+                    return;
+                }
+                Err(why) => {
+                    notes.note(id, |seen| seen.claim = now + TRY_AGAIN);
+                    if why == Stop::Page(Problem::OtherWords) {
+                        notes.note(id, |seen| seen.left = Some(ends));
+                        self.usage_notes().leave(id);
+                    }
+                    why
+                }
+            }
+        };
+        if seen.answered != Some(ends) {
+            tell(self, &key(ASK, id), ask(&row, ends, why, now));
+        }
+    }
+
+    /// The offers on claude.ai for the account of this login.
+    async fn look(&self, row: &AccountRecord, bin: &str) -> Result<Vec<Offer>, Stop> {
+        let org = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
+        let look = |visit: &Visit<'_>| visit.look();
+        let offers = self.visit(&row.id, org, VISIT_WITHIN, look).await;
+        offers.map_err(Stop::Page)
+    }
+
+    async fn show_offers(&self, id: &AccountId, offers: Vec<Offer>) {
+        let now = Self::now_secs();
+        let first = offers.first();
+        let left = self.resets().seen(id).left;
+        let by_vapor = first.is_some_and(|offer| {
+            offer.known && left != Some(offer.ends) && !self.has_tried(id, offer.ends, now)
+        });
+        let ends: Vec<_> = offers.into_iter().map(|offer| offer.ends).collect();
+        let some = !ends.is_empty();
+        self.usage_notes().bank(id, Banked { ends, by_vapor });
+        let changed = {
+            let mut ledger = self.ledger().write().await;
+            let usage = ledger.get_account(id).and_then(|row| row.usage.clone());
+            let usage = usage.filter(|usage| usage.earned_reset_available != some);
+            usage.and_then(|mut usage| {
+                usage.earned_reset_available = some;
+                ledger.update_account_usage(id, usage)
+            })
+        };
+        if let Some(row) = changed {
+            self.emit_event(PoolEvent::AccountUpdated(row));
+        }
+        crate::home::touch(self);
+    }
+
+    /// Claims a reset of this login for a person, or for a session's wrapper at a limit, once
+    /// it has the turn.
+    pub(crate) async fn claim_claude_reset(
+        &self,
+        row: AccountRecord,
+        by: ClaimRequester,
+        turn_within: Duration,
+    ) -> ClaimResetResponse {
+        let (state, account_id) = (self.clone(), row.id.clone());
+        // A claim goes on when whoever asked for it is gone.
+        let claimed = crate::spawn_background(async move {
+            let turn = tokio::time::timeout(turn_within, state.resets().turn.lock());
+            let _turn = turn.await.map_err(|_| Stop::Busy)?;
+            state.claim(&row, by, &claude_auth::bin()).await
+        });
+        let stop = claimed.await.unwrap_or(Err(Stop::NoAnswer)).err();
+        ClaimResetResponse {
+            account_id,
+            provider: ProviderKind::Claude,
+            status: match stop {
+                None => ClaimResetStatus::Submitted,
+                Some(Stop::Page(Problem::NoOffer)) => ClaimResetStatus::NotOffered,
+                Some(Stop::NoAnswer | Stop::Page(Problem::NoBrowser | Problem::SignedOut)) => {
+                    ClaimResetStatus::Unavailable
+                }
+                Some(_) => ClaimResetStatus::NotClaimed,
+            },
+            reason: stop.map(|why| format!("{why}.")),
+            reason_code: None,
+            claim_url: stop.map(|_| USAGE_PAGE.into()),
+            source: "native:claude-browser".into(),
+        }
+    }
+
+    /// Whether Vapor may use a reset of this login without the person.
+    fn may_claim(&self, row: &AccountRecord) -> Result<(), Stop> {
+        if !self.auto_claim_flag().load(Ordering::Relaxed) {
+            Err(Stop::Off)
+        } else if !unattended_allowed(row) {
+            Err(Stop::OnHold)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Uses a reset. The caller has the turn.
+    async fn claim(&self, row: &AccountRecord, by: ClaimRequester, bin: &str) -> Result<(), Stop> {
+        self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
+        let (id, now) = (&row.id, Self::now_secs());
+        let ends = self.usage_notes().offer(id, now).map(|(ends, _)| ends);
+        let (org, usage, within) = if by == ClaimRequester::Person {
+            let org = self.signed_in(row, bin).await.ok_or(Stop::NoAnswer)?;
+            (org, row.usage.clone(), PERSON_WITHIN)
+        } else {
+            self.may_claim(row)?;
+            let ends = ends.ok_or(Stop::Page(Problem::NoOffer))?;
+            // The pool's numbers can be minutes old, and a reset can't be taken back.
+            let read = self.read_login(row, bin).await;
+            let exact = read.filter(|(_, report)| report.reset_meter_verified);
+            let (org, report) = exact.ok_or(Stop::NoAnswer)?;
+            let week = week(Some(&report.snapshot), now);
+            if !due(week, row.active_sessions, ends, now, utc_offset) {
+                return Err(Stop::NotDue);
+            }
+            (org, Some(report.snapshot), VISIT_WITHIN)
+        };
+        let journal = self.reset_journal();
+        let press = move |visit: &Visit<'_>| visit.claim(&journal, ends, by);
+        let pressed = self.visit(id, org.clone(), within, press).await;
+        if let Err(problem) = pressed {
+            if problem == Problem::NoOffer {
+                self.show_offers(id, Vec::new()).await;
+                self.resets().note(id, |seen| seen.look = 0);
+            }
+            return Err(Stop::Page(problem));
+        }
+        eprintln!(
+            "vapord: pressed \"Reset for free\" on claude.ai for {}",
+            id.0
+        );
+        self.usage_notes().spend(id);
+        // The next look says what is there after this one.
+        self.resets().note(id, |seen| seen.look = 0);
+        settle(self, &key(ASK, id));
+        crate::home::touch(self);
+        let before = usage.map_or(BasisPoints::FULL, |usage| week(Some(&usage), now).0);
+        let (state, row, bin) = (self.clone(), row.clone(), bin.to_owned());
+        crate::spawn_background(async move { state.confirm(&row, &org, before, &bin).await });
+        Ok(())
+    }
+
+    /// Reads the login after a claim until less is used than before. If that never happens, the
+    /// person hears of it once.
+    async fn confirm(&self, row: &AccountRecord, org: &str, before: BasisPoints, bin: &str) {
+        for wait in READ_AFTER {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let Some((payer, report)) = self.read_login(row, bin).await else {
+                continue;
+            };
+            let mut usage = report.snapshot;
+            let used = week(Some(&usage), Self::now_secs()).0;
+            if payer != org || used.0 > before.0 / 2 {
+                continue;
+            }
+            let more = self.usage_notes().offer(&row.id, Self::now_secs());
+            usage.earned_reset_available = more.is_some();
+            let Some(revision) = self.ledger().read().await.account_revision(&row.id) else {
+                return;
+            };
+            match self.finish_reset(row, revision, Some(usage)).await {
+                Ok(true) => return settle(self, &key(RESULT, &row.id)),
+                // The login changed meanwhile. The next reading shows whether it's the same.
+                Ok(false) => {}
+                Err(error) => eprintln!("vapord: could not save a claimed reset: {error}"),
+            }
+        }
+        let title = format!("The free reset of {} did nothing", name(row));
+        let body = format!(
+            "Vapor pressed \"Reset for free\", and the week isn't back. Vapor doesn't try again. \
+             Look at {USAGE_PAGE}."
+        );
+        let content = item(&row.id, title, body, false);
+        tell(self, &key(RESULT, &row.id), content);
+    }
+
+    /// Does something on claude.ai as the account of this login.
+    async fn visit<T: Send + 'static>(
+        &self,
+        id: &AccountId,
+        org: String,
+        within: Duration,
+        visit: impl FnOnce(&Visit<'_>) -> Result<T, Problem> + Send + 'static,
+    ) -> Result<T, Problem> {
+        let browser = self.reset_browser().ok_or(Problem::NoBrowser)?;
+        let (login, seats) = (id.0.clone(), Arc::clone(&self.resets().seats));
+        let done = crate::blocking::run(move || {
+            let browser = browser();
+            visit(&Visit {
+                browser: browser.as_ref(),
+                login: &login,
+                org: &org,
+                seats: &seats,
+                now: Self::now_secs(),
+                utc_offset,
+                until: browser.now() + within,
+            })
+        });
+        let stopped = Problem::Unclear("Vapor's look at claude.ai stopped");
+        done.await.unwrap_or(Err(stopped))
+    }
+
+    /// The organization that Claude Code is signed in to in this login's folder.
+    async fn signed_in(&self, row: &AccountRecord, bin: &str) -> Option<String> {
+        #[cfg(test)]
+        if let Some(stand_in) = &*lock(&self.resets().stand_in) {
+            return Some((stand_in.reading)().0);
+        }
+        let folder = local_profile(self, row).await?;
+        organization(&crate::trail::claude_status(bin, &folder).await?)
+    }
+
+    /// The same with what Claude Code says about the limits. Nothing when someone signed in to
+    /// another account meanwhile.
+    async fn read_login(
+        &self,
+        row: &AccountRecord,
+        bin: &str,
+    ) -> Option<(String, ClaudeUsageReport)> {
+        #[cfg(test)]
+        if let Some(stand_in) = &*lock(&self.resets().stand_in) {
+            return Some((stand_in.reading)());
+        }
+        let org = self.signed_in(row, bin).await?;
+        let folder = row.config_dir.as_deref();
+        let read = crate::probe::probe_claude_usage_native(bin, folder, Self::now_secs());
+        let report = read.await.ok()?;
+        (self.signed_in(row, bin).await? == org).then_some((org, report))
+    }
+
+    fn has_tried(&self, id: &AccountId, ends: Option<u64>, now: u64) -> bool {
+        tried(&self.reset_journal(), &id.0, ends, now)
+    }
+
+    fn reset_journal(&self) -> PathBuf {
+        self.state_dir().join("claude-resets.json")
+    }
+
+    /// Another account has signed in to this login, or the login is gone.
+    pub(crate) fn forget_offers(&self, id: &AccountId) {
+        lock(&self.resets().logins).remove(id);
+        self.usage_notes().bank(id, Banked::default());
+    }
+
+    pub(crate) fn forget_resets(&self, id: &AccountId) {
+        self.forget_offers(id);
+        settle(self, &key(ASK, id));
+        settle(self, &key(RESULT, id));
+    }
+}
+
+/// The person answered an item. Vapor doesn't ask again about the same offer.
+pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
+    let Some(id) = key.strip_prefix(ASK) else {
+        return;
+    };
+    let id = AccountId(id.into());
+    let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
+    let ends = offer.and_then(|(ends, _)| ends);
+    state.resets().note(&id, |seen| seen.answered = Some(ends));
+    if action != CLAIM {
+        return;
+    }
+    let state = state.clone();
+    crate::spawn_background(async move {
+        let Some(row) = state.account(&id).await else {
+            return;
+        };
+        let person = ClaimRequester::Person;
+        let answer = state.claim_claude_reset(row.clone(), person, 2 * VISIT_WITHIN);
+        let answer = answer.await;
+        crate::events_v2::record_reset_claimed_by_person(&state, &answer);
+        if let Some(why) = answer.reason {
+            let title = format!("Vapor couldn't claim the free reset of {}", name(&row));
+            let body = format!("{why} You can claim it on {USAGE_PAGE}.");
+            tell(
+                &state,
+                &self::key(RESULT, &id),
+                item(&id, title, body, false),
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;

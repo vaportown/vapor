@@ -10,7 +10,7 @@ use crate::view::{CHOICE, CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut,
 use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
 use vapor_core::choice;
-use vapor_core::usage_outlook::{client_left, when};
+use vapor_core::usage_outlook::{back, client_left, when};
 use vapor_proto::home::{
     Choice, Client, Effort, Family, Home, Login, Model, ModelRow, Room, Target, Window,
 };
@@ -267,9 +267,7 @@ fn tail_by(path: &str, width: usize, mut cells: impl FnMut(&str) -> usize) -> St
 fn away(room: Room, cx: &Cx) -> Option<String> {
     match room {
         Room::Ready => None,
-        Room::UsedUp { until: Some(at) } => {
-            Some(format!("back {}", when(at, cx.now, cx.utc_offset)))
-        }
+        Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
         Room::UsedUp { until: None } => Some("no room".into()),
         Room::NoLogin => Some("signed out".into()),
     }
@@ -284,8 +282,8 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
         Room::NoLogin => format!("No signed-in login offers {name}."),
         Room::UsedUp { until: None } => format!("No login has room for {name}."),
         Room::UsedUp { until: Some(at) } => {
-            let back = when(at, cx.now, cx.utc_offset);
-            format!("No login has room for {name}. It's back {back}.")
+            let back = back(at, cx.now, cx.utc_offset);
+            format!("No login has room for {name}. It's {back}.")
         }
     })
 }
@@ -1034,11 +1032,11 @@ pub(crate) mod tests {
         assert_eq!(note(&home, sol), left, "Opus and Sonnet have room");
         assert_eq!(
             note(&home, Target::Model(Family::Fable)),
-            Some(("back 8:20pm".into(), Tone::Low))
+            Some(("back at 8:20pm".into(), Tone::Low))
         );
         home.models[0].models[1].room = until(3);
         home.models[0].models[2].room = Room::NoLogin;
-        assert_eq!(note(&home, sol), Some(("back 6:20pm".into(), Tone::Dim)));
+        assert_eq!(note(&home, sol), Some(("back at 6:20pm".into(), Tone::Dim)));
         home.models[0].models[0].room = Room::UsedUp { until: None };
         home.models[0].models[1].room = Room::NoLogin;
         assert_eq!(note(&home, sol), Some(("no room".into(), Tone::Dim)));
