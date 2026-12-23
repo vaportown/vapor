@@ -4955,7 +4955,8 @@ perl -0777 -MIO::Select -e '
 
     // Regression: Antigravity drew a startup banner and echoed a long pasted handoff over
     // several frames. Vapor took the first quiet moment as the finished echo, found the
-    // draft incomplete, and left the handoff typed but unsent.
+    // draft incomplete, and left the handoff typed but unsent. Under a draft Antigravity shows
+    // no keys, and on an account without auto mode no mode either.
     fn real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff() {
         let dir = unique_temp_dir("agy-banner");
         let idle = frame_file(&dir, "idle", samples::ANTIGRAVITY_IDLE);
@@ -4977,7 +4978,7 @@ perl -0777 -MIO::Select -e '
   sub draw {
     my ($text) = @_;
     print "\e[2J\e[H \x{2503} Introducing Gemini Helium\r\n \x{2503} esc to dismiss\r\n"
-      . "$rule\r\n> $text\r\n$rule\r\n? for shortcuts       auto \x{b7} Gemini Neon \x{b7} high";
+      . "$rule\r\n> $text\r\n$rule\r\n" . sprintf("%60s", "Gemini Neon \x{b7} high");
   }
   print $idle;
   sysread(STDIN, my $handoff, 65536) or exit 4;
