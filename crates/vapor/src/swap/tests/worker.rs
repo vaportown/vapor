@@ -19,7 +19,6 @@ fn login(id: &str, week: Option<u16>) -> AccountRecord {
     login
 }
 
-<<<<<<< HEAD
 // [prompt.default]
 /// The default has no room, and the person saw that Astra stands in. The login behind it was
 /// Vapor's choice, so another one can take its place.
@@ -60,7 +59,8 @@ fn a_session_begins_on_the_client_that_stands_in_and_stays_what_it_is() {
     assert_eq!(id, "codex:a");
     let (id, line) = begins(&[opus(0)]).unwrap();
     assert!(id == "claude:a" && line.contains("opus"), "{id}: {line}");
-=======
+}
+
 // [limit.other-client]
 /// One login of the next client lacks its first model, and one has it at a lower level. Both
 /// would come before the one that has what the session needs.
@@ -106,7 +106,6 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
         let low = Some("codex:2-low".to_owned());
         assert_eq!(goes(&logins, worker, Effort::High), low);
     }
->>>>>>> rex/order-paid
 }
 
 // [missions.wait]
