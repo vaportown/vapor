@@ -57,11 +57,9 @@ pub mod command_output;
 #[cfg(not(unix))]
 pub mod console;
 pub mod host;
-pub mod import_file;
 pub mod keep_awake;
 #[cfg(feature = "local-reply")]
 pub mod local_reply;
-pub mod object_dir;
 pub mod paths;
 pub mod peer;
 pub mod private_file;

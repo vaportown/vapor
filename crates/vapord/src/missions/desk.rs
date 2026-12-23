@@ -678,11 +678,14 @@ impl Desk {
         let failed = |e: std::io::Error| format!("Vapor couldn't write the turn's folder: {e}");
         vapor_os::private_file::create_dir(dir, true).map_err(failed)?;
         let prompt = facts.write(dir).map_err(failed)?;
+        let folders: Vec<_> = std::iter::once(folder)
+            .chain(places.values().map(Path::new))
+            .collect();
         self.hands.client(&Job {
             login: &login,
             model: &offer.args(Some(Effort::High)),
             dir,
-            folder,
+            folders: &folders,
             prompt: &prompt,
             shape: &facts.shape(),
             home: &home,
