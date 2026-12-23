@@ -96,10 +96,13 @@ impl Task {
             Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
-                Do::Open { key, .. } | Do::OpenChat { key, .. } => key.clone(),
-                Do::Settle { key, .. } => format!("settle/{key}"),
+                // Settlement must wait for checkout and the reply from Rex. Until
+                // then a missing record doesn't mean that nothing will open.
+                Do::Open { key, .. }
+                | Do::OpenChat { key, .. }
+                | Do::Settle { key, .. }
+                | Do::Type { key, .. } => key.clone(),
                 Do::Close { session } => format!("close/{session}"),
-                Do::Type { key, .. } => key.clone(),
             },
         }
     }
@@ -440,9 +443,8 @@ impl Desk {
             }
             let home = self.state.effective_home_dir();
             let id = session.clone().unwrap_or_else(|| session_id(key));
-            if let Err(why) = mission_receipts::prepare(&home, &id) {
-                let why = format!("Vapor couldn't record the session start ({why})");
-                return news(key, Pane::Later(why));
+            if let Err(error) = mission_receipts::prepare(&home, &id) {
+                return news(key, Pane::Later(mission_receipts::start_error(&error)));
             }
         }
         let asked = |key: &str, asked: Result<String, No>| match asked {

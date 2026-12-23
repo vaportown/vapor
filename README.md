@@ -26,6 +26,8 @@ The installer fetches a [published release](https://github.com/vaportown/vapor/r
   sh -c "${setup:?}" sh --open)
 ```
 
+The installer checks the release against the withdrawal list from vapor.town. If it can't read the list, try again later. It downloads the archive and its SHA-256 checksum over HTTPS and checks that they match. The first install relies on those checks. Later, `vapor update` verifies the release manifest's signature.
+
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
 ## Quickstart
