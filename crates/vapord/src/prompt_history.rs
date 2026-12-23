@@ -507,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn forgetting_restores_the_first_title_and_keeps_a_later_name_after_restart() {
         use crate::home::sessions;
-        use vapor_app_core::presenter::trail_session_id;
+        use crate::trail::trail_session_id;
 
         let dir = tempfile::tempdir().unwrap();
         let pool = dir.path().join("pool.json");
