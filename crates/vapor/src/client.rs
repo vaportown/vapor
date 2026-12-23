@@ -306,6 +306,24 @@ pub struct LocalPoolStore {
     state: Mutex<LocalPoolState>,
 }
 
+enum AccountEdit {
+    Replace,
+    SignIn,
+    Add,
+}
+
+struct PoolWriter {
+    file: fs::File,
+    _parent: vapor_os::private_file::profile::Profile,
+}
+
+impl Drop for PoolWriter {
+    fn drop(&mut self) {
+        // A child between fork and exec can still have a copy of the file.
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug)]
 struct LocalPoolState {
     ledger: PoolLedger,
@@ -466,18 +484,19 @@ impl LocalPoolStore {
 
     /// Inserts or updates an account and persists to disk if a path is configured.
     pub fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
-        self.save_account(account, false)
+        self.save_account(account, AccountEdit::Replace)
     }
 
     fn save_account(
         &self,
         mut account: AccountRecord,
-        allocate: bool,
+        edit: AccountEdit,
     ) -> Result<AccountRecord, String> {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
+        let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
         let previous = self.path.as_ref().map(|_| guard.ledger.clone());
-        if allocate {
+        if matches!(edit, AccountEdit::Add) {
             let _ = vapor_providers::onboarding::prepare_add(
                 &mut guard.ledger,
                 &mut account,
@@ -486,6 +505,14 @@ impl LocalPoolStore {
                     .and_then(|home| vapor_providers::host_identity::load_host_id(&home))
                     .as_ref(),
             );
+        } else if matches!(edit, AccountEdit::SignIn)
+            && let Some(live) = guard.ledger.get_account(&account.id)
+            && live.provider == account.provider
+            && (live.config_dir.as_deref().is_none_or(str::is_empty)
+                || live.config_dir == account.config_dir)
+            && vapor_core::ranking::operator_hold(&live.readiness)
+        {
+            account.readiness.clone_from(&live.readiness);
         }
         let id = account.id.clone();
         guard.ledger.upsert_account(account);
@@ -508,6 +535,7 @@ impl LocalPoolStore {
         &self,
         discovered: LocalAccountInventory,
     ) -> Result<ImportAccountsResponse, String> {
+        let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
         let applied = discovered.apply(&mut guard.ledger, now_secs());
         if !applied.changed.is_empty() {
@@ -529,6 +557,7 @@ impl LocalPoolStore {
         reason: String,
         until: Option<u64>,
     ) -> Result<AccountRecord, String> {
+        let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
         let updated = guard
             .ledger
@@ -568,6 +597,7 @@ impl LocalPoolStore {
                 claude_auth::status(&claude_auth::bin(), &p, Duration::from_secs(3)).as_ref(),
             )
         });
+        let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
         let updated =
             claude_auth::finish_unhold(&mut guard.ledger, id, revision, native, now_secs())
@@ -582,6 +612,7 @@ impl LocalPoolStore {
         id: &AccountId,
         force: bool,
     ) -> Result<RemoveAccountResponse, String> {
+        let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
         let revoked = guard
             .ledger
@@ -610,6 +641,7 @@ impl LocalPoolStore {
 
     /// Records a committed handoff receipt.
     pub fn record_handoff(&self, receipt: HandoffReceipt) -> Result<(), String> {
+        let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
         guard.handoffs.push(receipt);
         self.persist_locked(&guard)
@@ -621,14 +653,31 @@ impl LocalPoolStore {
         Ok(guard.handoffs.clone())
     }
 
+    // Each offline command has its own mutex. Lock a stable sibling before
+    // reloading the pool and keep it until the rename, never across a sign-in.
+    fn begin_write(&self) -> Result<Option<PoolWriter>, String> {
+        use vapor_os::private_file::{self, Create, profile};
+        let Some(path) = &self.path else {
+            return Ok(None);
+        };
+        let parent = profile::hold_parent_for_write(path)
+            .map_err(|e| format!("failed to open local pool directory: {e}"))?;
+        let file = private_file::open(&path.with_added_extension("lock"), Create::OpenOrCreate)
+            .map_err(|e| format!("Could not open the login file lock ({e})."))?;
+        file.try_lock()
+            .map_err(|e| format!("Could not lock the login file ({e}). Try again."))?;
+        Ok(Some(PoolWriter {
+            file,
+            _parent: parent,
+        }))
+    }
+
     fn persist_locked(&self, state: &LocalPoolState) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         use std::io::Write;
-        use vapor_os::private_file::{self, Create, profile};
-        let _parent = profile::hold_parent_for_write(path)
-            .map_err(|e| format!("failed to open local pool directory: {e}"))?;
+        use vapor_os::private_file::{self, Create};
         let persisted = state.for_disk()?;
         let payload = serde_json::to_vec_pretty(&persisted)
             .map_err(|e| format!("failed to serialize local pool: {e}"))?;
@@ -1003,7 +1052,7 @@ impl VaporClient {
     /// Saves a login (`POST /v1/accounts`).
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
         if let Some(pool) = self.pool_file().await {
-            return pool.upsert_account(account.clone());
+            return pool.save_account(account.clone(), AccountEdit::SignIn);
         }
         let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
         self.change_login("POST", "/v1/accounts", Some(&body), IO_TIMEOUT)
@@ -1016,7 +1065,7 @@ impl VaporClient {
         account: &AccountRecord,
     ) -> Result<AccountRecord, String> {
         if let Some(pool) = self.pool_file().await {
-            return pool.save_account(account.clone(), true);
+            return pool.save_account(account.clone(), AccountEdit::Add);
         }
         let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
         let wait = Duration::from_secs(30);
@@ -3604,6 +3653,39 @@ exit 1
                 .is_none()
         );
         assert!(store.snapshot().unwrap().accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_offline_renewal_keeps_a_hold_placed_after_the_last_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let editor = LocalPoolStore::open(path.clone()).unwrap();
+        let mut login = editor.upsert_account(sample_account("claude:a")).unwrap();
+        let client = VaporClient::standalone(LocalPoolStore::open(path.clone()).unwrap());
+        login.label = "New name".into();
+        {
+            // An overlapping save must retry from disk, even if both edits
+            // have the same timestamp. Readers still see the old login.
+            let _writer = editor.begin_write().unwrap();
+            assert!(client.upsert_account(&login).await.is_err());
+            assert!(editor.hold_account(&login.id, "Busy".into()).is_err());
+            assert_ne!(
+                client.snapshot().await.unwrap().accounts[0].label,
+                login.label
+            );
+        }
+        let held = editor.hold_account(&login.id, "Review".into()).unwrap();
+        let stored = client.upsert_account(&login).await.unwrap();
+        assert_eq!(stored.label, login.label);
+        assert_eq!(stored.readiness, held.readiness);
+        assert_eq!(
+            LocalPoolStore::open(path)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .accounts,
+            [stored]
+        );
     }
 
     #[test]

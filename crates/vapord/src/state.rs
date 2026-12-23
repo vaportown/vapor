@@ -2017,6 +2017,16 @@ impl DaemonState {
                 None
             };
             let account_id = account.id.clone();
+            // A person may have put this login on hold since the client last
+            // read it. Recheck under the write lock, including for renamed logins.
+            if let Some(live) = ledger.get_account(&account_id)
+                && live.provider == account.provider
+                && (live.config_dir.as_deref().is_none_or(str::is_empty)
+                    || live.config_dir == account.config_dir)
+                && vapor_core::ranking::operator_hold(&live.readiness)
+            {
+                account.readiness.clone_from(&live.readiness);
+            }
             // Preserve previously stored exclusive-slot metadata if the edit omitted it.
             if vapor_proto::ExclusiveSlotMeta::from_record(&account).is_none()
                 && let Some(prev) = ledger.get_account(&account_id)
@@ -4901,6 +4911,27 @@ mod tests {
             state.account(&id).await.unwrap().readiness,
             AccountReadiness::Ready
         );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_keeps_a_hold_placed_after_the_last_read() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let mut login = metered_account(&state, "codex:work", DaemonState::now_secs()).await;
+        login.label = "New name".into();
+        for until in [None, Some(u64::MAX)] {
+            let held = state
+                .hold_account_until(&login.id, "Review".into(), until)
+                .await
+                .unwrap()
+                .unwrap();
+            let saved = state.upsert_account(login.clone()).await.unwrap();
+            assert_eq!(saved.label, login.label);
+            assert_eq!(saved.readiness, held.readiness);
+            assert_eq!(
+                state.account(&login.id).await.unwrap().readiness,
+                held.readiness
+            );
+        }
     }
 
     #[tokio::test]

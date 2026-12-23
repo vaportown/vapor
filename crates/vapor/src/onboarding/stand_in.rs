@@ -70,10 +70,12 @@ esac
 "#;
 
 /// What the person does in the browser: pick the next account, or give up. When there is a pipe
-/// with the name `browser`, this waits until somebody writes a line to it. It doesn't wait for the
-/// end of the pipe, because a Mac sometimes doesn't report that to a reader that has just come.
+/// with the name `browser`, this waits for an explicit answer.
 const SIGN_IN: &str = r#"
-[ ! -p "$HOME/browser" ] || read -r _ < "$HOME/browser"
+if [ -p "$HOME/browser" ]; then
+    echo "Choosing an account"
+    read -r answer < "$HOME/browser" && [ "$answer" = continue ] || exit 1
+fi
 who=$(head -n 1 "$HOME/next")
 tail -n +2 "$HOME/next" > "$HOME/rest"
 mv "$HOME/rest" "$HOME/next"

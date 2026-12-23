@@ -76,7 +76,7 @@ struct Report {
 }
 
 fn track(binding: &ChapterBinding) -> Option<String> {
-    vapor_app_core::presenter::trail_session_id(&binding.provider, binding.native.as_deref()?)
+    crate::trail::trail_session_id(&binding.provider, binding.native.as_deref()?)
 }
 
 #[derive(Serialize)]
