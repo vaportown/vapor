@@ -7555,10 +7555,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     }
 
     fn real_pty_codex_animated_logo_allows_one_paste_and_enter() {
-        // Temporary repetitions for this lane's long check.
-        for _ in 0..20 {
-            check_cross_provider_rotation(false, CodexStartup::Animated);
-        }
+        check_cross_provider_rotation(false, CodexStartup::Animated);
     }
 
     fn real_pty_codex_welcome_without_the_draft_gets_no_enter() {
@@ -8885,10 +8882,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     fn real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu() {
-        // Temporary repetitions for this lane's long check.
-        for _ in 0..20 {
-            check_warning_recap(Replacement::PaidBeforeEnter);
-        }
+        check_warning_recap(Replacement::PaidBeforeEnter);
     }
 
     fn real_pty_codex_warning_keeps_the_answer_when_claude_draws_the_menu_footer_late() {

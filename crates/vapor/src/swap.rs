@@ -14461,6 +14461,27 @@ mod tests {
     }
 
     #[test]
+    fn the_last_codex_check_distinguishes_a_split_logo_frame_from_a_missing_editor() {
+        let idle = vapor_vt::samples::CODEX_IDLE;
+        let (_, editor) = idle.split_once("• Done.").unwrap();
+        for (begin, end, ready) in [("", "", false), ("\x1b[?2026h", "\x1b[?2026l", true)] {
+            let (mut pty, tx, output, _) = idle_handoff_client();
+            pty.provider = ProviderKind::Codex;
+            pty.draw(idle.as_bytes());
+            assert!(pty.ready_for_swap().unwrap());
+
+            // After admission an unsynchronized heading is a complete screen
+            // without an editor, even when the next read restores the editor.
+            let heading = "\x1b[2J\x1b[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿";
+            for chunk in [format!("{begin}{heading}"), format!("{editor}{end}")] {
+                tx.send(PtyEvent::Output(chunk.into_bytes())).unwrap();
+            }
+            assert_eq!(pty.ready_for_swap().unwrap(), ready);
+            assert!(output.text().is_empty());
+        }
+    }
+
+    #[test]
     fn the_last_replacement_check_consumes_output_queued_while_reading_the_original() {
         for late in [
             PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()),
