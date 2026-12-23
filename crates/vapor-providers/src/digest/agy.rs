@@ -4,9 +4,11 @@
 //! Run a fresh Antigravity agent with no tools for one turn. Version 1.6.3 lists
 //! every tool in the program at startup. Check the agent, model, folder, and
 //! permission mode before sending input. Stop the group and discard the turn
-//! as soon as the stream reports an unexpected step.
+//! as soon as the stream reports an unexpected step. A single worker removes
+//! saved summary conversations after the client exits, even on failure.
 
 mod exchange;
+mod forget;
 mod reply;
 #[cfg(test)]
 mod tests;

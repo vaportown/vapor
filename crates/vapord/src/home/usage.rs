@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
+    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{Change, Changed, Curve, HomeReply, Outlook, Refusal, Secs, Usage};
@@ -341,24 +341,29 @@ fn room_for_manager(
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
-        None => ManagerRoom::Empty {
-            until: rows.iter().filter_map(|row| room_again(row, now)).min(),
-        },
+        None => {
+            let first = rows.iter().filter_map(|row| room_again(row, now)).min();
+            let known = first.filter(|(_, is_a_guess)| !is_a_guess);
+            let until = known.map(|(at, _)| at);
+            ManagerRoom::Empty { until }
+        }
     }
 }
 
-/// When a login has room again by itself. `None` when that needs a person.
-fn room_again(row: &AccountRecord, now: u64) -> Option<u64> {
+/// When a login has room again by itself, and whether that is a guess. `None` when that needs
+/// a person.
+fn room_again(row: &AccountRecord, now: u64) -> Option<(u64, bool)> {
     if ExclusiveSlotMeta::from_record(row)
         .is_some_and(|slot| slot.state != ExclusiveSlotState::Active)
     {
         return None;
     }
     let limit = account_limit_until(row, now);
-    match &row.readiness {
+    let at = match &row.readiness {
         AccountReadiness::Ready => limit,
         readiness => lifts_at(readiness).map(|at| limit.map_or(at, |until| until.max(at))),
-    }
+    };
+    Some((at?, limit_is_a_guess(row, now)))
 }
 
 /// Keeps a login that stopped a manager's turn at its limit out of use until it resets.
@@ -487,6 +492,20 @@ mod tests {
         let mut held = first;
         held.readiness = hold_readiness("travel".into(), Some(NOW + 100));
         assert_eq!(room(&[held], &[]), empty(Some(NOW + 500)));
+
+        // Nobody knows when a login returns that reached a limit its meters don't show. That
+        // matters when Vapor tries it again before the first known reset.
+        let mut paused = login("paused", 4_000, 90_000);
+        paused.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + 700),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert_eq!(room(&[second.clone(), paused.clone()], &[]), empty(None));
+        paused.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + 1_000),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        assert_eq!(room(&[second, paused], &[]), empty(Some(NOW + 900)));
     }
 
     /// A session of Claude Code that may move to another client asks for a login.
