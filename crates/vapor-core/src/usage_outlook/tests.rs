@@ -526,6 +526,9 @@ fn a_clients_share_leaves_out_logins_that_nothing_can_use() {
         claim_by: None,
         claims_itself: false,
         sign_in_expires: None,
+        changed: None,
+        week: None,
+        day: None,
     };
     let logins = [
         login(Client::Claude, LoginState::Ready, &[(80, false), (0, true)]),
@@ -564,6 +567,64 @@ fn times_are_short_and_on_the_readers_clock() {
     assert_eq!(when(NOW + 3 * HOUR, NOW, india), "11:30pm");
     assert_eq!(day(1_835_395_200, 0), "29 Feb", "a leap year");
     assert_eq!(day(1_835_395_200, -3_600), "28 Feb");
+}
+
+#[test]
+fn a_login_goes_on_at_its_own_speed_until_its_reset() {
+    let mut meter = History {
+        age: 0,
+        recent: 3.0,
+        ..History::new(43.0, NOW + 94 * HOUR, 1.0)
+    }
+    .of("Claude B");
+    let week = curves::week(&meter, NOW).unwrap();
+    assert_eq!((week.read, week.step, week.past.len()), (NOW, HOUR, 49));
+    assert_eq!(week.past[44..], [530, 520, 490, 460, 430]);
+    // Five hours at the speed of the last three, and then at that of the last two days.
+    assert_eq!(week.ahead[..6], [400, 370, 340, 310, 280, 269]);
+    assert_eq!(
+        (week.ahead.len(), week.ahead[92..].to_vec()),
+        (94, vec![0, 1_000])
+    );
+    assert_eq!(curves::empty_at(&week), Some(NOW + 30 * HOUR));
+    for (usable, parked) in [(false, false), (true, true)] {
+        (meter.usable, meter.parked) = (usable, parked);
+        let week = curves::week(&meter, NOW).unwrap();
+        assert_eq!((week.past.len(), week.ahead), (49, Vec::new()));
+        assert_eq!(curves::day(&meter, NOW), None, "it has no five-hour limit");
+    }
+}
+
+#[test]
+fn a_curve_goes_evenly_between_readings_and_up_at_a_reset() {
+    let past = |readings| {
+        let week = curves::week(&meter("Claude A", readings), NOW).unwrap();
+        week.past
+    };
+    let hours = |ago: u64, used, resets: u64| reading(NOW - ago * HOUR, used, NOW - resets * HOUR);
+    let later = |ago: u64, used| reading(NOW - ago * HOUR, used, NOW + DAY);
+    // It was full at its reset four hours ago, and nobody knows what was used before that.
+    let slept = vec![hours(6, 40.0, 4), later(2, 10.0), later(0, 10.0)];
+    assert_eq!(past(slept), [600, 600, 1_000, 950, 900, 900, 900]);
+    // A claim brings the limit back before its time.
+    let claimed = vec![later(4, 60.0), later(2, 80.0), later(0, 0.0)];
+    assert_eq!(past(claimed), [400, 300, 200, 200, 1_000]);
+}
+
+#[test]
+fn a_day_shows_the_five_hour_limit() {
+    let history = History {
+        hours: 10,
+        ..History::new(43.0, dec(21, 13), 1.9)
+    };
+    let meter = with_five(history.of("Claude B"), 62.0, NOW + 40 * MINUTE);
+    let day = curves::day(&meter, NOW).unwrap();
+    assert_eq!(
+        (day.read, day.step, &day.past[..]),
+        (NOW - MINUTE, 15 * MINUTE, &[620][..])
+    );
+    // An hour takes 1.9% of the week and 7.4% of the five hours.
+    assert_eq!(day.ahead, [601, 583, 1_000]);
 }
 
 /// Percent left, tenths of a percent used each hour, and quarter-hours until the reset.
@@ -627,5 +688,30 @@ proptest! {
         }
         prop_assert!(lasts(&more, false) >= lasts(&less, false));
         prop_assert!(lasts(&less, true) <= lasts(&less, false), "a reserve adds nothing");
+    }
+
+    #[test]
+    fn the_curve_of_all_logins_ends_where_the_line_says(
+        logins in prop::collection::vec(any_login(), 1..5),
+    ) {
+        let meters = pool(&logins);
+        let curve = curves::all(&meters, NOW, false).unwrap();
+        let left = |hours: u64| curve.ahead.get(usize::try_from(hours).unwrap().checked_sub(1)?);
+        if let Outlook::Depleted { at, resets, .. } = outlook(&meters, NOW, false) {
+            let (before, after) = ((at - NOW) / HOUR, (at - NOW).div_ceil(HOUR));
+            if let Some(left) = left(before) {
+                // No login is faster than 4% an hour.
+                prop_assert!(*left <= 60, "{left} less than an hour before");
+            }
+            if resets.is_none_or(|at| at > NOW + after * HOUR) && let Some(left) = left(after) {
+                prop_assert_eq!(*left, 0);
+            }
+        }
+        for left in curve.past.iter().chain(&curve.ahead) {
+            prop_assert!(*left <= 1_000);
+        }
+        let now = logins.iter().map(|(left, ..)| f64::from(*left)).sum::<f64>();
+        let now = (now / logins.len() as f64 * 10.0).round();
+        prop_assert!((f64::from(*curve.past.last().unwrap()) - now).abs() <= 1.0);
     }
 }

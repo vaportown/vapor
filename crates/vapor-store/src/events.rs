@@ -31,6 +31,16 @@ const KEPT_STATE: &str =
 const COLUMNS: &str = "seq, id, source, type, time, received, host, subject, session, mission, \
     harness, project, cause, depth, trust, verified, data";
 
+/// A change of a harness, as the log has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessChange {
+    pub event_type: String,
+    pub at_secs: u64,
+    /// The session that made it, or nothing when it was the person. Empty for a session
+    /// without a record.
+    pub session: Option<String>,
+}
+
 /// The time a bounded wait reads, and how it pauses between tries. The daemon
 /// uses [`SystemClock`]; a test gives its own, so a deadline is checked without
 /// reading the wall clock.
@@ -437,6 +447,32 @@ impl VaporStore {
                 ))
             })
             .collect()
+    }
+
+    /// The newest event of these types about each harness, by the harness's ID.
+    pub fn newest_harness_changes(
+        &self,
+        types: &[&str],
+    ) -> Result<BTreeMap<String, HarnessChange>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let marks = vec!["?"; types.len()].join(",");
+        let params: Vec<SqlVal> = types.iter().map(|t| (*t).into()).collect();
+        let rows = guard.conn.query(
+            &format!(
+                "SELECT harness, type, time / 1000,
+                        CASE json_extract(data, '$.by') WHEN 'session'
+                        THEN COALESCE(session, '') END
+                 FROM events WHERE harness IS NOT NULL AND seq IN
+                 (SELECT MAX(seq) FROM events WHERE type IN ({marks}) GROUP BY harness)"
+            ),
+            &params,
+        )?;
+        let change = |row: &SqlRow| HarnessChange {
+            event_type: row.get_string(1),
+            at_secs: row.get_u64(2),
+            session: row.get_opt_string(3),
+        };
+        Ok(rows.iter().map(|r| (r.get_string(0), change(r))).collect())
     }
 
     /// Removes the oldest events beyond `policy` and returns how many it removed.
@@ -983,6 +1019,39 @@ mod tests {
             .unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest["harness/claude:work"].data, json!({ "n": 2 }));
+    }
+
+    #[test]
+    fn the_newest_change_of_a_harness_says_who_made_it() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let change = |event_type, id: &str, by: &str, session: Option<&str>| {
+            let mut draft = Draft {
+                event_type,
+                data: json!({ "by": by }),
+                ..draft(event_type, id, 0)
+            };
+            draft.refs.session = session.map(Into::into);
+            let at = Timestamp::from_millis(5_000);
+            let event = Append::built_in(draft, "h", Origin::INTERNAL, at).unwrap();
+            store.append_event(&event).unwrap();
+        };
+        change("harness.held", "claude:a", "person", None);
+        change("harness.held", "claude:b", "session", Some("s-1"));
+        change("harness.released", "claude:c", "session", None);
+        change("harness.released", "claude:a", "person", None);
+        append(&store, 1, 9);
+        let newest = store.newest_harness_changes(&["harness.held", "harness.released"]);
+        let is = |event_type: &str, session: Option<&str>| HarnessChange {
+            event_type: event_type.into(),
+            at_secs: 5,
+            session: session.map(Into::into),
+        };
+        let expected = BTreeMap::from([
+            ("claude:a".to_owned(), is("harness.released", None)),
+            ("claude:b".to_owned(), is("harness.held", Some("s-1"))),
+            ("claude:c".to_owned(), is("harness.released", Some(""))),
+        ]);
+        assert_eq!(newest.unwrap(), expected);
     }
 
     // Retention keeps the newest `updated` row of each subject below its watermark,

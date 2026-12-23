@@ -34,6 +34,9 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+case "$url" in
+    https://vapor.town/api/update/check\?*) printf '%s\n' '{"blocked":[]}' > "$out"; exit 0 ;;
+esac
 [ -n "$url" ] && [ -n "$out" ] && [ -f "/release/${url##*/}" ] || exit 22
 cp "/release/${url##*/}" "$out"
 CURL
