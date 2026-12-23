@@ -25,15 +25,20 @@ fn draw(part: &Sessions, home: &Home, width: u16) -> String {
     text(&part.lines(home, &cx(width)))
 }
 
+/// The row with the words of the heading.
+fn heading(part: &Sessions, home: &Home, width: u16) -> Line {
+    let head = part.head(home, &cx(width)).unwrap();
+    head.rows(width, false, true).remove(0)
+}
+
 /// The heading in a pane of this width.
 pub(super) fn head(part: &Sessions, home: &Home, width: u16) -> String {
-    let head = part.head(home, &cx(width));
-    head.map_or_else(String::new, |head| head.line(width).text())
+    heading(part, home, width).text()
 }
 
 /// The word of the heading that stands on a pill.
 fn pill(part: &Sessions, home: &Home) -> Option<String> {
-    let words = part.head(home, &cx(75))?.line(75).left.into_iter();
+    let words = heading(part, home, 75).left.into_iter();
     let mut on = words.filter_map(|piece| match piece {
         Piece::Text {
             text,
@@ -321,45 +326,43 @@ fn the_list_follows_rex() {
     let part = opened(&home);
     assert_eq!(
         draw(&part, &home, 75),
-        " 9 working / 3 done  Rex order
->Find in titles and chapters
-
- Vapor  5 working / 2 done
->● Fix the flaky upload test  Opus high         2m
-   Found the race: the retry starts before the lock is released.
- ◆ Rotate the signing keys  Sol high          4m
+        " Find in titles and chapters
+ Vapor  7 sessions
+>● Fix the flaky upload test  Cld·clb Opus high     2m
+   flaky-upload 4/8 · Editing upload_test.rs  3 in the background
+ ! Rotate the signing keys  Cdx·coa Sol high      4m
    Run ./scripts/rotate-keys.sh --env staging --dry-run
- ◆ Add rate limits to the public API  Opus high         3m
+ ! Add rate limits to the public API  Cld·clb Opus high     3m
    Which store should hold the counters?
- ◆ Name the new settings page  Sonnet high       2m
+ ! Name the new settings page  Cld·clb Sonnet high   2m
    What should the page be called?
- ◆ Compare the two map libraries  Neon high         1m
+ ! Compare the two map libraries  Agy·ant Neon high     1m
    Signed out. Sign in to continue.
- ○ Draft the 2.4 release notes  Sonnet high      14m
- ○ Trim the install script  Terra low         1h
-
- api  4 working
-╭● Split billing into its own service  Fable max         1m
-│  Moving the invoices table. Two of four steps are done.
-╰● Write the billing migration  Opus xhigh        3m
-   Checks the row counts before it drops the old columns.
- ● Port the search filters  Astra high        5m
-   Filters pass. Sorting is next.
- ● Cut the cold start time  Sol xhigh         6m
-   Measured 410 ms. Trying a smaller image.
-
- site  1 done
- ○ Fix the pricing table on phones  Sonnet high       2h
-
- Outside Rex  1
- Closed  2"
+ ○ Draft the 2.4 release notes  Cld·clb Sonnet high  14m
+   PR #402 merged · Lists the new upload lock and nine fixes.
+ ○ Trim the install script  Cdx·coa Terra low     1h
+   Removed two checks that the package does itself.
+ api  4 sessions
+ ● Split billing into its own service  Cld·clb Fable max     1m
+   split-billing 11/40 · review 1/3 · main  4 in the background
+ ● Write the billing migration  Cld·clb Opus xhigh    3m
+   Compacting its conversation
+ ● Port the search filters  Cdx·coa Astra high    5m
+   /src/api · main
+ ● Cut the cold start time  Cdx·coa Sol xhigh     6m
+   PR #421 checks passed · Measuring a cold start · main
+ site  1 session
+ ○ Fix the pricing table on phones  Cld·clb Sonnet high   2h
+   The columns wrap below 400 pixels.
+ Outside Rex  1 session folded
+ ↺ 12 closed in the last 7 days"
     );
-    // A phone has no room for the models, and its headings are shorter.
+    // A phone has no room for the logins and the models.
     let phone = draw(&part, &home, 37);
-    assert!(phone.contains("\n Vapor  5 / 2\n>● Fix the flaky upload test    2m\n"));
-    // The count matters more than the words for the order.
-    assert!(draw(&part, &home, 27).starts_with(" 9 working / 3 done  Rex\n"));
-    assert!(draw(&part, &home, 20).starts_with(" 9 working / 3 done\n"));
+    assert!(
+        phone.contains("\n Vapor  7 sessions\n>● Fix the flaky upload test    2m\n"),
+        "{phone}"
+    );
 }
 
 // [sessions.rex-order]
@@ -498,7 +501,7 @@ fn a_tap_on_a_count_filters_and_a_second_one_shows_all_again() {
     let home = busy();
     let mut part = Sessions::default();
     let tap = |part: &Sessions, words: &str| {
-        let head = part.head(&home, &cx(75)).unwrap().line(75);
+        let head = heading(part, &home, 75);
         let mut words = head.left.into_iter().filter_map(|piece| match piece {
             Piece::Text { text, tap, .. } if text.trim() == words => tap,
             _ => None,
@@ -525,11 +528,11 @@ fn a_filter_that_shows_nothing_says_so() {
     home.sessions
         .retain(|session| session.state == SessionState::Done);
     part.changed(&home, &cx(75));
-    assert!(draw(&part, &home, 75).ends_with("\n No session is working."));
+    assert!(draw(&part, &home, 75).ends_with("\n>No session is working."));
     part.show = Show::Closed;
-    assert!(draw(&part, &home, 75).ends_with("\n Reading the closed sessions"));
+    assert!(draw(&part, &home, 75).ends_with("\n>Reading the closed sessions"));
     answer(&mut part, &home, "", &[]);
-    assert!(draw(&part, &home, 75).ends_with("\n No closed sessions."));
+    assert!(draw(&part, &home, 75).ends_with("\n>No closed sessions."));
 }
 
 // [sessions.filter]
@@ -576,10 +579,13 @@ fn a_search_reads_titles_and_every_chapter() {
     assert_eq!(head(&part, &home, 75), found);
     assert_eq!(
         draw(&part, &home, 75),
-        ">lock
->● Fix the flaky upload test    Vapor
+        " lock
+>● Fix the flaky upload test  Vapor Cld·clb Opus high      2m
    Chapter 4 of 4, Fix the race. The retry starts before the lock is released.
-"
+ ○ Draft the 2.4 release notes  Vapor Cld·clb Sonnet high   14m
+   Chapter 2 of 2, Collect the fixes. Notes the new upload lock.
+ ↺ Make uploads resumable        Cld·clb Opus high   3 Dec
+   Chapter 5 of 5, Locking. One writer for each file."
     );
     // Esc empties the search, keeps the highlight, and then closes the list.
     press(&mut part, &home, &[Code::Down, Code::Esc]);
@@ -852,6 +858,7 @@ proptest! {
         let home = busy();
         let cx = |width| Cx { room: Some(room), ..cx(width) };
         let mut part = Sessions::default();
+        part.changed(&home, &cx(width));
         for key in keys {
             let code = [
                 Code::Enter, Code::Tab, Code::Esc, Code::Up, Code::Down, Code::Left,

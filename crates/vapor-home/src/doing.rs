@@ -9,19 +9,23 @@
 
 use crate::fit::{self, Token};
 use crate::tiles::{doing, folder};
-use crate::view::{Cx, Line, Tone};
+use crate::view::{CellWidth, Cx, Line, Tone};
 use vapor_proto::home::{Changing, Home, Live, PullState, Session, SessionState};
 
 /// Cells that words of any length keep before the others give way.
-const LEAST: usize = 12;
+const LEAST: usize = 24;
+
+/// Words of any length, which are cut only when nothing else can give way.
+fn words(text: &str) -> Token {
+    Token::title(Tone::Dim, text, text.width().min(LEAST))
+}
 
 /// The row in this many cells. It is quiet, so that a change in it never holds up an answer.
 pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line {
-    let text = |text: String| vec![Token::title(Tone::Dim, text, LEAST)];
     let live = home.live(&session.id);
     let (left, right) = match session.state {
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => {
-            (text(doing(session, home, cx)), Vec::new())
+            (vec![words(&doing(session, home, cx))], Vec::new())
         }
         SessionState::Working => now(session, live, home),
         SessionState::Done | SessionState::Closed => {
@@ -29,7 +33,7 @@ pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line 
             let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
             let mut left: Vec<_> = pulls.flat_map(|live| told(live, 0)).collect();
             if !session.summary.is_empty() {
-                left.extend(text(session.summary.clone()));
+                left.push(words(&session.summary));
             }
             (left, Vec::new())
         }
@@ -49,7 +53,7 @@ fn now(session: &Session, live: &[Live], home: &Home) -> (Vec<Token>, Vec<Token>
         _ => None,
     });
     if let Some(change) = change {
-        return (vec![Token::title(Tone::Dim, change, LEAST)], Vec::new());
+        return (vec![words(&change)], Vec::new());
     }
     let mut left: Vec<Token> = Vec::new();
     let mut right = Vec::new();
@@ -106,7 +110,7 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
             let word = word.or(3, format!("#{number}{short}"));
             Some(if nth == 0 { word } else { word.or(7, "") })
         }
-        Live::Doing(words) => Some(Token::title(Tone::Dim, words, LEAST)),
+        Live::Doing(what) => Some(words(what)),
         Live::Changing(_) | Live::Beside(_) => None,
     }
 }
@@ -124,7 +128,7 @@ pub(crate) fn changing(change: &Changing, home: &Home) -> String {
 }
 
 fn place(session: &Session) -> Vec<Token> {
-    let folder = Token::title(Tone::Dim, folder(&session.folder), LEAST);
+    let folder = words(folder(&session.folder));
     let branch = session.branch.iter();
     let branch = branch.map(|branch| Token::new(Tone::Dim, branch).or(1, ""));
     std::iter::once(folder).chain(branch).collect()

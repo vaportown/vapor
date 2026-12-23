@@ -30,11 +30,13 @@ use vapor_proto::home::{
 const OUTSIDE: &str = "outside";
 /// The last row, which leads to the closed ones.
 const GONE: &str = "closed";
+/// The row that says that the filter shows nothing.
+const NONE: &str = "none";
 
 /// Something that can have the highlight.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Item {
-    /// The heading, while there is no row under it.
+    /// The heading, while there is no row under it, or [`NONE`].
     #[default]
     Count,
     /// The name of a folded group, or the last row.
@@ -632,6 +634,9 @@ impl Sessions {
             }
             (Code::Enter, Item::Session(id) | Item::Chapter(id, _)) => return open(home, &id),
             (Code::Enter | Code::Right, Item::Head(head)) => self.press_head(&head, home, cx),
+            (Code::Enter, Item::Count) if self.show != Show::All => {
+                self.filter(Show::All, home, cx);
+            }
             (Code::Enter, Item::Count) if !self.open => self.start(home, cx),
             (Code::Right, Item::Session(id)) => {
                 if self.chapters(home).get(&id).is_empty() {
@@ -720,7 +725,7 @@ impl Part for Sessions {
             }
             Item::Head(head) if head == GONE => (say("Closed sessions"), enter("show")),
             Item::Head(_) => (Vec::new(), enter("unfold")),
-            Item::Count => (Vec::new(), enter("show all")),
+            Item::Count => (Vec::new(), enter("show them all")),
         };
         Foot { left, right }
     }

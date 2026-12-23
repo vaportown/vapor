@@ -422,8 +422,8 @@ fn a_closed_session_says_when_it_ended() {
         };
         text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
     };
-    assert_eq!(ended(11 * 60), "  Fix the flaky upload test  3:09pm");
-    assert_eq!(ended(2 * 86_400), "  Fix the flaky upload test  Tue");
+    assert_eq!(ended(11 * 60), "↺ Fix the flaky upload test  3:09pm");
+    assert_eq!(ended(2 * 86_400), "↺ Fix the flaky upload test  Tue");
 }
 
 #[test]

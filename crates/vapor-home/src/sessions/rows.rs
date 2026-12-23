@@ -9,7 +9,7 @@
 //! goes on in each session, from the first one down. With less room some titles are out of view
 //! until the highlight comes to them. Only a session that starts or ends changes any of this.
 
-use super::{GONE, Item, OUTSIDE, Row, Section, Sessions, Show, group_name};
+use super::{GONE, Item, NONE, OUTSIDE, Row, Section, Sessions, Show, group_name};
 use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
 use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, age, cut, wrap};
@@ -150,16 +150,25 @@ impl Sessions {
                 rows.push(gone(home));
             }
         }
-        if shown.is_empty() && !self.can_fold() && !self.searches() {
-            let words = match self.show {
-                Show::Working => "No session is working.",
-                Show::Done => "No session is done.",
-                _ if self.closed_for.is_none() => "Reading the closed sessions",
-                _ => "No closed sessions.",
-            };
-            rows.push((None, Line::new("none", vec![Piece::new(Tone::Dim, words)])));
-        }
+        rows.extend(self.none(home).map(|line| (Some(Item::Count), line)));
         rows
+    }
+
+    /// What stands there while the filter shows nothing. Enter and a tap take the filter away.
+    pub(super) fn none(&self, home: &Home) -> Option<Line> {
+        if self.can_fold() || self.searches() || self.all(home).any(|session| self.shows(session)) {
+            return None;
+        }
+        let words = match self.show {
+            Show::Working => "No session is working.",
+            Show::Done => "No session is done.",
+            _ if self.closed_for.is_none() => "Reading the closed sessions",
+            _ => "No closed sessions.",
+        };
+        Some(Line {
+            tap: Some(Tap(format!("show {}", Show::All as usize))),
+            ..Line::new(NONE, vec![Piece::new(Tone::Dim, words)])
+        })
     }
 
     /// The search, which stays while the rest scrolls.

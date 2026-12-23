@@ -208,7 +208,7 @@ fn a_filter_and_the_order_work_as_in_the_list() {
     };
     part.key(sorts, &home, &cx(0));
     let wall = part.tiles(&home, &cx(0));
-    let counts = "◎ Sessions · 9 working · 3 done  / find";
+    let counts = "◎ Sessions · 9 work · 3 done  newest · / find";
     assert_eq!(count(&part), counts);
     assert_eq!(wall.groups[0].name, None);
     assert_eq!(wall.groups[0].items[..2], ["s4", "s7"]);
@@ -343,7 +343,7 @@ fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
     part.reply_to(&closed("flaky"), reply, &home, &cx(0));
     assert_eq!(part.wants(&home, &cx(0)), None);
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(text(&wall.head)[0], "1 closed");
+    assert_eq!(text(&wall.head)[0], "◎ Sessions · 1 closed");
     assert_eq!(wall.groups[0].items, ["s0"]);
 }
 

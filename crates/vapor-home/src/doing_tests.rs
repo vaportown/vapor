@@ -46,7 +46,7 @@ fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
         };
         vec![steps, pull, Live::Beside(12)]
     };
-    let rows: Vec<_> = [76, 60, 50, 36, 30, 20, 6]
+    let rows: Vec<_> = [77, 60, 50, 36, 30, 20, 6]
         .into_iter()
         .map(|width| shown(live(), width))
         .collect();

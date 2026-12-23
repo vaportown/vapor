@@ -6,7 +6,7 @@
 //! Which sessions there are, in which groups and order, is decided as in the list. The loop
 //! moves the highlight, because only it knows which tiles stand beside each other.
 
-use super::{GONE, Item, OUTSIDE, Section, Sessions, Show, open, rows};
+use super::{GONE, Item, NONE, OUTSIDE, Section, Sessions, Show, open, rows};
 use crate::find::Marked;
 use crate::tiles;
 use crate::view::{Code, Cx, Did, Group, Key, Line, Part, Piece, Tap, Tiles, Tone};
@@ -25,18 +25,22 @@ impl Sessions {
     /// Every session under the name of its group.
     pub(super) fn wall(&self, home: &Home, cx: &Cx) -> Tiles {
         let sections = self.sections(home);
-        let closed = self.can_fold() && home.recently_closed > 0;
-        if sections.is_empty() && !closed && !self.open {
+        let last = if self.can_fold() && home.recently_closed > 0 {
+            Some(RECENT)
+        } else {
+            self.none(home).map(|_| NONE)
+        };
+        if sections.is_empty() && last.is_none() && !self.open {
             return Tiles::default();
         }
         let at = match &self.at {
-            Item::Count => None,
+            Item::Count => last.filter(|key| *key == NONE).map(Into::into),
             Item::Head(head) if head == GONE => Some(RECENT.into()),
             Item::Head(head) => Some(format!("{HEAD}{head}")),
             Item::Session(id) | Item::Chapter(id, _) => Some(id.clone()),
         };
-        let last = closed.then(|| Group {
-            items: vec![RECENT.into()],
+        let last = last.map(|key| Group {
+            items: vec![key.into()],
             list: true,
             last: !sections.is_empty(),
             ..Group::default()
@@ -51,10 +55,11 @@ impl Sessions {
 
     /// The heading, and the search while it is open.
     fn top(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let head = self.head(home, cx).map(|head| head.line(cx.width));
+        let head = self.head(home, cx).into_iter();
+        let head = head.flat_map(|head| head.rows(cx.width, false, cx.focused));
         let field = self.open.then(|| self.field_rows(home, cx));
         let field = field.into_iter().flatten().map(|(_, line)| line);
-        head.into_iter().chain(field).collect()
+        head.chain(field).collect()
     }
 
     fn group(&self, section: &Section) -> Group {
@@ -84,6 +89,9 @@ impl Sessions {
     pub(super) fn one(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         if key == RECENT {
             return vec![rows::gone(home).1];
+        }
+        if key == NONE {
+            return self.none(home).into_iter().collect();
         }
         let Some(session) = self.all(home).find(|session| session.id == key) else {
             return Vec::new();
@@ -155,6 +163,7 @@ impl Sessions {
         self.at = match key.strip_prefix(HEAD) {
             Some(head) => Item::Head(head.into()),
             None if key == RECENT => Item::Head(GONE.into()),
+            None if key == NONE => Item::Count,
             None => Item::Session(key.into()),
         };
     }
@@ -179,7 +188,7 @@ impl Sessions {
             Code::Enter if plain => match self.at.clone() {
                 Item::Session(id) | Item::Chapter(id, _) => return open(home, &id),
                 Item::Head(head) => self.press_head(&head, home, cx),
-                Item::Count => {}
+                Item::Count => self.filter(Show::All, home, cx),
             },
             Code::Esc if plain => {
                 if !self.back(home, cx) {
