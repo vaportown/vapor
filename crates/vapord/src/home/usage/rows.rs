@@ -11,7 +11,7 @@ use vapor_core::ranking::{
     reserve_holders,
 };
 use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
-use vapor_proto::home::{Change, Family, Login, LoginState, Secs, Usage, Window};
+use vapor_proto::home::{Change, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Window};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
@@ -229,7 +229,7 @@ fn windows(row: &AccountRecord, now: Secs) -> Vec<Window> {
     let five_hours = usage
         .five_hour
         .iter()
-        .map(|w| show("5 hours".into(), None, w));
+        .map(|w| show(FIVE_HOURS.into(), None, w));
     let models = usage.groups.iter().filter_map(|group| {
         let own = |family: &Family| {
             family.client() == client(row.provider)

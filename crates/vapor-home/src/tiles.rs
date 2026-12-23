@@ -467,7 +467,7 @@ fn is_words(moment: &Moment) -> bool {
 
 // ---- Above the record, in the preview ----
 
-fn model(session: &Session) -> String {
+pub(crate) fn model(session: &Session) -> String {
     match (session.family, session.effort) {
         (Some(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
         (Some(family), None) => family.name().into(),
