@@ -4859,6 +4859,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && self.restart_on_own_login(
                         &mut active,
                         rotation.active_lease(),
+                        active_conversation.as_deref(),
                         &router,
                         input_at_detection,
                         &mut host_out,
