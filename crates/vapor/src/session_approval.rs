@@ -19,8 +19,16 @@ pub(crate) enum ReviewRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Policy {
     pub enabled: bool,
+    /// A missing reply disables writes but leaves new menus eligible for review.
+    pub known: bool,
     // May change even if the master switch was turned off and on between two frames.
     pub revision: u64,
+}
+
+impl Policy {
+    pub(crate) fn setting(self) -> Option<bool> {
+        self.known.then_some(self.enabled)
+    }
 }
 
 #[derive(Clone)]
@@ -41,17 +49,18 @@ impl SessionApproval {
     /// The previous behavior of a standalone wrapper without a local control channel.
     #[must_use]
     pub fn new(enabled: bool) -> Self {
-        Self::with_route(enabled, ReviewRoute::Native, Arc::default())
+        Self::with_route(Some(enabled), ReviewRoute::Native, Arc::default())
     }
 
     pub(crate) fn unavailable(enabled: bool) -> Self {
-        Self::with_route(enabled, ReviewRoute::Person, Arc::default())
+        Self::with_route(Some(enabled), ReviewRoute::Person, Arc::default())
     }
 
-    fn with_route(enabled: bool, route: ReviewRoute, generation: Arc<AtomicU64>) -> Self {
+    fn with_route(enabled: Option<bool>, route: ReviewRoute, generation: Arc<AtomicU64>) -> Self {
         Self {
             policy: Arc::new(RwLock::new(Policy {
-                enabled,
+                enabled: enabled.unwrap_or(false),
+                known: enabled.is_some(),
                 revision: 0,
             })),
             earlier_terminal: Arc::default(),
@@ -66,7 +75,7 @@ impl SessionApproval {
     pub(crate) fn watched(instance: &str, generation: Arc<AtomicU64>) -> Self {
         Self {
             instance: Some(Arc::from(instance)),
-            ..Self::with_route(false, ReviewRoute::Terminal, generation)
+            ..Self::with_route(None, ReviewRoute::Terminal, generation)
         }
     }
 
@@ -99,12 +108,25 @@ impl SessionApproval {
     /// Set by the single ordered host reader. Older results are discarded by that reader.
     /// Setting the same state twice cannot reopen a retired decision.
     pub fn set_enabled(&self, enabled: bool) {
+        self.update(Some(enabled));
+    }
+
+    pub(crate) fn disconnected(&self) {
+        self.update(None);
+    }
+
+    fn update(&self, setting: Option<bool>) {
         let mut policy = self
             .policy
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if policy.enabled != enabled {
-            policy.enabled = enabled;
+        // A disconnect cannot undo a person's Off choice.
+        if setting.is_none() && !policy.enabled {
+            return;
+        }
+        if policy.setting() != setting {
+            policy.known = setting.is_some();
+            policy.enabled = setting.unwrap_or(false);
             policy.revision = policy.revision.saturating_add(1);
         }
     }
@@ -378,6 +400,22 @@ mod tests {
         );
         let duplicate=br#"{"host_id":"desk","host_id":"desk","task_id":"t","created_at_secs":1,"session_id":"s"}"#;
         assert!(Command::parse("read", duplicate).is_err());
+    }
+
+    #[test]
+    fn a_lost_connection_retires_keys_without_forgetting_an_explicit_off() {
+        let gate = SessionApproval::watched("wrapper", Arc::default());
+        assert_eq!(gate.current().setting(), None);
+        gate.set_enabled(true);
+        let enabled = gate.current();
+        gate.disconnected();
+        assert_eq!(gate.current().setting(), None);
+        assert!(gate.if_current(enabled, || ()).is_none());
+        gate.set_enabled(true);
+        assert!(gate.if_current(enabled, || ()).is_none());
+        gate.set_enabled(false);
+        gate.disconnected();
+        assert_eq!(gate.current().setting(), Some(false));
     }
 
     #[test]

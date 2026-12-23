@@ -41,6 +41,9 @@ pub enum State {
     Off,
     /// The microphone isn't open yet. When that takes longer, [`Now::note`] says why.
     Starting,
+    /// Nothing listens, and [`Now::note`] is a question. [`Voice::agree`] is a yes, and
+    /// [`Voice::cancel`] is a no.
+    Asking,
     Listening,
     /// The microphone is closed, and the program waits for [`Voice::resume`].
     Paused,
@@ -58,7 +61,7 @@ pub struct Now {
     pub levels: [u8; LEVELS],
     /// Words that may still change. Draw them at the cursor. They aren't in the text yet.
     pub draft: String,
-    /// What it waits for before it can listen, in one sentence.
+    /// What it waits for before it can listen, or what it asks.
     pub note: Option<String>,
 }
 
@@ -68,9 +71,19 @@ pub struct Now {
 enum Line {
     /// macOS asks the person about the microphone.
     Asking,
-    /// macOS fetches what it needs to understand this language.
+    /// macOS doesn't have what it needs to understand this language yet.
+    Missing {
+        language: String,
+        megabytes: u32,
+    },
+    /// macOS fetches it. Apple doesn't say how far it is.
     Fetching {
-        percent: u8,
+        language: String,
+    },
+    /// It is there now. The program has ended, because the person agreed to a download and not
+    /// to an open microphone.
+    Fetched {
+        language: String,
     },
     Listening,
     Level {
@@ -88,6 +101,7 @@ enum Line {
 /// What a key asks of the program that listens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Order {
+    Fetch,
     Pause,
     Resume,
     Finish,
@@ -134,13 +148,34 @@ impl Talk {
         }
         match line {
             Line::Asking => {
-                self.now.note = Some(
-                    "macOS asks whether programs in this terminal may use the microphone.".into(),
-                );
+                self.now.note =
+                    Some("macOS asks about the microphone. Choose Allow to speak.".into());
             }
-            Line::Fetching { percent } => {
-                let percent = percent.min(100);
-                self.now.note = Some(format!("macOS is fetching its speech model: {percent}%"));
+            Line::Missing {
+                language,
+                megabytes,
+            } => {
+                if self.now.state != State::Starting {
+                    return false;
+                }
+                self.now.state = State::Asking;
+                self.now.note = Some(format!(
+                    "Download {} for speech from Apple? It takes about {megabytes} MB.",
+                    tidy(&language)
+                ));
+            }
+            Line::Fetching { language } => {
+                if self.now.state != State::Starting {
+                    return false;
+                }
+                let note = format!("Apple sends {} for speech.", tidy(&language));
+                return self.now.note.replace(note.clone()) != Some(note);
+            }
+            Line::Fetched { language } => {
+                let language = tidy(&language);
+                self.end(Heard::Failed(format!(
+                    "{language} for speech is here. Press F2 to speak."
+                )));
             }
             Line::Listening => {
                 if self.now.state != State::Starting {
@@ -240,8 +275,9 @@ impl Voice {
 
     /// One line of the program, for a voice from [`Voice::pretend`]:
     /// `{"is":"listening"}`, `{"is":"level","level":5}`, `{"is":"draft","text":"add a"}`,
-    /// `{"is":"words","text":"Add a test."}`, `{"is":"over"}`, `{"is":"asking"}`, or
-    /// `{"is":"fetching","percent":40}`.
+    /// `{"is":"words","text":"Add a test."}`, `{"is":"over"}`, `{"is":"asking"}`,
+    /// `{"is":"missing","language":"German","megabytes":600}`, or
+    /// `{"is":"fetching","language":"German"}` and `{"is":"fetched","language":"German"}`.
     pub fn say(&self, line: &str) {
         if self.0.pretend {
             self.talk().line(line, Instant::now());
@@ -273,6 +309,16 @@ impl Voice {
         }
     }
 
+    /// Yes to the question in [`Now::note`].
+    pub fn agree(&self) {
+        let mut talk = self.talk();
+        if talk.now.state == State::Asking {
+            talk.now.state = State::Starting;
+            talk.now.note = None;
+            talk.orders.push_back(Order::Fetch);
+        }
+    }
+
     /// Close the microphone and keep the words. After two minutes it ends by itself.
     pub fn pause(&self) {
         let mut talk = self.talk();
@@ -298,12 +344,12 @@ impl Voice {
         match talk.now.state {
             State::Off | State::Finishing => {}
             // Nothing was heard, so there is nothing to wait for.
-            State::Starting if talk.before.is_zero() => {
+            State::Starting | State::Asking if talk.before.is_zero() => {
                 talk.end(Heard::Over);
                 drop(talk);
                 (self.0.wake)();
             }
-            State::Starting | State::Listening | State::Paused => {
+            State::Starting | State::Asking | State::Listening | State::Paused => {
                 talk.close(Instant::now());
                 talk.now.state = State::Finishing;
                 talk.now.note = None;
@@ -403,6 +449,37 @@ mod tests {
         assert_eq!(voice.heard(), []);
         voice.finish();
         assert_eq!(voice.heard(), [], "nothing listens, so nothing follows");
+    }
+
+    #[test]
+    fn a_missing_language_is_fetched_after_a_yes_and_nothing_listens_after_it() {
+        let voice = Voice::pretend();
+        voice.agree();
+        voice.start();
+        voice.agree();
+        assert_eq!(voice.now().state, State::Starting, "nobody asked so far");
+        voice.say(r#"{"is":"missing","language":"German","megabytes":600}"#);
+        let now = voice.now();
+        assert_eq!(now.state, State::Asking);
+        let question = "Download German for speech from Apple? It takes about 600 MB.";
+        assert_eq!(now.note.as_deref(), Some(question));
+        assert_eq!(voice.talk().orders, [], "only a yes fetches it");
+
+        voice.agree();
+        assert_eq!(voice.talk().orders, [Order::Fetch]);
+        voice.say(r#"{"is":"fetching","language":"German"}"#);
+        let now = voice.now();
+        assert_eq!(now.state, State::Starting);
+        assert_eq!(now.note.as_deref(), Some("Apple sends German for speech."));
+        voice.say(r#"{"is":"fetched","language":"German"}"#);
+        assert_eq!(voice.now(), Now::default(), "the yes was for the download");
+        let last = "German for speech is here. Press F2 to speak.";
+        assert_eq!(voice.heard(), [Heard::Failed(last.into())]);
+
+        voice.start();
+        voice.say(r#"{"is":"missing","language":"German","megabytes":600}"#);
+        voice.cancel();
+        assert_eq!((voice.now(), voice.heard()), (Now::default(), vec![]));
     }
 
     #[test]

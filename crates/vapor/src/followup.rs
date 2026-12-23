@@ -988,6 +988,7 @@ mod tests {
                 clear_to_submit: true,
             },
             policy: Policy {
+                known: true,
                 enabled: true,
                 revision: 1,
             },
@@ -2608,6 +2609,7 @@ mod tests {
         // Approve is OFF while a turn runs and finishes.
         let mut f = base_frame(t0, 11_000);
         f.policy = Policy {
+            known: true,
             enabled: false,
             revision: 2,
         };
@@ -2634,6 +2636,7 @@ mod tests {
 
         // Approve is turned back ON; the turn from the disabled period must NOT be evaluated.
         f.policy = Policy {
+            known: true,
             enabled: true,
             revision: 3,
         };

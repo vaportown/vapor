@@ -3249,3 +3249,32 @@ fn around() -> impl Strategy<Value = u64> {
 fn after() -> impl Strategy<Value = u64> {
     (0u64..8 * 3_600_000).prop_map(|ms| NOW_MS + ms)
 }
+
+#[test]
+fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
+    use vapor_proto::ProviderKind::*;
+    let said = |at| {
+        json!({"type":"assistant", "timestamp":stamp(at),
+        "message":{"content":[{"type":"text","text":"ok"}]}})
+    };
+    let mut failure = said(NOW_MS);
+    failure["isApiErrorMessage"] = json!(true);
+    let mut helper = said(NOW_MS);
+    helper["isSidechain"] = json!(true);
+    let before = lines(&[said(NOW_MS - 1), failure, helper]);
+    assert_eq!(first_answer_ms(Claude, &before, NOW_MS), None);
+    let after = before + &lines(&[said(NOW_MS + 1), said(NOW_MS + 2)]);
+    assert_eq!(first_answer_ms(Claude, &after, NOW_MS), Some(NOW_MS + 1));
+    let prompt = codex(0, json!({"type":"user_message","message":"go"}));
+    let answer = codex(0, json!({"type":"agent_message","message":"ok"}));
+    assert_eq!(first_answer_ms(Codex, &lines(&[prompt]), NOW_MS), None);
+    assert_eq!(
+        first_answer_ms(Codex, &lines(&[answer]), NOW_MS),
+        Some(NOW_MS)
+    );
+    let response = json!({"created_at":stamp(NOW_MS), "source":"MODEL", "type":"PLANNER_RESPONSE","status":"DONE","content":"ok"});
+    assert_eq!(
+        first_answer_ms(Antigravity, &lines(&[response]), NOW_MS),
+        Some(NOW_MS)
+    );
+}
