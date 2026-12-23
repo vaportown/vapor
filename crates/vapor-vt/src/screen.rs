@@ -1603,6 +1603,34 @@ mod kani_proofs {
         assert_invariants(&screen, rows, cols, max_scrollback);
     }
 
+    /// Any letter in any ink, in a row that can have a part in dim ink.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_ink_of_a_letter_invariants() {
+        let rows = 1;
+        let cols = 3;
+        let max_scrollback = 0;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        let prev_epoch = screen.screen_epoch;
+        let whole =
+            |(start, end): (usize, usize)| (start, end) == (0, 0) || (start < end && end <= cols);
+        let dim = (kani::any(), kani::any());
+        kani::assume(whole(dim));
+        screen.states[0].dim = dim;
+        let row: [char; 3] = kani::any();
+        screen.states[0].ink(&row, kani::any_where(|col| *col < cols), kani::any());
+        assert!(whole(screen.states[0].dim));
+        kani::cover!(
+            dim == (0, 1) && screen.states[0].dim == (0, 3),
+            "a letter joins the part over a blank"
+        );
+
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
     #[kani::proof]
     #[kani::unwind(6)]
     fn proof_scrollback_cap_under_repeated_line_feeds() {
