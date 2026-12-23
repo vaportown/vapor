@@ -173,6 +173,33 @@ fn the_last_step_shows_the_newest_line_that_came_back() {
 }
 
 #[test]
+fn an_attempt_that_failed_keeps_the_reason_in_the_tile_and_preview() {
+    for (tool, reason) in [
+        ("Edit src/parse.rs", "target content not found in file"),
+        ("Command make test", "command timed out"),
+    ] {
+        let mut attempt = moment(MomentKind::Used, tool);
+        attempt.lines.push(MomentLine {
+            kind: LineKind::Failed,
+            text: reason.into(),
+        });
+        let moments = [attempt];
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            let visible = cut(reason, usize::from(width) - 4 - VERB);
+            for (rows, expected) in [(text(&tile), reason), (text(&preview), visible.as_str())] {
+                let mut shown = rows.iter().filter(|line| !line.is_empty());
+                let first = shown.next().unwrap();
+                assert!(first.contains(tool) && first.ends_with("failed"));
+                assert_eq!(shown.next().unwrap().trim(), expected);
+                assert_eq!(shown.next(), None);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_stopped_step_keeps_its_verb_and_the_stop_in_the_tile_and_preview() {
     for (kind, target, verb) in [
         (MomentKind::Ran, "make deploy", "Ran"),
