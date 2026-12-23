@@ -638,8 +638,8 @@ class Client:
         elif NAME == "agy":
             self.keep(self.record(), [self.planned(asked["command"])])
 
-    def settled(self, asked, allowed):
-        """What the record says after the person has answered. The words for Antigravity's refusal are a guess."""
+    def settled(self, asked, allowed, why="The user denied permission to run this command."):
+        """What the record says after the person has answered. The words for a person's refusal in Antigravity are a guess."""
         command, out = asked["command"], asked.get("out", "ok")
         if NAME == "claude":
             no = ("The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT "
@@ -656,7 +656,7 @@ class Client:
                 rows.append({"timestamp": stamp(), "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": getattr(self, "turn", ""), "reason": "interrupted"}})
             self.keep(self.record(), rows)
         else:
-            text = f"Command exited with code 0.\nCommand output:\n{out}\n" if allowed else "The user denied permission to run this command."
+            text = f"Command exited with code 0.\nCommand output:\n{out}\n" if allowed else why
             self.keep(self.record(), [self.step("GENERIC", f"Created At: {stamp()}\nCompleted At: {stamp()}\n{text}")])
 
     def planned(self, command):
@@ -1239,10 +1239,12 @@ class Client:
         elif NAME == "agy" and self.words == "Checking":
             # Antigravity 1.6.3 shows its menu after a yes, too, unless the person lets it always go on. A no it takes.
             if '"deny"' in text:
+                self.settled(hook.asked, False, f"Encountered error in step execution: tool call denied by pre-tool hook: {json.loads(text).get('reason')}")
                 self.said.append(("agent", "I won't run it."))
                 self.steps = []
                 self.next()
             elif read(f"{CFG}/settings.json", {}).get("toolPermission") == "always-proceed":
+                self.settled(hook.asked, True)
                 self.said.append(("agent", f"Ran {hook.asked['command'].splitlines()[0]} (allowed by a hook)"))
                 self.next()
             else:
