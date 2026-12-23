@@ -3,7 +3,7 @@
 
 //! What a conversation did last, from the end of its client's own record.
 //!
-//! A record can be gigabytes. A first look reads its end, and each later one reads what is
+//! A record can be gigabytes. The first looks read its end, and each later one reads what is
 //! new. The words stay in memory, so nothing here may put one into a log or an error.
 
 mod antigravity;
@@ -63,7 +63,8 @@ impl Record {
         Some(Self { tail, take, shelf })
     }
 
-    /// Reads what is new, and says whether a moment came or changed.
+    /// Reads what is new, or older moments while there are few, and says whether one came or
+    /// changed.
     pub fn read(&mut self) -> io::Result<bool> {
         let read = self.tail.read(&mut self.shelf, self.take);
         self.shelf.trim();
