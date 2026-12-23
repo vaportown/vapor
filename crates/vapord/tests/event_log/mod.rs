@@ -272,19 +272,13 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
     let mut expected = vec![
         "local-dispatch-provider-receipts-v1",
         vapor_providers::rex_recovery::FEATURE,
-        vapor_proto::selection_effects::FUEL_FEATURE,
         vapor_proto::session_approval::FEATURE,
         vapor_proto::session_approval::ENROLL_FEATURE,
         vapor_proto::session_input::FEATURE,
         vapor_proto::session_input::STEER_FEATURE,
         vapor_proto::forum_claim::FEATURE,
         vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
-        vapor_proto::selection_effects::FEATURE,
         vapor_notify::LOCAL_ANSWER_FEATURE,
-        vapor_proto::session_views::READ_FEATURE,
-        vapor_proto::session_views::SUBSCRIPTIONS_FEATURE,
-        vapor_proto::fuel_views::READ_FEATURE,
-        "local-field-fuel-marks-v1",
         vapor_proto::chapters::COMPLETION_FEATURE,
         "local-forum-quotes-v1",
         "local-forum-quotes-origin-session-v1",
@@ -299,30 +293,16 @@ async fn the_meta_route_lists_the_events_feature_and_the_log() {
         "routing-review-v1",
         vapor_proto::rex_grid::FEATURE,
         vapor_proto::rex_grid::MOVE_FEATURE,
-        vapor_proto::panel::FEATURE,
-        "notes-v1",
-        "notes-library-v1",
-        "links-v1",
-        "files-preview-person-v1",
         "paired-session-decisions-v1",
-        vapor_proto::dispatch::WRITING_FEATURE,
         vapor_proto::dispatch::MODEL_SELECTION_FEATURE,
         vapor_proto::search::HISTORY_HYBRID_FEATURE,
         "confirmed-session-archive",
         "events",
-        "triggers",
         "reports",
         "notifications",
         "account-discovery",
         "update",
     ];
-    if cfg!(feature = "paired-session-input") {
-        expected.push(vapor_proto::session_input::paired::FEATURE);
-        expected.push("sessions-paired-while-shared-v1");
-    }
-    if vapor_os::import_file::directory::SUPPORTED {
-        expected.push("files-directory-person-v1");
-    }
     let mut actual: Vec<_> = meta.features.iter().map(|f| f.name.as_str()).collect();
     actual.sort_unstable();
     expected.sort_unstable();

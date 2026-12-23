@@ -333,7 +333,7 @@ fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
 [ "$*" = "auth status --json" ] || exit 19
 [ "$CLAUDE_CODE_OAUTH_TOKEN" = "fixture-only" ] || exit 20
 mode=
-IFS= read -r mode < "$CLAUDE_CONFIG_DIR/mode" || :
+IFS= read -r mode < "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/mode" || :
 case "$mode" in
   out) echo '{"loggedIn":false}'; exit 1;;
   in) echo '{"loggedIn":true,"authMethod":"oauth_token"}'; exit 0;;

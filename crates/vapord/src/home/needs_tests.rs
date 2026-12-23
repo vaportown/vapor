@@ -320,12 +320,14 @@ async fn what_stops_an_agent_comes_first_and_what_was_put_off_comes_last() {
     };
     assert_eq!(order(&state), ["first", "second", "third", "own/note"]);
 
-    for id in [&second, &first] {
-        let before = now();
-        assert_eq!(later(&state, id.clone()).await, Ok(HomeReply::Done));
-        // The queue tells them apart by the millisecond.
-        while now() == before {}
-    }
+    let db = state.vapor_store().unwrap();
+    let row = db.notification(&second).unwrap().unwrap();
+    // As if the clock had gone back a week less a minute since the person put this one off.
+    let ahead = now().millis() + MAX_SNOOZE_MS - 60_000;
+    let step = Step::Snooze(Timestamp::from_millis(ahead));
+    let done = records::person_step(&state, &db, &row, &step).unwrap();
+    assert!(matches!(done, Ok(Some(_))));
+    assert_eq!(later(&state, first).await, Ok(HomeReply::Done));
     let put_off = ["third", "own/note", "second", "first"];
     assert_eq!(order(&state), put_off);
     let restarted = DaemonState::new(Default::default(), Some(path), None);
