@@ -576,7 +576,7 @@ mod tests {
                 weekly: Some(window(0, DAY)),
             });
         }
-        let seen = windows(&row, NOW);
+        let seen = windows(&row, None, NOW);
         let seen: Vec<_> = seen
             .iter()
             .map(|w| (w.name.as_str(), w.left, w.resets, w.only))
