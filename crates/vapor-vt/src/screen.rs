@@ -1307,10 +1307,10 @@ impl VtScreen {
         let cells = self.cursor_col..self.cursor_col + text.len();
         let halves = self.split(row, cells.start) | self.split(row, cells.end);
         let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
-        self.states[row].mixed |= text.len() > 1;
+        let (line, state) = (&mut self.grid[row], &mut self.states[row]);
+        state.mixed |= text.len() > 1;
         for (at, &ch) in cells.clone().zip(text) {
-            let line = &mut self.grid[row];
-            let was_dim = self.states[row].ink(line, at, self.dim);
+            let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);
             // The same letter in ordinary ink: a person can have taken over the client's own words.
             changes += u64::from(old != ch || (was_dim && !self.dim && ch != ' '));
