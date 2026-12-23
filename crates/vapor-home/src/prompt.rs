@@ -3382,7 +3382,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tall = true;
         t.press("@site space");
         assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
-        t.press("@fold enter si enter");
+        t.press("@fold");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter si");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter");
         assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");

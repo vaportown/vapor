@@ -459,6 +459,40 @@ fn whoever_types_has_the_prompt_back_at_once() {
     t.words(&voice, "Add a test.");
     t.hear(&voice, OVER);
     assert_eq!(t.text(), "at a tent");
+
+    // A letter right behind the draft belongs to its last word.
+    let (mut t, voice) = listening("");
+    t.draft(&voice, "add too test");
+    t.press("s");
+    t.words(&voice, "Add two test");
+    t.hear(&voice, OVER);
+    assert_eq!(t.text(), "Add two tests");
+}
+
+// [prompt.voice]
+#[test]
+fn a_typed_name_is_chosen_before_somebody_speaks() {
+    for (typed, model, text) in [
+        ("@sol", "Sol", "Fix it."),
+        ("see space @so", "Sol", "see Fix it."),
+        ("@s down", "Sonnet", "Fix it."),
+        // These stay text, because the heading never showed them.
+        ("@fold", "Opus", "@fold Fix it."),
+        ("see space @prom", "Opus", "see @prom Fix it."),
+    ] {
+        let (mut t, voice) = heard("");
+        t.prompt.files = in_folder(&PATHS).prompt.files;
+        t.press(typed);
+        assert!(t.head().contains(model), "{typed}: {}", t.head());
+        t.press("f2");
+        voice.say(LISTENS);
+        t.words(&voice, "Fix it.");
+        t.press("enter");
+        t.hear(&voice, OVER);
+        assert_eq!(t.prompts(), [text], "{typed}");
+        let started = &t.starts()[0].2;
+        assert!(started.starts_with(model), "{typed}: {started}");
+    }
 }
 
 #[test]
@@ -722,15 +756,12 @@ proptest! {
     fn the_last_words_change_no_key(
         keys in proptest::collection::vec(proptest::sample::select(vec![
             "x", "space", "space @so", "space @site", "space @fold", "space @prom", "\\", "tab", "shift+tab",
-            "down", "right", "enter", "shift+enter", "esc", "u", "2",
+            "up", "down", "left", "right", "enter", "shift+enter", "esc", "u", "2",
         ]), 0..10),
     ) {
         let (mut typed, _) = heard("fix it");
         typed.prompt.files = in_folder(&PATHS).prompt.files;
         let (mut t, voice) = finishing("fix it");
-        // The last words keep a space to the letters behind them, so both have one there.
-        typed.press("space");
-        t.press("space");
         let drawn = |t: &Try| -> Vec<String> { t.lines().iter().map(Line::text).collect() };
         let sent = |t: &Try| -> Vec<_> {
             let start = |request: &HomeRequest| match request {
