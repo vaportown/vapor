@@ -3439,6 +3439,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.heard(login, &old, &new);
             let mut held = self.held.borrow_mut();
             held.recorded(login.provider, old.mode, new.mode);
+            held.adds(old.folders.into_iter().chain(new.folders));
         }
     }
 
@@ -8548,6 +8549,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             reviewed: owned_auto_review,
         };
         let permissions = self.held.borrow_mut().settle(&start, &mut extra);
+        self.held
+            .borrow()
+            .open_folders(account.provider, &mut extra);
         // The person sees what a client asks that they start themself.
         let left_out = account.provider == ProviderKind::Claude
             && typed.is_empty()

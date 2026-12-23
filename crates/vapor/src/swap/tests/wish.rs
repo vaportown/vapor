@@ -869,6 +869,8 @@ struct Walk {
     client: LivePty,
     /// Where each client wrote last.
     records: BTreeMap<ProviderKind, PathBuf>,
+    /// What the last client was started with.
+    argv: Vec<String>,
     /// What the daemon was told, the newest last.
     said: Arc<Mutex<Vec<Runs>>>,
 }
@@ -941,6 +943,7 @@ impl Walk {
             runner: Self::runner(config, &said),
             client: idle_handoff_client().0,
             records: BTreeMap::new(),
+            argv: Vec::new(),
             said,
             dir,
         }
@@ -1008,6 +1011,7 @@ impl Walk {
             let spec = self.runner.build_spawn_spec(&login, first);
             let mut argv = spec.unwrap().argv;
             assert_eq!(given(kind, &argv), *expected, "stop {at}: {name}");
+            self.argv.clone_from(&argv);
             let profile = PathBuf::from(login.config_dir.as_deref().unwrap());
             let cwd = self.runner.config.cwd.clone();
             let record = match kind {
@@ -1117,6 +1121,69 @@ fn a_folder_goes_along_only_to_a_login_that_trusts_it() {
     }
 }
 
+/// Claude Code forgets a folder that the person added when it ends, and asks about it at the
+/// next start if the login doesn't trust it. Seen in 2.1.357.
+#[test]
+fn a_folder_that_the_person_adds_stays_open() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let start = start(
+        vapor_proto::home::Family::Opus,
+        vapor_proto::home::Effort::High,
+        false,
+    );
+    let mut walk = Walk::starts(Claude, start);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let library = elsewhere.path().canonicalize().unwrap().join("the library");
+    fs::create_dir(&library).unwrap();
+    let library = library.to_string_lossy().into_owned();
+    let trusts = login(walk.dir.path(), Claude, "two").config_dir.unwrap();
+    fs::create_dir_all(&trusts).unwrap();
+    let projects = serde_json::json!({"projects": {&*library: {"hasTrustDialogAccepted": true}}});
+    fs::write(
+        Path::new(&trusts).join(".claude.json"),
+        projects.to_string(),
+    )
+    .unwrap();
+    let option = format!("--add-dir={library}");
+    let opus = "claude-opus-5-6 high without";
+    let adds = format!("runs claude-opus-5-6 high; /add-dir {library}; /add-dir /not/there");
+    walk.goes(&[("claude:one", opus, &adds)]);
+    // Nothing says here that Codex may write.
+    let nothing: &[&String] = &[];
+    for (stop, runs, folders) in [
+        ("claude:two", opus, &[&option][..]),
+        ("again claude:two", opus, &[&option]),
+        ("codex:one", "gpt-6.3-astra high", nothing),
+        ("claude:one", opus, nothing),
+        ("claude:two", opus, &[&option]),
+    ] {
+        walk.goes(&[(stop, runs, "")]);
+        let given = walk.argv.iter().filter(|arg| arg.starts_with("--add-dir"));
+        assert_eq!(given.collect::<Vec<_>>(), folders, "{stop}");
+    }
+
+    let mut held = super::mode::Held::default();
+    held.adds([library.clone(), library, "docs".into()]);
+    let with = |kind, line: &str| {
+        let mut args = words(line);
+        held.open_folders(kind, &mut args);
+        args.join(" ")
+    };
+    for (kind, line) in [
+        (Claude, "--resume x --permission-mode plan"),
+        (Antigravity, "--conversation x"),
+        (Codex, "-c sandbox_mode=\"workspace-write\""),
+    ] {
+        assert_eq!(with(kind, line), format!("{option} {line}"));
+    }
+    // It brings the folders of a conversation back, and refuses to fork one beside the option.
+    // A new one ends at once if it may only read.
+    let reads = "-c sandbox_mode=\"read-only\"";
+    for line in ["resume x", "fork x", reads, "--model x"] {
+        assert_eq!(with(Codex, line), line);
+    }
+}
+
 /// What a client writes down for one thing that happens.
 fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
     use serde_json::json;
@@ -1164,6 +1231,13 @@ fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
             level,
             format!("Set effort level to {level} (this session only): Longer thinking."),
         ),
+        (ProviderKind::Claude, ["/add-dir", ..]) => {
+            let folder = &line["/add-dir ".len()..];
+            let says = format!(
+                "Added \u{1b}[1m{folder}\u{1b}[22m as a working directory for this session"
+            );
+            command("add-dir", folder, says)
+        }
         (ProviderKind::Claude, ["/model", ..]) => {
             let (typed, name) = line["/model".len()..].split_once("= ").unwrap();
             let says = format!("Set model to `{name}` and saved as your default for new sessions");

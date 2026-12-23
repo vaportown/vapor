@@ -45,6 +45,8 @@ pub struct Running {
     pub ultracode: Option<bool>,
     /// The permission mode of the last prompt, or the one that a later row names.
     pub mode: Option<Mode>,
+    /// The folders that the person added with `/add-dir`. Claude Code forgets them when it ends.
+    pub folders: Vec<String>,
     /// What the rows so far say about the next ones. Whoever reads a record in parts gives it
     /// to the next part.
     pub aside: Aside,
@@ -81,6 +83,8 @@ const ULTRACODE_ROW: &str = "\"ultra_effort_";
 /// usage limit.
 const MODEL_ROW: &str = "\"modelId\"";
 const EFFORT_SET: &str = "Set effort level to ";
+/// The folder stands between these in the answer to `/add-dir`, in bold.
+const FOLDER_ADDED: (&str, &str) = ("Added \u{1b}[1m", "\u{1b}[22m as a working directory");
 /// Claude Code names its permission mode in the row of each prompt, and in a row of type
 /// `permission-mode` near both ends of a turn and when it ends. The last one is the mode
 /// that a resumed conversation comes back in.
@@ -352,6 +356,10 @@ impl Running {
             .filter(|word| effort_word(word))
         {
             self.effort = Some(effort.to_owned());
+        }
+        let folder = text.strip_prefix(FOLDER_ADDED.0);
+        if let Some((folder, _)) = folder.and_then(|rest| rest.split_once(FOLDER_ADDED.1)) {
+            self.folders.push(folder.to_owned());
         }
         self.aside.ultracode = text.contains(&format!("Ultracode off{NOT_HERE}"));
         if let Some(on) = ultracode_said(text) {
@@ -633,6 +641,28 @@ mod tests {
         let mut other: Value = serde_json::from_str(&system("Ultracode on")).unwrap();
         other["subtype"] = "informational".into();
         assert_eq!(read(&[other.to_string()]), Running::default());
+    }
+
+    /// The answers of Claude Code 2.1.357.
+    #[test]
+    fn the_folders_that_the_person_adds_are_read() {
+        let added = |folder: &str, rest: &str| {
+            output(&format!(
+                "Added \u{1b}[1m{folder}\u{1b}[22m as a working directory{rest}"
+            ))
+        };
+        let mut subagent: Value = serde_json::from_str(&added("/other", "")).unwrap();
+        subagent["isSidechain"] = true.into();
+        let said = read(&[
+            added(
+                "/work/the library",
+                " for this session \u{b7} /permissions to manage",
+            ),
+            subagent.to_string(),
+            output("\u{1b}[1m/work\u{1b}[22m is already added as a working directory."),
+            added("/work/docs", " and saved to local settings"),
+        ]);
+        assert_eq!(said.folders, ["/work/the library", "/work/docs"]);
     }
 
     // [sessions.options]
