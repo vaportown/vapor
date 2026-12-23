@@ -168,7 +168,9 @@ pub(crate) enum Change {
 pub(crate) fn meter_change(before: &QuotaWindow, after: &QuotaWindow) -> Change {
     if after.used >= before.used {
         Change::NoDrop
-    } else if after.used.0 <= before.used.0 / 2 {
+    } else if after.used == BasisPoints::ZERO
+        || before.used.0 - after.used.0 >= vapor_core::quota_history::RESET_DROP
+    {
         Change::Reset
     } else {
         Change::SmallDrop

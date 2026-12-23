@@ -641,14 +641,12 @@ fn hold_use(previous: &UsageSnapshot, next: &mut UsageSnapshot) {
             .resets_at_secs
             .zip(new.resets_at_secs)
             .is_some_and(|(a, b)| a.abs_diff(b) <= RESET_JITTER_SECS);
-        let fell = old.used.0.saturating_sub(new.used.0);
         // A full limit that has room again is news.
         if same
             && old.used < BasisPoints::FULL
-            && fell < vapor_core::quota_history::RESET_DROP
-            && crate::resets::meter_change(old, new) != crate::resets::Change::Reset
+            && crate::resets::meter_change(old, new) == crate::resets::Change::SmallDrop
         {
-            new.used = new.used.max(old.used);
+            new.used = old.used;
         }
     };
     hold(previous.five_hour.as_ref(), &mut next.five_hour);
@@ -3030,12 +3028,12 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
                 for reset in [old, old + RESET_JITTER_SECS, new] {
                     assert!(session_window_renewed(
                         &limited,
-                        &week(now, used / 2, reset),
+                        &week(now, used - 500, reset),
                         now
                     ));
                     assert!(!session_window_renewed(
                         &limited,
-                        &week(now, used - 100, reset),
+                        &week(now, used - 499, reset),
                         now
                     ));
                 }
@@ -3113,7 +3111,7 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
     // [usage.login] Somebody claims on the phone and goes on with the login on another machine,
     // while this one sleeps. Use never falls within a week, so room proves the reset.
     #[test]
-    fn a_week_reset_elsewhere_counts_at_half_use() {
+    fn a_week_reset_elsewhere_counts_although_much_of_it_is_used_again() {
         let now = 1_800_000_000;
         let monday = now + 3 * 86_400;
         let read = |at, used| UsageSnapshot {
@@ -3123,7 +3121,12 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
         };
         let limited = at_a_limit(ProviderKind::Claude, read(now - 80_000, 10_000), monday);
         assert!(!session_window_renewed(&limited, &read(now, 9_800), now));
-        assert!(session_window_renewed(&limited, &read(now, 5_000), now));
+        assert!(session_window_renewed(&limited, &read(now, 6_000), now));
+
+        // The session may have used up the week since the last reading.
+        let limited = at_a_limit(ProviderKind::Claude, read(now - 80_000, 400), monday);
+        assert!(!session_window_renewed(&limited, &read(now, 200), now));
+        assert!(session_window_renewed(&limited, &read(now, 0), now));
     }
 
     // [usage.login] A login that rested has an unused session window before and after. Codex
@@ -3886,6 +3889,8 @@ echo '{"num_turns":0,"result":"Current week (all models): 90% used"}'
         for (before, after, resets, kept) in [
             (600, 500, 9_000, 600),
             (600, 700, 9_000, 700),
+            (400, 200, 9_000, 400),
+            (400, 0, 9_000, 0),
             // A claimed reset, another week, and room in a full one.
             (600, 0, 9_000, 0),
             (600, 500, 9_100, 500),

@@ -594,13 +594,14 @@ async fn a_rested_login_at_its_limit_gets_its_reset_without_the_person() {
 
 // [limit.wait] A changed date alone proves nothing. The week may still end on Monday.
 #[tokio::test(start_paused = true)]
-async fn a_claim_counts_when_the_meter_that_ran_out_falls_to_half_or_less() {
+async fn a_claim_counts_when_the_meter_that_ran_out_falls_by_five_points() {
     for (used, moved, proved) in [
         (0, None, true),
-        (4_999, None, true),
-        (5_000, Some(0), true),
-        (5_000, Some(DAY), true),
-        (5_001, Some(DAY), false),
+        (9_500, None, true),
+        (9_500, Some(0), true),
+        (9_500, Some(DAY), true),
+        (9_501, Some(DAY), false),
+        (9_501, Some(0), false),
         (9_900, Some(0), false),
         (9_900, Some(DAY), false),
     ] {
@@ -638,7 +639,7 @@ async fn a_claim_can_restore_only_the_five_hours() {
     let attempt = scene.attempt(&row, false).await;
     let mut after = reading(&lock(&scene.account));
     after.snapshot.five_hour = row.usage.as_ref().unwrap().five_hour.clone();
-    after.snapshot.five_hour.as_mut().unwrap().used = BasisPoints(5_000);
+    after.snapshot.five_hour.as_mut().unwrap().used = BasisPoints(9_500);
     lock(&scene.state.resets().stand_in)
         .as_mut()
         .unwrap()
