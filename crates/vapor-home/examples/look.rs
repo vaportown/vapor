@@ -11,15 +11,19 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use vapor_home::columns::HIGH;
 use vapor_home::first_run::{FirstRun, Found, Here};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
 use vapor_home::paint::Canvas;
+use vapor_home::pictures::Picture;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
@@ -28,8 +32,8 @@ use vapor_home::view::{Code, Key, Which};
 use vapor_proto::home::{Client, Home, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|quiet|queue|first-run|sign-in|no-rex|summaries|key] [--type TEXT] [--tap WORDS]
-     [--keys \"tab right ctrl+f\"] [--svg FILE]
+     [--state busy|many|rough|quiet|queue|first-run|sign-in|no-rex|summaries|key]
+     [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
 
 struct Shot {
@@ -44,6 +48,8 @@ struct Shot {
     /// Words on screen to tap, before the keys.
     tap: String,
     keys: String,
+    /// Words that the pointer comes to in the end.
+    point: String,
 }
 
 impl Default for Shot {
@@ -58,6 +64,7 @@ impl Default for Shot {
             text: None,
             tap: String::new(),
             keys: String::new(),
+            point: String::new(),
         }
     }
 }
@@ -79,6 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--type" => shot.text = Some(value()?),
             "--tap" => shot.tap = value()?,
             "--keys" => shot.keys = value()?,
+            "--point" => shot.point = value()?,
             "--svg" => svg = Some(value()?),
             "--all" => return all(Path::new(&value()?)),
             _ => return Err(HELP.into()),
@@ -99,37 +107,61 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// The views worth a review, each at the sizes that matter, with a page that shows them all.
 fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(folder)?;
-    let views = [
-        ("busy", "busy", "", ""),
-        ("quiet", "quiet", "", ""),
-        ("first-run", "first-run", "", ""),
-        ("sign-in", "sign-in", "", ""),
-        ("no-rex", "no-rex", "", ""),
-        ("summaries", "summaries", "", ""),
-        ("key", "key", "", ""),
-        ("queue", "queue", "", ""),
-        ("queue-open", "busy", "more need you", ""),
-        ("board", "busy", "", "tab"),
-        ("used-up", "busy", "", "tab down down enter"),
-        ("names", "busy", "", "space @ s"),
-        ("folders", "busy", "", "space @ f o l d e r enter"),
-        ("sessions", "busy", "", "ctrl+f"),
-        ("search", "busy", "", "ctrl+f l o c k"),
-        ("missions", "busy", "missions active", "down right"),
+    // The name, the state, what to tap, the keys, and where the pointer is.
+    let small = [
+        ("busy", "busy", "", "", ""),
+        ("quiet", "quiet", "", "", ""),
+        ("first-run", "first-run", "", "", ""),
+        ("sign-in", "sign-in", "", "", ""),
+        ("no-rex", "no-rex", "", "", ""),
+        ("summaries", "summaries", "", "", ""),
+        ("key", "key", "", "", ""),
+        ("queue", "queue", "", "", ""),
+        ("queue-open", "busy", "more need you", "", ""),
+        ("board", "busy", "", "tab", ""),
+        ("used-up", "busy", "", "tab down down enter", ""),
+        ("names", "busy", "", "space @ s", ""),
+        ("folders", "busy", "", "space @ f o l d e r enter", ""),
+        ("sessions", "busy", "", "ctrl+f", ""),
+        ("search", "busy", "", "ctrl+f l o c k", ""),
+        ("missions", "busy", "missions active", "down right", ""),
+        ("rough", "rough", "", "", ""),
     ];
-    let sizes = [
+    let large = [
+        ("busy", "busy", "", "", ""),
+        ("quiet", "quiet", "", "", ""),
+        ("many", "many", "", "", ""),
+        ("rough", "rough", "", "", ""),
+        ("queue", "queue", "", "", ""),
+        ("first-run", "first-run", "", "", ""),
+        ("board", "busy", "", "tab", ""),
+        ("search", "busy", "", "ctrl+f l o c k", ""),
+        ("tile", "busy", "", "right right down", ""),
+        ("session", "busy", "", "", "Fix the flaky upload"),
+        ("mission", "busy", "", "", "Move billing"),
+        ("login", "busy", "", "", "Codex A"),
+    ];
+    let windows = [
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
+    ];
+    let panes = [
         (30, 24, false),
         (40, 24, false),
         (60, 24, true),
         (80, 30, false),
         (80, 30, true),
         (80, 12, false),
-        (160, 50, false),
     ];
+    let small = small.iter().map(|view| (view, &panes[..]));
+    let views = small.chain(large.iter().map(|view| (view, &windows[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
-    for (view, state, tap, keys) in views {
+    for (&(view, state, tap, keys, point), sizes) in views {
         let _ = writeln!(page, "<h2>{view}</h2>");
-        for (cols, rows, light) in sizes {
+        for &(cols, rows, light) in sizes {
             let mut shot = Shot {
                 cols,
                 rows,
@@ -137,6 +169,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 state: state.into(),
                 tap: tap.into(),
                 keys: keys.into(),
+                point: point.into(),
                 ..Shot::default()
             };
             let name = format!("{view}-{cols}x{rows}{}", if light { "-light" } else { "" });
@@ -200,6 +233,8 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
+            "many" => (sample::many(40), ""),
+            "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
@@ -239,21 +274,21 @@ impl Shot {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
-            // The words may be below the end of a short pane.
-            screen.resize(self.cols, 99);
-            let words = Canvas::new(screen.frame(), 99, &Theme::default());
-            let words = words.grid.text();
-            let found = words.lines().enumerate().find_map(|(row, line)| {
-                let col = line[..line.find(&self.tap)?].width() as u16;
-                let row = row as u16;
-                Some(Input::Tap { col, row })
-            });
-            let tap = found.ok_or(format!("Nothing on screen says {}.", self.tap))?;
-            give(&mut screen, tap);
+            // The words may be below the end of a short pane. A high one has other words.
+            let rows = self.rows.max(HIGH - 1);
+            screen.resize(self.cols, rows);
+            let (col, row) = find(&mut screen, rows, &self.tap)?;
+            give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
+        }
+        // A small pane has no preview, and may not show the words.
+        if let Ok((col, row)) = find(&mut screen, self.rows, &self.point)
+            && !self.point.is_empty()
+        {
+            give(&mut screen, Input::Point { col, row });
         }
         let (ink, paper) = if self.light {
             ([28, 28, 30], [255, 255, 255])
@@ -271,6 +306,15 @@ impl Shot {
         };
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
     }
+}
+
+/// The cell where these words begin.
+fn find(screen: &mut Screen, rows: u16, words: &str) -> Result<(u16, u16), String> {
+    let canvas = Canvas::new(screen.frame(), rows, &Theme::default());
+    let text = canvas.grid.text();
+    let mut lines = (0..).zip(text.lines());
+    let found = lines.find_map(|(row, line)| Some((line[..line.find(words)?].width() as u16, row)));
+    found.ok_or(format!("Nothing on screen says {words}."))
 }
 
 /// A busy day with four logins, named the way people name them.
@@ -351,6 +395,15 @@ fn in_color(canvas: &Canvas) -> String {
     out
 }
 
+/// The picture as a page can hold it. Packing one takes a while, and most frames have the same.
+fn png(picture: Picture) -> String {
+    thread_local! {
+        static KNOWN: RefCell<HashMap<Picture, String>> = RefCell::default();
+    }
+    let pack = || STANDARD.encode(picture.draw((34, 72)).png());
+    KNOWN.with_borrow_mut(|known| known.entry(picture).or_insert_with(pack).clone())
+}
+
 /// A cell, in the units of the drawing. The letters of the font are 0.602 em wide.
 const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
@@ -400,7 +453,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
              preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
             f32::from(shown.picture.cells()) * CELL.0,
             CELL.1,
-            STANDARD.encode(shown.picture.draw((34, 72)).png()),
+            png(shown.picture),
         );
     }
     for run in &runs {

@@ -5,11 +5,11 @@
 
 use crate::bar;
 use crate::grid::{Grid, Safe};
-use crate::layout::{Frame, Spot, What, is_pill};
+use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
-use crate::theme::{ACCENT, Depth, Look, Rgb, Theme};
-use crate::view::Tone;
+use crate::theme::{ACCENT, Depth, Paper, Rgb, Theme};
+use crate::view::{Ground, Tone};
 use std::fmt::Write;
 use vapor_os::terminal::Size;
 
@@ -36,45 +36,56 @@ impl Canvas {
                 canvas.grid.put(*x, y, &Safe::new("▕"), theme.edge());
             }
         }
+        let papers = Papers::new(theme);
         let main = frame.main();
+        // The mark stands beside every row of a tile, because a tile is one thing.
+        let tile = main.map(|i| &frame.rows[i]);
+        let tile = tile.filter(|row| row.region == Region::Tiles && row.cursor.is_none());
         for (i, row) in frame.rows.iter().enumerate() {
             let y = row.y;
-            let mark = if main == Some(i) {
-                canvas.cursor = row.cursor.map(|x| (x, y));
+            let (own, ground) = papers.of(row);
+            let mark = if main == Some(i) || tile.is_some_and(|tile| tile.item() == row.item()) {
+                canvas.cursor = row.cursor.map(|x| (x, y)).or(canvas.cursor);
                 Some(('▎', theme.mark()))
             } else if row.marked {
-                Some(('▸', theme.look(Tone::Text)))
+                Some(('▸', papers.own.look(Tone::Text)))
             } else {
-                row.edge.map(|c| (c, theme.line()))
+                row.edge.map(|c| (c, papers.own.line()))
             };
             if let Some((c, look)) = mark {
                 let mark = Safe::new(&c.to_string());
                 canvas.grid.put(row.margins.mark(), y, &mark, look);
             }
+            if let Some(look) = own.fill() {
+                canvas.grid.fill(row.around(), y, look);
+            }
+            if let Some(look) = ground.and_then(Paper::fill) {
+                canvas.grid.fill(row.on_ground(), y, look);
+            }
             for spot in &row.spots {
-                canvas.put(spot, y, theme);
+                canvas.put(spot, y, ground.unwrap_or(own), theme.motion);
             }
         }
         canvas
     }
 
-    fn put(&mut self, spot: &Spot, y: u16, theme: &Theme) {
-        let art = theme.art();
+    fn put(&mut self, spot: &Spot, y: u16, paper: &Paper, motion: bool) {
+        let art = paper.art();
         let mut show = |x, picture| self.pictures.push(Shown { x, y, picture });
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                self.grid.put(spot.x, y, text, theme.look(*tone));
+                self.grid.put(spot.x, y, text, paper.look(*tone));
                 let Some(colors) = art else { return };
                 if *tone == Tone::On && is_pill(text) && spot.width > 2 {
                     // Round ends take the place of the space on both sides.
                     for (x, right) in [(spot.x, false), (spot.x + spot.width - 1, true)] {
-                        self.grid.put(x, y, &Safe::new(" "), Look::default());
+                        self.grid.put(x, y, &Safe::new(" "), paper.plain());
                         let color = colors.ink;
                         show(x, Picture::Cap { right, color });
                     }
                 }
                 let word = text.as_str().trim_start();
-                if *tone == Tone::Working && word.trim_end() == "●" && theme.motion {
+                if *tone == Tone::Working && word.trim_end() == "●" && motion {
                     let dot = spot.x + (text.as_str().len() - word.len()) as u16;
                     if let Some(x) = dot.checked_sub(1) {
                         show(x, Picture::Glow { color: colors.ink });
@@ -85,7 +96,7 @@ impl Canvas {
                 show(spot.x, bar::picture(*left, *pace, spot.width, colors));
             }
             (What::Bar { left, pace }, _) => {
-                for (x, text, look) in bar::cells(*left, *pace, spot.width, theme) {
+                for (x, text, look) in bar::cells(*left, *pace, spot.width, paper) {
                     self.grid.put(spot.x + x, y, &text, look);
                 }
             }
@@ -101,6 +112,38 @@ impl Canvas {
             }
             (What::Mark(_), None) => {}
         }
+    }
+}
+
+/// What rows stand on.
+struct Papers {
+    own: Paper,
+    shown: Paper,
+    soft: Option<Paper>,
+    alarm: Option<Paper>,
+}
+
+impl Papers {
+    fn new(theme: &Theme) -> Self {
+        Self {
+            own: theme.paper(),
+            shown: theme.shown(),
+            soft: theme.ground(Ground::Soft),
+            alarm: theme.ground(Ground::Alarm),
+        }
+    }
+
+    /// What lies behind a row, and the ground on top of that.
+    fn of(&self, row: &Row) -> (&Paper, Option<&Paper>) {
+        let own = if row.shown { &self.shown } else { &self.own };
+        let ground = match row.ground {
+            // The shade behind the item covers a ground that is no smaller.
+            Ground::None => None,
+            _ if row.shown && row.wide => None,
+            Ground::Soft => self.soft.as_ref(),
+            Ground::Alarm => self.alarm.as_ref(),
+        };
+        (own, ground)
     }
 }
 
@@ -181,7 +224,8 @@ impl Painter {
     pub fn ripple(&mut self, ms: u64) -> String {
         let mut out = String::new();
         let canvas = self.shown.as_ref().filter(|_| self.theme.motion);
-        let (Some((x, y)), Some(_)) = (canvas.and_then(|c| c.cursor), self.theme.art()) else {
+        let art = self.theme.paper().art();
+        let (Some((x, y)), Some(_)) = (canvas.and_then(|c| c.cursor), art) else {
             return out;
         };
         if let Some((id, _)) = self.ripple.take() {
@@ -319,7 +363,7 @@ mod tests {
         assert_eq!(both, "\n▎ Fix\n\n▸ 9 working\n\n\n");
     }
 
-    // [screen.pointer]
+    // [screen.tap]
     #[test]
     fn the_terminal_says_where_the_pointer_is_only_while_a_preview_follows_it() {
         let mut painter = Painter::new(theme());

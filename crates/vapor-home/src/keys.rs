@@ -29,6 +29,8 @@ pub enum Input {
         by: i16,
         col: u16,
     },
+    /// The person works in this terminal, or somewhere else.
+    Focus(bool),
     /// The terminal's own color for text.
     Ink(Rgb),
     /// The terminal's own background.
@@ -310,6 +312,7 @@ fn csi(rest: &[u8]) -> Step {
     let input = match last {
         b'M' if text.starts_with('<') => click(field(0, 0), field(1, 0), field(2, 0)),
         b'n' if text == "?997;1" || text == "?997;2" => Some(Input::NewColors),
+        b'I' | b'O' if text.is_empty() => Some(Input::Focus(last == b'I')),
         _ if released || text.starts_with(['<', '?', '>', '=']) => None,
         b'Z' => key(Code::Tab, SHIFT),
         b'u' => named(
@@ -503,6 +506,8 @@ mod tests {
             assert_eq!(read(format!("\x1b[{bytes}").as_bytes()), [], "{bytes}");
         }
         assert_eq!(read(b"\x1b[M !!x"), [pressed(Code::Char('x'), 0)]);
+        assert_eq!(one(b"\x1b[I"), Input::Focus(true));
+        assert_eq!(one(b"\x1b[O"), Input::Focus(false));
     }
 
     #[test]
@@ -551,7 +556,6 @@ mod tests {
         for reply in [
             &b"\x1b_Gi=1;ENOTSUPPORTED:no\x1b\\"[..],
             b"\x1b[?62;22c",
-            b"\x1b[I\x1b[O",
             b"\x1bP1$r0m\x1b\\",
             b"\x1b]52;c;aGk=\x07",
             b"\x1b[6;20;10t",
