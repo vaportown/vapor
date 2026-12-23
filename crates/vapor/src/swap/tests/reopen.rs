@@ -74,8 +74,8 @@ fn reopened(
 
 // [sessions.reopen] [limit.switch]
 /// A session comes back after a restart, or somebody opens it days later. By then its login has
-/// no room, and another login of its client has some. The session goes on there, unless the
-/// person turned "Switch logins at usage limits" off.
+/// no room, and another login of its client has some. The session goes on there. With "Switch
+/// logins at usage limits" off, it opens on its own login and waits.
 #[test]
 fn a_session_opens_again_on_a_login_that_has_room() {
     let dir = unique_temp_dir("reopened-on-a-full-login");
@@ -88,8 +88,8 @@ fn a_session_opens_again_on_a_login_that_has_room() {
         (ProviderKind::Codex, "Rex", true, Some("free")),
         (ProviderKind::Claude, "Vapor", true, Some("free")),
         (ProviderKind::Claude, "Rex", true, Some("free")),
-        (ProviderKind::Codex, "Vapor", false, None),
-        (ProviderKind::Claude, "Vapor", false, None),
+        (ProviderKind::Codex, "Vapor", false, Some("full")),
+        (ProviderKind::Claude, "Vapor", false, Some("full")),
         // All its sessions are on the login that has the Mac's slot.
         (ProviderKind::Antigravity, "Vapor", true, Some("free")),
         (ProviderKind::Antigravity, "Vapor", false, Some("free")),
@@ -113,15 +113,63 @@ fn a_session_opens_again_on_a_login_that_has_room() {
     }
 }
 
+// [sessions.reopen] [limit.wait]
+/// No login has room. Unlike a new session, one that opens again does so all the same: on its
+/// own login, where its conversation is, or on another if its own can't run it again.
+#[test]
+fn a_session_opens_again_although_no_login_has_room() {
+    use vapor_proto::{dispatch::Started, home::Family};
+    let dir = unique_temp_dir("reopened-without-room");
+    let cwd = dir.to_string_lossy().into_owned();
+    for (case, expected) in [
+        ("its login comes back", Some("full")),
+        ("its login is on hold", Some("free")),
+        ("its login lacks the model", Some("free")),
+        ("a new session", None),
+    ] {
+        let mut logins = full_and_free(ProviderKind::Claude, &dir);
+        logins[1].readiness = logins[0].readiness.clone();
+        let (mut config, _) = reopened("Vapor", &logins[0], &cwd, Path::new(""));
+        match case {
+            "its login is on hold" => {
+                logins[0].readiness = AccountReadiness::Limited {
+                    resets_at_secs: None,
+                    reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+                };
+            }
+            "its login lacks the model" => {
+                let (sonnet, opus) = ("claude-sonnet-5-6", "claude-opus-5-6");
+                offers(
+                    &dir,
+                    &[("full", "sonnet", sonnet, &[]), ("free", "opus", opus, &[])],
+                );
+                let (family, effort) = (Family::Opus, None);
+                config.started = Some((dir.to_path_buf(), Started { family, effort }));
+            }
+            "a new session" => config.resume = None,
+            _ => {}
+        }
+        let request = asks(&config);
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_claude_auth_check(|_| Some(true));
+        let lease = runner.acquire(request, None).unwrap();
+        let login = lease.map(|lease| lease.account_id.0);
+        assert_eq!(login.as_deref(), expected, "{case}");
+    }
+}
+
 // [sessions.reopen] [move.same-client]
 /// The conversation goes along. The daemon hears at once where it goes on, so the next
-/// reopening takes it from there.
+/// reopening takes it from there. One that can't be copied opens where it is, although that
+/// login is full.
 #[test]
 fn a_session_that_opens_on_another_login_keeps_its_conversation() {
-    for (client, by) in [
-        (ProviderKind::Codex, "Vapor"),
-        (ProviderKind::Codex, "Rex"),
-        (ProviderKind::Claude, "Rex"),
+    for (client, by, expected) in [
+        (ProviderKind::Codex, "Vapor", "free"),
+        (ProviderKind::Codex, "Rex", "free"),
+        (ProviderKind::Claude, "Rex", "free"),
+        // The other login has a file of its own for this conversation.
+        (ProviderKind::Codex, "Vapor", "full"),
     ] {
         let dir = unique_temp_dir("reopened-with-its-conversation");
         let cwd = dir.to_string_lossy().into_owned();
@@ -139,6 +187,12 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
         }});
         fs::create_dir_all(had.parent().unwrap()).unwrap();
         fs::write(&had, format!("{record}\n")).unwrap();
+        if expected == "full" {
+            let other = format!("rollout-2026-12-21T12-00-00-{CONVERSATION}.jsonl");
+            let other = dir.join("free/sessions/2026/12/21").join(other);
+            fs::create_dir_all(other.parent().unwrap()).unwrap();
+            fs::write(other, "{}\n").unwrap();
+        }
 
         let program = dir.join("client");
         let says = "#!/bin/sh\nstty -echo\nprintf 'ARGS:%s\\r\\n' \"$*\"\nexit 0\n";
@@ -164,10 +218,11 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
             screen.contains(&format!("resume {CONVERSATION}")),
             "{client:?}, opened by {by}:\n{screen}"
         );
-        let started = ("free".to_owned(), Some(CONVERSATION.to_owned()));
+        let started = (expected.to_owned(), Some(CONVERSATION.to_owned()));
         assert_eq!(told.try_recv(), Ok(started), "{client:?}, opened by {by}");
-        let [had, gets] = [had, gets].map(|file| fs::read_to_string(file).unwrap());
-        assert_eq!(gets, had, "{client:?}, opened by {by}");
+        let [had, gets] = [had, gets].map(|file| fs::read_to_string(file).ok());
+        let gets = gets.is_some_and(|gets| Some(gets) == had);
+        assert_eq!(gets, expected == "free", "{client:?}, opened by {by}");
     }
 }
 

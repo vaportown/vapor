@@ -2063,8 +2063,6 @@ async fn run_provider(
                 return Err("A resume requires the client that held the conversation.".into());
             }
             Some(resume) => {
-                // The conversation stays with its client, whichever harness leases.
-                config.allow_cross_provider = false;
                 config.resume = Some(resume);
                 config.initial_prompt = task
                     .facets

@@ -3693,28 +3693,41 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
 
         self.remember_what_it_resumes();
-        let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
-            let mut accounts = self.transport.list_accounts().unwrap_or_default();
-            let signed_out = self.signed_out_claude.borrow();
-            for account in &mut accounts {
-                if signed_out.contains(&account.id)
-                    && !vapor_core::ranking::operator_hold(&account.readiness)
-                {
-                    account.readiness = AccountReadiness::SignedOut;
-                }
+        let mut req = initial_req;
+        let mut stays = None;
+        loop {
+            let Some(lease) = self.acquire(req.clone(), None)? else {
+                return Err(stays.unwrap_or_else(|| self.no_login_to_start()));
+            };
+            let error = match self.spawn_for_lease(&lease, true) {
+                Ok(pty) => return Ok((lease, pty)),
+                Err(error) => error,
+            };
+            let _ = self.transport.release_lease(lease.token);
+            // Not every conversation can go to another login. Such a one opens on its own,
+            // even at its limit.
+            let own = |opens: ResumeConversation| opens.account == lease.account_id;
+            if self.opens().is_none_or(own) || req.exclude_accounts.contains(&lease.account_id) {
+                return Err(error);
             }
-            let now = now_secs();
-            let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
-            no_eligible_harness_error(self.config.provider, &accounts, now, offset)
-        })?;
+            stays.get_or_insert(error);
+            req.exclude_accounts.push(lease.account_id);
+        }
+    }
 
-        match self.spawn_for_lease(&initial_lease, true) {
-            Ok(pty) => Ok((initial_lease, pty)),
-            Err(e) => {
-                let _ = self.transport.release_lease(initial_lease.token);
-                Err(e)
+    fn no_login_to_start(&self) -> String {
+        let mut accounts = self.transport.list_accounts().unwrap_or_default();
+        let signed_out = self.signed_out_claude.borrow();
+        for account in &mut accounts {
+            if signed_out.contains(&account.id)
+                && !vapor_core::ranking::operator_hold(&account.readiness)
+            {
+                account.readiness = AccountReadiness::SignedOut;
             }
         }
+        let now = now_secs();
+        let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+        no_eligible_harness_error(self.config.provider, &accounts, now, offset)
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -7644,12 +7657,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let initial = replacement.is_none();
         // A session that opens again starts on its own login while that has room, else on
-        // another one of its client. All Antigravity sessions of a Mac share one login.
+        // another one of its client. When none has room, it opens at the limit, again on its
+        // own login first, and goes on as every session does at one. All Antigravity
+        // sessions of a Mac share one login.
         let opens = self.opens().filter(|_| initial);
         req.allow_cross_provider &= opens.is_none();
-        let mut own = opens
-            .map(|resume| resume.account)
+        let own_login = opens
+            .as_ref()
+            .map(|resume| resume.account.clone())
             .filter(|_| self.config.provider != ProviderKind::Antigravity);
+        let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
@@ -7671,13 +7688,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let excluded = request.exclude_accounts.clone();
-            let Some(lease) =
+            let lease = if at_limit {
+                self.acquire_at_limit(request, &before.accounts)?
+            } else {
                 self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
-            else {
+            };
+            let Some(lease) = lease else {
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
                 }
-                return Ok(None);
+                if at_limit || opens.is_none() {
+                    return Ok(None);
+                }
+                (own, at_limit) = (own_login.clone(), true);
+                continue;
             };
             if !current() {
                 self.transport.release_lease(lease.token)?;
@@ -7728,6 +7752,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 cb(&lease.account_id);
             }
         }
+    }
+
+    /// A login without room, for a session that opens again. It has to come back one day, and
+    /// it has to offer the session's model.
+    fn acquire_at_limit(
+        &self,
+        mut req: AcquireLeaseRequest,
+        accounts: &[AccountRecord],
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        let (picked, lists) = (self.picked(), self.lists());
+        let useless = accounts.iter().filter(|login| {
+            vapor_providers::interrupted::account_held(login)
+                || (picked.as_ref())
+                    .is_some_and(|started| lists.offer(&login.id, started.family).is_none())
+        });
+        let useless = useless.map(|login| login.id.clone());
+        req.exclude_accounts.extend(useless);
+        self.transport.acquire_at_limit(req)
     }
 
     /// Try the chosen release and level first, then the logins that offer less.
@@ -8307,8 +8349,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let kept = self.kept.borrow().get(&account.provider).cloned();
         let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
         if !foreign && let Some(started) = &self.picked() {
-            // The meters and offers can change after the lease.
-            if model_cache::room(account, started.family, now_secs()) != Room::Ready {
+            // The meters and offers can change after the lease. A session that opens again
+            // opens at a limit too.
+            let opens_again = include_initial_prompt && self.opens().is_some();
+            if !opens_again && model_cache::room(account, started.family, now_secs()) != Room::Ready
+            {
                 return Err(format!(
                     "This login has no room for {}. Try another login.",
                     started.family.name()

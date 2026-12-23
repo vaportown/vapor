@@ -7595,6 +7595,89 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         );
     }
 
+    // [sessions.reopen] [limit.wait]
+    /// Every login is full when a session opens again. It opens on its own login, where the
+    /// client refuses the sentence that continues the work, and waits there. Then it goes on
+    /// with its conversation on the first login that has room.
+    fn real_pty_a_session_that_opens_again_without_room_waits_for_some() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        let dir = unique_temp_dir("reopened-without-room");
+        let (cfg_a, cfg_b) = (dir.join("cfg-a"), dir.join("cfg-b"));
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let original = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        let projects_a = cfg_a.join("projects").join(&slug);
+        fs::create_dir_all(&projects_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let log = projects_a.join(format!("{original}.jsonl"));
+        fs::write(&log, "{}\n").unwrap();
+        let store = LocalPoolStore::in_memory();
+        let login = |id: &str, cfg: &Path, week| AccountRecord {
+            usage: Some(claude_reading(0, 5, week)),
+            ..make_claude_account(id, id, cfg)
+        };
+        for (id, cfg) in [("claude:a", &cfg_a), ("claude:b", &cfg_b)] {
+            store.upsert_account(login(id, cfg, 100)).unwrap();
+        }
+        let has_room = dir.join("b-has-room");
+        let pool = ChangingPool::new(store, has_room.clone(), login("claude:b", &cfg_b, 10));
+        // As Claude Code does at a limit, it saves the sentence and its refusal, and asks.
+        let first = frame_file(&dir, "menu-1", &weekly_limit_menu(1));
+        let second = frame_file(&dir, "menu-2", &weekly_limit_menu(2));
+        let waiting = frame_file(&dir, "waiting", samples::CLAUDE_LIMIT_WAIT);
+        let script_a = dir.join("mock_claude_a.sh");
+        write_executable_script(
+            &script_a,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\n\
+                 case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'A_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
+                 case \"$*\" in *'{CONTINUE_PROMPT}'*) ;; *) exit 9;; esac\n\
+                 now=$({STAMP})\n\
+                 printf '{{\"type\":\"user\",\"sessionId\":\"{original}\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"{CONTINUE_PROMPT}\"}}}}\\n' \"$now\" >> '{log}'\n\
+                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":\"usage_limit_reached\",\"sessionId\":\"{original}\",\"timestamp\":\"%s\",\"message\":{{\"model\":\"<synthetic>\",\"role\":\"assistant\",\"content\":\"You have hit your weekly limit.\"}}}}\\n' \"$now\" >> '{log}'\n\
+                 stty raw -echo\ncat '{first}'\ndd bs=3 count=1 >/dev/null 2>&1\n\
+                 cat '{second}'\ndd bs=1 count=1 >/dev/null 2>&1\n\
+                 printf '\\033]0;CHOSE_WAIT\\007'\ncat '{waiting}'\n: > '{has_room}'\nsleep 30\n",
+                log = log.display(),
+                has_room = has_room.display(),
+            ),
+        );
+        let script_b = resuming_client(&dir, "B", original, &slug, "B_RESUMED");
+
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-reopened-without-room".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.admission_timeout = Duration::from_secs(10);
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.resume = Some(vapor::swap::ResumeConversation {
+            id: original.into(),
+            account: AccountId("claude:a".into()),
+        });
+        config.initial_prompt = Some(CONTINUE_PROMPT.into());
+        let (family, effort) = (Family::Opus, None);
+        config.started = Some((dir.to_path_buf(), Started { family, effort }));
+        let clients = [script_a, script_b].map(|file| file.to_string_lossy().into_owned());
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, pool)
+            .with_spawn_customizer(move |login, mut spec| {
+                spec.program = clients[usize::from(login.id.0 == "claude:b")].clone();
+                spec
+            })
+            .run_with_writer(screen.clone(), None);
+        let captured = screen.as_string();
+        let outcome = outcome.unwrap_or_else(|error| panic!("{error}\n{captured}"));
+        for says in [
+            "No login has room. Vapor will try again",
+            "CHOSE_WAIT",
+            "B_RESUMED",
+        ] {
+            assert!(captured.contains(says), "no {says}:\n{captured}");
+        }
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(outcome.active_account_id.0, "claude:b");
+    }
+
     /// A startup message may look like the beginning of a menu. The next
     /// drafted turn can reach a limit before the first working frame.
     fn real_pty_codex_warning_after_a_submitted_turn_without_a_spinner() {
@@ -10975,6 +11058,12 @@ printf '%s' "$line" > received
             self.change();
             self.store.acquire_lease(req)
         }
+        fn acquire_at_limit(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            self.store.acquire_at_limit(req)
+        }
         fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
             self.store.renew_lease(token, ttl)
         }
@@ -11364,6 +11453,7 @@ exit 8
         real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff,
         real_pty_inbox_sends_no_enter_into_a_dialog_drawn_over_the_typed_message,
         real_pty_waits_at_the_limit_and_moves_when_a_harness_resets,
+        real_pty_a_session_that_opens_again_without_room_waits_for_some,
         real_pty_codex_warning_after_a_submitted_turn_without_a_spinner,
         real_pty_codex_refusal_above_the_weekly_meter_switches_once,
         real_pty_codex_refusal_after_an_approval_shortcut_switches_once,

@@ -13,8 +13,8 @@ use vapor_proto::{
 
 use crate::contracts::{Renewal, RoutingPolicy};
 use crate::ranking::{
-    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, is_account_eligible,
-    leaves_reserve, lifts_at, rank_key, timed_hold,
+    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, admits, leaves_reserve, lifts_at,
+    operator_hold, rank_key, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
@@ -146,6 +146,13 @@ pub enum SlotAdmission {
 impl SlotAdmission {
     /// A meter refresh can lift a limit, but cannot grant a different host's login.
     pub fn eligible(&self, acc: &AccountRecord, req: &AcquireLeaseRequest, now_secs: u64) -> bool {
+        acc.readiness == AccountReadiness::Ready
+            && !account_limit(acc, now_secs)
+            && self.admits(acc, req)
+    }
+
+    /// Whether `acc` could run the session if it had room.
+    fn admits(&self, acc: &AccountRecord, req: &AcquireLeaseRequest) -> bool {
         let host = match (self, acc.provider) {
             (SlotAdmission::Unavailable, vapor_proto::ProviderKind::Antigravity) => return false,
             (SlotAdmission::Owner(owner), vapor_proto::ProviderKind::Antigravity) => {
@@ -156,13 +163,7 @@ impl SlotAdmission {
             }
             _ => &req.host_id,
         };
-        is_account_eligible(
-            acc,
-            host,
-            &req.exclude_accounts,
-            req.has_queued_images,
-            now_secs,
-        )
+        admits(acc, host, &req.exclude_accounts, req.has_queued_images)
     }
 }
 
@@ -656,28 +657,62 @@ impl PoolLedger {
                     .reserve
                     .is_none_or(|holders| leaves_reserve(acc, holders, now_secs))
             })
-            .min_by_key(|acc| (acc.provider != req.provider, rank_key(acc, now_secs)))?;
-        let (account_id, provider) = (chosen.id.clone(), chosen.provider);
+            .min_by_key(|acc| (acc.provider != req.provider, rank_key(acc, now_secs)))?
+            .id
+            .clone();
+        self.grant(req, chosen, now_secs)
+    }
 
+    /// Leases a login of the request's own client although it has no room, the one that gets
+    /// room first. A session that opens again while every login is full waits there.
+    pub fn acquire_at_limit(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        now_secs: u64,
+        slot: &SlotAdmission,
+    ) -> Option<Lease> {
+        self.expire_limits(now_secs);
+        let (_, first) = self
+            .accounts()
+            .filter(|acc| acc.provider == req.provider && slot.admits(acc, req))
+            .filter(|acc| !operator_hold(&acc.readiness))
+            .filter_map(|acc| {
+                let refused = match acc.readiness {
+                    AccountReadiness::Ready => 0,
+                    // Nobody knows when a login without a time gets room. Try it last.
+                    AccountReadiness::Limited { resets_at_secs, .. } => {
+                        resets_at_secs.unwrap_or(u64::MAX)
+                    }
+                    _ => return None,
+                };
+                let full = account_limit_until(acc, now_secs).unwrap_or(0);
+                Some((refused.max(full), acc.id.clone()))
+            })
+            .min()?;
+        self.grant(req, first, now_secs)
+    }
+
+    fn grant(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        account_id: AccountId,
+        now_secs: u64,
+    ) -> Option<Lease> {
         let token = LeaseToken(self.next_token);
         self.next_token = self.next_token.checked_add(1)?;
-
+        let (_, account) = self.accounts.get_mut(&account_id)?;
+        count_session(account, req.tier);
         let lease = Lease {
             token,
             session_id: req.session_id.clone(),
             host_id: req.host_id.clone(),
-            account_id: account_id.clone(),
-            provider,
+            account_id,
+            provider: account.provider,
             tier: req.tier,
             acquired_at_secs: now_secs,
             expires_at_secs: now_secs.saturating_add(req.ttl_secs),
         };
-
         self.leases.insert(token, lease.clone());
-        if let Some((_, acc)) = self.accounts.get_mut(&account_id) {
-            count_session(acc, req.tier);
-        }
-
         Some(lease)
     }
 
@@ -1709,6 +1744,82 @@ mod tests {
         assert!(ledger.get_account(&AccountId("claude:a".into())).is_none());
         assert!(ledger.leases().next().is_none());
         ledger.verify_invariants().unwrap();
+    }
+
+    // [limit.wait]
+    #[test]
+    fn a_session_that_opens_again_gets_the_login_that_has_room_first() {
+        let limited = |resets_at_secs| AccountReadiness::Limited {
+            resets_at_secs,
+            reason: LIMIT_SEEN.into(),
+        };
+        let row = |id: &str, readiness| AccountRecord {
+            readiness,
+            ..make_account(id, ProviderKind::Claude)
+        };
+        let mut full_week = make_account("full", ProviderKind::Claude);
+        full_week.usage = Some(UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: None,
+            weekly: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints::FULL,
+                resets_at_secs: Some(400),
+                window_secs: 604_800,
+            }),
+            groups: vec![],
+            earned_reset_available: false,
+        });
+        let mut elsewhere = row("elsewhere", limited(Some(110)));
+        elsewhere.pinned_host = Some(HostId("another-mac".into()));
+        let mut ledger = PoolLedger::new();
+        for account in [
+            row("unknown", limited(None)),
+            row("later", limited(Some(500))),
+            full_week,
+            row("sooner", limited(Some(300))),
+            row("signed-out", AccountReadiness::SignedOut),
+            row(
+                "held",
+                AccountReadiness::Held {
+                    reason: "by hand".into(),
+                },
+            ),
+            row(
+                "held-until",
+                crate::ranking::hold_readiness("by hand".into(), Some(120)),
+            ),
+            elsewhere,
+            AccountRecord {
+                readiness: limited(Some(110)),
+                ..make_account("codex", ProviderKind::Codex)
+            },
+        ] {
+            ledger.upsert_account(account);
+        }
+        let mut req = make_req("s", ProviderKind::Claude, ModelTier::Standard);
+        req.allow_cross_provider = true;
+        assert!(
+            ledger
+                .acquire(&req, 100, &RoutingPolicy::default())
+                .is_none()
+        );
+        for next in ["sooner", "full", "later", "unknown"] {
+            let lease = ledger
+                .acquire_at_limit(&req, 100, &SlotAdmission::ByPin)
+                .unwrap();
+            assert_eq!(lease.account_id.0, next);
+            assert_eq!(
+                ledger
+                    .get_account(&lease.account_id)
+                    .unwrap()
+                    .active_sessions,
+                1
+            );
+            ledger.verify_invariants().unwrap();
+            req.exclude_accounts.push(lease.account_id);
+        }
+        let none = ledger.acquire_at_limit(&req, 100, &SlotAdmission::ByPin);
+        assert!(none.is_none(), "{none:?}");
     }
 
     #[test]
