@@ -86,7 +86,7 @@ struct Seen {
     key: String,
     /// Counts the rows of one item, also those that the edge hides.
     nth: usize,
-    /// A question has its words: the same prompt with another command in it is a new question.
+    /// A changed question or a button with a new label needs another look.
     words: String,
     asks: bool,
     more: bool,
@@ -148,11 +148,7 @@ impl Targets {
         let mut counts = HashMap::new();
         let mut rows = Vec::with_capacity(frame.rows.len());
         for row in &frame.rows {
-            let words = if row.which == Which::Queue {
-                words(row)
-            } else {
-                String::new()
-            };
+            let words = words(row);
             let item = row.item();
             let count = counts.entry(item).or_insert(0);
             let nth = row.cut.before + *count;
@@ -236,12 +232,18 @@ impl Targets {
     }
 }
 
-/// The words that matter. An age changes by itself, and is dim.
+/// Titles and ages can change without changing the action. Button labels count
+/// everywhere, even when dim, as do the words of the offer to write summaries.
 fn words(row: &Row) -> String {
+    let offer = row.which == Which::Sessions && row.asks;
     row.spots
         .iter()
         .filter_map(|s| match &s.what {
-            What::Words(text, tone) if *tone != Tone::Dim => Some(text.as_str()),
+            What::Words(text, tone)
+                if s.tap.is_some() || offer || row.which == Which::Queue && *tone != Tone::Dim =>
+            {
+                Some(text.as_str())
+            }
             What::Words(..) | What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
         })
         .collect()
@@ -421,6 +423,122 @@ mod tests {
         assert!(enter(&["b", "c", "d"], "c", 6_000, true));
         // It went to another item by itself.
         assert!(!enter(&["b", "d"], "d", 7_000, true));
+    }
+
+    // [screen.guard]
+    #[test]
+    fn end_and_enter_cannot_turn_on_summaries_before_the_price_is_shown() {
+        let key = |code| Input::Key(Key::plain(code));
+        for (cols, rows) in [(40, 8), (40, 24), (60, 24), (80, 24)] {
+            let mut home = sample::morning(0);
+            home.summaries = Summaries::NotAsked;
+            let mut screen = Screen::new(parts(), None, None);
+            screen.clock(sample::NOW, 0);
+            screen.resize(cols, rows);
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+            screen.input(
+                Input::Key(Key {
+                    ctrl: true,
+                    ..Key::plain(Code::Char('f'))
+                }),
+                500,
+            );
+            screen.frame();
+            screen.effects();
+            // Both keys arrived in the same read. No frame went out between them.
+            screen.input_at(key(Code::End), 1_000, 1_000);
+            screen.input_at(key(Code::Enter), 1_000, 1_000);
+            assert!(screen.effects().is_empty());
+            let frame = screen.prepare();
+            let offer = &frame.rows[frame.target().unwrap()];
+            assert_eq!(offer.key, "offer");
+            if rows == 8 {
+                // Only the beginning fits, however long it stands there.
+                let tap = Input::Tap {
+                    col: offer.start,
+                    row: offer.y,
+                };
+                screen.shown(2_000);
+                screen.input(tap, 2_500);
+                assert!(screen.effects().is_empty());
+                screen.input(key(Code::Enter), 3_000);
+                assert!(screen.effects().is_empty());
+                // The search field alone cannot stand in for the offer.
+                screen.input(Input::Wheel { col: 3, by: -100 }, 3_100);
+                let frame = screen.frame();
+                assert_eq!(frame.rows[frame.target().unwrap()].key, "find");
+                screen.input(key(Code::Enter), 3_600);
+                assert!(screen.effects().is_empty());
+                screen.resize(cols, 24);
+            }
+            let frame = screen.prepare();
+            let words = frame
+                .rows
+                .iter()
+                .filter(|r| r.asks)
+                .flat_map(|r| &r.spots)
+                .filter_map(|s| match &s.what {
+                    What::Words(text, _) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert!(words.join(" ").contains("cents a day"), "{words:?}");
+            screen.shown(4_000);
+            screen.input_at(key(Code::Enter), 4_500, 4_399);
+            assert!(screen.effects().is_empty());
+            screen.input(key(Code::Enter), 4_799);
+            assert!(matches!(
+                screen.effects().as_slice(),
+                [Effect::Ask(_, HomeRequest::Summaries { on: true })]
+            ));
+        }
+    }
+
+    // [screen.guard]
+    #[test]
+    fn a_tap_on_pause_cannot_resume_a_mission_that_just_paused() {
+        use vapor_proto::home::{MissionAct, MissionState};
+
+        let all = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let button = |frame: &Frame, label: &str| {
+            frame
+                .rows
+                .iter()
+                .find_map(|row| {
+                    let spot = row.spots.iter().find(|s| {
+                    matches!(&s.what, What::Words(text, _) if text.as_str().trim() == label)
+                })?;
+                    Some((spot.x, row.y))
+                })
+                .unwrap()
+        };
+        let mut home = sample::quiet();
+        home.missions = sample::busy().missions;
+        home.missions.truncate(1);
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.daemon(all(home.clone()), 0);
+        let (col, row) = button(screen.frame(), "1 mission active");
+        screen.input(Input::Tap { col, row }, 500);
+        screen.input(Input::Key(Key::plain(Code::Right)), 600);
+        let (col, row) = button(screen.frame(), "Pause");
+        home.missions[0].state = MissionState::Paused;
+        screen.daemon(all(home), 1_500);
+        assert_eq!(button(screen.frame(), "Resume"), (col, row));
+        screen.effects();
+        screen.input(Input::Tap { col, row }, 1_899);
+        assert!(screen.effects().is_empty());
+        screen.input(Input::Tap { col, row }, 2_299);
+        assert!(matches!(
+            screen.effects().as_slice(),
+            [Effect::Ask(
+                _,
+                HomeRequest::Mission {
+                    act: MissionAct::Resume,
+                    ..
+                }
+            )]
+        ));
     }
 
     // [screen.guard]
