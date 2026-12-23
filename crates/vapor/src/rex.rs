@@ -73,8 +73,8 @@ pub(crate) async fn start() -> Result<(), String> {
                 _ if Platform::current() == Platform::MacOs => come_forward().await,
                 // Without an app, a server is enough. It stays when this command ends.
                 Some(rex) => ask(&rex, &["server", "start"]).await,
-                None => {}
-            }
+                None => false,
+            };
             return Ok(());
         }
         // The daemon finds it in a moment, or says what is wrong.
@@ -85,22 +85,22 @@ pub(crate) async fn start() -> Result<(), String> {
     Err(format!("{says} {fix}"))
 }
 
-/// Brings Rex's window in front of this terminal. Only a Mac does that for a program.
-pub(crate) async fn come_forward() {
-    if Platform::current() == Platform::MacOs {
-        ask(Path::new("/usr/bin/open"), &["-a", "Rex"]).await;
-    }
+/// Brings Rex's window in front of this terminal, and opens its app for that. False where the
+/// person has to do it: only a Mac does that for a program.
+pub(crate) async fn come_forward() -> bool {
+    Platform::current() == Platform::MacOs && ask(Path::new("/usr/bin/open"), &["-a", "Rex"]).await
 }
 
-/// Runs a program that has nothing to say and may take a moment.
-async fn ask(program: &Path, args: &[&str]) {
+/// Runs a program that has nothing to say and may take a moment. Returns whether it worked.
+async fn ask(program: &Path, args: &[&str]) -> bool {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _ = tokio::time::timeout(Duration::from_secs(3), command.status()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(3), command.status()).await;
+    matches!(ended, Ok(Ok(status)) if status.success())
 }
 
 /// Searches `PATH` and the standard macOS Rex.app bundle location for the `rex` binary.

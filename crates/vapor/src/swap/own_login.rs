@@ -74,6 +74,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .or_else(|| self.picked().filter(|_| client == self.config.provider))
     }
 
+    /// Whether the login that the session runs on has room. It runs on this machine, by whatever
+    /// name the login's pin knows it.
+    pub(super) fn own_eligible(&self, login: &AccountRecord, now: u64) -> bool {
+        let here = login.pinned_host.as_ref().unwrap_or(&self.config.host_id);
+        ranking::is_account_eligible(login, here, &[], false, now)
+    }
+
     pub(super) fn own_login_returned(&self, accounts: &[AccountRecord], now: u64) -> bool {
         let mut wait = self.own_wait.borrow_mut();
         let Some(wait) = wait.as_mut() else {
@@ -83,8 +90,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             wait.blocked = true;
             return false;
         };
-        let eligible =
-            vapor_core::ranking::is_account_eligible(login, &self.config.host_id, &[], false, now);
+        let eligible = self.own_eligible(login, now);
         wait.blocked = matches!(
             login.readiness,
             AccountReadiness::Held { .. } | AccountReadiness::SignedOut
@@ -278,7 +284,7 @@ impl Attempts {
         }
         let now = Instant::now();
         let mut worked =
-            at_work(view.classification) || client.native_activity() == SessionActivity::Working;
+            at_work(view.classification) || client.turn_activity() == SessionActivity::Working;
         // A repaint can increment the epoch even when it restores the
         // original refusal. The log can still prove another failed turn.
         let mut refused = client.screen_digest != sent.digest
@@ -333,7 +339,7 @@ impl LivePty {
         };
         editor
             && self.output_current()
-            && self.native_activity() == SessionActivity::Idle
+            && self.turn_activity() == SessionActivity::Idle
             && !self.reserved()
             && !view.recap_card
             && !view.model_change
@@ -406,7 +412,7 @@ impl LivePty {
             return Ok(false);
         };
         let epoch = self.screen.screen_epoch();
-        let progress = self.progress_seq;
+        let progress = self.turn_progress();
         let delay = config.pace.enter_delay;
         if !self.handoff_allowed(host, config.answer_status_query)? {
             self.blocked_handoff =
@@ -424,8 +430,8 @@ impl LivePty {
         let safe = |pty: &Self| {
             let view = ScreenView::read(pty);
             current()
-                && pty.progress_seq == progress
-                && pty.native_activity() == SessionActivity::Idle
+                && pty.turn_progress() == progress
+                && pty.turn_activity() == SessionActivity::Idle
                 && !at_work(view.classification)
                 && view.classification
                     != ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
@@ -598,4 +604,44 @@ fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
         login.readiness = AccountReadiness::Ready;
         assert!(returned(&login));
     }
+}
+
+// [limit.wait] On Linux an imported Antigravity login is pinned to the machine by its name, while
+// a session calls the machine "local". The person holds the login right after the refusal.
+#[cfg(all(test, unix))]
+#[test]
+fn a_login_pinned_to_this_machine_by_its_name_is_back_after_its_reset_and_a_hold() {
+    let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
+        "id":"agy:local", "provider":"antigravity", "label":"Test", "readiness":"ready",
+        "pinned_host":"the-name-of-this-machine",
+        "active_sessions":0,"active_frontier_sessions":0,"supports_images":false,
+    }))
+    .unwrap();
+    let reading = |at, used| {
+        Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(used),
+                resets_at_secs: Some(9_000),
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        })
+    };
+    let mut config = RunnerConfig::new(login.provider, "/work");
+    config.host_id = HostId("local".into());
+    let runner = PtySessionRunner::new(config, crate::client::LocalPoolStore::in_memory());
+    runner
+        .own_wait
+        .replace(Some(OwnWait::new(&login, 100, None, 0)));
+    let returned = |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);
+    login.usage = reading(90, 9_000);
+    login.readiness = AccountReadiness::Held {
+        reason: "On hold".into(),
+    };
+    assert!(!returned(&login));
+    login.usage = reading(110, 800);
+    assert!(!returned(&login));
+    login.readiness = AccountReadiness::Ready;
+    assert!(returned(&login));
 }

@@ -7,7 +7,7 @@
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
-use super::live::{Facts, Lines};
+use super::live::{Facts, Lines, Pulls};
 use crate::http::Peer;
 use crate::state::DaemonState;
 use futures_util::future::BoxFuture;
@@ -215,7 +215,8 @@ impl Eyes {
             {
                 let session = seen.entry(id.clone()).or_insert_with(Seen::new);
                 let recent = session.read(&state, &id, tiles.contains(&id));
-                found.push((id, recent, session.facts()));
+                let facts = session.facts(&state, &id);
+                found.push((id, recent, facts));
             }
             (seen, turn, found)
         }))
@@ -467,6 +468,7 @@ pub(super) fn is_unused(state: &DaemonState, session: &str) -> bool {
 struct Seen {
     place: Option<Place>,
     record: Option<Record>,
+    pulls: Pulls,
     /// Whether the screen had room for its words at the last reading.
     tile: bool,
     /// When it was read last.
@@ -481,6 +483,7 @@ impl Seen {
         Self {
             place: None,
             record: None,
+            pulls: Pulls::default(),
             tile: false,
             last: now,
             again: now,
@@ -493,8 +496,9 @@ impl Seen {
         look.contains(id)
     }
 
-    fn facts(&self) -> Facts {
+    fn facts(&mut self, state: &DaemonState, session: &str) -> Facts {
         Facts {
+            pull: self.pulls.read(state, session),
             doing: self.record.as_ref().and_then(Record::doing),
         }
     }
@@ -520,7 +524,7 @@ impl Seen {
         let record = self.record.as_mut()?;
         record.follow_rollout(|| self.place.as_ref()?.find(state));
         let moments = match record.read(tile && !opened) {
-            Ok(new) if tile && (new || opened) => record.moments().collect(),
+            Ok(new) if tile && (new || opened) => record.moments(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.record = None;
                 Vec::new()
