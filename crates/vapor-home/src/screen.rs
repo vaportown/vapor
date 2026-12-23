@@ -62,7 +62,7 @@ const TALL: u16 = 38;
 /// The rows of most requests.
 const ASKED: usize = 5;
 /// From this width on, a row has room for the names of keys, such as `Shift+Tab`.
-const WORDS: u16 = 63;
+const KEY_NAMES: u16 = 63;
 /// Rows that the sessions keep while the others want more: four of them, and the count of the
 /// rest.
 const SOME: usize = 5;
@@ -920,7 +920,7 @@ impl Screen {
         // Some parts name the key and some have its sign. In a tight row, it is the sign.
         for piece in &mut line.right {
             if let Piece::Text { text, .. } = piece
-                && main.width < WORDS
+                && main.width < KEY_NAMES
                 && let Some(does) = text.strip_prefix("Enter ")
             {
                 *text = format!("↵ {does}");
