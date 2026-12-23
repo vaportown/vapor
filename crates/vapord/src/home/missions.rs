@@ -8,7 +8,7 @@
 //! wakes that program.
 
 use super::actions::{self, NewSession};
-use super::{No, Reply, models};
+use super::{No, Reply, models, usage};
 use crate::events_v2::Guard;
 use crate::http::PrivateJson;
 use crate::state::DaemonState;
@@ -67,6 +67,7 @@ pub(crate) fn move_old(state: &DaemonState, db: &VaporStore) {
         Ok(unread) => unread.iter().for_each(|line| eprintln!("vapord: {line}")),
         Err(e) => eprintln!("vapord: the Missions from before 0.8 couldn't be moved: {e}"),
     }
+    let _ = usage::managed(state, db);
 }
 
 // ---- What the screen shows ----
@@ -192,7 +193,8 @@ pub(crate) async fn start(
     };
     let daemon = state.clone();
     let mission = db(state, move |db, now| {
-        let (mission, first) = db.create_mission(&new, now)?;
+        let (mission, first) =
+            usage::change_activity(&daemon, db, true, || db.create_mission(&new, now))?;
         if first {
             let choice = Choice {
                 target: Target::Mission,
@@ -247,8 +249,14 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 
 /// The program in `crate::missions` opens and closes the panes that this asks for.
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
-    let host = state.host_id().0.clone();
-    db(state, move |db, now| db.set_mission(&host, &id, act, now)).await?;
+    let daemon = state.clone();
+    db(state, move |db, now| {
+        let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
+        usage::change_activity(&daemon, db, starts, || {
+            db.set_mission(&daemon.host_id().0, &id, act, now)
+        })
+    })
+    .await?;
     changed(state);
     Ok(())
 }
@@ -263,11 +271,14 @@ pub(crate) async fn chat(state: &DaemonState, id: String) -> Result<String, No> 
         Some(Some((mission, Role::Chat))) => mission.to_owned(),
         Some(_) => return Ok(id),
     };
-    let host = state.host_id().0.clone();
+    let daemon = state.clone();
     let mission = db(state, move |db, now| match db.mission_record(&mission)? {
-        Some(m) if m.status == Status::Archived => db
-            .set_mission(&host, &m.id, MissionAct::Pause, now)
-            .map(Some),
+        Some(m) if m.status == Status::Archived => {
+            usage::change_activity(&daemon, db, false, || {
+                db.set_mission(&daemon.host_id().0, &m.id, MissionAct::Pause, now)
+            })
+            .map(Some)
+        }
         other => Ok(other),
     });
     let mission = mission.await?;
