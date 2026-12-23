@@ -38,7 +38,6 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/history/session-summaries", post(chapters::summaries))
         .route("/v1/history/apply", post(apply))
         .route("/v1/history/plan", post(plan))
-        .route("/v1/history/embed", post(embed_next))
         .route("/v1/history/forget", post(forget))
         .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
 }
@@ -135,81 +134,13 @@ async fn read(
         Ok(true) => {}
     }
     let host = state.host_id().0.clone();
-    query.q = match state.checked_name_text(history::scrub(&query.q)).await {
-        Ok(q) => q,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let mut embedding = None;
-    if query.hybrid && !query.q.trim().is_empty() {
-        let probe_path = path.clone();
-        let probe_host = host.clone();
-        let probe = history::Query {
-            q: String::new(),
-            project: query.project.clone(),
-            after: query.after,
-            before: query.before,
-            ..Default::default()
-        };
-        let ready = crate::blocking::run(move || {
-            Ok::<bool, vapor_search::SearchError>(
-                vapor_os::embedding_power::may_query()
-                    && SearchIndex::open_history(&probe_path, false)?
-                        .history_vectors_ready(&probe_host, &probe)?,
-            )
-        })
-        .await;
-        if matches!(ready, Ok(Ok(true))) {
-            embedding = crate::workspace_http::embed_texts(
-                &state,
-                std::slice::from_ref(&query.q),
-                "query",
-                true,
-            )
-            .await
-            .and_then(|v| v.into_iter().next());
-        }
-    }
+    query.q = history::scrub(&query.q);
     let page = crate::blocking::run(move || {
-        SearchIndex::open_history(&path, false)?.history_page_with_vector(
-            &host,
-            &query,
-            embedding.as_ref().map(|(v, b)| vapor_search::QueryVector {
-                model: history::vectors::GENERATION,
-                int8: v,
-                bits: b,
-            }),
-        )
+        SearchIndex::open_history(&path, false)?.history_page(&host, &query)
     })
     .await;
     match page {
-        Ok(Ok(mut page)) => {
-            // A protected value may have been registered after these rows were written.
-            if state.connections_on() {
-                for item in &mut page.items {
-                    let Ok(checked) = state
-                        .checked_name_text(std::mem::take(&mut item.excerpt))
-                        .await
-                    else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    };
-                    item.excerpt = checked;
-                    if let Some(project) = &mut item.project {
-                        let Ok(checked) = state.checked_name_text(std::mem::take(project)).await
-                        else {
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                        };
-                        *project = checked;
-                    }
-                }
-                for project in &mut page.projects {
-                    let Ok(checked) = state.checked_name_text(std::mem::take(project)).await else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    };
-                    *project = checked;
-                }
-            }
-            ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response()
-        }
+        Ok(Ok(page)) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
         Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -241,26 +172,20 @@ async fn plan(
     process(&state, batch, false).await
 }
 
-async fn process(state: &DaemonState, mut batch: history::Batch, persist: bool) -> Response {
+async fn process(state: &DaemonState, batch: history::Batch, persist: bool) -> Response {
     if !history::valid_session(&batch.session_id) || batch.changes.len() > history::MAX_DOCS {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let texts = batch
+    let mut texts = batch
         .changes
-        .iter_mut()
+        .iter()
         .filter_map(|c| match c {
             history::Change::Upsert { text, .. } => Some(text),
             _ => None,
         })
-        .chain(batch.project.iter_mut());
-    for text in texts {
-        if text.len() > history::MAX_TEXT {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        *text = match state.checked_name_text(std::mem::take(text)).await {
-            Ok(value) => value,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+        .chain(&batch.project);
+    if texts.any(|text| text.len() > history::MAX_TEXT) {
+        return StatusCode::BAD_REQUEST.into_response();
     }
     let path = state.database_path().map(|p| history::path(&p));
     let host = state.host_id().0.clone();
@@ -355,76 +280,6 @@ async fn forget(
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
-async fn embed_next(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Origin,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(response) = refusal(&state, &guard, &headers, peer) {
-        return response;
-    }
-    static INFERENCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let Ok(_permit) = INFERENCE.try_acquire() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    };
-    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
-        return Json(json!({"status":"no_index","embedded":0})).into_response();
-    };
-    let host = state.host_id().0.clone();
-    let (candidate_path, candidate_host) = (path.clone(), host.clone());
-    let pending = crate::blocking::run(move || {
-        if !candidate_path
-            .try_exists()
-            .map_err(|_| vapor_search::SearchError::Index("Prompt history unavailable".into()))?
-        {
-            return Ok(None);
-        }
-        SearchIndex::open_history(&candidate_path, false)?
-            .pending_history_passages(&candidate_host)
-            .map(Some)
-    })
-    .await;
-    let Ok(Ok(passages)) = pending else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Some(passages) = passages else {
-        return Json(json!({"status":"no_index","embedded":0})).into_response();
-    };
-    if passages.is_empty() {
-        return Json(json!({"status":"current","examined":0,"embedded":0})).into_response();
-    }
-    let ready = crate::blocking::run(vapor_os::embedding_power::may_backfill)
-        .await
-        .unwrap_or(false);
-    if !ready {
-        return Json(json!({"status":"deferred_power","embedded":0})).into_response();
-    }
-    let mut texts = Vec::with_capacity(passages.len());
-    for passage in &passages {
-        let Ok(checked) = state.checked_name_text(passage.text.clone()).await else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        };
-        texts.push(checked);
-    }
-    let Some(vectors) = crate::workspace_http::embed_texts(&state, &texts, "document", true).await
-    else {
-        return Json(json!({"status":"model_unavailable","examined":texts.len(),"embedded":0}))
-            .into_response();
-    };
-    match crate::blocking::run(move || {
-        SearchIndex::open_history(&path, false)?.write_history_vectors(&host, &passages, &vectors)
-    })
-    .await
-    {
-        Ok(Ok(written)) => {
-            Json(json!({"status":"ready","examined":texts.len(),"embedded":written}))
-                .into_response()
-        }
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,15 +539,6 @@ mod tests {
             .status(),
             StatusCode::OK
         );
-        let reply = send("/v1/history/embed", "owner-fixture", json!({}))
-            .await
-            .unwrap();
-        assert_eq!(reply.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["status"],
-            "no_index"
-        );
         assert_eq!(
             send("/v1/history/apply", &token, body.clone())
                 .await
@@ -788,10 +634,6 @@ mod tests {
                 .await
                 .unwrap();
             let meta: vapor_events::Meta = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                meta.has_feature(vapor_proto::search::HISTORY_HYBRID_FEATURE),
-                expected
-            );
             assert_eq!(meta.has_feature(vapor_proto::chapters::FEATURE), expected);
             assert_eq!(
                 meta.has_feature(vapor_proto::chapters::TIMELINE_FEATURE),

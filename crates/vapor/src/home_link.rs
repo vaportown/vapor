@@ -292,8 +292,10 @@ impl Daemon {
             return Err(Failed::Connect);
         }
         let mut head = format!(
-            "{target} HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n",
-            self.at.host_header()
+            "{target} HTTP/1.0\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n{}: {}\r\n",
+            self.at.host_header(),
+            wire::PROCESS,
+            std::process::id()
         );
         if let Some(json) = json {
             head.push_str(&format!(

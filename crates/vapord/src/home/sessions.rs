@@ -75,31 +75,44 @@ fn open(state: &DaemonState, layout: Option<&Layout>) -> (Vec<Group>, Vec<Sessio
 /// without any words.
 pub(crate) async fn find_closed(state: &DaemonState, words: String) -> Reply {
     let state = state.clone();
-    crate::blocking::run(move || closed(&state, &words))
+    crate::blocking::run(move || matching(&state, &words, false))
         .await
         .map(|(sessions, chapters)| HomeReply::Found { sessions, chapters })
         .map_err(|_| No::new(Refusal::Failed, "Vapor couldn't read the closed sessions."))
 }
 
-fn closed(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
+/// The best open and closed sessions for these words. It reads the database.
+pub(crate) fn search(state: &DaemonState, words: &str) -> (Vec<Session>, Vec<Chapter>) {
+    let (mut sessions, chapters) = matching(state, words, true);
+    wait_for_answers(&super::needs::read(state), &mut sessions);
+    (sessions, chapters)
+}
+
+fn matching(state: &DaemonState, words: &str, open_too: bool) -> (Vec<Session>, Vec<Chapter>) {
     let query = Query::new(words);
-    let panes = Panes::of(None);
-    let (mut rows, mut seen) = (Vec::new(), HashSet::new());
+    let layout = rex_link::layout(state);
+    let panes = Panes::of(layout.as_deref());
+    let is_closed = |session: &Session| session.state == SessionState::Closed;
+    let mut rows = Vec::new();
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
-            let Some(id) = conversation(task) else {
-                continue;
-            };
-            if state_of(task) != SessionState::Closed {
-                seen.insert(id);
-            } else if mission_of(task).is_none() {
-                rows.push((session(task, &panes), id));
+            let session = session(task, &panes);
+            match conversation(task) {
+                // A mission lists its closed sessions itself.
+                Some(_) if is_closed(&session) && session.mission.is_some() => {}
+                Some(id) => rows.push((session, id)),
+                // It has only just started, so its conversation has no ID yet.
+                None if !is_closed(&session) => rows.push((session, task.id.clone())),
+                None => {}
             }
         }
     });
-    rows.sort_by_key(|(session, _)| Reverse(session.updated));
-    // A conversation may have a record for each time it was resumed. The newest stands for all.
+    rows.sort_by_key(|(session, _)| (is_closed(session), Reverse(session.updated)));
+    // A conversation may have a record for each time it was resumed. The open one stands for
+    // all, or else the newest.
+    let mut seen = HashSet::new();
     rows.retain(|(_, id)| seen.insert(id.clone()));
+    rows.retain(|(session, _)| open_too || is_closed(session));
 
     let mut found = Vec::new();
     // A few at a time, so that a feed never waits until all of them are read.

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::{
@@ -43,7 +43,6 @@ use vapor_proto::{
     PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
-use crate::plugins::PluginRegistry;
 use crate::rex_client::{BlockProcess, CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
@@ -110,10 +109,6 @@ fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
-const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
-/// How long a `name_task` plugin may take. Naming never holds anything up, so this is
-/// generous enough for a plugin that asks a model. A timeout preserves an established name.
-const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most finished panes checked for reuse on one dispatch.
 const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
@@ -126,28 +121,6 @@ pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Runtime summary returned by `GET /v1/routing`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutingStatus {
-    pub config_path: Option<String>,
-    pub rule_count: usize,
-    pub bucket_count: usize,
-    pub route_dispatch_plugin: Option<String>,
-}
-
-#[derive(Serialize)]
-struct RouteDispatchPluginRequest<'a> {
-    action: &'static str,
-    prompt: &'a str,
-    explicit_project: Option<&'a str>,
-    explicit_cwd: Option<&'a str>,
-    provider: ProviderKind,
-    known_projects: &'a [ProjectInfo],
-    rex_sessions: &'a [RexSessionInfo],
-    accounts: &'a [AccountRecord],
-    default_plan: &'a RoutePlan,
-}
 
 /// Loads declarative routing configuration from `<home>/.config/vapor/routing.toml`
 /// (falling back to `routing.json`). Fails open to `RoutingConfig::default()` if absent or malformed.
@@ -251,7 +224,6 @@ pub(crate) const REX_PREFLIGHT_FAILED: &str =
 
 enum LaunchSource<'a> {
     Direct,
-    Forum(&'a vapor_proto::ForumDispatchRequest),
     Panel(&'a str),
 }
 
@@ -355,6 +327,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    trouble: crate::probe::Trouble,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
     local_leases: LocalLeases,
@@ -364,8 +337,6 @@ struct RuntimeNotes {
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
-    /// `search.db` beside `vapor.db`, opened on first use.
-    search: std::sync::OnceLock<Arc<vapor_search::SearchHandle>>,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
@@ -404,18 +375,6 @@ struct RuntimeNotes {
     scoped: crate::scoped_settings::ScopedNotes,
 }
 
-pub(crate) struct NoTriggers {
-    pub(crate) runs: NoRuns,
-}
-
-pub(crate) struct NoRuns;
-
-impl NoRuns {
-    pub(crate) fn running(&self) -> usize {
-        0
-    }
-}
-
 /// The session Rex was last asked to show, and what it answered.
 struct RecentFocus {
     task: String,
@@ -440,6 +399,7 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            trouble: crate::probe::Trouble::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
@@ -452,7 +412,6 @@ impl Default for RuntimeNotes {
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
-            search: std::sync::OnceLock::new(),
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
@@ -538,7 +497,6 @@ enum MeterUpdate {
 }
 
 struct DaemonStateInner {
-    plugins: Arc<PluginRegistry>,
     /// A waiter can reuse the pass that held this lock. None covers
     /// the whole pool, Some covers only the named rotation candidates.
     probe_lock: Arc<Mutex<Option<rotation_probe::Candidates>>>,
@@ -614,7 +572,6 @@ impl DaemonState {
                 state_path,
                 tasks_path,
                 reset_hook,
-                plugins: Arc::default(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 host_id: local_host_id(),
@@ -642,33 +599,9 @@ impl DaemonState {
         Some(list)
     }
 
-    pub(crate) fn rex_available(&self) -> bool {
-        self.inner.rex_client.check_launch_available().is_ok()
-    }
-
-    pub(crate) async fn mission_process_exited(&self, id: &str) -> bool {
-        let Some((session, block)) =
-            vapor_providers::mission_receipts::rex_identity(&self.effective_home_dir(), id)
-        else {
-            return false;
-        };
-        let rex = self.inner.rex_client.clone();
-        crate::blocking::run(move || {
-            matches!(
-                rex.block_process(&session, &block),
-                Ok(Some(BlockProcess::Exited))
-            )
-        })
-        .await
-        .unwrap_or(false)
-    }
-
+    /// A mission that waits for usage looks again.
     fn mission_accounts_changed(&self) {
-        if let Ok(db) = self.vapor_store()
-            && db.mission_retry_launches(&self.host_id().0).is_ok()
-        {
-            self.mission_wake().notify_one();
-        }
+        self.mission_wake().notify_one();
     }
 
     pub(crate) fn mission_memory(&self) -> &crate::missions::Memory {
@@ -691,24 +624,6 @@ impl DaemonState {
         } else {
             Some(legacy.with_file_name("vapor.db"))
         }
-    }
-
-    /// The search index derived from `vapor.db`. A daemon without a state file keeps
-    /// both in memory.
-    pub fn search(&self) -> Arc<vapor_search::SearchHandle> {
-        self.inner
-            .runtime
-            .search
-            .get_or_init(|| {
-                let path = self
-                    .inner
-                    .tasks_path
-                    .as_ref()
-                    .and_then(|_| self.database_path())
-                    .map(|db| db.with_file_name("search.db"));
-                Arc::new(vapor_search::SearchHandle::new(path))
-            })
-            .clone()
     }
 
     /// Returns the already-opened local store without initializing a new database.
@@ -855,7 +770,6 @@ impl DaemonState {
                 state_path,
                 tasks_path,
                 reset_hook,
-                plugins: Arc::default(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 host_id,
@@ -889,7 +803,6 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::clone(&self.inner.plugins),
                 rex_client,
                 home_dir: self.inner.home_dir.clone(),
                 host_id: self.inner.host_id.clone(),
@@ -913,7 +826,6 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::clone(&self.inner.plugins),
                 rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: Some(home_dir),
                 host_id: self.inner.host_id.clone(),
@@ -937,7 +849,6 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
-                plugins: Arc::clone(&self.inner.plugins),
                 rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: self.inner.home_dir.clone(),
                 host_id,
@@ -999,12 +910,6 @@ impl DaemonState {
 
     pub(crate) fn chapter_reads(&self) -> &crate::prompt_history::chapter_reads::ChapterReads {
         &self.inner.runtime.chapter_reads
-    }
-
-    /// `update.rs` still adds up the runs of triggers, which are gone. This goes with
-    /// that call.
-    pub(crate) fn triggers(&self) -> NoTriggers {
-        NoTriggers { runs: NoRuns }
     }
 
     /// The landing supervisor's in-memory notes.
@@ -1308,13 +1213,6 @@ impl DaemonState {
             // A session someone started in their own terminal leaves no history: once it
             // ends its row is gone, instead of piling up under "Done".
             let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
-            if ended
-                && task.id.starts_with("mission-")
-                && let Ok(db) = self.vapor_store()
-                && db.mission_retry_run(&self.host_id().0, &task.id).is_ok()
-            {
-                self.mission_wake().notify_one();
-            }
             // The session's need is a record before any reader hears of the change.
             crate::notifications_v2::session_changed(self, &task);
             self.before_session_publish(&task.id);
@@ -1810,23 +1708,6 @@ impl DaemonState {
             .map_err(DispatchError::Failed)
     }
 
-    pub(crate) async fn dispatch_forum(
-        &self,
-        id: &str,
-        confirmed: vapor_proto::ForumDispatchRequest,
-    ) -> Result<DispatchResponse, DispatchError> {
-        let req = DispatchRequest {
-            prompt: format!("The person asked for this in Forum: run `vapor forum show post/{id}`"),
-            host_id: Some(confirmed.host_id.clone()),
-            cwd: Some(confirmed.cwd.clone()),
-            project: Some(confirmed.project.clone()),
-            provider: None,
-        };
-        self.dispatch_checked(req, None, None, LaunchSource::Forum(&confirmed), None)
-            .await
-            .map(|(response, _)| response)
-    }
-
     pub(crate) async fn dispatch_with_run(
         &self,
         req: DispatchRequest,
@@ -1921,10 +1802,9 @@ impl DaemonState {
             ));
         }
 
-        let (forum, mut beside) = match source {
-            LaunchSource::Direct => (None, None),
-            LaunchSource::Forum(request) => (Some(request), None),
-            LaunchSource::Panel(block) => (None, Some(block)),
+        let mut beside = match source {
+            LaunchSource::Direct => None,
+            LaunchSource::Panel(block) => Some(block),
         };
 
         let from_panel = beside.is_some();
@@ -2010,24 +1890,6 @@ impl DaemonState {
             crate::blocking::run(move || scan_src_git_repos(&home_for_scan, &host_for_scan))
                 .await
                 .unwrap_or_default();
-        if let Some(confirmed) = forum {
-            // The menu catalogue deduplicates names. Reject two places with the
-            // same name before that projection can discard one of them.
-            let name = &confirmed.project;
-            let ambiguous_scan = scanned.iter().any(|p| {
-                p.info.name.eq_ignore_ascii_case(name)
-                    && (p.info.name != *name || p.info.path != confirmed.cwd)
-            });
-            let ambiguous_session = rex_sessions.iter().any(|s| {
-                s.label.eq_ignore_ascii_case(name)
-                    && s.cwd.as_deref().is_some_and(|cwd| cwd != confirmed.cwd)
-            });
-            if ambiguous_scan || ambiguous_session {
-                return Err(DispatchError::BadRequest(
-                    "The project name resolves to more than one folder.".into(),
-                ));
-            }
-        }
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let fixed_route = keyed.is_some_and(|k| k.fixed_route);
@@ -2128,22 +1990,6 @@ impl DaemonState {
                 }
             }
         }
-        if let Some(confirmed) = forum {
-            let matches = known_projects.iter().any(|p| {
-                p.host_id.as_ref() == Some(&confirmed.host_id)
-                    && p.name == confirmed.project
-                    && p.path == confirmed.cwd
-            });
-            if !matches
-                || !Path::new(&confirmed.cwd).is_absolute()
-                || plan.project != confirmed.project
-                || plan.cwd != confirmed.cwd
-            {
-                return Err(DispatchError::BadRequest(
-                    "The project folder or its routing has changed.".into(),
-                ));
-            }
-        }
         let now = Self::now_secs();
         let task_id = match (mission, keyed) {
             (Some((run, _, _)), _) => run.id.clone(),
@@ -2151,7 +1997,7 @@ impl DaemonState {
             (None, None) => self.new_session_record_id("task", now)?,
         };
         let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
-        if mission.is_none() && keyed.is_none() && forum.is_none() {
+        if mission.is_none() && keyed.is_none() {
             facets.insert(
                 "vapor.native_auto_review".into(),
                 serde_json::Value::Bool(true),
@@ -3480,84 +3326,6 @@ impl DaemonState {
         .map_err(io::Error::other)?
     }
 
-    pub fn merge_remote_tasks(
-        &self,
-        db: &VaporStore,
-        changes: &[vapor_proto::SyncChange],
-    ) -> Result<(), String> {
-        let mut tasks = self
-            .inner
-            .tasks
-            .write()
-            .map_err(|_| "task cache poisoned")?;
-        tasks
-            .flush(db, Self::now_secs())
-            .map_err(|e| e.to_string())?;
-        let report = db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
-        for id in &report.rebuild_failed {
-            eprintln!("vapord sync: facet bag rebuild failed for session {id}; queued again");
-        }
-        let mut events = Vec::new();
-        // Records synced in, and this host's records whose facet bag arriving rows rebuilt.
-        let ids: BTreeSet<&String> = changes
-            .iter()
-            .filter(|ch| ch.namespace == "core" && ch.table == "core_tasks")
-            .map(|ch| &ch.pk)
-            .chain(&report.rebuilt)
-            .collect();
-        for id in ids {
-            let row = db.get_task(id)?;
-            if row == tasks.get(id) {
-                continue;
-            }
-            tasks.refresh_synced(id, row.clone());
-            events.push(match row {
-                Some(row) => PoolEvent::TaskUpdated(row),
-                None => PoolEvent::TaskRemoved {
-                    task_id: id.clone(),
-                },
-            });
-        }
-        drop(tasks);
-        // Records synced from another host belong to its log, so these are only sent,
-        // but under the same rule as every session publish: the table's current record,
-        // or the removal while it is gone, in order.
-        let _order = self.publish_order();
-        for event in events {
-            let event = match event {
-                PoolEvent::TaskUpdated(task) => match self.current_task(&task.id) {
-                    Some(task) => PoolEvent::TaskUpdated(task),
-                    None => continue,
-                },
-                PoolEvent::TaskRemoved { task_id } => match self.current_task(&task_id) {
-                    Some(task) => PoolEvent::TaskUpdated(task),
-                    None => {
-                        self.event_log().note_session(&task_id, None);
-                        PoolEvent::TaskRemoved { task_id }
-                    }
-                },
-                other => other,
-            };
-            let _ = self.inner.events.send(event);
-        }
-        Ok(())
-    }
-
-    /// Returns active declarative routing config summary and routing capability plugins.
-    pub fn routing_status(&self) -> RoutingStatus {
-        let home = self.effective_home_dir();
-        let (config_path, config) = load_routing_config(&home);
-        RoutingStatus {
-            config_path: config_path.map(|p| p.display().to_string()),
-            rule_count: config.rules.len(),
-            bucket_count: config.buckets.len(),
-            route_dispatch_plugin: self
-                .inner
-                .plugins
-                .active_capability_plugin("route_dispatch"),
-        }
-    }
-
     /// Returns the configured persistence file path, if any.
     pub fn state_path(&self) -> Option<&Path> {
         self.inner.state_path.as_deref()
@@ -4115,10 +3883,6 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn runtime_scoped(&self) -> &crate::scoped_settings::ScopedNotes {
-        &self.inner.runtime.scoped
-    }
-
     /// Keep the live task identity fixed through a session-control handoff or settings
     /// transaction. Reattachment uses the write side of this same lock.
     pub(crate) fn with_approval_task<T>(
@@ -4401,7 +4165,7 @@ impl DaemonState {
                 rotation,
             },
         );
-        let (updated, logins) = if rotation.is_some() {
+        let pass = if rotation.is_some() {
             meters.await
         } else {
             tokio::join!(
@@ -4411,6 +4175,8 @@ impl DaemonState {
             )
             .0
         };
+        self.inner.runtime.trouble.note(pass.trouble, rotation);
+        let (updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
@@ -4679,8 +4445,10 @@ impl DaemonState {
         Ok(self.snapshot().await)
     }
 
-    /// A fresh provider-confirmed subscription identity and a quiet lease pool for that seat.
-    pub(crate) async fn mission_capacity_binding(
+    /// [`Self::helper_capacity_binding`] for a summary that the person asks for, as the
+    /// payer's identity and the time of its reading.
+    #[cfg(test)]
+    pub(crate) async fn spare_capacity(
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
@@ -5175,7 +4943,8 @@ impl DaemonState {
             account.config_dir.as_deref(),
             Self::now_secs(),
         )
-        .await?;
+        .await
+        .ok()?;
         let after = crate::trail::claude_status(&bin, &profile)
             .await
             .and_then(payer)?;
@@ -5792,23 +5561,6 @@ impl DaemonState {
         })
     }
 
-    /// Broadcasts `PoolEvent::ResetEligible` and, if `reset_hook` is configured, spawns it
-    /// asynchronously with `VAPOR_ACCOUNT_ID`, `VAPOR_PROVIDER`, and `VAPOR_CLAIM_URL`.
-    pub fn trigger_reset_hook(
-        &self,
-        account_id: AccountId,
-        provider: ProviderKind,
-        claim_url: Option<String>,
-    ) {
-        self.emit_event(PoolEvent::ResetEligible {
-            account_id: account_id.clone(),
-            provider,
-            claim_url: claim_url.clone(),
-        });
-
-        self.spawn_reset_hook(account_id, provider, claim_url, None);
-    }
-
     fn spawn_reset_hook(
         &self,
         account_id: AccountId,
@@ -6131,7 +5883,7 @@ mod tests {
         assert!(!hidden.contains(&key), "{hidden}");
     }
 
-    async fn metered_mission_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
+    async fn metered_account(state: &DaemonState, id: &str, now: u64) -> AccountRecord {
         let account: AccountRecord = serde_json::from_value(serde_json::json!({
             "id":id, "provider":"codex", "label":"Fixture", "readiness":"ready",
             "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
@@ -6152,7 +5904,7 @@ mod tests {
         account
     }
 
-    fn mission_lease(state: &DaemonState, account: &AccountRecord, now: u64) -> Lease {
+    fn lease_on(state: &DaemonState, account: &AccountRecord, now: u64) -> Lease {
         Lease {
             token: LeaseToken(1),
             session_id: vapor_proto::SessionId("session".into()),
@@ -6168,8 +5920,8 @@ mod tests {
     #[tokio::test]
     async fn a_queued_renewal_cannot_revive_a_lease_that_expired_while_waiting() {
         let state = DaemonState::new(Default::default(), None, None);
-        let account = metered_mission_account(&state, "work", 40).await;
-        let lease = mission_lease(&state, &account, 40);
+        let account = metered_account(&state, "work", 40).await;
+        let lease = lease_on(&state, &account, 40);
         let mut ledger = state.ledger().write().await;
         ledger.restore_leases(vec![lease.clone()], 40);
         let now = std::cell::Cell::new(lease.expires_at_secs - 1);
@@ -6351,11 +6103,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mission_spare_capacity_requires_the_run_to_still_hold_its_lease() {
+    async fn spare_capacity_requires_the_run_to_still_hold_its_lease() {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let target = metered_mission_account(&state, "target-payer", now).await;
-        let lease = mission_lease(&state, &target, now);
+        let target = metered_account(&state, "target-payer", now).await;
+        let lease = lease_on(&state, &target, now);
         let token = lease.token;
         state
             .inner
@@ -6364,27 +6116,20 @@ mod tests {
             .await
             .restore_leases(vec![lease], now);
         assert_eq!(
-            state
-                .mission_capacity_binding(&target.id, Some(token))
-                .await,
+            state.spare_capacity(&target.id, Some(token)).await,
             Some(("target-payer".into(), now))
         );
         state.inner.ledger.write().await.release(token);
-        assert_eq!(
-            state
-                .mission_capacity_binding(&target.id, Some(token))
-                .await,
-            None
-        );
+        assert_eq!(state.spare_capacity(&target.id, Some(token)).await, None);
     }
 
     #[tokio::test]
-    async fn mission_spare_capacity_requires_the_current_target_enrollment() {
+    async fn spare_capacity_requires_the_current_target_enrollment() {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let target = metered_mission_account(&state, "target-payer", now).await;
+        let target = metered_account(&state, "target-payer", now).await;
         assert_eq!(
-            state.mission_capacity_binding(&target.id, None).await,
+            state.spare_capacity(&target.id, None).await,
             Some(("target-payer".into(), now))
         );
         {
@@ -6392,16 +6137,16 @@ mod tests {
             ledger.remove_account(&target.id, false).unwrap();
             ledger.upsert_account(target.clone());
         }
-        assert_eq!(state.mission_capacity_binding(&target.id, None).await, None);
+        assert_eq!(state.spare_capacity(&target.id, None).await, None);
     }
 
     #[tokio::test]
-    async fn mission_spare_capacity_cannot_exclude_a_competing_payer_from_stale_evidence() {
+    async fn spare_capacity_cannot_exclude_a_competing_payer_from_stale_evidence() {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
-        let target = metered_mission_account(&state, "target-payer", now).await;
-        let other = metered_mission_account(&state, "other-payer", now).await;
-        let lease = mission_lease(&state, &other, now);
+        let target = metered_account(&state, "target-payer", now).await;
+        let other = metered_account(&state, "other-payer", now).await;
+        let lease = lease_on(&state, &other, now);
         state
             .inner
             .ledger
@@ -6409,7 +6154,7 @@ mod tests {
             .await
             .restore_leases(vec![lease], now);
         assert_eq!(
-            state.mission_capacity_binding(&target.id, None).await,
+            state.spare_capacity(&target.id, None).await,
             Some(("target-payer".into(), now))
         );
         {
@@ -6422,7 +6167,7 @@ mod tests {
             );
             ledger.set_account_readiness(&other.id, AccountReadiness::Ready);
         }
-        assert_eq!(state.mission_capacity_binding(&target.id, None).await, None);
+        assert_eq!(state.spare_capacity(&target.id, None).await, None);
     }
 
     #[tokio::test]

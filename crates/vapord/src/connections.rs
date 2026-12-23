@@ -3,8 +3,7 @@
 
 //! Stored connections are gone. What stays is the check that a request did not come
 //! from inside a session, which private reads, answers in Needs you, and session starts
-//! rely on. The two functions on `DaemonState` pass their text through until the files
-//! that call them let go of them.
+//! rely on. `checked_name_text` passes its text through until its callers let go of it.
 
 use axum::Json;
 use axum::http::StatusCode;
@@ -15,17 +14,6 @@ use crate::http::Peer;
 use crate::state::DaemonState;
 
 impl DaemonState {
-    pub fn connections_on(&self) -> bool {
-        false
-    }
-
-    pub(crate) fn with_forum_quote_check<T>(
-        &self,
-        work: impl FnOnce(&vapor_store::forum_quotes::TextCheck<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
-        work(&|_| Ok(true))
-    }
-
     pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
         Ok(text)
     }

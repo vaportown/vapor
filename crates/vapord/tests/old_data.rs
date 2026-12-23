@@ -1,9 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Vapor stores no files or links now, and people still have to export what they
-//! saved with the version they have. A start and a stop of the daemon must leave
-//! the files folder and the saved rows exactly as they were.
+//! Vapor stores no files, links, or Forum posts now, and people still have to export
+//! what they saved with the version they have. A start and a stop of the daemon must
+//! leave the files folder and the saved rows exactly as they were.
 #![cfg(unix)]
 
 use std::{
@@ -18,7 +18,8 @@ use vapor_files::{
     library::{Admission, Library},
     manifest,
 };
-use vapor_os::rusqlite::{Connection, types::Value};
+use vapor_os::rusqlite::types::Value;
+use vapor_store::sqlite_ffi::open_raw_for_tests;
 
 /// The tables the removed features wrote, as the last version that had them made them.
 const OLD_TABLES: &str = "
@@ -30,6 +31,17 @@ INSERT INTO reading_policy VALUES('fixture',2,3);
 INSERT INTO reading_items VALUES('a','https://example.org/a','Saved article');
 INSERT INTO meeting_notes VALUES('fixture','task','note','{\"text\":\"Saved note\"}');
 INSERT INTO conversation_panels VALUES('fixture','session','task','{\"tabs\":[]}');
+CREATE TABLE IF NOT EXISTS plugin_forum__threads(id TEXT PRIMARY KEY,project TEXT NOT NULL,
+    title TEXT NOT NULL,status TEXT NOT NULL,created_by TEXT NOT NULL,hlc TEXT NOT NULL,
+    envelope_json TEXT NOT NULL DEFAULT '{}',created_at_secs INTEGER NOT NULL,
+    updated_at_secs INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS plugin_forum__posts(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL,
+    project TEXT NOT NULL,author TEXT NOT NULL,body TEXT NOT NULL,hlc TEXT NOT NULL,
+    envelope_json TEXT NOT NULL DEFAULT '{}',created_at_secs INTEGER NOT NULL);
+INSERT INTO plugin_forum__threads(id,project,title,status,created_by,hlc,created_at_secs,updated_at_secs)
+    VALUES('t','books','Saved thread','open','person','1',1,1);
+INSERT INTO plugin_forum__posts(id,thread_id,project,author,body,hlc,created_at_secs)
+    VALUES('p','t','books','person','Saved post','1',1);
 ";
 
 fn folder(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
@@ -52,14 +64,15 @@ fn folder(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 
 /// Every saved row, and the schema that holds it.
 fn saved(path: &Path) -> Vec<String> {
-    let db = Connection::open(path).unwrap();
+    let db = open_raw_for_tests(path).unwrap();
     let strings = |sql: &str| -> Vec<String> {
         let mut query = db.prepare(sql).unwrap();
         let rows = query.query_map([], |row| row.get(0)).unwrap();
         rows.map(Result::unwrap).collect()
     };
     let ours = "(tbl_name LIKE 'file%' OR tbl_name LIKE 'local_file%' OR tbl_name LIKE 'reading%'
-                 OR tbl_name IN ('meeting_notes','conversation_panels'))";
+                 OR tbl_name IN ('meeting_notes','conversation_panels','plugin_forum__threads',
+                                 'plugin_forum__posts'))";
     let mut out = strings(&format!(
         "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND {ours} ORDER BY name"
     ));
@@ -107,7 +120,12 @@ fn start_and_stop(home: &Path, state: &Path) {
             break address.trim().to_owned();
         }
     };
-    for path in ["/v2/files", "/v1/links/list", "/v1/notes/list"] {
+    for path in [
+        "/v2/files",
+        "/v1/links/list",
+        "/v1/notes/list",
+        "/v1/forum/snapshot",
+    ] {
         let mut socket = TcpStream::connect(&address).unwrap();
         write!(
             socket,
@@ -129,7 +147,7 @@ fn start_and_stop(home: &Path, state: &Path) {
 }
 
 #[test]
-fn a_start_and_a_stop_leave_saved_files_and_links_as_they_were() {
+fn a_start_and_a_stop_leave_what_removed_features_saved_as_it_was() {
     let home = tempfile::tempdir().unwrap();
     let data = home.path().join("data");
     std::fs::create_dir(&data).unwrap();
@@ -139,7 +157,7 @@ fn a_start_and_a_stop_leave_saved_files_and_links_as_they_were() {
     // A library with one file in the trash long enough ago that the old daemon
     // would have worked on it at its next start.
     let key = [7; 32];
-    let mut db = Connection::open(&database).unwrap();
+    let mut db = open_raw_for_tests(&database).unwrap();
     let library = Library::open(&data, &mut db, key).unwrap();
     let (file, _) = library
         .ingest(
@@ -177,7 +195,9 @@ fn a_start_and_a_stop_leave_saved_files_and_links_as_they_were() {
 
     let files = folder(&data.join("files"));
     let rows = saved(&database);
-    assert!(rows.iter().any(|row| row.contains("Saved article")));
+    for kept in ["Saved article", "Saved thread", "Saved post"] {
+        assert!(rows.iter().any(|row| row.contains(kept)), "{kept}");
+    }
 
     start_and_stop(home.path(), &data.join("tasks.json"));
 
@@ -185,7 +205,7 @@ fn a_start_and_a_stop_leave_saved_files_and_links_as_they_were() {
     assert_eq!(saved(&database), rows);
     // The database still opens, and the library still gives the file back.
     drop(vapor_store::VaporStore::open(&database, "fixture").unwrap());
-    let mut db = Connection::open(&database).unwrap();
+    let mut db = open_raw_for_tests(&database).unwrap();
     let library = Library::open(&data, &mut db, key).unwrap();
     let kept = manifest::get(&db, &file.id).unwrap().unwrap();
     let mut bytes = Vec::new();

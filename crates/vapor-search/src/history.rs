@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! The local, opt-in history of human prompts and scrubbed turn/chapter summaries.
-//! Its own derived index keeps these documents out of the Forum and relay readers.
+//! Its own derived index keeps these documents apart.
 
 mod digests;
-pub mod vectors;
 pub use digests::{ChapterText, DigestCommit, DigestSource, DigestState, DigestText, DigestTurn};
 
-use crate::{Document, QueryVector, SearchError, SearchIndex, source};
+use crate::{SearchError, SearchIndex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -20,10 +19,22 @@ const FILTER: &str = "d.kind IN ('chunk','turn') AND d.host=?1 AND (?2='' OR d.p
 pub const MAX_DOCS: usize = 64;
 pub const MAX_TEXT: usize = 64 * 1024;
 const PASSAGE_OVERLAP: usize = 110;
+/// What older versions record as the origin of a row's columns.
+const BASIS: &str = "vapor.db/_vapor_vec_index ident.v1";
 pub fn path(vapor_db: &Path) -> PathBuf {
     vapor_db
         .with_file_name("prompt-history")
         .join(crate::FILE_NAME)
+}
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .take(16)
+        .map(str::to_owned)
+        .collect()
+}
+fn quoted(token: &str) -> String {
+    format!("\"{}\"", token.replace('"', "\"\""))
 }
 fn invalid(msg: &str) -> SearchError {
     SearchError::Invalid(msg.into())
@@ -96,6 +107,7 @@ pub struct Query {
     pub before: Option<u64>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
+    /// Older clients ask for search by meaning, which is gone. Ignored.
     #[serde(default)]
     pub hybrid: bool,
 }
@@ -132,7 +144,6 @@ pub struct Page {
     pub items: Vec<Item>,
     pub next_cursor: Option<String>,
     pub projects: Vec<String>,
-    pub used_vectors: bool,
 }
 
 pub fn scrub(text: &str) -> String {
@@ -233,14 +244,9 @@ impl SearchIndex {
             .map_err(SearchError::from_index)?;
         conn.exec_batch("PRAGMA secure_delete=ON;")
             .map_err(SearchError::from_index)?;
-        let features = crate::create(&conn)?;
+        crate::create(&conn)?;
         digests::discard_checkpoints(&conn).map_err(SearchError::from_index)?;
-        Ok(Self {
-            conn,
-            path: Some(path.into()),
-            features,
-            batch: crate::BATCH,
-        })
+        Ok(Self { conn })
     }
     /// Rises with every change to what is stored. It is 0 while nothing was ever written.
     pub fn history_revision(&self) -> Result<u64, SearchError> {
@@ -363,31 +369,17 @@ impl SearchIndex {
     }
 
     pub fn history_page(&self, host: &str, q: &Query) -> Result<Page, SearchError> {
-        self.history_page_with_vector(host, q, None)
-    }
-
-    pub fn history_page_with_vector(
-        &self,
-        host: &str,
-        q: &Query,
-        vector: Option<QueryVector<'_>>,
-    ) -> Result<Page, SearchError> {
         self.conn
             .exec_batch("BEGIN")
             .map_err(SearchError::from_index)?;
-        let result = self.history_snapshot(host, q, vector);
+        let result = self.history_snapshot(host, q);
         self.conn
             .exec_batch("ROLLBACK")
             .map_err(SearchError::from_index)?;
         result
     }
 
-    fn history_snapshot(
-        &self,
-        host: &str,
-        q: &Query,
-        vector: Option<QueryVector<'_>>,
-    ) -> Result<Page, SearchError> {
+    fn history_snapshot(&self, host: &str, q: &Query) -> Result<Page, SearchError> {
         let limit = q.limit.unwrap_or(25);
         q.validate()?;
         let project = q.project.clone().unwrap_or_default();
@@ -399,27 +391,10 @@ impl SearchIndex {
             since.into(),
             until.into(),
         ];
-        let dense = if q.hybrid
-            && !q.q.trim().is_empty()
-            && let Some(vector) = vector
-        {
-            self.history_dense_ranks(FILTER, &params, vector)?
-        } else {
-            Vec::new()
-        };
         let revision = self.history_revision()?;
-        let context = serde_json::to_vec(&(
-            host,
-            revision,
-            &q.q,
-            &q.project,
-            q.after,
-            q.before,
-            limit,
-            q.hybrid,
-            !dense.is_empty(),
-        ))
-        .expect("primitive cursor fields");
+        let context =
+            serde_json::to_vec(&(host, revision, &q.q, &q.project, q.after, q.before, limit))
+                .expect("primitive cursor fields");
         let fingerprint = format!("{:x}", Sha256::digest(context));
         let offset = match &q.cursor {
             None => 0,
@@ -453,34 +428,24 @@ impl SearchIndex {
             let terms = history_terms(&self.conn, &q.q).map_err(SearchError::from_index)?;
             let expression = terms
                 .iter()
-                .map(|word| format!("{}*", crate::query::quoted(word)))
+                .map(|word| format!("{}*", quoted(word)))
                 .collect::<Vec<_>>()
                 .join(" OR ");
             if expression.is_empty() {
                 return Ok(page);
             }
             params.push(expression.into());
-            let ranked = if !dense.is_empty() {
-                params.push(
-                    serde_json::to_string(&dense)
-                        .expect("primitive dense ranks")
-                        .into(),
-                );
-                page.used_vectors = true;
-                include_str!("history/fusion.sql").to_owned()
-            } else {
-                // One result per source document, using its best-scoring passage. Keep
-                // the winning passage to center the excerpt on matches deep in a prompt.
-                format!(
-                    "WITH hits AS MATERIALIZED (
+            // One result per source document, using its best-scoring passage. Keep
+            // the winning passage to center the excerpt on matches deep in a prompt.
+            let ranked = format!(
+                "WITH hits AS MATERIALIZED (
                 SELECT d.source_kind AS root,d.doc,d.id,bm25(fts,0,1,0) AS score
                 FROM fts JOIN docs d ON d.id=fts.rowid WHERE fts MATCH ?7 AND {filter}
             ), ranked AS (
                 SELECT *,row_number() OVER(PARTITION BY root ORDER BY score,doc) AS n FROM hits
             ) SELECT h.root,h.id,-h.score AS score,d.at_ms
               FROM ranked h JOIN docs d ON d.id=h.id WHERE h.n=1"
-                )
-            };
+            );
             // Compute FTS offsets only for the returned page and its lookahead.
             format!(
                 "WITH page AS MATERIALIZED (
@@ -615,41 +580,85 @@ fn apply_change(
                 } else {
                     format!("{doc}/{ordinal}")
                 };
-                let document = Document {
-                    doc: passage_id,
-                    kind: form.into(),
-                    parent: Some(session.into()),
-                    host: host.into(),
-                    class,
-                    project: project.into(),
-                    at_ms,
-                    title: if ordinal == 0 {
-                        title.clone()
-                    } else {
-                        String::new()
+                insert(
+                    conn,
+                    &Document {
+                        doc: &passage_id,
+                        kind: form,
+                        session,
+                        host,
+                        class,
+                        project,
+                        at_ms,
+                        title: if ordinal == 0 { &title } else { "" },
+                        text: &passage,
+                        root: &doc,
+                        version: &digest,
                     },
-                    text: passage,
-                    facts: Vec::new(),
-                    vector: None,
-                };
-                source::insert(conn, false, &document, None)?;
-                conn.execute_cached(
-                    "UPDATE docs SET source_kind=?1,source_version=?2 WHERE doc=?3",
-                    &[
-                        doc.as_str().into(),
-                        digest.as_str().into(),
-                        document.doc.as_str().into(),
-                    ],
                 )?;
             }
             Ok(1)
         }
     }
 }
+/// One passage of a history document.
+struct Document<'a> {
+    doc: &'a str,
+    kind: &'a str,
+    session: &'a str,
+    host: &'a str,
+    class: DataClass,
+    project: &'a str,
+    at_ms: u64,
+    title: &'a str,
+    text: &'a str,
+    /// The document the passage belongs to.
+    root: &'a str,
+    /// The digest of that document's whole text.
+    version: &'a str,
+}
+
+/// Inserts a passage which no row holds, with its FTS rows.
+fn insert(conn: &SqliteConn, doc: &Document) -> Result<(), String> {
+    conn.execute_cached(
+        "INSERT INTO docs(doc, kind, parent, host, class, project, at_ms, title, text, ident,
+                basis, content, source_kind, source_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13)",
+        &[
+            doc.doc.into(),
+            doc.kind.into(),
+            doc.session.into(),
+            doc.host.into(),
+            doc.class.as_str().into(),
+            doc.project.into(),
+            doc.at_ms.into(),
+            doc.title.into(),
+            doc.text.into(),
+            BASIS.into(),
+            SqlVal::from(doc.class == DataClass::Content && doc.kind == "chunk"),
+            doc.root.into(),
+            doc.version.into(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Older versions kept facts and vectors beside a document. They go with it.
+fn delete_doc(conn: &SqliteConn, doc: &str) -> Result<(), String> {
+    for sql in [
+        "DELETE FROM facts WHERE doc = (SELECT id FROM docs WHERE doc = ?1)",
+        "DELETE FROM vecs WHERE doc = (SELECT id FROM docs WHERE doc = ?1)",
+        "DELETE FROM docs WHERE doc = ?1",
+    ] {
+        conn.execute_cached(sql, &[doc.into()])?;
+    }
+    Ok(())
+}
+
 fn remove_item(conn: &SqliteConn, root: &str) -> Result<bool, String> {
     let rows = conn.query_cached("SELECT doc FROM docs WHERE source_kind=?1", &[root.into()])?;
     for row in &rows {
-        source::delete_doc(conn, false, &row.get_string(0))?;
+        delete_doc(conn, &row.get_string(0))?;
     }
     Ok(!rows.is_empty())
 }
@@ -679,7 +688,7 @@ fn bump(conn: &vapor_store::sqlite_ffi::SqliteConn) -> Result<(), String> {
 /// misspelled words, ask the host's live term dictionary which one-edit neighbors
 /// actually exist. Exact and prefix matches take precedence over spelling expansion.
 fn history_terms(conn: &SqliteConn, query: &str) -> Result<Vec<String>, String> {
-    let original = crate::query::words(query);
+    let original = words(query);
     conn.exec_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.history_terms USING fts5vocab(main,fts,row)",
     )?;
@@ -847,7 +856,6 @@ mod tests {
         ] {
             assert!(!text.contains(excluded))
         }
-        assert!(!page.used_vectors);
         assert_eq!(db.history_forget("host", SESSION).unwrap(), 2);
         assert_eq!(db.history_apply("host", batch(1, &text)).unwrap(), 0);
         assert_eq!(db.history_plan("host", batch(1, &text)).unwrap(), 0);

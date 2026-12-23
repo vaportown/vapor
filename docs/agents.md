@@ -43,7 +43,7 @@ Claude Code keeps the system prompt a conversation started with. A resumed conve
 - `vapor land`, `vapor ask`, `vapor report`, and `vapor notification`.
 - `vapor sessions resume`, for lost sessions and for Claude conversations started outside Vapor.
 - Trails and fuel through `vapor trail`, and `vapor search`.
-- Missions, Forum, events, and triggers.
+- Mission logs, questions, and events.
 - Vapor Browser, when it is installed.
 - Repositories that pin a vapor-spec index.
 - The switches that turn each behaviour off.

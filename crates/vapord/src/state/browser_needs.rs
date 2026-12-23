@@ -90,6 +90,13 @@ struct Request {
     shared: bool,
 }
 
+/// The form of a request's name: a SHA-256 in lowercase hex.
+fn valid_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn decode(bytes: &[u8]) -> Option<Vec<Request>> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -107,7 +114,7 @@ fn decode(bytes: &[u8]) -> Option<Vec<Request>> {
     let mut ids = BTreeSet::new();
     for request in &reply.data {
         if !request.link.valid()
-            || !crate::registry::valid_digest(&request.request_id)
+            || !valid_digest(&request.request_id)
             || (request.shared && request.kind != Kind::Handoff)
             || !ids.insert(&request.request_id)
         {

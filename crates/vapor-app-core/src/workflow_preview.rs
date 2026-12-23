@@ -132,20 +132,6 @@ pub fn links(text: &str) -> Vec<String> {
     links
 }
 
-#[cfg(feature = "surface")]
-#[uniffi::export]
-pub fn public_workflow_links(text: String) -> Vec<String> {
-    links(&text)
-}
-
-/// Return the selected public step and the package's bounded outline for SwiftUI.
-/// The link cannot select a file, query the network, or identify a private run.
-#[cfg(feature = "surface")]
-#[uniffi::export]
-pub fn public_workflow_step(link: String) -> Option<Vec<u8>> {
-    serde_json::to_vec(&Selection::open(&link)?).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

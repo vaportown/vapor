@@ -4749,6 +4749,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = input_at_detection;
+                let first_client =
+                    !adopted && self.restore.is_none() && rotation.swap_epoch() == SwapEpoch(0);
                 let (outcome, delivery, before_lease) = self.drive_rotation_effects(
                     effects,
                     &mut rotation,
@@ -4759,6 +4761,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut handoff_receipts,
                     &router,
                     WalkEvidence {
+                        // Only the first client received the launch arguments. A later
+                        // submission or a completed answer ends that request.
+                        launch_request: context.initial_goal.filter(|_| {
+                            first_client
+                                && enters_before == 0
+                                && !warning
+                                && completed.is_none()
+                                && !agy_answer
+                        }),
                         agy_snapshot: agy_snapshot.as_ref(),
                         forward: prior,
                         checkpoint: limit.checkpoint.as_ref(),
@@ -6313,6 +6324,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut before_lease = availability::Snapshot::default();
         let mut delivered = SwitchDelivery::Other;
         let mut staged = None;
+        let mut launch_only = false;
         let mut timing = self
             .health
             .switching(evidence.input_at_detection, evidence.startup_retry);
@@ -6492,7 +6504,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     evidence.source,
                                 )
                             };
-                            match built_handoff {
+                            match built_handoff.and_then(|mut bundle| {
+                                launch_only = recap::keep_launch_request(
+                                    &mut bundle,
+                                    evidence.launch_request,
+                                    &self.config.handoff_dir,
+                                )?;
+                                Ok(bundle)
+                            }) {
                                 Ok(handoff) => {
                                     let (next, _) =
                                         rotation.step(RotationInput::ReplacementLeased {
@@ -6648,6 +6667,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let check_view = ScreenView::read(active);
                     let failed_exit = !caught_up
                         && replacement_ready
+                        // A launch argument cannot prove the client recorded the request.
+                        && !launch_only
                         && evidence.failed_at_refusal(active, reads_at_refusal, staged.as_ref());
                     let still_limited = (caught_up || failed_exit)
                         && active.screen.frame_complete()
@@ -8460,6 +8481,7 @@ struct PendingHandoff {
 }
 
 struct WalkEvidence<'a> {
+    launch_request: Option<&'a str>,
     agy_snapshot: Option<&'a AntigravityLimitSnapshot>,
     forward: Option<&'a HandoffBundle>,
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
@@ -13281,6 +13303,7 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
+                        launch_request: None,
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -13513,6 +13536,7 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
+                        launch_request: None,
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -13902,6 +13926,7 @@ mod tests {
                     &mut receipts,
                     &router,
                     WalkEvidence {
+                        launch_request: None,
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,

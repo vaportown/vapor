@@ -3,8 +3,8 @@
 
 //! Notification records in `vapor.db`: one unresolved record per key, each change
 //! applied by the lifecycle machine in `vapor-notify` and recorded as a
-//! `notification.*` event in the same transaction, the deliveries the built-in
-//! triggers write, and the request ids that make each route write idempotent.
+//! `notification.*` event in the same transaction, and the request ids that make each
+//! route write idempotent.
 
 pub mod paired;
 
@@ -21,8 +21,8 @@ use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgency <> 'passive'";
 
 const COLUMNS: &str = "id, key, kind, need, origin, signal, urgency, session, mission, harness, \
-    title, body, detail, request, refs, grp, state, snoozed_until, resolution, count, round, \
-    remind_at, opened, updated";
+    title, body, detail, request, refs, grp, state, snoozed_until, resolution, count, \
+    opened, updated";
 
 /// How long a resolved record keeps its body and detail, and the store keeps a
 /// route's request id.
@@ -57,7 +57,6 @@ pub struct RecordView<'a> {
     snoozed_until: Option<Timestamp>,
     resolution: Option<&'a machine::Resolution>,
     count: u32,
-    round: u32,
     opened: Timestamp,
     updated: Timestamp,
 }
@@ -85,7 +84,6 @@ impl NotificationRow {
             snoozed_until: l.snoozed_until,
             resolution: l.resolution.as_ref(),
             count: l.count,
-            round: l.round,
             opened: l.opened,
             updated: l.updated,
         }
@@ -154,10 +152,8 @@ fn decode(row: &SqlRow) -> Result<NotificationRow, String> {
         snoozed_until: opt_ms(row, 17),
         resolution,
         count: u32::try_from(row.get_u64(19)).unwrap_or(u32::MAX),
-        round: u32::try_from(row.get_u64(20)).unwrap_or(u32::MAX),
-        remind_at: opt_ms(row, 21),
-        opened: Timestamp::from_millis(row.get_u64(22)),
-        updated: Timestamp::from_millis(row.get_u64(23)),
+        opened: Timestamp::from_millis(row.get_u64(20)),
+        updated: Timestamp::from_millis(row.get_u64(21)),
     };
     Ok(NotificationRow {
         id: row.get_string(0),
@@ -210,44 +206,28 @@ fn write(
         opt_time(l.snoozed_until),
         l.resolution.as_ref().map(to_json).transpose()?.into(),
         int(u64::from(l.count)),
-        int(u64::from(l.round)),
-        opt_time(l.remind_at),
         int(l.opened.millis()),
         int(l.updated.millis()),
         opt_time(machine::due_at(l, c)),
         int(now.millis()),
     ];
     let sql = if insert {
+        // An older Vapor counted its reminders in `round`, which must not be empty.
         format!(
-            "INSERT INTO notifications({COLUMNS}, due, changed) VALUES \
+            "INSERT INTO notifications({COLUMNS}, due, changed, round) VALUES \
              (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-              ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
+              ?20, ?21, ?22, ?23, ?24, 0)"
         )
     } else {
         "UPDATE notifications SET key = ?2, kind = ?3, need = ?4, origin = ?5, signal = ?6, \
          urgency = ?7, session = ?8, mission = ?9, harness = ?10, title = ?11, body = ?12, \
          detail = ?13, request = ?14, refs = ?15, grp = ?16, state = ?17, snoozed_until = ?18, \
-         resolution = ?19, count = ?20, round = ?21, remind_at = ?22, opened = ?23, \
-         updated = ?24, due = ?25, changed = ?26 WHERE id = ?1"
+         resolution = ?19, count = ?20, opened = ?21, updated = ?22, due = ?23, changed = ?24 \
+         WHERE id = ?1"
             .to_owned()
     };
     conn.execute(&sql, &values)?;
     Ok(())
-}
-
-/// What a step adds to its events' data.
-#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
-struct Extra {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    urgency_rose: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    snooze_ended: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    surface: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    delivery: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    why: Option<&'static str>,
 }
 
 /// The data of a `notification.*` event: ids, kinds, states, and counts. Never the
@@ -261,7 +241,6 @@ struct EventData<'a> {
     urgency: Urgency,
     state: State,
     count: u32,
-    round: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     need: Option<Need>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,8 +251,6 @@ struct EventData<'a> {
     reason: Option<Reason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<&'a str>,
-    #[serde(flatten)]
-    extra: Extra,
 }
 
 /// Appends the events a step records, in the caller's transaction.
@@ -282,7 +259,6 @@ fn record(
     conn: &SqliteConn,
     row: &NotificationRow,
     types: &[&'static str],
-    extra: Extra,
     w: &Write<'_>,
 ) -> Result<(), String> {
     let c = &row.content;
@@ -295,7 +271,6 @@ fn record(
         urgency: c.urgency,
         state: l.state,
         count: l.count,
-        round: l.round,
         need: c.need,
         session: c.refs.session.as_deref(),
         mission: c.refs.mission.as_deref(),
@@ -304,7 +279,6 @@ fn record(
         action: resolution
             .and_then(|r| r.action.as_deref())
             .filter(|a| vapor_notify::record::ACTION_IDS.contains(a)),
-        extra,
     })
     .map_err(|e| e.to_string())?;
     for event_type in types {
@@ -334,20 +308,6 @@ fn record(
         insert(conn, &append, &data)?;
     }
     Ok(())
-}
-
-fn effect_data(effect: Effect) -> Extra {
-    match effect {
-        Effect::Updated { urgency_rose } => Extra {
-            urgency_rose: Some(urgency_rose),
-            ..Extra::default()
-        },
-        Effect::Reminded { snooze_ended } => Extra {
-            snooze_ended: Some(snooze_ended),
-            ..Extra::default()
-        },
-        _ => Extra::default(),
-    }
 }
 
 /// Runs `apply` in one transaction that commits only on `Ok(Ok(..))`.
@@ -524,11 +484,8 @@ pub(crate) fn open_in(
         content.refs.mission = crate::missions::of_session(conn, session)?;
     }
     if let Some(old) = unresolved(conn, key)? {
-        let (merged, changed, rose) = machine::merge(&old.content, content);
-        let command = Command::Report {
-            changed,
-            urgency_rose: rose,
-        };
+        let (merged, changed) = machine::merge(&old.content, content);
+        let command = Command::Report { changed };
         let (life, effect) = machine::step(&old.life, &merged, &command, w.now)
             .map_err(|_| "an unresolved record refused a report".to_owned())?;
         let row = NotificationRow {
@@ -538,10 +495,10 @@ pub(crate) fn open_in(
             life,
         };
         write(conn, &row, false, w.now)?;
-        record(conn, &row, effect.events(), effect_data(effect), w)?;
+        record(conn, &row, effect.events(), w)?;
         return Ok((row, false));
     }
-    let life = machine::open(&content, w.now);
+    let life = machine::open(w.now);
     let row = NotificationRow {
         id: new_id.to_owned(),
         key: key.to_owned(),
@@ -549,7 +506,7 @@ pub(crate) fn open_in(
         life,
     };
     write(conn, &row, true, w.now)?;
-    record(conn, &row, &["notification.opened"], Extra::default(), w)?;
+    record(conn, &row, &["notification.opened"], w)?;
     Ok((row, true))
 }
 
@@ -584,8 +541,12 @@ fn step_in(
     let row = NotificationRow { life, ..row };
     if effect != Effect::Nothing {
         write(conn, &row, false, w.now)?;
-        record(conn, &row, effect.events(), effect_data(effect), w)?;
+        record(conn, &row, effect.events(), w)?;
         crate::missions::settled(conn, &row, w.now)?;
+    } else if *step == Step::Due {
+        // An older Vapor also asked for the clock to send a reminder. Without a new time, the
+        // clock would find this record again on each tick.
+        write(conn, &row, false, w.now)?;
     }
     Ok(Ok((row, effect)))
 }
@@ -829,7 +790,7 @@ impl VaporStore {
             .collect())
     }
 
-    /// Records whose expiry, snooze end, or reminder has come by `now`.
+    /// Records whose expiry or snooze end has come by `now`.
     pub fn notifications_due(&self, now: Timestamp, limit: usize) -> Result<Vec<String>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
@@ -900,121 +861,6 @@ impl VaporStore {
             }
             Ok(changed)
         })
-    }
-
-    /// Writes the deliveries of one `deliver` action for one round of a record, in
-    /// one transaction with a `notification.delivered` event for each new row. Each
-    /// row is keyed by record, surface, device, and round, so running the action
-    /// again writes nothing. A delivery the record's state rules out is written
-    /// `suppressed` with the reason: a resolved, passive, or snoozed record.
-    /// Returns how many rows it wrote.
-    pub fn deliver_notification(
-        &self,
-        host: &str,
-        firing: &str,
-        id: &str,
-        round: u32,
-        surfaces: &[(&'static str, Option<&'static str>)],
-        now: Timestamp,
-    ) -> Result<usize, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
-            let Some(row) = by(conn, "id = ?1", id)? else {
-                return Ok(0);
-            };
-            let mut written = 0;
-            for &(surface, note) in surfaces {
-                let suppressed = if row.life.state == State::Resolved {
-                    Some("resolved")
-                } else if row.content.urgency == Urgency::Passive {
-                    Some("passive")
-                } else if row.life.snoozed_until.is_some_and(|until| until > now) {
-                    Some("snoozed")
-                } else {
-                    None
-                };
-                let state = if suppressed.is_some() {
-                    "suppressed"
-                } else {
-                    "pending"
-                };
-                // A pending delivery may carry how to show it, such as `quiet`.
-                let reason = suppressed.or(note);
-                let fresh = conn.execute(
-                    "INSERT OR IGNORE INTO notification_deliveries \
-                     (notification, surface, device, round, state, reason, firing, at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    &[
-                        id.into(),
-                        surface.into(),
-                        "".into(),
-                        int(u64::from(round)),
-                        state.into(),
-                        text(reason),
-                        firing.into(),
-                        int(now.millis()),
-                    ],
-                )?;
-                if fresh == 0 {
-                    continue;
-                }
-                written += 1;
-                let extra = Extra {
-                    surface: Some(surface),
-                    delivery: Some(state),
-                    why: reason,
-                    ..Extra::default()
-                };
-                // The event names the round delivered, which may be one the record left.
-                let shown = NotificationRow {
-                    life: Lifecycle {
-                        round,
-                        ..row.life.clone()
-                    },
-                    ..row.clone()
-                };
-                record(
-                    conn,
-                    &shown,
-                    &["notification.delivered"],
-                    extra,
-                    &Write {
-                        host,
-                        request_id: None,
-                        writer: "",
-                        trust: Trust::Internal,
-                        now,
-                    },
-                )?;
-            }
-            Ok(written)
-        })
-    }
-
-    /// The deliveries of one record, oldest round first.
-    pub fn notification_deliveries(&self, id: &str) -> Result<Vec<Value>, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard
-            .conn
-            .query(
-                "SELECT surface, device, round, state, reason, firing, at \
-                 FROM notification_deliveries WHERE notification = ?1 \
-                 ORDER BY round, surface, device",
-                &[id.into()],
-            )?
-            .iter()
-            .map(|row| {
-                json!({
-                    "surface": row.get_string(0),
-                    "device": row.get_string(1),
-                    "round": row.get_u64(2),
-                    "state": row.get_string(3),
-                    "reason": row.get_opt_string(4),
-                    "firing": row.get_string(5),
-                    "at": Timestamp::from_millis(row.get_u64(6)).to_string(),
-                })
-            })
-            .collect())
     }
 
     /// Clears the text of records resolved before `before`: the body, the detail, a
@@ -1586,39 +1432,22 @@ mod tests {
     }
 
     #[test]
-    fn deliveries_are_written_once_per_round_and_suppressed_by_the_record_state() {
+    fn a_reminder_that_an_older_vapor_asked_for_wakes_the_clock_once() {
         let db = store();
         db.open_notification(w(t(0), None), "ntf_1", "k/1", asked("s1"))
             .unwrap()
             .unwrap();
-        let surfaces = [("present", None), ("mac", None)];
-        assert_eq!(
-            db.deliver_notification("host-a", "f1", "ntf_1", 0, &surfaces, t(1))
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            db.deliver_notification("host-a", "f1", "ntf_1", 0, &surfaces, t(2))
-                .unwrap(),
-            0,
-            "a repeated action writes nothing"
-        );
-        let rows = db.notification_deliveries("ntf_1").unwrap();
-        assert_eq!(
-            (&rows[0]["surface"], &rows[0]["state"]),
-            (&json!("mac"), &json!("pending"))
-        );
-        assert_eq!(rows[1]["state"], "pending");
-        db.notification_step(w(t(3), None), "ntf_1", &Step::Snooze(t(1000)))
+        let due = || db.notifications_due(t(9), 10).unwrap();
+        assert!(due().is_empty());
+        let sql = "UPDATE notifications SET remind_at = ?1, due = ?1";
+        let at = int(t(5).millis());
+        db.inner.lock().unwrap().conn.execute(sql, &[at]).unwrap();
+        assert_eq!(due(), ["ntf_1"]);
+        db.notification_step(w(t(9), None), "ntf_1", &Step::Due)
             .unwrap()
             .unwrap();
-        db.deliver_notification("host-a", "f2", "ntf_1", 1, &surfaces[..1], t(4))
-            .unwrap();
-        assert_eq!(
-            db.notification_deliveries("ntf_1").unwrap()[2]["reason"],
-            "snoozed"
-        );
-        assert_eq!(events(&db, "notification.delivered").len(), 3);
+        assert!(due().is_empty());
+        assert!(events(&db, "notification.reminded").is_empty());
     }
 
     #[test]

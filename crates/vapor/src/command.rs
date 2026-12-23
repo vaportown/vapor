@@ -191,8 +191,11 @@ enum Command {
     Update(Vec<String>),
 }
 
-/// Running sessions and old prompts still name Forum and Files, so say what replaced them.
-const GONE: &str = "Forum and Files are gone: use `vapor ask` for a question, and a Markdown file in the project for a report.";
+/// Running sessions and old prompts, also in other projects, still call these names. The sentence
+/// is what an agent acts on, so it says what to run instead. They go after one release.
+const FORUM_GONE: &str = "Forum left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+const FIELD_GONE: &str = "Field left Vapor. To leave something for the person to read, run `vapor report \"<title>\" --body \"<text>\"`.";
+const FILES_GONE: &str = "Files left Vapor: keep a report in a Markdown file in the project.";
 
 fn parse_args<I>(args: I) -> Result<Command, String>
 where
@@ -228,7 +231,7 @@ where
                 .take_while(|a| *a != "--")
                 .any(|a| a == "--forum")
             {
-                return Err(GONE.into());
+                return Err(FORUM_GONE.into());
             }
             Ok(Command::Ask(args))
         }
@@ -237,7 +240,9 @@ where
         "msg" | "message" => Ok(Command::Msg(iter.collect())),
         "prs" | "pr" => Ok(Command::Prs(iter.collect())),
         "approve-hook" => Ok(Command::ApproveHook(iter.collect())),
-        "forum" | "files" => Err(GONE.into()),
+        "forum" => Err(FORUM_GONE.into()),
+        "field" => Err(FIELD_GONE.into()),
+        "files" => Err(FILES_GONE.into()),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -2226,6 +2231,15 @@ async fn run_provider(
     launch: SessionLaunch,
     handover: Option<crate::swap::handover::Handover>,
 ) -> Result<i32, String> {
+    // Rex runs a pane's command again after a restart. That of a pass from before 0.8 must not
+    // start its old prompt as an ordinary session.
+    if task_id.is_some_and(crate::mission::is_run_id) {
+        return Err(
+            "An older version of Vapor used this pane for a mission. You can close it. \
+             `vapor mission list` shows your missions."
+                .into(),
+        );
+    }
     let handle = tokio::runtime::Handle::current();
     let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok())?;
     let mut handover = handover;
@@ -4029,14 +4043,15 @@ mod tests {
     }
 
     #[test]
-    fn forum_and_files_say_what_to_use_now() {
-        for args in [
-            &["forum"][..],
-            &["forum", "show", "post/p_123"],
-            &["files", "add", "report.md"],
-            &["ask", "--forum", "Which one?"],
+    fn forum_field_and_files_say_what_to_use_now() {
+        for (args, say) in [
+            (&["forum"][..], FORUM_GONE),
+            (&["forum", "post", "--title", "x"], FORUM_GONE),
+            (&["ask", "--forum", "Which one?"], FORUM_GONE),
+            (&["field", "select", "x"], FIELD_GONE),
+            (&["files", "add", "report.md"], FILES_GONE),
         ] {
-            assert_eq!(parse_args(vec_s(args)).unwrap_err(), GONE, "{args:?}");
+            assert_eq!(parse_args(vec_s(args)).unwrap_err(), say, "{args:?}");
         }
         assert!(parse_args(vec_s(&["ask", "--", "--forum"])).is_ok());
     }

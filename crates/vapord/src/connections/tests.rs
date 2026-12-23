@@ -9,15 +9,14 @@ use serde_json::Value;
 use tower::ServiceExt as _;
 use vapor_core::RoutingPolicy;
 
-/// A daemon in memory with one running session, for which this test process stands in
-/// as the wrapper.
-async fn daemon_with_a_session() -> DaemonState {
+/// A daemon in memory with one running session, which runs in process `wrapper`.
+async fn daemon_with_a_session(wrapper: u32) -> DaemonState {
     let state = DaemonState::new(RoutingPolicy::default(), None, None);
     state.set_local_token("t".into());
     state
         .adopt_session(vapor_proto::AdoptSessionRequest {
             native_session_id: None,
-            pid: std::process::id(),
+            pid: wrapper,
             host_id: Some(state.host_id().clone()),
             session_id: vapor_proto::SessionId("wrapper-1".into()),
             account_id: vapor_proto::AccountId("claude:work".into()),
@@ -56,7 +55,7 @@ async fn post(state: &DaemonState, path: &str, peer: Peer, body: Value) -> (Stat
 
 #[tokio::test]
 async fn a_request_from_inside_a_running_session_is_refused() {
-    let state = daemon_with_a_session().await;
+    let state = daemon_with_a_session(std::process::id()).await;
     assert_eq!(wrapper_pids(&state), [std::process::id()]);
     let from = |peer: Peer| not_from_a_session(&state, Some(peer)).err().map(|r| r.0);
     let inside = Peer::Process(std::process::id());
@@ -80,10 +79,84 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// A request names its process to spare the daemon a search. An agent can write any name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_named_process_counts_only_when_it_holds_the_connection() {
+    use axum::http::{HeaderMap, HeaderValue, header::AUTHORIZATION};
+    use std::process::{Command, Stdio};
+    use vapor_os::peer::loopback_client_pid;
+    use vapor_proto::home::PROCESS;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = listener.local_addr().unwrap();
+    let connect = || {
+        let socket = std::net::TcpStream::connect(server).unwrap();
+        let client = socket.local_addr().unwrap();
+        (socket, client)
+    };
+    // This process stands in for the screen. The agent's connection is held by the agent alone.
+    let (_held, client) = connect();
+    let screens = Peer::Tcp { server, client };
+    let (socket, client) = connect();
+    let agents = Peer::Tcp { server, client };
+    let mut agent = Command::new("cat")
+        .stdin(std::os::fd::OwnedFd::from(socket))
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    // A program that another test starts has a copy of this process's sockets for a moment.
+    let settled = |_| loopback_client_pid(server, client) == Some(agent.id());
+    assert!((0..10_000).any(settled));
+
+    let state = daemon_with_a_session(agent.id()).await;
+    let guard =
+        crate::events_v2::Guard::new(state.clone(), crate::events_v2::HostRule::Socket, None);
+    let headers = |named: Option<&str>| {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer t"));
+        if let Some(named) = named {
+            headers.insert(PROCESS, HeaderValue::from_str(named).unwrap());
+        }
+        headers
+    };
+    let refused = |peer: Peer, named: Option<&str>| {
+        crate::http::local_person_refusal(&state, &guard, &headers(named), Some(peer)).is_some()
+    };
+    let screen = std::process::id().to_string();
+    let worker = agent.id().to_string();
+
+    // The screen is known by its name, without a search.
+    let known = screens.named_by(&headers(Some(&screen)));
+    assert_eq!(known, Peer::Process(std::process::id()));
+    assert!(!refused(screens, Some(&screen)));
+    // The agent's own name leads to the check that it can't pass.
+    let known = agents.named_by(&headers(Some(&worker)));
+    assert_eq!(known, Peer::Process(agent.id()));
+    assert!(refused(agents, Some(&worker)));
+    // Any other name changes nothing, and the search finds who it is.
+    let wrong = ["", "x", "-1", "0", "1", "4294967295", "4294967296"].map(Some);
+    for named in wrong.into_iter().chain([None, Some(&*worker)]) {
+        assert_eq!(screens.named_by(&headers(named)), screens, "{named:?}");
+        assert!(!refused(screens, named), "{named:?}");
+    }
+    for named in wrong.into_iter().chain([None, Some(&*screen)]) {
+        assert_eq!(agents.named_by(&headers(named)), agents, "{named:?}");
+        assert!(refused(agents, named), "{named:?}");
+    }
+    // Nor does it change what the daemon already knows, or can't know.
+    for peer in [Peer::Process(agent.id()), Peer::Unknown] {
+        assert_eq!(peer.named_by(&headers(Some(&screen))), peer);
+        assert!(refused(peer, Some(&screen)));
+    }
+    agent.kill().unwrap();
+    agent.wait().unwrap();
+}
+
 // An agent that reads the local token must not be able to answer what it asked.
 #[tokio::test]
 async fn a_session_cannot_answer_its_own_question() {
-    let state = daemon_with_a_session().await;
+    let state = daemon_with_a_session(std::process::id()).await;
     let inside = Peer::Process(std::process::id());
     let ask = json!({"request_id":"q1","title":"May I?","session":"wrapper-1"});
     let (status, opened) = post(&state, "/v2/notifications", inside, ask).await;

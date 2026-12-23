@@ -50,6 +50,8 @@ struct Wrapper {
     pid: u32,
     /// Its own count names a menu, so the count means nothing without it.
     instance: String,
+    /// A wrapper can outlive the daemon. Only screens from this registration may answer.
+    registration: Option<u128>,
     menu: Option<Menu>,
     /// Its newest report, which is the only one that waits.
     report: u64,
@@ -64,6 +66,11 @@ impl Wrapper {
         self.menu
             .as_ref()
             .filter(|menu| self.last_sent.is_none_or(|id| id < menu.id))
+    }
+
+    fn offer(&self) -> Option<(&Menu, String)> {
+        let menu = self.unanswered()?;
+        Some((menu, format!("{:032x}-{}", self.registration?, menu.id)))
     }
 
     fn settles(&self) -> bool {
@@ -107,10 +114,10 @@ impl Menus {
         let Some(wrapper) = sessions.get(session).filter(|w| pid == Some(w.pid)) else {
             return Shown::Nothing;
         };
-        if let Some(menu) = wrapper.unanswered() {
+        if let Some((menu, seen)) = wrapper.offer() {
             Shown::Menu {
                 menu: menu.clone(),
-                seen: name(&wrapper.instance, menu.id),
+                seen,
             }
         } else if wrapper.settles() {
             Shown::Pressed
@@ -126,9 +133,10 @@ impl Menus {
         let mut known = sessions
             .remove(session)
             .filter(|w| w.pid == pid && w.instance == report.instance)
-            .unwrap_or(Wrapper {
+            .unwrap_or_else(|| Wrapper {
                 pid,
                 instance: report.instance,
+                registration: registration(),
                 menu: None,
                 report: 0,
                 asked: None,
@@ -179,13 +187,10 @@ impl Menus {
             let Some(known) = sessions.get_mut(session) else {
                 return false;
             };
-            let Some(menu) = known
-                .unanswered()
-                .filter(|menu| name(&known.instance, menu.id) == seen)
-            else {
+            let Some((menu, current)) = known.offer() else {
                 return false;
             };
-            if known.asked.as_ref().is_some_and(|a| a.at.elapsed() < PRESS) {
+            if current != seen || known.asked.as_ref().is_some_and(|a| a.at.elapsed() < PRESS) {
                 return false;
             }
             let (done, hears) = oneshot::channel();
@@ -205,8 +210,10 @@ impl Menus {
     }
 }
 
-fn name(instance: &str, menu: u64) -> String {
-    format!("{instance}-{menu}")
+fn registration() -> Option<u128> {
+    let mut bytes = [0; 16];
+    vapor_os::secrets::fill_random(&mut bytes).ok()?;
+    Some(u128::from_le_bytes(bytes))
 }
 
 /// `POST /v2/permission-menu`: a wrapper says which menu its client shows, and waits for the
@@ -303,6 +310,37 @@ mod tests {
         reply.expect("the report has a reply").answer
     }
 
+    fn shown_id(menus: &Menus) -> String {
+        let Shown::Menu { seen, .. } = menus.shown("t", Some(7)) else {
+            panic!("expected a permission menu");
+        };
+        seen
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permission_answer_cannot_cross_a_daemon_restart() {
+        let report = || says(menu(1, "Run ls"), None);
+        let first = Menus::default();
+        first.take("t", 7, report());
+        let old = shown_id(&first);
+        first.take("t", 7, report());
+        assert_eq!(shown_id(&first), old, "the wrapper renewed its report");
+
+        let restarted = Menus::default();
+        let (number, _) = restarted.take("t", 7, report());
+        let person = restarted.press("t", &old, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            assert_eq!(restarted.reply("t", number), None);
+        };
+        assert!(!tokio::join!(person, wrapper).0);
+        let current = shown_id(&restarted);
+        assert_ne!(current, old);
+        restarted.forget("t");
+        restarted.take("t", 7, report());
+        assert_ne!(shown_id(&restarted), current);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_newest_report_takes_the_answer_once_and_says_what_came_of_it() {
         let menus = Menus::default();
@@ -313,7 +351,7 @@ mod tests {
         assert_eq!(answer(menus.reply("t", older)), None, "a newer one waits");
         assert_eq!(menus.reply("t", newer), None, "nobody answered so far");
 
-        let seen = name(WRAPPER, 1);
+        let seen = shown_id(&menus);
         let person = menus.press("t", &seen, true);
         let wrapper = async {
             tokio::task::yield_now().await;
@@ -322,6 +360,10 @@ mod tests {
             assert_eq!(menus.reply("t", newer), None, "it is sent once");
             // The answer is on its way, so nobody can give another one.
             assert!(!menus.press("t", &seen, false).await);
+            // The wrapper stops offering the menu before the client takes Enter.
+            let (pending, _) = menus.take("t", 7, says(None, None));
+            assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+            assert_eq!(answer(menus.reply("t", pending)), None);
             menus.take("t", 7, says(None, Some((1, true))));
         };
         assert!(tokio::join!(person, wrapper).0);
@@ -333,10 +375,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_to_anything_but_the_menu_shown_presses_nothing() {
         let menus = Menus::default();
-        let seen = name(WRAPPER, 1);
-        assert!(!menus.press("t", &seen, true).await, "no menu");
+        assert!(!menus.press("t", "gone", true).await, "no menu");
         menus.take("t", 7, says(menu(1, "Run ls"), None));
-        for other in ["", "1", &name(WRAPPER, 2), &name(&"0".repeat(32), 1)] {
+        let seen = shown_id(&menus);
+        for other in ["", "1", &format!("{WRAPPER}-1"), &format!("{seen}-2")] {
             assert!(!menus.press("t", other, true).await, "{other}");
         }
         // The menu changes while the answer is on its way.
@@ -348,11 +390,13 @@ mod tests {
             menus.take("t", 7, says(menu(2, "Run rm -rf ~"), Some((1, false))));
         };
         assert!(!tokio::join!(person, wrapper).0);
+        let next = shown_id(&menus);
+        assert_ne!(next, seen);
         assert_eq!(
             menus.shown("t", Some(7)),
             Shown::Menu {
                 menu: menu(2, "Run rm -rf ~").unwrap(),
-                seen: name(WRAPPER, 2),
+                seen: next,
             }
         );
     }
@@ -363,7 +407,7 @@ mod tests {
         let menus = Menus::default();
         menus.take("t", 7, says(menu(1, "Run ls"), None));
         let began = Instant::now();
-        assert!(!menus.press("t", &name(WRAPPER, 1), true).await);
+        assert!(!menus.press("t", &shown_id(&menus), true).await);
         assert!(began.elapsed() >= PRESS);
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         assert_eq!(menus.reply("t", number), None);
@@ -373,7 +417,7 @@ mod tests {
     async fn a_lost_confirmation_never_allows_a_second_answer() {
         let menus = Menus::default();
         let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
-        let seen = name(WRAPPER, 1);
+        let seen = shown_id(&menus);
         let person = menus.press("t", &seen, true);
         let wrapper = async {
             tokio::task::yield_now().await;
