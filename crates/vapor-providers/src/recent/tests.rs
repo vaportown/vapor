@@ -431,9 +431,19 @@ fn the_first_looks_go_further_back_until_one_finds_enough() {
     bench.add(&lines(&old));
     bench.add(&lines(&vec![asks("Three"); ENOUGH - 1]));
     assert_eq!(bench.read().len(), ENOUGH - 1);
+    assert!(bench.record.more());
     // The second look finds one more, and that is enough.
     assert_eq!(bench.read()[0], "Asked Two");
-    assert!(!bench.record.read().unwrap());
+    assert!(!bench.record.more() && !bench.record.read().unwrap());
+}
+
+#[test]
+fn a_look_further_back_is_told_even_when_it_finds_nothing() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let long = with(Value::Null, "", json!("x".repeat(200 << 10)));
+    bench.add(&lines(&[long, asks("One")]));
+    assert!(bench.record.read().unwrap() && bench.record.more());
+    assert!(bench.record.read().unwrap() && !bench.record.more());
 }
 
 #[test]
