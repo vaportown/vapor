@@ -195,6 +195,23 @@ async fn a_session_is_read_at_most_twice_a_second() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn older_words_follow_with_the_next_turn() {
+    let bed = Bed::new().await;
+    bed.asks(TALK, &"x".repeat(200 << 10));
+    bed.asks(TALK, "Two");
+    let mut screen = Screen::open(&bed, None).await;
+    let start = Instant::now();
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["Two"]);
+    assert!(screen.home.recent[0].more);
+    assert!(screen.next().await);
+    assert!(start.elapsed() < PACE * 2);
+    assert_eq!(screen.words("a").len(), 3);
+    assert!(!screen.home.recent[0].more);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pause_follows_a_turn_that_took_long() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);

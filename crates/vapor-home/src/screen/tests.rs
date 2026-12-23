@@ -1383,6 +1383,7 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
             session: "s1".into(),
             seq: stage.version,
             moments: Vec::new(),
+            more: false,
         };
         let change = HomeChange {
             version: stage.version,
