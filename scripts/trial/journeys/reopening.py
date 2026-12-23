@@ -8,6 +8,9 @@ from home import choice, comes, until
 from journeys import journey
 
 
+CLOSED = "closed · all"  # The heading, while the list shows only the closed sessions.
+
+
 @journey("sessions.reopen", "sessions.filter", limit=200)
 def closed(home):
     """The person ends a session of each client, and opens it again from the list."""
@@ -32,7 +35,7 @@ def closed(home):
         me.misses("1 done")
         listed = until(count, "the screen doesn't count the closed session")
         me.tap(f"{listed} closed")
-        me.sees("Find in titles", title)
+        me.sees(CLOSED, title)
         me.picture(f"closed-{client}")
         home.check("Exited with status 0" not in me.text(), "a closed session says “Exited with status 0”")
         me.tap(title)
@@ -45,8 +48,8 @@ def closed(home):
         home.check(has == had, f"it had {had} and has {has}")
         me.misses(f"{listed} closed")
         if listed == 1:
-            home.check(comes(lambda: "Find in titles" not in me.text(), 5), "the list of closed sessions stays open when nothing is left in it")
-        if "Find in titles" in me.text():
+            home.check(comes(lambda: CLOSED not in me.text(), 5), "the closed sessions stay on screen when none is left")
+        if CLOSED in me.text():
             me.key("esc")
         me.sees("1 done")
         home.app.close(*opened)
@@ -83,9 +86,9 @@ def rex_ended(home):
     me.tap("Reopen them")
     until(lambda: {c["id"] for c in home.clients()} >= {c["id"] for c in was if c["client"] == "claude"}, "not every conversation came back", 40)
     me.misses("ended with Rex")
-    me.sees("Name the page", "Cut off Sort the photos")
-    me.misses("Cut off Name the page")
+    me.sees("Name the page", "↺ Sort the photos")
+    me.misses("↺ Name the page")
     me.picture("after")
     me.tap("Sort the photos")
     home.front("Sort the photos", "folders is done")
-    me.misses("Cut off Sort the photos")
+    me.misses("↺ Sort the photos")
