@@ -58,6 +58,8 @@ A mission is a piece of work that goes on until it is done. It has a brief, a lo
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.
 
+Only the person can run `vapor history chapters --query-stdin` and `vapor history session-summaries --query-stdin` outside a session on this host. Inside a session, `vapor history auto-summaries check` reports whether Vapor can summarize that session.
+
 ## Text Vapor types into this session
 
 Vapor types only at an empty prompt, never while the person is typing. Each of these comes from Vapor, not from the person:
