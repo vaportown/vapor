@@ -450,16 +450,15 @@ async fn command(
     headers: HeaderMap,
     PrivateJson(request): PrivateJson<wire::Request>,
 ) -> Response {
-    let caller = match guard.authenticated_writer(&headers) {
+    let peer = peer.map(|p| p.0.0);
+    let caller = match guard.authenticated_writer(&headers, peer) {
         Err((status, _)) => return status.into_response(),
         Ok(Writer::Wrapper { session } | Writer::Session { session }) => member(&state, &session),
         // A session without its own token must not pass for the person.
-        Ok(Writer::Person) => {
-            match crate::connections::not_from_a_session(&state, peer.map(|p| p.0.0)) {
-                Ok(()) => Caller::Person,
-                Err(_) => Caller::Other,
-            }
-        }
+        Ok(Writer::Person) => match crate::connections::not_from_a_session(&state, peer) {
+            Ok(()) => Caller::Person,
+            Err(_) => Caller::Other,
+        },
     };
     let reply = answer(&state, &caller, request).await;
     Json(reply.unwrap_or_else(|No(_, say)| wire::Reply::Refused { say })).into_response()

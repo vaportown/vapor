@@ -64,7 +64,7 @@ async fn session_token(state: &DaemonState, addr: SocketAddr, session: &str) -> 
     state
         .adopt_session(AdoptSessionRequest {
             pid: std::process::id(),
-            host_id: None,
+            host_id: Some(state.host_id().clone()),
             session_id: SessionId(session.into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,

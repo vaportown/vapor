@@ -367,6 +367,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Err(err) = state.reap_reused_pids().await {
         eprintln!("vapord: failed to settle sessions left over from before a restart: {err}");
     }
+    if let Err(err) = state.recall_wrappers() {
+        eprintln!("vapord: could not read back which sessions run: {err}");
+    }
     let mission_supervisor = state.spawn_mission_supervisor();
     let landing_supervisor = state.spawn_landing_supervisor();
     let shepherd_supervisor = state.spawn_pr_shepherd_supervisor();

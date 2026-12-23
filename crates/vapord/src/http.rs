@@ -96,7 +96,7 @@ pub(crate) fn local_person_refusal(
     headers: &HeaderMap,
     peer: Option<Peer>,
 ) -> Option<Response> {
-    match guard.authenticated_writer(headers) {
+    match guard.authenticated_writer(headers, peer) {
         Ok(crate::tokens::Writer::Person) => {}
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
@@ -199,7 +199,10 @@ fn scoped_router(
             post(attach_task).layer(axum::Extension(rule)),
         )
         .route("/v1/tasks/{id}/approvals", get(task_approvals))
-        .route("/v1/sessions/adopt", post(adopt_session))
+        .route(
+            "/v1/sessions/adopt",
+            post(adopt_session).layer(axum::Extension(rule)),
+        )
         .route("/v1/tasks/{id}/resume", post(resume_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
@@ -1008,10 +1011,10 @@ async fn task_approvals(
 }
 
 fn registration_error(err: io::Error) -> (StatusCode, String) {
-    if err.kind() == io::ErrorKind::WouldBlock {
-        (StatusCode::CONFLICT, err.to_string())
-    } else {
-        internal_error(err)
+    match err.kind() {
+        io::ErrorKind::WouldBlock => (StatusCode::CONFLICT, err.to_string()),
+        io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, err.to_string()),
+        _ => internal_error(err),
     }
 }
 
@@ -1020,16 +1023,11 @@ async fn attach_task(
     Path(id): Path<String>,
     axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(req): PrivateJson<AttachTaskRequest>,
+    PrivateJson(mut req): PrivateJson<AttachTaskRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
-    if matches!(rule, HostRule::Remote | HostRule::Relay)
-        && req.host_id.as_ref() == Some(state.host_id())
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Register the wrapper on its own host.".into(),
-        ));
-    }
+    let sender = peer.as_ref().map(|peer| peer.0.0);
+    let wrapper = (&req.session_id, req.pid);
+    req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
     let task = state
         .attach_task(&id, req)
         .await
@@ -1075,9 +1073,13 @@ async fn recover_rex(
 
 async fn adopt_session(
     State(state): State<DaemonState>,
+    axum::Extension(rule): axum::Extension<HostRule>,
     peer: crate::prompt_history::Origin,
-    PrivateJson(req): PrivateJson<AdoptSessionRequest>,
+    PrivateJson(mut req): PrivateJson<AdoptSessionRequest>,
 ) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    let sender = peer.as_ref().map(|peer| peer.0.0);
+    let wrapper = (&req.session_id, req.pid);
+    req.host_id = crate::connections::registering_host(&state, rule, sender, wrapper, req.host_id)?;
     let mut task = state.adopt_session(req).await.map_err(registration_error)?;
     crate::prompt_history::registration(&state, &task, peer).await;
     state.present_browser(&mut task);
@@ -1466,6 +1468,7 @@ mod tests {
         .unwrap();
         let Json(adopted) = adopt_session(
             State(state.clone()),
+            axum::Extension(HostRule::Socket),
             None,
             PrivateJson(AdoptSessionRequest {
                 pid: wrapper.pid,

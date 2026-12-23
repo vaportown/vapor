@@ -212,9 +212,12 @@ pub fn held_under(root: u32, local: SocketAddr, remote: SocketAddr) -> bool {
     let mut processes = windows::connection_owner(local, remote).into_iter();
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let mut processes = std::iter::empty();
-    processes.any(|pid| {
-        descends_from(pid, &[root]) == Some(true) && owns_loopback_connection(pid, local, remote)
-    })
+    // `root` asks most often, so it comes first.
+    owns_loopback_connection(root, local, remote)
+        || processes.any(|pid| {
+            descends_from(pid, &[root]) == Some(true)
+                && owns_loopback_connection(pid, local, remote)
+        })
 }
 
 #[cfg(target_os = "linux")]
