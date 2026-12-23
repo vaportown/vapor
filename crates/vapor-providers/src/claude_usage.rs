@@ -15,7 +15,7 @@ use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -59,10 +59,7 @@ pub const CLAUDE_USAGE_ARGS: [&str; 7] = [
     "/usage",
 ];
 
-/// Maximum size of `<config_dir>/.claude.json` read by [`limit_reset_offered`] (2 MiB).
-const MAX_CLAUDE_JSON_BYTES: usize = 2 * 1024 * 1024;
-
-/// Maximum stdout/stderr bytes captured per stream from the `claude` subprocess (2 MiB).
+/// Maximum stdout bytes captured from the `claude` subprocess (2 MiB).
 const MAX_SUBPROCESS_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
 /// Tolerance added to a quota window span when validating parsed reset timestamps (1 hour).
@@ -248,6 +245,9 @@ pub fn model_capped(
 ///
 /// Handles both a single JSON object and a JSON array of event objects.
 /// Enforces zero-turn / zero-cost safety invariants before accepting any output.
+///
+/// An error goes into the log, so it never repeats what the client printed. That can name the
+/// person.
 pub fn parse_claude_usage_json(
     raw: &str,
     observed_at_secs: u64,
@@ -301,16 +301,7 @@ pub fn parse_claude_usage_json(
 
     let Some(windows) = parsed_windows else {
         // Without a connection the client prints what went wrong instead.
-        let said = clean_usage_text(&candidates[0]);
-        let said: String = said
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect();
-        return Err(format!("Claude Code said: {said}"));
+        return Err("Claude Code showed no limits".to_string());
     };
 
     // `/usage` alone cannot confirm whether Anthropic is offering a free weekly reset
@@ -355,44 +346,15 @@ pub fn holiday_reset_season(now_secs: u64) -> bool {
     (month == 12 && day >= 15) || (month == 1 && day <= 7)
 }
 
-/// Passively reads `<config_dir>/.claude.json` (bounded to <= 2 MiB) and returns
-/// `true` iff `cachedGrowthBookFeatures.tengu_cedar_ember.enabled == true`.
+/// Whether the client's settings in `config_dir` say that a reset of the five-hour limit is
+/// on offer.
 pub fn limit_reset_offered(config_dir: &Path) -> bool {
-    let path = config_dir.join(".claude.json");
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return false;
-    }
-    if meta.len() > MAX_CLAUDE_JSON_BYTES as u64 {
-        return false;
-    }
+    written::read_json::<Value>(&config_dir.join(".claude.json"))
+        .is_some_and(|settings| reset_offered(&settings["cachedGrowthBookFeatures"]))
+}
 
-    let Ok(file) = File::open(&path) else {
-        return false;
-    };
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CLAUDE_JSON_BYTES));
-    if file
-        .take((MAX_CLAUDE_JSON_BYTES as u64) + 1)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return false;
-    }
-    if buf.len() > MAX_CLAUDE_JSON_BYTES {
-        return false;
-    }
-
-    let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
-        return false;
-    };
-
-    val.get("cachedGrowthBookFeatures")
-        .and_then(|v| v.get("tengu_cedar_ember"))
-        .and_then(|v| v.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(true)
+fn reset_offered(features: &Value) -> bool {
+    features["tengu_cedar_ember"]["enabled"] == true
 }
 
 /// Runs `claude_bin` synchronously in a private `0700` temporary working directory
@@ -424,7 +386,7 @@ pub fn probe_claude_usage_sync(
         .env("TZ", "UTC")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
 
     if let Some(dir) = config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
@@ -438,15 +400,9 @@ pub fn probe_claude_usage_sync(
         .stdout
         .take()
         .ok_or_else(|| "failed to capture child stdout".to_string())?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture child stderr".to_string())?;
 
     let stdout_handle =
         thread::spawn(move || read_bounded(stdout_pipe, MAX_SUBPROCESS_STREAM_BYTES));
-    let stderr_handle =
-        thread::spawn(move || read_bounded(stderr_pipe, MAX_SUBPROCESS_STREAM_BYTES));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -458,7 +414,6 @@ pub fn probe_claude_usage_sync(
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
                     return Err(format!(
                         "Claude Code took more than {} seconds",
                         timeout.as_secs()
@@ -471,8 +426,7 @@ pub fn probe_claude_usage_sync(
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(format!("failed while waiting for `{claude_bin}`: {e}"));
+                return Err(format!("failed while waiting for Claude Code: {e}"));
             }
         }
     };
@@ -480,14 +434,9 @@ pub fn probe_claude_usage_sync(
     let stdout_bytes = stdout_handle
         .join()
         .map_err(|_| "stdout reader thread panicked".to_string())??;
-    let stderr_bytes = stderr_handle
-        .join()
-        .map_err(|_| "stderr reader thread panicked".to_string())??;
 
     if !status.success() {
-        let said = String::from_utf8_lossy(&stderr_bytes);
-        let said = said.trim().lines().next().unwrap_or("no reason given");
-        return Err(format!("Claude Code stopped with {status}: {said}"));
+        return Err(format!("Claude Code stopped with {status}"));
     }
 
     let stdout_str = String::from_utf8(stdout_bytes)
@@ -600,9 +549,7 @@ fn verify_zero_cost_invariants(obj: &serde_json::Map<String, Value>) -> Result<(
             _ => false,
         };
         if !ok {
-            return Err(format!(
-                "zero-turn invariant violated: num_turns={num_turns}"
-            ));
+            return Err("zero-turn invariant violated: num_turns".to_string());
         }
     }
 
@@ -610,16 +557,14 @@ fn verify_zero_cost_invariants(obj: &serde_json::Map<String, Value>) -> Result<(
         if let Some(cost) = obj.get(cost_key)
             && !is_zero_or_null_nonneg_number(cost)
         {
-            return Err(format!("zero-cost invariant violated: {cost_key}={cost}"));
+            return Err(format!("zero-cost invariant violated: {cost_key}"));
         }
     }
 
     if let Some(api_ms) = obj.get("duration_api_ms")
         && !is_zero_or_null_nonneg_number(api_ms)
     {
-        return Err(format!(
-            "zero-API invariant violated: duration_api_ms={api_ms}"
-        ));
+        return Err("zero-API invariant violated: duration_api_ms".to_string());
     }
 
     for model_key in ["modelUsage", "model_usage"] {
@@ -655,7 +600,7 @@ fn verify_zero_cost_invariants(obj: &serde_json::Map<String, Value>) -> Result<(
         if let Some(val) = obj.get(token_key)
             && !is_zero_or_null_nonneg_number(val)
         {
-            return Err(format!("zero-token invariant violated: {token_key}={val}"));
+            return Err(format!("zero-token invariant violated: {token_key}"));
         }
     }
 
@@ -666,16 +611,14 @@ fn verify_zero_token_usage(usage: &Value) -> Result<(), String> {
     match usage {
         Value::Null => Ok(()),
         Value::Object(map) => {
-            for (key, val) in map {
+            for val in map.values() {
                 if val.is_number() && !is_zero_or_null_nonneg_number(val) {
-                    return Err(format!("zero-token invariant violated: usage.{key}={val}"));
+                    return Err("zero-token invariant violated: usage".to_string());
                 }
                 if let Value::Object(nested) = val {
-                    for (sub_key, sub_val) in nested {
+                    for sub_val in nested.values() {
                         if sub_val.is_number() && !is_zero_or_null_nonneg_number(sub_val) {
-                            return Err(format!(
-                                "zero-token invariant violated: usage.{key}.{sub_key}={sub_val}"
-                            ));
+                            return Err("zero-token invariant violated: usage".to_string());
                         }
                     }
                 }
@@ -2229,12 +2172,26 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_reading_says_what_the_client_said() {
-        let printed = json!({"type": "result", "num_turns": 0,
-            "result": "Failed to load usage data: offline\nTry again later"});
-        assert_eq!(
-            parse_claude_usage_json(&printed.to_string(), 1_800_000_000).unwrap_err(),
-            "Claude Code said: Failed to load usage data: offline"
+    fn a_failed_reading_leaves_out_what_the_client_printed() {
+        let name = "you@example.com";
+        for printed in [
+            json!({"type": "result", "result": format!("No usage data for {name}")}),
+            json!({"num_turns": name}),
+            json!({"num_turns": 0, "total_cost_usd": name}),
+            json!({"num_turns": 0, "duration_api_ms": name}),
+            json!({"num_turns": 0, "total_tokens": name}),
+            json!({"num_turns": 0, "usage": {name: 1}}),
+            json!({"num_turns": 0, "usage": {"cache": {name: 1}}}),
+            json!(name),
+            json!([name]),
+        ] {
+            let why = parse_claude_usage_json(&printed.to_string(), 1_800_000_000).unwrap_err();
+            assert!(!why.contains(name), "{why}");
+        }
+        assert!(
+            !parse_claude_usage_json(name, 1_800_000_000)
+                .unwrap_err()
+                .contains(name)
         );
     }
 

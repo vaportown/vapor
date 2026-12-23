@@ -4,14 +4,14 @@
 //! What Claude Code wrote down about its own limits.
 //!
 //! `/usage` leaves its whole answer in the client's settings, with the account it is for.
-//! After a reply, a session writes the limits that all models share into `usage-gauge.json`,
-//! in whole percents and without an account. Reading both costs nothing, while the client
-//! itself can take many seconds to answer on a busy machine.
+//! Reading that costs nothing, while the client itself can take many seconds to answer on a
+//! busy machine.
 //!
-//! Neither file is documented. When something in them is missing or odd there is no reading,
-//! and the caller asks the client.
+//! The file isn't documented. When something in it is missing or odd there is no reading, and
+//! the caller asks the client. Sessions also write `usage-gauge.json`, more often but without
+//! an account. After another sign-in, that can be about the wrong one.
 
-use super::{ClaudeUsageReport, RESET_WINDOW_SLACK_SECS, SummaryWindows, limit_reset_offered};
+use super::{ClaudeUsageReport, RESET_WINDOW_SLACK_SECS, SummaryWindows, reset_offered};
 use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_rfc3339_to_unix_secs};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -24,11 +24,6 @@ use vapor_proto::{BasisPoints, QuotaGroup, QuotaWindow, UsageSnapshot};
 
 /// A reading counts for this long. Then the client is asked again.
 const RECENT: u64 = 5 * 60;
-/// Only the whole answer has the weeks of single models. While sessions keep the shared
-/// limits current, it may be this old.
-const MODELS: u64 = 15 * 60;
-/// The two files round the same reset differently.
-const SAME_RESET: u64 = 60;
 /// The settings also hold the history of every project.
 const LARGEST: u64 = 64 * 1024 * 1024;
 
@@ -50,13 +45,9 @@ impl Written {
     }
 }
 
-/// The newest reading for the login in `folder`, whose settings file is `settings`. `None`
-/// when only the client can say.
-pub fn written(settings: &Path, folder: &Path, now_secs: u64) -> Option<Written> {
-    let gauge = read_json(&folder.join("usage-gauge.json"));
-    let mut written = reading(read_json(settings)?, gauge, now_secs)?;
-    written.report.five_hour_limit_reset_offered = limit_reset_offered(folder);
-    Some(written)
+/// The reading in the file `settings`. `None` when only the client can say.
+pub fn written(settings: &Path, now_secs: u64) -> Option<Written> {
+    reading(read_json(settings)?, now_secs)
 }
 
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -73,6 +64,8 @@ struct Settings {
     account: Account,
     #[serde(rename = "cachedUsageUtilization")]
     answer: Answer,
+    #[serde(default, rename = "cachedGrowthBookFeatures")]
+    features: Value,
 }
 
 #[derive(Deserialize)]
@@ -129,29 +122,23 @@ struct Model {
     display_name: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Gauge {
-    v: u32,
-    at: u64,
-    windows: BTreeMap<String, GaugeWindow>,
-}
-
-#[derive(Deserialize)]
-struct GaugeWindow {
-    used: f64,
-    resets_at: u64,
-}
-
-fn reading(settings: Settings, gauge: Option<Gauge>, now: u64) -> Option<Written> {
-    let Settings { account, answer } = settings;
+fn reading(settings: Settings, now: u64) -> Option<Written> {
+    let Settings {
+        account,
+        answer,
+        features,
+    } = settings;
     let read = answer.fetched_at_ms / 1_000;
-    // The account changes at once when another one signs in, and the answer stays.
-    if answer.account_uuid != account.account_uuid || age(read, now)? > MODELS {
+    // The account changes at once when another one signs in, and the answer stays. A file can
+    // also be written after the caller looked at the clock.
+    if answer.account_uuid != account.account_uuid
+        || !(now.saturating_sub(RECENT)..=now.saturating_add(RECENT)).contains(&read)
+    {
         return None;
     }
     let limits = answer.utilization;
-    let mut usage = UsageSnapshot {
-        observed_at_secs: read,
+    let usage = UsageSnapshot {
+        observed_at_secs: read.min(now),
         five_hour: match limits.five_hour {
             Some(limit) => Some(limit.window(FIVE_HOUR_WINDOW_SECS, now)?),
             None => None,
@@ -163,31 +150,21 @@ fn reading(settings: Settings, gauge: Option<Gauge>, now: u64) -> Option<Written
         groups: models(limits.limits, now)?,
         earned_reset_available: false,
     };
-    if let Some(gauge) = gauge.filter(|gauge| gauge.v == 1 && gauge.at > read) {
-        gauge.bring_up_to_date(&mut usage)?;
-    }
-    let unlimited = usage.five_hour.is_none() && usage.weekly.is_none();
-    if unlimited || age(usage.observed_at_secs, now)? > RECENT {
+    if usage.five_hour.is_none() && usage.weekly.is_none() {
         return None;
     }
-    usage.observed_at_secs = usage.observed_at_secs.min(now);
     let fable = usage.groups.iter().find(|group| group.name == "fable");
     Some(Written {
         email: account.email_address,
         org_id: account.organization_uuid,
         report: ClaudeUsageReport {
             fable_weekly: fable.and_then(|group| group.weekly.clone()),
-            five_hour_limit_reset_offered: false,
+            five_hour_limit_reset_offered: reset_offered(&features),
             summary_windows: summary_windows(&usage),
             reset_meter_verified: false,
             snapshot: usage,
         },
     })
-}
-
-/// How long ago `at` was. A file can be written after the caller looked at the clock.
-fn age(at: u64, now: u64) -> Option<u64> {
-    (at <= now.saturating_add(RECENT)).then(|| now.saturating_sub(at))
 }
 
 /// What is used, or `None` for a number that makes no sense. Paid use can pass 100 percent.
@@ -251,31 +228,6 @@ fn models(limits: Vec<ScopedLimit>, now: u64) -> Option<Vec<QuotaGroup>> {
     Some(groups.into_values().collect())
 }
 
-impl Gauge {
-    /// The gauge names no account. It is about this one when it has the same limits with the
-    /// same resets. `None` when it hasn't: a limit started over, or another account wrote it.
-    fn bring_up_to_date(mut self, usage: &mut UsageSnapshot) -> Option<()> {
-        for (name, window) in [
-            ("five_hour", &mut usage.five_hour),
-            ("seven_day", &mut usage.weekly),
-        ] {
-            let (window, seen) = match (window, self.windows.remove(name)) {
-                (None, None) => continue,
-                (Some(window), Some(seen)) => (window, seen),
-                _ => return None,
-            };
-            let resets = window.resets_at_secs?;
-            // A whole 100 percent can be 99.6, which still has room.
-            if resets.abs_diff(seen.resets_at) > SAME_RESET || seen.used >= 100.0 {
-                return None;
-            }
-            window.used = used(seen.used)?;
-        }
-        usage.observed_at_secs = self.at;
-        self.windows.is_empty().then_some(())
-    }
-}
-
 /// What [`super::summary_windows`] says of a printed report.
 fn summary_windows(usage: &UsageSnapshot) -> Option<SummaryWindows> {
     let week = usage.weekly.as_ref()?;
@@ -296,6 +248,7 @@ fn summary_windows(usage: &UsageSnapshot) -> Option<SummaryWindows> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_usage::limit_reset_offered;
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -334,16 +287,8 @@ mod tests {
         })
     }
 
-    fn gauge(ago: u64, session: f64, week: f64) -> Value {
-        json!({"v": 1, "at": NOW - ago, "windows": {
-            "five_hour": {"used": session, "resets_at": SESSION_SECS},
-            "seven_day": {"used": week, "resets_at": WEEK_SECS + 30},
-        }})
-    }
-
-    fn read(settings: &Value, gauge: Option<&Value>) -> Option<Written> {
-        let gauge = gauge.map(|gauge| serde_json::from_value(gauge.clone()).unwrap());
-        reading(serde_json::from_value(settings.clone()).ok()?, gauge, NOW)
+    fn read(settings: &Value) -> Option<Written> {
+        reading(serde_json::from_value(settings.clone()).ok()?, NOW)
     }
 
     fn shared(written: &Written) -> (u64, u16, u16) {
@@ -358,7 +303,7 @@ mod tests {
 
     #[test]
     fn the_whole_answer_has_every_limit_and_its_account() {
-        let written = read(&settings(), None).unwrap();
+        let written = read(&settings()).unwrap();
         assert_eq!(shared(&written), (60, 1_230, 460));
         let usage = &written.report.snapshot;
         let session = usage.five_hour.as_ref().unwrap();
@@ -387,7 +332,7 @@ mod tests {
     fn a_plan_without_a_session_limit_has_none() {
         let mut settings = settings();
         settings["cachedUsageUtilization"]["utilization"]["five_hour"] = Value::Null;
-        let report = read(&settings, None).unwrap().report;
+        let report = read(&settings).unwrap().report;
         assert_eq!(report.snapshot.five_hour, None);
         assert_eq!(
             report.summary_windows,
@@ -428,13 +373,13 @@ mod tests {
         for (at, value) in cases {
             let mut settings = settings();
             *settings.pointer_mut(&at).unwrap() = value.clone();
-            assert_eq!(read(&settings, None), None, "{at} = {value}");
+            assert_eq!(read(&settings), None, "{at} = {value}");
         }
         for name in ["five_hour", "seven_day", "limits"] {
             let mut settings = settings();
             let limits = settings.pointer_mut(usage).unwrap();
             limits.as_object_mut().unwrap().remove(name);
-            assert_eq!(read(&settings, None), None, "without {name}");
+            assert_eq!(read(&settings), None, "without {name}");
         }
     }
 
@@ -442,88 +387,29 @@ mod tests {
     fn a_reading_just_after_the_clock_was_read_counts_as_new() {
         let mut settings = settings();
         settings["cachedUsageUtilization"]["fetchedAtMs"] = json!((NOW + 8) * 1_000);
-        assert_eq!(shared(&read(&settings, None).unwrap()), (0, 1_230, 460));
+        assert_eq!(shared(&read(&settings).unwrap()), (0, 1_230, 460));
     }
 
+    /// The offer keeps a limit in force, so it has to come from the file that has the reading.
     #[test]
-    fn a_running_session_keeps_the_shared_limits_current() {
-        let mut settings = settings();
-        let newer = gauge(5, 13.0, 6.0);
-        assert_eq!(
-            shared(&read(&settings, Some(&newer)).unwrap()),
-            (5, 1_300, 600)
-        );
-        // The whole answer is newer.
-        let older = gauge(61, 11.0, 4.0);
-        assert_eq!(
-            shared(&read(&settings, Some(&older)).unwrap()),
-            (60, 1_230, 460)
-        );
-        // It carries an answer over fifteen minutes, and then the models' weeks are too old.
-        settings["cachedUsageUtilization"]["fetchedAtMs"] = json!((NOW - 900) * 1_000);
-        assert_eq!(read(&settings, None), None);
-        assert_eq!(
-            shared(&read(&settings, Some(&newer)).unwrap()),
-            (5, 1_300, 600)
-        );
-        settings["cachedUsageUtilization"]["fetchedAtMs"] = json!((NOW - 901) * 1_000);
-        assert_eq!(read(&settings, Some(&newer)), None);
-    }
-
-    #[test]
-    fn a_newer_gauge_that_disagrees_makes_the_client_answer() {
-        let settings = settings();
-        let good = gauge(5, 13.0, 6.0);
-        for (at, value) in [
-            // Another account, or a limit that started over.
-            ("/windows/seven_day/resets_at", json!(WEEK_SECS + 3_600)),
-            // Rounded from 99.6, or really full.
-            ("/windows/seven_day/used", json!(100.0)),
-            ("/windows/seven_day/used", json!(-1.0)),
-        ] {
-            let mut gauge = good.clone();
-            *gauge.pointer_mut(at).unwrap() = value.clone();
-            assert_eq!(read(&settings, Some(&gauge)), None, "{at} = {value}");
-        }
-        let mut gauge = good.clone();
-        gauge["windows"]
-            .as_object_mut()
-            .unwrap()
-            .remove("five_hour");
-        assert_eq!(read(&settings, Some(&gauge)), None);
-        let mut gauge = good.clone();
-        gauge["windows"]["month"] = json!({"used": 1.0, "resets_at": WEEK_SECS});
-        assert_eq!(read(&settings, Some(&gauge)), None);
-        // A gauge of another version says nothing.
-        let mut gauge = good;
-        gauge["v"] = json!(2);
-        assert_eq!(
-            shared(&read(&settings, Some(&gauge)).unwrap()),
-            (60, 1_230, 460)
-        );
-    }
-
-    #[test]
-    fn the_files_of_a_login_make_its_reading() {
+    fn a_large_settings_file_still_says_that_a_reset_is_on_offer() {
         let dir = crate::claude_usage::test_dir();
-        let settings_file = dir.join(".claude.json");
-        assert_eq!(written(&settings_file, &dir, NOW), None);
+        let file = dir.join(".claude.json");
+        assert_eq!(written(&file, NOW), None);
         let mut settings = settings();
-        settings["cachedGrowthBookFeatures"] = json!({"tengu_cedar_ember": {"enabled": true}});
-        fs::write(&settings_file, settings.to_string()).unwrap();
-        let first = written(&settings_file, &dir, NOW).unwrap();
-        assert_eq!(shared(&first), (60, 1_230, 460));
-        assert!(first.report.five_hour_limit_reset_offered);
-        fs::write(
-            dir.join("usage-gauge.json"),
-            gauge(5, 13.0, 6.0).to_string(),
-        )
-        .unwrap();
-        let second = written(&settings_file, &dir, NOW).unwrap();
-        assert_eq!(shared(&second), (5, 1_300, 600));
+        settings["projects"]["/work"]["history"] = json!(["x".repeat(3 * 1024 * 1024)]);
+        for offered in [false, true] {
+            settings["cachedGrowthBookFeatures"] =
+                json!({"tengu_cedar_ember": {"enabled": offered}});
+            fs::write(&file, settings.to_string()).unwrap();
+            let found = written(&file, NOW).unwrap();
+            assert_eq!(shared(&found), (60, 1_230, 460));
+            assert_eq!(found.report.five_hour_limit_reset_offered, offered);
+            assert_eq!(limit_reset_offered(&dir), offered);
+        }
         // Half a file, as a crash can leave it.
-        fs::write(&settings_file, &settings.to_string()[..200]).unwrap();
-        assert_eq!(written(&settings_file, &dir, NOW), None);
+        fs::write(&file, &settings.to_string()[..200]).unwrap();
+        assert_eq!(written(&file, NOW), None);
     }
 
     proptest! {
@@ -532,7 +418,6 @@ mod tests {
             any_ms in any::<u64>(),
             any_now in any::<u64>(),
             near_ms in 0u64..2_000_000,
-            at in NOW - 1_000..NOW + 1_000,
             session in prop_oneof![0.0..100.0, any::<f64>()],
             week in prop_oneof![0.0..100.0, any::<f64>()],
             resets in prop_oneof![Just(WEEK.to_owned()), "[0-9TZ:+-]{0,30}"],
@@ -544,15 +429,10 @@ mod tests {
                 answer["utilization"]["five_hour"]["utilization_precise"] = json!(session);
                 answer["utilization"]["seven_day"]["utilization_precise"] = json!(week);
                 answer["utilization"]["seven_day"]["resets_at"] = json!(resets);
-                let seen = |used, resets_at| GaugeWindow { used, resets_at };
-                let windows = BTreeMap::from([
-                    ("five_hour".to_owned(), seen(session, SESSION_SECS)),
-                    ("seven_day".to_owned(), seen(week, WEEK_SECS)),
-                ]);
                 let Ok(settings) = serde_json::from_value(settings) else {
                     continue;
                 };
-                if let Some(written) = reading(settings, Some(Gauge { v: 1, at, windows }), now) {
+                if let Some(written) = reading(settings, now) {
                     let usage = written.report.snapshot;
                     prop_assert!(usage.observed_at_secs <= now);
                     for window in usage.five_hour.iter().chain(&usage.weekly) {
