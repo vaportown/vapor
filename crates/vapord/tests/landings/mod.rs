@@ -1474,6 +1474,30 @@ async fn an_accepted_cancel_waits_until_github_answers() {
     assert!(!auto_merge(&world), "the cancelled pull request merges");
 }
 
+// The lid closes right after the cancel and opens in the morning, somewhere without a
+// network. GitHub had one chance to answer, not an hour of them.
+#[tokio::test]
+async fn a_cancel_is_not_given_up_because_the_mac_slept() {
+    let mut world = World::new("cancel-asleep").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert_eq!(world.forge.merges().len(), 1);
+    let path = format!("/v1/landings/{id}");
+    assert_eq!(world.call("DELETE", &path, None).await.0, 202);
+
+    let queued = world.forge.0.lock().unwrap().pr.clone();
+    world.forge.set(|a| a.pr = Err("offline".into()));
+    world.tick().await;
+    let morning = world.now + 8 * 3600;
+    world.state.landing_tick(morning).await.unwrap();
+    world.forge.set(|a| a.pr = queued);
+    world.state.landing_tick(morning + 30).await.unwrap();
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert!(!auto_merge(&world), "the cancelled pull request merges");
+}
+
 // GitHub keeps auto-merge on when somebody with write access pushes, and its event
 // stays the same. It is still the request that Vapor made for this session.
 #[tokio::test]
