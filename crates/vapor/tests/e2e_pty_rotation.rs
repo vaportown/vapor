@@ -2951,19 +2951,23 @@ exit 8
         weekly_menu_beside_a_workflow(true);
     }
 
+    /// Claude Code's report of an open menu, or of a question about a copy.
+    const DIALOG_OPEN: &str = "\x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07";
+
     /// Runs a Claude session that waits at its limit while its background workflow says ten
     /// times a second that it works. A second and a half later its own login has room again,
     /// long before the reset that the screen names. With `hidden`, the refusal is only a row of
     /// the conversation, and a result of the workflow pushes it off the screen before that.
-    fn own_login_has_room_beside_a_workflow(hidden: bool) {
-        let dir = unique_temp_dir("own-login-workflow");
+    /// With `silent`, nothing runs beside it, and the open menu is the last thing it reports.
+    fn own_login_has_room_again(hidden: bool, silent: bool) {
+        let dir = unique_temp_dir("own-login-room");
         let profile = dir.join("profile");
         fs::create_dir_all(&profile).unwrap();
         let shows = |name: &str, frame: &str| frame_file(&dir, name, frame);
         let limit = if hidden {
             samples::CLAUDE_LIMIT_HISTORY.to_owned()
         } else {
-            weekly_limit_menu(1)
+            weekly_limit_menu(1) + if silent { DIALOG_OPEN } else { "" }
         };
         let result = samples::CLAUDE_LIMIT_HISTORY.replace(
             "resets 3pm\r\n",
@@ -2984,7 +2988,7 @@ waited=0
 at={at}
 while [ "$n" -lt 150 ]; do
   n=$((n + 1))
-  printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
+  [ -n '{silent}' ] || printf '\033]7501;state=working:id=workflow:app=claude-code:progress=%d\007' "$n"
   [ ! -e waits ] || waited=$((waited + 1))
   if [ "$waited" -eq 3 ] && [ -n '{hidden}' ]; then cat '{result}'; fi
   [ "$waited" -ne 15 ] || : > room
@@ -3005,6 +3009,7 @@ exit 8
 "#,
                 at = if hidden { "prompt" } else { "menu" },
                 hidden = if hidden { "yes" } else { "" },
+                silent = if silent { "yes" } else { "" },
                 limit = shows("limit", &limit),
                 result = shows("result", &result),
                 second = shows("second", &weekly_limit_menu(2)),
@@ -3056,12 +3061,18 @@ exit 8
     /// Claude's own wait ends at the reset that it names. A free reset that Vapor claims gives
     /// the login room within seconds, and the workflow's reports don't stand in the way.
     fn real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow() {
-        own_login_has_room_beside_a_workflow(false);
+        own_login_has_room_again(false, false);
+    }
+
+    /// The installed Claude Code reports its refusal again once its menu is answered. If it
+    /// says nothing, Vapor still knows that it has answered the menu itself.
+    fn real_pty_claude_goes_on_when_the_menu_that_vapor_answered_was_its_last_report() {
+        own_login_has_room_again(false, true);
     }
 
     /// The session waits on when its refusal is out of sight.
     fn real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal() {
-        own_login_has_room_beside_a_workflow(true);
+        own_login_has_room_again(true, false);
     }
 
     /// What Claude Code and Codex ask of the terminal at their start: the mouse with every
@@ -5497,6 +5508,17 @@ perl -0777 -MIO::Select -e '
         let dir = unique_temp_dir("trust-dialog");
         let cwd = dir.to_string_lossy().into_owned();
         answers_the_replacements_question(&dir, &cwd, &claude_folder_question(&cwd));
+    }
+
+    /// The same when the question is the last thing that the client reports.
+    fn real_pty_a_replacement_that_reports_only_its_folder_question_takes_over() {
+        let dir = unique_temp_dir("trust-silent");
+        let cwd = dir.to_string_lossy().into_owned();
+        let question = format!(
+            "\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI=\x07{}",
+            claude_folder_question(&cwd)
+        );
+        answers_the_replacements_question(&dir, &cwd, &question);
     }
 
     /// Below a repository's root Claude Code asks about the repository and names its root.
@@ -14804,6 +14826,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_weekly_menu_moves_while_a_background_workflow_keeps_reporting,
         real_pty_claude_waits_at_its_weekly_menu_while_a_background_workflow_keeps_reporting,
         real_pty_claude_goes_on_at_once_when_its_own_login_has_room_beside_a_workflow,
+        real_pty_claude_goes_on_when_the_menu_that_vapor_answered_was_its_last_report,
+        real_pty_a_replacement_that_reports_only_its_folder_question_takes_over,
         real_pty_claude_waits_on_when_a_workflows_result_hides_the_refusal,
         real_pty_the_old_client_has_time_to_end_after_a_move,
         real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good,
