@@ -663,12 +663,12 @@ impl Page<'_> {
         let mut fits = |rows: usize| {
             let rest = left.and_then(|left| left.checked_sub(rows));
             left = rest.or(left);
-            rest.is_some()
+            scrolls || rest.is_some()
         };
-        let apart = fits(first) || scrolls;
-        let airy = fits(between) || self.cx.narrow();
-        let under = fits(1) || scrolls;
-        let title = (airy && fits(2)) || scrolls;
+        let apart = fits(first);
+        let airy = fits(between);
+        let under = fits(1);
+        let title = airy && fits(2);
 
         if title {
             self.words(Tone::Title, "Vapor defaults");

@@ -63,27 +63,23 @@ Model quality  ‹ Best ›            New sessions start with Opus and Astra
                                    max, Neon xhigh.
 [✓] Claim usage resets             Only free ones, right before a limit
                                    stops you or the offer ends.
-[✓] Approve routine permissions    Including pushes and deploys. You decide
-                                   on money, secrets, and large deletions.
+[✓] Approve routine permissions    Including pushes and deploys. Money,
+                                   secrets, and large deletions need you.
 [ ] Continue incomplete turns      After an error, a limit, or an answer
                                    that leaves requested work undone.
 [✓] Switch logins at usage limits  The session goes on in the same pane
                                    with another of your logins.
-[✓] Summarize sessions             Claude reads them and writes titles and
+[✓] Summarize sessions             Claude reads them to write titles and
                                    chapters, for at most 20 cents a day."
     );
-    // A wider pane doesn't pull them apart.
-    for width in 75..=140 {
-        assert!(lines(&items, width).iter().all(|rows| rows.len() == 2));
-    }
     let under = "\
 Model quality  ‹ Best ›
 New sessions start with Opus and
 Astra max, Neon xhigh.
 [✓] Claim usage resets
-    Only free ones, right before a
-    limit stops you or the offer
-    ends.
+    Only free ones, right before
+    a limit stops you or the
+    offer ends.
 ";
     assert!(text(&items, 37).starts_with(under));
     // The narrowest phone has no room for the longest name in one row.
@@ -95,6 +91,22 @@ Astra max, Neon xhigh.
     another of your logins.
 ";
     assert!(text(&items, 27).contains(wrapped));
+}
+
+#[test]
+fn each_sentence_has_two_rows_from_eighty_columns_on_and_never_a_word_alone() {
+    let mut settings = sample::quiet().settings;
+    for quality in Quality::ALL {
+        settings.quality.as_mut().unwrap().value = quality;
+        let items = all(&settings);
+        for width in 27..=140 {
+            for rows in lines(&items, width) {
+                let last = rows.last().unwrap().text();
+                assert!(last.trim().contains(' '), "{last} at {width}");
+                assert!(width < 75 || rows.len() == 2, "{last} at {width}");
+            }
+        }
+    }
 }
 
 #[test]

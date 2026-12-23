@@ -82,7 +82,7 @@ impl Setting {
                 "Only free ones, right before a limit stops you or the offer ends."
             }
             Self::ApprovePermissions => {
-                "Including pushes and deploys. You decide on money, secrets, and large deletions."
+                "Including pushes and deploys. Money, secrets, and large deletions need you."
             }
             Self::ContinueTurns => {
                 "After an error, a limit, or an answer that leaves requested work undone."
@@ -91,7 +91,7 @@ impl Setting {
                 "The session goes on in the same pane with another of your logins."
             }
             Self::SummarizeSessions => {
-                "Claude reads them and writes titles and chapters, for at most 20 cents a day."
+                "Claude reads them to write titles and chapters, for at most 20 cents a day."
             }
             Self::OtherClients => "When no login of the session's own client has room.",
             Self::RenewSignIns => {

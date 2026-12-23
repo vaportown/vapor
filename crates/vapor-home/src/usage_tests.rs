@@ -633,8 +633,8 @@ fn the_settings_take_the_place_of_the_logins() {
      Only free ones, right before a limit stops
      you or the offer ends.
  [✓] Approve routine permissions
-     Including pushes and deploys. You decide on
-     money, secrets, and large deletions.
+     Including pushes and deploys. Money,
+     secrets, and large deletions need you.
  [✓] Continue incomplete turns
      After an error, a limit, or an answer that
      leaves requested work undone.
@@ -645,7 +645,7 @@ fn the_settings_take_the_place_of_the_logins() {
        When no login of the session's own client
        has room.
  [✓] Summarize sessions
-     Claude reads them and writes titles and
+     Claude reads them to write titles and
      chapters, for at most 20 cents a day.
  [✓] Renew sign-ins
      In Vapor Browser, in the last three days
@@ -849,8 +849,15 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     assert_eq!(blank, 2);
     assert_eq!(rows(&cx(37)).1, 8);
     let whole = u16::try_from(all + 6).unwrap();
-    assert_eq!(rows(&tall(48, whole)), (all + 6, 8));
-    assert_eq!(rows(&tall(48, whole - 1)), (all, 2));
+    let small = |rows: u16| Cx { rows, ..cx(48) };
+    let large = |room| tall(48, room);
+    for (enough, fewer) in [
+        (small(whole), small(whole - 1)),
+        (large(whole), large(whole - 1)),
+    ] {
+        assert_eq!(rows(&enough), (all + 6, 8));
+        assert_eq!(rows(&fewer), (all, 2));
+    }
 }
 
 #[test]

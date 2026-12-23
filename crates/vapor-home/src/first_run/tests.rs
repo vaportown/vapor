@@ -13,10 +13,10 @@ use vapor_proto::settings::{Quality, Row};
 /// Only here so that a broken part fails the test instead of hanging it.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// So wide that no words wrap.
+/// So wide that no words wrap, except those beside a name.
 const WIDE: Cx = Cx {
     width: 400,
-    rows: 20,
+    rows: 40,
     focused: true,
     now: 0,
     utc_offset: 0,
@@ -38,18 +38,23 @@ fn here(claude: Found, codex: Found, antigravity: Found) -> Here {
     }
 }
 
-/// The rows with words. The highlighted one starts with `>`.
+/// The rows with words. The highlighted one starts with `>`. The words beside a name are in one
+/// row with it, however many rows they take.
 fn rows(part: &FirstRun, home: &Home) -> Vec<String> {
     rows_in(part, home, &WIDE)
 }
 
 fn rows_in(part: &FirstRun, home: &Home, cx: &Cx) -> Vec<String> {
-    let mark = |line: &Line| if line.marked { "> " } else { "" };
-    part.lines(home, cx)
-        .iter()
-        .filter(|line| !is_blank(line))
-        .map(|line| format!("{}{}", mark(line), line.text().trim()))
-        .collect()
+    let mut rows: Vec<String> = Vec::new();
+    for line in part.lines(home, cx).iter().filter(|line| !is_blank(line)) {
+        let mark = if line.marked { "> " } else { "" };
+        let words = line.text();
+        match rows.last_mut() {
+            Some(row) if line.indent > 30 => *row = format!("{row} {words}"),
+            _ => rows.push(format!("{mark}{}", words.trim())),
+        }
+    }
+    rows
 }
 
 #[test]
@@ -844,19 +849,16 @@ fn the_list_takes_the_rows_it_has_and_scrolls_in_fewer() {
     let mut above = lines.windows(2).filter(switch).skip(1);
     assert!(above.all(|pair| is_blank(&pair[0])));
     for width in [48, 55, 75, 100] {
-        let scrolls = shown(width, 1).len();
         let whole = shown(width, 200);
         let spaces = |lines: &[Line]| lines.iter().filter(|line| is_blank(line)).count();
-        assert!(whole.len() > scrolls);
         for rows in 1..=60 {
             let lines = shown(width, rows);
-            let now = lines.len();
-            let fits = now <= usize::from(rows);
-            assert!(fits || now == scrolls, "{now} in {rows} at {width}");
+            let fits = lines.len() <= usize::from(rows);
+            assert!(fits || lines == whole, "{rows} rows at {width}");
             // Space between the switches goes before a heading.
             let titled = lines[0].text() == "Vapor defaults";
             let spaced = spaces(&lines) == spaces(&whole);
-            assert!(!fits || !titled || spaced, "{now} in {rows} at {width}");
+            assert!(!titled || spaced, "{rows} rows at {width}");
         }
     }
 }

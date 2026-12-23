@@ -909,7 +909,8 @@ impl Usage {
         items.iter().position(on).unwrap_or(0)
     }
 
-    /// The settings, with space for a thumb or where there are rows to spare.
+    /// The settings, with space for a thumb or where there are rows to spare. A small pane shows
+    /// nothing else in its list.
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let mut top = Line::new("settings", vec![Piece::new(Tone::Title, "Settings")]);
         top.stick = Stick::Top;
@@ -919,7 +920,7 @@ impl Usage {
         let items = self.items(home);
         let rows = settings::lines(&items, cx.width);
         let used = 1 + rows.len() + rows.iter().map(Vec::len).sum::<usize>();
-        let airy = cx.narrow() || cx.room.is_some_and(|room| used <= usize::from(room));
+        let airy = cx.narrow() || used <= usize::from(cx.room.unwrap_or(cx.rows));
         for (n, mut rows) in rows.into_iter().enumerate() {
             let after = n.checked_sub(1).map(|n| items[n].value);
             if airy || matches!(after, None | Some(Value::Quality(_))) {

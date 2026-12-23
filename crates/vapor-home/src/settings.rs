@@ -225,7 +225,7 @@ impl Item {
         };
         let at = beside.unwrap_or(self.indent() + mark);
         let room = width.saturating_sub(at).min(MOST);
-        let mut says = wrap(&self.says, room, 0).into_iter();
+        let mut says = sentence(&self.says, room).into_iter();
         let mut head = self.head(width.saturating_sub(self.indent()));
         if let (Some(at), Some(row)) = (beside, head.first_mut()) {
             let space = " ".repeat(at - self.ends());
@@ -243,6 +243,19 @@ impl Item {
             })
             .collect()
     }
+}
+
+/// A single word in the last row looks left over. So the rows above it get shorter, as long as
+/// that takes no row more.
+fn sentence(text: &str, room: usize) -> Vec<String> {
+    let rows = wrap(text, room, 0);
+    let count = rows.len();
+    (1..=room)
+        .rev()
+        .map(|room| wrap(text, room, 0))
+        .take_while(|rows| rows.len() == count)
+        .find(|rows| count == 1 || rows[count - 1].contains(' '))
+        .unwrap_or(rows)
 }
 
 #[cfg(test)]
