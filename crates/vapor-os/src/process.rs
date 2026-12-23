@@ -664,27 +664,6 @@ pub fn target() -> &'static str {
     TARGET.get_or_init(|| format!("{}-{}-{env}", std::env::consts::ARCH, std::env::consts::OS))
 }
 
-/// The CPU time the calling thread has used. `None` where the platform does not report
-/// it, or the clock cannot be read.
-pub fn thread_cpu_time() -> Option<Duration> {
-    #[cfg(unix)]
-    {
-        let mut now = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `now` is a valid, writable timespec for the duration of the call.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
-        let secs = u64::try_from(now.tv_sec).ok()?;
-        let nanos = u32::try_from(now.tv_nsec).ok()?;
-        (rc == 0).then(|| Duration::new(secs, nanos))
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
-
 /// Asks the system to run this thread before background work. A Mac that builds and tests in
 /// other windows otherwise answers a key press tens of milliseconds late. Linux already shares
 /// the processor fairly between terminal sessions, so nothing is asked there.
@@ -974,14 +953,6 @@ mod tests {
             program_version(&program.parent().unwrap().metadata().unwrap()),
             None
         );
-    }
-
-    #[test]
-    fn the_thread_cpu_clock_reads_and_never_goes_back() {
-        let first = thread_cpu_time();
-        let second = thread_cpu_time();
-        assert_eq!(first.is_some(), cfg!(unix));
-        assert!(second >= first);
     }
 
     #[test]

@@ -11,6 +11,10 @@ mod summary_panel;
 mod terminal_reads;
 pub use command::run_from_env;
 
+// A test never asks the person's password store. See the dev-dependencies.
+#[cfg(test)]
+const _: () = assert!(vapor_os::secrets::TEST_BUILD);
+
 pub mod approvals;
 pub mod approve_hook;
 pub mod attention_cli;

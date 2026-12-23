@@ -38,34 +38,27 @@ impl Renewal {
         now >= self.retry_at.unwrap_or(deadline)
     }
 
-    fn record(&mut self, answer: Option<Answer>, ttl: u64, now: u64) {
-        self.answer = answer;
-        if matches!(answer, Some(Answer::Kept | Answer::Leave)) {
-            self.lease.expires_at_secs = now.saturating_add(ttl);
-            self.retry_at = None;
-        } else {
-            self.retry_at = Some(now.saturating_add(RETRY_SECS));
-        }
-    }
-
     fn refresh(&mut self, transport: &impl PoolTransport, ttl: u64, now: u64) {
-        let answer = if self.answer == Some(Answer::Lost) {
-            self.answer
-        } else {
-            transport
-                .renew_lease(self.lease.token, ttl)
-                .ok()
-                .map(|renewed| if renewed { Answer::Kept } else { Answer::Lost })
-        };
-        self.record(answer, ttl, now);
-        // A lost reply might hide a successful renewal. Only an explicit
-        // refusal lets us ask for another place.
-        if answer == Some(Answer::Lost)
-            && let Some(lease) = reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl)
-        {
-            self.lease = lease;
-            self.answer = None;
-            self.retry_at = None;
+        self.retry_at = Some(now.saturating_add(RETRY_SECS));
+        if self.answer != Some(Answer::Lost) {
+            self.answer = transport.renew_or_leave(self.lease.token, ttl).ok();
+        }
+        match self.answer {
+            Some(Answer::Kept | Answer::Leave) => {
+                self.lease.expires_at_secs = now.saturating_add(ttl);
+                self.retry_at = None;
+            }
+            Some(Answer::Lost) => {
+                if let Some(lease) =
+                    reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl)
+                {
+                    self.lease = lease;
+                    self.answer = None;
+                    self.retry_at = None;
+                }
+            }
+            // A lost reply might hide a successful renewal. Keep running and retry.
+            None => {}
         }
     }
 }
@@ -266,23 +259,42 @@ pub(super) fn test_renewal(answer: Option<Answer>) -> Renewal {
 
 #[test]
 fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
-    let mut renewal = test_renewal(None);
-    renewal.record(Some(Answer::Leave), 300, 100);
-    assert_eq!(renewal.answer, Some(Answer::Leave));
-    assert_eq!(renewal.lease.expires_at_secs, 400);
-    assert!(!renewal.due(199, 300));
-    assert!(renewal.due(200, 300));
+    struct Reply(Option<Answer>);
+    impl PoolTransport for Reply {
+        fn renew_or_leave(&self, token: LeaseToken, ttl: u64) -> Result<Answer, String> {
+            assert_eq!((token, ttl), (LeaseToken(7), 300));
+            self.0.ok_or_else(|| "no reply".into())
+        }
+        fn renew_lease(&self, token: LeaseToken, ttl: u64) -> Result<bool, String> {
+            Ok(self.renew_or_leave(token, ttl)? != Answer::Lost)
+        }
+        fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+            panic!("the client must keep its lease")
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            panic!("only an explicit refusal can start a search")
+        }
+        fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+            panic!("the client must keep its lease")
+        }
+    }
 
-    renewal.record(None, 300, 200);
-    assert_eq!(renewal.answer, None);
-    assert_eq!(renewal.lease.expires_at_secs, 400);
-    assert!(!renewal.due(202, 300));
-    assert!(renewal.due(203, 300));
-
-    renewal.record(Some(Answer::Kept), 300, 203);
-    assert_eq!(renewal.answer, Some(Answer::Kept));
-    assert_eq!(renewal.lease.expires_at_secs, 503);
-    assert!(!renewal.due(204, 300));
+    let heartbeat = LeaseHeartbeat::default();
+    heartbeat.shared.0.lock().unwrap().renewal = Some(test_renewal(None));
+    let renew = |now, reply| {
+        tick(&heartbeat.shared, &Reply(reply), 300, now);
+        let state = heartbeat.shared.0.lock().unwrap();
+        let renewal = state.renewal.as_ref().unwrap();
+        (renewal.answer, renewal.lease.expires_at_secs)
+    };
+    let leave = Some(Answer::Leave);
+    let kept = Some(Answer::Kept);
+    assert_eq!(renew(100, leave), (leave, 400));
+    assert_eq!(renew(199, kept), (leave, 400));
+    assert_eq!(renew(200, None), (None, 400));
+    assert_eq!(renew(202, kept), (None, 400));
+    assert_eq!(renew(203, kept), (kept, 503));
+    assert_eq!(renew(204, leave), (kept, 503));
 }
 
 #[test]
