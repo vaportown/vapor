@@ -2081,13 +2081,14 @@ fn the_list_shows_the_first_state_that_applies() {
 }
 
 #[test]
-fn a_manager_that_cant_be_read_starts_over_and_says_so() {
-    let (manager, line) = Manager::read(r#"{"workers":5}"#, 3);
-    assert_eq!((manager.hired, manager.workers.len()), (3, 0));
-    assert_eq!(line.unwrap().kind, EntryKind::Problem);
+fn a_manager_must_be_an_object_with_readable_workers() {
+    for bad in ["{", "[]", r#"{"workers":5}"#, r#"{"workers":[{}]}"#] {
+        assert!(Manager::decode(bad).is_err(), "{bad}");
+    }
+    assert_eq!(Manager::decode("{}").unwrap(), Manager::default());
     // Fields from a later version don't matter.
-    let (manager, line) = Manager::read(r#"{"turns":4,"later":true}"#, 3);
-    assert_eq!((manager.turns, line), (4, None));
+    let manager = Manager::decode(r#"{"turns":4,"later":true}"#).unwrap();
+    assert_eq!(manager.turns, 4);
 }
 
 #[test]

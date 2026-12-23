@@ -1559,6 +1559,54 @@ fn repository(bed: &Bed) -> PathBuf {
 }
 
 #[test]
+fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let mut bed = Bed::new();
+    let owner = bed.works("Uploads");
+    let session = bed.worker(&owner).session.unwrap();
+    let neighbor = bed.start("Downloads");
+    let broken = r#"{"workers":5}"#;
+    let sql = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+    sql.execute(change, &[broken.into(), owner.as_str().into()])
+        .unwrap();
+    drop(sql);
+    bed.restart();
+
+    // Even before the scheduler looks at the owner, its folder is taken.
+    let folder = bed.desk.folder(&bed.mission(&neighbor).0, bed.clock());
+    assert_eq!(folder, Folder::Shared { taken: true });
+    bed.clients([says("w1 has it.", bed.now() + DAY, hire())]);
+    bed.wait(120);
+    let paused = bed.db().managed_mission(&owner).unwrap().unwrap();
+    assert_eq!(paused.manager, broken);
+    assert_eq!(paused.mission.status, Status::Paused);
+    assert_eq!(paused.mission.check_at, None);
+    let screen = crate::home::missions::read(&bed.desk.state, &[], &[]);
+    let shown = screen.iter().find(|m| m.id == owner).unwrap();
+    assert_eq!(shown.state, MissionState::Paused);
+    assert!(shown.status.contains("can't read"), "{shown:?}");
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+
+    // A direct request from the chat must not replace the damaged record either.
+    let start = Act::Start {
+        client: Client::Claude,
+        model: Family::Opus,
+        effort: None,
+        brief: "Check the links.".into(),
+    };
+    assert!(crate::missions::act(&bed.desk.state, &owner, &Author::Chat, &start).is_err());
+    bed.restart();
+    bed.wait(120);
+    assert_eq!(bed.db().managed_mission(&owner).unwrap().unwrap(), paused);
+    let sessions = bed.db().mission_sessions(&owner).unwrap();
+    assert!(sessions.iter().any(|task| task.id == session));
+    assert!(bed.stand.world().running.contains(&session));
+    assert_eq!(bed.panes(), [format!("{owner}-w1")]);
+}
+
+#[test]
 fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
     let mut bed = Bed::new();
     let owner = bed.works("Uploads");

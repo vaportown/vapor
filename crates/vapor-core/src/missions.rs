@@ -583,12 +583,22 @@ impl Worker {
 }
 
 impl Manager {
-    /// Reads what the store kept. If that can't be read, the program starts over and tells the
-    /// manager. `sessions` is how many sessions the mission had, so that no name comes back.
+    /// Only a manager read in full may decide anything or release a folder.
+    pub fn decode(json: &str) -> Result<Self, &'static str> {
+        const WHY: &str = "Vapor can't read this mission's saved worker records. \
+                           The mission is paused. Its workers may still be running.";
+        // Serde also accepts a positional array for a struct with default fields.
+        if !json.trim_start().starts_with('{') {
+            return Err(WHY);
+        }
+        serde_json::from_str(json).map_err(|_| WHY)
+    }
+
+    /// For display only. Never write the fallback back to the store.
     pub fn read(json: &str, sessions: u32) -> (Self, Option<Line>) {
-        match serde_json::from_str(json) {
+        match Self::decode(json) {
             Ok(manager) => (manager, None),
-            Err(_) => (
+            Err(why) => (
                 Self {
                     hired: sessions,
                     ..Self::default()
@@ -596,9 +606,7 @@ impl Manager {
                 Some(Line {
                     author: Author::Vapor,
                     kind: EntryKind::Problem,
-                    text: "Vapor couldn't read what it knew about this mission's workers. Check \
-                           which of them still work, and start what is missing."
-                        .into(),
+                    text: why.into(),
                     session: None,
                     key: None,
                 }),

@@ -638,6 +638,75 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
 }
 
 #[test]
+fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
+    let db = store();
+    let bad = start(&db, "a");
+    let good = start(&db, "b");
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE missions SET manager=CAST(x'FF' AS TEXT) WHERE id=?1",
+            &[bad.id.as_str().into()],
+        )
+    })
+    .unwrap();
+    let found = db.managed_mission(&bad.id).unwrap().unwrap();
+    assert!(found.manager.is_empty());
+    assert!(
+        db.pause_unreadable_manager(&found, "Can't read it.", NOW)
+            .unwrap()
+    );
+    assert_eq!(db.list_missions(None, 1).unwrap().len(), 2);
+    assert_eq!(db.managed_mission(&good.id).unwrap().unwrap().mission, good);
+    assert_eq!(db.other_mission_managers(&good).unwrap(), [""]);
+    db.read_missions(|conn| {
+        let rows = conn.query(
+            "SELECT hex(manager) FROM missions WHERE id=?1",
+            &[bad.id.as_str().into()],
+        )?;
+        assert_eq!(rows[0].text(0), "FF");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_late_pause_cannot_undo_a_repair_or_an_archive() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let replace = |json: &str| {
+        db.write_missions(|conn| {
+            conn.execute(
+                "UPDATE missions SET manager=?1 WHERE id=?2",
+                &[json.into(), id.as_str().into()],
+            )
+        })
+        .unwrap();
+    };
+    replace("{");
+    let broken = db.managed_mission(&id).unwrap().unwrap();
+    replace("{}");
+    assert!(
+        !db.pause_unreadable_manager(&broken, "Can't read it.", NOW)
+            .unwrap()
+    );
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Active
+    );
+    replace("{");
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    let archived = db.managed_mission(&id).unwrap().unwrap();
+    assert!(
+        !db.pause_unreadable_manager(&archived, "Can't read it.", NOW)
+            .unwrap()
+    );
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Archived
+    );
+}
+
+#[test]
 fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
     let db = store();
     let bad = start(&db, "a");

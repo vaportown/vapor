@@ -50,8 +50,18 @@ const COLUMNS: &str = concat!(
     session!(role),
     "='chat' AND t.deleted=0 ORDER BY t.rowid DESC LIMIT 1),
      max_workers,models,read_to,revision,brief_revision,created,updated,
-     (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),manager"
+     (SELECT coalesce(max(l.seq),0) FROM mission_log l WHERE l.mission_id=missions.id),
+     CAST(manager AS BLOB)"
 );
+
+// Read bytes so that even invalid UTF-8 only stops its own mission. An empty
+// string cannot decode as a manager. The original bytes stay in SQLite.
+fn manager_text(row: &SqlRow, column: usize) -> &str {
+    row.0[column]
+        .as_blob()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or_default()
+}
 
 /// A mission to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,7 +718,7 @@ impl VaporStore {
                 let mission = listed_record(conn, row)?;
                 Ok(Listed {
                     log: entries(conn, &mission.id, mission.last_line, lines)?,
-                    manager: row.get_string(19),
+                    manager: manager_text(row, 19).to_owned(),
                     mission,
                 })
             })
@@ -953,6 +963,42 @@ impl VaporStore {
         })
     }
 
+    /// Keep the manager and its folder intact. A repair may have replaced the
+    /// unreadable data even without advancing the mission's revision.
+    pub fn pause_unreadable_manager(
+        &self,
+        found: &Managed,
+        why: &str,
+        now: Secs,
+    ) -> Result<bool, String> {
+        self.write_missions(|conn| {
+            let id = found.mission.id.as_str();
+            let rows = conn.query_cached(
+                "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1",
+                &[id.into()],
+            )?;
+            if rows
+                .first()
+                .is_none_or(|row| manager_text(row, 0) != found.manager)
+            {
+                return Ok(false);
+            }
+            let changed = conn.execute_cached(
+                "UPDATE missions SET status='paused',check_at=NULL,status_line=?3,busy=1,
+                     revision=revision+1,updated=max(updated,?4)
+                 WHERE id=?1 AND revision=?2 AND status<>'archived'
+                   AND (status<>'paused' OR status_line<>?3 OR busy=0)",
+                &[
+                    id.into(),
+                    found.mission.revision.into(),
+                    why.into(),
+                    now.into(),
+                ],
+            )?;
+            Ok(changed != 0)
+        })
+    }
+
     /// Active missions and those with a worker to close. A mission that can't be
     /// read stays on the screen with the reason and gets no work until it can be read.
     pub fn managed_missions(&self) -> Result<Vec<Managed>, String> {
@@ -968,11 +1014,14 @@ impl VaporStore {
     pub fn other_mission_managers(&self, mission: &MissionRecord) -> Result<Vec<String>, String> {
         self.read_missions(|conn| {
             let rows = conn.query_cached(
-                "SELECT manager FROM missions WHERE folder=?1 AND id<>?2
+                "SELECT CAST(manager AS BLOB) FROM missions WHERE folder=?1 AND id<>?2
                  AND (status='active' OR busy=1)",
                 &[mission.folder.as_str().into(), mission.id.as_str().into()],
             )?;
-            Ok(rows.iter().map(|row| row.get_string(0)).collect())
+            Ok(rows
+                .iter()
+                .map(|row| manager_text(row, 0).to_owned())
+                .collect())
         })
     }
 
@@ -999,7 +1048,7 @@ impl VaporStore {
                 }
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
-                    manager: row.get_string(19),
+                    manager: manager_text(row, 19).to_owned(),
                     mission,
                     unread,
                 });
