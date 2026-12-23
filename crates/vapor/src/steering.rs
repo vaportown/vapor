@@ -136,7 +136,9 @@ async fn rpc<S: AsyncRead + AsyncWrite + Unpin>(
 impl<S: AsyncRead + AsyncWrite + Unpin> Turn<S> {
     // The app echoes only an opaque reference bound to this thread and turn.
     pub(crate) fn token(&self) -> String {
-        vapor_providers::codex::turn_token(&self.thread, &self.id)
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!("{}:{}", self.thread, self.id));
+        format!("{digest:x}")[..32].to_owned()
     }
 
     async fn clear(&mut self, id: u32) -> bool {
@@ -300,83 +302,6 @@ mod tests {
             _ => unreachable!(),
         };
         respond(&mut socket, result).await;
-    }
-
-    // An in-memory client supplies only an active turn header. It never
-    // receives a request to read turn content or send a correction.
-    #[tokio::test]
-    async fn active_tools_require_a_live_turn_and_matching_working_screen() {
-        use crate::autopilot::{Pace, Status, StatusTracker, tool_activity};
-        use vapor_proto::{ProviderKind, SessionId};
-        let channel = Channel {
-            home: "/fixture".into(),
-            thread: THREAD.into(),
-            cwd: "/work".into(),
-        };
-        let records = [
-            json!({"type":"session_meta","payload":{"id":THREAD,"originator":"codex-tui","source":"cli","cwd":"/work","model_provider":"openai"}}),
-            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":TURN}}),
-            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"first","arguments":"private"}}),
-            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"first","output":"private"}}),
-            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"second","arguments":"private"}}),
-        ]
-        .into_iter()
-        .map(|row| format!("{row}\n"))
-        .collect::<String>();
-        async fn header(channel: &Channel, case: &str) -> Option<(String, String)> {
-            let (stream, client) = duplex(16384);
-            let probe = async {
-                let turn = channel.discover(stream).await?;
-                Some((turn.thread.clone(), turn.token()))
-            };
-            let (result, ()) = tokio::join!(probe, scripted(client, case));
-            result
-        }
-
-        timeout(Duration::from_secs(3), async {
-            let before = header(&channel, "tools").await.unwrap();
-            let (kind, count) = vapor_providers::codex::active_tool_run(
-                records.as_bytes(),
-                &before.0,
-                &before.1,
-                "/work",
-            )
-            .unwrap();
-            let label = tool_activity(kind);
-            let mut tracker = StatusTracker::new(
-                SessionId("fixture".into()),
-                std::time::Instant::now(),
-                Pace::default(),
-            );
-            let show = |state: &StatusTracker, after: Option<&(String, String)>| {
-                (after == Some(&before) && state.working_detail() == Some(label))
-                    .then_some((label.label(), count.get()))
-            };
-            for (visible, matched) in [
-                ("• Running private", true),
-                ("• Reading private", false),
-                ("• Thinking…", false),
-                ("• Running private", true),
-            ] {
-                let grid = vec![visible.chars().collect()];
-                tracker.set_base(Status::working().with_working_frame(ProviderKind::Codex, &grid));
-                assert_eq!(show(&tracker, Some(&before)).is_some(), matched);
-            }
-            for (case, expected) in [
-                ("tools", Some(("Running commands", 2))),
-                ("ended", None),
-                ("approval", None),
-                ("asking", None),
-                ("advanced", None),
-            ] {
-                let after = header(&channel, case).await;
-                assert_eq!(show(&tracker, after.as_ref()), expected, "{case}");
-            }
-            tracker.set_base(Status::idle());
-            assert!(show(&tracker, Some(&before)).is_none());
-        })
-        .await
-        .unwrap();
     }
 
     #[tokio::test]

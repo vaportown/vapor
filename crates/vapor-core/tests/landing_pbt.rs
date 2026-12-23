@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
-    MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView, job_ref, judge_lines, next_poll_secs,
-    required_set, sanitize_check_name, step, verify_step,
+    MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView, ReviewBlock, job_ref, judge_lines,
+    next_poll_secs, required_set, sanitize_check_name, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -56,15 +56,17 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
         prop_oneof![8 => Just(None), 1 => Just(Some("hold")), 1 => Just(Some("bug"))],
         prop::bool::weighted(0.15),
         prop::bool::weighted(0.1),
+        prop_oneof![8 => Just(None), 1 => Just(Some(ReviewBlock::ChangesRequested)), 1 => Just(Some(ReviewBlock::Required))],
     )
         .prop_map(
-            |(state, draft, sha, label, auto_merge, conflicting)| PrView {
+            |(state, draft, sha, label, auto_merge, conflicting, review)| PrView {
                 state,
                 draft,
                 head_sha: SHAS[sha].to_owned(),
                 labels: label.into_iter().map(str::to_owned).collect(),
                 auto_merge,
                 conflicting,
+                review,
             },
         )
 }
@@ -172,6 +174,7 @@ proptest! {
                         prop_assert!(before.merge, "queued for a landing that only watches");
                         prop_assert_eq!(sha, &pr.head_sha, "queued for a stale head");
                         prop_assert!(pr.state == PrState::Open && !pr.draft);
+                        prop_assert!(pr.review.is_none(), "queued despite a blocking review");
                         prop_assert!(!pr.labels.iter().any(|l| l == "hold"));
                         prop_assert!(before.phase != LandingPhase::Failed || before.head_sha != *sha);
                         queued += 1;

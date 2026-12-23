@@ -15,8 +15,8 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
     ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step,
-    verify_step,
+    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, ReviewBlock, judge_lines,
+    next_poll_secs, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -125,6 +125,7 @@ struct Forge {
     state: PrState,
     draft: bool,
     hold: bool,
+    review: Option<ReviewBlock>,
     auto_merge: bool,
     pushes: u32,
 }
@@ -220,7 +221,7 @@ impl Forge {
         if self.state != PrState::Open {
             return;
         }
-        if self.auto_merge && !self.draft && self.mergeable(now) {
+        if self.auto_merge && !self.draft && self.review.is_none() && self.mergeable(now) {
             self.state = PrState::Merged;
         } else if self.hit(self.faults.person) {
             self.state = if self.hit(0.5) {
@@ -235,6 +236,9 @@ impl Forge {
         }
         self.draft = self.draft && !self.hit(0.02);
         self.hold = self.hold && !self.hit(0.02);
+        if self.review.is_some() && self.hit(0.02) {
+            self.review = None;
+        }
     }
 
     fn observe(&self, now: u64) -> Observation {
@@ -256,6 +260,7 @@ impl Forge {
             },
             auto_merge: self.auto_merge,
             conflicting: false,
+            review: self.review,
         };
         CommitChecks {
             sha: self.sha(),
@@ -302,6 +307,11 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     let mut forge = Forge {
         draft: rng.random_bool(0.1),
         hold: rng.random_bool(0.1),
+        review: match seed % 10 {
+            0 => Some(ReviewBlock::ChangesRequested),
+            1 => Some(ReviewBlock::Required),
+            _ => None,
+        },
         rng,
         faults: faults.clone(),
         head: 0,
@@ -397,6 +407,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                     assert_eq!(*sha, forge.sha(), "seed {seed}: merge of a stale head");
                     assert!(merge, "seed {seed}: merge for a landing that only watches");
                     assert!(!truth_fails, "seed {seed}: merge with a failed check");
+                    assert!(
+                        forge.review.is_none(),
+                        "seed {seed}: merge despite a blocking review"
+                    );
                     assert!(
                         forge.state == PrState::Open && !forge.draft && !forge.hold,
                         "seed {seed}: merge of a draft, held, or closed pull request"
@@ -662,6 +676,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
         labels: vec![],
         auto_merge: false,
         conflicting: false,
+        review: None,
     };
     let passing = |pr: &PrView| CommitChecks {
         sha: pr.head_sha.clone(),
