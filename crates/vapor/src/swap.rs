@@ -1568,7 +1568,6 @@ impl LivePty {
                 .zip(account.config_dir.as_ref())
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
-                        harness: account.id.0.clone(),
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -1592,7 +1591,6 @@ impl LivePty {
                     .process_id()
                     .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
-                        harness: account.id.0.clone(),
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(&profile)
                             .unwrap_or_default(),
