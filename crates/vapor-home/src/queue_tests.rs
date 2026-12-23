@@ -1150,7 +1150,7 @@ fn a_long_title_goes_on_in_a_second_row_unless_the_preview_has_it() {
     };
     let limits = "Add rate limits to every endpoint of the public API";
     let phone = "\
->? Add rate limits to every |4m
+>? Add rate limits to every |Cdx · 4m
    endpoint of the public API";
     assert_eq!(begins(long(limits), &cx(PHONE), 2), phone);
     let words = "Add rate limits to every endpoint of the public API, then write down \
@@ -1326,7 +1326,8 @@ fn a_refused_answer_is_still_in_its_field() {
     queue.reply_to(&to, HomeReply::Done, &home, &cx(WIDE));
     let empty = Home::empty();
     queue.changed(&empty, &cx(WIDE));
-    assert!(queue.lines(&empty, &cx(WIDE)).is_empty());
+    let rows = queue.lines(&empty, &cx(WIDE));
+    assert!(rows.iter().all(|row| row.key == HEAD), "only \"All clear\"");
 }
 
 // [queue.person-answers]
@@ -1566,12 +1567,19 @@ fn the_sign_precedes_the_request_even_in_a_short_or_narrow_pane() {
             matches!(&row.spots[0].what, What::Words(mark, Tone::Caution) if mark.as_str() == "!"),
             "{size:?}"
         );
-        assert!(
-            matches!(&row.spots[2].what, What::Words(name, Tone::Title)
-                if name.as_str() == title || size.0 == 40 && name.as_str().ends_with("keys…")),
-            "{size:?}"
-        );
+        let What::Words(name, Tone::Title) = &row.spots[2].what else {
+            panic!("{size:?}");
+        };
+        let narrow = size.0 == 40;
+        let first = if narrow {
+            "Rotate the signing keys"
+        } else {
+            title
+        };
+        assert_eq!(name.as_str(), first, "{size:?}");
         assert_eq!(row.spots[2].x, row.spots[0].x + 2);
+        // What doesn't fit goes on in the next row.
+        assert_eq!(place(frame, "today").is_some(), narrow, "{size:?}");
     }
 }
 

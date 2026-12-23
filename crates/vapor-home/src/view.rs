@@ -570,7 +570,7 @@ pub trait Part {
 
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight
-    /// then, and Enter goes to the part as always.
+    /// then, and Enter goes to the part as always. Only the queue's "All clear" leads nowhere.
     fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
         None
     }

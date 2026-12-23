@@ -559,13 +559,10 @@ impl Screen {
             let field = !head.is_empty() && self.parts[which as usize].open();
             return field || groups.iter().any(|group| !group.items.is_empty());
         }
-        // A heading that leads nowhere, such as "All clear", isn't for the highlight.
-        let mut lines = self.lines(which).into_iter();
-        lines.any(|line| {
-            let mut pieces = line.left.iter().chain(&line.right);
-            let word = |piece: &Piece| matches!(piece, Piece::Text { tap: Some(_), .. });
-            line.key != HEAD || line.tap.is_some() || pieces.any(word)
-        })
+        let lines = self.lines(which);
+        // Without a request, the queue says "All clear" for a moment, and that leads nowhere.
+        let clear = which == Which::Queue && lines.iter().all(|line| line.key == HEAD);
+        !(clear || lines.is_empty())
     }
 
     /// The parts in the order in which the highlight walks through them. Sessions in columns

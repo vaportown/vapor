@@ -1005,7 +1005,6 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     }
 }
 
-// [screen.tap] [screen.letters]
 /// A screen with the parts that ship, after the daemon's first answer.
 fn on_a_day(home: Home, cols: u16, rows: u16) -> Screen {
     let mut screen = Screen::new(parts(), None, None);
@@ -1140,6 +1139,7 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
     }
 }
 
+// [screen.tap] [screen.letters]
 #[test]
 fn tapping_either_line_of_the_stopped_paste_notice_restores_enter() {
     for cols in [40, 60, 80] {
