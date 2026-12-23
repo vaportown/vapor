@@ -95,18 +95,22 @@ impl Origin {
 }
 
 /// The last message of the conversation in `file` below `profile`: when it was said, and its ID.
+/// A refusal at a limit is none, because it can come into the original after a copy was made.
 pub(super) fn last_message(profile: &Path, file: &Path) -> Option<(String, String)> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Row {
         #[serde(rename = "type")]
         kind: String,
         timestamp: String,
         uuid: String,
+        #[serde(default)]
+        is_api_error_message: bool,
     }
     let file = open_profile_transcript(profile, file).ok()?;
     let last = last_in_transcript(file, |line| {
         let row = serde_json::from_slice::<Row>(line).ok()?;
-        let said = matches!(row.kind.as_str(), "user" | "assistant");
+        let said = matches!(row.kind.as_str(), "user" | "assistant") && !row.is_api_error_message;
         said.then_some((row.timestamp, row.uuid))
     });
     last.ok()?
