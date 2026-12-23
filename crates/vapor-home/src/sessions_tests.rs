@@ -273,6 +273,11 @@ fn an_interrupted_session_keeps_its_mark_away_from_the_highlight() {
         let list = draw(&part, &home, width);
         assert!(list.contains("Cut off  Build"), "{list}");
         assert!(!list.contains("○ Build"), "{list}");
+        home.sessions[1].state = SessionState::NeedsYou;
+        let asking = draw(&part, &home, width);
+        assert!(asking.contains("◆ Build"), "{asking}");
+        home.sessions[1].state = SessionState::Done;
+        assert!(draw(&part, &home, width).contains("Cut off  Build"));
     }
     home.sessions[1].cut_off = false;
     assert!(draw(&part, &home, 40).contains("○ Build"));

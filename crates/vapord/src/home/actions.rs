@@ -295,6 +295,9 @@ async fn begin_from(
     let begun = crate::spawn_background(async move {
         let id = session_id(&new.key);
         let old = leaves(&state, &id).await;
+        // A slow --version must leave other sessions free. Its answer matters only
+        // if we still need a new pane when we get the lock.
+        let program = session_program(&state).await;
         let _turn = state.session_turn().lock().await;
         let known = state.get_task(&id);
         if known.as_ref().is_some_and(done) {
@@ -310,7 +313,7 @@ async fn begin_from(
         // A model that is used up or signed out must not start as another one.
         models::launch(&state, family)?;
         rex_link::ready(&state).await?;
-        let program = session_program(&state).await?;
+        let program = program?;
         if let Some(known) = known {
             if known.state == TaskState::Failed {
                 // Rex may still open a pane under the old key, and its wrapper stops at once.
@@ -463,7 +466,9 @@ async fn recover_limits(
 /// After editing a returned request the person may choose another model. Keep the
 /// restrictions without overriding that new choice or passing flags to another client.
 fn inherit_limits(task: &mut TaskRecord, original: &TaskRecord) -> Result<(), No> {
-    if original.session_id.is_none() {
+    // OpenCode has no automatic approvals. Its "off" says nothing about the
+    // person's choice for a client that offers them.
+    if original.session_id.is_none() || super::sessions::client(original) == Client::OpenCode {
         return Ok(());
     }
     let Some(saved) = saved_options(original) else {
@@ -846,6 +851,7 @@ async fn reopen_inner(
             lost::folder(&state, &task.cwd)?;
         }
         let old = leaves(&state, &id).await;
+        let program = session_program(&state).await;
         let _turn = state.session_turn().lock().await;
         let task = state.get_task(&id).ok_or_else(unknown)?;
         let again = task.facets.get(OPENING).is_some_and(|last| *last == *key);
@@ -864,7 +870,7 @@ async fn reopen_inner(
         }
         lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
-        let program = session_program(&state).await?;
+        let program = program?;
         let mut next = task.clone();
         DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
@@ -959,6 +965,7 @@ pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<Strin
 
 /// Makes a session of a Claude conversation that ran outside Vapor.
 async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>, No> {
+    let program = session_program(state).await;
     let _turn = state.session_turn().lock().await;
     // The same request may have come twice.
     if let Some(task) = holder(state, conversation) {
@@ -992,7 +999,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
         None,
         facets,
     )?;
-    let program = session_program(state).await?;
+    let program = program?;
     let opened = match state.add_session(task.clone()).await {
         Ok(()) => launch(state, &task, None, program).await,
         Err(_) => Err(unsaved()),
