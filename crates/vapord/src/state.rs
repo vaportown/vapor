@@ -22,7 +22,7 @@ mod summary_capacity_tests;
 mod trail_lease_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -31,19 +31,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
+use vapor_core::naming::title_from_intent;
 use vapor_core::{
-    DEFAULT_MAX_PANES_PER_WINDOW, NameSignals, PoolLedger, RemoveAccountError, RexSessionInfo,
-    RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, builtin_session_name,
-    extract_at_project, make_pane_slug, resolve_dispatch_with_config,
+    NameSignals, PoolLedger, RemoveAccountError, RoutingPolicy, builtin_session_name,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
-    FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
-    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskOrigin, TaskRecord, TaskState,
+    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, FocusTaskResponse, HandoffReceipt,
+    HostId, ImportAccountsResponse, Lease, LeaseToken, PoolEvent, PoolSnapshot, ProjectInfo,
+    ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
-use crate::rex_client::{BlockProcess, CliRexClient, RexClient, block_missing_error};
+use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
 use vapor_store::landings::{LandingReaders, LandingRow};
@@ -109,11 +108,7 @@ fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
-/// The most finished panes checked for reuse on one dispatch.
-const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
-/// How old a listing of Rex's sessions may be for the project list and host summary.
-pub(crate) const REX_SESSIONS_FRESH: Duration = Duration::from_secs(1);
 /// How long `POST /v1/probe` waits for the usage pass before it answers with what the pool
 /// holds. Shorter than the 45 seconds the apps give the request, so a slow pass is an
 /// answer and not a timeout; the pass goes on, and its readings reach clients as events.
@@ -121,57 +116,6 @@ pub(crate) const PROBE_REPLY_WAIT: Duration = Duration::from_secs(30);
 const MAX_LISTED_PROJECTS: usize = 25;
 #[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Loads declarative routing configuration from `<home>/.config/vapor/routing.toml`
-/// (falling back to `routing.json`). Fails open to `RoutingConfig::default()` if absent or malformed.
-pub fn load_routing_config(home_dir: &Path) -> (Option<PathBuf>, RoutingConfig) {
-    let config_dir = home_dir.join(".config").join("vapor");
-    let toml_path = config_dir.join("routing.toml");
-    let json_path = config_dir.join("routing.json");
-
-    let (path, is_toml) = if toml_path.is_file() {
-        (toml_path, true)
-    } else if json_path.is_file() {
-        (json_path, false)
-    } else {
-        return (None, RoutingConfig::default());
-    };
-
-    let read_config = || -> io::Result<String> {
-        let file = std::fs::File::open(&path)?;
-        let mut raw = String::new();
-        file.take((vapor_core::routing_config::MAX_ROUTING_CONFIG_BYTES + 1) as u64)
-            .read_to_string(&mut raw)?;
-        Ok(raw)
-    };
-    let raw = match read_config() {
-        Ok(raw) => raw,
-        Err(err) => {
-            eprintln!(
-                "vapord: routing: failed reading {} (failing open to defaults): {err}",
-                path.display()
-            );
-            return (Some(path), RoutingConfig::default());
-        }
-    };
-
-    let parsed = if is_toml {
-        RoutingConfig::parse_toml(&raw)
-    } else {
-        RoutingConfig::parse_json(&raw)
-    };
-
-    match parsed {
-        Ok(cfg) => (Some(path), cfg),
-        Err(err) => {
-            eprintln!(
-                "vapord: routing: malformed config {} (failing open to defaults): {err}",
-                path.display()
-            );
-            (Some(path), RoutingConfig::default())
-        }
-    }
-}
 
 pub(crate) fn default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -196,43 +140,6 @@ fn local_host_id() -> HostId {
 pub enum RemoveAccountStateError {
     Ledger(RemoveAccountError),
     Io(io::Error),
-}
-
-/// Writes a keyed dispatch's session record durably, answering `false` when a
-/// record already holds the key.
-pub(crate) type RecordKeyed =
-    Arc<dyn Fn(&TaskRecord, &[ProjectInfo]) -> Result<bool, String> + Send + Sync>;
-
-/// A dispatch whose session record carries a caller's key: its id derives from the
-/// key, and `record` writes it durably, with the key, before the launch, on the
-/// blocking pool. Once it is written, a launch Rex does not acknowledge leaves the
-/// record as it is, launching: whether the pane opened is not known, and the
-/// caller settles it.
-pub(crate) struct Keyed {
-    pub(crate) id: String,
-    pub(crate) facets: BTreeMap<String, serde_json::Value>,
-    pub(crate) record: RecordKeyed,
-    /// Launch exactly where the request says (its cwd and provider): no routing rule may
-    /// move it. A resumed conversation lives in one folder and runs on one client.
-    pub(crate) fixed_route: bool,
-}
-
-pub(crate) const DISPATCH_KEY_CONFLICT: &str =
-    "This request ID belongs to another launch. Check the session list.";
-pub(crate) const REX_PREFLIGHT_FAILED: &str =
-    "Vapor could not read the Rex session list. Check Rex and retry.";
-
-enum LaunchSource<'a> {
-    Direct,
-    Panel(&'a str),
-}
-
-struct RoutedLaunch {
-    choice: vapor_proto::dispatch::ModelChoice,
-    receipt: Option<(
-        vapor_store::session_views::DispatchKey,
-        vapor_proto::dispatch::ReceiptAction,
-    )>,
 }
 
 /// Error returned by [`DaemonState::dispatch_task`].
@@ -363,16 +270,10 @@ struct RuntimeNotes {
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
     usage_pass: crate::shared_pass::SharedPass,
-    /// Rex's sessions as last listed, for reads that can be a moment old.
-    rex_sessions: Mutex<Option<RecentRexSessions>>,
-    /// Counts the panes vapord opened. A listing taken before the latest one is old.
-    rex_launches: AtomicU64,
     /// Held while one session is shown in Rex, with the last one shown.
     focus_turn: Mutex<Option<RecentFocus>>,
     /// Counts the requests to show a session in Rex.
     focus_requests: AtomicU64,
-    /// The `routing.scoped` switch and what it last read.
-    scoped: crate::scoped_settings::ScopedNotes,
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -380,13 +281,6 @@ struct RecentFocus {
     task: String,
     at: tokio::time::Instant,
     response: FocusTaskResponse,
-}
-
-struct RecentRexSessions {
-    at: tokio::time::Instant,
-    /// `rex_launches` when the listing started.
-    launches: u64,
-    sessions: Vec<RexSessionInfo>,
 }
 
 impl Default for RuntimeNotes {
@@ -436,26 +330,23 @@ impl Default for RuntimeNotes {
             hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
-            rex_sessions: Mutex::default(),
-            rex_launches: AtomicU64::new(0),
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
-            scoped: crate::scoped_settings::ScopedNotes::from_env(),
         }
     }
 }
 
-/// The name a task falls back to when nothing better is known: its prompt's slug, or its
-/// folder for a session started by hand.
-fn base_title(task: &TaskRecord) -> String {
-    if task.origin == TaskOrigin::Terminal || task.prompt.trim().is_empty() {
-        let folder = Path::new(task.cwd.trim_end_matches('/'))
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty());
-        return folder.unwrap_or_else(|| task.cwd.clone());
-    }
-    make_pane_slug(extract_at_project(&task.prompt).1)
+/// The title a session starts with: the start of its prompt, or its folder when it has no
+/// prompt or was started by hand.
+pub(crate) fn base_title(task: &TaskRecord) -> String {
+    let words = match task.origin {
+        TaskOrigin::Dispatch => title_from_intent(&vapor_search::history::scrub(&task.prompt)),
+        TaskOrigin::Terminal => None,
+    };
+    let folder = || Path::new(task.cwd.trim_end_matches('/')).file_name();
+    let folder = || folder().map(|name| name.to_string_lossy().into_owned());
+    let title = words.or_else(folder);
+    title.unwrap_or_else(|| task.cwd.clone())
 }
 
 /// A better name for a session that still has its first title: what its client wrote on the
@@ -472,14 +363,6 @@ fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String>
         ..NameSignals::default()
     })
     .filter(|title| *title != task.title)
-}
-
-/// Check one project against its canonical directory without listing any others.
-pub(crate) fn matches_source_project(src: &Path, project: &str, path: &Path) -> bool {
-    Path::new(project).file_name().and_then(|s| s.to_str()) == Some(project)
-        && !project.starts_with('.')
-        && src.join(project).canonicalize().ok().as_deref() == Some(path)
-        && path.join(".git").exists()
 }
 
 /// This report repeated or regressed an identified approval. The reporter may stop
@@ -507,8 +390,6 @@ struct DaemonStateInner {
     home_dir: Option<PathBuf>,
     tasks: Arc<StdRwLock<TaskStore>>,
     tasks_path: Option<PathBuf>,
-    // One confirmed overflow tab per open terminal panel. Forget these on restart.
-    dispatch_lock: Arc<Mutex<HashMap<String, String>>>,
     tasks_persist_lock: Arc<Mutex<()>>,
     ledger: Arc<RwLock<PoolLedger>>,
     rex_client: Arc<dyn RexClient>,
@@ -517,40 +398,14 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
 }
 
-/// Whether `task` is a Claude session, launching or running, of conversation `id`: the
-/// one its client reported, or the one it was opened to resume.
-fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
-    let names = |facet: &str, field: &str| {
-        task.facets
-            .get(facet)
-            .and_then(|f| f.get(field))
-            .and_then(serde_json::Value::as_str)
-            == Some(id)
-    };
-    task.provider == ProviderKind::Claude
-        && !matches!(task.state, TaskState::Exited | TaskState::Failed)
-        && (names(vapor_proto::NATIVE_SESSION_FACET, "id")
-            || names(vapor_proto::RESUME_FACET, "id")
-            || names(vapor_proto::RESUME_FACET, "from"))
+/// Whether `id` is the conversation that `task` runs, or ran last.
+pub(crate) fn runs_conversation(task: &TaskRecord, id: &str) -> bool {
+    let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+    known.is_some_and(|known| known["id"] == id)
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
     state_path.map(|p| p.with_file_name("tasks.json"))
-}
-
-fn window_in_bucket_family(window: &vapor_core::RexWindowInfo, base_window: &str) -> bool {
-    let Some(label) = window.label.as_deref() else {
-        return false;
-    };
-    let base_lower = base_window.trim().to_ascii_lowercase();
-    let label_lower = label.trim().to_ascii_lowercase();
-    if label_lower == base_lower {
-        return true;
-    }
-    let prefix = format!("{base_lower}-");
-    label_lower
-        .strip_prefix(&prefix)
-        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl DaemonState {
@@ -577,7 +432,6 @@ impl DaemonState {
                 host_id: local_host_id(),
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
-                dispatch_lock: Arc::new(Mutex::default()),
                 probe_lock: Arc::default(),
             }),
         }
@@ -680,15 +534,6 @@ impl DaemonState {
         *self.inner.tasks.write().unwrap() = TaskStore::from_database(&db).unwrap();
     }
 
-    /// A new daemon in this test process that opens the same database as `self`,
-    /// as a daemon started after `self` crashed would, without a file to reopen.
-    #[cfg(test)]
-    pub(crate) fn restarted(&self) -> Self {
-        let next = Self::new(RoutingPolicy::default(), None, None);
-        *next.inner.runtime.database.lock().unwrap() = Some(self.vapor_store().unwrap());
-        next
-    }
-
     /// Loads persisted account state from `state_path` if present, or starts with an empty ledger.
     pub fn load_or_new(
         policy: RoutingPolicy,
@@ -775,7 +620,6 @@ impl DaemonState {
                 host_id,
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
-                dispatch_lock: Arc::new(Mutex::default()),
                 probe_lock: Arc::default(),
             }),
         };
@@ -808,7 +652,6 @@ impl DaemonState {
                 host_id: self.inner.host_id.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
-                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
@@ -831,7 +674,6 @@ impl DaemonState {
                 host_id: self.inner.host_id.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
-                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
@@ -854,7 +696,6 @@ impl DaemonState {
                 host_id,
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
-                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
                 probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
@@ -1411,219 +1252,16 @@ impl DaemonState {
         true
     }
 
-    /// A regular launch may draw from its bucket family. A panel may draw
-    /// only from its exact tab, and never from a shell or a moved pane.
-    async fn mark_reusable_slots(
-        &self,
-        sessions: &mut [RexSessionInfo],
-        session_id: &str,
-        window_key: &str,
-        panel: Option<&str>,
-        owners_before_split: &mut HashMap<String, TaskRecord>,
-    ) -> bool {
-        let tasks = self.list_tasks();
-        let mut candidates = Vec::new();
-        for (si, session) in sessions.iter().enumerate() {
-            if session.id != session_id {
-                continue;
-            }
-            for (wi, window) in session.windows.iter().enumerate() {
-                let matches = if panel.is_some() {
-                    window.id == window_key && panel::valid_layout(window)
-                } else {
-                    window_in_bucket_family(window, window_key)
-                };
-                if !matches {
-                    continue;
-                }
-                for (bi, slot) in window.slots.iter().enumerate() {
-                    if slot.reusable
-                        || panel == Some(&slot.block_id)
-                        || (panel.is_none() && candidates.len() >= MAX_REUSE_CHECKS)
-                    {
-                        continue;
-                    }
-                    let mut owners = tasks
-                        .iter()
-                        .filter(|task| task.rex_block.as_ref() == Some(&slot.block_id));
-                    let Some(task) = owners.next() else { continue };
-                    if owners.next().is_some()
-                        || task.state != TaskState::Exited
-                        || task.origin != TaskOrigin::Dispatch
-                        || task.host_id.as_ref().is_some_and(|h| h != self.host_id())
-                        || (panel.is_some()
-                            && (task.host_id.as_ref() != Some(self.host_id())
-                                || task.rex_session != session.id
-                                || task.rex_window.as_ref() != Some(&window.id)))
-                    {
-                        continue;
-                    }
-                    candidates.push((
-                        si,
-                        wi,
-                        bi,
-                        session.id.clone(),
-                        slot.block_id.clone(),
-                        task.clone(),
-                    ));
-                }
-            }
-        }
-        if candidates.is_empty() {
-            return false;
-        }
-        let rex = Arc::clone(&self.inner.rex_client);
-        let one = panel.is_some();
-        let ended = crate::blocking::run(move || {
-            candidates
-                .into_iter()
-                .filter(|(_, _, _, session, block, _)| {
-                    matches!(
-                        rex.block_process(session, block),
-                        Ok(Some(BlockProcess::Exited))
-                    )
-                })
-                .take(if one { 1 } else { MAX_REUSE_CHECKS })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
-        let available = !ended.is_empty();
-        for (si, wi, bi, _, block, task) in ended {
-            sessions[si].windows[wi].slots[bi].reusable = true;
-            owners_before_split.insert(block, task);
-        }
-        available
-    }
-
-    // The split may have raced a new registration, a restart, or a second
-    // control request. Keep both panes if any of those checks is uncertain.
-    fn retire_replaced_pane(&self, plan: &RoutePlan, owners: &HashMap<String, TaskRecord>) {
-        let RoutePlacement::SplitBlock {
-            session_id,
-            anchor_block_id,
-            replaces_anchor: true,
-            ..
-        } = &plan.placement
-        else {
-            return;
-        };
-        let Some(owner) = owners.get(anchor_block_id) else {
-            return;
-        };
-        let Ok(_guard) = self.reserve_pane_control(owner, false, |t| t.state == TaskState::Exited)
-        else {
-            return;
-        };
-        let rex = &self.inner.rex_client;
-        if matches!(
-            rex.block_process(session_id, anchor_block_id),
-            Ok(Some(BlockProcess::Exited))
-        ) {
-            let _ = rex.close_block(session_id, anchor_block_id);
-        }
-    }
-
-    /// Resolve one project without scanning the catalog, reading plugin facets, or
-    /// applying the capped display list to a background Mission.
-    pub(crate) async fn mission_project_directory(
-        &self,
-        project: &str,
-        cwd: &str,
-    ) -> Result<PathBuf, String> {
-        let project = project.to_owned();
-        let candidate = PathBuf::from(cwd);
-        let src = self.effective_home_dir().join("src");
-        let rex = self.inner.rex_client.clone();
-        crate::blocking::run(move || {
-            if !candidate.is_absolute() || project.is_empty() {
-                return Err("Choose an absolute project directory.".into());
-            }
-            let path = candidate
-                .canonicalize()
-                .map_err(|_| "The project directory is unavailable.")?;
-            if !path.is_dir() {
-                return Err("Choose a project directory.".into());
-            }
-            if matches_source_project(&src, &project, &path) {
-                return Ok(path);
-            }
-            let matches = rex.list_sessions().unwrap_or_default().iter().any(|s| {
-                s.cwd.as_ref().is_some_and(|cwd| {
-                    (s.label == project
-                        || Path::new(cwd).file_name().and_then(|s| s.to_str())
-                            == Some(project.as_str()))
-                        && Path::new(cwd).canonicalize().ok().as_deref() == Some(path.as_path())
-                })
-            });
-            if matches {
-                Ok(path)
-            } else {
-                Err("Select a project and its matching directory on this host.".into())
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-
-    /// Rex's sessions for a read that can be a moment old: the project list and the host
-    /// summary, which the apps ask for often and several at a time. Callers that arrive
-    /// together wait for one listing and share it; each listing starts a `rex` process
-    /// per session. A dispatch never reads this: it places a pane by what Rex has open
-    /// at that moment.
-    async fn recent_rex_sessions(&self) -> Vec<RexSessionInfo> {
-        let mut recent = self.inner.runtime.rex_sessions.lock().await;
-        let launches = self.inner.runtime.rex_launches.load(Ordering::SeqCst);
-        if let Some(listed) = recent.as_ref()
-            && listed.launches == launches
-            && listed.at.elapsed() < REX_SESSIONS_FRESH
-        {
-            return listed.sessions.clone();
-        }
-        let rex = Arc::clone(&self.inner.rex_client);
-        let listed = crate::blocking::run(move || rex.list_sessions())
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        let sessions = match listed {
-            Ok(sessions) => sessions,
-            // `rex` ran out of time. What Rex had a moment ago is closer to the truth
-            // than an empty list, which would read as every session having closed.
-            Err(why) if crate::rex_client::rex_no_answer_error(&why) => recent
-                .take()
-                .map(|listed| listed.sessions)
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        *recent = Some(RecentRexSessions {
-            at: tokio::time::Instant::now(),
-            launches,
-            sessions: sessions.clone(),
-        });
-        sessions
-    }
-
-    /// Marks the recent listing old after vapord itself changed what Rex has open. A
-    /// dispatch calls this between opening a pane and recording it, so it must not wait
-    /// for a listing in flight: that one is stored under the count it started with, and
-    /// the next read lists again.
-    pub(crate) fn forget_recent_rex_sessions(&self) {
-        self.inner
-            .runtime
-            .rex_launches
-            .fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Lists known local git repositories under `~/src` merged with active Rex sessions.
+    /// Lists known local git repositories under `~/src`, those where a session runs first.
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let home = self.effective_home_dir();
         let host_id = self.inner.host_id.clone();
-        let sessions = self.recent_rex_sessions().await;
+        let running = self.running_folders();
         let host_for_scan = host_id.clone();
         let scanned = crate::blocking::run(move || scan_src_git_repos(&home, &host_for_scan))
             .await
             .unwrap_or_default();
-        let mut projects =
-            cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host_id));
+        let mut projects = cap_listed_projects(merge_running(scanned, &running, &host_id));
         let home = self.effective_home_dir();
         for project in &mut projects {
             project.facet_id = vapor_store::facets::project_id(Path::new(&project.path), &home);
@@ -1640,634 +1278,18 @@ impl DaemonState {
         projects
     }
 
-    /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
-    /// stores the `TaskRecord`, persists `vapor.db`, and broadcasts `PoolEvent::TaskUpdated`.
-    pub async fn dispatch_task(
-        &self,
-        req: DispatchRequest,
-    ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_with_run(req, None).await
-    }
-
-    pub(crate) async fn dispatch_beside(
-        &self,
-        req: DispatchRequest,
-        block: &str,
-    ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_checked(req, None, None, LaunchSource::Panel(block), None)
-            .await
-            .map(|(response, _)| response)
-    }
-
-    pub(crate) async fn dispatch_routed(
-        &self,
-        req: vapor_proto::dispatch::RoutedDispatchRequest,
-    ) -> Result<(DispatchResponse, bool), DispatchError> {
-        let key = vapor_store::session_views::DispatchKey::for_request(&req)
-            .map_err(DispatchError::Failed)?;
-        let route = RoutedLaunch {
-            choice: req.route.choice,
-            receipt: key.clone().zip(req.receipt.map(|r| r.action)),
+    /// The project and the folder of each session that runs on this host.
+    fn running_folders(&self) -> Vec<(String, String)> {
+        let Ok(tasks) = self.inner.tasks.read() else {
+            return Vec::new();
         };
-        let dispatch = DispatchRequest {
-            prompt: req.prompt,
-            project: req.project,
-            host_id: req.host_id,
-            cwd: req.cwd,
-            provider: req.provider,
-        };
-        let (response, fresh) = self
-            .dispatch_checked(dispatch, None, None, LaunchSource::Direct, Some(route))
-            .await?;
-        // A wrapper can attach while Rex loses its reply. Before reporting success,
-        // require the same durable local receipt that a reconnecting client would see.
-        let Some(key) = key else {
-            return Ok((response, fresh));
-        };
-        match self.lookup_launch(key).await? {
-            vapor_store::session_views::DispatchLookup::Confirmed(task)
-                if task.id == response.task.id && task.prompt == response.task.prompt =>
-            {
-                Ok((DispatchResponse { task: *task }, fresh))
-            }
-            _ => Err(DispatchError::Failed("No confirmed launch receipt.".into())),
-        }
-    }
-
-    async fn lookup_launch(
-        &self,
-        key: vapor_store::session_views::DispatchKey,
-    ) -> Result<vapor_store::session_views::DispatchLookup, DispatchError> {
-        let db = self
-            .vapor_store()
-            .map_err(|e| DispatchError::Failed(e.to_string()))?;
-        let host = self.host_id().0.clone();
-        crate::blocking::run(move || db.local_dispatch(&host, &key))
-            .await
-            .map_err(|e| DispatchError::Failed(e.to_string()))?
-            .map_err(DispatchError::Failed)
-    }
-
-    pub(crate) async fn dispatch_with_run(
-        &self,
-        req: DispatchRequest,
-        mission: Option<(
-            &vapor_proto::missions::MissionRun,
-            vapor_proto::missions::WorkClass,
-            Option<&crate::scoped_settings::Snapshot>,
-        )>,
-    ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_keyed(req, mission, None).await
-    }
-
-    /// [`Self::dispatch_with_run`] for a caller that gives the session record its
-    /// id and has `keyed.record` write it durably, with the caller's key, before the
-    /// launch. A record that already holds the key launches nothing.
-    pub(crate) async fn dispatch_keyed(
-        &self,
-        req: DispatchRequest,
-        mission: Option<(
-            &vapor_proto::missions::MissionRun,
-            vapor_proto::missions::WorkClass,
-            Option<&crate::scoped_settings::Snapshot>,
-        )>,
-        keyed: Option<&Keyed>,
-    ) -> Result<DispatchResponse, DispatchError> {
-        self.dispatch_checked(req, mission, keyed, LaunchSource::Direct, None)
-            .await
-            .map(|(response, _)| response)
-    }
-
-    async fn dispatch_checked(
-        &self,
-        req: DispatchRequest,
-        mission: Option<(
-            &vapor_proto::missions::MissionRun,
-            vapor_proto::missions::WorkClass,
-            Option<&crate::scoped_settings::Snapshot>,
-        )>,
-        keyed: Option<&Keyed>,
-        source: LaunchSource<'_>,
-        route: Option<RoutedLaunch>,
-    ) -> Result<(DispatchResponse, bool), DispatchError> {
-        let start = !matches!(
-            route
-                .as_ref()
-                .and_then(|r| r.receipt.as_ref())
-                .map(|(_, action)| action),
-            Some(vapor_proto::dispatch::ReceiptAction::Check)
-        );
-        let mut observe = self
-            .inner
-            .runtime
-            .health
-            .dispatch(mission.map(|(run, _, _)| run.mission_id.as_str()), start)
-            .await;
-        let result = self
-            .dispatch_observed(req, mission, keyed, source, route, &mut observe)
-            .await;
-        observe.returned(result.as_ref().err()).await;
-        result
-    }
-
-    async fn dispatch_observed(
-        &self,
-        req: DispatchRequest,
-        mission: Option<(
-            &vapor_proto::missions::MissionRun,
-            vapor_proto::missions::WorkClass,
-            Option<&crate::scoped_settings::Snapshot>,
-        )>,
-        keyed: Option<&Keyed>,
-        source: LaunchSource<'_>,
-        route: Option<RoutedLaunch>,
-        observe: &mut health::Dispatch<'_>,
-    ) -> Result<(DispatchResponse, bool), DispatchError> {
-        if req
-            .host_id
-            .as_ref()
-            .is_some_and(|host| host != &self.inner.host_id)
-        {
-            return Err(DispatchError::BadRequest(
-                "dispatch targets a different host".to_string(),
-            ));
-        }
-        vapor_core::dispatch::check_direct_prompt(&req.prompt)
-            .map_err(DispatchError::BadRequest)?;
-        let prompt = req.prompt.trim();
-        let (_at_project, prompt_body) = extract_at_project(prompt);
-        if prompt.is_empty() || prompt_body.trim().is_empty() {
-            return Err(DispatchError::BadRequest(
-                "prompt must not be empty".to_string(),
-            ));
-        }
-
-        let mut beside = match source {
-            LaunchSource::Direct => None,
-            LaunchSource::Panel(block) => Some(block),
-        };
-
-        let from_panel = beside.is_some();
-
-        // Serialize the receipt check, first reservation, and launch with pane placement.
-        let mut overflow_tabs = self.inner.dispatch_lock.lock().await;
-        let (selection, receipt) = match route {
-            Some(r) => (
-                (r.choice != vapor_proto::dispatch::ModelChoice::Auto).then_some(r.choice),
-                r.receipt,
-            ),
-            None => (None, None),
-        };
-        if let Some((key, action)) = &receipt {
-            use vapor_store::session_views::DispatchLookup;
-            match self.lookup_launch(key.clone()).await? {
-                DispatchLookup::Missing
-                    if *action == vapor_proto::dispatch::ReceiptAction::Start => {}
-                DispatchLookup::Different => {
-                    return Err(DispatchError::BadRequest(DISPATCH_KEY_CONFLICT.into()));
-                }
-                DispatchLookup::Confirmed(task) if task.prompt == req.prompt => {
-                    observe.replay();
-                    // Reading a receipt (including a repeated start) is never a new writing.
-                    return Ok((DispatchResponse { task: *task }, false));
-                }
-                DispatchLookup::Unconfirmed
-                | DispatchLookup::Confirmed(_)
-                | DispatchLookup::Missing => {
-                    // A retry of a reservation is not a second launch.
-                    // A missing receipt can reach here only on a lookup.
-                    observe.replay();
-                    return Err(DispatchError::Failed("No confirmed launch receipt.".into()));
-                }
-            }
-        }
-        let validated_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(cwd) => {
-                if !Path::new(cwd).is_dir() {
-                    return Err(DispatchError::BadRequest(format!(
-                        "cwd `{cwd}` does not exist or is not a directory"
-                    )));
-                }
-                Some(cwd)
-            }
-            None => None,
-        };
-
-        let home = self.effective_home_dir();
-        let default_cwd = home.to_string_lossy().into_owned();
-        let rex_for_list = Arc::clone(&self.inner.rex_client);
-        // A durable record waits on a launch that can happen: check Rex first.
-        let receipted = receipt.is_some();
-        let needs_claim = mission.is_some() || keyed.is_some() || receipted;
-        let mut rex_sessions = crate::blocking::run(move || {
-            if needs_claim {
-                rex_for_list.check_launch_available()?;
-            }
-            match rex_for_list.list_sessions() {
-                Err(why) if crate::rex_client::rex_not_running_error(&why) => Ok(Vec::new()),
-                Err(_) if receipted || from_panel => Err(REX_PREFLIGHT_FAILED.into()),
-                // Without the list, a project that has a session would get a second one.
-                Err(why) if crate::rex_client::rex_no_answer_error(&why) => Err(
-                    "Rex did not answer in time, so nothing was opened. Send the prompt again."
-                        .to_string(),
-                ),
-                listed => Ok(listed.unwrap_or_default()),
-            }
-        })
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?
-        .map_err(|error| {
-            if receipted {
-                DispatchError::BadRequest(REX_PREFLIGHT_FAILED.into())
-            } else {
-                DispatchError::Failed(error)
-            }
-        })?;
-        let home_for_scan = home.clone();
-        let host_id = self.inner.host_id.clone();
-        let host_for_scan = host_id.clone();
-        let scanned =
-            crate::blocking::run(move || scan_src_git_repos(&home_for_scan, &host_for_scan))
-                .await
-                .unwrap_or_default();
-        let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
-
-        let fixed_route = keyed.is_some_and(|k| k.fixed_route);
-        // With `routing.scoped` on, placement reads the global definition's resolved
-        // settings; off, or when they cannot be seeded, it reads the file.
-        // A mission's provider is chosen already, from the version its launch read.
-        let scoped = if fixed_route || mission.is_some() {
-            None
-        } else {
-            self.scoped_snapshot().await
-        };
-        let mut routing_config = if mission.is_some() || fixed_route {
-            RoutingConfig::default()
-        } else if let Some(scoped) = &scoped {
-            scoped.placement.clone()
-        } else {
-            load_routing_config(&home).1
-        };
-        for rule in &mut routing_config.rules {
-            if rule
-                .set_cwd
-                .as_deref()
-                .is_some_and(|cwd| !Path::new(cwd.trim()).is_dir())
-            {
-                eprintln!(
-                    "vapord: routing rule returned an unavailable cwd; ignoring cwd override"
-                );
-                rule.set_cwd = None;
-            }
-        }
-        let mut resolved = resolve_dispatch_with_config(
-            prompt,
-            req.project.as_deref(),
-            validated_cwd,
-            req.provider,
-            &known_projects,
-            &rex_sessions,
-            &default_cwd,
-            DEFAULT_MAX_PANES_PER_WINDOW,
-            &routing_config,
-        );
-        let mut owners_before_split = HashMap::new();
-        beside = beside
-            .filter(|id| !resolved.placement_pinned && panel::locate(&rex_sessions, id).is_some());
-        // Every group is full. Before opening another, see whether a finished task's pane
-        // can give up its place.
-        if beside.is_none()
-            && let RoutePlacement::NewWindow { ref session_id } = resolved.plan.placement.clone()
-            && self
-                .mark_reusable_slots(
-                    &mut rex_sessions,
-                    session_id,
-                    resolved.intent.window_label(),
-                    None,
-                    &mut owners_before_split,
-                )
-                .await
-        {
-            resolved = resolve_dispatch_with_config(
-                prompt,
-                req.project.as_deref(),
-                validated_cwd,
-                req.provider,
-                &known_projects,
-                &rex_sessions,
-                &default_cwd,
-                DEFAULT_MAX_PANES_PER_WINDOW,
-                &routing_config,
-            );
-        }
-
-        let mut plan = resolved.plan;
-        let mut provider = req.provider.unwrap_or(resolved.provider);
-        let provider_pinned = resolved.provider_pinned;
-
-        let overflow = beside.and_then(|block| overflow_tabs.get(block).map(String::as_str));
-        if let Some(block) = beside
-            && let Some((session, window)) = panel::place(&mut plan, &rex_sessions, block, overflow)
-        {
-            // Try the panel's tab first. Only probe its confirmed overflow tab
-            // if there is no room there either and we would open another tab.
-            let full_overflow = overflow.filter(|id| {
-                *id != window && matches!(plan.placement, RoutePlacement::NewWindow { .. })
-            });
-            for tab in std::iter::once(window.as_str()).chain(full_overflow) {
-                if self
-                    .mark_reusable_slots(
-                        &mut rex_sessions,
-                        &session,
-                        tab,
-                        Some(block),
-                        &mut owners_before_split,
-                    )
-                    .await
-                {
-                    let _ = panel::place(&mut plan, &rex_sessions, block, overflow);
-                    break;
-                }
-            }
-        }
-        let now = Self::now_secs();
-        let task_id = match (mission, keyed) {
-            (Some((run, _, _)), _) => run.id.clone(),
-            (None, Some(keyed)) => keyed.id.clone(),
-            (None, None) => self.new_session_record_id("task", now)?,
-        };
-        let mut facets = keyed.map(|k| k.facets.clone()).unwrap_or_default();
-        if mission.is_none() && keyed.is_none() {
-            facets.insert(
-                "vapor.native_auto_review".into(),
-                serde_json::Value::Bool(true),
-            );
-        }
-        if provider_pinned && mission.is_none() {
-            facets.insert(
-                "vapor.initial_provider".into(),
-                serde_json::Value::Bool(true),
-            );
-        }
-        if let Some((run, work_class, _)) = mission {
-            facets.insert(
-                "vapor.mission".into(),
-                serde_json::json!({
-                    "mission_id": run.mission_id, "run_id": run.id, "work_class": work_class
-                }),
-            );
-        }
-
-        // A classified dispatch uses the same version for placement and the wrapper's
-        // model order. An explicitly pinned provider uses placement alone.
-        let settings_record = match (mission, &scoped) {
-            (Some((_, _, Some(read))), _) => {
-                Some(read.record(&[vapor_core::settings::CLASS_ORDERS_KEY]))
-            }
-            (None, Some(read)) => {
-                let mut keys = vapor_core::settings::PLACEMENT_KEYS.to_vec();
-                if !provider_pinned || selection.is_some() {
-                    keys.push(vapor_core::settings::CLASS_ORDERS_KEY);
-                }
-                Some(read.record(&keys))
-            }
-            _ => None,
-        };
-        if let Some(record) = settings_record {
-            facets.insert(crate::scoped_settings::SETTINGS_FACET.into(), record);
-        }
-
-        if mission.is_none() && (!provider_pinned || selection.is_some()) {
-            let work_class = vapor_core::mission_routing::classify(prompt);
-            let mut routing = serde_json::json!({"work_class":work_class});
-            if let Some(choice) = selection {
-                let (order, initial_provider) = crate::model_dispatch::admit(
-                    self,
-                    PathBuf::from(&plan.cwd),
-                    work_class,
-                    choice,
-                    provider_pinned.then_some(provider),
-                    scoped.as_deref(),
-                )
-                .await?;
-                provider = initial_provider;
-                routing["choice"] = serde_json::json!(choice);
-                routing["family_order"] = serde_json::json!(order);
-            }
-            facets.insert("vapor.routing".into(), routing);
-        }
-
-        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
-        let rex_for_spawn = if selection.is_some() {
-            crate::blocking::run(move || rex_for_spawn.for_selected_model())
-                .await
-                .map_err(|_| DispatchError::Failed("Could not check the session wrapper.".into()))?
-                .map_err(DispatchError::BadRequest)?
-        } else {
-            rex_for_spawn
-        };
-        let initial_record = TaskRecord {
-            id: task_id.clone(),
-            prompt: req.prompt,
-            title: plan.pane_label.clone(),
-            provider,
-            cwd: plan.cwd.clone(),
-            project: plan.project.clone(),
-            rex_session: plan.session_label.clone(),
-            rex_window: Some(plan.window_label.clone()),
-            rex_block: None,
-            account_id: None,
-            session_id: None,
-            pid: None,
-            state: TaskState::Launching,
-            headline: format!("Launching in {}/{}", plan.session_label, plan.window_label),
-            created_at_secs: now,
-            updated_at_secs: now,
-            host_id: Some(host_id),
-            tier: None,
-            model: None,
-            attention: None,
-            origin: TaskOrigin::Dispatch,
-            facets,
-        };
-
-        if let Some((run, _, _)) = mission {
-            let claimed = self
-                .vapor_store()
-                .map_err(|e| DispatchError::Failed(e.to_string()))?
-                .mission_claim_launch_with_task(&self.host_id().0, &run.id, &initial_record)
-                .map_err(DispatchError::Failed)?;
-            if !claimed {
-                return Err(DispatchError::Failed(
-                    "Mission pass already has a launch claim".into(),
-                ));
-            }
-            // Wake the meter at the durable claim, before waiting for Rex.
-            self.mission_meter().notify_one();
-            self.inner
-                .tasks
-                .write()
-                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
-                .refresh_synced(&task_id, Some(initial_record.clone()));
-        } else if let Some(keyed) = keyed {
-            // The store's transaction runs on the blocking pool, never on this
-            // worker.
-            let (record, initial) = (Arc::clone(&keyed.record), initial_record.clone());
-            let written = crate::blocking::run(move || record(&initial, &known_projects))
-                .await
-                .map_err(|e| DispatchError::Failed(format!("writing the record failed: {e}")))?;
-            if !written.map_err(DispatchError::Failed)? {
-                return Err(DispatchError::Failed(
-                    "a session record already holds this key".into(),
-                ));
-            }
-            self.inner
-                .tasks
-                .write()
-                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
-                .refresh_synced(&task_id, Some(initial_record.clone()));
-        } else {
-            let db = self
-                .vapor_store()
-                .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            let host = self.host_id().0.clone();
-            let initial = initial_record.clone();
-            crate::blocking::run(move || {
-                db.create_local_dispatch(&host, &initial, receipt.as_ref().map(|(key, _)| key))
-            })
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?
-            .map_err(DispatchError::Failed)?;
-            self.inner
-                .tasks
-                .write()
-                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
-                .refresh_synced(&task_id, Some(initial_record.clone()));
-        }
-        observe.spawning(&task_id);
-        let plan_for_spawn = plan.clone();
-        let task_id_for_spawn = task_id.clone();
-        let native_resume = initial_record.resumes_native_conversation();
-        if beside.is_some() && matches!(plan.placement, RoutePlacement::NewWindow { .. }) {
-            overflow_tabs.retain(|id, _| panel::locate(&rex_sessions, id).is_some());
-        }
-        let owner = self.clone();
-        let spawn_result = crate::blocking::run(move || {
-            let launched = if native_resume {
-                rex_for_spawn.spawn_resumed_task(&plan_for_spawn, &task_id_for_spawn)
-            } else if receipted || from_panel {
-                rex_for_spawn.spawn_receipted_task(&plan_for_spawn, &task_id_for_spawn, provider)
-            } else {
-                crate::rex_client::spawn_task(
-                    &*rex_for_spawn,
-                    &plan_for_spawn,
-                    &task_id_for_spawn,
-                    provider,
-                )
-            }?;
-            let replacing = matches!(
-                plan_for_spawn.placement,
-                RoutePlacement::SplitBlock {
-                    replaces_anchor: true,
-                    ..
-                }
-            );
-            if (from_panel || replacing)
-                && !launched.confirms_new_pane(&plan_for_spawn, &rex_sessions)
-                || (receipted && !launched.confirms(&plan_for_spawn))
-            {
-                return Err(
-                    "Rex did not confirm the launch. Check Sessions before sending again.".into(),
-                );
-            }
-            if replacing {
-                owner.retire_replaced_pane(&plan_for_spawn, &owners_before_split);
-            }
-            Ok::<_, String>(launched)
-        })
-        .await
-        .map_err(|e| DispatchError::Failed(format!("rex dispatch task panicked: {e}")))?;
-        self.forget_recent_rex_sessions();
-
-        if let Some(block) = beside
-            && matches!(plan.placement, RoutePlacement::NewWindow { .. })
-            && let Ok(spawned) = &spawn_result
-            && spawned.confirms(&plan)
-            && let Some(window) = spawned.window_id.as_deref().filter(|id| !id.is_empty())
-        {
-            overflow_tabs.insert(block.into(), window.into());
-        }
-        observe.rex_reply(&spawn_result, &plan, needs_claim);
-        match spawn_result {
-            Ok(spawned) => {
-                if let Some((run, _, _)) = mission
-                    && let Some(block) = &spawned.block_id
-                {
-                    vapor_providers::mission_receipts::record_rex(
-                        &self.effective_home_dir(),
-                        &run.id,
-                        &spawned.session_id,
-                        block,
-                    )
-                    .map_err(|e| DispatchError::Failed(e.to_string()))?;
-                }
-                let updated = {
-                    let mut store = self.inner.tasks.write().map_err(|_| {
-                        DispatchError::Failed("task store lock poisoned".to_string())
-                    })?;
-                    store
-                        .allow_pane_registration(spawned.block_id.as_deref(), Some(&task_id))
-                        .map_err(|e| DispatchError::Failed(e.to_string()))?;
-                    let mut rec = store.get(&task_id).unwrap_or(initial_record);
-                    rec.rex_session = spawned.session_id;
-                    if spawned.window_id.is_some() {
-                        rec.rex_window = spawned.window_id;
-                    }
-                    if spawned.block_id.is_some() {
-                        rec.rex_block = spawned.block_id;
-                    }
-                    rec.updated_at_secs = Self::now_secs();
-                    store.upsert(rec.clone());
-                    rec
-                };
-                match self.persist_tasks().await {
-                    Ok(()) => self.inner.runtime.panes.wake.notify_one(),
-                    Err(err) => {
-                        eprintln!("vapord: failed to persist vapor.db after dispatch: {err}")
-                    }
-                }
-                self.publish_if_present(updated.clone());
-                Ok((DispatchResponse { task: updated }, true))
-            }
-            Err(err) if mission.is_some() || keyed.is_some() => Err(DispatchError::Failed(
-                format!("Rex launch acknowledgement unavailable: {err}"),
-            )),
-            Err(err) => {
-                let failed = {
-                    let mut store = self.inner.tasks.write().map_err(|_| {
-                        DispatchError::Failed("task store lock poisoned".to_string())
-                    })?;
-                    let mut rec = store.get(&task_id).unwrap_or(initial_record);
-                    // The wrapper can attach before the Rex client loses its reply.
-                    // Do not overwrite that session or open another one.
-                    if rec.session_id.is_some() && rec.has_launch_evidence() {
-                        return Ok((DispatchResponse { task: rec }, true));
-                    }
-                    rec.state = TaskState::Failed;
-                    rec.headline = if receipted {
-                        "Rex did not confirm the launch. Check the session list.".into()
-                    } else {
-                        format!("Dispatch failed: {err}")
-                    };
-                    rec.updated_at_secs = Self::now_secs();
-                    store.upsert(rec.clone());
-                    rec
-                };
-                let _ = self.persist_tasks().await;
-                self.publish_if_present(failed);
-                Err(DispatchError::Failed(err))
-            }
-        }
+        let ended =
+            |task: &&TaskRecord| matches!(task.state, TaskState::Exited | TaskState::Failed);
+        let here = |task: &&TaskRecord| task.host_id.as_ref().is_none_or(|h| h == self.host_id());
+        let running = tasks.records().filter(|task| !ended(task) && here(task));
+        running
+            .map(|task| (task.project.clone(), task.cwd.clone()))
+            .collect()
     }
 
     /// Lists all tracked tasks ordered most-recently-updated first.
@@ -2320,20 +1342,6 @@ impl DaemonState {
         self.inner.tasks.read().ok().and_then(|store| store.get(id))
     }
 
-    fn new_session_record_id(&self, base: &str, now: u64) -> Result<String, DispatchError> {
-        // The first dispatch on two hosts or across a restart can share a
-        // second. Keep the decimal wire shape without a process-local counter.
-        let mut bytes = [0; 8];
-        vapor_os::secrets::fill_random(&mut bytes)
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        let tasks = self
-            .inner
-            .tasks
-            .read()
-            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?;
-        Ok(tasks.available_id(&format!("{base}-{now}"), u64::from_le_bytes(bytes)))
-    }
-
     /// Records an ordinary local dispatch whose wrapper exited before attaching.
     pub async fn task_launch_failed(&self, id: String) -> io::Result<()> {
         let state = self.clone();
@@ -2360,43 +1368,19 @@ impl DaemonState {
             task.updated_at_secs = Self::now_secs();
             // A resume that never started leaves its conversation untouched: it can be
             // resumed again.
-            if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
-                let native = resume["from"]
-                    .as_str()
-                    .filter(|from| resume["id"].as_str() == Some(*from))
-                    .map(str::to_owned);
-                // A failed adoption may have taken its staged copy back. A retry
-                // must discover the native source again instead of this record.
-                // A rejected launch never took over the original session.
-                // Leave one retry target, even after a host restart.
-                let parent = resume["from"].as_str().filter(|from| {
-                    task.resumes_native_conversation()
-                        && !task.has_launch_evidence()
-                        && tasks.get(from).is_some_and(|lost| {
-                            lost.resumable_conversation().is_some()
-                                && lost.resumable_conversation() == resume["id"].as_str()
-                        })
-                });
-                let retry = if let Some(native) = native {
-                    native
-                } else if let Some(parent) = parent {
-                    parent.to_owned()
-                } else {
-                    task.facets.insert(
-                        vapor_proto::LOST_FACET.to_owned(),
-                        serde_json::json!({"at": task.updated_at_secs}),
-                    );
-                    task.id.clone()
-                };
+            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+                task.facets.insert(
+                    vapor_proto::LOST_FACET.to_owned(),
+                    serde_json::json!({"at": task.updated_at_secs}),
+                );
                 task.headline = format!(
                     "Could not resume. Open its terminal for details, or try again with \
-                     `vapor sessions resume {retry}`"
+                     `vapor sessions resume {id}`"
                 );
             }
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
-            state.inner.runtime.health.failed(&id);
             state.publish_if_present(task);
             Ok(())
         })
@@ -2439,7 +1423,6 @@ impl DaemonState {
         let state = self.clone();
         let id = id.to_owned();
         let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
-            let db = state.vapor_store()?;
             let mut store = state
                 .inner
                 .tasks
@@ -2449,9 +1432,9 @@ impl DaemonState {
                 && req.pid != 0
                 && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
             if !local_wrapper
-                && db
-                    .requires_local_attachment(&id)
-                    .map_err(io::Error::other)?
+                && store
+                    .by_id(&id)
+                    .is_some_and(crate::home::actions::opened_here)
             {
                 return Ok(None);
             }
@@ -2469,11 +1452,6 @@ impl DaemonState {
             drop(store);
             if invalidated {
                 crate::notifications_v2::browser_changed(&state, &id);
-            }
-            // Older launches allow remote registration. It does not prove a
-            // local wrapper started on this host.
-            if local_wrapper && let Some(task) = &attached {
-                state.inner.runtime.health.attached(task);
             }
             Ok(attached)
         })
@@ -2645,441 +1623,6 @@ impl DaemonState {
             response: response.clone(),
         });
         Ok(response)
-    }
-
-    /// Opens a new session, in its own Rex pane, that resumes the Claude conversation lost
-    /// session `id` was running, in the same folder, on whichever Claude account leases (its
-    /// wrapper copies the conversation over when that is not the one it last ran on). The
-    /// lost record then says which session took over. Asking again, or twice at once, for
-    /// the same lost session returns the one session opened for it.
-    ///
-    /// An `id` that names no session but is a Claude conversation id opens that
-    /// conversation instead ([`Self::resume_conversation`]).
-    pub async fn resume_task(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
-        // Both the conversation ID and a lost session ID can name one launch.
-        // Keep the lookup, any transcript staging, Rex call, and settlement
-        // together so another caller cannot retire a launch in progress.
-        let _resume = self.inner.runtime.conversation_resume_lock.lock().await;
-        match self.get_task(id) {
-            Some(lost) => self.resume_lost(lost).await.map(Some),
-            None if vapor_proto::is_conversation_id(id) => self.resume_conversation(id).await,
-            None => Ok(None),
-        }
-    }
-
-    async fn resume_lost(&self, mut lost: TaskRecord) -> Result<TaskRecord, DispatchError> {
-        if lost.host_id.as_ref().is_some_and(|h| h != self.host_id()) {
-            return Err(DispatchError::BadRequest(
-                "resume this session on its owning host".into(),
-            ));
-        }
-        // Follow replacements that never reached Claude. A pane can exit
-        // between Rex acknowledging it and the wrapper registering.
-        let mut replacements = self.resume_successors();
-        let first = lost.id.clone();
-        while let Some(resumed) = replacements.remove(&lost.id) {
-            if resumed.id == first {
-                return Err(DispatchError::Failed(
-                    "The saved session links form a cycle.".into(),
-                ));
-            }
-            // Only a wrapper which registers first can be fenced out after
-            // Rex reports a missing pane. An older attempt may yet attach.
-            if resumed.resumes_native_conversation() {
-                if resumed.session_id.is_none() && resumed.state == TaskState::Launching {
-                    if let Some(found) = self.reconcile_native_resume(&resumed).await? {
-                        return self.settle_resumed(&lost, found).await;
-                    }
-                    if let Some(failed) = self
-                        .get_task(&resumed.id)
-                        .filter(|t| t.resumable_conversation().is_some())
-                    {
-                        lost = failed;
-                    }
-                    break;
-                }
-                // A claimed wrapper can disappear before its first child
-                // starts. Follow it only after liveness confirms the loss or
-                // the same record has already been resumed. A live claim and
-                // a reported client exit both remain terminal for this lookup.
-                if resumed.resumable_conversation().is_some()
-                    || replacements.contains_key(&resumed.id)
-                {
-                    lost = resumed;
-                    continue;
-                }
-            }
-            return self.settle_resumed(&lost, resumed).await;
-        }
-        let (Some(conversation), Some(account)) =
-            (lost.resumable_conversation(), lost.conversation_account())
-        else {
-            return Err(DispatchError::BadRequest(
-                "only a Claude session lost to a crash or reboot, whose conversation Vapor \
-                 recorded, can be resumed by its session id; open any other Claude \
-                 conversation with `vapor sessions resume <conversation-id>`, or with \
-                 `vapor claude --resume <conversation-id>` from its folder"
-                    .into(),
-            ));
-        };
-        let base = lost.id.split("-resume-").next().unwrap_or(&lost.id);
-        // A failed resume can have the same timestamp as its parent.
-        let new_id = self
-            .inner
-            .tasks
-            .read()
-            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
-            .available_id(&format!("{base}-resume"), lost.updated_at_secs);
-        let native = serde_json::json!({
-            "provider": ProviderKind::Claude, "id": conversation, "account_id": account,
-        });
-        let resume = serde_json::json!({
-            "from": lost.id, "id": conversation, "account_id": account,
-            "register_before_start": true,
-        });
-        let record: RecordKeyed = {
-            let (state, cwd) = (self.clone(), lost.cwd.clone());
-            Arc::new(move |task: &TaskRecord, _| {
-                // The conversation lives under its folder and runs on Claude: a launch
-                // anywhere else could not find it.
-                if task.cwd != cwd || task.provider != ProviderKind::Claude {
-                    return Err(format!(
-                        "the resumed session would open in {} on {}, not {cwd} on Claude",
-                        task.cwd,
-                        task.provider.as_str()
-                    ));
-                }
-                let db = state.vapor_store().map_err(|e| e.to_string())?;
-                db.create_local_session_task(&state.host_id().0, task)?;
-                Ok(true)
-            })
-        };
-        // The conversation goes with the new record, so a resume that never starts can itself
-        // be resumed. So does its mission, or the mission would lose its chat.
-        let mission = vapor_proto::missions::FACET;
-        let facets = [
-            Some((vapor_proto::RESUME_FACET.to_owned(), resume)),
-            Some((vapor_proto::NATIVE_SESSION_FACET.to_owned(), native)),
-            lost.facets
-                .get(mission)
-                .map(|facet| (mission.to_owned(), facet.clone())),
-        ];
-        let keyed = Keyed {
-            id: new_id.clone(),
-            facets: facets.into_iter().flatten().collect(),
-            record,
-            fixed_route: true,
-        };
-        let request = DispatchRequest {
-            prompt: format!("Resume {}", lost.title),
-            project: None,
-            cwd: Some(lost.cwd.clone()),
-            provider: Some(ProviderKind::Claude),
-            host_id: None,
-        };
-        let resumed = match self.dispatch_keyed(request, None, Some(&keyed)).await {
-            Ok(response) => response.task,
-            Err(err) => {
-                let Some(attempt) = self
-                    .get_task(&new_id)
-                    .filter(|t| self.resumes_record(t, &lost.id))
-                else {
-                    return Err(err);
-                };
-                // The wrapper can register before Rex loses the reply.
-                if !attempt.has_launch_evidence() {
-                    if matches!(&err, DispatchError::Failed(reason) if !crate::rex_client::rex_no_answer_error(reason))
-                    {
-                        self.task_launch_failed(new_id)
-                            .await
-                            .map_err(|e| DispatchError::Failed(e.to_string()))?;
-                    }
-                    return Err(err);
-                }
-                attempt
-            }
-        };
-        self.settle_resumed(&lost, resumed).await
-    }
-
-    /// Checks Rex for a native resume whose launch reply was lost. The wrapper
-    /// registers before starting Claude, so retiring a missing launch also
-    /// fences off a wrapper that starts after this lookup.
-    async fn reconcile_native_resume(
-        &self,
-        pending: &TaskRecord,
-    ) -> Result<Option<TaskRecord>, DispatchError> {
-        let rex = Arc::clone(&self.inner.rex_client);
-        let id = pending.id.clone();
-        let old_pane = pending
-            .rex_block
-            .clone()
-            .map(|block| crate::RexSpawnResult {
-                session_id: pending.rex_session.clone(),
-                window_id: pending.rex_window.clone(),
-                block_id: Some(block),
-            });
-        let receipt = crate::blocking::run(move || -> Result<_, String> {
-            let pane = match old_pane {
-                Some(pane) => Some(pane),
-                None => rex.find_unconfirmed_resume(&id)?,
-            };
-            if let Some(pane) = &pane
-                && let Some(block) = &pane.block_id
-                && (rex.block_exists(block)? == Some(false)
-                    || rex.block_process(&pane.session_id, block)?
-                        == Some(crate::rex_client::BlockProcess::Exited))
-            {
-                return Ok(None);
-            }
-            Ok(pane)
-        })
-        .await
-        .map_err(|error| DispatchError::Failed(error.to_string()))?
-        .map_err(DispatchError::Failed)?;
-        let Some(receipt) = receipt else {
-            self.task_launch_failed(pending.id.clone())
-                .await
-                .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            return Ok(self
-                .get_task(&pending.id)
-                .filter(|task| task.state != TaskState::Failed));
-        };
-        let saved = {
-            let mut tasks = self
-                .inner
-                .tasks
-                .write()
-                .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?;
-            let Some(mut current) = tasks.get(&pending.id) else {
-                return Ok(None);
-            };
-            if current.state != TaskState::Launching
-                || current.session_id.is_some()
-                || current.rex_block.is_some()
-            {
-                return Ok((current.state != TaskState::Failed).then_some(current));
-            }
-            current.rex_session = receipt.session_id;
-            current.rex_window = receipt.window_id;
-            current.rex_block = receipt.block_id;
-            current.updated_at_secs = Self::now_secs();
-            tasks.upsert(current.clone());
-            current
-        };
-        self.persist_tasks()
-            .await
-            .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        self.publish_if_present(saved.clone());
-        self.inner.runtime.panes.wake.notify_one();
-        Ok(Some(saved))
-    }
-
-    /// Opens a new session, in its own Rex pane, that resumes Claude conversation `id`
-    /// started outside Vapor: the newest copy any Claude profile keeps, in the folder its
-    /// transcript last recorded, on whichever Claude harness leases. `Ok(None)` when no
-    /// profile keeps it. A session lost while running the conversation is resumed as that
-    /// session, and one running it already is the answer, so asking again, or twice at
-    /// once, opens one session.
-    async fn resume_conversation(&self, id: &str) -> Result<Option<TaskRecord>, DispatchError> {
-        let tasks = self.list_tasks();
-        if let Some(open) = tasks.iter().find(|t| runs_conversation(t, id)) {
-            if let Some(lost) = open
-                .facets
-                .get(vapor_proto::RESUME_FACET)
-                .and_then(|r| r["from"].as_str())
-                .and_then(|from| self.get_task(from))
-                .filter(|lost| {
-                    self.resumes_record(open, &lost.id)
-                        && (lost.resumable_conversation() == Some(id)
-                            || lost.state == TaskState::Exited)
-                })
-            {
-                return self.resume_lost(lost).await.map(Some);
-            }
-            if open.state == TaskState::Launching && open.session_id.is_none() {
-                if open.resumes_native_conversation() {
-                    if let Some(reconciled) = self.reconcile_native_resume(open).await? {
-                        return Ok(Some(reconciled));
-                    }
-                } else if open.rex_block.is_none() {
-                    return Err(DispatchError::BadRequest(
-                        "Rex has not confirmed the earlier launch of this conversation".into(),
-                    ));
-                } else {
-                    return Ok(Some(open.clone()));
-                }
-            } else {
-                return Ok(Some(open.clone()));
-            }
-        }
-        if let Some(lost) = tasks
-            .iter()
-            .find(|t| t.resumable_conversation() == Some(id))
-        {
-            return self.resume_lost(lost.clone()).await.map(Some);
-        }
-        let (home, conversation) = (self.effective_home_dir(), id.to_owned());
-        let hostname = vapor_providers::host_identity::local_hostname();
-        let mut accounts = self.accounts().await;
-        accounts.retain(|account| {
-            vapor_providers::host_identity::local_enrollment(
-                account,
-                Some(self.host_id()),
-                &hostname,
-            )
-        });
-        let now = Self::now_secs();
-        let found = crate::blocking::run(move || {
-            crate::untracked::locate(&home, &accounts, &conversation, now)
-        })
-        .await
-        .map_err(|e| DispatchError::Failed(format!("finding the conversation panicked: {e}")))?
-        .map_err(DispatchError::BadRequest)?;
-        let Some(found) = found else {
-            return Ok(None);
-        };
-        // Requests for the same unchanged transcript derive the same id, so only one opens.
-        // A session that ran it under this id and ended leaves the id to a later one.
-        let mut new_id = format!("resume-{id}-{}", found.modified_secs);
-        if self
-            .get_task(&new_id)
-            .is_some_and(|t| !runs_conversation(&t, id))
-        {
-            new_id = self.new_session_record_id(&new_id, now)?;
-        }
-        let native = serde_json::json!({
-            "provider": ProviderKind::Claude, "id": id, "account_id": found.account.0,
-        });
-        let resume = serde_json::json!({
-            "from": id, "id": id, "account_id": found.account.0,
-        });
-        let record: RecordKeyed = {
-            let (state, cwd) = (self.clone(), found.cwd.clone());
-            Arc::new(move |task: &TaskRecord, _| {
-                if task.cwd != cwd || task.provider != ProviderKind::Claude {
-                    return Err(format!(
-                        "the resumed session would open in {} on {}, not {cwd} on Claude",
-                        task.cwd,
-                        task.provider.as_str()
-                    ));
-                }
-                let db = state.vapor_store().map_err(|e| e.to_string())?;
-                if db.get_task(&task.id)?.is_some() {
-                    return Ok(false);
-                }
-                db.upsert_task(task)?;
-                Ok(true)
-            })
-        };
-        let keyed = Keyed {
-            id: new_id.clone(),
-            facets: [
-                (vapor_proto::RESUME_FACET.to_owned(), resume),
-                (vapor_proto::NATIVE_SESSION_FACET.to_owned(), native),
-            ]
-            .into(),
-            record,
-            fixed_route: true,
-        };
-        let short = id.split('-').next().unwrap_or(id);
-        let request = DispatchRequest {
-            prompt: format!("Resume Claude conversation {short}"),
-            project: None,
-            cwd: Some(found.cwd),
-            provider: Some(ProviderKind::Claude),
-            host_id: None,
-        };
-        let mut launch_uncertain = false;
-        let adopted = match self.dispatch_keyed(request, None, Some(&keyed)).await {
-            Ok(response) => Ok(Some(response.task)),
-            Err(err) => match self.get_task(&new_id) {
-                Some(resumed)
-                    if runs_conversation(&resumed, id)
-                        && (resumed.rex_block.is_some() || resumed.session_id.is_some()) =>
-                {
-                    Ok(Some(resumed))
-                }
-                Some(resumed) if resumed.state == TaskState::Launching => {
-                    launch_uncertain = matches!(
-                        &err,
-                        DispatchError::Failed(reason) if crate::rex_client::rex_no_answer_error(reason)
-                    );
-                    if !launch_uncertain {
-                        self.task_launch_failed(new_id).await.map_err(|failure| {
-                            DispatchError::Failed(format!(
-                                "could not record failed resume: {failure}"
-                            ))
-                        })?;
-                    }
-                    Err(err)
-                }
-                _ => Err(err),
-            },
-        };
-        if let Some(adoption) = found.adoption {
-            if adopted.is_ok() || launch_uncertain {
-                adoption.keep();
-            } else {
-                let _ = crate::blocking::run(move || drop(adoption)).await;
-            }
-        }
-        adopted
-    }
-
-    /// Index the newest local successor once, even when several wrappers failed.
-    fn resume_successors(&self) -> HashMap<String, TaskRecord> {
-        let mut successors = HashMap::new();
-        for task in self.list_tasks() {
-            if let Some(from) = task
-                .facets
-                .get(vapor_proto::RESUME_FACET)
-                .and_then(|f| f["from"].as_str())
-                && self.resumes_record(&task, from)
-                && (task.state != TaskState::Failed || task.has_launch_evidence())
-            {
-                successors.entry(from.to_owned()).or_insert(task);
-            }
-        }
-        successors
-    }
-
-    fn resumes_record(&self, task: &TaskRecord, lost_id: &str) -> bool {
-        task.id != lost_id
-            && task.host_id.as_ref() == Some(self.host_id())
-            && task
-                .facets
-                .get(vapor_proto::RESUME_FACET)
-                .and_then(|resume| resume.get("from"))
-                .and_then(|from| from.as_str())
-                == Some(lost_id)
-    }
-
-    /// Lists `lost` as taken over by `resumed`, and returns `resumed`.
-    async fn settle_resumed(
-        &self,
-        lost: &TaskRecord,
-        resumed: TaskRecord,
-    ) -> Result<TaskRecord, DispatchError> {
-        if !resumed.has_launch_evidence() || !self.resumes_record(&resumed, &lost.id) {
-            return Err(DispatchError::Failed(
-                "Rex did not confirm a resumed session".into(),
-            ));
-        }
-        let note = format!("Resumed as {}", resumed.id);
-        let closed = self
-            .inner
-            .tasks
-            .write()
-            .map_err(|_| DispatchError::Failed("task store lock poisoned".into()))?
-            .close(&lost.id, &note, Self::now_secs());
-        if let Some(closed) = closed {
-            self.publish_if_present(closed);
-        }
-        self.persist_tasks()
-            .await
-            .map_err(|e| DispatchError::Failed(e.to_string()))?;
-        Ok(resumed)
     }
 
     fn reserve_pane_control(
@@ -5810,12 +4353,12 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
     projects
 }
 
-/// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name,
-/// and sorts by `(active_rex_session desc, repositories before worktrees, mtime desc, name asc)`
-/// so short-lived worktrees never crowd real repositories out of the capped list.
-fn merge_projects_with_rex(
+/// Merges scanned `~/src` repositories with the folders where sessions run, deduplicating by
+/// lowercased name, and sorts by `(active_rex_session desc, repositories before worktrees, mtime
+/// desc, name asc)` so short-lived worktrees never crowd real repositories out of the capped list.
+fn merge_running(
     scanned: Vec<ScannedProject>,
-    sessions: &[RexSessionInfo],
+    running: &[(String, String)],
     host_id: &HostId,
 ) -> Vec<ProjectInfo> {
     let mut by_name: BTreeMap<String, ScannedProject> = BTreeMap::new();
@@ -5823,43 +4366,36 @@ fn merge_projects_with_rex(
         by_name.insert(proj.info.name.to_ascii_lowercase(), proj);
     }
 
-    for sess in sessions {
-        let label_key = sess.label.to_ascii_lowercase();
-        let cwd_base_key = sess
-            .cwd
-            .as_deref()
-            .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
-            .map(str::to_ascii_lowercase);
-
-        if let Some(existing) = by_name.get_mut(&label_key) {
+    for (name, folder) in running {
+        let key = name.to_ascii_lowercase();
+        if let Some(existing) = by_name.get_mut(&key) {
             existing.info.active_rex_session = true;
             continue;
         }
-        if let Some(ref base_key) = cwd_base_key
-            && let Some(existing) = by_name.get_mut(base_key)
-        {
+        let path = Path::new(folder);
+        let base = path.file_name().and_then(|n| n.to_str());
+        if let Some(existing) = base.and_then(|base| by_name.get_mut(&base.to_ascii_lowercase())) {
             existing.info.active_rex_session = true;
             continue;
         }
-
-        if let Some(cwd) = sess.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
-            let mtime = repo_latest_mtime(Path::new(cwd));
-            by_name.insert(
-                label_key,
-                ScannedProject {
-                    info: ProjectInfo {
-                        facets: Default::default(),
-                        facet_id: String::new(),
-                        name: sess.label.clone(),
-                        path: cwd.to_string(),
-                        active_rex_session: true,
-                        host_id: Some(host_id.clone()),
-                        worktree_of: worktree_parent_name(Path::new(cwd)),
-                    },
-                    mtime,
+        if folder.trim().is_empty() {
+            continue;
+        }
+        by_name.insert(
+            key,
+            ScannedProject {
+                mtime: repo_latest_mtime(path),
+                info: ProjectInfo {
+                    facets: Default::default(),
+                    facet_id: String::new(),
+                    name: name.clone(),
+                    path: folder.clone(),
+                    active_rex_session: true,
+                    host_id: Some(host_id.clone()),
+                    worktree_of: worktree_parent_name(path),
                 },
-            );
-        }
+            },
+        );
     }
 
     let mut out: Vec<ScannedProject> = by_name.into_values().collect();
@@ -5884,7 +4420,7 @@ fn merge_projects_with_rex(
     out.into_iter().map(|p| p.info).collect()
 }
 
-/// Caps the listed projects to `MAX_LISTED_PROJECTS`, always retaining all active Rex sessions.
+/// Caps the listed projects to `MAX_LISTED_PROJECTS`, and keeps each one where a session runs.
 fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
     let active_count = projects.iter().filter(|p| p.active_rex_session).count();
     projects.truncate(active_count.max(MAX_LISTED_PROJECTS));
@@ -6012,83 +4548,6 @@ mod tests {
             .unwrap()
             .id;
         (state, record)
-    }
-
-    #[tokio::test]
-    async fn a_resume_cannot_be_its_own_successor_or_claim_an_unrelated_session() {
-        for occupied in ["self", "unrelated", "another-host"] {
-            let (state, base) = adopted("collision").await;
-            let mut lost = state.get_task(&base).unwrap();
-            lost.state = TaskState::Failed;
-            lost.updated_at_secs = 100;
-            let mut other = lost.clone();
-            other.id = format!("{base}-resume-100");
-            match occupied {
-                "self" => lost.id.clone_from(&other.id),
-                "unrelated" => {
-                    other.facets.insert(
-                        vapor_proto::RESUME_FACET.to_owned(),
-                        serde_json::json!({"from":"elsewhere"}),
-                    );
-                }
-                _ => {
-                    other.host_id = Some(HostId("another-host".into()));
-                    other.facets.insert(
-                        vapor_proto::RESUME_FACET.to_owned(),
-                        serde_json::json!({"from":base}),
-                    );
-                }
-            }
-            {
-                let mut store = state.inner.tasks.write().unwrap();
-                store.upsert(other);
-                store.upsert(lost.clone());
-            }
-            // There is no saved conversation to launch. An ID collision alone
-            // cannot authorize closing this record as successfully resumed.
-            assert!(
-                matches!(
-                    state.resume_task(&lost.id).await,
-                    Err(DispatchError::BadRequest(_))
-                ),
-                "{occupied}"
-            );
-            assert_eq!(state.get_task(&lost.id), Some(lost));
-        }
-    }
-
-    #[tokio::test]
-    async fn asking_again_for_a_resumed_session_finds_it_after_the_second_has_passed() {
-        let (state, id) = adopted("wrapper-lost").await;
-        let mut lost = state.get_task(&id).unwrap();
-        // The session was lost at 100 and resumed at 200, which is when its record last
-        // changed: the id of the session that took over carries 100.
-        let mut resumed = lost.clone();
-        resumed.id = format!("{id}-resume-100");
-        resumed.facets.insert(
-            vapor_proto::RESUME_FACET.to_owned(),
-            serde_json::json!({"from": id}),
-        );
-        lost.state = TaskState::Exited;
-        lost.headline = format!("Resumed as {}", resumed.id);
-        lost.updated_at_secs = 200;
-        {
-            let mut store = state.inner.tasks.write().unwrap();
-            store.upsert(lost);
-            store.upsert(resumed.clone());
-        }
-
-        let again = state.resume_task(&id).await.unwrap().unwrap();
-        assert_eq!(again.id, resumed.id);
-        assert_eq!(
-            state
-                .list_tasks()
-                .iter()
-                .filter(|task| task.id.contains("-resume-"))
-                .count(),
-            1,
-            "asking again opens no second session"
-        );
     }
 
     /// Removes the record, as a dismissal does, the first time a session change reaches
@@ -6552,7 +5011,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_sort_active_rex_first_then_mtime_desc_then_name_asc() {
+    fn projects_sort_where_a_session_runs_first_then_mtime_desc_then_name_asc() {
         let home = unique_test_dir("recent-projects-sort");
         let src_dir = home.join("src");
         let base = SystemTime::now() + Duration::from_secs(60);
@@ -6577,16 +5036,12 @@ mod tests {
             base + Duration::from_secs(5),
         );
 
-        let sessions = vec![RexSessionInfo {
-            id: "sess-1".to_string(),
-            label: "bbb-active-old".to_string(),
-            cwd: Some(active_repo.to_string_lossy().into_owned()),
-            windows: Vec::new(),
-        }];
+        let folder = active_repo.to_string_lossy().into_owned();
+        let running = vec![("bbb-active-old".to_string(), folder)];
 
         let host = HostId("test-host".to_string());
         let scanned = scan_src_git_repos(&home, &host);
-        let sorted = cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host));
+        let sorted = cap_listed_projects(merge_running(scanned, &running, &host));
         let names: Vec<&str> = sorted.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -6627,7 +5082,7 @@ mod tests {
         .unwrap();
 
         let host = HostId("test-host".to_string());
-        let listed = merge_projects_with_rex(scan_src_git_repos(&home, &host), &[], &host);
+        let listed = merge_running(scan_src_git_repos(&home, &host), &[], &host);
         let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -6650,7 +5105,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_cap_at_25_but_preserve_all_active_rex_sessions() {
+    fn projects_cap_at_25_but_keep_every_one_where_a_session_runs() {
         let home = unique_test_dir("recent-projects-cap");
         let src_dir = home.join("src");
         let base = SystemTime::now() + Duration::from_secs(60);
@@ -6666,27 +5121,23 @@ mod tests {
 
         let host = HostId("test-host".to_string());
         let scanned = scan_src_git_repos(&home, &host);
-        let capped = cap_listed_projects(merge_projects_with_rex(scanned, &[], &host));
+        let capped = cap_listed_projects(merge_running(scanned, &[], &host));
         assert_eq!(capped.len(), MAX_LISTED_PROJECTS);
         assert_eq!(capped[0].name, "repo-29");
         assert_eq!(capped[24].name, "repo-05");
 
-        // When more than MAX_LISTED_PROJECTS Rex sessions are active, all active ones are kept.
-        let sessions: Vec<RexSessionInfo> = (0..27)
-            .map(|i| RexSessionInfo {
-                id: format!("sess-{i}"),
-                label: format!("repo-{i:02}"),
-                cwd: Some(
-                    src_dir
-                        .join(format!("repo-{i:02}"))
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                windows: Vec::new(),
+        // Sessions run in more projects than that, and none of them is left out.
+        let running: Vec<(String, String)> = (0..27)
+            .map(|i| format!("repo-{i:02}"))
+            .map(|name| {
+                (
+                    name.clone(),
+                    src_dir.join(name).to_string_lossy().into_owned(),
+                )
             })
             .collect();
         let scanned = scan_src_git_repos(&home, &host);
-        let capped_active = cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host));
+        let capped_active = cap_listed_projects(merge_running(scanned, &running, &host));
         assert_eq!(capped_active.len(), 27);
         assert!(capped_active.iter().all(|p| p.active_rex_session));
 

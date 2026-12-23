@@ -25,7 +25,6 @@ mod mission_shadow;
 mod missions;
 mod presence;
 mod prompt_history;
-mod routing_preview;
 mod session_approval;
 mod shared_pass;
 pub mod shepherd;
@@ -88,7 +87,6 @@ pub mod relay;
 mod reports_v2;
 pub mod rex_client;
 mod rex_link;
-pub mod scoped_settings;
 mod slot_switch;
 pub mod state;
 pub mod tasks;
@@ -98,7 +96,7 @@ mod trail;
 mod untracked;
 pub mod update;
 
-pub use rex_client::{CliRexClient, RexClient, RexSpawnResult};
+pub use rex_client::{CliRexClient, RexClient};
 pub use state::DaemonState;
 pub use tasks::TaskStore;
 

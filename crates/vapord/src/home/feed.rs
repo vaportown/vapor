@@ -13,6 +13,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::StreamExt;
 use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
 use vapor_proto::home::{FORMAT, Home, HomeEvent};
@@ -41,6 +42,11 @@ pub(super) async fn open(
     if ask.format != FORMAT {
         return StatusCode::UPGRADE_REQUIRED.into_response();
     }
+    // A daemon that stops waits until its answers have ended, and a screen stays open for days.
+    let mut closing = state.event_log().closing();
+    let stops = async move {
+        let _ = closing.wait_for(|closing| *closing).await;
+    };
     let lines = futures_util::stream::unfold(Feed::new(state), |mut feed| async move {
         let mut line = serde_json::to_vec(&feed.next().await?).ok()?;
         line.push(b'\n');
@@ -51,7 +57,7 @@ pub(super) async fn open(
             (header::CONTENT_TYPE, "application/x-ndjson"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Body::from_stream(lines),
+        Body::from_stream(lines.take_until(stops)),
     )
         .into_response()
 }
@@ -130,7 +136,6 @@ mod tests {
     use crate::home::sessions::tests::{shown, task};
     use crate::home::touch;
     use axum::http::Request;
-    use futures_util::StreamExt;
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
     use vapor_proto::home::{Chapter, HomeChange};
@@ -259,6 +264,13 @@ mod tests {
         assert_eq!(screens(), 1);
         drop(lines);
         assert_eq!(screens(), 0);
+
+        // The daemon can stop while a screen is open.
+        let answer = ask(FORMAT, "fixture").await.unwrap();
+        let mut lines = answer.into_body().into_data_stream();
+        lines.next().await.unwrap().unwrap();
+        state.event_log().close();
+        assert!(lines.next().await.is_none());
     }
 
     #[test]
