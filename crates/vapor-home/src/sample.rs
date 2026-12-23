@@ -89,6 +89,12 @@ pub fn nine() -> Home {
         to_claim: 0,
     };
     usage.clients[2].left = Some(96);
+    // The curve never reaches the bottom: mia's login resets with most of its week left.
+    usage.outlook = Outlook::Spare {
+        percent: 12,
+        expires: on(2, 19),
+        several: false,
+    };
     usage.curve = Some(all_of(&usage.logins));
     for session in &mut home.sessions {
         let on = home
