@@ -723,7 +723,7 @@ const CLAUDE_BILLING_ENV: &[&str] = &[
 ];
 
 /// Strips Vapor's own launch arguments (primer, ephemeral Claude approval hook
-/// settings, and automatic reviewer flags) so subscription metering and Claude
+/// settings, and the permission mode) so subscription metering and Claude
 /// conversation-ID assignment evaluate the underlying client launch options.
 pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
@@ -753,17 +753,12 @@ pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[Str
         }
         options = stripped;
     }
-    // The automatic reviewer changes permission handling, not billing. A picked model and its
-    // effort can stand before its options.
-    let reviewer: Option<&[&str]> = match kind {
-        ProviderKind::Codex => Some(&crate::approvals::CODEX_AUTO_REVIEW_ARGS),
-        ProviderKind::Claude => Some(&crate::approvals::CLAUDE_AUTO_REVIEW_ARGS),
-        ProviderKind::Antigravity => None,
-    };
-    if let Some(reviewer) = reviewer
-        && let Some(at) = options.windows(reviewer.len()).position(|w| w == reviewer)
+    // Who pays for a session doesn't depend on its permission mode.
+    for place in vapor_providers::mode::places(kind, &options)
+        .into_iter()
+        .rev()
     {
-        options.drain(at..at + reviewer.len());
+        options.drain(place);
     }
     options
 }
@@ -1382,7 +1377,7 @@ mod tests {
                 cwd: "/fixture".into(),
                 initial_prompt_via_queue: true,
             };
-            let reviewed = spec(&crate::approvals::CODEX_AUTO_REVIEW_ARGS);
+            let reviewed = spec(&vapor_providers::mode::CODEX_AUTO_REVIEW_ARGS);
             assert_eq!(
                 local_subscription(&reviewed, kind),
                 local_subscription(&spec(&[]), kind)
@@ -1409,6 +1404,8 @@ mod tests {
         let settings = r#"{"skipWorkflowUsageWarning":true}"#;
         for (plain, reviewed) in [
             (spec(&[]), spec(&["--permission-mode", "auto"])),
+            (spec(&[]), spec(&["--permission-mode", "plan"])),
+            (spec(&[]), spec(&["--dangerously-skip-permissions"])),
             (
                 spec(&[
                     "--model",

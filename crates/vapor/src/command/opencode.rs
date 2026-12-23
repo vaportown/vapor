@@ -35,7 +35,7 @@ use vapor_providers::opencode::{
 use wallet::Wallet;
 
 pub(super) const CHILD: &str = "VAPOR_OPENCODE_CHILD";
-const USAGE: &str = "usage: vapor opencode [--model <organization/model> | --local [model] | status [--json] | setup [login|credits|local|--json] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
+const USAGE: &str = "usage: vapor opencode [--here] [--model <organization/model> | --local [model] | status [--json] | setup [login|credits|local|--json] | install | login | logout | models [--all] | usage | credits | budget <USD|off> | resolve]";
 const GONE: &str = "Automatic model choice is gone: run `vapor opencode --model ID` with an ID from `vapor opencode models`.";
 const POLICY: &str = include_str!("opencode/policy.json");
 
@@ -63,7 +63,10 @@ pub(super) enum Action {
     Help,
 }
 
-pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
+pub(super) fn parse(mut args: Vec<String>) -> Result<Action, String> {
+    let words = args.len();
+    args.retain(|arg| arg != "--here");
+    let here = args.len() < words;
     if args.iter().any(|a| {
         matches!(
             a.as_str(),
@@ -113,6 +116,10 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
         [cmd, amount] if cmd == "budget" => Action::Budget(account::amount(amount)?),
         _ => return Err(USAGE.into()),
     };
+    // Only a session opens in Rex.
+    if here && !matches!(action, Action::Start(_) | Action::Local(_)) {
+        return Err(USAGE.into());
+    }
     Ok(action)
 }
 
