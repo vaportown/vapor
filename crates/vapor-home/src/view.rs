@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,18 +160,6 @@ impl Piece {
             tone,
             tap: Some(Tap(tap.into())),
         }
-    }
-
-    /// The mark of a question or a mission.
-    pub fn state(state: SessionState) -> Self {
-        let (tone, mark) = match state {
-            SessionState::Working => (Tone::Working, "●"),
-            SessionState::NeedsYou => (Tone::NeedsYou, "◆"),
-            SessionState::WaitingForUsage { .. } => (Tone::Dim, "◇"),
-            SessionState::Done => (Tone::Done, "○"),
-            SessionState::Closed => (Tone::Text, " "),
-        };
-        Self::new(tone, mark)
     }
 
     /// Cells it takes on screen.
