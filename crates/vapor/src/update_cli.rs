@@ -78,7 +78,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let opts = parse(args)?;
     if opts.help {
         println!(
-            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Go back to the newest kept older release"
+            "{USAGE}\n\n  --check      Say whether a newer release is available; install nothing\n  --channel    Follow stable (default) or beta releases\n  --version X  Install release X\n  --yes        Install without asking\n  --rollback   Return to a previous release and pause automatic installs"
         );
         return Ok(0);
     }
@@ -178,7 +178,7 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             }
             if opts.check_only {
                 println!(
-                    "Run `vapor update --rollback` to go back to the newest kept older release."
+                    "Run `vapor update` to go back and keep your update settings. To pause automatic installs as well, run `vapor update --rollback`."
                 );
                 return Ok(0);
             }
