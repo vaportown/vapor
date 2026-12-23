@@ -41,7 +41,7 @@ def from_brief_to_archive(home):
     me.key("right")
     me.sees("Open chat", "Pause", "Check now", "Archive")
     me.picture("opened")
-    home.check("Claude ana" in me.text() and "Codex ana" in me.text(), "the usage goes away although there is room for it")
+    home.check(re.search("(Claude|Cld) ana.*(Codex|Cdx) ana", me.text()), "the usage goes away although there is room for it")
     me.tap("Pause")
     me.sees("paused")
     me.picture("paused")
