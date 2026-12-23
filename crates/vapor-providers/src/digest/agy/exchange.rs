@@ -153,11 +153,21 @@ impl Helper {
             });
             let mut prelude = Vec::new();
             startup.read_until(b'\n', &mut prelude).ok()?;
-            if !prelude.ends_with(b"\n") || !startup.buffer().is_empty() {
+            if !prelude.ends_with(b"\n") {
                 return None;
             }
-            let id = reply::initialize(&prelude, &self.work, &self.name, &self.model)?;
-            if !handshake.quiet() || wait_readable(child.stdout.as_ref()?, Duration::ZERO).ok()? {
+            // Antigravity saves even an empty trial. Only its verified first
+            // frame may identify the conversation to remove when the child ends.
+            let id = conversation.insert(reply::initialize(
+                &prelude,
+                &self.work,
+                &self.name,
+                &self.model,
+            )?);
+            if !startup.buffer().is_empty()
+                || !handshake.quiet()
+                || wait_readable(child.stdout.as_ref()?, Duration::ZERO).ok()?
+            {
                 return None;
             }
             let Some(input) = input else {
@@ -178,9 +188,6 @@ impl Helper {
             }) {
                 return None;
             }
-            // A partial write can start a conversation too. Only the verified
-            // startup frame may identify it, even if later frames disagree.
-            let id = conversation.insert(id);
             handshake
                 .send_once(line.as_bytes(), start + DEADLINE)
                 .ok()?;
