@@ -357,3 +357,71 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
         assert_eq!(gets(joins, true, false), None);
     }
 }
+
+/// A pool in which another session comes to the second login between the list and the first
+/// lease. It can also refuse that login whatever the session saw.
+struct Crowd(LocalPoolStore, Mutex<u32>, bool);
+
+impl PoolTransport for Crowd {
+    fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<vapor_proto::Lease>, String> {
+        unreachable!()
+    }
+    fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        _: bool,
+        saw: u32,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        if !req.exclude_accounts.contains(&AccountId("codex:b".into())) {
+            *self.1.lock().unwrap() = 1;
+            if saw < 1 || self.2 {
+                return Ok(None);
+            }
+        }
+        self.0.acquire_lease(req)
+    }
+    fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+        unreachable!()
+    }
+    fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+        unreachable!()
+    }
+    fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        let mut logins = self.0.list_accounts()?;
+        let at_work = *self.1.lock().unwrap();
+        let crowded = logins.iter_mut().find(|login| login.id.0 == "codex:b");
+        vapor_providers::at_limit::Notes {
+            at_work,
+            reset: None,
+        }
+        .put_on(crowded.unwrap());
+        Ok(logins)
+    }
+}
+
+// [limit.switch] Several sessions reach their limit at once, and see the same logins.
+#[test]
+fn a_session_looks_again_when_another_one_was_faster() {
+    let goes = |used: [u16; 2], refuses: bool| {
+        let pool = Crowd(LocalPoolStore::in_memory(), Default::default(), refuses);
+        let own = login("codex:a", Some(10_000));
+        let others = [("codex:b", used[0]), ("codex:c", used[1])];
+        let others = others.map(|(id, used)| login(id, Some(used)));
+        for login in others.into_iter().chain([own.clone()]) {
+            pool.0.upsert_account(login).unwrap();
+        }
+        let config = RunnerConfig::new(ProviderKind::Codex, "/work");
+        let runner = PtySessionRunner::new(config, pool);
+        let mut request = asks(&runner.config);
+        request.exclude_accounts.push(own.id.clone());
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        lease.unwrap().unwrap().account_id.0
+    };
+    // There is room for both.
+    assert_eq!(goes([6_000, 5_000], false), "codex:b");
+    // The other session took what one can use there.
+    assert_eq!(goes([8_800, 9_000], false), "codex:c");
+    // The pool knows more about that login.
+    assert_eq!(goes([6_000, 5_000], true), "codex:c");
+}

@@ -754,6 +754,16 @@ fn cases() -> Vec<Case> {
             ],
             "6 go to D",
         ),
+        at_limit(
+            "the same, and two sessions work on the fuller one",
+            "A",
+            vec![
+                week("A", 0.0, 110.0),
+                week("B", 4.0, 60.0),
+                week("D", 8.0, 90.0).at_work(2),
+            ],
+            "6 go to B",
+        ),
         open(
             "the session leaves the last tenth of its own login",
             "A",

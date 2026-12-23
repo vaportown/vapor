@@ -554,12 +554,14 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
         ) -> Result<Option<vapor_proto::Lease>, String> {
             Ok(None)
         }
-        fn acquire_reserve(
+        fn acquire_next(
             &self,
             req: AcquireLeaseRequest,
+            use_reserve: bool,
+            _: u32,
         ) -> Result<Option<vapor_proto::Lease>, String> {
             assert_eq!(req.exclude_accounts, [AccountId("codex:empty".into())]);
-            Ok(Some(renewal::test_renewal(None).lease))
+            Ok(use_reserve.then(|| renewal::test_renewal(None).lease))
         }
         fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
             Ok(vec![self.0.clone()])

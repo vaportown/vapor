@@ -553,8 +553,13 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         {
             return say(4, step);
         }
-        let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
-        let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
+        // The sessions that work there share what is left.
+        let share = |login: &Login| {
+            let sessions = u64::from(login.at_work) * u64::from(self.on(Rule::AtWork)) + 1;
+            let left = limits(login).map(|(limit, _)| self.left(limit)).min();
+            left.map(|left| left / sessions)
+        };
+        let most = |login: &Login| Reverse(share(login).filter(|_| self.on(Rule::MostLeft)));
         for (line, last) in [(5, false), (6, true)] {
             let group = || {
                 let others = others.iter().copied();

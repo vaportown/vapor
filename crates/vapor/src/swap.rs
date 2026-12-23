@@ -7654,6 +7654,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         });
         let comes_from = if initial { self.comes_from() } else { None };
         let (mut own, mut at_limit) = (own_login.clone(), false);
+        // How many sessions worked on the login that a move goes to when it looked, and the
+        // login that the pool refused last.
+        let (mut at_work, mut refused) = (0, None);
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
@@ -7697,10 +7700,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     _ => return Ok(None),
                 };
+                let row = before.accounts.iter().find(|login| login.id == to);
+                request.allow_cross_provider = row.is_some_and(|l| l.provider != req.provider);
+                at_work = row.map_or(0, |l| vapor_providers::at_limit::Notes::of(l).at_work);
+                // Another session can have been faster. When none was, the pool knows more about
+                // this login, and the list goes on without it.
+                if refused == Some((to.clone(), at_work)) {
+                    req.exclude_accounts.push(to);
+                    continue;
+                }
                 before.out.push(to.clone());
-                let mut logins = before.accounts.iter();
-                request.allow_cross_provider =
-                    logins.any(|login| login.id == to && login.provider != req.provider);
                 own = Some(to);
             } else {
                 let unfit = before.accounts.iter().filter(|l| not_for_it(before, l));
@@ -7722,18 +7731,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.acquire_at_limit(request, &before.accounts)?
             } else if initial {
                 self.acquire_provider_default(request, &before.accounts, &current)?
-            } else if use_reserve {
-                self.transport.acquire_reserve(request)?
             } else {
-                self.transport.acquire_lease(request)?
+                (self.transport).acquire_next(request, use_reserve, at_work)?
             };
             let Some(lease) = lease else {
                 if only.is_some() {
                     return Ok(None);
                 }
                 if !initial {
-                    // The pool knows more about this login. The list goes on without it.
-                    req.exclude_accounts.extend(own.take());
+                    refused = own.take().map(|login| (login, at_work));
                     continue;
                 }
                 if own.take().is_some() && before.allows_switch(&self.config, false) {

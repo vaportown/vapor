@@ -62,13 +62,15 @@ impl DaemonState {
     /// Leases a login of the request's own client, else of another one, and of Antigravity last,
     /// because one login serves all of its sessions. Of those that can carry one more session
     /// for a while, the pool takes the one that resets first. After them, each session gets
-    /// about as much as the others. So many sessions don't crowd on one login.
+    /// about as much as the others. So many sessions don't crowd on one login. A session that
+    /// saw fewer than there are now at work on its login gets none.
     pub(crate) fn lease_in_order(
         &self,
         ledger: &mut PoolLedger,
         req: &AcquireLeaseRequest,
         now: u64,
         selection: LeaseSelection<'_>,
+        saw: Option<u32>,
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
         let at_work = self.at_work(&leases.cloned().collect::<Vec<_>>());
@@ -83,6 +85,10 @@ impl DaemonState {
         for row in rows {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
+            let wanted = !req.exclude_accounts.contains(&row.id);
+            if wanted && saw.is_some_and(|saw| login.at_work > saw) {
+                return None;
+            }
             let limits = login.five_hour.iter().chain(&login.week);
             let left = limits.map(|limit| u32::from(limit.used.remaining())).min();
             let share = left.unwrap_or(0) / (login.at_work + 1);
@@ -148,6 +154,20 @@ mod tests {
     use crate::missions::bench::task;
     use vapor_proto::{LeaseToken, ModelTier, SessionId};
 
+    fn asks(state: &DaemonState, session: u32) -> AcquireLeaseRequest {
+        AcquireLeaseRequest {
+            session_id: SessionId(format!("session-{session}")),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: Vec::new(),
+            allow_model_fallback: false,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 600,
+        }
+    }
+
     // [limit.switch] [limit.other-client] [usage.order] Many sessions reach a limit at once.
     #[tokio::test]
     async fn a_session_goes_where_it_can_work_for_a_while() {
@@ -186,17 +206,8 @@ mod tests {
             for _ in 0..many {
                 sessions += 1;
                 let out = out.iter().chain(&["claude:full"]);
-                let request = AcquireLeaseRequest {
-                    session_id: SessionId(format!("session-{sessions}")),
-                    host_id: state.host_id().clone(),
-                    provider: ProviderKind::Claude,
-                    tier: ModelTier::Standard,
-                    exclude_accounts: out.map(|id| AccountId((*id).into())).collect(),
-                    allow_model_fallback: false,
-                    allow_cross_provider: true,
-                    has_queued_images: false,
-                    ttl_secs: 600,
-                };
+                let mut request = asks(&state, sessions);
+                request.exclude_accounts = out.map(|id| AccountId((*id).into())).collect();
                 let lease = state.acquire_lease(request).await.unwrap().unwrap();
                 went.push(lease.account_id.0);
             }
@@ -266,6 +277,29 @@ mod tests {
         let full = login("claude:home", 0);
         state.ledger().write().await.upsert_account(full);
         assert_eq!(goes("next", &[]).await, "codex:home");
+    }
+
+    // [limit.switch] Several sessions look at once, and each names the same login.
+    #[tokio::test]
+    async fn a_session_that_saw_fewer_at_work_looks_again() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let login = serde_json::json!({
+            "id": "claude:a", "provider": "claude", "label": "a", "readiness": "ready",
+            "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+        });
+        let login = serde_json::from_value(login).unwrap();
+        state.ledger().write().await.upsert_account(login);
+        // An older version doesn't say what it saw.
+        let sessions = [
+            (Some(0), true),
+            (Some(0), false),
+            (Some(1), true),
+            (None, true),
+        ];
+        for (session, (saw, gets)) in (1..).zip(sessions) {
+            let lease = state.acquire_next(asks(&state, session), true, false, saw);
+            assert_eq!(lease.await.unwrap().is_some(), gets, "{session}");
+        }
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.

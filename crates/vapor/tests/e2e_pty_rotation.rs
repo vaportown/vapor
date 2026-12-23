@@ -36,11 +36,27 @@ macro_rules! trials {
 
 fn main() {
     #[cfg(unix)]
+    always_in_the_morning();
+    #[cfg(unix)]
     std::process::exit(harness::run(unix_e2e::TRIALS, unix_e2e::LONG_RUN));
     #[cfg(not(unix))]
     println!(
         "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
     );
+}
+
+/// The client's screens say "resets 10pm", and a session waits for a login that is back within
+/// ten minutes. So the tests run in a time zone where it is just after five in the morning.
+#[cfg(unix)]
+fn always_in_the_morning() {
+    use std::os::unix::process::CommandExt;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let zone = format!("XXX{}", (now / 3_600 % 24).cast_signed() - 5);
+    if std::env::var("TZ").as_ref() != Ok(&zone) {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args(std::env::args_os().skip(1)).env("TZ", zone);
+        panic!("the tests don't start again: {}", again.exec());
+    }
 }
 
 #[cfg(unix)]
@@ -15436,7 +15452,7 @@ exit(-e 'known' ? 0 : 57);
             fs::create_dir_all(profile).unwrap();
             let mut account = make_claude_account(id, id, profile);
             account.provider = provider;
-            if id == "codex:b" {
+            if provider == ProviderKind::Codex {
                 account.usage = Some(claude_reading(0, 5, 5));
             }
             store.upsert_account(account).unwrap();
