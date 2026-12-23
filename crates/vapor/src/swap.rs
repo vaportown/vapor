@@ -34,6 +34,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod turn;
 mod wish;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
@@ -911,6 +912,7 @@ impl LivePty {
             cmd.env(k, v);
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
+        let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
         identity.apply(&mut cmd);
         // Only Vapor speaks for this pane. The clients and the programs they
         // launch run inside its PTY and must not be able to replace its record.
@@ -949,6 +951,7 @@ impl LivePty {
         )?;
         let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
         pty.opening_history = opens.then_some(0);
+        pty.launch_notice = notice;
         Ok(pty)
     }
 
@@ -1952,13 +1955,11 @@ impl LivePty {
     // refusal may fall between erase and repaint. Wait for visible text
     // because the next rows may ask the person a question.
     fn transcript_limit_frame(&self) -> bool {
-        self.native_activity() == SessionActivity::Idle
-            && self
-                .screen
-                .grid()
-                .iter()
-                .flatten()
-                .any(|c| !c.is_whitespace())
+        self.native_activity() == SessionActivity::Idle && self.has_text()
+    }
+
+    fn has_text(&self) -> bool {
+        (self.screen.grid().iter().flatten()).any(|c| !c.is_whitespace())
     }
 
     fn transcript_limit_current(&self, at_ms: u64) -> bool {
@@ -2731,6 +2732,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     chosen: RefCell<running::Kept>,
     /// The permission mode of the session.
     held: RefCell<mode::Held>,
+    /// What a session of this computer locks while it starts its next client.
+    turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -2797,6 +2800,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
+            turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -2902,6 +2906,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     #[must_use]
     pub fn with_session_approval(mut self, control: SessionApproval) -> Self {
         self.approval_control = control;
+        self
+    }
+
+    /// At a limit, sessions that name the same `file` start their next clients one after
+    /// the other.
+    #[must_use]
+    pub fn with_turns(mut self, file: PathBuf) -> Self {
+        self.turns = Some(file);
         self
     }
 
@@ -3172,7 +3184,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let handover = self.handover.take();
         let (initial_lease, active) = match &handover {
             Some(handed) => self.adopt_handed(handed)?,
-            None => self.lease_and_spawn()?,
+            None => {
+                self.name_what_continues();
+                self.lease_and_spawn()?
+            }
         };
         self.run_active(host_out, host_in, handover, initial_lease, active)
     }
@@ -6025,7 +6040,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         match active.send_turn_while(&bytes, &router, input_at_detection, || {
                             inbox.write_current(unix_ms(SystemTime::now()))
                         }) {
-                            Ok(true) => {}
+                            Ok(true) => self.note_reply(&inbox),
                             Ok(false) => inbox.withheld(),
                             Err(_) => inbox.write_failed(),
                         }
@@ -6510,7 +6525,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         misses.push((label, miss));
     }
 
-    fn admit_replacement(&self, rep: &mut LivePty) -> AdmissionResult {
+    fn admit_replacement(
+        &self,
+        rep: &mut LivePty,
+        wanted: impl FnMut() -> bool,
+    ) -> AdmissionResult {
         let folders = allowed_folders(rep.provider, &self.config.cwd);
         wait_for_replacement_admission(
             rep,
@@ -6522,6 +6541,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 Instant::now(),
                 self.config.pace,
             ),
+            wanted,
         )
     }
 
@@ -6594,6 +6614,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
         let mut looks_again = 0;
+        let mut turn = None;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         // The next login goes on with the conversation that runs now, however the person
         // opened it.
@@ -6692,6 +6713,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
                         continue;
+                    }
+                    // Other sessions can have reached a limit at the same time. A person who
+                    // typed a moment ago waits for none of them.
+                    if turn.is_none()
+                        && let Some(file) = self.turns.clone()
+                        && router
+                            .since_last_typed()
+                            .is_none_or(|ago| ago >= turn::AT_THE_PANE)
+                    {
+                        turn = active.ask_at_limit(
+                            host_out,
+                            self.config.answer_status_query,
+                            router,
+                            input,
+                            move |reply| {
+                                let turn = turn::Turn::wait(&file, || reply.wanted());
+                                reply.send(turn);
+                            },
+                        )?;
+                        if turn.is_none() {
+                            outcome = withdraw(rotation);
+                            continue;
+                        }
                     }
                     anew |= unopened.len() > 1;
                     if anew {
@@ -6935,12 +6979,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     };
 
-                    let admission = self.admit_replacement(&mut rep);
+                    // The old client goes on in the pane meanwhile. Typing there ends the start.
+                    let admission = self.admit_replacement(&mut rep, || {
+                        active
+                            .drain_before_key(host_out, self.config.answer_status_query)
+                            .is_ok()
+                            && router.input_current(input)
+                    });
                     if matches!(admission, AdmissionResult::Limited(_)) {
                         self.note_limited(&rep.account, now_secs());
                     }
                     let miss = match admission {
-                        AdmissionResult::Admitted | AdmissionResult::SwitchingOff => None,
+                        AdmissionResult::Admitted | AdmissionResult::Unwanted => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
@@ -6973,7 +7023,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             reason,
                         },
                         AdmissionResult::Exited
-                        | AdmissionResult::SwitchingOff
+                        | AdmissionResult::Unwanted
                         | AdmissionResult::TimedOut
                         | AdmissionResult::Asks(_) => RotationInput::ReplacementTimedOut {
                             now_secs: now_secs(),
@@ -7128,8 +7178,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         host_out,
                     )?;
                     active.opening_history = active.opening_history.map(|_| router.enters());
+                    turn = None;
 
                     let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
+                    // Only a finished turn leaves nothing to type, unless the person wants that.
+                    let had_finished = prompts.peek().is_none() && self.config.auto_continue;
                     // The client's own report came while it was hidden, so it won't repeat it.
                     let status = match prompts.peek() {
                         Some(_) => ProgramStatus::Working,
@@ -7242,6 +7295,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reason: self.switch_reason.borrow().clone(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
+                    if had_finished {
+                        self.nothing_was_cut_off();
+                    }
                     // After the handoff, never before: the daemon hears of the switch, and
                     // then which conversation the next client runs.
                     if let Some(cb) = &self.on_spawn {
@@ -7750,7 +7806,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.resumed = resumed;
         pty.forks = forks;
         pty.review_route = review_route;
-        pty.launch_notice = launch_notice;
+        pty.launch_notice = launch_notice.or(pty.launch_notice.filter(|_| initial));
         let chosen = running::Kept::of(pty.provider, &spec.argv);
         // A record can say nothing about ultracode, so the launch is remembered.
         if chosen.has_ultracode() {
@@ -8020,13 +8076,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let had = self.find_account(&resume.account);
             let had = had.unwrap_or_else(|_| account.clone());
             // Up to 0.7.85 Vapor saved the ID that the conversation had before Claude Code
-            // copied it for this login.
+            // copied it for this login. Of several copies, another pane can have one, and two
+            // clients never write to one conversation.
             if had.provider == ProviderKind::Claude
                 && let Some(profile) = provider_config_dir(&had, had.provider)
-                && let Some(live) =
-                    claude::goes_on(&[profile], &resume.id, |_, other_login| other_login)
+                && let [copy] = &claude::copied_for_login(&profile, &resume.id)[..]
             {
-                resume.id = live.id().to_owned();
+                resume.id = copy.clone();
             }
             // Say so here: a client given an unknown id can start a new conversation.
             if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
@@ -8244,6 +8300,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None => spec,
         };
         let launch_notice = if account.provider == ProviderKind::Codex {
+            // The provider is a dependency here, so its own cfg(test) doesn't apply.
+            // Exercise the missing-client fallback unless the test supplied a stand-in.
+            #[cfg(test)]
+            if spec.program == "codex" {
+                spec.program = "/dev/null/codex".into();
+            }
             vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
             None
@@ -10258,24 +10320,34 @@ fn rotation_wait_notice(
     own_ready: bool,
     retry_start: bool,
 ) -> String {
+    let mut sentences = Vec::new();
     if let Some(reason) = codex_refusal(misses) {
-        return format!("\r\n[vapor] {reason}\r\n");
+        sentences.push(reason.to_owned());
     }
-    if own_ready {
+    if !own_ready && retry_start {
+        sentences
+            .push("A replacement failed to start. Vapor will check again in a few seconds.".into());
+    } else if !own_ready {
+        let asks = misses.iter().find_map(|(login, miss)| match miss {
+            SwitchMiss::Asks(question, _) => {
+                Some(format!("{} {}.", label(login), question.words()))
+            }
+            _ => None,
+        });
+        if let Some(question) = asks {
+            sentences.push(question);
+        } else if sentences.is_empty() {
+            sentences.push("No login has room.".into());
+        }
+        sentences.push(format!(
+            "Vapor will try again when space opens or in {}.",
+            wait_words(wait)
+        ));
+    }
+    if sentences.is_empty() {
         return String::new();
     }
-    if retry_start {
-        return "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned();
-    }
-    let asks = misses.iter().find_map(|(login, miss)| match miss {
-        SwitchMiss::Asks(question, _) => Some(format!("{} {}", label(login), question.words())),
-        _ => None,
-    });
-    format!(
-        "\r\n[vapor] {}. Vapor will try again when space opens or in {}.\r\n",
-        asks.as_deref().unwrap_or("No login has room"),
-        wait_words(wait)
-    )
+    format!("\r\n[vapor] {}\r\n", sentences.join(" "))
 }
 
 /// The command that opens a login by itself, for the questions that it asks at its start.
@@ -10306,9 +10378,7 @@ fn rotation_failed_headline(
     model: Option<&LimitedModel>,
     misses: &[(String, SwitchMiss)],
 ) -> String {
-    if let Some(reason) = codex_refusal(misses) {
-        return reason.to_owned();
-    }
+    let refusal = codex_refusal(misses);
     let mut text = match model {
         Some(LimitedModel::Named(name)) => format!("Claude {name} limit reached."),
         Some(LimitedModel::Unnamed) => "Claude model limit reached.".to_string(),
@@ -10342,12 +10412,12 @@ fn rotation_failed_headline(
             commands.push(format!("`{command}`"));
         }
     }
-    if outcomes.is_empty() {
-        text.push_str(" No login has room.");
-    } else {
+    if !outcomes.is_empty() {
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
+    } else if refusal.is_none() {
+        text.push_str(" No login has room.");
     }
     if !commands.is_empty() {
         let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
@@ -10355,6 +10425,10 @@ fn rotation_failed_headline(
             " To answer, run {} in this session's folder.",
             series(&commands)
         ));
+    }
+    if let Some(reason) = refusal {
+        text.push(' ');
+        text.push_str(reason);
     }
     if model.is_some() {
         text.push_str(" To keep working, press Esc and switch models with /model.");
@@ -10805,6 +10879,7 @@ mod tests {
     mod approval_input;
     mod continuity;
     mod inbox;
+    mod limit_record;
     mod reopen;
     mod replies;
     mod second_look;
@@ -15424,6 +15499,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::Limited(_)));
 
@@ -15435,6 +15511,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
     }
@@ -15466,6 +15543,7 @@ mod tests {
             Duration::from_secs(1),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         client.join().unwrap();
         assert!(matches!(result, AdmissionResult::Admitted));
@@ -15480,6 +15558,7 @@ mod tests {
             Duration::from_millis(200),
             &SessionApproval::new(true),
             FolderAnswerer::finished(Instant::now()),
+            || true,
         );
         assert!(matches!(result, AdmissionResult::TimedOut));
         assert_eq!(written.text(), "\x1b");
@@ -15572,6 +15651,7 @@ mod tests {
                     Duration::from_secs(1),
                     &SessionApproval::new(true),
                     FolderAnswerer::finished(Instant::now()),
+                    || true,
                 );
                 assert_eq!(
                     matches!(result, AdmissionResult::Admitted),
@@ -16428,6 +16508,33 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
         own.extend(vapor_providers::codex::NO_MODEL_NUDGE.map(String::from));
         own
+    }
+
+    #[test]
+    fn codex_option_checks_in_unit_tests_only_run_an_explicit_stand_in() {
+        crate::onboarding::stand_in::alone(|home| async move {
+            let program = home.0.join("bin/codex");
+            let calls = program.with_extension("calls");
+            vapor_test_support::write_executable(
+                &program,
+                "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n",
+                0o755,
+            );
+            let account = codex_account("codex:local", "Local", &home.0, false);
+            let config = RunnerConfig::new(ProviderKind::Codex, "/fixture/project");
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for initial in [true, false] {
+                runner.build_spawn_spec(&account, initial).unwrap();
+                assert!(!calls.exists(), "asked the Codex on PATH");
+            }
+
+            let runner = runner.with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.to_string_lossy().into_owned();
+                spec
+            });
+            runner.build_spawn_spec(&account, true).unwrap();
+            assert!(fs::read_to_string(calls).unwrap().contains("features list"));
+        });
     }
 
     #[test]
@@ -18727,6 +18834,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 Duration::from_secs(1),
                 &SessionApproval::new(true),
                 FolderAnswerer::finished(Instant::now()),
+                || true,
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);
@@ -19535,14 +19643,45 @@ esac
     }
 
     #[test]
-    fn a_refused_codex_setting_explains_why_the_login_switch_failed() {
+    fn a_refused_codex_setting_keeps_the_limit_and_the_way_to_continue() {
         let reason = "Vapor can't set `sandbox_mode` with Codex 0.181.0, so run `vapor update` or install an older Codex.";
-        let misses = [("work".into(), SwitchMiss::launch_failure(reason))];
+        let mut misses = vec![("work".into(), SwitchMiss::launch_failure(reason))];
+        let wait = Duration::from_secs(120);
         assert_eq!(
-            rotation_wait_notice(Duration::from_secs(120), &misses, false, true),
+            rotation_wait_notice(wait, &misses, false, false),
+            format!(
+                "\r\n[vapor] {reason} Vapor will try again when space opens or in 2 minutes.\r\n"
+            )
+        );
+        assert_eq!(
+            rotation_wait_notice(wait, &misses, true, false),
             format!("\r\n[vapor] {reason}\r\n")
         );
-        assert_eq!(rotation_failed_headline("Limit", None, &misses), reason);
+        let model = LimitedModel::Named("Fable".into());
+        let headline = |misses: &[_]| {
+            rotation_failed_headline("Claude usage limit reached", Some(&model), misses)
+        };
+        let hint = "To keep working, press Esc and switch models with /model.";
+        assert_eq!(
+            headline(&misses),
+            format!("Claude Fable limit reached. {reason} {hint}")
+        );
+        misses.push(("home".into(), SwitchMiss::Limited));
+        let mixed = headline(&misses);
+        for part in [
+            "Claude Fable limit reached.",
+            "home is at its limit too",
+            reason,
+            hint,
+        ] {
+            assert!(mixed.contains(part), "{mixed}");
+        }
+        misses.push(("other".into(), SwitchMiss::StartupFailed));
+        let retry = rotation_wait_notice(wait, &misses, false, true);
+        assert!(
+            retry.contains(reason) && retry.contains("check again in a few seconds"),
+            "{retry}"
+        );
         assert_eq!(
             SwitchMiss::launch_failure("unrelated failure"),
             SwitchMiss::StartupFailed

@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Exercise the CLI against a disposable host with no session data.
+//! Exercise the CLI against a disposable host with synthetic sessions.
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -12,6 +12,12 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
     let home = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let resumed = serde_json::json!({"task": {
+        "id": "closed", "prompt": "", "title": "Review", "provider": "codex",
+        "cwd": "/", "project": "test", "rex_session": "test", "state": "launching",
+        "headline": "", "created_at_secs": 2, "updated_at_secs": 3, "facets": {}
+    }})
+    .to_string();
     for (args, expected, status, detail) in [
         (
             &["lost"][..],
@@ -20,6 +26,13 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
             "This session has no saved conversation, so review its request in Closed on the Vapor screen.",
         ),
         (&[], "GET /v1/tasks", "200 OK", "[]"),
+        (&[], "GET /v1/tasks", "403 Forbidden", ""),
+        (
+            &["closed"],
+            "POST /v1/tasks/closed/resume",
+            "200 OK",
+            resumed.as_str(),
+        ),
         (&["--all"], "GET /v1/tasks", "200 OK", "[]"),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vapor"));
@@ -51,8 +64,20 @@ async fn local_resume_skips_discovery_only_for_explicit_ids() {
             );
             assert!(text.is_empty());
         } else if args.is_empty() {
-            assert!(text.contains("No lost Claude sessions"));
-            assert!(text.contains("codex resume <conversation-id>"));
+            let hint = if output.status.success() {
+                assert!(text.contains("No lost Claude sessions"));
+                &text
+            } else {
+                &error
+            };
+            assert!(
+                hint.contains("vapor sessions resume <session-id>"),
+                "{hint}"
+            );
+            assert!(hint.contains("any client"), "{hint}");
+            assert!(!hint.contains("codex resume"), "{hint}");
+        } else if args == ["closed"] {
+            assert!(text.contains("Resumed `closed`"), "{text}");
         }
     }
 }

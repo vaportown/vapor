@@ -11,6 +11,7 @@
 //! without colors. A lower tile first loses what the session did, then what it said, and then
 //! its summary.
 
+use crate::doing;
 use crate::fit::Token;
 use crate::picker::short;
 use crate::view::{CellWidth, Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
@@ -50,22 +51,29 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
         _ => Tone::Title,
     };
     let room = height.saturating_sub(1).min(2);
-    let mut name = session.title.clone();
-    let mut about = subtitle(session, home, cx, room, Tone::Dim);
-    if room > 0
-        && let Some(words) = launch_line(session, home)
-    {
-        let at = about.len().min(room - 1);
-        about.truncate(at);
-        about.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
+    let launch = launch_line(session, home).filter(|_| room > 0);
+    let now = match room > usize::from(launch.is_some()) {
+        true => doing::above(session, home, cx.width.saturating_sub(2)),
+        false => None,
+    };
+    let room = room - usize::from(now.is_some());
+    let mut below = subtitle(session, home, cx, room, Tone::Dim);
+    if let Some(words) = launch {
+        below.truncate(room - 1);
+        below.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
     }
     // A new session has no summary yet, so a long title can go on there.
-    if about.is_empty() && room > 0 {
+    let mut name = session.title.clone();
+    let mut more = Vec::new();
+    if below.is_empty() && room > 0 {
         let width = under(cx).saturating_sub(AGE);
         let mut rows = start(&name, width, room + 1).into_iter();
         name = rows.next().unwrap_or_default();
-        about = rows.map(|row| vec![Piece::new(tone, row)]).collect();
+        more.extend(rows.map(|row| vec![Piece::new(tone, row)]));
     }
+    let now = now.map(|line| Line { indent: 2, ..line });
+    let about = more.into_iter().map(row).chain(now);
+    let about = about.chain(below.into_iter().map(row)).collect();
     let name = vec![Piece::new(tone, name)];
     if height < LOWEST {
         return low(session, name, about, home, cx);
@@ -76,15 +84,9 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     whole(session, rows, height)
 }
 
-fn head(
-    session: &Session,
-    name: Vec<Piece>,
-    about: Vec<Vec<Piece>>,
-    home: &Home,
-    cx: &Cx,
-) -> Vec<Line> {
+fn head(session: &Session, name: Vec<Piece>, about: Vec<Line>, home: &Home, cx: &Cx) -> Vec<Line> {
     let mut rows = vec![title(session, name, home, cx)];
-    rows.extend(about.into_iter().map(row));
+    rows.extend(about);
     rows
 }
 
@@ -92,7 +94,7 @@ fn head(
 pub(crate) fn low(
     session: &Session,
     name: Vec<Piece>,
-    about: Vec<Vec<Piece>>,
+    about: Vec<Line>,
     home: &Home,
     cx: &Cx,
 ) -> Vec<Line> {
@@ -345,7 +347,7 @@ fn under(cx: &Cx) -> usize {
 }
 
 /// A row under the title. It starts where the title does.
-fn row(pieces: Vec<Piece>) -> Line {
+pub(crate) fn row(pieces: Vec<Piece>) -> Line {
     Line {
         indent: 2,
         ..Line::new("", pieces)

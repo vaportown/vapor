@@ -7,10 +7,11 @@ import importlib, pkgutil
 JOURNEYS = {}
 
 
-def journey(*says, limit=60):
-    """`says` names the sentences of SPEC.md that the journey shows. After `limit` seconds it counts as stuck."""
+def journey(*says, limit=60, new=False):
+    """`says` names the sentences of SPEC.md that the journey shows. After `limit` seconds it counts as stuck.
+    A `new` one hasn't passed three times in a row on every machine yet. When it fails, that is told and doesn't count."""
     def add(walk):
-        walk.says, walk.limit = says, limit
+        walk.says, walk.limit, walk.new = says, limit, new
         JOURNEYS[f"{walk.__module__.split('.')[-1]}.{walk.__name__}".replace("_", "-")] = walk
         return walk
     return add

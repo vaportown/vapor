@@ -368,7 +368,7 @@ fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
             &bin,
             r#"#!/bin/sh
 [ "$*" = "auth status --json" ] || exit 19
-[ "$CLAUDE_CODE_OAUTH_TOKEN" = "fixture-only" ] || exit 20
+[ -z "${CLAUDE_CODE_OAUTH_TOKEN+set}" ] || exit 20
 mode=
 IFS= read -r mode < "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/mode" || :
 case "$mode" in

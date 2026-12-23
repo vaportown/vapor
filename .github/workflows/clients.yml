@@ -15,64 +15,6 @@ concurrency:
   group: clients-${{ github.ref }}
 
 jobs:
-  slow:
-    if: contains(github.event.head_commit.message, '[measure]')
-    strategy:
-      fail-fast: false
-      matrix:
-        change: [none, lock]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      CARGO_TERM_COLOR: never
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: env RUSTC_BOOTSTRAP=1
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: dpkg -s libsqlite3-dev >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev; }
-      - if: matrix.change == 'lock'
-        run: |
-          sed -i 's/std::thread::sleep(Duration::from_millis(10))/std::thread::sleep(Duration::from_millis(1))/' crates/vapor-providers/src/sharing.rs
-          git diff --stat --exit-code && exit 1 || true
-      - run: cargo test --locked --workspace --all-targets --no-run
-      - run: |
-          for round in 1 2 3; do
-            cargo test --locked --workspace --lib --bins --tests --no-fail-fast -- -Z unstable-options --report-time > "round$round.log" 2>&1 || true
-          done
-          python3 -I - <<'PY'
-          import collections, re
-          times, whole = collections.defaultdict(list), collections.defaultdict(list)
-          for turn in (1, 2, 3):
-              binary = "?"
-              for row in open(f"round{turn}.log", errors="replace"):
-                  if found := re.search(r"Running .*?([\w-]+)-[0-9a-f]+\)", row):
-                      binary = found[1]
-                  elif found := re.match(r"test (\S+).* \.\.\. ok <([0-9.]+)s>", row):
-                      times[binary, found[1]].append(float(found[2]))
-                  elif found := re.search(r"test result: (\w+)\. (\d+) passed.*finished in ([0-9.]+)s", row):
-                      whole[binary].append(float(found[3]))
-                      if found[1] != "ok":
-                          print("NOT OK", turn, binary, row.strip())
-          def middle(all):
-              return sorted(all)[len(all) // 2]
-          print("whole", round(sum(middle(all) for all in whole.values()), 1), "s in", len(whole), "programs")
-          for binary, all in sorted(whole.items(), key=lambda one: -middle(one[1]))[:14]:
-              print(f"program {middle(all):7.2f}  {binary}")
-          tests = {one: middle(all) for one, all in times.items()}
-          print("tests with a time:", len(tests), "sum:", round(sum(tests.values()), 1))
-          for (binary, name), took in sorted(tests.items(), key=lambda one: -one[1])[:130]:
-              print(f"{took:7.3f}  {binary}  {name}")
-          modules = collections.Counter()
-          for (binary, name), took in tests.items():
-              modules[binary, "::".join(name.split("::")[:2])] += took
-          for (binary, module), took in modules.most_common(40):
-              print(f"module {took:7.3f}  {binary}  {module}")
-          PY
-
   look:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[clients]')
     strategy:

@@ -1,0 +1,39 @@
+# Changelog
+
+The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
+
+## 0.8.0 (prerelease)
+
+23 December 2026. Vapor 0.7.85 stays the latest release. A copy that follows the stable channel moves to 0.8.0 only when you ask for this version.
+
+Vapor is now one screen in [Rex](https://www.superlogical.com/rex). Start coding agents there, answer them, find them again, and see when your usage runs out.
+
+### What you can do
+
+- **Start sessions from one prompt.** Type what you want and press Enter. The session runs in the background in its own Rex tab. Tab opens the list of models, Shift+Tab raises the effort, and Up brings back earlier prompts. Vapor no longer picks a model from the words you type.
+- **Answer every session in one place.** Permission requests and questions wait under **Needs you**. Vapor checks that the pane still shows the same request before it sends your answer.
+- **Keep going at a usage limit.** Vapor can claim a free reset or move the session to another login in the same pane. When no login has room, the session waits and goes on after the reset.
+- **Find a session again.** Ctrl+F searches titles and chapter summaries, including those of closed sessions. Enter reopens a closed session with its conversation.
+- **Hand longer work to a mission.** Its manager starts sessions, checks their work, and tries another way when one fails.
+- **See how long your usage lasts.** One line says when you run out, or how much of the week expires unused.
+- **Decide what Vapor does by itself.** The first start lists model quality, claims, approvals, retries, switches, and summaries. Change them later with `vapor settings`.
+
+`vapor claude`, `vapor codex`, and `vapor agy` run in the Rex pane where you type them. From another terminal, they open a tab in Rex. Add `--here` to stay in that terminal.
+
+### What is gone
+
+- Forum, Field, Files, Links, notes, plugins, triggers, workflows, backups, and mission fuel budgets have left Vapor, with their commands. So have Cloud Relay, sync between machines, and the search in old prompts and pictures.
+- Agents give their results in the last message, because the `report` command is gone. `vapor ask` puts a decision to you.
+- The Mac app lists sessions and logins from 0.8.0, but most of its buttons fail. The iPhone app needs Cloud Relay. Keep 0.7.85 if you depend on either.
+- `vapor land` watches pull requests on GitHub and GitHub Enterprise only.
+- Voice input isn't part of this prerelease.
+
+### In scripts
+
+- Use `vapor ask --no-wait` where you had `--forum`, and `vapor mission archive` where you had `end`.
+- Start OpenCode with `--model <id>` or `--local`. The `--auto` and `--choice` flags are gone.
+- `vapor --help` lists what remains. An old command says what to use instead, or that it left.
+
+### Go back
+
+`vapor update --rollback` returns to the release you had, and `vapor daemon restart --force` starts the service with it. Sessions keep running, and 0.7.85 reads its data as before. Missions that 0.8.0 took over are paused there.

@@ -342,6 +342,10 @@ pub struct LimitProgress {
     /// The login that hit this limit, even after a move to another login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_account: Option<AccountId>,
+    /// That login's client, from the report of the limit on. The daemon can miss that report,
+    /// and then takes the limit from a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
     pub kind: Option<LimitKind>,
     pub model: Option<String>,
     pub effort: Option<home::Effort>,
@@ -691,6 +695,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    Compacting,
 }
 
 impl LiveActivity {
@@ -703,6 +708,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::Compacting => "Compacting the conversation",
         }
     }
 }

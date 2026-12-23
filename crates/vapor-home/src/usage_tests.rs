@@ -719,37 +719,57 @@ fn set(setting: Setting, on: bool) -> HomeRequest {
 // [settings.now]
 #[test]
 fn the_settings_take_the_place_of_the_logins() {
-    let (home, pane) = (busy(), cx(48));
+    let (home, pane) = (busy(), cx(50));
     let mut part = settings(&home, &pane);
+    // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
     assert_eq!(
         text(&part.lines(&home, &pane)),
-        " Settings   Close
+        " Model quality for new sessions
+>(•) Best      Opus and Astra max, Neon xhigh.
+ ( ) Balanced  Opus, Astra, and Neon at medium.
 
->Model quality  Best  Balanced
- New sessions start with Opus and Astra max,
- Neon xhigh. They use up your limits sooner.
-
+ Vapor does these without asking.
  [✓] Claim usage resets
-     Free ones only, never paid ones.
  [✓] Approve routine permissions
-     Including pushes and deploys. Money,
-     secrets, and large deletions need you.
+     Pushes and deploys go through. Money,
+     secrets, and big deletions need you.
  [✓] Continue incomplete turns
-     After an error, a limit, or an answer that
-     leaves requested work undone.
  [✓] Switch logins at usage limits
-     The conversation goes along, also to
-     another client.
    [✓] Also switch to another client
-       When no login of the session's own client
-       has room.
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
- [✓] Renew sign-ins
-     For Claude in Vapor Browser, at least a week
-     before the latest end date."
+ [✓] Renew sign-ins"
     );
+    // The heading says how they work, and the last row what the highlighted one does.
+    let heading = |width: u16| {
+        let head = part.head(&home, &cx(width)).unwrap();
+        let name = Token::new(Tone::Name, head.name);
+        let words = Foot {
+            left: [name].into_iter().chain(head.left).collect(),
+            right: head.right,
+        };
+        crate::settings::tests::foot(words, Head::room(width) - 2)
+    };
+    let words = "Settings · Changes apply at once  Esc close";
+    assert_eq!(heading(50), words);
+    assert_eq!(heading(37), "Settings  Esc close");
+    let foot = |part: &Usage, cx: &Cx| crate::settings::tests::foot(part.foot(&home, cx), cx.width);
+    assert_eq!(foot(&part, &pane), "The models think as long as they can.");
+    press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
+    assert_eq!(
+        foot(&part, &pane),
+        "Free ones only, never paid ones.  ↵ off"
+    );
+    // With more rows, the list has that sentence itself, and the last row goes on from there.
+    let more = Cx { rows: 22, ..pane };
+    assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
+    let then = "Claimed at a limit, or before they expire.  ↵ off";
+    assert_eq!(foot(&part, &more), then);
+    // The logins have neither.
+    let logins = Usage::default();
+    assert_eq!(logins.head(&home, &pane), None);
+    assert_eq!(logins.foot(&home, &pane), Foot::default());
     // Esc and the heading go back to the pill that opened them.
     let back = |part: &Usage| {
         let lines = part.lines(&home, &pane);
@@ -764,8 +784,8 @@ fn the_settings_take_the_place_of_the_logins() {
     assert_eq!(press(&mut part, &home, &pane, &[Code::Esc]), Did::Done);
     back(&part);
     let mut part = settings(&home, &pane);
-    let top = part.lines(&home, &pane).swap_remove(0);
-    part.tap(&top.tap.unwrap(), &home, &pane);
+    let tap = part.head(&home, &pane).unwrap().tap.unwrap();
+    part.tap(&tap, &home, &pane);
     back(&part);
     // Esc closes one thing after the other.
     let mut part = Usage {
@@ -796,7 +816,7 @@ fn turning_summaries_back_on_names_every_reader_even_before_the_feed_catches_up(
     assert_eq!(off, set(switch, false));
     part.reply_to(&off, HomeReply::Done, &home, &pane);
     let lines = part.lines(&home, &pane);
-    assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
+    assert_eq!(listed(&part, &home)[7], "> [ ] Summarize sessions");
     let notice = lines
         .iter()
         .filter(|line| line.asks)
@@ -810,7 +830,7 @@ fn turning_summaries_back_on_names_every_reader_even_before_the_feed_catches_up(
     let on = asks(press(&mut part, &home, &pane, &[Code::Enter]));
     assert_eq!(on, set(Setting::SummarizeWithClaudeCodexAntigravity, true));
     part.reply_to(&on, HomeReply::Done, &home, &pane);
-    assert_eq!(listed(&part, &home)[6], "> [✓] Summarize sessions");
+    assert_eq!(listed(&part, &home)[7], "> [✓] Summarize sessions");
     assert!(text(&part.lines(&home, &pane)).contains("Antigravity"));
     assert_eq!(asks(part.tap(&tap, &home, &pane)), off);
 }
@@ -822,9 +842,9 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     let row = |part: &Usage, home: &Home, at: usize| listed(part, home).swap_remove(at);
     // Enter, Space, and a tap do the same.
     let off = set(Setting::ClaimResets, false);
-    let did = press(&mut part, &home, &pane, &[Code::Down, Code::Enter]);
-    assert_eq!(asks(did), off);
-    assert_eq!(row(&part, &home, 1), "> [✓] Claim usage resets");
+    let claim = [Code::Down, Code::Down, Code::Enter];
+    assert_eq!(asks(press(&mut part, &home, &pane, &claim)), off);
+    assert_eq!(row(&part, &home, 2), "> [✓] Claim usage resets");
     // The same again has nothing to add while the daemon works.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
     assert_eq!(
@@ -832,54 +852,44 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
         Did::Done
     );
     // Its next state comes a moment later. The row doesn't jump back until then.
-    assert_eq!(row(&part, &home, 1), "> [ ] Claim usage resets");
+    assert_eq!(row(&part, &home, 2), "> [ ] Claim usage resets");
     let on = set(Setting::ClaimResets, true);
     assert_eq!(asks(press(&mut part, &home, &pane, &[Code::Char(' ')])), on);
     part.reply_to(&on, HomeReply::Done, &home, &pane);
-    assert_eq!(row(&part, &home, 1), "> [✓] Claim usage resets");
+    assert_eq!(row(&part, &home, 2), "> [✓] Claim usage resets");
     let tap = Tap(Setting::RenewSignIns.name().into());
     let did = part.tap(&tap, &home, &pane);
     assert_eq!(asks(did), set(Setting::RenewSignIns, false));
-    assert_eq!(row(&part, &home, 7), "> [✓] Renew sign-ins");
+    assert_eq!(row(&part, &home, 8), "> [✓] Renew sign-ins");
 
     // What the daemon says goes before what it said earlier.
     home.settings.rows[0].on = false;
     part.changed(&home, &pane);
-    assert_eq!(row(&part, &home, 1), "[ ] Claim usage resets");
+    assert_eq!(row(&part, &home, 2), "[ ] Claim usage resets");
 
-    // The quality has two values, and an arrow is for the word on its side.
+    // One of the qualities is always chosen, and only the other one has something to send.
     let quality = |quality| HomeRequest::Set {
         to: Default::default(),
         quality: Some(quality),
         confirm: false,
     };
-    for (there, back) in [
-        (Code::Right, Code::Left),
-        (Code::Char(' '), Code::Char(' ')),
-        (Code::Enter, Code::Enter),
-    ] {
+    for code in [Code::Enter, Code::Char(' ')] {
         let mut part = settings(&home, &pane);
-        let balanced = asks(press(&mut part, &home, &pane, &[there]));
-        assert_eq!(balanced, quality(Quality::Balanced), "{there:?}");
+        assert_eq!(press(&mut part, &home, &pane, &[code]), Did::Done);
+        let balanced = asks(press(&mut part, &home, &pane, &[Code::Down, code]));
+        assert_eq!(balanced, quality(Quality::Balanced));
         part.reply_to(&balanced, HomeReply::Done, &home, &pane);
-        assert_eq!(row(&part, &home, 0), "> Model quality: Balanced");
-        let best = asks(press(&mut part, &home, &pane, &[back]));
-        assert_eq!(best, quality(Quality::Best), "{back:?}");
+        assert_eq!(listed(&part, &home)[..2], ["( ) Best", "> (•) Balanced"]);
+        let best = asks(press(&mut part, &home, &pane, &[Code::Up, code]));
+        assert_eq!(best, quality(Quality::Best));
     }
-    // So is a tap on the word, and one beside it is for the other.
     let tap = |tap: &str| settings(&home, &pane).tap(&Tap(tap.into()), &home, &pane);
-    for name in ["balanced", Quality::NAME] {
-        assert_eq!(asks(tap(name)), quality(Quality::Balanced));
-    }
-    // The word that it has already changes nothing, and neither does an arrow at a switch.
+    assert_eq!(asks(tap("balanced")), quality(Quality::Balanced));
     assert_eq!(tap("best"), Did::Done);
-    for codes in [
-        &[Code::Left][..],
-        &[Code::Down, Code::Left],
-        &[Code::Down, Code::Right],
-    ] {
-        let did = press(&mut settings(&home, &pane), &home, &pane, codes);
-        assert_eq!(did, Did::Done, "{codes:?}");
+    // There is nothing to the sides of a row.
+    for code in [Code::Left, Code::Right] {
+        let did = press(&mut settings(&home, &pane), &home, &pane, &[code]);
+        assert_eq!(did, Did::Done, "{code:?}");
     }
 }
 
@@ -888,7 +898,8 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
 fn a_refused_change_says_why_and_the_row_stays_as_it_is() {
     let (mut home, pane) = (busy(), cx(48));
     let mut part = settings(&home, &pane);
-    let off = asks(press(&mut part, &home, &pane, &[Code::Down, Code::Enter]));
+    let claim = [Code::Down, Code::Down, Code::Enter];
+    let off = asks(press(&mut part, &home, &pane, &claim));
     let say = "The daemon isn't running.".to_owned();
     let refused = HomeReply::Refused {
         why: Refusal::Failed,
@@ -896,14 +907,14 @@ fn a_refused_change_says_why_and_the_row_stays_as_it_is() {
     };
     let did = part.reply_to(&off, refused, &home, &pane);
     assert_eq!(did, Did::And(Then::Say(say)));
-    assert_eq!(listed(&part, &home)[1], "> [✓] Claim usage resets");
+    assert_eq!(listed(&part, &home)[2], "> [✓] Claim usage resets");
     assert_eq!(asks(press(&mut part, &home, &pane, &[Code::Enter])), off);
 
     // The daemon would refuse this one, and its row says why.
     let row = &mut home.settings.rows[0];
     (row.on, row.fixed) = (false, Some("The service turns this off.".into()));
     let mut part = settings(&home, &pane);
-    for code in [Code::Down, Code::Enter, Code::Char(' ')] {
+    for code in [Code::Down, Code::Down, Code::Enter, Code::Char(' ')] {
         assert_eq!(press(&mut part, &home, &pane, &[code]), Did::Done);
     }
     let tap = Tap(Setting::ClaimResets.name().into());
@@ -923,11 +934,11 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
         assert_eq!(marked.len(), 1);
         marked.concat()
     };
-    let (first, last) = ("> Model quality: Best", "> [✓] Renew sign-ins");
+    let (first, last) = ("> (•) Best", "> [✓] Renew sign-ins");
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 9]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 10]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
@@ -966,7 +977,7 @@ fn the_settings_close_only_when_there_is_nothing_to_set() {
         &[Code::Left, Code::Right, Code::Enter],
     );
     let shown = listed(&part, &home);
-    assert_eq!(shown.len(), 8);
+    assert_eq!(shown.len(), 9);
     part.reply_to(&add, HomeReply::Done, &home, &pane);
     assert_eq!(listed(&part, &home), shown);
 
@@ -995,20 +1006,24 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         let blank = lines.iter().filter(|line| is_blank(line)).count();
         (lines.len(), blank)
     };
-    // One after the heading, and one after the quality.
-    let (all, blank) = rows(&cx(48));
-    assert_eq!(blank, 2);
-    assert_eq!(rows(&cx(37)).1, 8);
-    let whole = u16::try_from(all + 6).unwrap();
-    let small = |rows: u16| Cx { rows, ..cx(48) };
-    let large = |room| tall(48, room);
-    for (enough, fewer) in [
-        (small(whole), small(whole - 1)),
-        (large(whole), large(whole - 1)),
+    // One after the quality, one under the words above the switches, and one between them.
+    let (all, close, short) = ((29, 8), (22, 1), (16, 1));
+    let low = |rows: u16| Cx { rows, ..cx(48) };
+    for (pane, shown) in [
+        (low(60), all),
+        (low(29), all),
+        (low(28), close),
+        (low(22), close),
+        (low(21), short),
+        // Beside other parts, all of the sentences show. The others give way first.
+        (tall(48, 29), all),
+        (tall(48, 28), close),
+        (tall(48, 5), close),
     ] {
-        assert_eq!(rows(&enough), (all + 6, 8));
-        assert_eq!(rows(&fewer), (all, 2));
+        assert_eq!(rows(&pane), shown, "{pane:?}");
     }
+    // On a phone, each quality has space above it, too.
+    assert_eq!(rows(&cx(37)).1, 10);
 }
 
 #[test]
