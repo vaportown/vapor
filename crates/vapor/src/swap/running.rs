@@ -365,8 +365,9 @@ impl Kept {
                 model: Some(first.filter(|_| known)?.name().to_owned()),
                 ..self.clone()
             };
+            let own = self.model.as_deref();
             Some(Started {
-                release: self.model.clone(),
+                release: own.map(|own| without_level(kind, own).0.to_owned()),
                 ..first.started(kind)?
             })
         })
