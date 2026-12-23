@@ -6,6 +6,10 @@
 mod command;
 pub use command::run_from_env;
 
+// A test never asks the person's password store or browser. See the dev-dependencies.
+#[cfg(test)]
+const _: () = assert!(vapor_os::secrets::TEST_BUILD);
+
 mod agy_login;
 mod approvals;
 mod attention;

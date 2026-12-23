@@ -17,8 +17,8 @@
 //!   on a child's output, and the watchdog that ends a helper past its limits.
 //! - `pty_handover` (feature `pty-handover`): handing a wrapped client's terminal to a
 //!   newer copy of this program across `exec`.
-//! - `secrets` (feature `secrets`): the connection store and the type that holds a
-//!   secret in memory.
+//! - `secrets` (feature `secrets`): secrets in memory, random bytes, and the login that
+//!   Vapor keeps in the system's password store.
 //! - [`update`]: the release target of this build, links swapped in one step, and
 //!   replacing this process with a new program.
 //!
@@ -58,8 +58,6 @@ pub mod command_output;
 pub mod console;
 pub mod embedding_power;
 pub mod host;
-#[cfg(feature = "host-health")]
-pub mod host_health;
 pub mod import_file;
 pub mod keep_awake;
 #[cfg(feature = "local-reply")]

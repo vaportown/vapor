@@ -2243,14 +2243,12 @@ name = "vapor-os"
 version = "0.7.84"
 dependencies = [
  "anyhow",
- "base64",
  "cc",
  "libc",
  "portable-pty",
  "rand 0.9.5",
  "rusqlite",
  "rustix 1.1.6",
- "serde",
  "sha2",
  "signal-hook",
  "socket2",
@@ -2289,7 +2287,6 @@ name = "vapor-runtime"
 version = "0.7.84"
 dependencies = [
  "vapor",
- "vapor-os",
  "vapord",
 ]
 
