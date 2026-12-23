@@ -632,6 +632,7 @@ impl DaemonState {
     async fn claim(&self, row: &AccountRecord, by: ClaimRequester, bin: &str) -> Result<(), Stop> {
         self.reset_browser().ok_or(Stop::Page(Problem::NoBrowser))?;
         let (id, now) = (&row.id, Self::now_secs());
+        let claiming = self.claiming(id);
         let (revision, enrolled) = {
             let ledger = self.ledger().read().await;
             let current = ledger.get_account(id).ok_or(Stop::NoAnswer)?;
@@ -738,7 +739,11 @@ impl DaemonState {
             pressed_at,
             confirmed_at,
         };
-        crate::spawn_background(async move { state.confirm(&enrolled, &attempt, &bin).await });
+        crate::spawn_background(async move {
+            // Sessions wait for the new numbers, which come some time after the press.
+            let _claiming = claiming;
+            state.confirm(&enrolled, &attempt, &bin).await;
+        });
         Ok(())
     }
 
@@ -899,6 +904,12 @@ impl DaemonState {
         let read = crate::probe::probe_claude_usage_native(bin, folder, Self::now_secs());
         let report = read.await.ok()?;
         (self.signed_in(row, bin).await? == login).then_some((login, report))
+    }
+
+    /// Whether the last look and the last claim left the way free for the next press.
+    pub(crate) fn may_press(&self, id: &AccountId, now: u64) -> bool {
+        let seen = self.resets().seen(id);
+        seen.claim <= now && seen.unread.is_none()
     }
 
     fn has_tried(&self, id: &AccountId, ends: Option<u64>, now: u64) -> bool {

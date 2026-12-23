@@ -46,6 +46,8 @@ pub(crate) struct Notes {
     /// One look at the logins' files at a time, and none between an answer and its record.
     files: tokio::sync::Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
+    /// Since when each claim that is under way runs.
+    claims: Mutex<BTreeMap<AccountId, Secs>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
@@ -83,6 +85,10 @@ impl Notes {
     /// Returns what it was before.
     pub(crate) fn keep_same_client(&self, on: bool) -> bool {
         self.same_client.swap(on, Ordering::Relaxed)
+    }
+
+    pub(crate) fn claims(&self) -> MutexGuard<'_, BTreeMap<AccountId, Secs>> {
+        lock(&self.claims)
     }
 
     /// Codex names them with each reading. Claude's come from claude.ai.
