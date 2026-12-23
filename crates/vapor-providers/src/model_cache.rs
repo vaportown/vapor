@@ -93,16 +93,22 @@ pub fn offer(home: &Path, login: &AccountId, family: Family) -> Option<Offer> {
 
 /// OpenCode's models, once the person has set it up.
 pub fn opencode(home: &Path) -> Vec<Family> {
+    #[derive(Deserialize)]
+    struct Setup {
+        connection: Option<serde::de::IgnoredAny>,
+    }
     let own = home.join(".local/share/vapor-opencode");
-    let ledger = std::fs::read(own.join("allowance.json")).unwrap_or_default();
-    let ledger: Value = serde_json::from_slice(&ledger).unwrap_or_default();
+    // Use the wrapper's 8 KiB limit. Only the presence of a connection matters.
+    let setup = read_opencode::<Setup>(home, ".local/share/vapor-opencode/allowance.json", 8192);
     let mut families = Vec::new();
-    if !ledger["connection"].is_null() {
+    if setup.and_then(|s| s.connection).is_some() {
         families.extend([Family::Kimi, Family::DeepSeek, Family::Mistral]);
     }
     let set_up = !families.is_empty() || own.join("managed/ollama").is_dir();
-    let installed = std::fs::read_dir(home.join(".ollama/models/manifests"));
-    if set_up && installed.is_ok_and(|mut models| models.next().is_some()) {
+    if set_up
+        && std::fs::read_dir(home.join(".ollama/models/manifests"))
+            .is_ok_and(|mut models| models.next().is_some())
+    {
         families.push(Family::Local);
     }
     families
@@ -118,11 +124,14 @@ struct Preferences {
 }
 
 fn preferences(home: &Path, path: &str) -> Option<Preferences> {
-    const MAX: u64 = 256 * 1024;
+    read_opencode(home, path, 256 * 1024)
+}
+
+fn read_opencode<T: serde::de::DeserializeOwned>(home: &Path, path: &str, max: u64) -> Option<T> {
     let file = private_file::open_regular_below(home, Path::new(path)).ok()?;
     let mut bytes = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX {
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max {
         return None;
     }
     if path.ends_with(".jsonc") {
@@ -1132,6 +1141,9 @@ mod tests {
         fs::create_dir_all(own.join("managed/ollama")).unwrap();
         assert_eq!(opencode(&place.0), [Family::Local]);
         fs::write(own.join("allowance.json"), r#"{"connection": null}"#).unwrap();
+        assert_eq!(opencode(&place.0), [Family::Local]);
+        let oversized = format!(r#"{{"connection":"{}"}}"#, "x".repeat(8192));
+        fs::write(own.join("allowance.json"), oversized).unwrap();
         assert_eq!(opencode(&place.0), [Family::Local]);
         fs::write(own.join("allowance.json"), r#"{"connection": "x"}"#).unwrap();
         assert_eq!(

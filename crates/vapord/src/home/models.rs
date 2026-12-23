@@ -10,10 +10,10 @@ use super::{No, Reply, usage};
 use crate::state::{DaemonState, local_hostname};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::ranking::{
@@ -89,8 +89,18 @@ pub(super) fn resets(state: &DaemonState) -> Vec<Reset> {
 /// nothing else starts in its place.
 pub(crate) fn launch(state: &DaemonState, family: Family) -> Result<(), No> {
     let name = family.name();
-    let model = Shelf::read(state).model(family);
-    let (why, say) = match model.map_or(Room::NoLogin, |model| model.room) {
+    // Setup can change between two background reads. Check it again on an explicit start.
+    let room = if family.client() == Client::OpenCode {
+        if model_cache::opencode(&state.effective_home_dir()).contains(&family) {
+            return Ok(());
+        }
+        Room::NoLogin
+    } else {
+        Shelf::read(state)
+            .model(family)
+            .map_or(Room::NoLogin, |model| model.room)
+    };
+    let (why, say) = match room {
         Room::Ready => return Ok(()),
         Room::UsedUp { .. } => (Refusal::UsedUp, format!("No login has room for {name}.")),
         Room::NoLogin => (
@@ -120,7 +130,7 @@ impl Shelf {
         logins.sort_by_cached_key(|login| rank_key(login, now));
         let lists = Lists::read(&home);
         Self {
-            opencode: lists.opencode_offers(&home, &AccountId(OPENCODE.into())),
+            opencode: OpenCodeWatch::offers(&home),
             lists,
             choices: current(state).choices,
             reserve: usage::reserve(state, logins.iter(), now),
@@ -325,7 +335,15 @@ pub(crate) fn logins(state: &DaemonState, now: Secs) -> Vec<AccountRecord> {
 
 /// Asks the logins for their models whenever a list is old, so that the picker never waits.
 /// It starts their clients, so a daemon that doesn't read usage must not run it.
-pub(crate) async fn keep_fresh(state: DaemonState) {
+pub(crate) fn keep_fresh(state: DaemonState) -> impl Future<Output = ()> {
+    // Register before spawning so even the first screen reads the snapshot.
+    let watch = OpenCodeWatch::start(state.effective_home_dir());
+    async move {
+        tokio::join!(keep_logins(&state), watch.keep_fresh(&state));
+    }
+}
+
+async fn keep_logins(state: &DaemonState) {
     loop {
         let reader = state.clone();
         let changed = crate::blocking::run(move || {
@@ -334,10 +352,67 @@ pub(crate) async fn keep_fresh(state: DaemonState) {
             model_cache::due(&home, &logins, now) && model_cache::refresh(&home, &logins, now)
         });
         if changed.await.unwrap_or(false) {
-            super::touch(&state);
+            super::touch(state);
         }
         tokio::time::sleep(LOOK).await;
     }
+}
+
+/// One snapshot per watched home. Never hold the lock while reading a file.
+struct OpenCodeWatch(PathBuf);
+
+impl OpenCodeWatch {
+    fn snapshots() -> MutexGuard<'static, BTreeMap<PathBuf, Vec<Offer>>> {
+        static ROWS: Mutex<BTreeMap<PathBuf, Vec<Offer>>> = Mutex::new(BTreeMap::new());
+        ROWS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start(home: PathBuf) -> Self {
+        Self::snapshots().insert(home.clone(), Vec::new());
+        Self(home)
+    }
+
+    fn offers(home: &Path) -> Vec<Offer> {
+        let saved = Self::snapshots().get(home).cloned();
+        // Daemons with background probes disabled still see the local setup.
+        saved.unwrap_or_else(|| opencode_offers(home))
+    }
+
+    async fn keep_fresh(&self, state: &DaemonState) {
+        loop {
+            self.refresh(state, opencode_offers).await;
+            tokio::time::sleep(LOOK).await;
+        }
+    }
+
+    async fn refresh(
+        &self,
+        state: &DaemonState,
+        read: impl FnOnce(&Path) -> Vec<Offer> + Send + 'static,
+    ) {
+        let home = self.0.clone();
+        let Ok(offers) = crate::blocking::run(move || read(&home)).await else {
+            return;
+        };
+        let mut rows = Self::snapshots();
+        if rows.get(&self.0) != Some(&offers) {
+            rows.insert(self.0.clone(), offers);
+            drop(rows);
+            super::touch(state);
+        }
+    }
+}
+
+impl Drop for OpenCodeWatch {
+    fn drop(&mut self) {
+        Self::snapshots().remove(&self.0);
+    }
+}
+
+fn opencode_offers(home: &Path) -> Vec<Offer> {
+    // Vapor starts OpenCode with its own provider profile. The standalone CLI lists
+    // a different catalog, so use the wrapper's releases and the person's preferences.
+    Lists::default().opencode_offers(home, &AccountId(OPENCODE.into()))
 }
 
 // ---- The choices ----
@@ -598,6 +673,82 @@ pub(crate) fn typed_in(state: &DaemonState, folder: String) {
     if change(state, |saved| saved.choices.typed = typed).is_ok() {
         super::touch(state);
     }
+}
+
+#[tokio::test]
+async fn a_slow_opencode_refresh_leaves_claude_and_the_last_row_available() {
+    use tokio::sync::oneshot;
+    use vapor_proto::{AccountReadiness, ProviderKind};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = DaemonState::new(
+        Default::default(),
+        Some(home.path().join("pool.json")),
+        None,
+    )
+    .with_home_dir(home.path().to_owned());
+    state
+        .upsert_account(AccountRecord {
+            facets: Default::default(),
+            id: AccountId("claude:a".into()),
+            label: "a".into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some("/logins/a".into()),
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        })
+        .await
+        .unwrap();
+    let watch = OpenCodeWatch::start(state.effective_home_dir());
+    let mut wake = state.home_signal().subscribe();
+    watch.refresh(&state, opencode_offers).await;
+    let claude = read(&state);
+    assert_eq!(claude.len(), 1);
+    assert_eq!(claude[0].client, Client::Claude);
+    assert!(!wake.has_changed().unwrap());
+
+    let own = home.path().join(".local/share/vapor-opencode");
+    std::fs::create_dir_all(&own).unwrap();
+    let setup = own.join("allowance.json");
+    std::fs::write(&setup, r#"{"connection":{}}"#).unwrap();
+    watch.refresh(&state, opencode_offers).await;
+    let both = read(&state);
+    assert_eq!(both[1].client, Client::OpenCode);
+    assert!(wake.has_changed().unwrap());
+    wake.borrow_and_update();
+    watch.refresh(&state, opencode_offers).await;
+    assert!(!wake.has_changed().unwrap());
+
+    std::fs::remove_file(setup).unwrap();
+    let (begin, started) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    let slow = watch.refresh(&state, move |home| {
+        begin.send(()).unwrap();
+        wait.blocking_recv().unwrap();
+        opencode_offers(home)
+    });
+    tokio::join!(slow, async {
+        started.await.unwrap();
+        assert_eq!(read(&state), both);
+        launch(&state, Family::Opus).unwrap();
+        assert!(launch(&state, Family::Kimi).is_err());
+        resume.send(()).unwrap();
+    });
+    assert!(wake.has_changed().unwrap());
+    assert_eq!(read(&state), claude);
+
+    // Cancelling the loop releases the snapshot, even before its first poll.
+    drop(watch);
+    let refresh = keep_fresh(state.clone());
+    std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
+    assert_eq!(read(&state), claude);
+    drop(refresh);
+    assert_eq!(read(&state), both);
 }
 
 // [prompt.default]
