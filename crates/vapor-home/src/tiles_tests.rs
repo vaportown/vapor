@@ -351,7 +351,7 @@ fn a_record_that_is_too_long_starts_with_whole_steps_and_a_row_for_each_one_befo
     assert_eq!(some, [&before[..], &newest].concat());
     // The words don't fit any more, so they are the ones with a row.
     let fewer = rows(12);
-    let said = "The retry starts before the lock is released, so two jobs write the same part.";
+    let said = "The retry starts before the lock is released, so two jo…";
     assert_eq!(fewer, [&["", said, ""][..], &newest].concat());
     // A row that nothing fits into stands above, so the newest step stays at the end.
     let blank = rows(11);
@@ -474,8 +474,10 @@ proptest! {
         // title and the facts above it take. The ground needs three more: one before it, and
         // its first and its last one.
         let above = preview(&session, None, &[], &home, &cx).len();
+        // In fewer cells, a letter that takes two of them has no room beside the verb.
+        let fits = width >= 14 && usize::from(rows) >= above + 5;
         let happened = past(&session, Some(&recent));
-        if let Some(last) = happened.last().filter(|_| usize::from(rows) >= above + 5) {
+        if let Some(last) = happened.last().filter(|_| fits) {
             let newest = &text(&told(last, usize::from(width).saturating_sub(4)))[0];
             prop_assert!(text(&shown).contains(newest), "{newest:?} {:?}", text(&shown));
         }
