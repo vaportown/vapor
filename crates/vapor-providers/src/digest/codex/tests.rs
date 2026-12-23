@@ -123,6 +123,36 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
     );
 }
 
+/// macOS looks for the login keychain in the home folder that a program is given. Codex keeps
+/// a login there when its settings say so, and asks for it with the same call as `security`.
+/// Without a keychain of the user, as on Linux, there is nothing to show.
+#[test]
+fn second_look_a_summary_can_reach_a_login_in_the_keychain_of_a_mac() {
+    let own = std::process::Command::new("/usr/bin/security")
+        .args(["default-keychain", "-d", "user"])
+        .output();
+    if !own.is_ok_and(|asked| asked.status.success()) {
+        return;
+    }
+    let dir = PrivateTempDir::create().unwrap();
+    let (account, route, _) = fixture(dir.path());
+    fs::write(dir.path().join("mode"), "keyring").unwrap();
+    let bin = dir.path().join("codex");
+    let asks = "/usr/bin/security default-keychain -d user >/dev/null 2>&1 || exit 85\n";
+    let script = fs::read_to_string(&bin).unwrap();
+    let script = script.replacen(
+        "receive initialize\n",
+        &format!("{asks}receive initialize\n"),
+        1,
+    );
+    assert!(script.contains(asks));
+    vapor_test_support::write_executable(&bin, &script, 0o700);
+    assert!(
+        crate::digest::eligible(&account, &route, 2_000_000),
+        "the helper runs without the person's home folder, so it finds no keychain"
+    );
+}
+
 #[test]
 fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     let dir = PrivateTempDir::create().unwrap();
