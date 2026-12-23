@@ -74,11 +74,16 @@ impl TranscriptRevision {
         }
     }
 
+    /// The digest of the first `len` bytes. Reading a long conversation takes a while, and the
+    /// client can add rows meanwhile. Any other change gives no digest.
     fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
         let file = vapor_os::private_file::open_regular(&self.path).ok()?;
         let mut digest = Sha256::new();
         let read = io::copy(&mut file.take(len), &mut digest).ok()?;
-        (read == len && self.unchanged()).then(|| digest.finalize().into())
+        let now = Self::read(&self.path).ok()?;
+        let (before, after) = (&self.watermark, &now.watermark);
+        let longer = after.inode == before.inode && after.byte_len > before.byte_len;
+        (read == len && (longer || now == *self)).then(|| digest.finalize().into())
     }
 }
 
@@ -94,8 +99,7 @@ impl SwitchCheckpoint {
         // Claude writes rows of its own at any time. Only a new turn changes the conversation.
         let only_its_own = change == TranscriptChange::Appended
             && provider == ProviderKind::Claude
-            && (self.added(&current))
-                .is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
+            && (self.added()).is_ok_and(|rows| !crate::completed_turn::claude_has_turn(&rows));
         if only_its_own {
             TranscriptChange::Unchanged
         } else {
@@ -103,17 +107,12 @@ impl SwitchCheckpoint {
         }
     }
 
-    /// What the client wrote after the original's last byte.
-    fn added(&self, current: &TranscriptRevision) -> io::Result<String> {
-        let (from, to) = (self.original.watermark.byte_len, current.watermark.byte_len);
-        let mut file = vapor_os::private_file::open_regular(&current.path)?;
-        file.seek(SeekFrom::Start(from))?;
+    /// What the client wrote after the original's last byte, up to now.
+    fn added(&self) -> io::Result<String> {
+        let mut file = vapor_os::private_file::open_regular(&self.original.path)?;
+        file.seek(SeekFrom::Start(self.original.watermark.byte_len))?;
         let mut rows = String::new();
-        file.take(to.saturating_sub(from))
-            .read_to_string(&mut rows)?;
-        if !current.unchanged() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
+        file.read_to_string(&mut rows)?;
         Ok(rows)
     }
 
