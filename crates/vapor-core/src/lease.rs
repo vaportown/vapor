@@ -13,8 +13,8 @@ use vapor_proto::{
 
 use crate::contracts::{Renewal, RoutingPolicy};
 use crate::ranking::{
-    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, kept_apart, leaves_reserve,
-    lifts_at, operator_hold, rank_key, timed_hold,
+    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, admits, kept_apart,
+    leaves_reserve, lifts_at, operator_hold, rank_key, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
