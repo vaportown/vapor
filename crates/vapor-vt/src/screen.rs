@@ -1351,6 +1351,12 @@ impl VtScreen {
         let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
         let (line, state) = (&mut self.grid[row], &mut self.states[row]);
         state.mixed |= text.len() > 1;
+        #[cfg(kani)]
+        for (cell, ch) in line[cells.clone()].iter_mut().zip(text) {
+            changes += u64::from(*cell != *ch);
+            *cell = *ch;
+        }
+        #[cfg(not(kani))]
         for (at, &ch) in (cells.start..).zip(text) {
             let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);
