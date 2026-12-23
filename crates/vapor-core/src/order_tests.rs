@@ -848,6 +848,57 @@ fn a_login_has_turns_until_what_is_left_counts_as_nothing() {
     assert!(!week("A", 50.0, 40.0).five(0.0, 2.0).has_turns(NOW));
 }
 
+// [limit.claim]
+#[test]
+fn the_daemon_claims_what_would_be_lost_or_missed() {
+    use Claims::{Asked, LastCall, Unasked};
+    let claims = |id: &str, left, resets_in, claims, sessions, ends: Option<f64>| {
+        let week = limit(left, resets_in).unwrap();
+        pays(client(id), &week, claims, ends.map(hours), sessions, NOW)
+    };
+    let (far, day) = (110.0, 24.0);
+    // Shortly before the limit, for a third of a week and with more than a day to go.
+    assert!(claims("A", 1.0, far, Unasked, 1, None));
+    assert!(!claims("A", 2.0, far, Unasked, 1, None));
+    assert!(claims("A", 3.0, far, Unasked, 4, None));
+    assert!(!claims("A", 1.0, 20.0, Unasked, 1, None));
+    assert!(!claims("A", 1.0, 20.0, Unasked, 1, Some(day)));
+    // Codex starts a new week, so what counts is how much of the old one is ahead.
+    assert!(claims("X", 1.0, 6.0 * day, Unasked, 1, None));
+    assert!(!claims("X", 0.0, 2.0 * day, Unasked, 1, None));
+    // A session asks for less, down to five points.
+    assert!(claims("A", 0.0, 20.0, Asked, 1, None));
+    assert!(!claims("A", 0.0, 1.0, Asked, 1, None));
+    assert!(claims("X", 0.0, 2.0 * day, Asked, 1, None));
+    assert!(!claims("X", 0.0, 8.0, Asked, 1, None));
+    assert!(claims("A", 10.0, far, Asked, 1, None));
+    // The limit of five hours is full, and most of the week is left.
+    assert!(!claims("A", 11.0, far, Asked, 1, None));
+    assert!(claims("A", 40.0, far, Asked, 1, Some(20.0)));
+    // The last call for an offer needs a third of a week.
+    assert!(claims("A", 60.0, far, LastCall, 1, Some(2.0)));
+    assert!(!claims("A", 70.0, far, LastCall, 1, Some(2.0)));
+    assert!(!claims("A", 60.0, 1.0, LastCall, 1, Some(2.0)));
+    assert!(claims("X", 30.0, 5.5 * day, LastCall, 1, Some(2.0)));
+    assert!(!claims("X", 30.0, 4.0 * day, LastCall, 1, Some(2.0)));
+    // In its last hour, whatever comes back.
+    assert!(claims("A", 97.0, far, Unasked, 1, Some(0.9)));
+    assert!(!claims("A", 97.0, far, Unasked, 1, Some(1.1)));
+    assert!(!claims("A", 100.0, far, Unasked, 1, Some(0.9)));
+    assert!(claims("X", 30.0, 5.0 * day, Unasked, 1, Some(0.9)));
+    assert!(!claims("X", 60.0, 4.0 * day, Unasked, 1, Some(0.9)));
+    // Antigravity has none, and nobody knows what a Codex week without a date would give back.
+    assert!(!claims("G", 0.0, far, Asked, 1, None));
+    let undated = week("X", 0.0, far).undated().week.unwrap();
+    assert!(!pays(ProviderKind::Codex, &undated, Asked, None, 1, NOW));
+    // Two thirds of a month are ahead.
+    let mut month = limit(0.0, 20.0 * day).unwrap();
+    month.window_secs = 30 * DAY;
+    assert!(pays(ProviderKind::Codex, &month, Unasked, None, 1, NOW));
+    month.resets_at_secs = Some(hours(9.0 * day));
+    assert!(!pays(ProviderKind::Codex, &month, Unasked, None, 1, NOW));
+}
+
 /// Often no time, or one near now, because the rules change there.
 fn some_time(until: u64) -> impl Strategy<Value = Option<u64>> {
     prop_oneof![
@@ -963,6 +1014,10 @@ proptest! {
                 prop_assert!(session.claim_resets && login.reset.is_some());
                 prop_assert!(login.client != ProviderKind::Antigravity);
                 prop_assert!(ends.is_none_or(|at| at > NOW + HOUR));
+                // The daemon never keeps a reset that the list asks for.
+                let (week, ends) = (login.week.as_ref().unwrap(), offer_ends(login));
+                let sessions = login.at_work + 1;
+                prop_assert!(pays(login.client, week, Claims::Asked, ends, sessions, NOW));
             }
             Step::Wait(Some((_, at))) => prop_assert!(*at > NOW),
             Step::Stay | Step::StayWithOpus | Step::Wait(None) => {}

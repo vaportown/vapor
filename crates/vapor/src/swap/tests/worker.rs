@@ -178,7 +178,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     let person = |config: &mut RunnerConfig| config.worker = false;
     assert_eq!(starts(&[&paid, &full], &person), paid_id);
 
-    // At a limit, it waits.
+    // At a limit, every session waits. The person can still switch it by hand.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
         let runner = runner(&[&paid, &full], change);
         let request = asks(&runner.config);
@@ -188,7 +188,31 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
         lease.map(|lease| lease.account_id.0)
     };
     assert_eq!(moves(&as_is), None);
-    assert_eq!(moves(&person), paid_id);
+    assert_eq!(moves(&person), None);
+    // It says why, and names the other one, too.
+    let says = |other: &AccountRecord| {
+        let session = runner(&[other, &full], &person);
+        let mut request = asks(&session.config);
+        request.exclude_accounts.push(full.id.clone());
+        let mut before = availability::Snapshot::default();
+        let lease = session.acquire(request, Some((&full.id, &mut before, false)));
+        assert!(lease.unwrap().is_none());
+        let parked = session.park_at_limit(&full, false, 0, &before);
+        parked.waits.says.unwrap()
+    };
+    let back = "codex:full is back";
+    let leaves =
+        "codex:paid shows no limits and can be billed per token, so Vapor leaves it to you.";
+    let said = says(&paid);
+    assert!(said.starts_with(back) && said.ends_with(leaves), "{said}");
+    // No session comes to a separate one, so it isn't a choice here.
+    let mut separate = paid.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
+    let said = says(&separate);
+    assert!(
+        said.starts_with(back) && !said.contains("codex:paid"),
+        "{said}"
+    );
 }
 
 // [missions.wait]

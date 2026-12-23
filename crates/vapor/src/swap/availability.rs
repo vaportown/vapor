@@ -195,8 +195,8 @@ impl Snapshot {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
-    /// Whether this login is left to the person. Nobody presses Enter for a mission's worker, so
-    /// it costs money only where no other login could take it, not even a full one.
+    /// Whether this login is left to the person, because it is billed per token. Nothing goes
+    /// there by itself while another login could take it, not even a full one.
     pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
@@ -204,8 +204,7 @@ impl Snapshot {
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
         };
-        config.worker
-            && ranking::per_token(login)
+        ranking::per_token(login)
             && !ranking::for_new_work(&self.accounts)
                 .into_iter()
                 .filter(could)
@@ -368,11 +367,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             _ => (None, None),
         };
+        let anywhere = nobody && (says.is_none() || !before.own_only);
+        // The person can still choose one that costs money.
+        let paid = before.accounts.iter().find(|login| {
+            anywhere
+                && before.person_only(&self.config, login)
+                && before.allows_switch(&self.config, login.provider != active.provider)
+                && login.takes_session_from(Some(active))
+                && ranking::is_account_eligible(login, &self.config.host_id, &[], images, now)
+        });
+        let paid = paid.map(|login| {
+            let name = name(&login.id);
+            format!(
+                "{name} shows no limits and can be billed per token, so Vapor leaves it to you."
+            )
+        });
+        let says: Vec<_> = says.into_iter().chain(paid).collect();
         let until = until.map(|at| Duration::from_secs(at.saturating_sub(now)));
         let waits = Waits {
             at_most: rewalk_delay(until, self.config.pace),
-            anywhere: nobody && (says.is_none() || !before.own_only),
-            says,
+            anywhere,
+            says: (!says.is_empty()).then(|| says.join(" ")),
         };
         Park::new(waits, generation, watch)
     }
@@ -557,31 +572,38 @@ mod tests {
 
     // [missions.wait]
     #[test]
-    fn a_waiting_worker_does_not_wake_for_a_login_billed_per_token() {
+    fn no_waiting_session_wakes_for_a_login_billed_per_token() {
         let now = 1_800_000_000;
+        let read = |used| {
+            Some(UsageSnapshot {
+                observed_at_secs: now,
+                weekly: Some(QuotaWindow {
+                    used,
+                    resets_at_secs: Some(now + 300_000),
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            })
+        };
         let mut full = account("codex:full");
-        full.usage = Some(UsageSnapshot {
-            observed_at_secs: now,
-            weekly: Some(QuotaWindow {
-                used: BasisPoints::FULL,
-                resets_at_secs: Some(now + 300_000),
-                window_secs: 604_800,
-            }),
-            ..Default::default()
-        });
-        let sample = Snapshot {
-            accounts: vec![full.clone(), account("codex:paid")],
-            at: now,
-            ..Default::default()
-        };
+        full.usage = read(BasisPoints::FULL);
         let mut runner = runner();
-        let goes = |runner: &PtySessionRunner<LocalPoolStore>| {
-            let watch = Watch::new(runner, &full, false, &sample);
-            matches!(watch.answer.step, Step::Move(_))
-        };
-        assert!(goes(&runner));
-        runner.config.worker = true;
-        assert!(!goes(&runner));
+        for worker in [false, true] {
+            runner.config.worker = worker;
+            // The other login has shown a limit, or none.
+            for usage in [read(BasisPoints(0)), None] {
+                let mut other = account("codex:other");
+                other.usage = usage;
+                let goes = other.usage.is_some();
+                let sample = Snapshot {
+                    accounts: vec![full.clone(), other],
+                    at: now,
+                    ..Default::default()
+                };
+                let watch = Watch::new(&runner, &full, false, &sample);
+                assert_eq!(matches!(watch.answer.step, Step::Move(_)), goes);
+            }
+        }
     }
 
     // [limit.wait] Claude Code shows a login that rested as 0% used, without a date.
@@ -1200,6 +1222,18 @@ mod tests {
 
     #[test]
     fn only_a_usable_alternative_can_wake_a_parked_session() {
+        let account = |id: &str| {
+            let mut login = account(id);
+            login.usage = Some(UsageSnapshot {
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints(0),
+                    resets_at_secs: None,
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            });
+            login
+        };
         let mut runner = runner();
         let current = account("a");
         let mut other = account("b");

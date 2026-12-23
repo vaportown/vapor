@@ -575,7 +575,8 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
     let mut request = asks(&config);
     let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
     let mut own = codex_account("codex:a", "A", dir.path(), false);
-    let spare = codex_account("codex:b", "B", dir.path(), false);
+    let mut spare = codex_account("codex:b", "B", dir.path(), false);
+    spare.usage.as_mut().unwrap().weekly = Some(window(0, None));
     let now = now_secs();
     own.usage = Some(UsageSnapshot {
         observed_at_secs: now,
