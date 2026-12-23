@@ -905,10 +905,47 @@ fn a_part_with_nothing_left_gives_the_highlight_back() {
     assert_eq!(stage.screen.focus, Which::Prompt);
 }
 
+// [screen.rows]
 #[test]
-fn an_open_list_has_the_screen_under_the_prompt() {
+fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
+    for cols in [40, 60, 80] {
+        for part in [QUEUE, SESSIONS, MISSIONS, USAGE] {
+            let mut stage = Stage::new();
+            stage.parts[QUEUE].0.borrow_mut().needs = false;
+            stage.parts[QUEUE].show(&["request"]);
+            stage.parts[USAGE].show(&["login"]);
+            stage.screen.resize(cols, 14);
+            let before = stage.text();
+            let name = stage.parts[part].0.borrow().items[0];
+            let at = usize::from(stage.row(name));
+            stage.parts[part].show(&[name, "first", "last"]);
+            stage.parts[part].0.borrow_mut().open = true;
+            stage.screen.stale = true;
+            let after = stage.text();
+            assert_eq!(after[..=at], before[..=at]);
+            assert_eq!(after[at + 3..], before[at + 1..12]);
+            assert_eq!(stage.row("last"), at as u16 + 2);
+
+            // One row short, the list has the column. Growing it back restores the gaps.
+            stage.screen.resize(cols, 13);
+            let frame = stage.screen.frame();
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .all(|r| r.which == Which::Prompt || r.which as usize == part)
+            );
+            stage.screen.resize(cols, 14);
+            assert_eq!(stage.text(), after);
+        }
+    }
+}
+
+#[test]
+fn a_long_list_has_the_screen_under_the_prompt() {
     let mut stage = Stage::new();
-    stage.parts[SESSIONS].show(&["count", "s1", "s2"]);
+    stage.parts[SESSIONS].show(&["count", "s1", "s2", "s3", "s4", "s5"]);
+    stage.screen.resize(80, 14);
     stage.parts[SESSIONS].answer(Did::Done);
     stage.ctrl('f', 1_000);
     stage.parts[SESSIONS].0.borrow_mut().open = true;
@@ -943,6 +980,7 @@ fn an_open_list_has_the_screen_under_the_prompt() {
 #[test]
 fn an_open_list_never_hides_the_highlight() {
     let mut stage = Stage::new();
+    stage.screen.resize(80, 12);
     stage.parts[SETUP].show(&["Add a login"]);
     stage.parts[SESSIONS].0.borrow_mut().open = true;
     stage.screen.stale = true;

@@ -16,6 +16,7 @@ use vapor_os::private_file;
 use vapor_proto::home::Family;
 
 const DAY: u64 = 86_400;
+const IMPORT_WARNING: &str = "missions/import";
 /// The manager may rest this long. It takes a later check for the mistake of a wrong clock.
 const LATEST: u64 = 7 * DAY;
 const NO_DATE: &str = "It had no next date, so it is paused until you resume it.";
@@ -113,6 +114,22 @@ pub(super) fn left_behind(conn: &SqliteConn, id: &str) -> Result<bool, String> {
 }
 
 impl VaporStore {
+    /// The import rolled back. Report the wait in a separate transaction.
+    pub fn mission_import_warning(&self, host: &str, now: Secs) -> Result<(), String> {
+        self.write_missions(|conn| {
+            review(
+                conn,
+                host,
+                IMPORT_WARNING,
+                "Mission managers and new workers are waiting".into(),
+                "Vapor couldn't read missions from the previous version. Nothing is lost. \
+                 Open sessions stay open. Vapor will keep trying once a minute."
+                    .into(),
+                now,
+            )
+        })
+    }
+
     /// Brings over every old Mission and every open question to the person that isn't here yet.
     /// `folder` gets what a mission wrote in Forum. Each start also pauses old schedules
     /// resumed since the last update. An unreadable Mission stays behind with a warning.
@@ -122,8 +139,14 @@ impl VaporStore {
         folder: Option<&Path>,
         now: Secs,
     ) -> Result<Vec<String>, String> {
+        // Clear a warning from this daemon or an earlier one only on commit.
+        let clear =
+            |conn: &SqliteConn| notifications::clear_in(conn, &by_vapor(host, now), IMPORT_WARNING);
         if !self.read_missions(|conn| has_table(conn, "mission_records"))? {
-            self.write_missions(move_answers)?;
+            self.write_missions(|conn| {
+                move_answers(conn)?;
+                clear(conn)
+            })?;
             return Ok(Vec::new());
         }
         // Files take a while, and nobody else can write to the database during a transaction.
@@ -181,6 +204,7 @@ impl VaporStore {
             if !waiting.is_empty() {
                 list_waiting(conn, host, &waiting, now)?;
             }
+            clear(conn)?;
             Ok(unread)
         })
     }
