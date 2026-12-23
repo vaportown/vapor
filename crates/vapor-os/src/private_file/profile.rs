@@ -240,17 +240,10 @@ mod native {
         }
         check_existing(&state_dir.join("tasks.json"))?;
         check_existing(&data.join("local-token"))?;
-        let primary = prior_database(data, "vapor.db")?;
-        let witness = prior_database(data, "vapor.db.session-views")?;
-        if primary.is_none() && witness.is_some() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        for (name, existing) in [("vapor.db", primary), ("vapor.db.session-views", witness)] {
-            handles.push(match existing {
-                Some(file) => file,
-                None => open(&data.join(name), Create::New)?,
-            });
-        }
+        handles.push(match prior_database(data, "vapor.db")? {
+            Some(file) => file,
+            None => open(&data.join("vapor.db"), Create::New)?,
+        });
         Ok(Profile { _handles: handles })
     }
 }

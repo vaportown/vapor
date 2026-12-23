@@ -22,8 +22,8 @@ const BACK: &str =
 
 /// Whether Rex's app on this computer lets Vapor switch groups. `None` means that no app
 /// answered.
-pub(crate) fn remote_control() -> Option<bool> {
-    let answer = ask(&find_rex_binary()?, &["do", "-e", CONTROL]).ok()?;
+pub(crate) fn remote_control(rex: &Path) -> Option<bool> {
+    let answer = ask(rex, &["do", "-e", CONTROL]).ok()?;
     let answer: Value = serde_json::from_str(&answer).ok()?;
     answer["remote_control"].as_bool()
 }

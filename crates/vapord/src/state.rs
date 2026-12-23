@@ -224,7 +224,7 @@ struct RuntimeNotes {
     usage: crate::home::usage::Notes,
     health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
-    summary_checks: crate::prompt_history::summary_policy::automatic::check::Checks,
+    summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     limit_persist_pending: std::sync::atomic::AtomicBool,
@@ -746,9 +746,7 @@ impl DaemonState {
         &self.inner.runtime.event_log
     }
 
-    pub(crate) fn summary_checks(
-        &self,
-    ) -> &crate::prompt_history::summary_policy::automatic::check::Checks {
+    pub(crate) fn summary_checks(&self) -> &crate::prompt_history::automatic::check::Checks {
         &self.inner.runtime.summary_checks
     }
 
@@ -2969,15 +2967,14 @@ impl DaemonState {
         Ok(self.snapshot().await)
     }
 
-    /// [`Self::helper_capacity_binding`] for a summary that the person asks for, as the
-    /// payer's identity and the time of its reading.
+    /// [`Self::helper_capacity_binding`] as the payer's identity and the time of its reading.
     #[cfg(test)]
     pub(crate) async fn spare_capacity(
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
     ) -> Option<(String, u64)> {
-        self.helper_capacity_binding(id, own, false)
+        self.helper_capacity_binding(id, own)
             .await
             .map(|capacity| (capacity.identity.key, capacity.at))
     }
@@ -2986,15 +2983,14 @@ impl DaemonState {
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
-        automatic: bool,
     ) -> Option<crate::trail::Capacity> {
         let check = async |pending: Option<&mut crate::session_approval::input::PendingPrompts>| {
             let ledger = self.inner.ledger.read().await;
             let bindings = self.inner.runtime.trail_bindings.read().await;
-            self.with_helper_capacity(&ledger, &bindings, (id, own), automatic, pending, Some)
+            self.with_helper_capacity(&ledger, &bindings, (id, own), pending, Some)
         };
         let mut pending = crate::session_approval::input::PendingPrompts::default();
-        let capacity = check((automatic && own.is_none()).then_some(&mut pending)).await;
+        let capacity = check(own.is_none().then_some(&mut pending)).await;
         if capacity.is_some() {
             return capacity;
         }
@@ -3007,7 +3003,6 @@ impl DaemonState {
         ledger: &PoolLedger,
         bindings: &HashMap<AccountId, crate::trail::Binding>,
         (id, own): (&AccountId, Option<LeaseToken>),
-        automatic: bool,
         mut pending: Option<&mut crate::session_approval::input::PendingPrompts>,
         use_capacity: impl FnOnce(crate::trail::Capacity) -> Option<T>,
     ) -> Option<T> {
@@ -3036,7 +3031,7 @@ impl DaemonState {
                 && lease.provider == account.provider
         }) {
             if lease.account_id == *id {
-                if !automatic || account.provider != ProviderKind::Claude {
+                if account.provider != ProviderKind::Claude {
                     return None;
                 }
                 shared.push(lease);
@@ -3045,8 +3040,8 @@ impl DaemonState {
             }
         }
         let mut capacity = bound.capacity();
-        // A wrapper keeps its lease between turns. Only automatic summaries
-        // can share that login, and only while every holder is verifiably idle.
+        // A wrapper keeps its lease between turns. A summary can share that
+        // login only while every holder is verifiably idle.
         // Include the holders in the evidence rechecked after each forecast.
         let holders_needed = shared.len();
         let tasks;
@@ -3114,21 +3109,14 @@ impl DaemonState {
         let commit = move || {
             let ledger = state.inner.ledger.try_read().ok()?;
             let bindings = state.inner.runtime.trail_bindings.try_read().ok()?;
-            state.with_helper_capacity(
-                &ledger,
-                &bindings,
-                (&id, Some(token)),
-                true,
-                None,
-                |latest| {
-                    if latest != meter {
-                        return None;
-                    }
-                    state
-                        .approval_controls()
-                        .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
-                },
-            )
+            state.with_helper_capacity(&ledger, &bindings, (&id, Some(token)), None, |latest| {
+                if latest != meter {
+                    return None;
+                }
+                state
+                    .approval_controls()
+                    .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
+            })
         };
         Ok(Box::new(move || {
             commit().ok_or("capacity")?.map_err(|_| "budget")
