@@ -123,7 +123,7 @@ def recorded(home):
     return {row["vapor.native_session"]["id"] for row in rows if "vapor.native_session" in row}
 
 
-@journey("limit.switch", "limit.safe", limit=200, new=True, classic=True)
+@journey("limit.switch", "limit.safe", limit=200, classic=True)
 def four_panes(home):
     """Four sessions reach the week's limit of their login together, which showed 7% before. Two have helpers that are refused one after
     the other, and two a shell that runs on. Nobody touches a key, and each session goes on once, in a copy of its own conversation."""
@@ -168,15 +168,23 @@ def four_panes(home):
 
 @journey("limit.other-client", "limit.switch", "limit.safe", limit=300, new=True)
 def five_to_codex(home):
-    """Every login of Claude is used up, three of Codex have little room, and Antigravity has much and the earliest reset. Five sessions reach
-    the limit together. Nobody touches a key, and each goes on in Codex once, with what it did, spread over the logins. Then one of these is
-    used up, and its sessions go on with another. Antigravity gets them only when no login of Codex has room."""
-    home.login("codex", week=86, week_resets=60)
+    """Every login of Claude is used up, three of Codex have little room, a fourth has much but only a smaller model, and Antigravity has much
+    and the earliest reset. Five sessions reach the limit together. Nobody touches a key, and each goes on in Codex once, with what it did and
+    a model as strong, spread over the logins. Then one of these is used up, and its sessions go on with another. Antigravity gets them only
+    when none is left."""
+    home.login("codex", week=93, week_resets=60)
     home.login("agy", five=4, week=6, week_resets=50)
     claudes(home, "ben", "cem", week=95, week_resets=108, more={"week": 100, "week_resets": 107})
-    for name, week, resets in (("dan", 85, 66), ("eva", 84, 72)):
-        folder = home.login("codex", f"{name}@example.com", f".codex-{name}", week=week, week_resets=resets)
+    for name, more in (("dan", {"week": 88}), ("eva", {"week": 90}), ("gus", {"week": 10, "offers": ["gpt-6.2-sol", "gpt-6.2-terra"]})):
+        folder = home.login("codex", f"{name}@example.com", f".codex-{name}", week_resets=60, **more)
         home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(folder), "--email", f"{name}@example.com")
+
+    def known():
+        """Vapor has read what each login has used and which models it offers, as it has after the first minute."""
+        file, rows = home.root / ".cache/vapor/models.json", json.loads(home.ask("/v1/snapshot"))["accounts"]
+        lists = json.loads(file.read_text()) if file.exists() else {}
+        return len(rows) == 8 and all((row.get("usage") or {}).get("observed_at_secs") and (row["provider"] != "codex" or lists.get(row["id"], {}).get("read")) for row in rows)
+    until(known, "Vapor doesn't read every login", 100)
     names = ["Sort the photos", "Name the parts", "Test the door", "Fix the upload", "Draw the map"]
     helps = {names[0]: [["helpers", [["Check part 1", 11], ["Check part 2", 14]], "sleep 600"]], names[1]: [["helpers", [], "sleep 600"]]}
     home.plan(**{"handoff bundle": [["work", 900]], "ontinu": [["work", 900]],
@@ -212,7 +220,8 @@ def five_to_codex(home):
             home.check(not any(f"{other}: the" in given for other in names if other != name), f"“{name}” has the work of another session")
     new = all_in("codex")
     with_their_work(new)
-    home.check(len({c["login"] for c in new.values()}) > 1, "all five crowd on one login, which can't carry them for an hour")
+    spread = Counter(c["login"] for c in new.values())
+    home.check(sorted(spread.values()) == [1, 2, 2], f"three logins have little room, and the five sessions are on {dict(spread)}")
     for c in new.values():
         home.check("astra" in c["model"] and 'effort="max"' in " ".join(c["args"]), f"a session is weaker: {c['model']} {c['args'][-6:]}")
     me.sees("5 working")
@@ -221,7 +230,7 @@ def five_to_codex(home):
     home.front("Continued in Codex", picture="continued")
     home.check(not comes(lambda: len(home.calls("prompt")) != 10, 6), f"{len(home.calls('prompt')) - 5} texts for five sessions")
 
-    full = Counter(c["login"] for c in new.values()).most_common(1)[0][0]
+    full = spread.most_common(1)[0][0]
     gone = {session: c for session, c in new.items() if c["login"] == full}
     for c in gone.values():
         home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
@@ -242,7 +251,7 @@ def five_to_codex(home):
     home.check(not comes(lambda: len(home.calls("prompt")) != 15 + len(gone), 6), f"{len(home.calls('prompt')) - 10 - len(gone)} texts for five sessions")
 
 
-@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True, classic=True)
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, classic=True)
 def copied_twice(home):
     """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
     with the newest copy, from the list and by the ID that the conversation began with. Two logins belong to an organization with a name."""
@@ -347,7 +356,7 @@ def lost_question(home):
     home.check(keys == ["down", "down", "enter", "up", "enter"], f"the client got {keys}")
 
 
-@journey("limit.switch", limit=200, new=True, classic=True)
+@journey("limit.switch", limit=200, classic=True)
 def worktree(home):
     """One session works in a worktree, and one in a folder inside another repository. The other login has never seen them, so Claude
     asks whether to trust each repository. The person has said yes on the first login, so nobody is asked again."""

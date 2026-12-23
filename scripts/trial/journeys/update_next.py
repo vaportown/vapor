@@ -23,7 +23,8 @@ def sessions(home):
     home.approvals("off")
     home.plan(**{
         "Write the text": [["work", 900, "Writing"]],
-        "Clean up": [["run", "rm -rf build", "Remove the old build"], ["work", 1], ["say", "Cleaned."], ["wait"]],
+        # Right after the person's Enter a request can be answered in its pane only.
+        "Clean up": [["work", 2], ["run", "rm -rf build", "Remove the old build"], ["work", 1], ["say", "Cleaned."], ["wait"]],
         "Say hello": [["say", "Hello."], ["wait"]]})
     me = Person(home, moves=True, since="0.8.0")
     earlier = me.open()
@@ -32,6 +33,7 @@ def sessions(home):
     idle = [me.session(client, "Say hello", client) for client in ("codex", "agy")]
     every = [writer, asks, *idle]
     me.has(*every)
+    earlier.sees("rm -rf build", "Allow once")
     screen = me.update()
     me.has(*every)
     home.say("right after the update these programs run:", versions(home))
