@@ -11,7 +11,6 @@ pub use command::run_from_env;
 const _: () = assert!(vapor_os::secrets::TEST_BUILD);
 
 mod agy_login;
-mod agy_update;
 mod approvals;
 mod attention;
 mod auto_claim;
@@ -19,6 +18,7 @@ mod awake;
 mod blocking;
 mod child;
 mod claude_login;
+mod client_update;
 mod connections;
 pub mod events_v2;
 mod forge_client;

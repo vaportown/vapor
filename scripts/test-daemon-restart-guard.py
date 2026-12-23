@@ -103,8 +103,13 @@ esac
         check(False, ('job', 'unknown'))
         routes['/v2/meta'] = (200, {'liveSessions': 2})
         check(False, ('job', 'unknown'))
-        # Sessions go on without the daemon, so they don't hold it up.
-        routes['/v2/meta'] = (200, {'liveSessions': 2, 'runningJobs': 0})
+        # Sessions go on without the daemon, so they don't hold it up. This is what 0.7.85 says.
+        routes['/v2/meta'] = (200, {
+            'host': 'mac', 'features': [{'name': 'events', 'levels': []}],
+            'log': {'id': '0a' * 16, 'head': 9, 'lost': 0}, 'event_types': [], 'open_families': [],
+            'reserved_prefixes': [], 'v1_aliases': {}, 'version': '0.7.85',
+            'daemonProtocol': {'min': 1, 'max': 1}, 'updatePending': {'version': '0.8.0'},
+            'liveSessions': 2, 'runningJobs': 0})
         check(True)
         routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 2})
         check(False, ('2 job',))
