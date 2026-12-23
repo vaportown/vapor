@@ -117,6 +117,12 @@ speed() {
   return "$code"
 }
 
+# The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
+long() { # name, command...
+  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then step "$@"; return; fi
+  echo "$1: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
+}
+
 case "$1" in
   restore) restore "$2" ;;
   pack) pack ;;
@@ -136,15 +142,20 @@ case "$1" in
     speed || failed=1
     exit "$failed" ;;
   test-daemon)
-    : > "$out"; which=("${daemon[@]/#/--package=}")
+    : > "$out"; which=("${daemon[@]/#/--package=}"); failed=0
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
     complete
-    step tests-daemon cargo test "${which[@]}" --no-fail-fast ;;
+    step tests-daemon cargo test "${which[@]}" --no-fail-fast || failed=1
+    # The one that is skipped needs Rex.
+    long tests-long-daemon cargo test "${which[@]}" --no-fail-fast --lib --test daemon_api -- \
+      --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server || failed=1
+    exit "$failed" ;;
   test-client)
     : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     complete
     step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
+    long tests-long-client cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
