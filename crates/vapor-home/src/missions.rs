@@ -18,7 +18,7 @@ use crate::view::{
 use unicode_width::UnicodeWidthStr;
 use vapor_core::usage_outlook::{until, when};
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, Mission, MissionAct, MissionState, Place, Secs, Session,
+    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Place, Secs, Session,
     SessionState,
 };
 
@@ -233,6 +233,14 @@ fn title(mission: &Mission, title: &str) -> Line {
     Line::new(&*mission.id, left)
 }
 
+/// The person finds their own words in a log.
+fn voice(entry: &LogLine) -> Tone {
+    match &*entry.by {
+        "You" => Tone::Text,
+        _ => Tone::Dim,
+    }
+}
+
 /// The log for the preview: when, who, and what.
 fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
     let width = usize::from(cx.width.saturating_sub(LOG));
@@ -249,11 +257,7 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
         let by = cut(&entry.by, NAME - 1);
         let by = format!("  {by}{}", " ".repeat(NAME - by.width()));
         let mut head = vec![Piece::new(Tone::Dim, time), Piece::new(Tone::Dim, by)];
-        // The person finds their own words.
-        let tone = match &*entry.by {
-            "You" => Tone::Text,
-            _ => Tone::Dim,
-        };
+        let tone = voice(entry);
         for row in tiles::start(&tiles::plain(&entry.text), width, ENTRY) {
             let indent = if head.is_empty() { LOG } else { 2 };
             let mut left = std::mem::take(&mut head);
@@ -476,10 +480,13 @@ impl Missions {
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
         let known = newest.is_some_and(|text| text == status);
         for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
-            let (ago, by) = (age(cx.now, entry.at), cut(&entry.by, 9));
-            let text = one_line(&entry.text);
-            let head = Piece::new(Tone::Dim, format!("{ago:<4} {by:<9} "));
-            under(Line::new(id, vec![head, Piece::new(Tone::Text, text)]));
+            let mut head = format!("{:<4} ", age(cx.now, entry.at));
+            // In a narrow pane, the words need all the room.
+            if cx.width >= ROOMY {
+                head += &format!("{:<9} ", cut(&entry.by, 9));
+            }
+            let text = Piece::new(voice(entry), one_line(&entry.text));
+            under(Line::new(id, vec![Piece::new(Tone::Dim, head), text]));
         }
         let mut actions = Line::new(id, Vec::new());
         for (n, action) in Action::of(mission.state).iter().enumerate() {
