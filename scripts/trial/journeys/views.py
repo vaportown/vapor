@@ -16,8 +16,8 @@ VIEWS = {
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
-    "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
-    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Close"), ("esc",)),
+    "login": (lambda me: me.tap(first_login(me)), ("5 hours",), ("esc",)),
+    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "close"), ("esc",)),
 }
 DAY = {
     "Fix the flaky upload test": [["did", "read", "crates/queue/src/upload.rs"], ["say", "The retry starts before the lock is released."], ["work", 900]],
@@ -26,12 +26,17 @@ DAY = {
 }
 
 
+def first_login(me):
+    """The start of its row. The client has its whole name only where the row has room for it."""
+    return "Claude ana" if "Claude ana" in me.text() else "Cld ana"
+
+
 def still(me, columns):
     """The words above the usage, without the times and who waits, which go on by themselves.
     Beside the first column stands a preview, and it follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
-    above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
+    above = " ".join(rows).split("USAGE")[0]
+    return re.sub(r"\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -45,7 +50,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 mission active", "Allow once", "3 working", "2 done", "Usage read now", within=40)
+    me.sees("1 mission active", "Allow once", "3 working", "2 done", "ready", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)

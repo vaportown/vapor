@@ -136,7 +136,7 @@ def codex_chapter(home):
     home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
     me = home.screen()
     me.size(*home.window)
-    me.sees("Codex ana", "Codex ben")
+    me.sees("Codex ana", " ben ")
     me.tap("Settings")
     me.sees("[ ] Summarize sessions", "Claude, Codex, or", "Antigravity, at most 20 cents a day.")
     me.picture("readers")

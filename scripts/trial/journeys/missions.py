@@ -39,7 +39,7 @@ def from_brief_to_archive(home):
     me.tap("Keep the suite green", cols=52)  # The preview beside the list has the title, too.
     me.sees("Open", "Pause", "Archive")
     me.picture("opened")
-    home.check("Claude ana" in me.text() and "Codex ana" in me.text(), "the usage goes away although there is room for it")
+    home.check("Cld ana" in me.text() and "Cdx ana" in me.text(), "the usage goes away although there is room for it")
     me.tap("Pause")
     me.sees("paused")
     me.picture("paused")

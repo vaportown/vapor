@@ -192,14 +192,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // Nine logins, at the sizes that decide how their rows look, and with one of them open.
     let nine = [
         ("nine", "nine", "", "", ""),
-        (
-            "nine-login",
-            "nine",
-            "",
-            "up up up up up up up up up enter",
-            "",
-        ),
-        ("nine-empty", "nine", "", "up up up up up up up enter", ""),
+        ("nine-row", "nine", "@claude-alex", "esc", ""),
+        ("nine-login", "nine", "@claude-alex", "", ""),
+        ("nine-empty", "nine", "2×0", "", ""),
     ];
     let usage = [
         (36, 24, false),
@@ -327,7 +322,7 @@ impl Shot {
         let of = |words: &str| {
             let id = words.strip_prefix('@');
             let login = |id| home.usage.logins.iter().find(|login| login.id == id);
-            let code = id.and_then(login).map(|login| login.code.clone());
+            let code = id.and_then(login).map(|login| format!(" {} ", login.code));
             code.unwrap_or_else(|| words.to_owned())
         };
         let (tap, point) = (of(&self.tap), of(&self.point));
