@@ -3076,7 +3076,7 @@ mod tests {
 
     #[test]
     fn the_name_and_the_flags_of_the_old_screen_open_the_new_one() {
-        let tui = |flags: &[&str]| parse_args(vec_s(&[&["tui"], flags].concat()));
+        let tui = |flags: &[&str]| parse_args(vec_s(&[&["tui"][..], flags].concat()));
         for flags in [
             &[][..],
             &["--graphics"],

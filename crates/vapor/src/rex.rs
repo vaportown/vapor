@@ -180,14 +180,9 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    #[tokio::test]
-    async fn empty_terminal_link_is_rejected_before_rex_lookup() {
-        assert!(
-            open_terminal_link("  ")
-                .await
-                .unwrap_err()
-                .contains("empty URL")
-        );
+    #[test]
+    fn an_empty_link_is_refused_before_rex_is_looked_up() {
+        assert!(open_url_via_rex("  ").unwrap_err().contains("empty URL"));
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
