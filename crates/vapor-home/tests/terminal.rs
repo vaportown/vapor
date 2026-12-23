@@ -366,10 +366,12 @@ fn time_the_first_frame_and_each_key() {
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
-    let (mut first, mut keys) = (Vec::new(), Vec::new());
+    let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
         let start = Instant::now();
         let mut window = Window::open("silent", 80, 30, Some(&saved));
+        window.until("the program", |w| w.count("running 1 test") == 1);
+        program.push(start.elapsed());
         window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
@@ -391,7 +393,8 @@ fn time_the_first_frame_and_each_key() {
         times.sort_unstable();
         times[times.len() * 95 / 100].as_secs_f64() * 1_000.0
     };
-    let (first, keys) = (p95(first), p95(keys));
+    let (program, first, keys) = (p95(program), p95(first), p95(keys));
+    println!("The system needed {program:.2} ms to start the program.");
     println!("PERF_METRIC home_first_frame_ms_p95={first:.2}");
     println!("PERF_METRIC home_key_to_frame_ms_p95={keys:.2}");
 }

@@ -54,7 +54,7 @@ step() { # name, command...
 speed() {
   [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
   step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
-  grep -o 'PERF_METRIC .*' "$RUNNER_TEMP/speed.log" >> "$out"
+  grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out"
 }
 
 case "$1" in
