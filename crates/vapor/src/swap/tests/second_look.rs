@@ -358,7 +358,7 @@ fn a_fresh_refusal_counts_until_the_client_starts_work() {
     let mut tracker = StatusTracker::new(session.clone(), Instant::now(), pace);
     for n in 1..=3 {
         client.draw(CLAUDE_IDLE.as_bytes());
-        attempts.submitted(&client, router.selection().generation, pace);
+        attempts.submitted(&client, router.selection().generation);
         client.draw(CLAUDE_LIMIT_WAIT.as_bytes());
         assert!(matches!(
             attempts.observe(
@@ -382,7 +382,7 @@ fn a_fresh_refusal_counts_until_the_client_starts_work() {
             assert!(event.is_none());
         }
     }
-    attempts.submitted(&client, router.selection().generation, pace);
+    attempts.submitted(&client, router.selection().generation);
     client.draw(CLAUDE_WORKING.as_bytes());
     assert!(matches!(
         attempts.observe(

@@ -167,7 +167,6 @@ pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
 }
 
 pub(super) const UNSENT: &str = "Vapor couldn't continue the turn. Check the editor.";
-const UNCONFIRMED: &str = "The client hasn't started work after the reset. Check the session.";
 const REFUSED: &str =
     "The client refused to continue three times although this login has room. Check the session.";
 
@@ -187,8 +186,6 @@ struct Sent {
     epoch: u64,
     at_ms: u64,
     next: Instant,
-    warn: Instant,
-    warned: bool,
 }
 
 pub(super) enum Response {
@@ -198,19 +195,18 @@ pub(super) enum Response {
 }
 
 impl Attempts {
+    #[cfg(test)]
     pub(super) fn pending(&self) -> bool {
         self.sent.is_some()
     }
 
-    pub(super) fn submitted(&mut self, client: &LivePty, generation: u64, pace: Pace) {
+    pub(super) fn submitted(&mut self, client: &LivePty, generation: u64) {
         let now = Instant::now();
         self.sent = Some(Sent {
             generation,
             epoch: client.screen.screen_epoch(),
             at_ms: unix_ms(SystemTime::now()),
             next: now,
-            warn: now + pace.answer_grace * 2,
-            warned: false,
         });
     }
 
@@ -257,10 +253,6 @@ impl Attempts {
             }
             Response::Refused
         } else {
-            if !sent.warned && now >= sent.warn {
-                sent.warned = true;
-                report(tracker, UNCONFIRMED);
-            }
             Response::Waiting
         }
     }
@@ -295,6 +287,36 @@ impl LivePty {
     /// Check both writes under the input writer lock. Terminal replies don't
     /// change the person's selection, even if they arrive between the writes.
     pub(super) fn continue_the_turn(
+        &mut self,
+        host: &mut impl Write,
+        input: MenuSelection<'_>,
+        config: &RunnerConfig,
+    ) -> Result<bool, String> {
+        self.blocked_handoff = None;
+        if self.keeper.as_ref().is_some_and(|k| !k.entered) {
+            // A limit interrupted the handoff before Enter. Finish that
+            // same prompt instead of replacing it with a continuation.
+            return Ok(false);
+        }
+        let mut keep = keeper::Keeper::new(
+            keeper::Kind::Own,
+            CONTINUE_PROMPT,
+            input.generation,
+            Instant::now(),
+        );
+        if let Some(previous) = self.keeper.take() {
+            keep.rest = previous.waiting();
+        }
+        let pastes = self.pastes_written.get();
+        let entered = self.send_continuation(host, input, config)?;
+        if self.blocked_handoff.is_none() {
+            keep.wrote(self.pastes_written.get() != pastes, entered, Instant::now());
+            self.keeper = Some(Box::new(keep));
+        }
+        Ok(entered)
+    }
+
+    fn send_continuation(
         &mut self,
         host: &mut impl Write,
         input: MenuSelection<'_>,

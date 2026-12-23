@@ -2753,6 +2753,7 @@ exec perl -MIO::Select -MTime::HiRes=sleep -e '
         let draft = samples::CLAUDE_IDLE.replace("❯ ", "❯ %.38s");
         fs::write(dir.join("idle.frame"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("draft.frame"), draft).unwrap();
+        fs::write(dir.join("working.frame"), samples::CLAUDE_WORKING).unwrap();
         write_executable_script(
             &ready,
             r#"#!/usr/bin/env perl
@@ -2769,8 +2770,8 @@ $term->setlflag(0);
 $term->setcc(VMIN, 0);
 $term->setcc(VTIME, 30);
 $term->setattr(0, TCSANOW) or exit 2;
-@ARGV = ("idle.frame", "draft.frame");
-my ($idle, $draft) = do { local $/; <> };
+@ARGV = ("idle.frame", "draft.frame", "working.frame");
+my ($idle, $draft, $working) = do { local $/; <> };
 open my $out, ">", "received" or exit 6;
 my $handoff;
 print $idle;
@@ -2782,6 +2783,8 @@ for (1..3) {
     sysread(STDIN, my $key, 1) or exit 4;
     exit 4 unless $key eq "\r";
     print $out "$line\n" or exit 6;
+    print $working;
+    select undef, undef, undef, 0.20;
     print $idle;
 }
 close $out or exit 6;
@@ -3710,10 +3713,10 @@ exit 0
             .map(|entry| entry.path())
             .find(|path| path.extension().is_some_and(|ext| ext == "json"))
             .expect("saved handoff file");
-        assert!(captured.contains(&format!(
-            "Resume from the handoff file at {}",
-            bundle.display()
-        )));
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
+            "{captured}"
+        );
         assert!(statuses.iter().all(|(_, message)| {
             !message.is_some_and(|text| text.contains(&*bundle.to_string_lossy()))
         }));
@@ -3749,103 +3752,42 @@ exit 0
         );
     }
 
-    fn real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it() {
+    // [limit.wait] Three swallowed Enters must cost no extra paste or human input.
+    fn real_pty_rotation_retries_three_swallowed_enters() {
         let dir = unique_temp_dir("rotation-draft");
-        // Mark startup busy before drawing the empty editor. If the PTY
-        // splits the frame after the prompt, a later working report would
-        // be new work and would correctly cancel the switch. Only work
-        // after the person submits the draft can clear the hold.
-        let idle = frame_file(
-            &dir,
-            "idle",
-            &format!(
-                "\x1b[?2004h{}{}{}",
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, ""),
-                samples::CLAUDE_IDLE,
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Idle, "")
-            ),
-        );
-        let draft = frame_file(
-            &dir,
-            "draft",
-            &samples::CLAUDE_IDLE.replace("❯ ", "❯ You are continuing an active coding session"),
-        );
-        let working = frame_file(
-            &dir,
-            "working",
-            &format!(
-                "{}{}",
-                samples::CLAUDE_WORKING,
-                vapor_vt::encode_osc_7501(vapor_vt::ProgramStatus::Working, "")
-            ),
-        );
-        let script = dir.join("mock_claude_b.sh");
-        // The first Enter leaves a visible draft. Even a full repaint cannot
-        // prove it was missed. Require exactly one Enter before the person
-        // verifies the warning, edits the draft and submits it.
-        // Draw before the first Enter. Launching a shell pipeline per key
-        // can turn this into the late first echo case on a busy runner.
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         write_executable_script(
-            &script,
+            &dir.join("mock_claude_b.sh"),
             &format!(
                 r#"#!/bin/sh
 {WATCHDOG}
 stty raw -echo
-perl -e '
-  {REPLACEMENT_FRAMES}
-  sub key {{ sysread(STDIN, my $key, 1) == 1 or exit 2; return $key }}
-  my $text = "";
-  until ($text =~ /\e\[201~\z/) {{
-    sysread(STDIN, my $chunk, 64) or exit 3;
-    $text .= $chunk;
-    exit 3 if $text =~ /\r/ || length($text) > 65536;
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  print $idle;
+  {PASTED_LINE}
+  my $draft = $idle;
+  $line =~ s/(.{{64}})/$1\r\n  /g;
+  $draft =~ s/❯ /❯ $line/;
+  print $draft;
+  for (1..4) {{
+    {SEPARATE_ENTER}
   }}
-  exit 3 unless $text =~ /\A\e\[200~You are continuing /;
-  print $draft;
-  exit 4 unless key() eq "\r";
-  print $draft;
-  exit 5 unless key() eq "r" && key() eq "\r";
-  print $working;
-  exit 6 unless key() eq "x";
-' '{idle}' '{draft}' '{working}'
+  print $working, "\r\nFOUR_ENTERS";
+' '{idle}' '{working}'
 "#
             ),
         );
-        let (tx, rx) = std::sync::mpsc::channel();
         let (events, sink) = event_log();
-        // The original client can report work before it hits its limit.
-        // A key then would count as a person taking over and cancel the swap.
-        let swapped = AtomicBool::new(false);
-        run_blocked_handoff(
-            &dir,
-            ProviderKind::Claude,
-            ANSWER_STEP,
-            Some(rx),
-            move |event| {
-                if matches!(&event, PoolEvent::HandoffCommitted(_)) {
-                    swapped.store(true, Ordering::Relaxed);
-                }
-                if let PoolEvent::SessionStatus { activity, .. } = &event
-                    && swapped.load(Ordering::Relaxed)
-                {
-                    match activity {
-                        SessionActivity::NeedsYou => {
-                            let _ = tx.send(vec![b'r', b'\r']);
-                        }
-                        SessionActivity::Working => {
-                            let _ = tx.send(vec![b'x']);
-                        }
-                        SessionActivity::Idle => {}
-                    }
-                }
-                sink(event);
-            },
-        );
-        let events = events.lock().unwrap();
-        let statuses = handoff_statuses(&events);
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, QUICK_STEP, None, sink);
+        assert!(captured.contains("FOUR_ENTERS"), "{captured}");
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message)), (SessionActivity::Working, None)] if message.contains("check whether the handoff was submitted")),
-            "status after the swap: {statuses:?}"
+            !handoff_statuses(&events.lock().unwrap())
+                .iter()
+                .any(|(activity, _)| *activity == SessionActivity::NeedsYou)
         );
     }
 
@@ -3873,7 +3815,9 @@ perl -e '
         let events = events.lock().unwrap();
         let statuses = handoff_statuses(&events);
         assert!(
-            matches!(statuses.as_slice(), [(SessionActivity::NeedsYou, Some(message))] if message.contains("redrawing")),
+            !statuses
+                .iter()
+                .any(|(activity, _)| *activity == SessionActivity::NeedsYou),
             "{statuses:?}"
         );
         assert!(captured.contains("AFTER_REDRAW=[]"), "{captured}");
@@ -3997,10 +3941,39 @@ perl -0777 -MIO::Select -e '
     }
 
     fn real_pty_rotation_leaves_a_new_question_alone_before_first_enter() {
-        check_handoff_response(
-            ProviderKind::Claude,
-            samples::CLAUDE_FOLDER_QUESTION,
-            "editor changed",
+        let dir = unique_temp_dir("rotation-question");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let question = frame_file(&dir, "question", samples::CLAUDE_FOLDER_QUESTION);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 40
+perl -0777 -MIO::Select -e '
+    use strict;
+    $| = 1;
+    my ($idle, $question, $working) = <>;
+    print $idle;
+    {PASTED_LINE}
+    print $question;
+    exit 5 if IO::Select->new(\*STDIN)->can_read(1.3);
+    my $visible = substr($line, 0, 38);
+    $idle =~ s/❯ /❯ $visible/;
+    print $idle;
+    {SEPARATE_ENTER}
+    print $working, "\r\nSENT_AFTER_QUESTION";
+' '{idle}' '{question}' '{working}'
+"#
+            ),
+        );
+        let (_, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, ANSWER_STEP, None, sink);
+        assert!(captured.contains("SENT_AFTER_QUESTION"), "{captured}");
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
+            "{captured}"
         );
     }
 
@@ -4009,7 +3982,7 @@ perl -0777 -MIO::Select -e '
             "❯ ",
             "❯ You are continuing an active coding session\r\n  but this is a different draft",
         );
-        check_handoff_response(ProviderKind::Claude, &other, "submitted");
+        check_handoff_response(ProviderKind::Claude, &other, "editor changed");
     }
 
     fn check_handoff_response(provider: ProviderKind, response: &str, reason: &str) {
@@ -4023,15 +3996,14 @@ perl -0777 -MIO::Select -e '
                 samples::CLAUDE_IDLE
             },
         );
-        let after_enter = response != samples::CLAUDE_FOLDER_QUESTION;
-        // Vapor reports a reply it cannot read as unconfirmed, as it would a late reply.
+        // A reply Vapor cannot read may still be followed by an acknowledgement.
         let step = if reason == "submitted" {
             QUICK_STEP
         } else {
             ANSWER_STEP
         };
         let response = frame_file(&dir, "response", response);
-        let handoff = first_handoff_frame(&idle, &response, after_enter);
+        let handoff = first_handoff_frame(&idle, &response, true);
         write_executable_script(
             &dir.join("mock_claude_b.sh"),
             &format!(
@@ -4088,10 +4060,20 @@ perl -0777 -MIO::Select -e '
                 "the session did not say it waits: {captured}"
             );
         }
-        assert!(
-            matches!(statuses.first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains(reason)),
-            "{statuses:?}"
-        );
+        if limited || reason == "editor changed" {
+            assert!(
+                statuses
+                    .iter()
+                    .any(|(activity, detail)| *activity == SessionActivity::NeedsYou
+                        && detail.is_some_and(|message| message.contains(reason))),
+                "{statuses:?}"
+            );
+        } else {
+            assert!(
+                !captured.contains("Resume from the handoff file at"),
+                "{captured}"
+            );
+        }
         assert!(
             captured.contains("AFTER_RESPONSE=[]"),
             "unexpected input: {captured}"
@@ -4143,7 +4125,7 @@ perl -0777 -MIO::Select -e '
         );
         let events = events.lock().unwrap();
         assert!(
-            matches!(handoff_statuses(&events).first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains("empty prompt"))
+            matches!(handoff_statuses(&events).first(), Some((SessionActivity::NeedsYou, Some(message))) if message.contains("editor changed"))
         );
     }
 
@@ -4251,18 +4233,10 @@ perl -0777 -MIO::Select -e '
             focus: None,
             colour: None,
         };
-        let committed = std::sync::atomic::AtomicBool::new(false);
         let outcome = runner
             .with_event_callback(move |event| {
-                match &event {
-                    PoolEvent::HandoffCommitted(_) => committed.store(true, Ordering::Relaxed),
-                    PoolEvent::SessionStatus {
-                        activity: SessionActivity::NeedsYou,
-                        ..
-                    } if committed.swap(false, Ordering::Relaxed) => {
-                        (&ack).write_all(b"blocked\n").unwrap();
-                    }
-                    _ => {}
+                if matches!(&event, PoolEvent::HandoffCommitted(_)) {
+                    (&ack).write_all(b"committed\n").unwrap();
                 }
                 sink(event);
             })
@@ -4323,6 +4297,7 @@ perl -0777 -MIO::Select -e '
         [ \"$key\" = \"$(printf '\\r')\" ] || exit 4";
 
     const KEYS_AFTER_HOLD: &str = "IFS= read -r ack < hold.fifo || exit 2\n\
+        sleep 1.3\n\
         stty raw -echo min 0 time 0\n\
         more=$(dd bs=65536 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')";
 
@@ -7925,9 +7900,8 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             AccountId("codex:b".to_string()),
             "{captured}"
         );
-        assert_eq!(
-            captured.contains("Resume from the handoff file at"),
-            matches!(startup, CodexStartup::Erased | CodexStartup::PasteCount),
+        assert!(
+            !captured.contains("Resume from the handoff file at"),
             "{captured}"
         );
         assert!(
@@ -8824,7 +8798,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         check_warning_recap(Replacement::InstantAnswer);
     }
 
-    fn real_pty_codex_warning_flags_a_cleared_editor_without_started_work() {
+    fn real_pty_codex_warning_waits_after_a_cleared_editor_without_started_work() {
         check_warning_recap(Replacement::SilentClear);
         check_warning_recap(Replacement::RepaintAfterReceipt);
         check_warning_recap(Replacement::FirstEchoAfterReceipt);
@@ -9588,7 +9562,7 @@ perl -0777 -e '
             // Exercise the ordinary idle delay with a shorter client lifetime.
             config.pace.idle_recheck = Duration::from_secs(20);
         } else if late || (silent && !logged) {
-            // Let the normal verification window close before the receipt.
+            // The receipt can arrive after the ordinary answer grace period.
             config.pace.answer_grace = Duration::from_millis(400);
             config.pace.idle_recheck = Duration::from_millis(120);
         }
@@ -9786,21 +9760,13 @@ perl -0777 -e '
                 return;
             }
             let log = events.lock().unwrap();
-            let warning = |e: &PoolEvent| {
-                matches!(
-                    e, PoolEvent::SessionStatus {activity: SessionActivity::NeedsYou, attention: Some(why), ..}
-                    if why.message.contains("check whether the handoff was submitted")
-                )
-            };
-            let question = log.iter().position(|e| matches!(e,
+            assert!(log.iter().any(|e| matches!(e,
                 PoolEvent::SessionStatus { activity: SessionActivity::NeedsYou, attention: Some(why), .. }
-                if why.kind == AttentionKind::Question)).expect("the live question takes precedence");
-            assert!(log[..question].iter().any(warning), "{output}");
+                if why.kind == AttentionKind::Question)), "the live question takes precedence");
             assert!(
-                log[question + 1..].iter().any(warning),
-                "an unanswered handoff still needs attention after the panel closes: {log:?}"
+                !output.contains("Resume from the handoff file at"),
+                "{output}"
             );
-            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
             return;
         }
         if partial {
@@ -9808,7 +9774,10 @@ perl -0777 -e '
             assert_eq!(bundle.recent_turns[2].text, "Read the build report.");
         }
         if late {
-            assert_eq!(output.matches("Resume from the handoff file at").count(), 1);
+            assert!(
+                !output.contains("Resume from the handoff file at"),
+                "{output}"
+            );
         }
         if over_budget || unverified || (partial && !dated) || early_refusal {
             assert!(prompts.is_empty());
@@ -10091,12 +10060,9 @@ perl -0777 -e '
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
-        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
-        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
-        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
@@ -10144,7 +10110,7 @@ perl -0777 -e '
         real_pty_codex_warning_recovers_a_late_receipt_without_typing_twice,
         real_pty_codex_warning_reviews_a_recap_written_silently_after_idle,
         real_pty_codex_warning_keeps_the_answer_when_a_turn_fails_before_the_prompt_is_logged,
-        real_pty_codex_warning_flags_a_cleared_editor_without_started_work,
+        real_pty_codex_warning_waits_after_a_cleared_editor_without_started_work,
         real_pty_codex_warning_settles_with_a_live_terminal_title,
         real_pty_codex_warning_recaps_then_reviews_the_original_answer,
         real_pty_codex_warning_keeps_instructions_from_before_a_correction,
@@ -10222,7 +10188,10 @@ perl -0777 -e '
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
         real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw,
-        real_pty_rotation_reports_an_unsent_handoff_until_the_person_submits_it,
+        real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
+        real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
+        real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_rotation_retries_three_swallowed_enters,
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
         real_pty_escalates_a_hard_floor_command_without_a_key,

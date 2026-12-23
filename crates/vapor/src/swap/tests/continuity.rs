@@ -52,6 +52,8 @@ fn only_complete_terminal_replies_preserve_the_handoff() {
         b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\",
         b"\x1b]12;rgb:f/F/f\x07",
         b"\x1b[24;1R",
+        b"\x1b[8;24;80t",
+        b"\x1b[3;0;0t",
         b"\x1b[?62;4;6;22c",
         b"\x1b[>0;276;0c",
         b"\x1b[?2026;2$y",
@@ -754,7 +756,8 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
             pty.screen.visible_lines()
         );
         // A delivery warning must not hide the client's live question.
-        pty.blocked_handoff = PromptDelivery::Unconfirmed.blocked("fixture", false);
+        pty.blocked_handoff =
+            PromptDelivery::Refused(TypedTextRefused::Control).blocked("fixture", false);
         assert!(matches!(
             pty.pending_question(&view, false),
             Some(ScreenQuestion::Answer)
@@ -812,7 +815,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
 }
 
 #[test]
-fn only_a_delayed_first_echo_can_retry_enter() {
+fn a_late_echo_never_receives_an_immediate_second_enter() {
     struct LateEcho {
         output: ScriptedReader,
         frames: Vec<Vec<u8>>,
@@ -836,46 +839,36 @@ fn only_a_delayed_first_echo_can_retry_enter() {
     let draft = vapor_vt::samples::CLAUDE_IDLE.replace("❯ ", "❯ Resume the guide check");
     let idle = vapor_vt::samples::CLAUDE_IDLE;
     let working = vapor_vt::samples::CLAUDE_WORKING;
-    let cases = [
-        (String::new(), 2),
-        (format!("\x1b[?2026h{menu}\x1b[?2026l"), 1),
-        (menu.to_owned(), 1),
-        (format!("{draft}{}", vapor_vt::samples::CLAUDE_IDLE), 1),
+    let standard = [
+        (String::new(), None),
+        (format!("\x1b[?2026h{menu}\x1b[?2026l"), None),
+        (menu.to_owned(), None),
+        (format!("{draft}{idle}"), None),
         (
-            format!(
-                "\x1b[?2026h{draft}\x1b[?2026l\x1b[?2026h{}\x1b[?2026l",
-                vapor_vt::samples::CLAUDE_IDLE
-            ),
-            1,
+            format!("\x1b[?2026h{draft}\x1b[?2026l\x1b[?2026h{idle}\x1b[?2026l"),
+            None,
         ),
         (
             "\x1b]7501;state=blocked:kind=question\x07\x1b]7501;state=idle\x07".to_owned(),
-            1,
+            None,
         ),
-    ];
-    let standard = cases
-        .into_iter()
-        .map(|(p, n)| (p, None, n))
-        .chain([
-            (String::new(), Some(working), 1),
-            (String::new(), Some(idle), 1),
-            (String::new(), Some(menu), 1),
-        ])
-        .map(|(prefix, before, n)| (vec![format!("{prefix}{draft}").into_bytes()], before, n));
+        (String::new(), Some(working)),
+        (String::new(), Some(idle)),
+        (String::new(), Some(menu)),
+    ]
+    .into_iter()
+    .map(|(prefix, before)| (vec![format!("{prefix}{draft}").into_bytes()], before));
     let partial = b"\x1b[4;3HResume ".to_vec();
-    let rest = b"the guide check".to_vec();
     let split = [
-        (vec![partial.clone(), rest], None, 2),
-        (vec![partial.clone()], None, 1),
+        (vec![partial.clone(), b"the guide check".to_vec()], None),
+        (vec![partial.clone()], None),
         (
             vec![partial, idle.as_bytes().to_vec(), draft.as_bytes().to_vec()],
             None,
-            1,
         ),
         (
             vec![b"\x1b[4;3HOther".to_vec(), draft.as_bytes().to_vec()],
             None,
-            1,
         ),
     ];
     let clipped = idle.replace("❯ ", "❯ You are continuing an active coding session");
@@ -885,13 +878,12 @@ fn only_a_delayed_first_echo_can_retry_enter() {
     );
     let long_line = "You are continuing an active coding session and should not publish";
     let long = [
-        (vec![clipped.as_bytes().to_vec()], None, 2),
+        (vec![clipped.as_bytes().to_vec()], None),
         (
             vec![full.as_bytes().to_vec(), clipped.as_bytes().to_vec()],
             None,
-            1,
         ),
-        (vec![full.as_bytes().to_vec()], Some(clipped.as_str()), 1),
+        (vec![full.as_bytes().to_vec()], Some(clipped.as_str())),
     ];
     let short = standard
         .chain(split)
@@ -899,9 +891,8 @@ fn only_a_delayed_first_echo_can_retry_enter() {
     let long = long
         .into_iter()
         .map(|case| (long_line, full.as_str(), case));
-    for (index, (line, echo, (frames, before_retry, expected))) in short.chain(long).enumerate() {
+    for (index, (line, echo, (frames, before_retry))) in short.chain(long).enumerate() {
         let (mut pty, tx, _, pace) = idle_handoff_client();
-        assert!(pty.may_retry_first_echo());
         let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         pty.writer = Arc::new(Mutex::new(Box::new(LateEcho {
             output: tx.clone(),
@@ -920,11 +911,7 @@ fn only_a_delayed_first_echo_can_retry_enter() {
                 false
             })
             .unwrap();
-        assert_eq!(
-            pty.enters_written.get(),
-            expected,
-            "case {index}: {outcome:?}"
-        );
+        assert_eq!(pty.enters_written.get(), 1, "case {index}: {outcome:?}");
     }
 }
 
@@ -1032,85 +1019,158 @@ fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     }
 }
 
+// [limit.wait] No retries during a menu or an incomplete synchronized redraw.
 #[test]
-fn an_overdue_handoff_sees_the_receipt_before_the_next_idle_poll() {
-    for signal in ["silent", "redraw", "idle_reader"] {
+fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
+    use vapor_vt::samples::{CLAUDE_FOLDER_QUESTION, CLAUDE_IDLE};
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Own, CONTINUE_PROMPT, 0, now);
+    keep.wrote(true, false, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.selection(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    pty.draw(b"\x1b[?2026h");
+    for second in 0..60 {
+        assert!(tick(&mut pty, second) == keeper::Update::Waiting);
+        assert!(pty.blocked_handoff.is_none());
+    }
+    pty.draw(format!("{CLAUDE_FOLDER_QUESTION}\x1b[?2026l").as_bytes());
+    assert!(tick(&mut pty, 60) == keeper::Update::Waiting);
+    assert!(written.text().is_empty());
+    let wrapped = CONTINUE_PROMPT.replace("result. Check", "result.\r\n  Check");
+    let draft = CLAUDE_IDLE.replace("❯ ", &format!("❯ {wrapped}"));
+    pty.draw(draft.as_bytes());
+    for (at, count) in [
+        (61, 1),
+        (62, 2),
+        (64, 2),
+        (65, 3),
+        (74, 3),
+        (75, 4),
+        (104, 4),
+        (105, 5),
+        (164, 5),
+        (165, 6),
+    ] {
+        tick(&mut pty, at);
+        assert_eq!(written.text(), "\r".repeat(count), "at {at}");
+    }
+    router.forward(b"x");
+    assert!(tick(&mut pty, 225) == keeper::Update::Notice);
+    assert!(pty.blocked_handoff.is_some());
+    assert!(pty.keeper.is_none());
+    assert_eq!(written.text(), format!("{}x", "\r".repeat(6)));
+}
+
+#[test]
+fn only_a_readable_record_and_twenty_idle_seconds_allow_one_replacement_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("rollout.jsonl");
+    let (mut pty, _tx, written, pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let mut reader = FailureReader::new(&pty, "/work");
+    reader.child_pid = Some(42);
+    reader.probed_output = Some(pty.last_change);
+    reader.tree_path = Some(log.clone());
+    let mut config = RunnerConfig::new(pty.provider, "/work");
+    config.pace = pace;
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::new(keeper::Kind::Queued, "Run the checks", 0, now);
+    keep.wrote(true, false, now);
+    pty.keeper = Some(Box::new(keep));
+    let mut tick = |pty: &mut LivePty, seconds| {
+        pty.keep_prompt(
+            &mut io::sink(),
+            router.selection(),
+            &config,
+            &mut reader,
+            &ScreenView::read(pty),
+            now + Duration::from_secs(seconds),
+        )
+        .unwrap()
+    };
+    let clean = "{\"type\":\"session_meta\"}\n";
+    fs::write(&log, clean).unwrap();
+    tick(&mut pty, 0);
+    tick(&mut pty, 19);
+    fs::write(&log, "{\"type\":").unwrap();
+    tick(&mut pty, 20);
+    assert!(written.text().is_empty());
+    fs::write(&log, clean).unwrap();
+    tick(&mut pty, 21);
+    tick(&mut pty, 22);
+    tick(&mut pty, 43);
+    assert_eq!(written.text(), "Run the checks\r");
+    assert!(pty.blocked_handoff.is_none());
+    assert!(tick(&mut pty, 600) == keeper::Update::Notice);
+    assert!(tick(&mut pty, 601) == keeper::Update::Waiting);
+    assert!(pty.blocked_handoff.is_some());
+    pty.draw(vapor_vt::samples::CODEX_WORKING.as_bytes());
+    assert!(matches!(tick(&mut pty, 602), keeper::Update::Accepted(_)));
+    assert!(pty.blocked_handoff.is_none());
+    assert_eq!(written.text(), "Run the checks\r");
+}
+
+#[test]
+fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
+    for visible in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("rollout.jsonl");
-        let (mut pty, _tx, written, pace) = idle_handoff_client();
-        let source = pty.account.clone();
+        let (mut pty, _tx, written, _) = idle_handoff_client();
         pty.provider = ProviderKind::Codex;
         pty.account.provider = ProviderKind::Codex;
         pty.account.id = AccountId("codex:late".into());
         pty.started_at = UNIX_EPOCH;
-        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
-        let action = stage::HandoffAction::Recap;
-        let mut bundle = claude::ClaudeAdapter::build_session_handoff(
-            &SessionId("fixture".into()),
-            &pty.cwd,
-            &source,
-            &pty.account,
-            "Check both builds.",
-            dir.path(),
-            stage::HandoffSource {
-                path: None,
-                action,
-                previous: None,
-            },
-        )
-        .unwrap();
-        bundle.continuation_prompt = "Read the saved answer.".into();
-        let check = DeliveryCheck::after(PromptDelivery::Sent { enters: 1 }, &pty, pace, true);
-        assert!(check.is_some());
-        let mut pending = PendingHandoff {
-            bundle: Box::new(bundle),
-            check,
-            action,
-            completed: None,
-            generation: 0,
-            submission: Submission::Submitted,
-        };
+        let text = "Read the saved answer.";
+        let idle = vapor_vt::samples::CODEX_IDLE;
+        if visible {
+            pty.draw(idle.replace("Ask Codex to do anything", text).as_bytes());
+        } else {
+            pty.draw(idle.as_bytes());
+        }
         let mut reader = FailureReader::new(&pty, &pty.cwd);
         reader.child_pid = Some(42);
         reader.probed_output = Some(pty.last_change);
         reader.tree_path = Some(log.clone());
-        let idle = ScreenView::read(&pty);
+        let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+        fs::write(&log, format!("{user}\n")).unwrap();
         let now = Instant::now();
-        let write = |prompt: &str| {
-            let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":prompt}});
-            let end = serde_json::json!({"type":"event_msg","timestamp":"2026-12-12T01:00:12.000Z","payload":{"type":"task_complete","turn_id":"new","last_agent_message":"The first build passed."}});
-            fs::write(&log, format!("{user}\n{end}\n")).unwrap();
-        };
-        write("A different request.");
-        let due = now + Duration::from_secs(88);
+        let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
+        keep.wrote(true, true, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let result = pty
+            .keep_prompt(
+                &mut io::sink(),
+                router.selection(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(88),
+            )
+            .unwrap();
         assert!(matches!(
-            pending.verify(&pty, &idle, &mut reader, due, pace),
-            HandoffNotice::Show
+            result,
+            keeper::Update::Accepted(keeper::Kind::Handoff)
         ));
-        assert!(pending.check.is_some());
-        // Default pacing has switched from the first 86 seconds of watching
-        // to a 20 second idle delay. The client can finish during that gap.
-        write("Read the saved answer.");
-        let arrived = now + Duration::from_secs(94);
-        let probe = match signal {
-            "silent" => arrived,
-            "redraw" => {
-                pty.last_output = due + Duration::from_secs(1);
-                pty.last_output + pace.output_quiet
-            }
-            _ => {
-                assert!(reader.read_fresh_usage_limit(pty.last_change).is_none());
-                due + Duration::from_secs(1)
-            }
-        };
-        assert!(
-            matches!(
-                pending.verify(&pty, &idle, &mut reader, probe, pace),
-                HandoffNotice::Clear
-            ),
-            "{signal}"
-        );
-        assert!(pending.check.is_none());
+        assert!(pty.keeper.is_none());
         assert!(written.text().is_empty());
     }
 }
@@ -1893,39 +1953,6 @@ fn codex_in_flight_probe_returns_pending_not_no_transcript() {
         CompletedTurnRead::Pending
     ));
 }
-#[test]
-fn a_confirmed_switch_leaves_nothing_to_verify() {
-    let dir = tempfile::tempdir().unwrap();
-    let session = SessionId("fixture".into());
-    let source = claude_account("claude:first", dir.path(), AccountReadiness::Ready);
-    let target = claude_account("claude:next", dir.path(), AccountReadiness::Ready);
-    let action = stage::HandoffAction::Resume;
-    let bundle = claude::ClaudeAdapter::build_session_handoff(
-        &session,
-        dir.path().to_str().unwrap(),
-        &source,
-        &target,
-        "Earlier edit",
-        dir.path(),
-        stage::HandoffSource {
-            path: None,
-            action,
-            previous: None,
-        },
-    )
-    .unwrap();
-    // Confirmation clears the delivery check. Retain the bundle for a later limit.
-    let history = PendingHandoff {
-        bundle: Box::new(bundle),
-        check: None,
-        action,
-        completed: None,
-        generation: 0,
-        submission: Submission::Submitted,
-    };
-    assert!(!handoff_verification_pending(Some(&history)));
-}
-
 #[test]
 fn a_conflict_cannot_hide_behind_idle_before_a_paste_or_enter() {
     let idle = vapor_vt::samples::CLAUDE_IDLE;

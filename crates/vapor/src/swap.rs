@@ -20,10 +20,8 @@ use limit::{CodexLimit, LimitHold, LimitLatch};
 mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
-use delivery::{
-    DeliveryCheck, Notice as HandoffNotice, RolloutValidation, TranscriptWatch,
-    handoff_verification_pending,
-};
+use delivery::{RolloutValidation, TranscriptWatch};
+mod keeper;
 mod own_login;
 mod program_status;
 mod prompt;
@@ -123,8 +121,6 @@ enum PromptDelivery {
     Sent {
         enters: u32,
     },
-    /// The text is still in the editor after every press of Enter.
-    LeftInEditor,
     /// No reliable redraw or recognized draft confirmed what Enter did.
     Unconfirmed,
     /// The person typed into the client while the prompt was going in; Enter was left to
@@ -224,23 +220,10 @@ impl PromptDelivery {
                     since: Instant::now(),
                     kind: AttentionKind::Limit,
                     message: format!(
-                        "{reason} on {label}. Resume from the handoff file in the terminal scrollback when capacity is available"
+                        "{reason} on {label}. Vapor will try again when a login has room."
                     ),
                 });
             }
-            Self::EditorChanged { typed: false } => (
-                AttentionKind::Question,
-                "the terminal is no longer at an empty prompt. Resume from the handoff file in its scrollback",
-            ),
-            Self::EditorChanged { typed: true } => (
-                AttentionKind::Question,
-                "the editor changed after the handoff was typed. Review the terminal before submitting",
-            ),
-            Self::Unconfirmed => (
-                AttentionKind::Error,
-                "open the terminal to check whether the handoff was submitted",
-            ),
-            Self::LeftInEditor => (AttentionKind::Error, "press Enter to send the handoff"),
             Self::Withheld { typed: false } if paid_menu => (
                 AttentionKind::Permission,
                 "review the paid usage choices in the terminal. The handoff has not been typed",
@@ -253,14 +236,7 @@ impl PromptDelivery {
                 AttentionKind::Permission,
                 "the provider returned a paid usage choice. Review it in the terminal",
             ),
-            Self::Withheld { typed: false } => (
-                AttentionKind::Error,
-                "the screen is still redrawing. Open the terminal to continue the handoff",
-            ),
-            Self::Withheld { typed: true } => (
-                AttentionKind::Error,
-                "the screen is still redrawing. Check the handoff in the terminal before submitting",
-            ),
+            Self::Withheld { .. } | Self::EditorChanged { .. } | Self::Unconfirmed => return None,
         };
         Some(BlockedHandoff {
             since: Instant::now(),
@@ -1240,6 +1216,8 @@ struct LivePty {
     opening_history: Option<u64>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    keeper: Option<Box<keeper::Keeper>>,
+    pastes_written: Cell<u64>,
     settings: Option<settings::Reader>,
     /// Re-enabling continuation must not revive a turn skipped during a limit wait.
     skip_handoff: bool,
@@ -1678,6 +1656,8 @@ impl LivePty {
             screen_reset: false,
             opening_history: None,
             blocked_handoff: None,
+            keeper: None,
+            pastes_written: Cell::new(0),
             skip_handoff: false,
             settings: None,
             heartbeat: None,
@@ -4341,10 +4321,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let input = router.selection();
             match attempts.observe(&active, &view, input, &mut failures, &mut tracker) {
                 own_login::Response::Worked => {
+                    if active
+                        .keeper
+                        .as_ref()
+                        .is_some_and(|k| k.kind == keeper::Kind::Own)
+                        && let Some(done) = active.keeper.take()
+                    {
+                        done.advance(&mut active, Instant::now());
+                    }
                     limit = LimitLatch::default();
                     suppressed_limit_epoch = Some(active.screen.screen_epoch());
                 }
                 own_login::Response::Refused => {
+                    if active
+                        .keeper
+                        .as_ref()
+                        .is_some_and(|k| k.kind == keeper::Kind::Own && k.rest.is_empty())
+                    {
+                        active.keeper = None;
+                    }
                     limit = LimitLatch::default();
                     suppressed_limit_epoch = None;
                 }
@@ -4386,7 +4381,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                         suppressed_limit_epoch = Some(active.screen.screen_epoch());
                         if sent {
-                            attempts.submitted(&active, input.generation, self.config.pace);
+                            attempts.submitted(&active, input.generation);
                             self.limited.borrow_mut().remove(&active.account.id);
                             router.set_at_limit(false);
                         } else if let Some(blocked) = &active.blocked_handoff {
@@ -4398,9 +4393,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 &mut last_osc_status,
                             )?;
                         } else {
-                            own_login::report(&mut tracker, own_login::UNSENT);
+                            tracker.set_hold(None);
                         }
-                    } else if now.duration_since(since) >= self.config.pace.deadline {
+                    } else if now.duration_since(since) >= keeper::DEADLINE {
                         own_login::report(&mut tracker, own_login::UNSENT);
                     }
                 } else if reserve
@@ -4978,9 +4973,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         // limit cut off. The latch takes this Enter into account.
                         if action == stage::HandoffAction::Resume {
                             if active.continue_the_turn(&mut host_out, selection, &self.config)? {
-                                attempts.submitted(&active, selection.generation, self.config.pace);
-                            } else if active.blocked_handoff.is_none() {
-                                own_login::report(&mut tracker, own_login::UNSENT);
+                                attempts.submitted(&active, selection.generation);
                             }
                             view = ScreenView::read(&active);
                         }
@@ -5230,11 +5223,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continuation.client_replaced(unix_ms(active.started_at));
                     followup.client_replaced(unix_ms(active.started_at), selection.generation);
                     pending_handoff = None;
-                    if let SwitchDelivery::Handoff {
-                        bundle,
-                        submission,
-                        check,
-                    } = delivery
+                    if let SwitchDelivery::Handoff { bundle, submission } = delivery
                         && selection.current()
                     {
                         // A partial recap stays a recap across a second limit.
@@ -5254,7 +5243,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         pending_handoff = Some(PendingHandoff {
                             bundle,
-                            check,
                             action,
                             completed,
                             generation: selection.generation,
@@ -5345,6 +5333,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && rotation.phase() == RotationPhase::Running
                 && pending_pty.is_none()
                 && pending_handoff.is_none()
+                && active.keeper.is_none()
                 && park.is_none()
                 && limit == LimitLatch::default()
                 && limit_input.is_none()
@@ -5810,39 +5799,70 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && (answerer.answering(now) || approver.engaged() || active.copier.answering(now));
 
             let had_blocked_handoff = active.blocked_handoff.is_some();
-            if let Some(pending) = &mut pending_handoff
-                && selection.current()
-            {
-                match pending.verify(&active, &view, &mut failures, now, self.config.pace) {
-                    HandoffNotice::Unchanged => {}
-                    HandoffNotice::Clear => active.blocked_handoff = None,
-                    HandoffNotice::Show => {
-                        let blocked = PromptDelivery::Unconfirmed
-                            .blocked(&active.account.label, false)
-                            .expect("an unconfirmed handoff needs attention");
-                        let path = stage::handoff_json_path(
-                            &self.config.handoff_dir,
-                            &pending.bundle.handoff_id,
-                        );
-                        writeln!(
-                            &mut host_out,
-                            "\r\n[vapor] Resume from the handoff file at {}\r",
-                            path.to_string_lossy().escape_debug()
-                        )
-                        .and_then(|()| active.paint_screen(&mut host_out))
-                        .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
-                        emit_osc_force(
-                            &mut host_out,
-                            ProgramStatus::Blocked,
-                            &blocked.message,
-                            &mut last_osc_status,
-                        )?;
-                        active.blocked_handoff = Some(blocked);
+            if active.keeper.is_some() && park.is_none() {
+                let update = active.keep_prompt(
+                    &mut host_out,
+                    router.selection(),
+                    &self.config,
+                    &mut failures,
+                    &view,
+                    now,
+                )?;
+                if update != keeper::Update::Waiting || active.last_change > now {
+                    view = ScreenView::read(&active);
+                }
+                match update {
+                    keeper::Update::Enter(keeper::Kind::Own) => {
+                        attempts.submitted(&active, selection.generation);
+                        limit.set_redeemed(router.enters() + active.enters_written.get());
                     }
+                    keeper::Update::Accepted(keeper::Kind::Own) => {
+                        // A logged request can still be followed by a fresh refusal.
+                        tracker.set_hold(None);
+                    }
+                    keeper::Update::Enter(keeper::Kind::Handoff)
+                    | keeper::Update::Accepted(keeper::Kind::Handoff) => {
+                        if let Some(pending) = &mut pending_handoff
+                            && pending.submission == Submission::BeforeEnter
+                        {
+                            pending.submission = Submission::Submitted;
+                            if pending.action == stage::HandoffAction::Recap {
+                                followup.expect_recap(
+                                    typed_input::join_lines(&pending.bundle.continuation_prompt),
+                                    pending.completed.clone(),
+                                );
+                            }
+                        }
+                    }
+                    keeper::Update::Notice => {
+                        attempts = Default::default();
+                        tracker.set_hold(None);
+                        if let Some(blocked) = &active.blocked_handoff {
+                            if let Some(pending) = &pending_handoff {
+                                let path = stage::handoff_json_path(
+                                    &self.config.handoff_dir,
+                                    &pending.bundle.handoff_id,
+                                );
+                                writeln!(
+                                    &mut host_out,
+                                    "\r\n[vapor] Resume from the handoff file at {}\r",
+                                    path.to_string_lossy().escape_debug()
+                                )
+                                .and_then(|()| active.paint_screen(&mut host_out))
+                                .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
+                            }
+                            emit_osc_force(
+                                &mut host_out,
+                                ProgramStatus::Blocked,
+                                &blocked.message,
+                                &mut last_osc_status,
+                            )?;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            let verifying_handoff =
-                attempts.pending() || handoff_verification_pending(pending_handoff.as_ref());
+            let verifying_handoff = active.keeper.is_some();
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
             }
@@ -6656,6 +6676,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Any read before the target changes cancels the switch, even
         // a terminal reply. Only the subsequent handoff uses this count.
         let replies_before = *router.input.replies();
+        let generation = router.selection().generation;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         let input = evidence.input_at_detection;
         let withdraw = |rotation: &mut InPlaceRotation| {
@@ -7093,6 +7114,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     let replacement = pending_pty
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
+                    let waiting = active
+                        .keeper
+                        .take()
+                        .map(|k| k.waiting())
+                        .unwrap_or_default();
                     self.attach_replacement(
                         active,
                         replacement,
@@ -7107,7 +7133,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         last_osc_status,
                     )?;
 
-                    for (index, prompt) in deliver_prompts.iter().enumerate() {
+                    let mut prompts = deliver_prompts.into_iter().chain(waiting);
+                    if let Some(prompt) = prompts.next() {
+                        let mut keep = keeper::Keeper::new(
+                            keeper::Kind::Handoff,
+                            &prompt.text,
+                            generation,
+                            Instant::now(),
+                        );
+                        keep.rest = prompts.collect();
+                        let pastes = active.pastes_written.get();
+                        let enters = active.enters_written.get();
                         let delivery = active.deliver_prompt(
                             &prompt.text,
                             host_out,
@@ -7115,91 +7151,79 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             self.config.answer_status_query,
                             || !router.handoff_current(evidence.input_at_detection, replies_before),
                         )?;
-                        let check = DeliveryCheck::after(
-                            delivery,
-                            active,
-                            self.config.pace,
-                            index == 0 && staged.is_some() && deliver_prompts.len() == 1,
+                        let entered = active.enters_written.get() != enters;
+                        keep.wrote(
+                            active.pastes_written.get() != pastes,
+                            entered,
+                            Instant::now(),
                         );
-                        let verifying = check.is_some();
                         let paid =
                             active.screen.frame_complete() && offers_paid_usage(&active.screen);
-                        let submission = match delivery {
-                            PromptDelivery::Limited { entered, .. } => {
-                                Some(Submission::limited(entered))
-                            }
-                            // The credit choice blocks Enter before Claude draws the
-                            // footer that confirms a limit. Keep the unsent handoff.
-                            // Only a confirmed limit can start the next switch.
-                            PromptDelivery::Withheld { .. }
-                                if paid && active.provider == ProviderKind::Claude =>
-                            {
-                                Some(Submission::BeforeEnter)
-                            }
-                            PromptDelivery::PaidAfterEnter | PromptDelivery::Withheld { .. }
-                                if paid
-                                    && is_limit_state(ScreenView::read(active).classification)
-                                        .is_some() =>
-                            {
-                                Some(Submission::limited(matches!(
-                                    delivery,
-                                    PromptDelivery::PaidAfterEnter
-                                )))
-                            }
-                            PromptDelivery::Sent { .. } | PromptDelivery::Unconfirmed
-                                if deliver_prompts.len() == 1 =>
-                            {
-                                Some(Submission::Submitted)
-                            }
-                            _ => None,
-                        };
-                        if index == 0
-                            && let Some(submission) = submission
-                            && let Some(bundle) = staged.take()
-                        {
+                        let limited = matches!(
+                            delivery,
+                            PromptDelivery::Limited { .. } | PromptDelivery::PaidAfterEnter
+                        ) || paid;
+                        let stopped = matches!(
+                            delivery,
+                            PromptDelivery::PersonTook { .. }
+                                | PromptDelivery::Paused { .. }
+                                | PromptDelivery::Refused(_)
+                        );
+                        if !stopped && let Some(bundle) = staged.take() {
+                            let submission = if limited || !entered {
+                                Submission::limited(entered)
+                            } else {
+                                Submission::Submitted
+                            };
                             delivered = SwitchDelivery::Handoff {
                                 bundle: Box::new(bundle),
-                                check,
                                 submission,
                             };
                         }
-                        if !verifying
+                        if (stopped || limited)
                             && let Some(mut blocked) = delivery.blocked(&active.account.label, paid)
                         {
-                            blocked.note_skipped_prompts(&deliver_prompts[index + 1..], index + 2);
-                            // A native status from admission predates the failed delivery.
+                            if stopped {
+                                blocked.note_skipped_prompts(keep.rest.make_contiguous(), 2);
+                            }
                             active.reported = None;
                             active.blocked_handoff = Some(blocked);
-                            if let Some(id) = deliver_prompts
-                                .first()
-                                .and_then(|p| p.id.strip_prefix("continuation:"))
-                            {
-                                let path = stage::handoff_json_path(&self.config.handoff_dir, id);
-                                writeln!(
-                                    host_out,
-                                    "\r\n[vapor] Resume from the handoff file at {}\r",
-                                    path.to_string_lossy().escape_debug()
-                                )
-                                .and_then(|()| active.paint_screen(host_out))
-                                .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
-                            }
-                            break;
+                        }
+                        if !stopped {
+                            active.keeper = Some(Box::new(keep));
+                        }
+                        if stopped && let Some(id) = prompt.id.strip_prefix("continuation:") {
+                            let path = stage::handoff_json_path(&self.config.handoff_dir, id);
+                            writeln!(
+                                host_out,
+                                "\r\n[vapor] Resume from the handoff file at {}\r",
+                                path.to_string_lossy().escape_debug()
+                            )
+                            .and_then(|()| active.paint_screen(host_out))
+                            .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
                         }
                     }
 
                     // The painted screen has no colours, and the host may have been
                     // resized while the replacement started. Take the host's size as it
                     // is now and have the client draw every row over it itself.
+                    let previous_size = self.size.get();
                     if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
                         self.size.set(size);
                     }
-                    if !matches!(
-                        delivered,
-                        SwitchDelivery::Handoff {
-                            submission: Submission::BeforeEnter | Submission::LimitedAfterEnter,
-                            ..
-                        }
-                    ) {
+                    // A synthetic resize invalidates the only visible echo
+                    // on a client that won't repaint until the next key.
+                    if self.size.get() != previous_size
+                        || (active.keeper.is_none()
+                            && !matches!(
+                                delivered,
+                                SwitchDelivery::Handoff {
+                                    submission: Submission::BeforeEnter
+                                        | Submission::LimitedAfterEnter,
+                                    ..
+                                }
+                            ))
+                    {
                         active.force_redraw(self.size.get());
                     }
 
@@ -8650,7 +8674,6 @@ enum WalkOutcome {
 enum SwitchDelivery {
     Handoff {
         bundle: Box<HandoffBundle>,
-        check: Option<Box<DeliveryCheck>>,
         submission: Submission,
     },
     /// The original log changed while the replacement was starting.
@@ -8679,7 +8702,6 @@ impl Submission {
 
 struct PendingHandoff {
     bundle: Box<HandoffBundle>,
-    check: Option<Box<DeliveryCheck>>,
     action: stage::HandoffAction,
     completed: Option<CompletedTurn>,
     generation: u64,
@@ -12387,7 +12409,6 @@ mod tests {
         .unwrap();
         let pending = PendingHandoff {
             bundle: Box::new(bundle),
-            check: None,
             action,
             completed: None,
             generation: 0,
@@ -12506,6 +12527,8 @@ mod tests {
             screen_reset: false,
             opening_history: None,
             blocked_handoff: None,
+            keeper: None,
+            pastes_written: Cell::new(0),
             skip_handoff: false,
             settings: None,
             heartbeat: None,
