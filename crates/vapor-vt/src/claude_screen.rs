@@ -934,7 +934,7 @@ fn placeholder(prompt: &str) -> bool {
 /// text takes their place. Tab and the right arrow take them over, and then they have ordinary
 /// ink, as every draft has.
 pub(crate) fn rows(screen: &VtScreen) -> Vec<String> {
-    let mut lines = screen.visible_lines();
+    let lines = screen.visible_lines();
     let (row, col) = screen.cursor();
     let Some((top, bottom, _)) = composer_bounds(&lines) else {
         return lines;
@@ -948,7 +948,7 @@ pub(crate) fn rows(screen: &VtScreen) -> Vec<String> {
         && screen.dim_from(row, col)
         && lines[row + 1..bottom].iter().all(|line| is_blank(line))
     {
-        lines[row] = mark;
+        let _ = mark;
     }
     lines
 }

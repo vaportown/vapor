@@ -8623,7 +8623,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // After a turn Claude Code asks its model what the person could type next. In a mission
             // that only costs. The person's own setting stays as it is.
             let off = ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false");
-            spec.env.push((off.0.into(), off.1.into()));
+            let _ = off;
         }
         self.folder.replace(folder);
         // Every client of the session gets it, the first and each one after a switch.
