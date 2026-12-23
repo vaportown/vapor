@@ -706,7 +706,6 @@ impl Prompt {
         }
         let browsing = self.history.browsing();
         let text = self.field.text();
-        let end = text.len();
         let found = match key.code {
             Code::Up if browsing || text.trim().is_empty() => self.history.older(text),
             Code::Down if browsing => self.history.newer(),
@@ -717,7 +716,7 @@ impl Prompt {
             return browsing.then_some(Did::Done);
         };
         let was_blank = self.blank();
-        self.field.replace(0..end, &found);
+        self.field.recall(&found);
         self.track_request(was_blank, None);
         // A name at its end was text when it was sent.
         self.kept = names::typing(&self.field).map(|word| word.start);
@@ -1064,7 +1063,11 @@ impl Part for Prompt {
         }
         match (self.asks.pop_front(), reply) {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
-                self.history.started(&start.prompt);
+                // The request of a closed session has that session's limits, which Up wouldn't
+                // bring back with it.
+                if start.from.is_none() {
+                    self.history.started(&start.prompt);
+                }
                 if self.starting().is_none() && self.quiet_since(&start) {
                     let Start { choice, less, .. } = start;
                     self.started = Some(Started { id, choice, less });
@@ -1737,6 +1740,87 @@ Claude A   1 session                    resets Mon 7pm   71%
                 "after {clear} {keys}: {:?}",
                 t.sent
             );
+        }
+    }
+
+    proptest! {
+        /// Second look at start-fixes. Whatever the person types, deletes, undoes, pastes, or
+        /// sends, a request keeps the limits of the closed session that it came from, and no other
+        /// request gets them.
+        #[test]
+        fn second_look_any_keys_keep_a_request_with_its_session(
+            actions in proptest::collection::vec(0_usize..40, 1..90),
+        ) {
+            const KEYS: [&str; 19] = [
+                "up", "up", "down", "down",
+                "ctrl+z", "ctrl+z", "ctrl+z", "ctrl+z", "ctrl+y", "ctrl+y", "ctrl+c", "ctrl+c",
+                "back", "back back back", "ctrl+w", "ctrl+u", "space", "left", "@opus tab",
+            ];
+            let mut t = closed_request();
+            // No letter comes twice, so each one tells which session its request came from.
+            let of_old = |c| (c, Some("old".to_owned()));
+            let mut owners: BTreeMap<char, Option<String>> = "Fix".chars().map(of_old).collect();
+            let mut letters = '一'..='龥';
+            for action in actions {
+                let letter = letters.next().unwrap();
+                let word = letter.to_string();
+                let before = t.text().trim();
+                let owner = if action < 2 {
+                    Some(Some(word.clone()))
+                } else if before.is_empty() {
+                    Some(None)
+                } else {
+                    before.chars().find_map(|c| owners.get(&c).cloned())
+                };
+                owners.extend(owner.map(|owner| (letter, owner)));
+                match action {
+                    0 | 1 => {
+                        let open = HomeRequest::Open { session: word.clone(), from: None };
+                        let choice = Choice {
+                            target: Target::Model(Family::Sol),
+                            effort: None,
+                            ultra: false,
+                            folder: None,
+                        };
+                        let draft = HomeReply::Draft { prompt: word, choice };
+                        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+                    }
+                    2..=7 => { t.press(&word); }
+                    8 | 9 => t.paste(&word),
+                    10 => t.paste(" "),
+                    11 => { t.prompt.paste_fragment(&word, &t.home, &t.cx); }
+                    12 => { t.prompt.edited(word, &t.home, &t.cx); }
+                    13 => { t.prompt.edited(String::new(), &t.home, &t.cx); }
+                    14 => t.restart(None),
+                    15 | 16 => { t.press("enter"); }
+                    17 | 18 => match t.prompt.asks.front() {
+                        Some(Ask::Start(_)) if action == 17 => t.refuse("No."),
+                        Some(Ask::Start(_)) => t.reply(HomeReply::Started { id: "new".into() }),
+                        Some(_) => t.reply(HomeReply::Done),
+                        None => {}
+                    },
+                    19 => {
+                        let key = Key { ctrl: true, shift: true, ..Key::plain(Code::Char('Z')) };
+                        t.prompt.key(key, &t.home, &t.cx);
+                    }
+                    20 => { t.prompt.key(Key::plain(Code::Delete), &t.home, &t.cx); }
+                    n => { t.press(KEYS[n - 21]); }
+                }
+                let owner = |text: &str| text.chars().find_map(|c| owners.get(&c));
+                for request in t.sent.drain(..) {
+                    if let HomeRequest::Start { prompt, from, .. } = request
+                        && let Some(owner) = owner(&prompt)
+                    {
+                        prop_assert_eq!(&from, owner, "sent {}", prompt);
+                    }
+                }
+                let text = t.text();
+                if text.trim().is_empty() {
+                    prop_assert_eq!(&t.prompt.from, &None);
+                } else if let Some(owner) = owner(text) {
+                    prop_assert_eq!(&t.prompt.from, owner, "{}", text);
+                }
+            }
         }
     }
 

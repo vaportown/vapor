@@ -203,6 +203,19 @@ impl Field {
         text.is_empty() || self.change(self.at..self.at, Bit { text, folds }, false)
     }
 
+    /// Puts an earlier prompt in place of everything, as one step to undo. Of a long one, the
+    /// first line tells which one it is, and the rest is folded.
+    pub(crate) fn recall(&mut self, text: &str) -> bool {
+        let text = self.clean(text);
+        let mut folds = Vec::new();
+        if text.len() >= FOLD_LETTERS || text.lines().count() >= FOLD_LINES {
+            let rest = text.find('\n').map_or(0, |end| end + 1);
+            let shown = rest <= FOLD_LETTERS && rest < text.len();
+            folds.push(if shown { rest } else { 0 }..text.len());
+        }
+        self.change(0..self.all.text.len(), Bit { text, folds }, false)
+    }
+
     /// Makes the text read `text`. Folds outside the part that differs stay folded.
     pub fn set(&mut self, text: &str) -> bool {
         let new = self.clean(text);
@@ -926,6 +939,20 @@ mod tests {
         short.paste("two\r\nlines\x1b[31m");
         assert_eq!(short.text(), "two\nlines[31m");
         assert_eq!(drawn(&short, 60, 9).0.len(), 2);
+    }
+
+    #[test]
+    fn an_earlier_prompt_shows_its_first_line_and_folds_a_long_rest() {
+        let mut field = with("A draft");
+        let long = format!("Read this:\n{}Fix it", "a line\n".repeat(12));
+        assert!(field.recall(&long));
+        assert_eq!(field.text(), long);
+        assert_eq!(drawn(&field, 60, 9).0, ["Read this:", "[paste · 13 lines]"]);
+        field.recall("Two\nlines");
+        assert_eq!(drawn(&field, 60, 9).0, ["Two", "lines"]);
+        field.key(ctrl('z'), &CX);
+        field.key(ctrl('z'), &CX);
+        assert_eq!(field.text(), "A draft");
     }
 
     #[test]
