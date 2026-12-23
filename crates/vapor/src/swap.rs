@@ -145,6 +145,10 @@ enum PromptDelivery {
     },
     /// The client answered Enter with a paid-usage choice.
     PaidAfterEnter,
+    /// A limit stopped this turn while automatic continuation was off.
+    Paused {
+        typed: bool,
+    },
     /// The typing rules refused the prompt, and nothing of it was typed.
     Refused(TypedTextRefused),
 }
@@ -186,6 +190,18 @@ impl PromptDelivery {
     fn blocked(self, label: &str, paid_menu: bool) -> Option<BlockedHandoff> {
         let (kind, message) = match self {
             Self::Sent { .. } => return None,
+            Self::Paused { typed } => {
+                let next = if typed {
+                    "Check the draft before you send it."
+                } else {
+                    "You can continue here."
+                };
+                return Some(BlockedHandoff {
+                    since: Instant::now(),
+                    kind: AttentionKind::Limit,
+                    message: format!("A usage limit interrupted the turn. {next}"),
+                });
+            }
             Self::PersonTook { typed: false } => (
                 AttentionKind::Question,
                 "you took over before the handoff was typed. Resume from its file in the terminal scrollback",
@@ -1044,7 +1060,7 @@ pub struct RunnerConfig {
     pub auto_approve_folder: bool,
     /// Retype a turn that ended in a transient failure (an overloaded or unreachable API).
     pub auto_continue: bool,
-    /// Inspect finished turns under `--approvals auto` and follow up when reasonable
+    /// Inspect finished turns and follow up when reasonable
     /// requested work remains.
     pub auto_followup: bool,
     /// Give each client the primer, the short note on working in a Vapor session.
@@ -1052,7 +1068,7 @@ pub struct RunnerConfig {
     /// How the client's requests for permission are handled, and who judges them.
     pub approvals: ApprovalSettings,
     /// Standalone runners use only their explicit configuration.
-    pub(crate) settings: Option<settings::Reader>,
+    pub(crate) settings: Option<(settings::Reader, settings::SessionSettings)>,
     /// Request the provider reviewer for launches authorized to use native Auto Review.
     pub native_auto_review: bool,
     /// How long a failed turn waits before it is retried, and how often.
@@ -1223,6 +1239,9 @@ struct LivePty {
     screen_reset: bool,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
+    settings: Option<settings::Reader>,
+    /// Re-enabling continuation must not revive a turn skipped during a limit wait.
+    skip_handoff: bool,
     /// Only the active client follows renewals. A replacement starts on its own grant.
     heartbeat: Option<Arc<renewal::Shared>>,
     /// Enters Vapor has written to this client.
@@ -1657,6 +1676,8 @@ impl LivePty {
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
+            skip_handoff: false,
+            settings: None,
             heartbeat: None,
             enters_written: std::cell::Cell::new(0),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
@@ -2224,7 +2245,10 @@ impl LivePty {
             return Ok(());
         };
         let failed = |e| format!("failed to continue the turn: {e}");
-        if self.send_turn(&text, router, observed).map_err(failed)? {
+        if !self.handoff_allowed(host_out, config.answer_status_query)? {
+            self.blocked_handoff =
+                PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+        } else if self.send_turn(&text, router, observed).map_err(failed)? {
             let answer_query = config.answer_status_query;
             // A client takes an Enter that follows at once as part of the text.
             self.pump_while(
@@ -2234,7 +2258,12 @@ impl LivePty {
                 |_| false,
                 |_| router.input_current(observed),
             )?;
-            self.send_turn(b"\r", router, observed).map_err(failed)?;
+            if self.handoff_allowed(host_out, answer_query)? {
+                self.send_turn(b"\r", router, observed).map_err(failed)?;
+            } else {
+                self.blocked_handoff =
+                    PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
+            }
         }
         Ok(())
     }
@@ -3556,6 +3585,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let mut pty = LivePty::adopt(&handed.client, account, self.size.get(), master, child)?;
         pty.copier = AccountCopier::new(false, None, pty.started, self.config.pace);
+        pty.settings = self
+            .config
+            .settings
+            .as_ref()
+            .map(|(reader, _)| reader.clone());
         pty.limit_background_grace = self.config.pace.limit_background_grace;
         if let (Some(ep), Some(key), Some(pid), Some(source)) = (
             &self.local_access,
@@ -3877,18 +3911,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut continuation = Continuation::new(self.config.auto_continue, history_ms)
             .with_timing(self.config.continue_policy, self.config.pace);
         let allow_live_followup = self.followup_judge.is_some() || self.spawn_customizer.is_none();
-        let followup_enabled = self.config.auto_continue
-            && self.config.auto_followup
-            && self.config.approvals.mode == crate::approvals::ApprovalMode::Auto
-            && self.config.approvals.auto_followup
-            && self.config.approvals.max_auto_followups > 0
-            && allow_live_followup;
-        let mut followup = AutoFollowup::new(
-            followup_enabled,
-            self.config.approvals.max_auto_followups,
-            history_ms,
-            self.config.pace,
+        let mut settings_watch = settings::Watch::default();
+        let mut turns = self.config.turns(
+            self.config.settings.as_ref().map(|(_, initial)| initial),
+            allow_live_followup,
         );
+        let mut followup = AutoFollowup::new(true, turns.followups, history_ms, self.config.pace);
         struct CancelOnDrop(Option<Arc<AtomicBool>>);
         impl CancelOnDrop {
             fn cancel(&mut self) {
@@ -4058,6 +4086,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
                     {
+                        active.skip_handoff = false;
                         last_work_input = before_display;
                         if let Some(pending) = &mut pending_handoff {
                             pending.submission = Submission::Submitted;
@@ -4236,6 +4265,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
+            if let Some(reader) = &active.settings
+                && let Some(latest) = settings_watch.poll(reader, Instant::now())
+                && turns.update(
+                    self.config.turns(Some(&latest), allow_live_followup),
+                    &mut continuation,
+                    &mut followup,
+                    unix_ms(SystemTime::now()),
+                )
+            {
+                followup_cancel.cancel();
+                if let Some(pending) = &mut pending_handoff {
+                    pending.completed = None;
+                }
+            }
+
+            if park.is_some() && !turns.handoff {
+                active.skip_handoff = true;
+            }
             // A single Enter can retry a parked refusal. All other input
             // leaves the original client in charge.
             let input = router.selection();
@@ -4430,6 +4477,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !limit.redeemed
                 && let Some((reason_owned, transcript_failure_id)) = detected_limit
             {
+                active.skip_handoff |= !turns.handoff;
                 let reason = reason_owned.as_str();
                 let screen_epoch = active.screen.screen_epoch();
                 if transcript_failure_id.is_none() && active.provider == ProviderKind::Codex {
@@ -4702,7 +4750,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 if active.provider == ProviderKind::Antigravity
                     && action == stage::HandoffAction::Resume
-                    && self.config.auto_continue
+                    && turns.retry
+                    && !active.skip_handoff
                     && prior.is_none()
                     && pending_handoff.is_none()
                     && active.blocked_handoff.is_none()
@@ -4825,6 +4874,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 &self.config,
                             )?;
                         }
+                        if let Some(blocked) = &active.blocked_handoff {
+                            emit_osc_force(
+                                &mut host_out,
+                                ProgramStatus::Blocked,
+                                &blocked.message,
+                                &mut last_osc_status,
+                            )?;
+                        }
                         limit.set_redeemed(router.enters() + active.enters_written.get());
                         continue;
                     }
@@ -4927,7 +4984,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &evidence,
                         &mut host_out,
                     )?;
-                    if outcome == WalkOutcome::Committed {
+                    if outcome == WalkOutcome::Committed
+                        && let Some(blocked) = &active.blocked_handoff
+                    {
+                        emit_osc_force(
+                            &mut host_out,
+                            ProgramStatus::Blocked,
+                            &blocked.message,
+                            &mut last_osc_status,
+                        )?;
+                    } else if outcome == WalkOutcome::Committed {
                         emit_osc_force(
                             &mut host_out,
                             ProgramStatus::Working,
@@ -5335,7 +5401,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }) = limit_input
             {
                 let pace = self.config.pace;
-                if !router.input_current(input_generation) || p.keys >= PARK_KEYS {
+                if !turns.handoff
+                    || active.skip_handoff
+                    || !router.input_current(input_generation)
+                    || p.keys >= PARK_KEYS
+                {
                     p.answered = true;
                 } else if now.duration_since(active.last_output) >= pace.output_quiet
                     // The client must have redrawn since the last key, so the pointer read
@@ -5348,7 +5418,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     match active.rx.try_recv() {
                         Ok(event) => pending_output = Some(event),
                         Err(mpsc::TryRecvError::Empty) => {
-                            if let Ok(Some(step)) =
+                            if !active.allows(&mut pending_output, |s| s.handoff) {
+                                p.answered = true;
+                            } else if let Ok(Some(step)) =
                                 active.step_to_limit_wait(&router, input_generation)
                             {
                                 p.keys += 1;
@@ -5791,7 +5863,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 link.receive(&mut inbox);
             }
-            let next_action = if !policy.enabled {
+            let next_action = if !policy.enabled || !turns.retry {
                 ContinueAction::Nothing
             } else {
                 // A message being typed owns the composer until it is settled.
@@ -5822,15 +5894,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    if !matches!(
-                        self.approval_control
-                            .if_current(policy, || active.send_turn(
-                                &bytes,
-                                &router,
-                                input_at_detection
-                            )),
-                        Some(Ok(true))
-                    ) {
+                    if !active.allows(&mut pending_output, |s| s.continue_turns)
+                        || !matches!(
+                            self.approval_control
+                                .if_current(policy, || active.send_turn(
+                                    &bytes,
+                                    &router,
+                                    input_at_detection
+                                )),
+                            Some(Ok(true))
+                        )
+                    {
                         continuation.withheld();
                     } else if bytes == b"\r" {
                         continuation.submitted(seen);
@@ -6091,6 +6165,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 match action {
                     FollowupAction::Nothing => {}
+                    _ if !active.allows(&mut pending_output, |s| {
+                        s.followup_turns && s.approvals.max_auto_followups == turns.followups
+                    }) =>
+                    {
+                        followup.policy_changed(now_ms);
+                        followup_cancel.cancel();
+                    }
                     FollowupAction::StartJudge {
                         turn_id,
                         prompt,
@@ -6418,7 +6499,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         host_out
             .write_all(&active.modes.reset_bytes())
             .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
+        let skipped = active.skip_handoff;
         *active = replacement;
+        active.skip_handoff = skipped;
         self.keep_conversation_files();
         self.record_native_copy(active, attached_at);
 
@@ -7429,6 +7512,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // stale permission leaves the conversation at its prompt.
             if let Some(ready) = &self.continuation
                 && let Ok(policy) = ready.recv_timeout(Duration::from_secs(3))
+                && self.config.auto_continue
+                // Still on the launch worker, before the first terminal exists.
+                && self.config.settings.as_ref().is_none_or(|(reader, _)| {
+                    reader.request().blocking_recv().is_ok_and(|(current, _)| current.continue_turns)
+                })
             {
                 self.approval_control.if_current(policy, || {
                     let prompt = CONTINUE_PROMPT;
@@ -7495,6 +7583,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             pty.started,
             self.config.pace,
         );
+        pty.settings = self
+            .config
+            .settings
+            .as_ref()
+            .map(|(reader, _)| reader.clone());
         pty.limit_background_grace = self.config.pace.limit_background_grace;
         pty.known_conversations = known;
         pty.resumed = resumed;
@@ -12310,6 +12403,8 @@ mod tests {
             reported: None,
             screen_reset: false,
             blocked_handoff: None,
+            skip_handoff: false,
+            settings: None,
             heartbeat: None,
             enters_written: Cell::new(0),
             copier: AccountCopier::new(false, None, now, Pace::default()),
@@ -12331,6 +12426,72 @@ mod tests {
             ..Pace::default()
         };
         (pty, tx, written, pace)
+    }
+
+    #[test]
+    fn resets_and_switches_check_continue_turns_before_paste_and_enter() {
+        use vapor_proto::settings::Saved;
+        struct StopAfterPaste(BufWriter, PathBuf);
+        impl Write for StopAfterPaste {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let count = self.0.write(bytes)?;
+                std::fs::write(&self.1, r#"{"continue-turns":false}"#)?;
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for (switched, stop_first) in [(false, true), (false, false), (true, true), (true, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join(Saved::FILE);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if stop_first {
+                std::fs::write(&path, r#"{"continue-turns":false}"#).unwrap();
+            }
+            let (mut pty, _output, written, _) = idle_handoff_client();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.pace.enter_delay = Duration::ZERO;
+            pty.settings = Some(
+                settings::Reader::start(&config, None, false, Some(home.path().to_owned()), |_| {
+                    None
+                })
+                .unwrap(),
+            );
+            pty.writer = Arc::new(Mutex::new(Box::new(StopAfterPaste(written.clone(), path))));
+            if switched {
+                let delivery = pty
+                    .deliver_prompt_with_timing(
+                        CONTINUE_PROMPT,
+                        &mut Vec::new(),
+                        Duration::ZERO,
+                        Duration::ZERO,
+                        false,
+                        || false,
+                    )
+                    .unwrap();
+                assert_eq!(delivery, PromptDelivery::Paused { typed: !stop_first });
+                assert_eq!(
+                    delivery.blocked("login", false).unwrap().kind,
+                    AttentionKind::Limit
+                );
+            } else {
+                let router = InputRouter::new(Arc::clone(&pty.writer));
+                let view = ScreenView::read(&pty);
+                pty.continue_the_turn(&mut Vec::new(), &view, &router, 0, &config)
+                    .unwrap();
+                assert_eq!(
+                    pty.blocked_handoff.as_ref().unwrap().kind,
+                    AttentionKind::Limit
+                );
+            }
+            assert_eq!(
+                written.text(),
+                if stop_first { "" } else { CONTINUE_PROMPT }
+            );
+            assert_eq!(pty.enters_written.get(), 0);
+        }
     }
 
     fn sample_step(

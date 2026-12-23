@@ -2091,9 +2091,7 @@ async fn run_provider(
         |name| env::var(name).ok(),
     )
     .map_err(|error| format!("Vapor couldn't start reading session settings. {error}"))?;
-    let (initial, problems) = config
-        .settings
-        .insert(settings)
+    let (initial, problems) = settings
         .request()
         .await
         .map_err(|_| "Vapor couldn't read session settings.")?;
@@ -2112,9 +2110,13 @@ async fn run_provider(
         autopilot.approvals.is_some(),
         initial.approvals.mode,
     );
-    config.approvals = initial.approvals;
+    config.approvals = initial.approvals.clone();
+    config.settings = Some((settings, initial));
     if let Some(options) = &kept {
         crate::rex::recovery::apply(&mut config, options)?;
+        // Saved restrictions still apply when the list permits follow-ups without approvals.
+        config.auto_followup &= crate::approvals::ApprovalMode::parse(&options.permissions)
+            == Some(crate::approvals::ApprovalMode::Auto);
     }
     let resume_work = if let Some(item) = &restore {
         crate::rex::recovery::claim(&client, &mut config, item).await?
