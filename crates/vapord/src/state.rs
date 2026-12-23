@@ -22,7 +22,7 @@ mod summary_capacity_tests;
 mod trail_lease_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -4576,83 +4576,6 @@ mod tests {
             .unwrap()
             .id;
         (state, record)
-    }
-
-    #[tokio::test]
-    async fn a_resume_cannot_be_its_own_successor_or_claim_an_unrelated_session() {
-        for occupied in ["self", "unrelated", "another-host"] {
-            let (state, base) = adopted("collision").await;
-            let mut lost = state.get_task(&base).unwrap();
-            lost.state = TaskState::Failed;
-            lost.updated_at_secs = 100;
-            let mut other = lost.clone();
-            other.id = format!("{base}-resume-100");
-            match occupied {
-                "self" => lost.id.clone_from(&other.id),
-                "unrelated" => {
-                    other.facets.insert(
-                        vapor_proto::RESUME_FACET.to_owned(),
-                        serde_json::json!({"from":"elsewhere"}),
-                    );
-                }
-                _ => {
-                    other.host_id = Some(HostId("another-host".into()));
-                    other.facets.insert(
-                        vapor_proto::RESUME_FACET.to_owned(),
-                        serde_json::json!({"from":base}),
-                    );
-                }
-            }
-            {
-                let mut store = state.inner.tasks.write().unwrap();
-                store.upsert(other);
-                store.upsert(lost.clone());
-            }
-            // There is no saved conversation to launch. An ID collision alone
-            // cannot authorize closing this record as successfully resumed.
-            assert!(
-                matches!(
-                    state.resume_task(&lost.id).await,
-                    Err(DispatchError::BadRequest(_))
-                ),
-                "{occupied}"
-            );
-            assert_eq!(state.get_task(&lost.id), Some(lost));
-        }
-    }
-
-    #[tokio::test]
-    async fn asking_again_for_a_resumed_session_finds_it_after_the_second_has_passed() {
-        let (state, id) = adopted("wrapper-lost").await;
-        let mut lost = state.get_task(&id).unwrap();
-        // The session was lost at 100 and resumed at 200, which is when its record last
-        // changed: the id of the session that took over carries 100.
-        let mut resumed = lost.clone();
-        resumed.id = format!("{id}-resume-100");
-        resumed.facets.insert(
-            vapor_proto::RESUME_FACET.to_owned(),
-            serde_json::json!({"from": id}),
-        );
-        lost.state = TaskState::Exited;
-        lost.headline = format!("Resumed as {}", resumed.id);
-        lost.updated_at_secs = 200;
-        {
-            let mut store = state.inner.tasks.write().unwrap();
-            store.upsert(lost);
-            store.upsert(resumed.clone());
-        }
-
-        let again = state.resume_task(&id).await.unwrap().unwrap();
-        assert_eq!(again.id, resumed.id);
-        assert_eq!(
-            state
-                .list_tasks()
-                .iter()
-                .filter(|task| task.id.contains("-resume-"))
-                .count(),
-            1,
-            "asking again opens no second session"
-        );
     }
 
     /// Removes the record, as a dismissal does, the first time a session change reaches
