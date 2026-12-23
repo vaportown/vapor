@@ -50,6 +50,53 @@ pub fn busy() -> Home {
     }
 }
 
+/// The busy day as it can be, too: titles and answers that don't fit, sessions that have said
+/// nothing yet, and letters that take two cells.
+pub fn rough() -> Home {
+    let mut home = busy();
+    let records = serde_json::from_str(include_str!("sample/rough.json"));
+    home.recent = records.expect("the file has this shape");
+    let changes = [
+        (
+            "s0",
+            "Find out why the nightly export of the customer list stops after the first thousand \
+             rows, and add a test that covers more than one page",
+            "",
+        ),
+        (
+            "s1",
+            "アップロードのテストが時々失敗する原因を調べて直す",
+            "再試行がロックの解放より先に始まるため、二つのジョブが同じ部分を書き込む。",
+        ),
+        ("s6", "🚀 Ship it 👩‍🚀 🇯🇵", "👍"),
+        (
+            "s7",
+            "crates/billing/src/migration/steps/copy_invoices_and_line_items.rs:1184:17",
+            "",
+        ),
+    ];
+    for (id, title, summary) in changes {
+        for session in home.sessions.iter_mut().filter(|session| session.id == id) {
+            (session.title, session.summary) = (title.into(), summary.into());
+        }
+        let mut needs = home.needs.iter_mut();
+        if let Some(need) = needs.find(|need| need.session.as_deref() == Some(id)) {
+            need.from = title.into();
+        }
+    }
+    for session in home
+        .sessions
+        .iter_mut()
+        .filter(|session| session.id == "s9")
+    {
+        let until = Some(NOW + 40 * MINUTE);
+        session.state = SessionState::WaitingForUsage { until };
+    }
+    home.groups[0].name = "customer-export-and-nightly-reports-for-every-region".into();
+    home.groups[1].name = "開発".into();
+    home
+}
+
 /// A day on which nothing runs and there is usage to spare.
 pub fn quiet() -> Home {
     let mut home = Home::empty();

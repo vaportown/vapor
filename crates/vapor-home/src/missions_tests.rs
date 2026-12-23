@@ -3,7 +3,10 @@
 
 use super::*;
 use proptest::prelude::*;
-use vapor_proto::home::{Client, Effort, Family, Group, LogKind, LogLine, Role};
+use vapor_proto::home::{
+    Client, Effort, Family, Group, LineKind, LogKind, LogLine, Moment, MomentKind, MomentLine,
+    Recent, Role,
+};
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
 const NOW: u64 = 1_797_962_400;
@@ -94,13 +97,13 @@ fn home() -> Home {
         LogLine {
             at: NOW - 240,
             kind: LogKind::Decision,
-            by: "manager".into(),
+            by: "Manager".into(),
             text: "Started w1 for the screen tests.".into(),
         },
         LogLine {
             at: NOW - 7_300,
             kind: LogKind::Problem,
-            by: "w0".into(),
+            by: "Worker 0".into(),
             text: "The build\nfailed.".into(),
         },
     ];
@@ -115,8 +118,19 @@ fn home() -> Home {
     home
 }
 
+/// A pane with this many rows for the missions while their list is closed.
+fn tall(width: u16, room: u16) -> Cx {
+    Cx {
+        room: Some(room),
+        ..cx(width)
+    }
+}
+
 fn draw(part: &Missions, home: &Home, width: u16) -> String {
-    let lines = part.lines(home, &cx(width));
+    text(&part.lines(home, &cx(width)))
+}
+
+fn text(lines: &[Line]) -> String {
     let rows = lines.iter().map(|line| {
         let mark = if line.marked { ">" } else { " " };
         let text = format!("{mark}{}{}", " ".repeat(line.indent.into()), line.text());
@@ -144,15 +158,88 @@ fn the_list_follows_rex_and_says_how_each_mission_goes() {
         draw(&part, &home, 76),
         " 2 missions active / 1 paused
 
->● Ship 0.8  1 worker  check in 20m
-   The parser is merged. One worker is fixing two screen tests.
- ○ Docs  check Thu 10am
-   Ship the new version.
+>● Ship 0.8  1 worker
+   The parser is merged. One worker is fixing two screen tests.  check in 20m
+ ○ Docs
+   Ship the new version.  check Thu 10am
  ○ Another  paused
    Ship the new version.
 
  Archived  1"
     );
+}
+
+#[test]
+fn a_pane_with_rows_to_spare_shows_every_mission_under_the_count() {
+    let mut home = home();
+    let part = Missions::default();
+    // The count, and three rows for each of the three missions that aren't archived.
+    let short = draw(&part, &home, 48);
+    assert_eq!(text(&part.lines(&home, &tall(48, 9))), short);
+    assert_eq!(
+        text(&part.lines(&home, &tall(48, 10))),
+        ">2 missions active / 1 paused
+
+ ● Ship 0.8  1 worker
+   The parser is merged. One worker is fixing tw…
+
+ ○ Docs  check Thu 10am
+   Ship the new version.
+
+ ○ Another  paused
+   Ship the new version."
+    );
+    // No text and no state makes it higher.
+    home.missions[3].status = "Many words. ".repeat(40);
+    home.missions[2].state = MissionState::NeedsYou;
+    home.missions[1].brief.clear();
+    let lines = part.lines(&home, &tall(56, 10));
+    assert_eq!(lines.len(), 10);
+    assert!(text(&lines).contains("Docs  needs you"));
+}
+
+#[test]
+fn a_mission_under_the_count_opens_like_one_in_the_list() {
+    let home = home();
+    let mut part = Missions::default();
+    let pane = tall(48, 20);
+    let press = |part: &mut Missions, code| part.key(Key::plain(code), &home, &pane);
+    let marked = |part: &Missions, pane: &Cx| {
+        let lines = part.lines(&home, pane).into_iter();
+        let marked: Vec<_> = lines.filter(|l| l.marked).map(|l| l.key).collect();
+        marked.join(" ")
+    };
+    assert_eq!(press(&mut part, Code::Up), Did::Pass);
+    assert_eq!(press(&mut part, Code::Down), Did::Done);
+    assert_eq!(press(&mut part, Code::Enter), open_session("ship"));
+    let tapped = part.tap(&Tap("mission old".into()), &home, &pane);
+    assert_eq!(tapped, open_session("old"));
+    assert_eq!((marked(&part, &pane).as_str(), part.open()), ("old", false));
+    assert_eq!(press(&mut part, Code::Down), Did::Pass);
+    assert_eq!(press(&mut part, Code::Char('p')), Did::Pass);
+
+    // Right shows what can be done with it, and Esc goes back to it.
+    assert_eq!(press(&mut part, Code::Right), Did::Done);
+    assert!(part.open() && draw(&part, &home, 48).contains(" Resume "));
+    assert_eq!(press(&mut part, Code::Esc), Did::Done);
+    assert_eq!((marked(&part, &pane).as_str(), part.open()), ("old", false));
+
+    // In a pane that lost the rows, the count is there alone.
+    assert_eq!(marked(&part, &cx(48)), "missions");
+    let down = Key::plain(Code::Down);
+    assert_eq!(part.key(down, &home, &cx(48)), Did::Pass);
+}
+
+#[test]
+fn right_on_the_count_goes_to_the_sessions_when_they_stand_beside_it() {
+    let home = home();
+    let mut part = Missions::default();
+    let mut pane = cx(48);
+    pane.tiles = true;
+    let right = Key::plain(Code::Right);
+    assert_eq!(part.key(right, &home, &pane), Did::Pass);
+    assert_eq!(part.key(right, &home, &cx(48)), Did::Done);
+    assert!(part.open());
 }
 
 #[test]
@@ -165,14 +252,14 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
     assert_eq!(
         ship,
         [
-            ">● Ship 0.8  1 worker  check in 20m",
-            "   The parser is merged. One worker is fixing two screen tests.",
+            ">● Ship 0.8  1 worker",
+            "   The parser is merged. One worker is fixing two screen tests.  check in 20m",
             "   ● Fix the two failing screen tests  Sol high  2m",
-            "   4m   manager   Started w1 for the screen tests.",
-            "   2h   w0        The build failed.",
+            "   4m   Manager   Started w1 for the screen tests.",
+            "   2h   Worker 0  The build failed.",
             "    Open    Pause    Archive",
             "",
-            " ○ Docs  check Thu 10am",
+            " ○ Docs",
         ]
     );
     // Down goes through the workers, and moving on closes what was shown.
@@ -191,6 +278,132 @@ fn right_shows_workers_the_log_and_what_can_be_done() {
     assert!(!draw(&part, &home, 76).contains("Pause"));
 }
 
+/// What `ship-w1` did last: a command that printed this many lines.
+fn ran(lines: usize) -> Recent {
+    let line = |n| MomentLine {
+        kind: LineKind::Plain,
+        text: format!("screen test {n} passed"),
+    };
+    Recent {
+        session: "ship-w1".into(),
+        seq: 1,
+        moments: vec![Moment {
+            at: NOW - 60,
+            kind: MomentKind::Ran,
+            text: "cargo test screen".into(),
+            lines: (0..lines).map(line).collect(),
+            added: None,
+            removed: None,
+        }],
+    }
+}
+
+/// The preview, as wide as this.
+fn beside(width: u16, rows: u16) -> Cx {
+    Cx {
+        rows,
+        focused: false,
+        ..cx(width)
+    }
+}
+
+#[test]
+fn the_preview_tells_the_whole_story() {
+    let mut home = home();
+    home.recent = vec![ran(3)];
+    let part = Missions::default();
+    let lines = part.preview("ship", &home, &beside(72, 60));
+    let shown = text(&lines);
+    let rows: Vec<_> = shown.lines().collect();
+    assert_eq!(
+        rows[..9],
+        [
+            " ● Ship 0.8  check in 20m",
+            "   /src/vapor   1 worker",
+            "",
+            "   Ship the new version.",
+            "   More.",
+            "",
+            "   The parser is merged. One worker is fixing two screen tests.",
+            "",
+            " ● Fix the two failing screen tests  2m",
+        ]
+    );
+    let worker = home.session("ship-w1").unwrap();
+    let small = beside(72, WORKER.0);
+    let worker = tiles::preview(worker, home.recent("ship-w1"), &[], &home, &small);
+    assert_eq!(text(&lines[8..][..worker.len()]), text(&worker));
+    assert!(shown.contains("cargo test screen"), "{shown}");
+    assert_eq!(
+        rows[28..],
+        [
+            "",
+            "",
+            "    5:56pm  Manager   Started w1 for the screen tests.",
+            "    3:58pm  Worker 0  The build",
+            "                      failed.",
+        ]
+    );
+    assert!(lines.iter().all(|line| line.key == "ship"));
+    assert_eq!(part.preview("missions", &home, &beside(72, 60)), []);
+}
+
+#[test]
+fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
+    let home = home();
+    let mut part = Missions::default();
+    let cx = beside(72, 60);
+    let lines = part.preview("ship", &home, &cx).into_iter();
+    let taps: Vec<_> = lines.filter_map(|line| line.tap).collect();
+    let opened: Vec<_> = taps.iter().map(|tap| part.tap(tap, &home, &cx)).collect();
+    assert_eq!(opened, [open_session("ship"), open_session("ship-w1")]);
+}
+
+#[test]
+fn a_worker_at_work_moves_nothing_and_leaves_the_log_in_view() {
+    let mut home = home();
+    let part = Missions::default();
+    for workers in 1..=4 {
+        for rows in [39, 60, 93] {
+            let log = |home: &Home| {
+                let lines = part.preview("ship", home, &beside(50, rows));
+                let start = |line: &Line| line.text().contains("Started w1");
+                lines.iter().position(start).unwrap()
+            };
+            let quiet = log(&home);
+            assert!(
+                quiet < usize::from(rows),
+                "{workers} workers in {rows} rows"
+            );
+            for lines in [0, 200] {
+                home.recent = vec![ran(lines)];
+                assert_eq!(log(&home), quiet);
+            }
+            home.recent.clear();
+        }
+        let id = format!("more-{workers}");
+        home.sessions.push(session(&id, "More", 0, Role::Worker));
+        home.missions[3].workers.push(id);
+    }
+}
+
+#[test]
+fn every_word_of_the_preview_fits() {
+    let mut home = home();
+    home.missions[3].brief = "Some words and/a/very/long/path/without/a/break. ".repeat(60);
+    home.missions[3].log[1].text = "Some words and/a/very/long/path. ".repeat(9);
+    home.missions[3].log[1].by = "A mission with a long title".into();
+    let part = Missions::default();
+    for width in [48, 59, 60, 81] {
+        let lines = part.preview("ship", &home, &beside(width, 60));
+        for line in &lines[1..] {
+            let words: usize = line.left.iter().map(Piece::width).sum();
+            let cells = usize::from(line.indent) + words;
+            assert!(cells <= usize::from(width), "{}", line.text());
+        }
+    }
+}
+
 #[test]
 fn a_report_that_is_the_status_shows_once() {
     let mut home = home();
@@ -202,6 +415,23 @@ fn a_report_that_is_the_status_shows_once() {
         assert_eq!(shown.matches("Started w1").count(), times, "{shown}");
         assert!(shown.contains("The build failed."), "{shown}");
     }
+}
+
+#[test]
+fn the_list_has_the_newest_entries_of_a_log_and_the_preview_has_all() {
+    let mut home = home();
+    let entry = |n| LogLine {
+        at: NOW - n,
+        kind: LogKind::Message,
+        by: "Manager".into(),
+        text: format!("Entry {n}."),
+    };
+    home.missions[3].log = (0..9).map(entry).collect();
+    let mut part = Missions::default();
+    press(&mut part, &home, &[Code::Enter, Code::Right]);
+    let entries = |lines: &[Line]| text(lines).matches("Entry").count();
+    assert_eq!(entries(&part.lines(&home, &cx(76))), NEWEST);
+    assert_eq!(entries(&part.preview("ship", &home, &beside(72, 60))), 9);
 }
 
 #[test]
@@ -301,10 +531,11 @@ proptest! {
     // Whatever the person presses while missions come and go, one row has the highlight.
     #[test]
     fn one_row_always_has_the_highlight(
-        steps in proptest::collection::vec((0usize..14, 0usize..4, 0usize..7), 1..60),
+        steps in proptest::collection::vec((0usize..15, 0usize..4, 0usize..7), 1..60),
     ) {
         let mut home = home();
         let mut part = Missions::default();
+        let mut cx = cx(76);
         for (step, which, state) in steps {
             let code = match step {
                 0 => Code::Enter,
@@ -326,7 +557,7 @@ proptest! {
                         MissionState::Paused,
                         MissionState::Archived,
                     ][state];
-                    part.changed(&home, &cx(76));
+                    part.changed(&home, &cx);
                     continue;
                 }
                 12 => {
@@ -336,16 +567,23 @@ proptest! {
                         SessionState::Closed
                     };
                     home.sessions[2].state = state;
-                    part.changed(&home, &cx(76));
+                    part.changed(&home, &cx);
+                    continue;
+                }
+                // The pane gets another size.
+                13 => {
+                    cx.room = [None, Some(9), Some(40)][which % 3];
+                    let marked = part.lines(&home, &cx).iter().filter(|l| l.marked).count();
+                    prop_assert_eq!(marked, usize::from(count(&home).is_some()));
                     continue;
                 }
                 _ => {
-                    part.tap(&Tap(format!("mission {}", home.missions[which].id)), &home, &cx(38));
+                    part.tap(&Tap(format!("mission {}", home.missions[which].id)), &home, &cx);
                     continue;
                 }
             };
-            part.key(Key::plain(code), &home, &cx(76));
-            let lines = part.lines(&home, &cx(76));
+            part.key(Key::plain(code), &home, &cx);
+            let lines = part.lines(&home, &cx);
             let marked = lines.iter().filter(|l| l.marked).count();
             prop_assert_eq!(marked, usize::from(!lines.is_empty()));
         }

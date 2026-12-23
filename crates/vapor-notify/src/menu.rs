@@ -20,9 +20,9 @@ pub const MAX_TEXT: usize = 64 * 1024;
 pub struct Menu {
     /// Counts the menus of one wrapper. A menu whose words change is another menu.
     pub id: u64,
-    /// What the client wants to do.
+    /// All of what the client wants to do.
     pub text: String,
-    /// Every other row of the request, as the client drew it.
+    /// What the client says about it, such as why it asks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -94,7 +94,7 @@ mod tests {
         let menu = Menu {
             id: 1,
             text: "Run deploy --token abc".into(),
-            detail: Some("Reason: abc".into()),
+            detail: Some("It needs abc".into()),
         };
         assert!(!format!("{menu:?}").contains("abc"));
     }

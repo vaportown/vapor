@@ -378,6 +378,8 @@ pub type SizeSource = Arc<dyn Fn() -> Option<TermSize> + Send + Sync>;
 struct InputProgress {
     read: AtomicU64,
     flushed: AtomicU64,
+    /// Milliseconds since the router started, or zero before the first keystroke.
+    last_typed_ms: AtomicU64,
     /// Publish a read and its reply classification together to handoffs.
     /// Other checks still see the read as soon as classification starts.
     handoff_replies: Mutex<u64>,
@@ -454,7 +456,6 @@ impl HostInputQueue {
 struct InputRouter {
     target: Arc<Mutex<SharedPtyWriter>>,
     started: Instant,
-    last_typed_ms: Arc<AtomicU64>,
     input: Arc<InputProgress>,
     /// Enters by which the person submitted a new turn ([`TurnKeys`]).
     enters: Arc<AtomicU64>,
@@ -508,6 +509,7 @@ struct TurnKeys {
     /// A single printable key can answer a menu without Enter. Only a key
     /// read alone at an empty editor can qualify.
     lone_letter: Option<u8>,
+    lone_enter: bool,
 }
 
 impl TurnKeys {
@@ -558,6 +560,11 @@ impl TurnKeys {
     /// Reads `bytes` from the person and returns how many Enters submitted a turn
     /// or an in-place conversation reset (`/new` or `/clear`).
     fn read(&mut self, bytes: &[u8], at_limit: bool) -> TurnKeysRead {
+        self.lone_enter = matches!(bytes, b"\r" | b"\n")
+            && !self.drafted
+            && !self.in_paste
+            && self.escape == 0
+            && self.mouse_bytes == 0;
         self.lone_letter = match bytes {
             [key @ b'a'..=b'z']
                 if !self.drafted
@@ -706,7 +713,6 @@ impl InputRouter {
         Self {
             target: Arc::new(Mutex::new(target)),
             started: Instant::now(),
-            last_typed_ms: Arc::new(AtomicU64::new(0)),
             input,
             enters: Arc::new(AtomicU64::new(0)),
             new_resets: Arc::new(AtomicU64::new(0)),
@@ -782,7 +788,9 @@ impl InputRouter {
         let mut submitted = false;
         if input.from_person {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
+            self.input
+                .last_typed_ms
+                .store(elapsed.max(1), Ordering::Relaxed);
             if let Ok(mut keys) = self.keys.lock() {
                 let read = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
                 submitted = read.submits > 0 && matches!(bytes.last(), Some(b'\r' | b'\n'));
@@ -847,7 +855,7 @@ impl InputRouter {
 
     /// Time since a person last typed into the session, or `None` if they never have.
     fn since_last_typed(&self) -> Option<Duration> {
-        let at = self.last_typed_ms.load(Ordering::Relaxed);
+        let at = self.input.last_typed_ms.load(Ordering::Relaxed);
         if at == 0 {
             return None;
         }
@@ -4090,16 +4098,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
 
-            // Only an unchanged, parked refusal can wake early. Leave the
-            // original input boundary, report and earned reset claim intact.
-            if let Some(waiting) = &mut park {
-                let input = router.selection();
+            // A single Enter can retry a parked refusal. All other input
+            // leaves the original client in charge.
+            let input = router.selection();
+            if let Some(waiting) = &mut park
+                && input.current()
+            {
                 let now = Instant::now();
-                if waiting.generation != input.generation || !input.current() {
+                let reserve = waiting.reserve_enter(&view, &active, input);
+                if !reserve && waiting.generation != input.generation {
                     park = None;
-                } else if now >= waiting.rewalk_at
+                } else if reserve
+                    || now >= waiting.rewalk_at
                     || waiting.watch.changed(now, &self, &active.account)
                 {
+                    if reserve {
+                        limit.reserve_at = Some((input.generation, view.classification));
+                        if let Some(first) = &mut limit_input {
+                            first.selection = input.generation;
+                        }
+                        if let Some(first) = &mut limit.codex_limit {
+                            first.generation = input.generation;
+                        }
+                        if active.provider == ProviderKind::Antigravity {
+                            agy_limit.generation = Some(input.generation);
+                        }
+                    }
                     park = None;
                     limit.walked = false;
                     suppressed_limit_epoch = None;
@@ -4720,6 +4744,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         warning,
                         failure_id: transcript_failure_id.as_deref(),
                         reader: &failures,
+                        use_reserve: limit.reserve_at.take()
+                            == Some((selection.generation, view.classification)),
                         startup_retry: limit.startup_retry.take(),
                         input_at_detection,
                     },
@@ -5515,10 +5541,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running,
             };
+            let offered = park
+                .as_mut()
+                .is_some_and(|waiting| waiting.offer_reserve(&view, &active, router.selection()));
             reserve_notice
                 .update(
-                    reserved,
-                    seen.clear_to_submit && active.output_current(),
+                    reserved || offered,
+                    offered || (seen.clear_to_submit && active.output_current()),
                     &active.screen,
                     &mut host_out,
                 )
@@ -6294,7 +6323,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
 
                     self.signed_out_claude.borrow_mut().clear();
-                    let leased = self.acquire(req, Some(&mut before_lease));
+                    let leased = self.acquire(req, Some((&mut before_lease, evidence.use_reserve)));
                     for id in self.signed_out_claude.borrow_mut().drain(..) {
                         if !walk_signed_out.contains(&id) {
                             walk_signed_out.push(id);
@@ -6964,7 +6993,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn acquire(
         &self,
         mut req: AcquireLeaseRequest,
-        replacement: Option<&mut availability::Snapshot>,
+        replacement: Option<(&mut availability::Snapshot, bool)>,
     ) -> Result<Option<vapor_proto::Lease>, String> {
         // The pool keeps the requested tier across clients. A switch can also
         // bring us back to the client that will run the picked model.
@@ -6989,7 +7018,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None
         };
         let mut launch = availability::Snapshot::default();
-        let before = replacement.unwrap_or(&mut launch);
+        let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
         loop {
             self.sample_for_lease(&req, initial, before)?;
@@ -7001,7 +7030,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
             }
-            let Some(lease) = self.acquire_provider_default(req.clone(), &before.accounts)? else {
+            let Some(lease) =
+                self.acquire_provider_default(req.clone(), &before.accounts, use_reserve)?
+            else {
                 return Ok(None);
             };
             // A new login can win between listing accounts and taking the lease.
@@ -7055,8 +7086,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         mut req: AcquireLeaseRequest,
         accounts: &[AccountRecord],
+        use_reserve: bool,
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
+        let acquire = |request| {
+            if use_reserve {
+                self.transport.acquire_reserve(request)
+            } else {
+                self.transport.acquire_lease(request)
+            }
+        };
 
         // Use the same family meters as the picker. A limit on another family
         // leaves this model available. A different client picks its own model.
@@ -7074,7 +7113,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .map(|a| a.id.clone()),
             );
             if self.config.provider == ProviderKind::Claude {
-                return self.transport.acquire_lease(req);
+                return acquire(req);
             }
         }
 
@@ -7109,12 +7148,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     preferred.allow_cross_provider = false;
                 }
                 preferred.exclude_accounts.extend(capped_family);
-                if let Some(lease) = self.transport.acquire_lease(preferred)? {
+                if let Some(lease) = acquire(preferred)? {
                     return Ok(Some(lease));
                 }
             }
         }
-        self.transport.acquire_lease(req)
+        acquire(req)
     }
 
     fn spawn_for_lease(
@@ -8174,6 +8213,7 @@ struct PendingHandoff {
 }
 
 struct WalkEvidence<'a> {
+    use_reserve: bool,
     launch_request: Option<&'a str>,
     agy_snapshot: Option<&'a AntigravityLimitSnapshot>,
     forward: Option<&'a HandoffBundle>,
@@ -9194,6 +9234,7 @@ struct LimitInput {
 /// again.
 struct Park {
     generation: u64,
+    offered: Option<ScreenClassification>,
     watch: availability::Watch,
     /// When the pool is walked again even without a new snapshot.
     rewalk_at: Instant,
@@ -9212,6 +9253,7 @@ impl Park {
     fn new(rewalk_at: Instant, generation: u64, watch: availability::Watch) -> Self {
         Self {
             generation,
+            offered: None,
             watch,
             rewalk_at,
             answered: false,
@@ -10406,6 +10448,7 @@ mod tests {
     ];
 
     const SET: LimitLatch = LimitLatch {
+        reserve_at: None,
         checkpoint: None,
         startup_retry: StartupRetry::Available,
         codex_limit: Some(CodexLimit {
@@ -13187,6 +13230,7 @@ mod tests {
                         warning: false,
                         failure_id: None,
                         reader: &failures,
+                        use_reserve: false,
                         startup_retry: false,
                         input_at_detection: router.input_generation(),
                     },
@@ -13421,6 +13465,7 @@ mod tests {
                         warning: false,
                         failure_id: None,
                         reader: &failures,
+                        use_reserve: false,
                         startup_retry: false,
                         input_at_detection: router.input_generation(),
                     },
@@ -13810,6 +13855,7 @@ mod tests {
                         warning: false,
                         failure_id: None,
                         reader: &failures,
+                        use_reserve: false,
                         startup_retry: false,
                         input_at_detection: router.input_generation(),
                     },
@@ -15292,7 +15338,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let runner = PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(false));
 
         let lease = runner
-            .acquire(req, Some(&mut Default::default()))
+            .acquire(req, Some((&mut Default::default(), false)))
             .unwrap()
             .unwrap();
         assert_eq!(lease.account_id, AccountId("codex:backup".into()));
@@ -15545,14 +15591,17 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             req.exclude_accounts.push(codex.id.clone());
             let mut before = availability::Snapshot::default();
             let away = runner
-                .acquire(req.clone(), Some(&mut before))
+                .acquire(req.clone(), Some((&mut before, false)))
                 .unwrap()
                 .unwrap();
             assert_eq!(away.account_id, claude.id);
             runner.transport.release_lease(away.token).unwrap();
             req.provider = ProviderKind::Claude;
             req.exclude_accounts = vec![claude.id];
-            let back = runner.acquire(req, Some(&mut before)).unwrap().unwrap();
+            let back = runner
+                .acquire(req, Some((&mut before, false)))
+                .unwrap()
+                .unwrap();
             assert_eq!(back.account_id, codex.id);
             assert_eq!(back.tier, tier);
             runner.transport.release_lease(back.token).unwrap();

@@ -110,6 +110,24 @@ impl Window {
         }
         panic!("{words} never came.\n{}", self.text());
     }
+
+    /// Clicks these words until they leave. The screen ignores a click on a row that moved a
+    /// moment ago, because nobody can mean it.
+    fn click(&mut self, words: &str) {
+        for _ in 0..40 {
+            let lines = self.screen.visible_lines();
+            let at = lines.iter().enumerate().find_map(|(row, line)| {
+                let before = line.split_once(words)?.0;
+                Some((row + 1, before.chars().count() + 1))
+            });
+            let Some((row, column)) = at else {
+                return;
+            };
+            self.press(&format!("\x1b[<0;{column};{row}M"));
+            self.sees(Duration::from_millis(600), |text| !text.contains(words));
+        }
+        panic!("{words} never left.\n{}", self.text());
+    }
 }
 
 impl Drop for Window {
@@ -129,9 +147,12 @@ struct Daemon {
     started: Mutex<Vec<String>>,
 }
 
+/// The pane in Rex with the person's shell.
+const SHELL: &str = "shell";
+
 impl Daemon {
     /// Also returns the home folder's owner, which removes it at the end of the test.
-    fn start() -> (TempDir, Arc<Self>) {
+    fn start(in_rex: bool) -> (TempDir, Arc<Self>) {
         let folder = tempfile::tempdir().unwrap();
         let daemon = Arc::new(Self {
             home: Home(folder.path().canonicalize().unwrap()),
@@ -142,7 +163,11 @@ impl Daemon {
         });
         let answers = daemon.clone();
         let at = serve(move |asked| answers.answer(asked));
-        daemon.environment.set(daemon.home.furnish(at)).unwrap();
+        let mut environment = daemon.home.furnish(at);
+        if in_rex {
+            environment.extend([("TERM_PROGRAM", "rex".into()), ("REX_BLOCK", SHELL.into())]);
+        }
+        daemon.environment.set(environment).unwrap();
         daemon.home.daemon_runs();
         (folder, daemon)
     }
@@ -202,6 +227,17 @@ impl Daemon {
         }
         if asked.what == format!("POST {}", wire::ACT) {
             let reply = match serde_json::from_slice(&asked.body).unwrap() {
+                HomeRequest::Show { from } => {
+                    // Rex's own key names no pane.
+                    if let Some(pane) = from {
+                        assert_eq!(pane, SHELL);
+                        *self.pane.lock().unwrap() = Some(self.open(&["--here"]));
+                    }
+                    HomeReply::Shown {
+                        group: "vapor".into(),
+                        say: None,
+                    }
+                }
                 HomeRequest::AddLogin {
                     client: Client::Claude,
                 } => {
@@ -224,7 +260,7 @@ impl Daemon {
     }
 
     /// Types the first prompt. This is the last step, however the login got here.
-    fn first_session(&self, mut screen: Window) {
+    fn first_session(&self, screen: &mut Window) {
         screen.until(|text| !text.contains("Add a harness"));
         screen.press(PROMPT);
         screen.until(|text| text.contains(PROMPT));
@@ -237,14 +273,14 @@ impl Daemon {
 
 #[test]
 fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
-    let (_folder, daemon) = Daemon::start();
+    let (_folder, daemon) = Daemon::start(false);
     let home = &daemon.home;
     let browser = home.0.join("browser");
     let made = std::process::Command::new("mkfifo").arg(&browser).status();
     assert!(made.unwrap().success());
     home.person_picks(&["ann@example.com/1"]);
 
-    let mut screen = daemon.open(&["home"]);
+    let mut screen = daemon.open(&[]);
     screen.until(|text| text.contains("Sign in to Claude Code"));
     // 1. The button.
     screen.enter_until("in the pane that opened");
@@ -255,25 +291,33 @@ fn someone_new_signs_in_and_starts_a_session_in_three_steps() {
     pane.until(|text| text.contains("ann@example.com"));
     assert!(pane.child.wait().unwrap().success());
     // 3. The prompt.
-    daemon.first_session(screen);
+    daemon.first_session(&mut screen);
 }
 
 #[test]
-fn someone_who_uses_claude_code_already_starts_a_session_in_two_steps() {
-    let (_folder, daemon) = Daemon::start();
+fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
+    let (_folder, daemon) = Daemon::start(true);
     daemon.home.uses_claude("ann@example.com/1");
-    let mut screen = daemon.open(&["home"]);
+    // Vapor opens in a group of its own, and the shell is free again.
+    let mut shell = daemon.open(&[]);
+    assert!(shell.child.wait().unwrap().success());
+    let mut screen = daemon.pane.lock().unwrap().take().unwrap();
     screen.until(|text| text.contains("Add Claude Code"));
-    // 1. The button, which is gone when the login is there.
-    for _ in 0..40 {
-        screen.press("\r");
-        if screen.sees(Duration::from_millis(600), |t| {
-            !t.contains("Add Claude Code")
-        }) {
-            break;
-        }
-    }
+    // 1. The button.
+    screen.click("Add Claude Code");
     // 2. The prompt.
-    daemon.first_session(screen);
+    daemon.first_session(&mut screen);
     assert!(daemon.pane.lock().unwrap().is_none());
+
+    // The person's settings for Rex change only after a yes.
+    let settings = daemon.home.0.join(".config/rex/init.lua");
+    screen.until(|text| text.contains("Add the key"));
+    assert!(!settings.exists());
+    screen.click("Add the key");
+    screen.until(|text| !text.contains("Cmd+J"));
+    assert!(fs::read_to_string(settings).unwrap().contains("cmd+j"));
+    // The key goes to the group that this prints.
+    let mut key = daemon.open(&["rex", "open"]);
+    assert!(key.child.wait().unwrap().success());
+    key.until(|text| text.trim() == "vapor");
 }

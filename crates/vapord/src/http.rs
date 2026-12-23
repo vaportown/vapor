@@ -125,10 +125,6 @@ pub fn router(state: DaemonState) -> Router {
     router_with_auth(state, None)
 }
 
-pub(crate) fn relay_router(state: DaemonState) -> Router {
-    scoped_router(state, None, false, HostRule::Relay)
-}
-
 /// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints,
 /// optionally requiring `Authorization: Bearer <token>` on all `/v1/*` routes except
 /// `/v1/health` and `/healthz`.
@@ -281,7 +277,6 @@ fn scoped_router(
     }
     let mut protected = protected
         .with_state(state)
-        .layer(middleware::from_fn(refuse_view_reader))
         .layer(middleware::from_fn_with_state(rule, refuse_pages));
 
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
@@ -321,23 +316,6 @@ async fn refuse_pages(State(rule): State<HostRule>, req: Request, next: Next) ->
             (status, Json(serde_json::json!({ "error": error }))).into_response()
         }
     }
-}
-
-/// A token issued for the Sessions view is accepted only on its exact query transports.
-/// Other local clients retain the existing authentication policy of each legacy route.
-async fn refuse_view_reader(req: Request, next: Next) -> Response {
-    if req.headers().get_all(AUTHORIZATION).iter().any(|v| {
-        v.to_str()
-            .ok()
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .is_some_and(|v| {
-                vapor_proto::session_views::reader_credential(v)
-                    || vapor_proto::fuel_views::fuel_credential(v)
-            })
-    }) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    next.run(req).await
 }
 
 async fn require_bearer_auth(

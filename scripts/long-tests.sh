@@ -19,6 +19,10 @@ VAPORD_LONG_RUN=(
   auto_claim::tests::probe_refreshes_the_native_login_display
   auto_claim::tests::sessions_at_the_same_limit_share_only_the_outstanding_check
   auto_claim::tests::uncertain_or_unconfirmed_claims_are_not_retried_after_the_cooldown
+  child::tests::cancelled_routing_hook_stops_its_owned_descendant
+  child::tests::hook_group_rejects_a_live_child_outside_its_owned_group
+  child::tests::routing_execution_deadline_kills_and_reaps_the_owned_child
+  child::tests::routing_timeout_stops_descendant_after_its_parent_exits
   claude_login::tests::a_browser_error_never_reaches_the_response_or_the_record
   claude_login::tests::a_different_browser_login_aborts_without_a_click_and_opens_the_record
   claude_login::tests::a_panicking_renewal_is_a_failure_with_the_retry_wait
@@ -27,10 +31,6 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
-  plugins::tests::cancelled_routing_hook_stops_its_owned_descendant
-  plugins::tests::hook_group_rejects_a_live_child_outside_its_owned_group
-  plugins::tests::routing_execution_deadline_kills_and_reaps_the_owned_child
-  plugins::tests::routing_timeout_stops_descendant_after_its_parent_exits
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::probes_antigravity_via_agy_usage_json
   probe::tests::probes_multiple_accounts_concurrently

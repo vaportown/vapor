@@ -1139,9 +1139,6 @@ mod tests {
 
     #[tokio::test]
     async fn ended_session_persists_durable_revival_and_discovery_preserves_internal_kind() {
-        use axum::{body::Body, http::Request};
-        use tower::ServiceExt;
-
         struct DiscoveringForge {
             discovered: Vec<DiscoveredPr>,
             observations: HashMap<(String, u64), PrLiveObservation>,
@@ -1175,14 +1172,6 @@ mod tests {
         }
 
         let state = DaemonState::new(Default::default(), None, None);
-        // Relay never serves /v1/prs*.
-        let relay = crate::http::relay_router(state.clone());
-        let resp = relay
-            .oneshot(Request::get("/v1/prs").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-
         // Discovery returning the same owned-org PR as both External and Internal keeps Internal
         // and counts it once, and subsequent sweeps count 0 new discoveries.
         let mut observations = HashMap::new();
