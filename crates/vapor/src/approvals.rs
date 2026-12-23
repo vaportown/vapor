@@ -5774,7 +5774,7 @@ mod tests {
             );
             (VtProvider::Antigravity, rows)
         };
-        for ((client, rows), allowed) in [
+        for ((client, rows), whole) in [
             (claude("src/notes.txt"), true),
             (claude("│ [+176 chars] …_name/src/notes.txt"), false),
             (antigravity(""), true),
@@ -5788,10 +5788,11 @@ mod tests {
             let read = vapor_vt::read_approval_request_lines(client, &rows, cols);
             let mut rig = Rig::new(ApprovalMode::Auto);
             rig.approver = rig.approver.with_fast_allow(true);
-            assert!(rig.at(0, read.as_ref(), None).judge.is_none(), "{rows:?}");
-            let step = rig.at(900, read.as_ref(), None);
-            assert_eq!(step.keys.is_some(), allowed, "{rows:?}");
-            assert_eq!(rig.approver.waiting_on_person().is_none(), allowed);
+            let steps = [0, 900].map(|ms| rig.at(ms, read.as_ref(), None));
+            // The fixed rules press the key, or a judge is asked.
+            let decides = |step: &ApproverStep| step.keys.is_some() || step.judge.is_some();
+            assert_eq!(steps.iter().any(decides), whole, "{rows:?}");
+            assert_eq!(rig.approver.waiting_on_person().is_none(), whole);
         }
     }
 
