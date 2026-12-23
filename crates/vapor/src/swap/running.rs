@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
+use vapor_core::strength;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
-use vapor_providers::claude_running::Running;
+use vapor_providers::claude_running::{Aside, Running};
 use vapor_providers::model_cache::{self, Lists};
 use vapor_providers::{codex_running, manager_turn};
 
@@ -64,6 +65,9 @@ pub(crate) struct Kept {
     /// has its own again on the next login that offers them.
     older: Option<String>,
     lower: Option<String>,
+    /// What Vapor gave a client for the switch when nobody turned it on or off in there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch: Option<bool>,
 }
 
 /// Reads one conversation's record as the client adds to it.
@@ -76,6 +80,7 @@ pub(super) struct Follower {
     history: Option<u64>,
     old: Running,
     found: Running,
+    aside: Aside,
     /// The last word on the effort was `/effort auto`.
     auto: bool,
     looked: Instant,
@@ -90,6 +95,7 @@ impl Follower {
             history: None,
             old: Running::default(),
             found: Running::default(),
+            aside: Aside::default(),
             auto: false,
             looked: Instant::now(),
         }
@@ -143,7 +149,9 @@ impl Follower {
             };
             self.at += read as u64;
             if let Ok(text) = std::str::from_utf8(&line) {
+                std::mem::swap(&mut into.aside, &mut self.aside);
                 note(into, text);
+                std::mem::swap(&mut into.aside, &mut self.aside);
                 if login.provider == ProviderKind::Claude {
                     self.auto = effort_auto(text).unwrap_or(self.auto);
                 }
@@ -186,14 +194,11 @@ impl Kept {
             if kept.effort.as_deref() == Some("ultracode") {
                 (kept.effort, kept.ultracode) = (None, Some(true));
             }
-            let set = args.windows(2).any(|pair| {
-                pair[0] == "--settings"
-                    && serde_json::from_str::<serde_json::Value>(&pair[1])
-                        .is_ok_and(|settings| settings["ultracode"] == true)
+            let set = args.windows(2).rev().find_map(|pair| {
+                let settings = serde_json::from_str::<serde_json::Value>(&pair[1]).ok();
+                settings.filter(|_| pair[0] == "--settings")?["ultracode"].as_bool()
             });
-            if set {
-                kept.ultracode = Some(true);
-            }
+            kept.ultracode = set.or(kept.ultracode);
         }
         kept
     }
@@ -212,27 +217,36 @@ impl Kept {
         self.effort = newer.effort().map(str::to_owned).or(self.effort.take());
     }
 
-    /// Fills in from a record what isn't known otherwise.
+    /// Fills in from a record what isn't known otherwise. What Vapor gave the client is known.
     pub(super) fn fill(&mut self, found: &Running) {
-        self.model = self.model.take().or_else(|| found.model.clone());
-        self.effort = self.effort.take().or_else(|| found.effort.clone());
-        self.ultracode = self.ultracode.or(found.ultracode);
+        if self.older.is_none() {
+            self.model = self.model.take().or_else(|| found.model.clone());
+        }
+        if self.lower.is_none() {
+            self.effort = self.effort.take().or_else(|| found.effort.clone());
+        }
+        if self.switch.is_none() {
+            self.ultracode = self.ultracode.or(found.ultracode);
+        }
     }
 
     /// The client runs with ultracode, as its launch or its screen says.
     pub(super) fn ultracode_is_on(&mut self) {
-        self.ultracode = Some(true);
+        if self.switch != Some(true) {
+            self.ultracode = Some(true);
+        }
     }
 
     pub(super) fn has_ultracode(&self) -> bool {
-        self.ultracode == Some(true)
+        self.ultracode.or(self.switch) == Some(true)
     }
 
     /// Claude Code gets the switch as a setting, unless the person changed it since the start.
+    /// Off is named too, because a login can have it on in its own settings.
     pub(super) fn switch_on(kept: Option<&Self>, started: &Started, args: &mut Vec<String>) {
         let said = kept.and_then(|kept| kept.ultracode).or(started.ultra);
-        if started.family.client() == Client::Claude && said == Some(true) {
-            ultracode(args);
+        if let Some(on) = said.filter(|_| started.family.client() == Client::Claude) {
+            ultracode(args, on);
         }
     }
 
@@ -245,9 +259,66 @@ impl Kept {
                 *less = None;
             }
         };
+        // A login answers a family's name with its newest release.
+        if let (None, Some(name), Some(ran)) = (&self.model, &self.older, &found.model)
+            && ran.split('-').any(|word| word == name)
+        {
+            self.older = Some(ran.clone());
+        }
         take(&found.model, &mut self.model, &mut self.older);
         take(&found.effort, &mut self.effort, &mut self.lower);
-        self.ultracode = found.ultracode.or(self.ultracode);
+        if found.ultracode.is_some() && found.ultracode != self.switch {
+            (self.ultracode, self.switch) = (found.ultracode, None);
+        }
+    }
+
+    /// Takes the older settings where these say nothing.
+    pub(super) fn or(self, older: Self) -> Self {
+        Self {
+            model: self.model.or(older.model),
+            effort: self.effort.or(older.effort),
+            ultracode: self.ultracode.or(older.ultracode),
+            ..Self::default()
+        }
+    }
+
+    /// What a session is that ran with these settings in this client. A model that Vapor
+    /// doesn't know counts as the client's first one, so its level still goes along.
+    pub(super) fn wish(&self, provider: ProviderKind) -> Option<Started> {
+        let first = || {
+            let first = strength::models(model_cache::client(provider)).first()?;
+            Some(first.name().to_owned())
+        };
+        let known = self.effort.is_some() || self.model.is_some() || self.ultracode.is_some();
+        self.started(provider).or_else(|| {
+            let model = first().filter(|_| known);
+            Self {
+                model,
+                ..self.clone()
+            }
+            .started(provider)
+        })
+    }
+
+    /// Notes what this client gets for a session that comes from another one. It's nobody's
+    /// choice in here, so the client's record doesn't make it one. What the person picked in
+    /// here before stays, as far as the login has it.
+    pub(super) fn stand_for(
+        &mut self,
+        given: Self,
+        kind: ProviderKind,
+        login: &AccountId,
+        lists: &Lists,
+    ) {
+        self.switch = given.ultracode.filter(|_| self.ultracode.is_none());
+        let mut runs = self.clone().or(given);
+        runs.fit(kind, login, lists);
+        let less = |runs: Option<&str>, own: &Option<String>| {
+            runs.filter(|runs| own.as_deref() != Some(*runs))
+                .map(str::to_owned)
+        };
+        self.older = less(runs.model(), &self.model);
+        self.lower = less(runs.effort(), &self.effort);
     }
 
     /// The model and effort that a lease has to have room for, when the client is
@@ -264,7 +335,16 @@ impl Kept {
         let effort = Effort::ALL
             .into_iter()
             .find(|effort| Some(effort.name()) == self.effort.as_deref());
-        Some(Started::new(family, effort))
+        let ultra = match provider {
+            ProviderKind::Claude => self.ultracode,
+            // Codex has the switch among its levels.
+            ProviderKind::Codex => effort.map(|level| level == Effort::Ultra),
+            ProviderKind::Antigravity => None,
+        };
+        Some(Started {
+            ultra,
+            ..Started::new(family, effort)
+        })
     }
 
     /// An exact release from the conversation takes precedence over a newer release
@@ -337,6 +417,9 @@ impl Kept {
                 false => (self.effort, self.lower, self.ultracode) = (None, None, None),
             }
         }
+        if Self::of(kind, args).ultracode.is_some() {
+            (self.ultracode, self.switch) = (None, None);
+        }
         self
     }
 
@@ -374,15 +457,16 @@ impl Kept {
         }
         let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
         args.splice(end..end, new);
-        if kind == ProviderKind::Claude && self.ultracode == Some(true) {
-            ultracode(args);
+        let switch = self.ultracode.or(self.switch);
+        if let Some(on) = switch.filter(|_| kind == ProviderKind::Claude) {
+            ultracode(args, on);
         }
     }
 }
 
-/// Whether Claude's screen says that ultracode is on: the rule directly above its prompt
-/// holds the word. Its absence proves nothing, since a narrow pane or a menu hides it,
-/// and a record can lack every row about it.
+/// Whether Claude's screen says that ultracode is on: the word stands alone in the rule
+/// directly above its prompt. Its absence proves nothing, since a narrow pane, a menu, or
+/// the session's name hides it, and a record can lack every row about it.
 pub(super) fn border_says_ultracode(lines: &[String]) -> bool {
     let Some(prompt) = lines
         .iter()
@@ -390,16 +474,16 @@ pub(super) fn border_says_ultracode(lines: &[String]) -> bool {
     else {
         return false;
     };
-    lines[..prompt]
-        .last()
-        .is_some_and(|rule| rule.starts_with('\u{2500}') && rule.contains(" ultracode "))
+    lines[..prompt].last().is_some_and(|rule| {
+        rule.starts_with('\u{2500}') && rule.trim_matches(['\u{2500}', ' ']) == "ultracode"
+    })
 }
 
-/// Turns ultracode on by a setting, which stands beside the effort level.
-fn ultracode(args: &mut Vec<String>) {
+/// Turns ultracode on or off by a setting, which stands beside the effort level.
+fn ultracode(args: &mut Vec<String>, on: bool) {
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let Some(at) = args[..end].iter().rposition(|a| a == "--settings") else {
-        let new = ["--settings".to_owned(), r#"{"ultracode":true}"#.to_owned()];
+        let new = ["--settings".to_owned(), format!(r#"{{"ultracode":{on}}}"#)];
         args.splice(end..end, new);
         return;
     };
@@ -408,9 +492,10 @@ fn ultracode(args: &mut Vec<String>) {
     });
     match own {
         Some(mut settings) => {
-            settings.insert("ultracode".into(), true.into());
+            settings.insert("ultracode".into(), on.into());
             args[at + 1] = serde_json::Value::Object(settings).to_string();
         }
+        None if !on => {}
         // The person's settings are a file, and Claude reads one `--settings` alone.
         None => {
             for (start, words, is_model) in settings(ProviderKind::Claude, args).into_iter().rev() {
@@ -518,7 +603,10 @@ mod tests {
             args(None, &opus, r#"--settings {"theme":"dark"} -- hi"#),
             r#"--settings {"theme":"dark","ultracode":true} -- hi"#
         );
-        assert_eq!(args(Some(false), &opus, "--effort max"), "--effort max");
+        assert_eq!(
+            args(Some(false), &opus, "--effort max"),
+            r#"--effort max --settings {"ultracode":false}"#
+        );
         opus.ultra = None;
         assert_eq!(args(None, &opus, "--effort max"), "--effort max");
         // Codex has a level for it, which stands among the model's own arguments.
@@ -616,6 +704,13 @@ mod tests {
             "I turned ultracode on for you"
         )));
         assert!(!border_says_ultracode(&[BORDER.to_owned()]));
+    }
+
+    /// The name of a session stands in the same place.
+    #[test]
+    fn a_name_with_the_word_does_not_turn_ultracode_on() {
+        let named = BORDER.replace("ultracode", "nightly ultracode run");
+        assert!(!border_says_ultracode(&screen(&named)));
     }
 
     #[test]
