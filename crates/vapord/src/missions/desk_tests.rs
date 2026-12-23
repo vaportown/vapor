@@ -913,6 +913,27 @@ fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {
 }
 
 #[test]
+fn a_worker_waits_for_a_writable_receipt_without_spending_a_retry() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let receipt = folder_of(&bed.desk.state).join("starts").join(start.key());
+    std::fs::create_dir_all(&receipt).unwrap();
+    for _ in 0..2 {
+        let news = bed.desk.carry_out(&start, bed.clock());
+        assert!(matches!(&news, News::Pane { pane: Pane::Later(why), .. } if !why.is_empty()));
+        bed.desk.hear(news, bed.clock());
+    }
+    assert!(bed.panes().is_empty());
+    assert_eq!(bed.worker(&id).failed, 0);
+    assert_eq!(bed.log(&id, EntryKind::Problem).len(), 1);
+    std::fs::remove_dir(receipt).unwrap();
+    bed.wait(30);
+    assert_eq!(bed.panes(), [start.key()]);
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+}
+
+#[test]
 fn a_worker_waits_for_a_login_and_starts_by_itself() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
