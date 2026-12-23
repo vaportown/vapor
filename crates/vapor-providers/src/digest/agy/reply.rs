@@ -34,7 +34,7 @@ struct Settings {
     _tools: Vec<String>,
 }
 
-pub(super) fn initialize(bytes: &[u8], work: &Path, name: &str, model: &str) -> Option<String> {
+pub(crate) fn initialize(bytes: &[u8], work: &Path, name: &str, model: &str) -> Option<String> {
     let Frame::Init {
         conversation_id,
         init,
