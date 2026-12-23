@@ -541,6 +541,7 @@ fn an_open_list_says_that_something_needs_the_person() {
     };
     screen.input(Input::Key(find), 1_000);
     let list = ask(&mut screen, 0, 2_000);
+    assert_ne!(list[22], "", "the list goes on below");
     assert_eq!(list[23], "");
     for (count, words) in [(1, "   ◆ 1 needs you"), (3, "   ◆ 3 need you")] {
         let now = ask(&mut screen, count, 3_000);

@@ -49,6 +49,8 @@ const WORDS: u64 = 250;
 const GLANCE: u64 = 2_000;
 /// The daemon hears which sessions are in view once that has stayed the same for so long.
 const LOOK: u64 = 100;
+/// From this height on, an open list leaves the last row to what it hides.
+const FOOT: u16 = 12;
 
 /// The parts that ship.
 pub fn parts() -> Parts {
@@ -478,8 +480,12 @@ impl Screen {
             head.extend(few(&away.words, width, most).into_iter().map(line));
         }
 
+        // The row stays free without a request, too, so that nothing moves when one comes.
+        let foot = self.rows >= FOOT && open.is_some_and(|open| open != Which::Queue);
+        let high = self.rows - u16::from(foot);
         let used = 2 + head.len();
-        self.room = u16::try_from(rows.saturating_sub(used)).unwrap_or(1).max(1);
+        let room = usize::from(high).saturating_sub(used);
+        self.room = u16::try_from(room).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
         let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
         let large = large && self.open.is_none() && !self.first_run();
@@ -499,9 +505,11 @@ impl Screen {
             // comes.
             low: if large { 4 } else { 0 },
         };
-        self.frame = stack.place_in(self.columns.main, self.rows, &mut self.scroll);
+        self.frame = stack.place_in(self.columns.main, high, &mut self.scroll);
         self.frame.cols = self.cols;
-        self.count_hidden();
+        if foot {
+            self.count_hidden();
+        }
         self.wall();
         self.beside();
         self.tell_in_view();
@@ -512,17 +520,13 @@ impl Screen {
     }
 
     /// An open list has a small pane to itself, also while something needs the person. The last
-    /// row says so. It is empty otherwise, so nothing moves when a request comes.
+    /// row says so.
     fn count_hidden(&mut self) {
-        let last = self.rows.saturating_sub(1);
-        let hides = self.open.is_some_and(|open| open != Which::Queue);
-        if !hides || self.frame.rows.iter().any(|row| row.y == last) {
-            return;
-        }
         let Some(first) = self.lines(Which::Queue).into_iter().next() else {
             return;
         };
         let words = match self.home.needs.len() {
+            0 => return,
             1 => " 1 needs you".into(),
             count => format!(" {count} need you"),
         };
@@ -531,7 +535,7 @@ impl Screen {
             tap: first.tap,
             ..Line::new("", vec![mark, Piece::new(Tone::Text, words)])
         };
-        self.frame.foot(self.columns.main, last, line);
+        self.frame.foot(self.columns.main, self.rows - 1, line);
         // A tap leads to the first request, and the list makes room for it.
         if let Some(row) = self.frame.rows.last_mut() {
             (row.region, row.which) = (Region::Main, Which::Queue);
