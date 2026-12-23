@@ -1400,7 +1400,11 @@ mod tests {
         let third = play_with(&options, vec![(100, Event::Daemon(0, reply))], 501);
         assert_eq!(third.requests, first.requests);
         let saved = Saved::read(&path).unwrap();
-        assert!(!saved.parts["prompt"].to_string().contains("finish this"));
+        // Only Up brings it back.
+        let mut prompt = saved.parts["prompt"].clone();
+        let sent = prompt["history"].take();
+        assert!(sent.to_string().contains("finish this"));
+        assert!(!prompt.to_string().contains("finish this"));
         assert!(
             play_with(&options, vec![(500, Event::bytes(b"\r"))], 501)
                 .requests
@@ -2151,7 +2155,7 @@ mod tests {
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
-        assert!(shown.contains("Claude  Opus  max  Ultra"), "{shown}");
+        assert!(shown.contains("Claude · Opus 5.6 · max  Ultra"), "{shown}");
     }
 
     #[test]
@@ -2236,9 +2240,9 @@ mod tests {
                 (5_000, Event::bytes(b"\x1b[B")),
                 (6_000, Event::bytes(b"\r")),
             ];
-            play(events, until).shown.contains("3 more need you")
+            play(events, until).shown.contains("NEEDS YOU · 4")
         };
-        // Enter leaves two more at once. No reply comes, and no further key.
+        // Enter leaves three at once. No reply comes, and no further key.
         assert_eq!(
             [5_999, 6_001, 15_999, 16_001].map(shown),
             [true, false, false, true]
