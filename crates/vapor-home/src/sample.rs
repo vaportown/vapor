@@ -630,6 +630,15 @@ fn login(client: Client) -> &'static str {
     }
 }
 
+const fn plan(client: Client) -> Option<&'static str> {
+    match client {
+        Client::Claude => Some("Max 20x"),
+        Client::Codex => Some("Pro"),
+        Client::Antigravity => Some("Google AI Ultra"),
+        Client::OpenCode => None,
+    }
+}
+
 fn logins() -> Vec<Login> {
     use Client::{Antigravity, Claude, Codex};
     use LoginState::{Empty, Parked, Ready, SignedOut};
@@ -670,7 +679,7 @@ fn logins() -> Vec<Login> {
             id,
             client,
             name: format!("{} {name}", client.name()),
-            plan: Some("Max".into()),
+            plan: plan(client).map(Into::into),
             state,
             windows,
             speed,
