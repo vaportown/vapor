@@ -53,6 +53,51 @@ pub fn busy() -> Home {
     }
 }
 
+/// The busy day of somebody with nine logins: four on one client, two of them empty, three on
+/// another, and two on one that allows a single sign-in at a time.
+pub fn nine() -> Home {
+    use Client::{Antigravity, Claude, Codex};
+    use LoginState::{Empty, Parked, Ready, SignedOut};
+    let mut home = busy();
+    let logins = made([
+        (Claude, "alex", Ready, 21, (4, 23), (38, 100), 120, 4),
+        (Claude, "kim", Ready, 100, (4, 13), (100, 0), 0, 0),
+        (Claude, "sam", Empty, 0, (2, 8), (100, 0), 0, 0),
+        (Claude, "lee", Empty, 0, (3, 7), (100, 0), 0, 0),
+        (Codex, "alex", Ready, 80, (3, 5), (71, 80), 40, 2),
+        (Codex, "kim", Ready, 64, (5, 10), (92, 230), 10, 1),
+        (Codex, "sam", SignedOut, 88, (5, 22), (100, 0), 0, 0),
+        (Antigravity, "alex", Ready, 96, (2, 19), (90, 130), 4, 1),
+        (Antigravity, "kim", Parked, 87, (6, 9), (100, 0), 0, 0),
+    ]);
+    let logins = logins.into_iter().map(|login| Login {
+        name: format!(
+            "{}@example.com",
+            login.id.rsplit('-').next().unwrap_or_default()
+        ),
+        ..login
+    });
+    let usage = &mut home.usage;
+    usage.logins = with_codes(logins.collect());
+    usage.clients = clients(&usage.logins);
+    usage.clients[0].outlook = Outlook::Depleted {
+        at: on(0, 22),
+        resets: Some(on(2, 8)),
+        to_claim: 0,
+    };
+    usage.clients[2].left = Some(96);
+    usage.curve = Some(all_of(&usage.logins));
+    for session in &mut home.sessions {
+        let on = home
+            .usage
+            .logins
+            .iter()
+            .find(|of| of.client == session.client);
+        session.login = on.map(|login| login.id.clone());
+    }
+    home
+}
+
 /// The busy day with this many sessions in Rex, each with what it did last.
 pub fn many(count: usize) -> Home {
     let mut home = busy();
@@ -708,11 +753,22 @@ const fn plan(client: Client) -> Option<&'static str> {
     }
 }
 
+/// What is left of the week, and its reset. The same for the five hours, with the minutes until
+/// then. Then the speed, and how many sessions there are.
+type Made = (
+    Client,
+    &'static str,
+    LoginState,
+    u8,
+    (u64, u64),
+    (u8, u64),
+    u32,
+    u32,
+);
+
 fn logins() -> Vec<Login> {
     use Client::{Antigravity, Claude, Codex};
     use LoginState::{Empty, Parked, Ready, SignedOut};
-    // What is left of the week, and its reset. The same for the five hours, with the minutes
-    // until then. Then the speed, and how many sessions there are.
     let rows = [
         (Codex, "A", Ready, 59, (3, 5), (48, 80), 40, 4),
         (Codex, "B", Ready, 39, (3, 10), (92, 230), 10, 1),
@@ -723,6 +779,11 @@ fn logins() -> Vec<Login> {
         (Claude, "C", Empty, 0, (5, 23), (100, 0), 0, 0),
         (Antigravity, "A", Parked, 87, (6, 9), (100, 0), 0, 0),
     ];
+    with_codes(made(rows))
+}
+
+fn made(rows: impl IntoIterator<Item = Made>) -> Vec<Login> {
+    use LoginState::{Parked, SignedOut};
     let rows = rows.into_iter();
     let logins = rows.map(|(client, name, state, left, week, five, speed, sessions)| {
         let window = |name: &str, left, resets, only| Window {
@@ -770,7 +831,7 @@ fn logins() -> Vec<Login> {
             day: soon.map(|resets| day_of(five.0, resets)),
         }
     });
-    with_codes(logins.collect())
+    logins.collect()
 }
 
 /// What each client's logins have together, summed as the daemon does it.
