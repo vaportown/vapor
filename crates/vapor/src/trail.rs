@@ -174,8 +174,6 @@ pub(crate) struct NativeSource {
     pub cwd: String,
     pub profile_key: String,
     pub kind: ProviderKind,
-    /// Always none. It goes when `rex/recovery/recorder.rs` stops naming it.
-    pub mission_run_id: Option<String>,
     pub explicit_id: Option<String>,
 }
 
@@ -954,7 +952,6 @@ mod tests {
         std::fs::create_dir(&profile).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Claude,
             bin: "claude".into(),
             cwd: "/workspace".into(),
@@ -1101,7 +1098,6 @@ mod tests {
                 cwd: "/sample".into(),
                 profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
                 kind,
-                mission_run_id: None,
                 explicit_id: (kind == ProviderKind::Claude).then(|| id.to_owned()),
             };
             let mut seen = MetadataIndex::default();
@@ -1206,7 +1202,6 @@ mod tests {
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "mock".into(),
             cwd: "/".into(),
@@ -1336,7 +1331,6 @@ mod tests {
         writeln!(writer, "{}", serde_json::json!({"type":"session_meta","payload":{"id":id,"model_provider":"openai","cwd":"/"}})).unwrap();
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "mock".into(),
             cwd: "/".into(),
@@ -1425,7 +1419,6 @@ mod tests {
         let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/".into(),
@@ -1467,7 +1460,6 @@ mod tests {
         let mut client = open_rollout(&path);
         let source = NativeSource {
             harness: "test".into(),
-            mission_run_id: None,
             kind: ProviderKind::Codex,
             bin: "codex".into(),
             cwd: "/repo".into(),
@@ -1626,10 +1618,10 @@ mod tests {
     }
 
     /// The primer does not change what a launch is billed as, for the launch shapes
-    /// Vapor's routing chooses.
+    /// Vapor's routing chooses. Neither does turning off Codex's question about updates.
     #[test]
     fn the_primer_leaves_metering_as_it_was() {
-        let launches: [(ProviderKind, &str, &[&str]); 4] = [
+        let launches: [(ProviderKind, &str, &[&str]); 6] = [
             (ProviderKind::Claude, "claude", &["--model", "m"]),
             (
                 ProviderKind::Claude,
@@ -1646,6 +1638,8 @@ mod tests {
                 "codex",
                 &["--model", "m", "--", "-c not an option"],
             ),
+            (ProviderKind::Codex, "codex", &[]),
+            (ProviderKind::Codex, "codex", &["-m", "gpt-6.3-astra"]),
         ];
         let home = tempfile::tempdir().unwrap();
         for (kind, program, argv) in launches {
@@ -1657,6 +1651,10 @@ mod tests {
                 initial_prompt_via_queue: true,
             };
             let mut primed = plain.clone();
+            if kind == ProviderKind::Codex {
+                let words = vapor_providers::codex::NO_UPDATE_QUESTION;
+                primed.argv.splice(0..0, words.map(str::to_owned));
+            }
             vapor_providers::primer::apply(kind, &mut primed, Some(home.path()));
             assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");
             assert_eq!(

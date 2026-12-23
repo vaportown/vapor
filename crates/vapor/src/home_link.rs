@@ -10,11 +10,13 @@
 use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc::Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
+use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
+use vapor_update::version::Version;
 
 /// Set on the copy that replaced an earlier one, so a daemon that is older than this
 /// program can't make it start itself forever.
@@ -27,12 +29,17 @@ const LONGEST_WAIT: Duration = Duration::from_secs(2);
 const TRIES: u8 = 9;
 const WAITING: &str = "Waiting for Vapor's daemon.";
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
+/// The first frame doesn't wait longer than this for a daemon that hangs.
+const SOON: Duration = Duration::from_secs(1);
+/// An old daemon may take twenty seconds to end, and a new one reads what it left behind.
+const STARTS_WITHIN: Duration = Duration::from_secs(60);
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Rex has one screen, in a group of its own, and `vapor` goes there from any pane. The screen
 /// runs in this terminal outside Rex, with `here`, and when Rex or the daemon can't be reached.
 pub(crate) async fn run(here: bool) -> Result<(), String> {
     let daemon = Daemon::local()?;
+    daemon.renew().await?;
     // After an update the screen starts itself again, and nobody typed `vapor`.
     let typed = !daemon.restarted;
     let folder = std::env::current_dir().ok().filter(|_| typed);
@@ -106,6 +113,60 @@ impl Daemon {
         })
     }
 
+    /// After an update, replaces the old daemon, which can't serve this screen, and waits for
+    /// the new one. A daemon with the version of this program answers one question, and that is
+    /// all.
+    async fn renew(&self) -> Result<(), String> {
+        // A screen that had to start again has probably met an old one.
+        let limit = if self.restarted {
+            self.reply_within
+        } else {
+            SOON
+        };
+        let Ok(Some(old)) = tokio::time::timeout(limit, self.older()).await else {
+            return Ok(());
+        };
+        if let Err(why) = crate::daemon::replace(&self.at, &old).await
+            // Another window may be doing it at this moment.
+            && self.version().await.as_ref() == Some(&old)
+        {
+            return Err(why);
+        }
+        let until = Instant::now() + STARTS_WITHIN;
+        while self.version().await.is_none_or(|version| version <= old) {
+            if Instant::now() > until {
+                return Err(crate::onboarding::computer::SILENT.into());
+            }
+            tokio::time::sleep(FIRST_WAIT).await;
+        }
+        Ok(())
+    }
+
+    /// The daemon's version, if it is older than this program and has no feed for this screen.
+    async fn older(&self) -> Option<Version> {
+        let version = self.version().await?;
+        if version >= Version::parse(env!("CARGO_PKG_VERSION"))? {
+            return None;
+        }
+        let token = (self.token)().ok()?;
+        let (status, _) = self.send(&feed_request(), &token, None).await.ok()?;
+        matches!(status, 404 | 426).then_some(version)
+    }
+
+    async fn version(&self) -> Option<Version> {
+        let token = (self.token)().ok()?;
+        let asked = async {
+            let (_, body) = self.send("GET /v1/health", &token, None).await.ok()?;
+            let (mut body, mut json) = (body.take(self.line_limit), Vec::new());
+            body.read_to_end(&mut json).await.ok()?;
+            serde_json::from_slice::<HealthResponse>(&json).ok()
+        };
+        let health = tokio::time::timeout(self.reply_within, asked)
+            .await
+            .ok()??;
+        Version::parse(&health.version)
+    }
+
     /// Makes sure that the screen is open in Rex, and goes there from the pane `from`, where the
     /// person typed `vapor` in `folder`. Returns the ID of its group, and words when Rex still
     /// shows another one.
@@ -163,7 +224,7 @@ struct Daemon {
 enum Ended {
     /// The screen stopped listening.
     Closed,
-    /// The daemon sends a format this program can't read.
+    /// The daemon has no feed that this program can read.
     OtherFormat,
     NotRunning,
     /// The next try may work.
@@ -222,6 +283,10 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("Vapor couldn't start a connection: {e}"))
+}
+
+fn feed_request() -> String {
+    format!("GET {}?format={}", wire::FEED, wire::FORMAT)
 }
 
 fn next_wait(wait: Duration) -> Duration {
@@ -304,28 +369,24 @@ impl Daemon {
                 };
             }
         };
-        let target = format!("GET {}?format={}", wire::FEED, wire::FORMAT);
-        let opened = tokio::time::timeout(self.reply_within, self.send(&target, &token, None));
+        let request = feed_request();
+        let opened = tokio::time::timeout(self.reply_within, self.send(&request, &token, None));
         let (status, mut body) = match opened.await {
             Ok(Ok(response)) => response,
             Ok(Err(Failed::Connect)) => return Ended::NotRunning,
             Ok(Err(Failed::Lost)) | Err(_) => return lost(),
         };
-        let refused = match status {
-            200 => None,
-            426 => return Ended::OtherFormat,
+        match status {
+            200 => {}
+            // A daemon from before this screen has no feed at all.
+            404 | 426 => return Ended::OtherFormat,
             401 | 403 => {
-                Some("The daemon refused this screen. Run it in your own terminal.".into())
+                let say = "The daemon refused this screen. Run it in your own terminal.";
+                return Ended::Refused(say.into());
             }
-            404 => Some(
-                "The running daemon is older than this screen. Run `vapor daemon restart`.".into(),
-            ),
             status => {
                 return Ended::Lost(format!("The daemon answered with error {status}."));
             }
-        };
-        if let Some(words) = refused {
-            return Ended::Refused(words);
         }
         let mut line = Vec::new();
         loop {
