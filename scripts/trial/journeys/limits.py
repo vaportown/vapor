@@ -1,0 +1,102 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""A session reaches the usage limit of its login in the middle of its work."""
+from home import until
+from journeys import journey
+
+WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", 7200]]}
+
+
+def begin(home, *more):
+    """Rex, Vapor, and a session that will reach its limit, open in front of the person."""
+    home.begin()
+    for command in more:
+        home.vapor(*command)
+    home.plan(**WORK)
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    me.tap("Fix the upload")
+    home.front("Fix the upload")
+    return me, first
+
+
+def moved(home, first, client, within=45):
+    """Waits until another process has taken over, and checks that the old one ended after it came."""
+    until(lambda: any(r["pid"] == first["pid"] for r in home.calls("ended")), "the old client doesn't end", within)
+    new = until(lambda: next((c for c in home.clients() if c["pid"] != first["pid"]), None), "no other client is there")
+    home.check(new["client"] == client, f"it went on with {new['client']}")
+    rows = home.calls()
+    came = next(i for i, r in enumerate(rows) if r["pid"] == new["pid"])
+    went = next(i for i, r in enumerate(rows) if r["pid"] == first["pid"] and r["is"] == "ended")
+    home.check(came < went, "the old client ended before the new one was there")
+    return new
+
+
+@journey("limit.switch", "limit.safe", limit=150)
+def other_login(home):
+    home.login("claude")
+    ben = home.login("claude", "ben@example.com", ".claude-ben")
+    me, first = begin(home, ("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"))
+    new = moved(home, first, "claude")
+    home.check(new["account"] != first["account"], "it has the same login as before")
+    home.check(new["id"] == first["id"], "it is another conversation")
+    home.front("Continued on", "Done.", picture="continued")
+    me.sees("1 done")
+    me.picture("after")
+
+
+@journey("limit.other-client", "limit.safe", limit=150)
+def other_client(home):
+    home.login("claude")
+    home.login("codex")
+    me, first = begin(home)
+    moved(home, first, "codex")
+    text = home.front("Continued", picture="continued")
+    home.check("Codex" in text.split("Continued", 1)[1][:60], "the line in the pane doesn't name the new client", finding=71)
+    me.sees("Codex")
+    me.picture("after")
+
+
+@journey("limit.wait", limit=240)
+def nobody_has_room(home):
+    """The only login is used up. The session waits, says so, and goes on after the reset."""
+    home.login("claude")
+    home.begin()
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    until(lambda: home.client(str(first["pid"]))["state"] == "limit", "it reaches no limit")
+    me.sees("Fix the upload", "limit")
+    me.picture("waits")
+    home.check("harness" not in me.text(), "the item says “harness” where the prompt says “login”", finding=37)
+    me.tap("Fix the upload")
+    home.front("again", picture="waits")
+    until(lambda: len(home.calls("prompt")) > 1, "it doesn't go on after the reset", 150)
+    home.front("Done.", picture="goes-on")
+    me.sees("1 done")
+    me.picture("after")
+
+
+@journey("limit.draft", limit=150)
+def draft(home):
+    """The person types while the replacement starts, so the session stays where the draft is."""
+    home.login("claude")
+    ben = home.login("claude", "ben@example.com", ".claude-ben")
+    home.begin()
+    home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.plan(**WORK)
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    first = home.client("Fix the upload")
+    me.tap("Fix the upload")
+    home.front("Fix the upload")
+    home.set("slow", 4)
+    until(lambda: any(r["pid"] != first["pid"] and "--resume" in r["args"] for r in home.calls("called")), "no other client starts", 45)
+    home.app.type("and look at")
+    until(lambda: home.client(str(first["pid"]))["typed"], "the draft doesn't arrive in the session", 20)
+    home.check(home.client(str(first["pid"]))["typed"] == "and look at", "the draft isn't whole")
+    home.front("and look at", picture="draft")
+    until(lambda: len(home.clients()) == 1, "the replacement still runs")

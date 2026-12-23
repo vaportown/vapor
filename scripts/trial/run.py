@@ -70,6 +70,8 @@ def together(names, programs, out):
                 keep(root, out / name)
             else:
                 line = f"PASS {name} [{' '.join(JOURNEYS[name].says)}] {took:.1f} s"
+                for step in (out / name / "steps.txt").read_text().splitlines():
+                    line += "".join(f"\n     {name}: finding {told}" for told in step.split("   finding ")[1:])
             end_all(root)
             shutil.rmtree(root, ignore_errors=True)
             print(line, flush=True)
