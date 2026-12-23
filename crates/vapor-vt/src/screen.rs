@@ -1579,6 +1579,7 @@ mod kani_proofs {
     /// Any character with any width, behind another one at the end of the last row.
     // [terminal.safe]
     #[kani::proof]
+    #[kani::solver(minisat)]
     #[kani::unwind(5)]
     fn proof_character_of_any_width_invariants() {
         let rows = 2;
