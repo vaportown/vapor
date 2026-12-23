@@ -7541,7 +7541,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.forks = forks;
         pty.review_route = review_route;
         self.chosen
-            .replace(running::Kept::of(account.provider, &spec.argv));
+            .replace(running::Kept::of(pty.provider, &spec.argv));
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.

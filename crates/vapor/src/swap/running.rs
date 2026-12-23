@@ -127,7 +127,7 @@ impl Kept {
     }
 
     /// Takes what is newer over what was known. What it doesn't say stays.
-    fn over(&mut self, newer: &Self) {
+    pub(super) fn over(&mut self, newer: &Self) {
         self.model = newer.model.clone().or(self.model.take());
         self.effort = newer.effort.clone().or(self.effort.take());
     }
