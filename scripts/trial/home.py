@@ -460,6 +460,8 @@ class Screen:
         return until(look, f"no “{words}” to tap on the {self.name}")
 
     def tap(self, words, row=0, cols=None):
+        # It says so for a second after the last request, and then everything below moves up.
+        until(lambda: "All clear" not in self.text(), f"“All clear” stays on the {self.name}", 5)
         self.place(words, row, cols)
         self.act(f"taps {words}")
         self.home.app.click(*self.place(words, row, cols))

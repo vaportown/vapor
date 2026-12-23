@@ -240,6 +240,7 @@ def five_to_codex(home):
         home.check(session in gone or last[session]["pid"] == c["pid"], f"“{old[session]['first']}” moved, although its login has room")
     home.check(not comes(lambda: len(home.calls("prompt")) != 10 + len(gone), 6), f"{len(home.calls('prompt')) - 10} texts for {len(gone)} sessions")
 
+    since = time.time()
     for c in last.values():
         home.tell(c["pid"], "steps", steps=[["limit", "week", 60 * 3600]])
     end = all_in("agy")
@@ -248,7 +249,10 @@ def five_to_codex(home):
         home.tell(c["pid"], "steps", steps=[["say", "It is done."], ["wait"]])
     me.sees("5 done", within=60)
     me.picture("after")
-    home.check(not comes(lambda: len(home.calls("prompt")) != 15 + len(gone), 6), f"{len(home.calls('prompt')) - 10 - len(gone)} texts for five sessions")
+    # The last two are full in the same moment. A session may still try the other one, which nobody knew to be full.
+    tried = sum(r["at"] > since and r["client"] == "codex" for r in home.calls("prompt"))
+    home.check(tried <= 5, f"the five sessions tried full logins {tried} times")
+    home.check(not comes(lambda: len(home.calls("prompt")) != 15 + len(gone) + tried, 6), f"{len(home.calls('prompt')) - 10 - len(gone)} texts for five sessions")
 
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, classic=True)
@@ -481,7 +485,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
         me.size(90, 60)  # Beside a preview, the row of a request that waits its turn has no room for all of this.
-        me.sees("Antigravity (local) has room again. Take it off hold?")
+        me.sees("Antigravity (local)", "has room again. Take it off hold?")
         me.picture("room-again")
         me.tap("Take it off hold?")  # The item opens, with its first answer highlighted.
         me.key("enter")

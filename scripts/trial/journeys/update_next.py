@@ -149,7 +149,7 @@ def questions(home):
     me.all_well()
 
 
-@journey("missions.list", "missions.next-check", limit=400, new=True)
+@journey("missions.list", "missions.wait", limit=400, new=True)
 def mission(home):
     """A mission whose worker is at work goes through the update, the way back, and a second update. The worker goes on, its manager looks again
     after the result, and nothing starts twice."""
