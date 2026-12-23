@@ -627,7 +627,7 @@ impl DaemonState {
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let tasks_path = derive_tasks_path(state_path.as_deref());
-        let state = Self {
+        Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::default(),
                 ledger: Arc::new(RwLock::new(PoolLedger::new())),
@@ -646,8 +646,7 @@ impl DaemonState {
                 dispatch_lock: Arc::new(Mutex::default()),
                 probe_lock: Arc::default(),
             }),
-        };
-        state
+        }
     }
 
     /// The approval requests reported for the session with record or wrapper id `id`,
