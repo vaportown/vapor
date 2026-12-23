@@ -372,9 +372,13 @@ impl HandoffHistory {
     pub fn push(&mut self, turn: PublicTurn, final_answer: bool) {
         // Vapor's word to go on belongs to the request before it, and takes up
         // again what a client noted as stopped when it was closed.
-        if turn.role == "user" && turn.text.trim() == crate::interrupted::CONTINUE_PROMPT {
+        let go_on = crate::interrupted::CONTINUE_PROMPT;
+        if turn.role == "user" && turn.text.trim_start().starts_with(go_on) {
             self.turns.pop_if(|(_, last)| *last == Kind::Stop);
-            return;
+            // What came in meanwhile can stand after it. That is part of the work too.
+            if turn.text.trim() == go_on {
+                return;
+            }
         }
         let kind = Kind::of(&turn, final_answer);
         // Codex can repeat the final text on the completion event.
@@ -1036,6 +1040,13 @@ mod tests {
         for lines in [&lines[..4], &lines] {
             assert_eq!(goes_on_with(lines, None).unwrap(), "Check both builds.");
         }
+        // Vapor can tell the agent in the same line what came in meanwhile.
+        let more = format!("{} Job b1 ended.", lines[2]);
+        let lines = [lines[0], lines[1], &more, lines[3]];
+        assert_eq!(
+            goes_on_with(&lines, None).unwrap(),
+            format!("Check both builds.\n\n{more}")
+        );
     }
 
     #[test]

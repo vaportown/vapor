@@ -1511,7 +1511,8 @@ mod tests {
         drop(file);
         let (turns, _) = read_public_turns(&path).unwrap().public.finish();
         assert_eq!(turns.len(), MAX_RECENT_TURNS);
-        assert_eq!(turns[0].text, "10");
+        // Nobody answered any of them. The first one says what the work is about.
+        assert_eq!([&*turns[0].text, &*turns[1].text], ["0", "11"]);
         assert!(turns.iter().all(|t| t.text != "wrong"));
         assert_eq!(turns.last().unwrap().text, "last");
         fs::remove_dir_all(dir).unwrap();

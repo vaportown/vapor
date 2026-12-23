@@ -16,7 +16,7 @@ use vapor_proto::PublicTurn;
 
 use super::{CompletedTurn, MAX_PRIOR_TURNS, turn_id};
 use crate::claude::{
-    AssistantMessage, BACKGROUND_ROW, BackgroundTracker, arrived, extract_text_content,
+    AssistantMessage, BackgroundTracker, HELD_ROW, Inbox, arrived, extract_text_content,
     main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
@@ -56,7 +56,9 @@ pub(super) struct Fold {
     /// Questions to the person and their results, whole.
     forms: Vec<Kept>,
     asked: HashSet<String>,
+    /// What the client holds beside the rows: work that runs, and messages that wait.
     jobs: BackgroundTracker,
+    inbox: Inbox,
 }
 
 /// The rows of `text` that a reader needs, in order. Nothing while the last row is unfinished.
@@ -90,6 +92,7 @@ impl Fold {
         if row["isSidechain"] == true || !row["agentId"].is_null() {
             return;
         }
+        self.inbox.observe(row);
         match row["type"].as_str() {
             Some("assistant") if main_record(row) => self.message(row, line),
             Some("user" | "system") if is_note(row) => {}
@@ -229,11 +232,12 @@ impl Fold {
 
     /// The kept rows in the file's order.
     pub(super) fn text(&self) -> String {
-        let jobs = self.jobs.running();
-        let jobs = (!jobs.is_empty()).then(|| json!({"type": BACKGROUND_ROW, "jobs": jobs}));
-        let jobs: Option<Kept> = jobs.map(|row| (0, row.to_string().into()));
+        let (jobs, waiting) = (self.jobs.running(), self.inbox.waiting());
+        let held = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting}).to_string();
+        let held: Kept = (u64::MAX, held.into());
+        let held = Some(&held).filter(|_| !jobs.is_empty() || !waiting.is_empty());
         // Where one row is kept twice, the later copy is the fuller one.
-        let rows: BTreeMap<u64, &str> = (jobs.iter().chain(&self.last).chain(&self.work))
+        let rows: BTreeMap<u64, &str> = (held.into_iter().chain(&self.last).chain(&self.work))
             .chain(self.waiting.iter().map(|(row, _)| row))
             .chain(self.prior.iter().flatten())
             .chain(&self.requests)
@@ -259,7 +263,7 @@ fn is_bookkeeping(line: &str) -> bool {
         .is_some_and(|(kind, _)| {
             !matches!(
                 kind,
-                "user" | "assistant" | "attachment" | "system" | "queue-operation" | BACKGROUND_ROW
+                "user" | "assistant" | "attachment" | "system" | "queue-operation" | HELD_ROW
             )
         })
 }
@@ -369,7 +373,7 @@ pub fn claude_completed_turn(transcript: &str) -> Option<CompletedTurn> {
     }
     let rows: Vec<(&str, Value)> = (text.lines().rev())
         .filter_map(|line| Some((line, serde_json::from_str::<Value>(line).ok()?)))
-        .filter(|(_, row)| row["type"] != BACKGROUND_ROW && main_record(row))
+        .filter(|(_, row)| row["type"] != HELD_ROW && main_record(row))
         .collect();
     // `rows` is newest-first. Only a finished answer ends the text of a finished turn.
     let (final_line, final_row) = rows.first().filter(|(_, row)| row["type"] == "assistant")?;
@@ -574,6 +578,44 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn what_waits_in_the_client_is_known_after_a_long_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let mut rows = long_turn("Build the parser.");
+        rows.insert(4, queue("enqueue", "Add a note."));
+        rows.insert(9, queue("enqueue", NOTICE));
+        let end = |last: &[Value]| {
+            std::fs::write(&path, text(&[&rows[..], last].concat())).unwrap();
+            let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+            let waiting = tail.waiting().into_iter().map(|m| (m.text, m.typed));
+            (tail.records().to_owned(), waiting.collect::<Vec<_>>())
+        };
+        let note = || ("Add a note.".to_owned(), true);
+        let (records, waiting) = end(&[refusal(), queue("enqueue", NOTICE)]);
+        assert_eq!(waiting, [note(), (NOTICE.to_owned(), false)]);
+        let failure = claude_turn_failure(&records).unwrap();
+        assert_eq!(failure.kind, FailureKind::UsageLimit);
+        // It hides neither part of an answer that came in while it waited.
+        let said =
+            |stop: Value, text: &str| part("end", stop, json!({"type": "text", "text": text}));
+        let (records, waiting) = end(&[
+            said(Value::Null, "The parser"),
+            queue("enqueue", "And a date."),
+            said(json!("end_turn"), "is ready."),
+        ]);
+        assert_eq!(waiting, [note(), ("And a date.".to_owned(), true)]);
+        let turn = claude_completed_turn(&records).unwrap();
+        assert_eq!(turn.assistant_response, "The parser\nis ready.");
+        // The client hands it over when the turn ends.
+        let (_, waiting) = end(&[
+            answer("Ready."),
+            queue("dequeue", ""),
+            request("Add a note."),
+        ]);
+        assert!(waiting.is_empty(), "{waiting:?}");
+    }
+
+    #[test]
     fn what_the_client_notes_after_a_refusal_does_not_answer_it() {
         let taken_back = [queue("enqueue", "Later."), queue("remove", "Later.")];
         let notes = [
@@ -771,6 +813,8 @@ pub(super) mod tests {
                 "<local-command-stdout>Done.</local-command-stdout>",
                 "<task-notification>\n<task-id>job</task-id>\n<status>completed</status>\n</task-notification>",
                 "Usage limit reset. Continuing.",
+                "/review 1",
+                "<command-message>review</command-message>\n<command-name>/review</command-name>",
                 "",
             ])
         };

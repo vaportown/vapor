@@ -16,6 +16,10 @@ use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
+mod inbox;
+pub use inbox::Waiting;
+pub(crate) use inbox::{Inbox, arrived};
+
 const MAX_RECENT_TURNS: usize = 20;
 
 /// Provider adapter for Anthropic's Claude Code CLI.
@@ -849,8 +853,9 @@ fn is_handoff_telemetry_type(ty: &str) -> bool {
     )
 }
 
-/// The row in which `completed_turn` keeps the work that is running, for the reader below.
-pub(crate) const BACKGROUND_ROW: &str = "vapor-background";
+/// The row in which `completed_turn` keeps what the client holds at the end of the other rows:
+/// the work that is running, and the messages that wait.
+pub(crate) const HELD_ROW: &str = "vapor-held";
 
 #[derive(Default)]
 pub(crate) struct BackgroundTracker {
@@ -861,7 +866,7 @@ pub(crate) struct BackgroundTracker {
 
 impl BackgroundTracker {
     pub(crate) fn observe(&mut self, record: &Value) {
-        if record["type"] == BACKGROUND_ROW {
+        if record["type"] == HELD_ROW {
             for job in record["jobs"].as_array().into_iter().flatten() {
                 if let Ok(work) = serde::Deserialize::deserialize(job) {
                     self.start(work);
@@ -1221,14 +1226,7 @@ struct PublicHistoryTracker {
     partial: AssistantMessage,
     forms: ClaudeForms,
     id: Option<String>,
-    unanswered: Vec<Unanswered>,
-}
-
-/// A message that came in since the agent last did something.
-struct Unanswered {
-    text: String,
-    /// The client gave it to the agent. Until then it waits in the client's queue.
-    delivered: bool,
+    inbox: Inbox,
 }
 
 impl PublicHistoryTracker {
@@ -1238,25 +1236,13 @@ impl PublicHistoryTracker {
             partial: AssistantMessage::default(),
             forms: ClaudeForms::default(),
             id: None,
-            unanswered: Vec::new(),
+            inbox: Inbox::default(),
         }
     }
 
     fn observe(&mut self, val: &Value) {
-        if val["type"] == "queue-operation" {
-            return self.queue(val);
-        }
-        if let Some(text) = arrived(val) {
-            self.end_message();
-            // The queue holds an agent's words in an envelope of its own.
-            self.unqueue(&text, val["origin"]["body"].as_str());
-            self.unanswered.push(Unanswered {
-                text,
-                delivered: true,
-            });
-            return;
-        }
-        if !main_record(val) {
+        let arrived = arrived(val).is_some();
+        if !arrived && !main_record(val) {
             return;
         }
         let turn = parse_claude_turn(val);
@@ -1264,24 +1250,34 @@ impl PublicHistoryTracker {
         if speaks && !same_answer(self.id.as_deref(), val) {
             self.end_message();
             self.id = val["message"]["id"].as_str().map(str::to_owned);
-        } else if !speaks && (turn.is_some() || val["type"] == "user") {
+        } else if !speaks && (arrived || turn.is_some() || val["type"] == "user") {
             // Any other row can stand between two parts of one answer.
             self.end_message();
         }
+        let idle = !self.turns.has_open_request();
+        for given in self.inbox.observe(val) {
+            // Where nothing was left to do, what the agent was given is its task.
+            if idle {
+                self.asked(given);
+            }
+        }
+        if arrived {
+            return;
+        }
         self.turns.add_replies(self.forms.observe(val));
         if speaks {
-            // The client writes a refusal itself. The agent did nothing yet.
-            if val["isApiErrorMessage"] != true && val["message"]["model"] != "<synthetic>" {
-                self.set_to_work();
-            }
             self.partial.append(val);
             if uses_tool(val) {
                 self.turns.ran_tool();
             }
         } else if let Some(turn) = turn {
-            self.unqueue(&turn.text, None);
             self.turns.push(turn, final_message(val));
         }
+    }
+
+    fn asked(&mut self, text: String) {
+        let role = "user".into();
+        self.turns.push(PublicTurn { role, text }, false);
     }
 
     fn end_message(&mut self) {
@@ -1289,99 +1285,15 @@ impl PublicHistoryTracker {
         self.id = None;
     }
 
-    /// A message waits in the client's queue until the client hands it over or it is taken back.
-    fn queue(&mut self, row: &Value) {
-        let text = extract_text_content(&row["content"]).unwrap_or_default();
-        match row["operation"].as_str() {
-            Some("enqueue") if !text.is_empty() => self.unanswered.push(Unanswered {
-                text,
-                delivered: false,
-            }),
-            Some("remove") => self.unqueue(&text, None),
-            Some("popAll") => self.unanswered.retain(|message| message.delivered),
-            _ => {}
-        }
-    }
-
-    fn unqueue(&mut self, text: &str, body: Option<&str>) {
-        let body = body.map(str::trim).filter(|body| !body.is_empty());
-        let at = self.unanswered.iter().position(|message| {
-            !message.delivered
-                && (message.text == text || body.is_some_and(|body| message.text.contains(body)))
-        });
-        if let Some(at) = at {
-            self.unanswered.remove(at);
-        }
-    }
-
-    /// The agent has seen what it was handed. Where nothing was left to do, that is its task.
-    /// Results that were still in the queue have reached it too, without a row that says so.
-    /// What a person typed has not: it stays in the queue until a row takes it out.
-    fn set_to_work(&mut self) {
-        let idle = !self.turns.has_open_request();
-        for message in std::mem::take(&mut self.unanswered) {
-            if message.delivered && idle {
-                self.turns.push(message.request(), false);
-            } else if !message.delivered && !from_elsewhere(&message.text) {
-                self.unanswered.push(message);
-            }
-        }
-    }
-
     fn finish(mut self) -> (HandoffHistory, bool) {
         self.end_message();
-        for message in std::mem::take(&mut self.unanswered) {
-            self.turns.push(message.request(), false);
+        for message in std::mem::take(&mut self.inbox).unanswered() {
+            self.asked(message.text);
         }
         let pending = self.forms.pending();
         self.turns.add_replies(self.forms.replies.take());
         (self.turns, pending)
     }
-}
-
-impl Unanswered {
-    fn request(self) -> PublicTurn {
-        PublicTurn {
-            role: "user".into(),
-            text: self.text,
-        }
-    }
-}
-
-const JOB_NOTICE: &str = "<task-notification>";
-
-/// Whether a message in the client's queue is from a background job or another agent.
-fn from_elsewhere(text: &str) -> bool {
-    [
-        JOB_NOTICE,
-        "<cross-session-message",
-        "<agent-message",
-        "<teammate-message",
-        "Another Claude session",
-    ]
-    .iter()
-    .any(|start| text.starts_with(start))
-}
-
-/// A message that neither the person nor Vapor wrote: the end of a background job, the words
-/// of another agent, or a prompt that was scheduled. The agent works on it all the same.
-pub(crate) fn arrived(row: &Value) -> Option<String> {
-    let queued = &row["attachment"];
-    let (origin, content) = match row["type"].as_str()? {
-        "user" if row["isCompactSummary"] != true => (&row["origin"], &row["message"]["content"]),
-        "attachment" if queued["type"] == "queued_command" => {
-            (&queued["origin"], &queued["prompt"])
-        }
-        _ => return None,
-    };
-    if row["isSidechain"] == true || !row["agentId"].is_null() || has_result(content) {
-        return None;
-    }
-    let text = extract_text_content(content)?;
-    (matches!(origin["kind"].as_str(), Some("peer" | "task-notification"))
-        || !row["scheduledTaskId"].is_null()
-        || text.starts_with(JOB_NOTICE))
-    .then_some(text)
 }
 
 /// Text attached to a tool result is tool context. Treating it as a request can hide an
@@ -3427,7 +3339,6 @@ mod tests {
     /// What the next client is told to go on with when a limit ends these rows.
     fn goes_on_with(rows: &[Value]) -> String {
         let dir = test_dir();
-        fs::create_dir_all(&dir).unwrap();
         let path = dir.join("conversation.jsonl");
         let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&path, rows).unwrap();
@@ -3445,7 +3356,6 @@ mod tests {
             },
         )
         .unwrap();
-        fs::remove_dir_all(dir).unwrap();
         let typed = &bundle.continuation_prompt;
         assert!(
             typed.contains("Resume only the interrupted request"),
