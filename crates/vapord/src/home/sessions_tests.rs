@@ -275,6 +275,8 @@ fn a_session_that_waits_says_when_usage_returns() {
     let model = |family, room| Model {
         family,
         release: None,
+        newest: None,
+        order: Vec::new(),
         efforts: Vec::new(),
         room,
     };

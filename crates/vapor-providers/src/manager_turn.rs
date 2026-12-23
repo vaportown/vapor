@@ -242,7 +242,7 @@ impl Job<'_> {
             ProviderKind::Codex => {
                 let shape = self.dir.join("answer.json");
                 std::fs::write(&shape, self.shape).map_err(|e| e.to_string())?;
-                command.args(CODEX);
+                command.args(crate::codex::NO_UPDATE_QUESTION).args(CODEX);
                 command.args(CODEX_OFF.iter().flat_map(|off| ["--disable", *off]));
                 command.arg("--output-schema").arg(shape);
                 command.args(self.model).arg("-");

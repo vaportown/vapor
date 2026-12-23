@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 use vapor_core::choice;
 use vapor_core::usage_outlook::{client_left, when};
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, Home, Login, LoginState, Model, ModelRow, Room, Target, Window,
+    Choice, Client, Effort, Family, Home, Login, Model, ModelRow, Room, Target, Window,
 };
 
 /// From this width on, the board has a column for usage and names the exact release.
@@ -182,6 +182,38 @@ impl Pick {
 
 // ---- Words ----
 
+/// The number of a release, such as `5.6`.
+fn number(id: &str) -> Option<String> {
+    let (_, version) = choice::release(id)?;
+    let parts: Vec<_> = version.iter().map(u32::to_string).collect();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
+/// `Opus`, or `Opus 5.5` while no login with a newer one has room.
+pub(crate) fn name(family: Family, home: &Home) -> String {
+    let older = find(home, family).filter(|m| m.newest.is_some());
+    match older.and_then(|m| number(m.release.as_deref()?)) {
+        Some(number) => format!("{} {number}", family.name()),
+        None => family.name().into(),
+    }
+}
+
+/// Why a start gets less than usual: an older release, or a lower level than the one that
+/// the person made its default.
+pub(crate) fn less(pick: &Pick, home: &Home) -> Option<String> {
+    let choice = pick.choice(home);
+    let Target::Model(family) = choice.target else {
+        return None;
+    };
+    let model = find(home, family).filter(|m| m.room == Room::Ready)?;
+    if let Some(newest) = model.newest.as_deref().and_then(number) {
+        return Some(format!("No login with {newest} has room."));
+    }
+    let usual = choice::usual(&home.choices, family);
+    let lower = pick.effort.is_none() && choice.effort.is_some_and(|level| level < usual);
+    lower.then(|| format!("No login with room offers {}.", usual.name()))
+}
+
 /// OpenCode's models cost money for each start, except the one on this computer.
 fn pays(family: Family) -> bool {
     family.client() == Client::OpenCode && family != Family::Local
@@ -275,13 +307,12 @@ pub(crate) fn choice_line(
             let same = matches!(usual.target, Target::Model(f) if f.client() == client);
             left.push(Piece::new(tone(same), client.name()));
             left.extend(space(2));
-            left.push(Piece::new(
-                tone(usual.target == choice.target),
-                family.name(),
-            ));
+            let name = name(family, home);
+            let same = usual.target == choice.target && name == family.name();
+            left.push(Piece::new(tone(same), name));
             if let Some(effort) = choice.effort {
                 left.extend(space(2));
-                let same = usual.effort == choice.effort;
+                let same = home.choices.default.effort == choice.effort;
                 left.push(Piece::tap(tone(same), effort.name(), Hit::Raise.tap()));
             }
             let release = find(home, family).and_then(|m| m.release.as_deref());
@@ -587,8 +618,8 @@ pub(crate) fn board(pick: &Pick, home: &Home, cx: &Cx, text: bool, me: Option<&s
     lines
 }
 
-/// What the chosen model has left, for the column beside the board: the logins that can start
-/// it, in the order in which Vapor uses them.
+/// What the chosen model has left, for the column beside the board: the logins that can run
+/// it, in the order in which Vapor takes them.
 pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let choice = pick.choice(home);
     let mut lines = vec![Line::new("", vec![Piece::new(Tone::Title, words(&choice))])];
@@ -602,12 +633,14 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         ));
         return lines;
     };
-    let release = find(home, family).and_then(|m| m.release.as_deref());
+    let model = find(home, family);
+    let release = model.and_then(|m| m.release.as_deref());
     let release = release.map(|id| Piece::new(Tone::Dim, id));
     lines[0].right.extend(release);
 
-    let logins = home.usage.logins.iter();
-    let logins: Vec<_> = logins.filter(|login| can_start(login, family)).collect();
+    let order = model.iter().flat_map(|m| &m.order);
+    let login = |id: &String| home.usage.logins.iter().find(|login| login.id == *id);
+    let logins: Vec<_> = order.filter_map(login).collect();
     let names: Vec<_> = logins.iter().map(|login| &*login.name).collect();
     let who = match (refusal(pick, home, cx), &names[..]) {
         (Some(why), _) => why,
@@ -618,6 +651,7 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         (None, [first, then @ ..]) => format!("Uses {first} first, then {}.", then.join(", then ")),
     };
     lines.extend(about(&who));
+    lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
     for login in logins {
         lines.push(Line::blank());
         lines.extend(login_rows(login, family, cx));
@@ -629,11 +663,6 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
 fn limits(login: &Login, family: Family) -> impl Iterator<Item = &Window> {
     let counts = move |limit: &&Window| limit.only.is_none_or(|only| only == family);
     login.windows.iter().filter(counts)
-}
-
-fn can_start(login: &Login, family: Family) -> bool {
-    let open = matches!(login.state, LoginState::Ready | LoginState::Unknown);
-    open && login.client == family.client() && limits(login, family).all(|limit| limit.left > 0)
 }
 
 /// A row for each limit. The login's name takes the place of the first one's.

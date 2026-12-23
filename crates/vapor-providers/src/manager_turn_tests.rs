@@ -132,6 +132,8 @@ impl Bench {
         let model = |family, room| Model {
             family,
             release: None,
+            newest: None,
+            order: Vec::new(),
             efforts: Vec::new(),
             room,
         };

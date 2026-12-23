@@ -195,6 +195,12 @@ pub struct Model {
     /// The exact release that the family points to, such as `claude-opus-5-6`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
+    /// The model's newest release, when only logins without room offer that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<String>,
+    /// The logins that can run it, in the order in which Vapor would take them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
     /// The levels it offers, from least to most. Empty when the model sets its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<Effort>,
