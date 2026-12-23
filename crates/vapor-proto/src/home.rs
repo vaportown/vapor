@@ -406,6 +406,9 @@ pub struct Session {
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Its client started with Ultra. Nobody reports a change that the person makes there later.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ultra: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
@@ -1543,6 +1546,7 @@ mod tests {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         }
     }
