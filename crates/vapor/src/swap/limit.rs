@@ -191,7 +191,8 @@ impl LimitLatch {
         out: &mut impl Write,
     ) -> Result<(), String> {
         self.set_walked(enters, warning);
-        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
+        // Room on a login doesn't end this wait, so it isn't one for usage.
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Error, notice)));
         write!(out, "\r\n[vapor] {notice}\r\n")
             .and_then(|()| out.flush())
             .map_err(|e| format!("failed to write wait notice: {e}"))

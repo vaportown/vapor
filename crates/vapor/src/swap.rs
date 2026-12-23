@@ -3895,7 +3895,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                         LimitHold::Keep(reason) => {
-                            if tracker.hold_kind().is_none() {
+                            if tracker.hold_kind().is_none() && park.is_some() {
                                 tracker.set_hold(Some(Status::needs_you(
                                     AttentionKind::Limit,
                                     rotation_failed_headline(
@@ -4003,7 +4003,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     }
                                 }
                                 LimitHold::Keep(reason) => {
-                                    if tracker.hold_kind().is_none() {
+                                    if tracker.hold_kind().is_none() && park.is_some() {
                                         tracker.set_hold(Some(Status::needs_you(
                                             AttentionKind::Limit,
                                             rotation_failed_headline(
@@ -4333,7 +4333,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         "Vapor goes on by itself a minute after your last key."
                     } else {
                         self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
-                        "Vapor keeps this login, because you typed in the session."
+                        vapor_proto::KEPT_BY_TEXT
                     };
                     tracker.set_hold(Some(Status::needs_you(
                         AttentionKind::Limit,
@@ -11695,6 +11695,18 @@ mod tests {
         );
         // A limit no walk was made for is left to the walk.
         assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+    }
+
+    /// Room on a login doesn't end this wait. The daemon hides a session at its limit from the
+    /// queue while no login has room.
+    #[test]
+    fn a_stopped_switch_waits_for_the_person_and_not_for_usage() {
+        let id = SessionId("stopped".into());
+        let mut tracker = StatusTracker::new(id, Instant::now(), Pace::default());
+        LimitLatch::default()
+            .stop_switch(CHANGED_REQUEST, 0, false, &mut tracker, &mut io::sink())
+            .unwrap();
+        assert_eq!(tracker.hold_kind(), Some(AttentionKind::Error));
     }
 
     #[test]
