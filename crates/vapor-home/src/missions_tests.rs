@@ -6,8 +6,8 @@ use crate::layout::{Scroll, Stack, What};
 use crate::view::Which;
 use proptest::prelude::*;
 use vapor_proto::home::{
-    Client, Effort, Family, Group, LineKind, LogKind, LogLine, MissionFuel, Moment, MomentKind,
-    MomentLine, Place, Recent, Role,
+    Client, Effort, Family, Gap, Group, LineKind, LogKind, LogLine, MissionFuel, Moment,
+    MomentKind, MomentLine, Place, Recent, Role,
 };
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
@@ -515,7 +515,7 @@ fn the_bars_compare_the_active_missions() {
     // Nobody knows what this one used, so it has no word and no bar. One bar alone would say
     // nothing.
     home.missions[2].fuel = Some(MissionFuel {
-        week_at_least: true,
+        gap: Some(Gap::Week),
         ..MissionFuel::default()
     });
     assert_eq!(bars(&home), [None, None, None]);
@@ -835,8 +835,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
     // The manager of this one has said nothing yet. It is close to its limit.
     let docs = &mut home.missions[2];
     docs.limit = Some(50);
-    docs.fuel.as_mut().unwrap().share = Some(12);
-    docs.fuel.as_mut().unwrap().since = Some(NOW - 20 * 86_400);
+    docs.fuel.as_mut().unwrap().gap = Some(Gap::All);
     press(&mut part, &home, &[Code::Right]);
     let shown = text(&part.lines(&home, &tall(36, 3)));
     let docs: Vec<_> = shown
@@ -850,8 +849,8 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
             "   More.",
             "   /src/help   every 3 days",
             "   next check Thu 10am   Opus, Sol",
-            "   46 fuel in 7 days, 12% of all use",
-            "   46 since 2 Dec",
+            "   46 fuel in 7 days",
+            "   at least 46 in all",
             "   92% of its limit of 50 in 7 days",
             "   One fuel is one US cent at API",
             "   prices.",

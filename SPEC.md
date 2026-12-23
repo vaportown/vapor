@@ -66,7 +66,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## Missions
 
 - The heading counts active and paused missions and leads to the archived ones. The list shows what needs you first, then what works, the soonest next check, and what is paused. Enter opens a mission's chat, and → shows its brief, sessions, and log in place. `[missions.list]`
-- A bar compares what the active missions used in the last seven days. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
+- A bar compares what the active missions used in the last seven days. Vapor counts each answer of a mission's chat, its manager, and its workers once, including the agents that they start, on every login and client. The details say “at least” where a price or a number is missing. A mission without any counted use has neither a bar nor a number. `[missions.fuel]`
 - You can pause, resume, check, archive, or reopen a mission from the list, and edit its brief in the chat or with `vapor mission edit`. `[missions.chat]`
 - An active mission always has a time for its next check. `[missions.next-check]`
 - When a session of a mission fails or goes silent, the manager tries again or tries another way without you. `[missions.recover]`

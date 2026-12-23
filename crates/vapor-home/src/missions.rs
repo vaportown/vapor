@@ -19,7 +19,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
     age, cut, wrap,
 };
-use vapor_core::usage_outlook::{clock, day, short, until, when};
+use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Secs, Session,
     SessionState,
@@ -178,15 +178,15 @@ fn sign(state: MissionState) -> Piece {
     Piece::new(tone, sign)
 }
 
-/// What a mission does, such as `2 workers`, `no usage until 3pm`, or `paused`. Absent while
-/// it waits for its next check.
+/// What a mission does, such as `2 workers`, `waits until 3pm`, or `paused`. Absent while it
+/// waits for its next check.
 pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) -> Option<String> {
     Some(match state {
         MissionState::NeedsYou => "needs you".into(),
         MissionState::WaitingForUsage { until: Some(at) } => {
-            format!("no usage {}", until(at, now, utc_offset))
+            format!("waits {}", until(at, now, utc_offset))
         }
-        MissionState::WaitingForUsage { until: None } => "no usage".into(),
+        MissionState::WaitingForUsage { until: None } => "waits for usage".into(),
         MissionState::Working => match workers {
             0 => "working".into(),
             1 => "1 worker".into(),
@@ -216,7 +216,7 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
 /// What it used in the last seven days. Vapor may not know.
 fn week(mission: &Mission) -> Option<u32> {
     let fuel = mission.fuel?;
-    (fuel.week > 0 || !fuel.week_at_least).then_some(fuel.week)
+    (fuel.week > 0 || !fuel.week_at_least()).then_some(fuel.week)
 }
 
 /// How much of its limit it used, in percent, once that is worth a word.
@@ -253,19 +253,15 @@ fn exact(n: u32) -> String {
 }
 
 /// `118 fuel in 7 days`, and `940 in all`.
-fn used(mission: &Mission, cx: &Cx) -> Option<(String, String)> {
+fn used(mission: &Mission) -> Option<(String, String)> {
     let (week, fuel) = (week(mission)?, mission.fuel?);
     let least = |more| if more { "at least " } else { "" };
     let week = format!(
         "{}{} fuel in 7 days",
-        least(fuel.week_at_least),
+        least(fuel.week_at_least()),
         exact(week)
     );
-    let since = fuel
-        .since
-        .map(|at| format!("since {}", day(at, cx.utc_offset)));
-    let since = since.unwrap_or_else(|| "in all".into());
-    let all = format!("{}{} {since}", least(fuel.all_at_least), exact(fuel.all));
+    let all = format!("{}{} in all", least(fuel.all_at_least()), exact(fuel.all));
     Some((week, all))
 }
 
@@ -450,13 +446,8 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
     let often = often(mission, cx).into_iter().flatten();
     let facts = [folder].into_iter().chain(often);
     let mut lines = tiles::in_rows(facts.chain([models(mission)]), width);
-    let Some((week, all)) = used(mission, cx) else {
+    let Some((week, all)) = used(mission) else {
         return lines;
-    };
-    let share = mission.fuel.and_then(|fuel| fuel.share);
-    let week = match share {
-        Some(share) => format!("{week}, {share}% of all use"),
-        None => week,
     };
     lines.extend(tiles::in_rows([week, all], width));
     if let Some((used, limit)) = close(mission).zip(mission.limit) {
@@ -926,7 +917,7 @@ impl Part for Missions {
                 .map(|words| Token::new(Tone::Dim, words).or(40, "")),
         );
         left.push(Token::new(Tone::Dim, models(mission)).or(10, ""));
-        left.extend(used(mission, cx).map(|(week, all)| {
+        left.extend(used(mission).map(|(week, all)| {
             let words = Token::new(Tone::Dim, format!("{week}, {all}"));
             words.or(20, week).or(30, "")
         }));
