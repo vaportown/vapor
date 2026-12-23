@@ -295,68 +295,6 @@ enum Offer {
     Native,
 }
 
-impl VaporClient {
-    /// Only the enrolled local wrapper may claim its pass's single checkpoint reminder.
-    pub(crate) async fn checkpoint_reminder(
-        &self,
-        request: vapor_proto::session_approval::CheckpointReminder,
-    ) -> super::super::checkpoint_reminder::Verdict {
-        use super::super::checkpoint_reminder::Verdict;
-        use vapor_proto::session_approval::CHECKPOINT_FEATURE;
-        let Some(endpoint) = self
-            .endpoint
-            .as_ref()
-            .filter(|e| e.is_local() && !e.is_tls())
-        else {
-            return Verdict::Stop;
-        };
-        let meta = self
-            .req_async(endpoint, "GET", "/v2/meta", None)
-            .await
-            .ok()
-            .filter(|r| r.status == 200 && r.body.len() <= 256 * 1024)
-            .and_then(|r| serde_json::from_slice::<vapor_events::Meta>(&r.body).ok());
-        if !meta.is_some_and(|meta| {
-            meta.features
-                .iter()
-                .any(|feature| feature.name == CHECKPOINT_FEATURE)
-        }) {
-            return Verdict::Stop;
-        }
-        let Some(token) = self.reports.session_approval_token(&request.run).await else {
-            return Verdict::Stop;
-        };
-        let Ok(body) = serde_json::to_vec(&request) else {
-            return Verdict::Stop;
-        };
-        let response = http_request_async_with_auth(
-            endpoint,
-            "POST",
-            "/v2/session-approval/mission-checkpoint",
-            Some(&body),
-            Some(&token),
-            CONNECT,
-            RETURN,
-        )
-        .await;
-        match response {
-            Ok(r) if r.status == 200 && request.witness.is_none() => {
-                match String::from_utf8(r.body) {
-                    Ok(stamp)
-                        if vapor_proto::session_approval::valid_checkpoint_witness(&stamp) =>
-                    {
-                        Verdict::Ready(stamp)
-                    }
-                    _ => Verdict::Stop,
-                }
-            }
-            Ok(r) if r.status == 201 && r.body.is_empty() => Verdict::Admitted,
-            Ok(r) if r.status == 204 && r.body.is_empty() => Verdict::NotReady,
-            _ => Verdict::Stop,
-        }
-    }
-}
-
 impl Subscription {
     fn first_terminal(&mut self, role: Option<Role>, subject: &Subject) -> bool {
         // A managed or stale reply can pin the subject before enrollment.

@@ -78,7 +78,7 @@ async fn a_start_opens_one_pane_however_often_its_key_comes() {
     let [open] = opens(&asked)[..] else {
         panic!("{asked:?}")
     };
-    assert_eq!(open["group"], "made-Vapor");
+    assert_eq!(open["group"], "made-Sessions");
     assert_eq!(open["folder"], "/");
     let command: Vec<_> = open["command"].as_array().unwrap().iter().collect();
     // Every user of this Mac can read the arguments of a process.
@@ -309,7 +309,8 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     };
     assert_eq!(pane["key"], "key-2");
     // Its client had ended, so the new one takes the place of the old pane.
-    assert_eq!(pane["instead"], json!({"group": "s-1", "block": "b-2"}));
+    let old = json!({"group": "s-1", "block": "b-2", "shell": null});
+    assert_eq!(pane["instead"], old);
     assert!(
         pane["command"]
             .to_string()

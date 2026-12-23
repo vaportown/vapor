@@ -423,7 +423,6 @@ mod tests {
             send(&app, "/v2/dispatch", Some("person"), &body).await.0
         };
         assert_eq!(ask("start").await, 502);
-        assert_eq!(ask("check").await, 502);
         let wrapper = |host: Option<HostId>, pid| AttachTaskRequest {
             pid,
             host_id: host,
@@ -432,17 +431,21 @@ mod tests {
             rex_block: None,
             native_session_id: None,
         };
-        let here = Some(state.host_id().clone());
+        let (here, own) = (Some(state.host_id().clone()), std::process::id());
         for foreign in [
-            wrapper(Some(HostId("elsewhere".into())), 1234),
-            wrapper(None, 1234),
+            wrapper(Some(HostId("elsewhere".into())), own),
+            wrapper(None, own),
             wrapper(here.clone(), 0),
+            // It hasn't claimed the start.
+            wrapper(here.clone(), own),
         ] {
-            assert_eq!(state.attach_task(KEY, foreign).await.unwrap(), None);
-            assert_eq!(ask("check").await, 502);
+            assert!(state.attach_task(KEY, foreign).await.is_err());
         }
-        let own = wrapper(here, std::process::id());
-        assert!(state.attach_task(KEY, own).await.unwrap().is_some());
+        assert!(state.get_task(KEY).unwrap().session_id.is_none());
+        let home = state.effective_home_dir();
+        assert!(vapor_providers::mission_receipts::claim(&home, KEY, own));
+        let attached = state.attach_task(KEY, wrapper(here, own)).await;
+        assert!(attached.unwrap().is_some());
         assert_eq!(ask("check").await, 200);
     }
 
