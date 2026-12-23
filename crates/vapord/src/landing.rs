@@ -48,13 +48,14 @@ use vapor_proto::{
 };
 use vapor_store::VaporStore;
 use vapor_store::landings::{
-    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingNotice,
-    LandingReaders, LandingRecipient, LandingRow, LandingSave, NewLanding,
+    INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingLeave,
+    LandingNotice, LandingRecipient, LandingRow, LandingSave, NewLanding,
 };
 
 use crate::DaemonState;
 use crate::child::{Keep, ProcessOutput, Stopped, collect_output};
 use crate::inbox::Queued;
+use crate::tokens::Writer;
 
 /// How long one `gh` call may take.
 const GH_SECS: u64 = 20;
@@ -900,7 +901,6 @@ struct WaiterLease {
 struct HeldNotification {
     seq: u64,
     recipient: Arc<LandingRecipient>,
-    readers: LandingReaders,
     kind: NotifyKind,
     key: String,
     text: String,
@@ -908,7 +908,7 @@ struct HeldNotification {
 
 impl HeldNotification {
     fn has_reader(&self) -> bool {
-        self.readers.iter().any(|r| r.current_record().is_some())
+        self.recipient.current_record().is_some()
     }
 }
 
@@ -920,6 +920,7 @@ impl WaiterLease {
     }
 }
 
+#[derive(Clone)]
 struct PendingNotify {
     kind: NotifyKind,
     key: String,
@@ -1086,25 +1087,15 @@ impl LandingNotes {
             .is_some_and(|entry| entry.leases.values().any(|lease| lease.expires_at > now))
     }
 
-    fn active_recipient(
-        &self,
-        id: &str,
-        record_id: &str,
-        readers: &[Arc<LandingRecipient>],
-        now: u64,
-    ) -> Option<Arc<LandingRecipient>> {
-        let recipient = readers
-            .iter()
-            .find(|reader| reader.current_record() == Some(record_id))
-            .cloned()?;
-        self.waiters()
-            .get(id)?
-            .leases
-            .values()
-            .filter(|lease| lease.expires_at > now)
-            .filter_map(|lease| lease.recipient.as_ref())
-            .any(|reader| Arc::ptr_eq(reader, &recipient))
-            .then_some(recipient)
+    fn active_recipient(&self, id: &str, recipient: &Arc<LandingRecipient>, now: u64) -> bool {
+        self.waiters().get(id).is_some_and(|entry| {
+            entry
+                .leases
+                .values()
+                .filter(|lease| lease.expires_at > now)
+                .filter_map(|lease| lease.recipient.as_ref())
+                .any(|reader| Arc::ptr_eq(reader, recipient))
+        })
     }
 
     fn issue_waiter(&self, landing_id: &str, waiter_id: &str, lease: WaiterLease) {
@@ -1212,7 +1203,6 @@ impl LandingNotes {
         landing_id: &str,
         next_seq: u64,
         staged: Vec<(Arc<LandingRecipient>, PendingNotify)>,
-        readers: &[Arc<LandingRecipient>],
     ) {
         let mut map = self.waiters();
         let entry = map.entry(landing_id.to_owned()).or_default();
@@ -1222,11 +1212,14 @@ impl LandingNotes {
             .held_notifications
             .retain(HeldNotification::has_reader);
         for (recipient, item) in staged {
-            if !entry.held_notifications.iter().any(|h| h.key == item.key) {
+            if !entry
+                .held_notifications
+                .iter()
+                .any(|h| h.key == item.key && Arc::ptr_eq(&h.recipient, &recipient))
+            {
                 entry.held_notifications.push(HeldNotification {
                     seq: next_seq,
                     recipient,
-                    readers: readers.to_vec(),
                     kind: item.kind,
                     key: item.key,
                     text: item.text,
@@ -1309,6 +1302,16 @@ impl LandingNotes {
             })
             .min()
     }
+}
+
+type SessionBinding = (String, Option<String>);
+
+struct JoinedLanding {
+    row: LandingRow,
+    created: bool,
+    recipient: Option<Arc<LandingRecipient>>,
+    initial_view: PrView,
+    pre_head: Option<String>,
 }
 
 /// Why a landing request was refused.
@@ -1894,6 +1897,15 @@ fn merge_failed_again(state: &LandingState) -> String {
     )
 }
 
+/// Extra recipients have distinct inbox IDs for the same reducer event.
+fn notice_key(id: &str) -> Option<(&str, &str)> {
+    let (landing, key) = split_message_key(id)?;
+    Some((
+        landing,
+        key.split_once("/to/").map_or(key, |(event, _)| event),
+    ))
+}
+
 /// Settles what waits for a wrapper session and picks the line to type, for
 /// [`VaporStore::inbox_claim_with`].
 ///
@@ -1917,7 +1929,7 @@ pub(crate) fn plan_inbox(
 ) -> Result<InboxPlan, String> {
     let mut lines: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, row) in waiting.iter().enumerate() {
-        if let Some((id, _)) = split_message_key(&row.id).filter(|_| row.source == MESSAGE_SOURCE) {
+        if let Some((id, _)) = notice_key(&row.id).filter(|_| row.source == MESSAGE_SOURCE) {
             lines.entry(id).or_default().push(at);
         }
     }
@@ -1960,7 +1972,7 @@ pub(crate) fn plan_inbox(
         };
         let keys: Vec<&str> = rows
             .iter()
-            .map(|at| split_message_key(&waiting[*at].id).map_or("", |(_, key)| key))
+            .map(|at| notice_key(&waiting[*at].id).map_or("", |(_, key)| key))
             .collect();
         let mut kept = None;
         let mut merged_at = None;
@@ -2142,7 +2154,7 @@ impl DaemonState {
 
     /// The session record a request speaks for: the one it names, else the one
     /// its wrapper session runs as.
-    fn landing_session(&self, req: &LandRequest) -> Option<(String, Option<String>)> {
+    fn landing_session(&self, req: &LandRequest) -> Option<SessionBinding> {
         let named = req.task_id.as_deref().and_then(|id| self.get_task(id));
         let task = named.or_else(|| {
             let wrapper = req.session_id.as_ref()?;
@@ -2150,6 +2162,54 @@ impl DaemonState {
         })?;
         let wrapper = task.session_id.map(|s| s.0);
         Some((task.id, wrapper))
+    }
+
+    /// A session token identifies its wrapper. Resolve the live task here,
+    /// before accepting either a registration or a cancellation.
+    fn landing_writer(
+        &self,
+        writer: &Writer,
+    ) -> Result<Option<vapor_proto::TaskRecord>, LandError> {
+        match writer {
+            Writer::Person => Ok(None),
+            Writer::Wrapper { .. } => Err(LandError::Forbidden(
+                "A wrapper cannot register or cancel a landing.".into(),
+            )),
+            Writer::Session { session } => self
+                .newest_wrapper_task(session, |task| {
+                    !matches!(task.state, TaskState::Exited | TaskState::Failed)
+                })
+                .map(Some)
+                .ok_or_else(|| LandError::Forbidden("This session has no running task.".into())),
+        }
+    }
+
+    fn registration_for(
+        &self,
+        writer: &Writer,
+        req: &LandRequest,
+    ) -> Result<Option<SessionBinding>, LandError> {
+        let Some(task) = self.landing_writer(writer)? else {
+            return Ok(self.landing_session(req));
+        };
+        if req
+            .session_id
+            .as_ref()
+            .is_some_and(|id| Some(id) != task.session_id.as_ref())
+            || req.task_id.as_ref().is_some_and(|id| id != &task.id)
+        {
+            return Err(LandError::Forbidden(
+                "This session can register only its own task.".into(),
+            ));
+        }
+        // MissionRecord has no merge grant. Neither a worker's prompt nor
+        // another subscriber's authorization grants the mission permission.
+        if req.merge && task.facets.contains_key(vapor_proto::missions::FACET) {
+            return Err(LandError::Forbidden(
+                "This mission has no permission to merge. Use `vapor land --no-merge` to watch the checks.".into()
+            ));
+        }
+        Ok(Some((task.id, task.session_id.map(|s| s.0))))
     }
 
     /// Whether a registered session's wrapper is known to type its lines, or
@@ -2189,7 +2249,7 @@ impl DaemonState {
         record.cannot_message =
             row.next_poll.is_some() && !active_waiter && self.landing_reader(row) == Some(false);
         for (id, outcome) in db.landing_failed_lines(&row.id).map_err(store_error)? {
-            let label = match split_message_key(&id).and_then(|(_, key)| Line::parse(key)) {
+            let label = match notice_key(&id).and_then(|(_, key)| Line::parse(key)) {
                 Some(Line::Failed { .. }) => "Check failure message",
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
                 Some(Line::Conflicting { .. }) => "Merge-conflict message",
@@ -2240,63 +2300,108 @@ impl DaemonState {
         }
     }
 
-    /// Registers the pull request of `req` for the session that asked, or adds
-    /// that session to the landing the pull request has.
-    ///
-    /// The repository is kept in lowercase, as the forge compares it, so one pull
-    /// request has one landing however its name was typed. A landing registered to
-    /// only watch stays so: a later request cannot switch merging on.
-    ///
-    /// Reads the pull request once first, within [`REGISTER_SECS`], so a missing
-    /// or signed-out `gh` refuses the request while the agent that asked is in its
-    /// turn and can watch the checks itself.
-    pub async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {
-        let (repo, url) = landing_target(&req)?;
-        let (session, wrapper) = self
-            .landing_session(&req)
-            .ok_or(LandError::UnknownSession)?;
-        let db = self.landing_store()?;
-        let _ = active_landing(&db, &self.host_id().0, &repo, req.pr, &url)?;
-        let recipient = db.landing_recipient(&session, wrapper.as_deref());
-        // A wrapper that says it types its lines is believed before it first asks
-        // for one: it asks only while its session is idle, and this one is not.
-        if let Some(wrapper) = wrapper.as_deref().filter(|_| req.types_lines) {
+    /// Both routes bind the caller before reading the forge. The store checks
+    /// the current owners again in the transaction that joins the landing.
+    async fn join_landing(
+        &self,
+        db: &VaporStore,
+        writer: &Writer,
+        req: &LandRequest,
+        bound: Option<&SessionBinding>,
+        waiting: bool,
+    ) -> Result<JoinedLanding, LandError> {
+        let session_scoped = *writer != Writer::Person;
+        let (repo, url) = landing_target(req)?;
+        let host = self.host_id().0.clone();
+        let pre_row = active_landing(db, &host, &repo, req.pr, &url)?;
+        let recipient =
+            bound.map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
+        if session_scoped
+            && !req.merge
+            && let Some(ref active) = pre_row
+            && !active.sessions.is_empty()
+        {
+            let owns_active = bound.is_some_and(|(record_id, _)| {
+                active.sessions.iter().any(|s| s.session == *record_id)
+            });
+            if !owns_active {
+                return Err(LandError::Forbidden(
+                    "another session owns the active landing for this pull request".into(),
+                ));
+            }
+        }
+        if let Some((_, Some(wrapper))) = bound
+            && req.types_lines
+        {
             self.note_inbox_reader(wrapper);
         }
         let forge = self.landing_notes().forge();
         let wait = Duration::from_secs(REGISTER_SECS);
-        match tokio::time::timeout(wait, forge.pr_for_url(&url, &repo, req.pr)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(reason)) => return Err(LandError::Forge(brief(&reason))),
-            Err(_) => {
-                return Err(LandError::Forge(format!(
-                    "the forge did not answer within {REGISTER_SECS} seconds"
-                )));
-            }
+        let initial_view =
+            match tokio::time::timeout(wait, forge.pr_for_url(&url, &repo, req.pr)).await {
+                Ok(Ok(view)) => view,
+                Ok(Err(reason)) => return Err(LandError::Forge(brief(&reason))),
+                Err(_) => {
+                    return Err(LandError::Forge(format!(
+                        "the forge did not answer within {REGISTER_SECS} seconds"
+                    )));
+                }
+            };
+        // The task or its mission may have changed while the forge answered.
+        if session_scoped && self.registration_for(writer, req)?.as_ref() != bound {
+            return Err(LandError::Forbidden(
+                "The session changed during registration.".into(),
+            ));
         }
         let now = self.landing_notes().now_secs();
         let mut state = LandingState::new(&repo, req.pr, &url, req.merge, now);
         state.merge_method = req.merge_method;
         let state_json = serde_json::to_string(&state).map_err(store_error)?;
         let id = new_id().map_err(store_error)?;
+        let session_pair = bound.map(|(session, wrapper)| (session.as_str(), wrapper.as_deref()));
         let new = NewLanding {
             id: &id,
-            host: &self.host_id().0,
+            host: &host,
             repo: &repo,
             pr: req.pr,
             url: &url,
             merge: req.merge,
             merge_method: req.merge_method.as_str(),
             upgrade_merge: req.upgrade_merge,
-            preserve_merge: false,
+            preserve_merge: waiting && !req.merge,
             phase: state.phase.as_str(),
             state_json: &state_json,
-            session: Some((&session, wrapper.as_deref())),
+            session: session_pair,
         };
-        // A cancel that waits to be carried out wins: nothing joins that landing,
-        // and the pull request is landed again once it ended.
         let (row, created) =
-            joined(db.landing_join_after_lookup(&new, false, now, Some(recipient)))?;
+            joined(db.landing_join_after_lookup(&new, session_scoped, now, recipient.clone()))?;
+        Ok(JoinedLanding {
+            row,
+            created,
+            recipient,
+            initial_view,
+            pre_head: pre_row.and_then(|r| r.head_sha),
+        })
+    }
+
+    #[cfg(test)]
+    async fn register_landing(&self, req: LandRequest) -> Result<LandResponse, LandError> {
+        self.register_landing_as(&Writer::Person, req).await
+    }
+
+    async fn register_landing_as(
+        &self,
+        writer: &Writer,
+        req: LandRequest,
+    ) -> Result<LandResponse, LandError> {
+        let bound = self
+            .registration_for(writer, &req)?
+            .ok_or(LandError::UnknownSession)?;
+        let db = self.landing_store()?;
+        let JoinedLanding { row, created, .. } = self
+            .join_landing(&db, writer, &req, Some(&bound), false)
+            .await?;
+        let (session, wrapper) = bound;
         if let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json) {
             // The store decides the merge setting and strategy: a session that joined
             // to watch only or explicitly upgraded with `--merge` changed them, and the
@@ -2396,116 +2501,21 @@ impl DaemonState {
         writer: &crate::tokens::Writer,
         req: LandRequest,
     ) -> Result<LandingWaitStartResponse, LandError> {
-        let (bound, forbid_foreign_session) = match writer {
-            crate::tokens::Writer::Wrapper { .. } => {
-                return Err(LandError::Forbidden(
-                    "a wrapper token cannot wait on a landing".into(),
-                ));
-            }
-            crate::tokens::Writer::Session {
-                session: writer_session,
-            } => {
-                if let Some(ref s) = req.session_id
-                    && s.0 != *writer_session
-                {
-                    return Err(LandError::Forbidden(
-                        "the session token does not match session_id".into(),
-                    ));
-                }
-                let verified_task = match req.task_id.as_deref() {
-                    Some(tid) => {
-                        let task = self.get_task(tid).ok_or_else(|| {
-                            LandError::Forbidden(
-                                "the session token does not own the requested session record"
-                                    .into(),
-                            )
-                        })?;
-                        if task.session_id.as_ref().map(|s| s.0.as_str())
-                            != Some(writer_session.as_str())
-                        {
-                            return Err(LandError::Forbidden(
-                                "the session token does not own the requested session record"
-                                    .into(),
-                            ));
-                        }
-                        Some(task)
-                    }
-                    None => self.newest_wrapper_task(writer_session, |_| true),
-                };
-                let bound = verified_task.map(|task| (task.id, Some(writer_session.clone())));
-                (bound, true)
-            }
-            crate::tokens::Writer::Person => (self.landing_session(&req), false),
-        };
-        let (repo, url) = landing_target(&req)?;
+        let bound = self.registration_for(writer, &req)?;
         let db = self.landing_store()?;
-        let host = self.host_id().0.clone();
-        let pre_row = active_landing(&db, &host, &repo, req.pr, &url)?;
-        let recipient = bound
-            .as_ref()
-            .map(|(record, wrapper)| db.landing_recipient(record, wrapper.as_deref()));
-        if forbid_foreign_session
-            && let Some(ref active) = pre_row
-            && !active.sessions.is_empty()
-        {
-            let owns_active = bound.as_ref().is_some_and(|(record_id, _)| {
-                active.sessions.iter().any(|s| s.session == *record_id)
-            });
-            if !owns_active {
-                return Err(LandError::Forbidden(
-                    "another session owns the active landing for this pull request".into(),
-                ));
-            }
-        }
-        if let Some((_, Some(ref wrapper))) = bound
-            && req.types_lines
-        {
-            self.note_inbox_reader(wrapper);
-        }
-        let forge = self.landing_notes().forge();
-        let wait = Duration::from_secs(REGISTER_SECS);
-        let initial_view =
-            match tokio::time::timeout(wait, forge.pr_for_url(&url, &repo, req.pr)).await {
-                Ok(Ok(view)) => view,
-                Ok(Err(reason)) => return Err(LandError::Forge(brief(&reason))),
-                Err(_) => {
-                    return Err(LandError::Forge(format!(
-                        "the forge did not answer within {REGISTER_SECS} seconds"
-                    )));
-                }
-            };
+        let JoinedLanding {
+            mut row,
+            created,
+            recipient,
+            initial_view,
+            pre_head,
+        } = self
+            .join_landing(&db, writer, &req, bound.as_ref(), true)
+            .await?;
         let now = self.landing_notes().now_secs();
-        let mut state = LandingState::new(&repo, req.pr, &url, req.merge, now);
-        state.merge_method = req.merge_method;
-        let state_json = serde_json::to_string(&state).map_err(store_error)?;
-        let id = new_id().map_err(store_error)?;
-        let session_pair = bound
-            .as_ref()
-            .map(|(session, wrapper)| (session.as_str(), wrapper.as_deref()));
-        let (merge_enabled, allow_upgrade) = (req.merge, req.upgrade_merge);
-        let new = NewLanding {
-            id: &id,
-            host: &host,
-            repo: &repo,
-            pr: req.pr,
-            url: &url,
-            merge: merge_enabled,
-            merge_method: req.merge_method.as_str(),
-            upgrade_merge: allow_upgrade,
-            preserve_merge: !merge_enabled,
-            phase: state.phase.as_str(),
-            state_json: &state_json,
-            session: session_pair,
-        };
-        let (mut row, created) = joined(db.landing_join_after_lookup(
-            &new,
-            forbid_foreign_session,
-            now,
-            recipient.clone(),
-        ))?;
         let explicit_expected = req.expected_head_sha.as_deref().filter(|s| valid_sha(s));
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
-        let pre_head = pre_row.as_ref().and_then(|r| r.head_sha.as_deref());
+        let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
         let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
@@ -3011,7 +3021,12 @@ impl DaemonState {
             };
             let mut undelivered = false;
             for notice in notifications {
-                match self.message_landing(&row, &notice.key, &notice.text, &notice.readers) {
+                match self.message_landing(
+                    &row,
+                    &notice.key,
+                    &notice.text,
+                    std::slice::from_ref(&notice.recipient),
+                ) {
                     Ok(sent) => undelivered |= !sent,
                     Err(err) => {
                         eprintln!(
@@ -3079,25 +3094,8 @@ impl DaemonState {
         Ok(wait.is_none())
     }
 
-    /// The registered session record [`Self::message_landing`] would deliver to,
-    /// or `None` when no registered session on `row` is running.
-    fn landing_message_target<'a>(&self, row: &'a LandingRow) -> Option<&'a str> {
-        let (readers, others): (Vec<_>, Vec<_>) = row
-            .sessions
-            .iter()
-            .rev()
-            .filter(|session| !session.muted)
-            .partition(|session| self.session_reads(&session.session) == Some(true));
-        readers.into_iter().chain(others).find_map(|session| {
-            self.resolve_live_session(&session.session)
-                .map(|_| session.session.as_str())
-        })
-    }
-
-    /// Queues `text` for the newest registered session that runs and is known
-    /// to type its lines, or else for the newest that runs: a line for a session
-    /// that reads none would wait unread while another could take it. Returns
-    /// whether a session took it, now or under the same key before.
+    /// A waiter can hold only its own copy. The store checks that the
+    /// conversation still owns the registration before inserting the line.
     fn message_landing(
         &self,
         row: &LandingRow,
@@ -3105,24 +3103,22 @@ impl DaemonState {
         text: &str,
         eligible: &[Arc<LandingRecipient>],
     ) -> Result<bool, String> {
-        let (readers, others): (Vec<_>, Vec<_>) = row
-            .sessions
-            .iter()
-            .rev()
-            .filter(|session| !session.muted)
-            .partition(|session| self.session_reads(&session.session) == Some(true));
-        for session in readers.into_iter().chain(others) {
+        let mut sent = false;
+        for reader in eligible {
+            let Some(record) = reader.current_record() else {
+                continue;
+            };
             let notice = LandingNotice {
                 id: &row.id,
-                readers: eligible,
+                readers: std::slice::from_ref(reader),
             };
-            match self.queue_notice(&session.session, key, text, Some(notice)) {
-                Ok(Queued::Queued | Queued::AlreadyQueued) => return Ok(true),
+            match self.queue_notice(record, key, text, Some(notice)) {
+                Ok(Queued::Queued | Queued::AlreadyQueued) => sent = true,
                 Ok(Queued::NoSession) => {}
                 Err(err) => return Err(err.to_string()),
             }
         }
-        Ok(false)
+        Ok(sent)
     }
 
     /// The folder that holds the saved logs of every landing.
@@ -3199,7 +3195,9 @@ impl DaemonState {
             match effect {
                 Effect::QueueMerge { sha } => {
                     let db = self.vapor_store().map_err(|e| e.to_string())?;
-                    db.landing_merge_sha(&row.id, Some(&sha))?;
+                    if !db.landing_begin_merge(&row.id, &sha)? {
+                        return Err("The merge request was withdrawn during the check.".into());
+                    }
                     match forge
                         .queue_merge_for_url(&row.url, &row.repo, row.pr, &sha, state.merge_method)
                         .await
@@ -3280,6 +3278,14 @@ impl DaemonState {
         } else {
             observe(forge, &due.url, &due.repo, due.pr).await
         };
+        if due.merge
+            && due.sessions.iter().any(|s| {
+                self.get_task(&s.session)
+                    .is_some_and(|task| task.facets.contains_key(vapor_proto::missions::FACET))
+            })
+        {
+            db.landing_require_grant(id, now)?;
+        }
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
         let Some(row) = db.landing(id)? else {
@@ -3339,7 +3345,7 @@ impl DaemonState {
             && state.phase == LandingPhase::Failed
             && row.head_sha.as_deref() == Some(&state.head_sha);
         let no_recipient = !pending_notifies.is_empty()
-            && self.landing_message_target(&row).is_none()
+            && !self.landing_has_live_session(&row)
             && !notes.has_active_waiter(id, at);
         if (same_failure || no_recipient) && !state.detail.ends_with(UNDELIVERED) {
             state.detail = match state.detail.as_str() {
@@ -3350,20 +3356,19 @@ impl DaemonState {
         self.publish_landing(&row, &state).await;
         let merge_sha = queued.as_deref().or(row.merge_sha.as_deref());
         let at = now.saturating_add(started.elapsed().as_secs());
-        let hold_for = self
-            .landing_message_target(&row)
-            .and_then(|rec| notes.active_recipient(id, rec, &readers, at));
         let mut to_stage = Vec::new();
         let mut undelivered = false;
-        if let Some(rec) = hold_for {
+        if !pending_notifies.is_empty() {
+            let (held, immediate): (Vec<_>, Vec<_>) = readers
+                .into_iter()
+                .partition(|r| notes.active_recipient(id, r, at));
             for item in pending_notifies {
-                to_stage.push((rec.clone(), item));
-            }
-        } else {
-            for item in pending_notifies {
-                let sent = self.message_landing(&row, &item.key, &item.text, &readers)?;
+                let sent = self.message_landing(&row, &item.key, &item.text, &immediate)?;
                 if !sent && !notes.has_active_waiter(id, at) {
                     undelivered = true;
+                }
+                for recipient in &held {
+                    to_stage.push((recipient.clone(), item.clone()));
                 }
             }
         }
@@ -3381,7 +3386,7 @@ impl DaemonState {
                 return Err(err);
             }
         };
-        notes.finish_commit(id, next_seq, to_stage, &readers);
+        notes.finish_commit(id, next_seq, to_stage);
         if ended {
             notes.forget(id);
         } else if db
@@ -3580,9 +3585,14 @@ async fn wait_poll(
 /// request.
 async fn register(
     State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<Writer>,
     Json(req): Json<LandRequest>,
 ) -> Result<Json<LandResponse>, Refused> {
-    state.register_landing(req).await.map(Json).map_err(refused)
+    state
+        .register_landing_as(&writer, req)
+        .await
+        .map(Json)
+        .map_err(refused)
 }
 
 /// `GET /v1/landings`: this host's landings, the newest first. With `session_id`
@@ -3594,15 +3604,78 @@ async fn list(
     state.list_landings(&filter).map(Json).map_err(refused)
 }
 
-/// `DELETE /v1/landings/{id}`: stop watching. Answers 200 with the landing once
-/// it is over, 202 with it as it stands while a read in flight ends it or the
-/// merge it queued is recalled, or 404 for an id no landing has.
+/// A session can finish its own watch while other callers keep theirs.
+#[derive(serde::Serialize)]
+struct CancelResponse {
+    #[serde(flatten)]
+    landing: LandingRecord,
+    session_only: bool,
+}
+
 async fn cancel(
     State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<Writer>,
     UrlPath(id): UrlPath<String>,
-) -> Result<(StatusCode, Json<LandingRecord>), Refused> {
+) -> Result<(StatusCode, Json<CancelResponse>), Refused> {
     if !valid_id(&id) {
         return Err(refused(LandError::UnknownLanding));
+    }
+    if let Some(task) = state.landing_writer(&writer).map_err(refused)? {
+        let db = state.landing_store().map_err(refused)?;
+        let row = db
+            .landing(&id)
+            .map_err(store_error)
+            .map_err(refused)?
+            .filter(|row| row.host == state.host_id().0)
+            .ok_or_else(|| refused(LandError::UnknownLanding))?;
+        match db
+            .landing_leave(&id, &task.id, DaemonState::now_secs())
+            .map_err(store_error)
+            .map_err(refused)?
+        {
+            LandingLeave::Forbidden => {
+                return Err(refused(LandError::Forbidden(
+                    "This session can cancel only its own watch.".into(),
+                )));
+            }
+            LandingLeave::Last => {}
+            LandingLeave::Left => {
+                let notes = state.landing_notes();
+                if let Some(entry) = notes.waiters().get_mut(&id) {
+                    entry.leases.retain(|_, lease| lease.owner != writer);
+                    entry
+                        .held_notifications
+                        .retain(|n| n.recipient.current_record() != Some(task.id.as_str()));
+                }
+                notes.bump_changed();
+                notes.wake.notify_one();
+                let mut left = record(&row);
+                left.phase = LandingPhase::Abandoned;
+                left.detail =
+                    "This session stopped watching. Other callers still follow the pull request."
+                        .into();
+                left.sessions = vec![task.id.clone()];
+                left.merge = false;
+                left.cancelling = false;
+                if task.landing().is_some_and(|landing| landing.url == row.url)
+                    && let Ok(mut stopped) = serde_json::from_str::<LandingState>(&row.state_json)
+                {
+                    stopped.phase = left.phase;
+                    stopped.detail.clone_from(&left.detail);
+                    stopped.merge = false;
+                    let mut own = row;
+                    own.sessions.retain(|s| s.session == task.id);
+                    state.publish_landing(&own, &stopped).await;
+                }
+                return Ok((
+                    StatusCode::OK,
+                    Json(CancelResponse {
+                        landing: left,
+                        session_only: true,
+                    }),
+                ));
+            }
+        }
     }
     let left = state.cancel_landing(&id).await.map_err(refused)?;
     let status = if left.phase.is_final() {
@@ -3610,7 +3683,13 @@ async fn cancel(
     } else {
         StatusCode::ACCEPTED
     };
-    Ok((status, Json(left)))
+    Ok((
+        status,
+        Json(CancelResponse {
+            landing: left,
+            session_only: false,
+        }),
+    ))
 }
 
 #[cfg(test)]
@@ -4795,14 +4874,14 @@ mod tests {
                 row.sessions[0].muted,
                 "prior conversation was reattached to #{pr}"
             );
-            assert_eq!(h.state.landing_message_target(&row), None);
+            assert!(!h.state.landing_has_live_session(&row));
             if !wait {
                 assert!(registered.cannot_message);
             }
             let fresh = h.state.register_landing(request(pr)).await.unwrap().landing;
             assert_eq!(fresh.id, registered.id);
             let row = db.landing(&fresh.id).unwrap().unwrap();
-            assert_eq!(h.state.landing_message_target(&row), Some(record.as_str()));
+            assert!(h.state.landing_has_live_session(&row));
         }
     }
 
@@ -5017,10 +5096,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            h.state.landing_message_target(&published),
-            Some(record.as_str())
-        );
+        assert!(h.state.landing_has_live_session(&published));
         assert!(
             !h.state
                 .message_landing(
@@ -5043,7 +5119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reset_waiter_leaves_the_held_notice_for_another_reader() {
+    async fn a_reset_waiter_never_delays_or_repeats_another_readers_notice() {
         for (rejoin, reset_first) in [(false, false), (true, false), (true, true)] {
             let h = WaitHarness::new().await;
             let db = h.state.landing_store().unwrap();
@@ -5066,11 +5142,11 @@ mod tests {
                 .unwrap();
             let row = db.landing(&old.landing.id).unwrap().unwrap();
             assert_eq!(row.sessions.len(), 2);
-            assert_eq!(h.state.landing_message_target(&row), Some(record.as_str()));
+            assert!(h.state.landing_has_live_session(&row));
             let now = DaemonState::now_secs();
             h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
             h.state.landing_tick(now + 5).await.unwrap();
-            assert!(db.inbox(&first).unwrap().is_empty());
+            assert_eq!(db.inbox(&first).unwrap().len(), 1);
             assert!(db.inbox(&record).unwrap().is_empty());
 
             db.inbox_reset("original", Some(&record), now + 6).unwrap();
@@ -5082,18 +5158,14 @@ mod tests {
                 h.state.register_landing(first_request()).await.unwrap();
             }
             h.state.flush_expired_waiters(&db, now + 8);
-            assert!(db.inbox(&first).unwrap().is_empty());
+            assert_eq!(db.inbox(&first).unwrap().len(), 1);
             for offset in [10, 11] {
                 h.state
                     .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + offset);
             }
             assert!(db.inbox(&record).unwrap().is_empty());
             let inbox = db.inbox(&first).unwrap();
-            assert_eq!(
-                inbox.len(),
-                usize::from(!reset_first),
-                "rejoin={rejoin}, reset_first={reset_first}"
-            );
+            assert_eq!(inbox.len(), 1, "rejoin={rejoin}, reset_first={reset_first}");
             if !reset_first {
                 assert!(inbox[0].text.contains("Required"));
             }
@@ -5162,10 +5234,7 @@ mod tests {
                 .message_landing(row, key, "A check failed.", eligible)
                 .unwrap()
         };
-        assert_eq!(
-            h.state.landing_message_target(&published),
-            Some(last.as_str())
-        );
+        assert!(h.state.landing_has_live_session(&published));
         db.inbox_reset("last", Some(&last), 30).unwrap();
         assert!(notify(&published, "landing/l-reset/failed/one", &readers));
         assert!(db.inbox(&last).unwrap().is_empty());
@@ -5711,6 +5780,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sessions_register_and_cancel_only_their_own_interest() {
+        let h = WaitHarness::new().await;
+        let (a, wrapper, alpha) = h.adopt_session_tokens("alpha").await;
+        let (b, beta) = h.adopt_session("beta").await;
+        let db = h.state.landing_store().unwrap();
+        let request =
+            serde_json::json!({"repo":"o/r", "pr":7,"url":"","merge":true,"upgrade_merge":true});
+        let post = "/v1/landings";
+        let (status, started) = h
+            .http("POST", post, Some(&alpha), Some(request.clone()))
+            .await;
+        assert_eq!(status, 200, "{started}");
+        let id = started["landing"]["id"].as_str().unwrap();
+        let path = format!("{post}/{id}");
+        let original = db.landing(id).unwrap().unwrap();
+        assert_eq!(original.sessions[0].session, a);
+        for token in [&wrapper, &beta] {
+            assert_eq!(h.http("DELETE", &path, Some(token), None).await.0, 403);
+            let mut spoof = request.clone();
+            spoof["task_id"] = a.clone().into();
+            assert_eq!(h.http("POST", post, Some(token), Some(spoof)).await.0, 403);
+        }
+        let mut spoof = request.clone();
+        spoof["session_id"] = "alpha".into();
+        assert_eq!(h.http("POST", post, Some(&beta), Some(spoof)).await.0, 403);
+        assert_eq!(db.landing(id).unwrap().unwrap(), original);
+
+        // A mission has no merge grant. Neither registration route can borrow one.
+        h.state.set_task_facet(
+            &b,
+            vapor_proto::missions::FACET,
+            vapor_proto::missions::facet("test", vapor_proto::home::Role::Worker),
+        );
+        for route in [post, "/v1/landings/wait"] {
+            assert_eq!(
+                h.http("POST", route, Some(&beta), Some(request.clone()))
+                    .await
+                    .0,
+                403
+            );
+        }
+        let mut watch = request.clone();
+        watch["pr"] = 8.into();
+        watch["merge"] = false.into();
+        watch["upgrade_merge"] = false.into();
+        let (status, watched) = h.http("POST", post, Some(&beta), Some(watch)).await;
+        assert_eq!(status, 200, "{watched}");
+
+        // The person can name the mission's task and cancel the whole watch.
+        let mut grant = request.clone();
+        grant["pr"] = 8.into();
+        grant["task_id"] = b.into();
+        let (status, granted) = h.http("POST", post, Some(WAIT_TOKEN), Some(grant)).await;
+        assert_eq!(status, 200, "{granted}");
+        assert_eq!(granted["landing"]["merge"], true);
+        let mission_id = watched["landing"]["id"].as_str().unwrap();
+        let (status, stopped) = h
+            .http(
+                "DELETE",
+                &format!("{post}/{mission_id}"),
+                Some(WAIT_TOKEN),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "{stopped}");
+        assert_eq!(stopped["phase"], "abandoned");
+
+        let (c, gamma) = h.adopt_session("gamma").await;
+        assert_eq!(
+            h.http("POST", post, Some(&gamma), Some(request)).await.0,
+            200
+        );
+        let (status, left) = h.http("DELETE", &path, Some(&alpha), None).await;
+        assert_eq!(status, 200, "{left}");
+        assert_eq!(left["session_only"], true);
+        let remaining = db.landing(id).unwrap().unwrap();
+        assert!(remaining.merge && remaining.cancel_requested.is_none());
+        assert_eq!(remaining.sessions.len(), 1);
+        assert_eq!(remaining.sessions[0].session, c);
+        assert_eq!(h.http("DELETE", &path, Some(&alpha), None).await.0, 403);
+        assert_eq!(h.http("DELETE", &path, Some(&gamma), None).await.0, 200);
+        assert!(db.landing(id).unwrap().unwrap().next_poll.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_merge_waiter_does_not_take_the_first_sessions_answer() {
+        let h = WaitHarness::new().await;
+        let (first, alpha) = h.adopt_session("alpha").await;
+        let (second, beta) = h.adopt_session("beta").await;
+        let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":true});
+        assert_eq!(
+            h.http("POST", "/v1/landings", Some(&alpha), Some(request.clone()))
+                .await
+                .0,
+            200
+        );
+        let (status, started) = h
+            .http("POST", "/v1/landings/wait", Some(&beta), Some(request))
+            .await;
+        assert_eq!(status, 200, "{started}");
+        let id = started["landing"]["id"].as_str().unwrap();
+        let db = h.state.landing_store().unwrap();
+        let now = DaemonState::now_secs();
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state.landing_tick(now + 2).await.unwrap();
+        assert_eq!(db.inbox(&first).unwrap().len(), 1);
+        assert!(db.inbox(&second).unwrap().is_empty());
+        let poll = serde_json::json!({"waiter_id":started["waiter_id"], "timeout_ms":0});
+        let (_, answer) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{id}/wait"),
+                Some(&beta),
+                Some(poll),
+            )
+            .await;
+        assert_eq!(answer["exit_code"], 1);
+        h.state
+            .flush_expired_waiters(&db, now + WAITER_LEASE_SECS + 5);
+        assert_eq!(db.inbox(&first).unwrap().len(), 1);
+        assert_eq!(db.inbox(&second).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn wait_mode_enforces_writer_auth_lease_ownership_and_per_session_inbox_isolation() {
         let h = WaitHarness::new().await;
         let (task_a, wrapper_tok_a, session_tok_a) = h.adopt_session_tokens("s-alpha").await;
@@ -5783,7 +5976,7 @@ mod tests {
             serde_json::json!([task_a])
         );
 
-        // Session B cannot hijack or join Session A's active landing, nor poll Session A's waiter_id.
+        // A watch alone cannot take over A's registration or poll A's waiter.
         let (hijack_status, _) = h
             .http(
                 "POST",

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use vapor_os::private_file;
 use vapor_os::process::raise_priority;
-use vapor_os::terminal::{Ear, Heard, Size, Stop, Terminal};
+use vapor_os::terminal::{Deaf, Ear, Heard, Size, Stop, Terminal};
 
 /// A second screen, no wrapping, clicks and the wheel, a word when the person goes to another
 /// window, pasted text in brackets, a word when the terminal turns light or dark, keys that
@@ -173,14 +173,14 @@ impl Host for Tty {
 
     fn edit(&mut self, text: &str) -> Result<String, String> {
         self.pause();
-        self.shared.leave();
-        let edited = edit(text);
-        if let Some(ear) = &mut self.ear {
-            ear.forget_interrupt();
-        }
-        let entered = self.shared.enter();
+        // The terminal can send signals from leave until raw mode is back.
+        let edited = Deaf::new().and_then(|_deaf| {
+            self.shared.leave();
+            let edited = edit(text);
+            self.shared.enter()?;
+            edited
+        });
         self.start();
-        entered.map_err(|e| e.to_string())?;
         edited.map_err(|e| e.to_string())
     }
 }
@@ -233,9 +233,10 @@ fn edit_in(folder: tempfile::TempDir, editor: &str, text: &str) -> io::Result<St
     };
     let path = folder.path().join("prompt.md");
     private_file::open(&path, private_file::Create::New)?.write_all(text.as_bytes())?;
-    let status = Command::new(program)
-        .args(args)
-        .arg(&path)
+    let mut command = Command::new(program);
+    command.args(args).arg(&path);
+    Deaf::lend_to(&mut command);
+    let status = command
         .status()
         .map_err(|e| io::Error::other(format!("Vapor couldn't start {program}: {e}")))?;
     if !status.success() {
@@ -288,22 +289,29 @@ mod tests {
         use std::time::Duration;
 
         const CHILD: &str = "VAPOR_TEST_BLOCKED_FRAME";
-        if std::env::var_os(CHILD).is_some() {
+        if let Some(progress) = std::env::var_os(CHILD) {
+            // The terminal itself can't report which call got stuck.
+            let mut progress = std::fs::File::create_new(progress).unwrap();
             let mut tty = Tty::open().unwrap();
             let (into, _events) = channel();
             tty.listen(into);
+            writeln!(progress, "writing the frame").unwrap();
             let cancelled = tty.write(&vec![b'#'; 1024 * 1024]).is_err() && tty.signal().is_some();
+            writeln!(progress, "dropping the terminal").unwrap();
             drop(tty);
             // The test harness would itself print into the full terminal.
+            writeln!(progress, "exiting the process").unwrap();
             std::process::exit(if cancelled { 42 } else { 1 });
         }
 
+        let folder = tempfile::tempdir().unwrap();
+        let progress = folder.path().join("progress");
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let modes = || pair.master.get_termios().unwrap();
         let before = modes();
         let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
         command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);
-        command.env(CHILD, "1");
+        command.env(CHILD, &progress);
         let mut child = pair.slave.spawn_command(command).unwrap();
         let pid = child.process_id().unwrap().to_string();
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -328,8 +336,10 @@ mod tests {
         let signal = |name: &str| Command::new("kill").args([name, &pid]).status().unwrap();
         assert!(signal("-TERM").success());
         let Ok(status) = ended.recv_timeout(Duration::from_secs(2)) else {
+            let progress = std::fs::read_to_string(progress).unwrap_or_default();
             signal("-KILL");
-            panic!("the screen waited for a reader after SIGTERM");
+            let stage = progress.lines().last().unwrap_or("starting");
+            panic!("the screen waited for a reader after SIGTERM while {stage}");
         };
         assert_eq!(status.unwrap().exit_code(), 42);
         assert_eq!(modes(), before);
