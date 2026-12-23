@@ -424,6 +424,22 @@ fn only_the_end_is_read_and_then_only_what_is_new() {
 }
 
 #[test]
+fn a_large_append_continues_on_the_next_look_even_if_the_writer_stops() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    assert!(bench.read().is_empty());
+    bench.add(&lines(&[asks("One")]));
+    // A long, malformed line ends just before a valid row that crosses the limit.
+    let file = OpenOptions::new().write(true).open(&bench.path).unwrap();
+    file.set_len(tail::LIMIT - 10).unwrap();
+    bench.add(b"\n");
+    bench.add(&lines(&[asks("Two"), asks("Three")]));
+
+    assert_eq!(bench.read(), ["Asked One"]);
+    assert_eq!(bench.read(), ["Asked One", "Asked Two", "Asked Three"]);
+    assert!(!bench.record.read().unwrap());
+}
+
+#[test]
 fn the_first_looks_go_further_back_until_one_finds_enough() {
     let mut bench = Bench::new(ProviderKind::Claude);
     let long = |size| with(Value::Null, "", json!("x".repeat(size)));

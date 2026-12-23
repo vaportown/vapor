@@ -824,13 +824,9 @@ pub(crate) fn routes(
         .merge(crate::notifications_v2::routes())
         .fallback(not_found);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
-        routes
-            // Presence stays on the host: never through another interface.
-            .merge(crate::presence::routes())
-            .merge(crate::attention::routes())
-            .merge(
-                crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
-            )
+        routes.merge(crate::presence::routes()).merge(
+            crate::session_approval::routes(enrollment).layer(axum::Extension(guard.clone())),
+        )
     } else {
         routes
     };
@@ -998,13 +994,14 @@ fn filter(query: &PageQuery) -> EventFilter {
     }
 }
 
-/// Removes the events that stay on this host from a page read off it: presence
-/// changes never leave through a listener on another interface.
+/// Removes the events that stay on this host from a page read off it. Older versions
+/// recorded whether the person was there, and that never leaves through a listener on
+/// another interface.
 /// `next` still moves past them, so the reader does not scan them again.
 fn withhold_host_only(rule: HostRule, page: &mut Page) {
     if !matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         page.events
-            .retain(|event| event.event_type.as_str() != vapor_events::presence::CHANGED);
+            .retain(|event| event.event_type.as_str() != "machine.presence.changed");
     }
 }
 

@@ -302,13 +302,17 @@ impl Screen {
         std::mem::take(&mut self.effects)
     }
 
-    pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
-        let parts = NAMES
+    pub(crate) fn saved_parts(&self) -> serde_json::Map<String, serde_json::Value> {
+        NAMES
             .iter()
             .zip(&self.parts)
             .map(|(name, part)| ((*name).to_owned(), part.save()))
             .filter(|(_, value)| !value.is_null())
-            .collect();
+            .collect()
+    }
+
+    pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
+        let parts = self.saved_parts();
         // What people and agents said to each other stays out of Vapor's files.
         let recent = std::mem::take(&mut self.home.recent);
         let home = self.known.then(|| self.home.clone());
