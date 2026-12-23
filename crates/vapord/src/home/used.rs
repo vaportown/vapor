@@ -135,9 +135,15 @@ pub(crate) async fn keep(state: DaemonState) {
             eprintln!("vapord: can't count what the missions used: {why}");
         }
         said = why;
-        tokio::select! {
-            () = tokio::time::sleep(if more { SOON } else { LOOK }) => {}
-            () = state.used().wake.notified() => {}
+        let next = tokio::time::sleep(if more { SOON } else { LOOK });
+        if books.whole {
+            tokio::select! {
+                () = next => {}
+                () = state.used().wake.notified() => {}
+            }
+        } else {
+            // A moment's trouble fails one look, however often somebody asks for another.
+            next.await;
         }
     }
 }
