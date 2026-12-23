@@ -2570,6 +2570,21 @@ impl DaemonState {
             .collect()
     }
 
+    fn claim_deadline(claims: &BTreeMap<AccountId, u64>, id: &AccountId) -> u64 {
+        claims.get(id).map_or(0, |at| {
+            at.saturating_add(vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS)
+        })
+    }
+
+    /// Home must not wait for a claim or count its credit while the decision is in flight.
+    pub(crate) fn auto_claim_after(&self, id: &AccountId) -> u64 {
+        self.inner
+            .runtime
+            .auto_claims
+            .try_lock()
+            .map_or(u64::MAX, |claims| Self::claim_deadline(&claims, id))
+    }
+
     /// Records an automatic attempt unless one is already inside the cooldown.
     pub(crate) async fn begin_auto_claim(&self, id: &AccountId, revision: u64, now: u64) -> bool {
         let mut claims = self.inner.runtime.auto_claims.lock().await;
@@ -2577,11 +2592,7 @@ impl DaemonState {
         if ledger.account_revision(id) != Some(revision) {
             return false;
         }
-        let cooldown = vapor_providers::codex_rpc::AUTO_CLAIM_COOLDOWN_SECS;
-        if claims
-            .get(id)
-            .is_some_and(|at| now.saturating_sub(*at) < cooldown)
-        {
+        if now < Self::claim_deadline(&claims, id) {
             return false;
         }
         claims.insert(id.clone(), now);
