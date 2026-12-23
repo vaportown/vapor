@@ -88,6 +88,12 @@ impl Login {
         self
     }
 
+    /// The reading names no reset for the week.
+    fn undated(mut self) -> Self {
+        self.week.as_mut().unwrap().resets_at_secs = None;
+        self
+    }
+
     fn at_work(mut self, sessions: u32) -> Self {
         self.at_work = sessions;
         self
@@ -653,6 +659,28 @@ fn cases() -> Vec<Case> {
             vec![week("A", 40.0, 110.0).door(Door::Refused(Some(hours(-0.1))))],
             "1 stay",
         ),
+        at_limit(
+            "the end that the client named has passed, and a limit without a date is full",
+            "A",
+            vec![
+                week("A", 0.0, 110.0),
+                week("B", 0.0, 0.0)
+                    .undated()
+                    .door(Door::Refused(Some(hours(-1.0)))),
+            ],
+            "8 wait for A, 110 h 0 min",
+        ),
+        at_limit(
+            "a limit without a date is full, and the client named its end",
+            "A",
+            vec![
+                week("A", 0.0, 110.0),
+                week("B", 0.0, 0.0)
+                    .undated()
+                    .door(Door::Refused(Some(hours(2.0)))),
+            ],
+            "8 wait for B, 2 h 0 min",
+        ),
         open(
             "nobody knows when the refusal ends",
             "A",
@@ -786,9 +814,18 @@ fn a_login_has_turns_until_what_is_left_counts_as_nothing() {
     assert!(!week("A", 50.0, 40.0).five(0.0, 2.0).has_turns(NOW));
 }
 
+/// Often no time, or one near now, because the rules change there.
+fn some_time(until: u64) -> impl Strategy<Value = Option<u64>> {
+    prop_oneof![
+        1 => Just(None),
+        2 => (NOW - HOUR..=NOW + HOUR).prop_map(Some),
+        3 => (NOW..NOW + until).prop_map(Some),
+    ]
+}
+
 fn some_limit() -> impl Strategy<Value = Option<QuotaWindow>> {
-    let left = prop_oneof![0..400_u16, 0..2_000_u16, 0..=10_000_u16];
-    let resets = proptest::option::weighted(0.9, NOW - HOUR..NOW + WEEK);
+    let left = prop_oneof![Just(0), 0..400_u16, 0..2_000_u16, 0..=10_000_u16];
+    let resets = some_time(WEEK);
     let limit = (left, resets).prop_map(|(left, resets_at_secs)| QuotaWindow {
         used: BasisPoints(10_000 - left),
         resets_at_secs,
@@ -803,7 +840,7 @@ fn some_login() -> impl Strategy<Value = Login> {
         Just(ProviderKind::Codex),
         Just(ProviderKind::Antigravity)
     ];
-    let time = || proptest::option::of(NOW - HOUR..NOW + 2 * DAY);
+    let time = || some_time(2 * DAY);
     let door = prop_oneof![
         5 => Just(Door::Open),
         2 => time().prop_map(Door::Refused),

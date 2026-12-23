@@ -237,9 +237,11 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
             }
         }
         match login.door {
-            // The refusal can be newer than the meters. Then only the client knows the end.
+            // The refusal can be newer than the meters. Then only the client knows the end. Once
+            // that has passed, a limit that is full without a date still closes the login.
             Door::Refused(until) if self.on(Rule::Refused) => {
-                let ends = until.map(|at| at.max(from));
+                let ends = until.filter(|at| known || *at > self.now);
+                let ends = ends.map(|at| at.max(from));
                 ends.or((full && known).then_some(from))
             }
             Door::Shut if self.on(Rule::Shut) => None,

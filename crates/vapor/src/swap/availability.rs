@@ -221,7 +221,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Sample before asking for a lease. An arrival between a failed
         // request and the wait notice must be new to the next check.
         // Even a pinned client can have logins with different models.
-        let opens = initial && self.opens().is_some();
+        let opens = initial && self.starts_from().is_some();
         let needs_list = !initial
             || opens
             || self.config.first_login.is_some()
@@ -1406,46 +1406,44 @@ mod tests {
         assert!(next <= Instant::now() + Duration::from_secs(5));
     }
 
+    /// Whoever had room and did not take over is tried again, and each time later. A login at its
+    /// limit waits for its reset.
     #[test]
-    fn retry_only_a_failed_start_once_without_replacing_the_reset_wait() {
-        use SwitchMiss::{Asks, DidNotStart, Limited, StartupFailed};
+    fn a_login_with_room_is_tried_again_after_ever_longer_waits() {
+        use SwitchMiss::{Asks, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed};
         let asks = Asks(StartQuestion::Hooks, "codex".into());
-        let runner = runner();
-        let a = account("a");
-        let mut park = runner.park_at_limit(&a, false, 7, &Snapshot::default());
-        let normal = park.rewalk_at;
-        let mut launch = StartupRetry::default();
-        let misses = |kinds: &[SwitchMiss]| {
-            kinds
-                .iter()
-                .map(|kind| ("b".into(), kind.clone()))
-                .collect::<Vec<_>>()
+        let pace = Pace::default();
+        let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
+            let named = kinds.iter().map(|kind| ("b".into(), kind.clone()));
+            named.collect()
         };
-        for ineligible in [
-            vec![],
-            vec![Limited],
+        let mut retry = StartupRetry::default();
+        assert_eq!(retry.after(&[], pace), None);
+        assert_eq!(retry.after(&misses(&[Limited, Limited]), pace), None);
+        // A client that ended by itself, or a pool that did not answer, gets one try at once.
+        let minutes = |n: u64| Some(Duration::from_secs(n * 60));
+        let ended = misses(&[Limited, StartupFailed]);
+        for quick in [&ended, &misses(&[NoAnswer])] {
+            let mut retry = StartupRetry::default();
+            assert_eq!(retry.after(quick, pace), Some(StartupRetry::QUICK));
+            assert_eq!(retry.after(quick, pace), minutes(2));
+        }
+        for late in [
             vec![DidNotStart],
             vec![asks.clone()],
+            vec![CodexRefused("why".into())],
             vec![StartupFailed, DidNotStart],
             vec![asks, StartupFailed],
         ] {
-            assert!(!launch.schedule(&mut park, &misses(&ineligible)));
-            assert_eq!(park.rewalk_at, normal);
+            let mut retry = StartupRetry::default();
+            let waits = [1, 2, 4, 8, 16, 30, 30].map(minutes);
+            assert_eq!(waits.map(|_| retry.after(&misses(&late), pace)), waits);
         }
-        let transient = misses(&[Limited, StartupFailed]);
-        let now = Instant::now();
-        assert!(launch.schedule(&mut park, &transient));
-        assert!(park.rewalk_at >= now + Duration::from_secs(3));
-        assert!(park.rewalk_at < normal);
-        assert!(!launch.schedule(&mut park, &transient));
-        park.rewalk_at = normal;
-        assert!(!launch.schedule(&mut park, &transient));
-        assert_eq!(park.rewalk_at, normal);
-
-        let earlier = Instant::now() + Duration::from_secs(1);
-        park.rewalk_at = earlier;
-        assert!(StartupRetry::default().schedule(&mut park, &transient));
-        assert_eq!(park.rewalk_at, earlier);
+        let mut long_ago = StartupRetry::default();
+        for _ in 0..100 {
+            long_ago.after(&ended, pace);
+        }
+        assert_eq!(long_ago.after(&ended, pace), minutes(30));
     }
 
     #[test]

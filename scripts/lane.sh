@@ -228,6 +228,9 @@ case "$part" in
   test-rest)
     build; tests
     step every-ignored-test every_ignored_test || failed=1
+    # It has no ignored tests. It tries more random cases.
+    [[ "${GITHUB_REF:-}" != refs/heads/rex-first && "${MESSAGE:-}" != *"[long]"* ]] ||
+      step tests-long-core bash scripts/long-tests.sh core || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
@@ -241,6 +244,8 @@ case "$part" in
     wait "$guard" || failed=1
     wait "$restart" || failed=1 ;;
   mac-rest)
+    # With it inside, the tests hear a recorded prompt.
+    step voice sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice" && export VAPOR_VOICE="$RUNNER_TEMP/vapor-voice" || failed=1
     build; tests
     speed || failed=1 ;;
   trial-*)
