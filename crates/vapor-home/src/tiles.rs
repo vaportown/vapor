@@ -487,8 +487,13 @@ const fn verb(kind: MomentKind) -> &'static str {
     }
 }
 
-/// How many lines an edit changed, such as `+10  -2`.
-fn changed(moment: &Moment) -> Vec<Piece> {
+/// What stands at the right of a step: that it failed, or how many lines an edit changed, such
+/// as `+10  -2`. No client says which line of an output names the reason, so none of them has
+/// a color of its own.
+fn outcome(moment: &Moment, failed: Tone) -> Vec<Piece> {
+    if moment.lines.iter().any(|l| l.kind == LineKind::Failed) {
+        return vec![Piece::new(failed, "failed")];
+    }
     let counts = [('+', moment.added), ('-', moment.removed)].into_iter();
     let counts = counts.filter_map(|(sign, lines)| Some((sign, lines.filter(|n| *n > 0)?)));
     let counts: Vec<_> = counts.map(|(sign, n)| format!("{sign}{n}")).collect();
@@ -508,7 +513,8 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
     if moment.kind == MomentKind::Said {
         return words(ink, plain(&text));
     }
-    step(verb(moment.kind), ink, text).right(changed(moment))
+    // Among many tiles, red is for the ones that need someone.
+    step(verb(moment.kind), ink, text).right(outcome(moment, Tone::Dim))
 }
 
 /// The first rows of what an agent said.
@@ -549,14 +555,17 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
         return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
     }
     let hang = if moment.kind == MomentKind::Ran { 4 } else { 0 };
-    let text = wrap(&moment.text, width.saturating_sub(VERB), hang);
+    let outcome = outcome(moment, Tone::Removed);
+    let beside: usize = outcome.iter().map(|piece| piece.width() + 2).sum();
+    let room = width.saturating_sub(VERB);
+    let text = wrap(&moment.text, room - beside.min(room / 2), hang);
     let more = text.len().saturating_sub(LONG);
     let mut verb = verb(moment.kind);
     let mut rows = Vec::new();
     for row in text.into_iter().take(LONG) {
         rows.push(step(std::mem::take(&mut verb), Tone::Text, row));
     }
-    rows[0].right = changed(moment);
+    rows[0].right = outcome;
     if more > 0 {
         rows.push(step("", Tone::Dim, missing(more)));
     }
@@ -575,9 +584,8 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
         let (sign, tone) = match kind {
             LineKind::Added => ("+ ", Tone::Added),
             LineKind::Removed => ("- ", Tone::Removed),
-            LineKind::Failed => ("", Tone::Removed),
             LineKind::Plain if edit => ("  ", Tone::Dim),
-            LineKind::Plain => ("", Tone::Dim),
+            LineKind::Plain | LineKind::Failed => ("", Tone::Dim),
         };
         let text = text.get(deep..).unwrap_or_default();
         rows.push(step("", tone, format!("{sign}{text}")));
