@@ -84,7 +84,7 @@ def commands(home):
     home.check(choice(new["args"])[1] == "low", f"it runs {choice(new['args'])}")
 
 
-@journey("prompt.used-up", limit=100)
+@journey("prompt.models", limit=100)
 def used_up(home):
     home.login("claude", five=100, five_resets=1.5)
     home.begin()

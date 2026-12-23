@@ -385,6 +385,22 @@ fn a_claimed_week_of_claude_keeps_its_own_reset() {
     );
 }
 
+// [usage.forecast] Vapor claims nothing for a full five-hour limit alone.
+#[test]
+fn five_full_hours_end_at_their_reset_although_a_credit_is_there() {
+    let resets = NOW + 4 * HOUR;
+    let mut login = login("Codex A", 60.0, dec(21, 13), 0.5);
+    login.credits = vec![dec(31, 9)];
+    check(
+        "the five hours are full",
+        &[with_five(login, 0.0, resets)],
+        Outlook::Empty {
+            resets: Some(resets),
+            to_claim: 0,
+        },
+    );
+}
+
 #[test]
 fn a_week_that_has_not_started_has_no_reset() {
     check(

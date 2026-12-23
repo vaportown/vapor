@@ -47,7 +47,9 @@ def goes_on(home, session, request, login="bea@example.com"):
     client = until(found, lambda: f"{session.name} doesn't go on: {(session.tab or home.app).text()[-300:]}", 90)
     told = until(lambda: [call["prompt"] for call in home.calls("prompt") if call["pid"] == client["pid"]], f"{session.name} isn't told to go on", 30)[0]
     file = re.search(r"/[^`\s]+/handoff-\w+\.json", told)
-    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{home.client(str(client['pid']))['id']}.jsonl")
+    # The client gets a new ID with the copy of the conversation. The digits of its pid can be part of any other ID.
+    same = lambda: next((c["id"] for c in home.clients() if c["pid"] == client["pid"]), None)
+    files = [Path(file[0])] if file else home.root.glob(f".claude-bea/projects/*/{until(same, f'the client of {session.name} ended')}.jsonl")
     home.check(any(request in f.read_text() for f in files), f"“{request}” doesn't reach the client that goes on with {session.name}. It is told: {told[:500]}")
     home.check(client["login"] == login, f"{session.name} goes on as {client['login']}")
     if session.tab:
@@ -379,7 +381,7 @@ mode = "auto"
 """
 
 
-@journey("settings.kept", "usage.login", "usage.actions", limit=290)
+@journey("settings.on", "usage.login", "usage.actions", limit=290)
 def settings(home):
     """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
     home.approvals("review")
@@ -428,7 +430,7 @@ def settings(home):
     home.say("config.toml after the way back:", [line for line in config.read_text().splitlines() if line not in CONFIG.splitlines()])
     me.update()
     until(lambda: {**kept(), "other-clients": False} == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
-    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off", finding="37 of the rehearsal")
+    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off")
     home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
     me.all_well()
 
@@ -621,7 +623,7 @@ def missions_at_work(home):
         home.check(len(lines(name, words)) == 1, f"“{words}” stands in the log of “{name}” {len(lines(name, words))} times")
     state, line, _ = now_missions(me)["roof"]
     home.check(state == "paused" and "previous version" in line, f"a mission whose session ended in the old version is {state} with “{line}”")
-    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}", finding="38 of the rehearsal")
+    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}")
     passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
     home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")
     screen.picture("missions-in-the-end")

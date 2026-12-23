@@ -38,8 +38,8 @@ fn pool(logins: &[AccountRecord]) -> LocalPoolStore {
     store
 }
 
-/// A session that Vapor, or Rex after a restart, opens again. It ran on `login`, which has its
-/// conversation in `file`.
+/// A session that Vapor, Rex after a restart, or a person with its ID opens again. It ran on
+/// `login`, which has its conversation in `file`.
 fn reopened(
     by: &str,
     login: &AccountRecord,
@@ -63,7 +63,9 @@ fn reopened(
         }))
         .unwrap()
     });
-    if restore.is_none() {
+    if by == "a person" {
+        config.extra_args = open_command(login.provider, CONVERSATION);
+    } else if restore.is_none() {
         config.resume = Some(ResumeConversation {
             id: CONVERSATION.into(),
             account: login.id.clone(),
@@ -158,7 +160,7 @@ fn a_session_opens_again_although_no_login_has_room() {
     }
 }
 
-// [sessions.reopen] [move.same-client]
+// [sessions.reopen] [limit.switch]
 /// The conversation goes along. The daemon hears at once where it goes on, so the next
 /// reopening takes it from there. One that can't be copied opens where it is, although that
 /// login is full.
@@ -167,9 +169,12 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
     for (client, by, expected) in [
         (ProviderKind::Codex, "Vapor", "free"),
         (ProviderKind::Codex, "Rex", "free"),
+        (ProviderKind::Codex, "a person", "free"),
         (ProviderKind::Claude, "Rex", "free"),
+        (ProviderKind::Claude, "a person", "free"),
         // The other login has a file of its own for this conversation.
         (ProviderKind::Codex, "Vapor", "full"),
+        (ProviderKind::Codex, "a person", "full"),
     ] {
         let dir = unique_temp_dir("reopened-with-its-conversation");
         let cwd = dir.to_string_lossy().into_owned();
@@ -218,7 +223,9 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
             screen.contains(&format!("resume {CONVERSATION}")),
             "{client:?}, opened by {by}:\n{screen}"
         );
-        let started = (expected.to_owned(), Some(CONVERSATION.to_owned()));
+        // Codex itself shows what the person opened.
+        let id = (client, by) != (ProviderKind::Codex, "a person");
+        let started = (expected.to_owned(), id.then(|| CONVERSATION.to_owned()));
         assert_eq!(told.try_recv(), Ok(started), "{client:?}, opened by {by}");
         let [had, gets] = [had, gets].map(|file| fs::read_to_string(file).ok());
         let gets = gets.is_some_and(|gets| Some(gets) == had);
@@ -226,7 +233,7 @@ fn a_session_that_opens_on_another_login_keeps_its_conversation() {
     }
 }
 
-// [sessions.reopen] [move.same-client]
+// [sessions.reopen] [limit.switch]
 /// Claude Code copies a conversation for the login that opens it, and only the copy grows.
 /// Vapor 0.7.85 saved the ID from before. A branch that the person made isn't such a copy.
 #[test]
@@ -318,6 +325,41 @@ fn a_restored_session_leaves_the_copy_of_another_session_alone() {
             Some(CONVERSATION),
             "{case}"
         );
+    }
+}
+
+/// `/cd` and a worktree move a conversation of Claude Code to another folder, and only there it
+/// opens. Rex brings its pane back in the folder where the session started.
+#[test]
+fn a_session_opens_again_in_the_folder_to_which_it_moved() {
+    for by in ["Rex", "Vapor", "a person"] {
+        let dir = unique_temp_dir("reopened-in-another-folder");
+        let cwd = dir.to_string_lossy().into_owned();
+        fs::write(dir.join("tools.json"), "{}").unwrap();
+        fs::create_dir(dir.join("moved")).unwrap();
+        let moved = format!("{cwd}/moved");
+        let logins = full_and_free(ProviderKind::Claude, &dir);
+        let file = vapor_providers::claude::conversation_path(Path::new(""), &moved, CONVERSATION);
+        let had = dir.join("full").join(&file);
+        fs::create_dir_all(had.parent().unwrap()).unwrap();
+        let rows = [&cwd, &moved].map(|cwd| serde_json::json!({"type": "user", "cwd": cwd}));
+        fs::write(&had, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+        let (mut config, restore) = reopened(by, &logins[0], &cwd, &file);
+        let tools = ["--mcp-config", "tools.json"].map(str::to_owned);
+        config.extra_args.splice(0..0, tools);
+        if let Some(saved) = &restore {
+            let known = crate::rex::recovery::verify_account(saved, &logins[0]);
+            assert_eq!(known, Ok(()));
+        }
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_rex_recovery(true, restore, None);
+        for login in &logins {
+            let spec = runner.build_spawn_spec(login, true).unwrap();
+            assert_eq!(spec.cwd, moved, "{by}");
+            let tools = format!("{cwd}/tools.json");
+            assert!(spec.argv.contains(&tools), "{by}: {:?}", spec.argv);
+            assert!(dir.join(&login.id.0).join(&file).is_file(), "{by}");
+        }
     }
 }
 

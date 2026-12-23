@@ -130,6 +130,11 @@ jobs:
       - *checkout
       - *rust
       - *restore
+      # With this program inside, the tests hear a recorded prompt.
+      - name: Build the program that listens
+        run: |
+          sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
+          echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
       - *clippy
       - run: cargo test --locked --workspace --no-fail-fast
         if: ${{ !cancelled() }}

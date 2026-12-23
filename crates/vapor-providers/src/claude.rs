@@ -19,8 +19,8 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 mod branches;
 mod inbox;
 pub use branches::{GoesOn, copied_for_login, goes_on};
-pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
+pub use inbox::{WAITED, Waiting};
 
 const MAX_RECENT_TURNS: usize = 20;
 
@@ -237,13 +237,22 @@ pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
 }
 
 /// Takes out what names a conversation in a Claude command line: `--resume`, `-r`,
-/// `--session-id`, each with its ID, and `--fork-session`.
+/// `--session-id`, each with its ID, and `--fork-session`. The options that make a worktree go
+/// too, because the conversation goes on in the one that it has.
 pub fn without_conversation(args: &mut Vec<String>) {
     while let Some((at, _)) = resume_source(args).or_else(|| pinned_id(args)) {
         let one_word = ["--resume=", "--session-id="]
             .iter()
             .any(|name| args[at].starts_with(name));
         args.drain(if one_word { at } else { at - 1 }..=at);
+    }
+    let names = |a: &String| matches!(a.split('=').next(), Some("--worktree" | "-w" | "--tmux"));
+    while let Some(at) = options(args).iter().position(names) {
+        let next = args
+            .get(at + 1)
+            .filter(|_| matches!(&*args[at], "--worktree" | "-w"));
+        let named = next.is_some_and(|name| !name.starts_with('-'));
+        args.drain(at..=at + usize::from(named));
     }
     let end = options(args).len();
     if let Some(at) = args[..end].iter().position(|a| a == "--fork-session") {
@@ -454,6 +463,30 @@ pub fn conversation_path(config_dir: &Path, cwd: &str, id: &str) -> PathBuf {
         .join("projects")
         .join(slug_for_cwd(cwd))
         .join(format!("{id}.jsonl"))
+}
+
+/// The project in which `profile` keeps conversation `id`, or the one for `cwd` when it has
+/// none. `/cd` and a worktree move the conversation to another one, and a login that had it
+/// before keeps its older copy. A project has the name that its folder's path becomes in a
+/// profile, so that name can stand for the path.
+pub fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    let found = find_conversation_anywhere(&[profile.to_owned()], id);
+    let name = found
+        .as_ref()
+        .and_then(|found| found.path.parent()?.file_name()?.to_str());
+    name.map_or_else(|| slug_for_cwd(cwd), str::to_owned)
+}
+
+/// The folder to which conversation `id` of `profile` belongs, if both are there. Claude Code
+/// finds the conversation only from that one. `cwd` is where its session worked last.
+pub fn folder_of(profile: &Path, id: &str, cwd: &str) -> Option<String> {
+    let found = find_conversation_anywhere(&[profile.to_owned()], id)?;
+    let folder = if found.path == conversation_path(profile, cwd, id) {
+        cwd.to_owned()
+    } else {
+        found.recorded_cwd().ok()??
+    };
+    Path::new(&folder).is_dir().then_some(folder)
 }
 
 /// A copy of a Claude conversation kept in one profile, found by
@@ -754,7 +787,7 @@ pub fn remove_unused_copy(
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
 /// under `target`, so `claude --resume <id>` finds it on whichever account the session
 /// leases. Never loses a transcript: a copy already under `target` that is at least as new
-/// stays as it is, and an older one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
+/// stays as it is, and another one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
 /// before the newer one replaces it.
 pub fn place_conversation(
     source: &Path,
@@ -766,43 +799,49 @@ pub fn place_conversation(
     if !is_conversation_id(id) {
         return Err(format!("`{id}` is not a Claude conversation id"));
     }
-    place_file(
-        &conversation_path(source, cwd, id),
-        &conversation_path(target, cwd, id),
-        id,
-        now_secs,
-    )
-}
-
-/// Copies the file of conversation `id` from `from` to `to`, as [`place_conversation`] says.
-pub(crate) fn place_file(
-    from: &Path,
-    to: &Path,
-    id: &str,
-    now_secs: u64,
-) -> Result<Placement, String> {
+    let from = conversation_path(source, cwd, id);
+    let to = conversation_path(target, cwd, id);
     let modified = |path: &Path| {
         fs::symlink_metadata(path)
             .ok()
             .filter(|m| m.file_type().is_file())
             .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
     };
-    let (have, want) = (modified(to), modified(from));
+    let (have, want) = (modified(&to), modified(&from));
+    if have.is_none() && want.is_none() {
+        return Err(format!(
+            "conversation {id} was not found at {}",
+            from.display()
+        ));
+    }
+    // A client that only opened the copy can have written to it after the last message came to
+    // the original.
+    let last = branches::last_message;
+    if have >= want && last(target, &to) >= last(source, &from) {
+        return Ok(Placement {
+            path: to,
+            wrote: None,
+            moved_aside: None,
+            source: from,
+        });
+    }
+    replace_file(&from, &to, id, now_secs)
+}
+
+/// Copies the file `from` of conversation `id` to `to`. What was there stays beside it.
+pub(crate) fn replace_file(
+    from: &Path,
+    to: &Path,
+    id: &str,
+    now_secs: u64,
+) -> Result<Placement, String> {
     let mut placement = Placement {
         path: to.to_owned(),
         wrote: None,
         moved_aside: None,
         source: from.to_owned(),
     };
-    if from == to || want.is_none() {
-        return have
-            .map(|_| placement)
-            .ok_or_else(|| format!("conversation {id} was not found at {}", from.display()));
-    }
-    if have >= want {
-        return Ok(placement);
-    }
-    if have.is_some() {
+    if to.symlink_metadata().is_ok_and(|had| had.is_file()) {
         let mut kept = to.as_os_str().to_owned();
         kept.push(format!(".before-resume-{now_secs}"));
         let kept = PathBuf::from(kept);
@@ -837,6 +876,16 @@ pub struct BackgroundWork {
     pub id: String,
     pub name: Option<String>,
     pub run_id: Option<String>,
+}
+
+impl BackgroundWork {
+    /// Another agent, or a script that starts agents. Its result belongs to what was asked.
+    pub(crate) fn is_agent(&self) -> bool {
+        matches!(
+            self.kind,
+            BackgroundWorkKind::Agent | BackgroundWorkKind::Workflow
+        )
+    }
 }
 
 /// The most background work a handoff names.
@@ -989,13 +1038,23 @@ impl BackgroundTracker {
             }
             return;
         }
-        let (note, stopped) = (&record["attachment"], &record["toolUseResult"]);
+        let (note, result) = (&record["attachment"], &record["toolUseResult"]);
         // Some work ends without a notice of its own: the agent stopped it, or the client
         // lists it as done after it compacted the conversation.
-        if let Some(id) = stopped["task_id"].as_str()
-            && !stopped["task_type"].is_null()
+        if let Some(id) = result["task_id"].as_str()
+            && !result["task_type"].is_null()
         {
             self.end(id);
+        }
+        // A message wakes an agent up that had ended.
+        if let Some(id) = result["resumedAgentId"].as_str() {
+            self.ended.remove(id);
+            self.start(BackgroundWork {
+                kind: BackgroundWorkKind::Agent,
+                id: id.to_owned(),
+                name: None,
+                run_id: None,
+            });
         }
         if let Some(id) = note["taskId"].as_str()
             && has_ended(note["status"].as_str())
@@ -1026,7 +1085,6 @@ impl BackgroundTracker {
                     }
                 }
                 Some("tool_result") => {
-                    let result = &record["toolUseResult"];
                     let Some(kind) = block["tool_use_id"]
                         .as_str()
                         .and_then(|call| self.asked.remove(call))
@@ -1074,13 +1132,15 @@ impl BackgroundTracker {
                         .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
                         .map(|(value, _)| value.trim())
                 };
-                let Some(id) = field("task-id") else {
-                    continue;
-                };
                 let monitor_expired =
                     field("event").is_some_and(|event| event.contains("Monitor expired"));
                 if has_ended(field("status")) || monitor_expired {
-                    self.end(id);
+                    // A client that opens a conversation again names all the shells that ended
+                    // with the earlier one in a single notice.
+                    let ids = note.split("<status>").next().unwrap_or_default();
+                    for id in ids.split("<task-id>").skip(1) {
+                        self.end(id.split('<').next().unwrap_or_default().trim());
+                    }
                 }
             }
         }
@@ -1181,7 +1241,7 @@ pub fn background_note(work: &[BackgroundWork]) -> Option<String> {
     }
     if !workflows.is_empty() {
         note.push_str(&format!(
-            " Background workflows: {}. Check each workflow's script and subagent transcripts under workflows/ and subagents/workflows/ before restarting it.",
+            " Background workflows: {}. Relaunch each with its script and `resumeFromRunId`. Finished agents come from the saved results.",
             workflows.join(", ")
         ));
     }
@@ -1924,8 +1984,7 @@ impl ClaudeAdapter {
                 background = scanned.background;
                 staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
             } else {
-                let same_client = target_account.provider == ProviderKind::Claude;
-                background = Some(source.unread(same_client, &mut history));
+                background = Some(source.unread(&mut history));
             }
         }
 
@@ -2175,7 +2234,9 @@ mod tests {
             ]
         );
         let note = background_note(&work).unwrap();
-        assert!(note.contains("`review-pass` (`wf_run_001`)"), "{note}");
+        let relaunch =
+            "`review-pass` (`wf_run_001`). Relaunch each with its script and `resumeFromRunId`.";
+        assert!(note.contains(relaunch), "{note}");
         assert!(note.contains("`mon_2`"), "{note}");
         assert!(!note.contains("wf_task_2"), "{note}");
         assert!(!note.contains("mon_1"), "{note}");
@@ -2494,12 +2555,63 @@ mod tests {
             &["--fork-session", "-r", id],
             &[&one_word[0], "--fork-session"],
             &[&one_word[1]],
+            &["--worktree", "--resume", id],
+            &["-w", "export", "--tmux", "--resume", id],
+            &["--resume", id, "--worktree=export", "--tmux=classic"],
         ] {
             let rest = ["--model", "opus", "--", "--resume", id];
             let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
             without_conversation(&mut line);
             assert_eq!(line, args(&rest), "{named:?}");
         }
+    }
+
+    /// Claude Code 2.1.357 opens a conversation only in the folder to which `/cd` or a worktree
+    /// moved it. From the first folder it finds none.
+    #[test]
+    fn a_conversation_opens_in_the_folder_to_which_it_moved() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("login");
+        let [first, moved, gone] = ["first", "moved", "gone"].map(|name| {
+            let folder = root.path().join(name);
+            folder.to_str().unwrap().to_owned()
+        });
+        fs::create_dir_all(Path::new(&first)).unwrap();
+        fs::create_dir_all(Path::new(&moved).join("src")).unwrap();
+        let below = format!("{moved}/src");
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let row = |cwd: &str| serde_json::json!({"type": "user", "cwd": cwd}).to_string() + "\n";
+        for (filed, rows, at, opens) in [
+            (&first, row(&first), &first, Some(&first)),
+            (&moved, row(&first) + &row(&moved), &first, Some(&moved)),
+            (&moved, row(&first) + &row(&below), &below, Some(&moved)),
+            // Nothing was said there yet, but the client works there.
+            (&moved, row(&first), &moved, Some(&moved)),
+            (&gone, row(&gone), &gone, None),
+        ] {
+            let path = conversation_path(&profile, filed, id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rows).unwrap();
+            let case = format!("{filed}, last in {at}");
+            assert_eq!(folder_of(&profile, id, at).as_ref(), opens, "{case}");
+            assert_eq!(project_of(&profile, id, at), slug_for_cwd(filed), "{case}");
+            fs::remove_file(path).unwrap();
+        }
+        // The login had the conversation before it moved.
+        for (cwd, hour) in [(&first, 1), (&moved, 2)] {
+            let path = conversation_path(&profile, cwd, id);
+            fs::write(&path, row(cwd)).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(hour * 3_600);
+            file.set_modified(written).unwrap();
+        }
+        assert_eq!(folder_of(&profile, id, &first).as_ref(), Some(&moved));
+        assert_eq!(project_of(&profile, id, &first), slug_for_cwd(&moved));
+        for cwd in [&first, &moved] {
+            fs::remove_file(conversation_path(&profile, cwd, id)).unwrap();
+        }
+        assert_eq!(folder_of(&profile, id, &first), None);
+        assert_eq!(project_of(&profile, id, &first), slug_for_cwd(&first));
     }
 
     #[test]
@@ -2960,6 +3072,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&placed).unwrap(), "newest\n");
         let kept = placed.with_file_name(format!("{id}.jsonl.before-resume-77"));
         assert_eq!(fs::read_to_string(kept).unwrap(), "newer\n");
+        // A client that opened the copy wrote to it, and then a message came to the original.
+        let said =
+            |at: &str| format!("{{\"type\":\"user\",\"uuid\":\"{at}\",\"timestamp\":\"{at}\"}}\n");
+        let (first, last) = (
+            said("2026-12-23T08:00:00.000Z"),
+            said("2026-12-23T09:00:00.000Z"),
+        );
+        let all = format!("{first}{last}");
+        write_at(&conversation_path(&src, cwd, id), &all, 4_000);
+        write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
+        place_conversation(&src, &dst, cwd, id, 78).unwrap();
+        assert_eq!(fs::read_to_string(&placed).unwrap(), all);
     }
 
     #[test]
@@ -3552,7 +3676,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_that_nobody_can_read_goes_on_only_in_the_client_that_wrote_it() {
+    fn a_handoff_that_nobody_could_fill_leaves_the_next_step_to_the_person() {
         let dir = test_dir();
         let gone = dir.join("gone.jsonl");
         let first = dir.join("first.jsonl");
@@ -3560,25 +3684,17 @@ mod tests {
         let row =
             serde_json::json!({"type": "user", "message": {"role": "user", "content": request}});
         fs::write(&first, format!("{row}\n")).unwrap();
-        let claude = claude_account("claude:dst", None);
-        let earlier = handoff_after(&first, &claude);
-        let mut codex = claude.clone();
-        codex.provider = ProviderKind::Codex;
-        for (target, waits) in [(claude, false), (codex, true)] {
-            // What an earlier handoff named is still known, also when nobody can read on.
-            for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
-                let bundle = second_handoff(&gone, &target, previous);
-                assert_eq!(bundle.active_prompt.as_deref(), known);
-                let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
-                assert!(turns.eq(known), "{:?}", bundle.recent_turns);
-                assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
-                assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
-                assert_eq!(
-                    crate::stage::is_recap_prompt(&bundle.continuation_prompt),
-                    waits
-                );
-                assert_eq!(crate::stage::left_unread(&bundle), waits);
-            }
+        let target = claude_account("claude:dst", None);
+        let earlier = handoff_after(&first, &target);
+        // What an earlier handoff named is still known, also when nobody can read on.
+        for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
+            let bundle = second_handoff(&gone, &target, previous);
+            assert_eq!(bundle.active_prompt.as_deref(), known);
+            let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+            assert!(turns.eq(known), "{:?}", bundle.recent_turns);
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+            assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+            assert!(crate::stage::left_unread(&bundle));
         }
     }
 

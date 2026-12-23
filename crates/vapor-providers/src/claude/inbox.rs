@@ -8,6 +8,10 @@ use serde_json::Value;
 
 use super::{HELD_ROW, extract_text_content, has_result, main_record};
 
+/// Vapor types a message that waited into the next client. Typed text counts as the person's,
+/// so these words stand before a message that they did not write.
+pub const WAITED: &str = "Vapor: this waited in the previous client. The person did not write it.";
+
 /// A message that the agent has not worked on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Waiting {
@@ -79,8 +83,9 @@ impl Inbox {
                     .and_then(|rest| rest.split_once("name>/"))
                     .and_then(|(_, rest)| rest.split_once('<'))
                     .map(|(name, _)| format!("/{name} "));
+                let typed = text.strip_prefix(WAITED).unwrap_or(&text);
                 self.take_out(|waiting| {
-                    waiting == text
+                    same_words(waiting, typed)
                         || body.is_some_and(|body| waiting.contains(body))
                         || (command.as_ref()).is_some_and(|name| waiting.starts_with(name))
                 });
@@ -138,6 +143,11 @@ impl Inbox {
         }
         inbox.0
     }
+}
+
+/// Vapor types a message of several lines as one line.
+fn same_words(one: &str, other: &str) -> bool {
+    one.split_whitespace().eq(other.split_whitespace())
 }
 
 /// A command alone, such as `/usage`, asks the agent for nothing. Typed again, it would open a
@@ -276,6 +286,24 @@ mod tests {
             let left = Inbox::after(&[waits(first)], &queued, copy);
             assert_eq!(left, [waits(first), waits(second)]);
         }
+    }
+
+    #[test]
+    fn a_message_that_vapor_typed_into_the_next_client_waits_no_more() {
+        let agent = "<agent-message>\nRename the crate.\n</agent-message>";
+        let mut rows = vec![
+            queue(
+                "enqueue",
+                "Two things:\n\n\t- add a note\n\t- run the tests",
+            ),
+            queue("enqueue", agent),
+        ];
+        assert_eq!(waiting(&rows).len(), 2);
+        rows.push(user("Two things: - add a note - run the tests"));
+        assert_eq!(waiting(&rows), [agent]);
+        let line = agent.replace('\n', " ");
+        rows.push(user(&format!("{WAITED} {line}")));
+        assert_eq!(waiting(&rows), [""; 0]);
     }
 
     #[test]

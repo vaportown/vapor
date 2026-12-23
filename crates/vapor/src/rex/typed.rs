@@ -111,6 +111,13 @@ fn opens_a_screen(client: Client, args: &[String]) -> bool {
     true
 }
 
+/// Whether the client only prints its help or its version. It needs no session for that.
+pub(crate) fn asks_the_client(args: &[String]) -> bool {
+    let words = ["-h", "--help", "-v", "-V", "--version"];
+    let mut args = args.iter().take_while(|word| *word != "--");
+    args.any(|word| words.contains(&word.as_str()))
+}
+
 /// Whether the client prints something and ends when it gets this option, named without dashes.
 fn prints(client: Client, option: &str) -> bool {
     let own: &[&str] = match client {
@@ -120,7 +127,7 @@ fn prints(client: Client, option: &str) -> bool {
         Client::Antigravity => &["p", "print", "prompt", "hub"],
         Client::OpenCode => &[],
     };
-    ["h", "help", "v", "V", "version"].contains(&option) || own.contains(&option)
+    own.contains(&option)
 }
 
 /// The client's own commands that print something and end, or that serve another program. They
@@ -253,6 +260,7 @@ mod tests {
         line.iter().map(|word| (*word).to_owned()).collect()
     }
 
+    // [sessions.by-hand]
     #[test]
     fn a_typed_command_opens_in_rex_unless_it_belongs_here() {
         let place = |typed, in_rex, in_a_session, over_ssh, stays| {
@@ -276,6 +284,7 @@ mod tests {
         }
     }
 
+    // [sessions.by-hand]
     #[test]
     fn only_a_command_with_a_screen_opens_in_rex() {
         for (client, line) in [
@@ -300,12 +309,10 @@ mod tests {
             (Claude, &["-p", "What is this?"][..]),
             (Claude, &["--model", "opus", "--print"]),
             (Claude, &["--print=x"]),
-            (Claude, &["--version"]),
             (Claude, &["mcp", "list"]),
             (Claude, &["--model", "opus", "update"]),
             (Codex, &["-m", "gpt-6", "exec", "Fix the build"]),
             (Codex, &["login"]),
-            (Codex, &["-V"]),
             (Antigravity, &["--prompt=Fix it"]),
             (Antigravity, &["models"]),
         ] {
@@ -313,8 +320,7 @@ mod tests {
         }
         for client in Client::ALL {
             for line in [
-                &["--help"][..],
-                &["--here"],
+                &["--here"][..],
                 &["--task", "session-1"],
                 &["--task=session-1"],
                 &["--session", "session-1"],
@@ -323,6 +329,29 @@ mod tests {
             }
             // After a bare `--` the words belong to the client.
             assert!(!stays(client, &words(&["--", "--here"])));
+        }
+    }
+
+    #[test]
+    fn a_client_answers_for_itself_before_a_bare_separator() {
+        for line in [
+            &["--help"][..],
+            &["-h"],
+            &["-v"],
+            &["-V"],
+            &["--here", "--version"],
+            &["mcp", "add", "--help"],
+        ] {
+            assert!(asks_the_client(&words(line)), "{line:?}");
+        }
+        for line in [
+            &[][..],
+            &["help"],
+            &["what does --help do"],
+            &["--verbose"],
+            &["--", "--help"],
+        ] {
+            assert!(!asks_the_client(&words(line)), "{line:?}");
         }
     }
 
