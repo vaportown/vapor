@@ -432,6 +432,39 @@ async fn a_read_started_before_a_switch_cannot_restore_the_old_words() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_full_refresh_uses_the_latest_look_even_during_a_read() {
+    let bed = Bed::new().await;
+    bed.put(talks("b", "claude", OTHER));
+    bed.asks(OTHER, "Still visible");
+    let mut eyes = Eyes::new(&bed.state, None);
+    bed.look(None, &["a", "b"]);
+    assert_eq!(eyes.news().await.len(), 2);
+
+    bed.asks(TALK, "Two");
+    let release = eyes.hold_read().await;
+    bed.look(None, &["b"]);
+    let all = eyes.all();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].session, "b");
+
+    // The tile returns before the old read ends. It needs a fresh copy.
+    bed.look(None, &["a", "b"]);
+    bed.asks(TALK, "Three");
+    release.send(()).unwrap();
+    assert!(eyes.news().await.is_empty());
+    let fresh = eyes.news().await;
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].session, "a");
+    assert_eq!(fresh[0].moments.last().unwrap().text, "Three");
+
+    // Between reads the file hasn't changed, but the snapshot dropped its words.
+    bed.look(None, &[]);
+    assert!(eyes.all().is_empty());
+    bed.look(None, &["a"]);
+    assert_eq!(eyes.news().await[0].moments, fresh[0].moments);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_late_read_cannot_restore_a_session_the_screen_forgot() {
     let bed = Bed::new().await;
     let mut eyes = Eyes::new(&bed.state, None);
