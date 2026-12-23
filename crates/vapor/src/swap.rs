@@ -12103,8 +12103,10 @@ mod tests {
         assert_eq!(submits(&[b"\x1b[200~one\rtwo\n", b"\x1b[201~"], false), 0);
         assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[201~", b"\r"], false), 1);
         // On a limit screen or picker, an Enter answers it.
-        assert_eq!(submits(&[b"go\r"], true), 0);
-        assert_eq!(submits(&[b"\x1b[B\r"], true), 0);
+        for keys in [b"go\r".as_slice(), b"\x1b[B\r"] {
+            assert_eq!(submits(&[keys], true), 0);
+            assert_eq!(TurnKeys::default().read(keys, true, false).enters, 1);
+        }
         // One Enter submits once; the next needs a new draft.
         assert_eq!(submits(&[b"go\r\r\r"], false), 1);
     }

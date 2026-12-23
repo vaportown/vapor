@@ -186,6 +186,7 @@ pub(super) struct InputRouter {
     pub(super) input: Arc<InputProgress>,
     /// Enters by which the person submitted a new turn ([`TurnKeys`]).
     enters: Arc<AtomicU64>,
+    pressed: Arc<AtomicU64>,
     /// Submitted `/new` slash commands from the person.
     new_resets: Arc<AtomicU64>,
     /// Submitted `/clear` slash commands from the person.
@@ -201,6 +202,8 @@ pub(super) struct InputRouter {
 /// Result of scanning a chunk of host keystrokes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TurnKeysRead {
+    /// Every Enter, also one that answers a menu or a limit.
+    pub(super) enters: u64,
     pub(super) submits: u64,
     new_resets: u64,
     clear_resets: u64,
@@ -331,6 +334,7 @@ impl TurnKeys {
                 self.line_dirty = true;
             }
             b'\r' | b'\n' => {
+                out.enters += 1;
                 if self.drafted && !at_limit {
                     out.submits += 1;
                     let (new_reset, clear_reset) = self.classify_reset();
@@ -407,6 +411,7 @@ impl InputRouter {
             started: Instant::now(),
             input,
             enters: Arc::default(),
+            pressed: Arc::default(),
             new_resets: Arc::default(),
             clear_resets: Arc::default(),
             keys: Arc::default(),
@@ -473,6 +478,7 @@ impl InputRouter {
             let read = keys.read(&input.whole, at_limit, self.asks.load(Ordering::Relaxed));
             submitted = read.submits > 0 && matches!(input.whole.last(), Some(b'\r' | b'\n'));
             self.enters.fetch_add(read.submits, Ordering::Relaxed);
+            self.pressed.fetch_add(read.enters, Ordering::Relaxed);
             self.new_resets
                 .fetch_add(read.new_resets, Ordering::Relaxed);
             self.clear_resets
@@ -529,9 +535,14 @@ impl InputRouter {
         self.input.current(TerminalInput::Keys, observed)
     }
 
-    /// How many times a person has pressed Enter in the session.
+    /// How many turns a person has sent, away from a limit.
     pub(super) fn enters(&self) -> u64 {
         self.enters.load(Ordering::Relaxed)
+    }
+
+    /// How many times a person has pressed Enter in the session, also at a limit.
+    pub(super) fn pressed(&self) -> u64 {
+        self.pressed.load(Ordering::Relaxed)
     }
 
     /// Time since a person last typed into the session, or `None` if they never have.

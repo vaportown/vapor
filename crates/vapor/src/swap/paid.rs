@@ -88,8 +88,8 @@ impl Paid {
                 self.since_ms = now_ms;
             }
         } else if !look.works {
-            self.limited |= look.limited;
             self.waits = self.stopped && lasts;
+            self.limited |= look.limited || self.waits;
         }
         look.works && !self.agreed
     }
@@ -101,7 +101,7 @@ impl Paid {
 
     /// The turn had come to its end by itself, so nothing waits.
     pub(super) fn forget_stop(&mut self) {
-        (self.stopped, self.waits) = (false, false);
+        (self.stopped, self.waits, self.limited) = (false, false, false);
     }
 
     /// How often in a row this login had no room after all when Vapor went on.
@@ -166,7 +166,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let look = Look {
             works,
             limited,
-            enters: (router.enters(), active.enters_written.get()),
+            enters: (router.pressed(), active.enters_written.get()),
         };
         let settle = self.config.pace.idle_settle;
         let (now, now_ms) = (Instant::now(), unix_ms(SystemTime::now()));
@@ -254,19 +254,24 @@ mod tests {
 
     #[test]
     fn what_the_person_sends_after_the_stop_is_theirs_to_pay() {
-        let mut client = Client::stopped();
-        client.rests(30, true);
-        client.enters.0 += 1;
-        assert!(!client.works(50));
-        assert!(!client.paid.waits());
-        // So is their next message. A turn that the client begins by itself is nobody's.
-        client.rests(60, false);
-        client.rests(80, false);
-        client.enters.0 += 1;
-        assert!(!client.works(90));
-        client.rests(100, false);
-        client.rests(120, false);
-        assert!(client.works(130));
+        // They can send it before the next look at the screen.
+        for seen in [true, false] {
+            let mut client = Client::stopped();
+            if seen {
+                client.rests(30, true);
+            }
+            client.enters.0 += 1;
+            assert!(!client.works(50));
+            assert!(!client.paid.waits());
+            // So is their next message. A turn that the client begins by itself is nobody's.
+            client.rests(60, false);
+            client.rests(80, false);
+            client.enters.0 += 1;
+            assert!(!client.works(90));
+            client.rests(100, false);
+            client.rests(120, false);
+            assert!(client.works(130));
+        }
     }
 
     #[test]
@@ -282,7 +287,7 @@ mod tests {
         assert!(client.paid.stopped);
         // The person sees the notice for the first time after a turn that ended by itself.
         let mut client = Client::stopped();
-        client.paid = Paid::default();
+        client.paid.forget_stop();
         client.rests(30, false);
         client.enters.0 += 1;
         assert!(client.works(50));
