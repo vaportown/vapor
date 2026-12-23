@@ -3140,28 +3140,41 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
 
         self.remember_what_it_resumes();
-        let initial_lease = self.acquire(initial_req, None)?.ok_or_else(|| {
-            let mut accounts = self.transport.list_accounts().unwrap_or_default();
-            let signed_out = self.signed_out_claude.borrow();
-            for account in &mut accounts {
-                if signed_out.contains(&account.id)
-                    && !vapor_core::ranking::operator_hold(&account.readiness)
-                {
-                    account.readiness = AccountReadiness::SignedOut;
-                }
+        let mut req = initial_req;
+        let mut stays = None;
+        loop {
+            let Some(lease) = self.acquire(req.clone(), None)? else {
+                return Err(stays.unwrap_or_else(|| self.no_login_to_start()));
+            };
+            let error = match self.spawn_for_lease(&lease, true) {
+                Ok(pty) => return Ok((lease, pty)),
+                Err(error) => error,
+            };
+            let _ = self.transport.release_lease(lease.token);
+            // Not every conversation can go to another login. Such a one opens on its own,
+            // even at its limit.
+            let own = |opens: ResumeConversation| opens.account == lease.account_id;
+            if self.opens().is_none_or(own) || req.exclude_accounts.contains(&lease.account_id) {
+                return Err(error);
             }
-            let now = now_secs();
-            let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
-            no_eligible_harness_error(self.config.provider, &accounts, now, offset)
-        })?;
+            stays.get_or_insert(error);
+            req.exclude_accounts.push(lease.account_id);
+        }
+    }
 
-        match self.spawn_for_lease(&initial_lease, true) {
-            Ok(pty) => Ok((initial_lease, pty)),
-            Err(e) => {
-                let _ = self.transport.release_lease(initial_lease.token);
-                Err(e)
+    fn no_login_to_start(&self) -> String {
+        let mut accounts = self.transport.list_accounts().unwrap_or_default();
+        let signed_out = self.signed_out_claude.borrow();
+        for account in &mut accounts {
+            if signed_out.contains(&account.id)
+                && !vapor_core::ranking::operator_hold(&account.readiness)
+            {
+                account.readiness = AccountReadiness::SignedOut;
             }
         }
+        let now = now_secs();
+        let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+        no_eligible_harness_error(self.config.provider, &accounts, now, offset)
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -3250,8 +3263,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .and_then(|kept| kept.started(provider));
         let mut picked = kept.unwrap_or_else(|| started.clone());
         // Claude may record a release without ever writing the starting effort.
-        if picked.family == started.family && picked.effort.is_none() {
-            picked.effort = started.effort;
+        if picked.family == started.family && picked.word().is_none() {
+            picked = vapor_proto::dispatch::Started {
+                release: picked.release,
+                ..started.clone()
+            };
         }
         Some(picked)
     }
@@ -3284,7 +3300,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let changed = older
             || wanted.is_some_and(|wanted| {
                 client != wanted.family.client()
-                    || wanted.effort.is_some() && wanted.effort != effort
+                    || wanted.word().is_some() && wanted.word() != effort
                     || chosen
                         .started(login.provider)
                         .is_some_and(|ran| ran.family != wanted.family)
@@ -7117,12 +7133,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let initial = replacement.is_none();
         // A session that opens again starts on its own login while that has room, else on
-        // another one of its client. All Antigravity sessions of a Mac share one login.
+        // another one of its client. When none has room, it opens at the limit, again on its
+        // own login first, and goes on as every session does at one. All Antigravity
+        // sessions of a Mac share one login.
         let opens = self.opens().filter(|_| initial);
         req.allow_cross_provider &= opens.is_none();
-        let mut own = opens
-            .map(|resume| resume.account)
+        let own_login = opens
+            .as_ref()
+            .map(|resume| resume.account.clone())
             .filter(|_| self.config.provider != ProviderKind::Antigravity);
+        let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
@@ -7144,13 +7164,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let excluded = request.exclude_accounts.clone();
-            let Some(lease) =
+            let lease = if at_limit {
+                self.acquire_at_limit(request, &before.accounts)?
+            } else {
                 self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
-            else {
+            };
+            let Some(lease) = lease else {
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
                 }
-                return Ok(None);
+                if at_limit || opens.is_none() {
+                    return Ok(None);
+                }
+                (own, at_limit) = (own_login.clone(), true);
+                continue;
             };
             if !current() {
                 self.transport.release_lease(lease.token)?;
@@ -7201,6 +7228,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 cb(&lease.account_id);
             }
         }
+    }
+
+    /// A login without room, for a session that opens again. It has to come back one day, and
+    /// it has to offer the session's model.
+    fn acquire_at_limit(
+        &self,
+        mut req: AcquireLeaseRequest,
+        accounts: &[AccountRecord],
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        let (picked, lists) = (self.picked(), self.lists());
+        let useless = accounts.iter().filter(|login| {
+            vapor_providers::interrupted::account_held(login)
+                || (picked.as_ref())
+                    .is_some_and(|started| lists.offer(&login.id, started.family).is_none())
+        });
+        let useless = useless.map(|login| login.id.clone());
+        req.exclude_accounts.extend(useless);
+        self.transport.acquire_at_limit(req)
     }
 
     /// Try the chosen release and level first, then the logins that offer less.
@@ -7780,8 +7825,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let kept = self.kept.borrow().get(&account.provider).cloned();
         let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
         if !foreign && let Some(started) = &self.picked() {
-            // The meters and offers can change after the lease.
-            if model_cache::room(account, started.family, now_secs()) != Room::Ready {
+            // The meters and offers can change after the lease. A session that opens again
+            // opens at a limit too.
+            let opens_again = include_initial_prompt && self.opens().is_some();
+            if !opens_again && model_cache::room(account, started.family, now_secs()) != Room::Ready
+            {
                 return Err(format!(
                     "This login has no room for {}. Try another login.",
                     started.family.name()
@@ -7790,9 +7838,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let offer = lists
                 .offer(&account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
-            let mut defaults = offer.args(started.effort);
+            let mut defaults = offer.args(started);
             running::omit_set_choices(account.provider, &mut defaults, &extra);
             extra.splice(0..0, defaults);
+            running::Kept::switch_on(kept.as_ref(), started, &mut extra);
             if kept.is_none()
                 && let Some(first) = running::Kept::first_fallback(started, account, &lists)
             {
@@ -15654,13 +15703,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         for (family, fast) in [(Family::Terra, false), (Family::Astra, true)] {
             let mut config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_string_lossy());
             config.primer = false;
-            config.started = Some((
-                dir.path().to_owned(),
-                Started {
-                    family,
-                    effort: None,
-                },
-            ));
+            config.started = Some((dir.path().to_owned(), Started::new(family, None)));
             config.initial_prompt = Some("--model=astra".into());
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             for (login, first, allowed) in [
@@ -15713,15 +15756,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture");
             config.approvals.mode = crate::approvals::ApprovalMode::Auto;
             config.native_auto_review = true;
-            config.started = family.map(|family| {
-                (
-                    dir.path().to_owned(),
-                    Started {
-                        family,
-                        effort: None,
-                    },
-                )
-            });
+            config.started =
+                family.map(|family| (dir.path().to_owned(), Started::new(family, None)));
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             for first in [true, false] {
                 let (_, route, _) = runner.build_spawn_spec_with_hook(&claude, first).unwrap();
@@ -15741,13 +15777,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
         for (family, level) in [(Family::Opus, Effort::Xhigh), (Family::Fable, Effort::Max)] {
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
-            config.started = Some((
-                dir.path().into(),
-                Started {
-                    family,
-                    effort: Some(level),
-                },
-            ));
+            config.started = Some((dir.path().into(), Started::new(family, Some(level))));
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             let model = format!("claude-{}-5-6", family.name().to_lowercase());
             let record = running::Kept::of(login.provider, &["--model".into(), model.clone()]);
@@ -15794,10 +15824,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let mut config = RunnerConfig::new(login.provider, "/work");
             config.started = Some((
                 dir.path().into(),
-                Started {
-                    family: Family::Opus,
-                    effort: Some(Effort::Max),
-                },
+                Started::new(Family::Opus, Some(Effort::Max)),
             ));
             config.resume = Some(ResumeConversation {
                 id: id.into(),
@@ -15834,13 +15861,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let account = codex_account("codex:a", "A", dir.path(), false);
         let started = |family| {
             let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture");
-            config.started = Some((
-                dir.path().to_path_buf(),
-                Started {
-                    family,
-                    effort: None,
-                },
-            ));
+            config.started = Some((dir.path().to_path_buf(), Started::new(family, None)));
             PtySessionRunner::new(config, LocalPoolStore::in_memory())
         };
         for initial in [true, false] {
@@ -16386,7 +16407,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     let mut config = RunnerConfig::new(account.provider, "/fixture/project");
                     config.approvals.mode = crate::approvals::ApprovalMode::Auto;
                     config.native_auto_review = review;
-                    config.started = Some((home.path().into(), Started { family, effort }));
+                    config.started = Some((home.path().into(), Started::new(family, effort)));
                     config.initial_prompt = Some("Write the report".into());
                     let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
                     let argv = runner.build_spawn_spec(account, true).unwrap().argv;
@@ -16903,10 +16924,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         config.primer = false;
         config.started = Some((
             home.to_owned(),
-            vapor_proto::dispatch::Started {
-                family,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(family, None),
         ));
         config
     }
@@ -16982,7 +17000,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         offers(home.path(), &[("codex:a", "sol", "gpt-6.2-sol", &["high"])]);
         let login = codex_account("codex:a", "A", home.path(), false);
         let mut config = picked_codex(home.path(), Family::Sol);
-        config.started.as_mut().unwrap().1.effort = Some(Effort::Ultra);
+        config.started.as_mut().unwrap().1 =
+            vapor_proto::dispatch::Started::new(Family::Sol, Some(Effort::Ultra));
         let (send, receive) = std::sync::mpsc::channel();
         let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
             .with_launch_callback(move |_, _, id, _, _, launch| {
@@ -17040,7 +17059,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             ))
             .unwrap();
         let mut config = picked_codex(home.path(), Family::Sol);
-        config.started.as_mut().unwrap().1.effort = Some(Effort::Ultra);
+        config.started.as_mut().unwrap().1 =
+            vapor_proto::dispatch::Started::new(Family::Sol, Some(Effort::Ultra));
         let mut request = asks(&config);
         let runner = PtySessionRunner::new(config, store).with_claude_auth_check(|_| Some(true));
         let mut took = Vec::new();
@@ -17333,10 +17353,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         config.primer = false;
         config.started = Some((
             dir.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: if claude { Family::Opus } else { Family::Sol },
-                effort: Some(Effort::High),
-            },
+            vapor_proto::dispatch::Started::new(
+                if claude { Family::Opus } else { Family::Sol },
+                Some(Effort::High),
+            ),
         ));
         config.resume = Some(ResumeConversation {
             id: id.into(),
@@ -17481,10 +17501,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         config.primer = false;
         config.started = Some((
             dir.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: vapor_proto::home::Family::Opus,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
         ));
         let replied = |runner: &PtySessionRunner<LocalPoolStore>,
                        (login, record): &(AccountRecord, PathBuf),
@@ -17767,13 +17784,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .upsert_account(login("claude:b", "sonnet", now + 7_200))
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, home.path().to_string_lossy());
-        config.started = Some((
-            home.path().to_owned(),
-            Started {
-                family: Family::Opus,
-                effort: None,
-            },
-        ));
+        config.started = Some((home.path().to_owned(), Started::new(Family::Opus, None)));
         let request = AcquireLeaseRequest {
             session_id: config.session_id.clone(),
             host_id: config.host_id.clone(),
@@ -18113,10 +18124,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
         config.started = Some((
             dir.path().to_owned(),
-            vapor_proto::dispatch::Started {
-                family: Family::Sonnet,
-                effort: None,
-            },
+            vapor_proto::dispatch::Started::new(Family::Sonnet, None),
         ));
         let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
         let switched = ["--model", "claude-opus-5-6"].map(String::from);
