@@ -13,6 +13,8 @@ When you use `--wait` in a Vapor session, the command confirms receipt of the re
 
 For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host.
 
+If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that watch at startup and tells the session why. Check the original host for any queued merge. Vapor can no longer withdraw it.
+
 ## Merge after review
 
 Only request a merge when you have authority to do so. After reviewing the current commit, run `vapor land --merge <url>` with the full HTTPS URL of the pull request. This can upgrade a watch that began with `--no-merge`. The default merge method is squash.
