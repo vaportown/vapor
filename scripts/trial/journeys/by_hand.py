@@ -13,7 +13,9 @@ LIST = 105  # In a window of 156 columns, the list of sessions begins about here
 
 def shell(home):
     """A pane as Rex's app opens one: the person's own shell, and no name that anybody chose."""
-    return {"block": {"flavor": TERMINAL + "shell", "options": {"cwd": str(home.root / "work")}}}
+    # On a Mac, Rex starts a shell by `login`, and that one goes to the real home of whoever runs this.
+    command = {"command": [home.env["SHELL"], "-l"]} if MAC else {}
+    return {"block": {"flavor": TERMINAL + "shell", "options": {"cwd": str(home.root / "work"), **command}}}
 
 
 def ready(app):
@@ -67,6 +69,13 @@ class Wrong(list):
             print(f"  WRONG  {what}: {e}", flush=True)
 
 
+def opens(home, me, wrong, words, place, said):
+    """A tap on the session brings its own tab to the front, and that shows what the client said."""
+    wrong.tries(f"{words} opens", me.tap, words)
+    wrong.tries(f"{words} opens", until, lambda: home.app.front_tab() == place, lambda: f"{home.app.front_tab()} is in front and not {place}")
+    wrong.tries(f"{words} opens", home.front, said)
+
+
 def begin(home, *clients):
     for client in clients:
         home.login(client)
@@ -78,19 +87,19 @@ def begin(home, *clients):
     return me, Wrong()
 
 
-@journey("sessions.count", "sessions.rex-order", "sessions.open", "sessions.rex-untouched", limit=300)
+@journey("sessions.count", "sessions.rex-order", "sessions.open", "sessions.reopen", "sessions.rex-untouched", limit=300)
 def own_panes(home):
-    """A session of each client, in tabs of the person's own."""
+    """A session of each client, in tabs of the person's own. Each ends in its shell, and comes back from the list."""
     sessions = {"claude": ("Books", "Sort the shelves"), "codex": ("Garden", "Weigh the parcels"), "agy": ("Books", "Water the beds")}
     home.plan(**{words: [["work", 3], ["run", "ls shelves", "Look at them first"], ["work", 2], ["say", f"All of it is done, {client}."]]
                  for client, (_, words) in sessions.items()})
     me, wrong = begin(home, *sessions)
-    places = {}
+    places, first = {}, {}
     for client, (group, words) in sessions.items():
         places[client] = tab(home, group)
         types(home, f"vapor {client}")
-        it = until(lambda: next((c for c in home.clients() if c["client"] == client), None), lambda: f"{client} doesn't start: {home.app.text()[-300:]!r}")
-        home.say("runs", it["args"], it["account"])
+        first[client] = until(lambda: next((c for c in home.clients() if c["client"] == client), None), lambda: f"{client} doesn't start: {home.app.text()[-300:]!r}")
+        home.say("runs", first[client]["args"], first[client]["account"])
         time.sleep(2)
         me.picture(f"{client}-fresh")
         types(home, words)
@@ -107,17 +116,28 @@ def own_panes(home):
     order = listed(me, "Books", "Sort the shelves", "Water the beds", "Garden", "Weigh the parcels")
     if None in order or order != sorted(order):
         wrong.append(f"the rows aren't in Rex's order: {order}")
-    for client, (group, words) in sessions.items():
-        wrong.tries(f"{client} opens", me.tap, words)
-        wrong.tries(f"{client} opens", home.front, f"All of it is done, {client}.")
-        if home.app.front_tab() != places[client]:
-            wrong.append(f"{client} opens {home.app.front_tab()} and not {places[client]}")
-            home.app.show(*places[client])
+    for n, (client, (_, words)) in enumerate(sessions.items(), 1):
+        opens(home, me, wrong, words, places[client], f"All of it is done, {client}.")
+        home.app.show(*places[client])
         types(home, "/exit")
         wrong.tries(f"{client} gives the shell back", ready, home.app)
         home.picture(f"{client}-shell", home.app.text())
         wrong.tries(f"{client} is closed", until, lambda: listed(me, words) == [None], "it stays in the list")
+        wrong.tries(f"{client} is closed", me.sees, f"{n} closed")
         me.picture(f"{client}-closed")
+    tree(home)
+    for n, (client, (_, words)) in zip((3, 2, 1), sessions.items()):
+        wrong.tries(f"{client} comes back", me.tap, f"{n} closed")
+        wrong.tries(f"{client} comes back", me.sees, "Find in titles", words)
+        me.picture(f"{client}-under-closed")
+        wrong.tries(f"{client} comes back", me.tap, words)
+        ran = first[client]
+        wrong.tries(f"{client} comes back", until, lambda: any(c["id"] == ran["id"] and c["pid"] != ran["pid"] for c in home.clients()),
+                    lambda: f"no new client has the conversation {ran['id']}, but {[(c['client'], c['id']) for c in home.clients()]}")
+        wrong.tries(f"{client} comes back", home.front, f"All of it is done, {client}.")
+        me.picture(f"{client}-again")
+        if "Find in titles" in me.text():
+            me.key("esc")
     tree(home)
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
@@ -176,12 +196,7 @@ def second_window(home):
     types(home, "Water the beds", other)
     wrong.tries("in the list", until, lambda: None not in listed(me, "Garden", "Water the beds", "1 done"), lambda: f"{listed(me, 'Garden', 'Water the beds', '1 done')}")
     me.picture("list")
-    before = home.app.front_tab()
-    wrong.tries("it opens", me.tap, "Water the beds")
-    wrong.tries("it opens", home.front, "Water the beds", "Done.")
-    home.say("the windows show", before, home.app.front_tab(), other.front_tab(), place)
-    if home.app.front_tab() != place:
-        wrong.append(f"the first window shows {home.app.front_tab()} and not {place}")
+    opens(home, me, wrong, "Water the beds", place, "Done.")
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 

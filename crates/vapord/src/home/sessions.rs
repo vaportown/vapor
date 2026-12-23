@@ -274,12 +274,14 @@ fn is_unnamed(task: &TaskRecord) -> bool {
 }
 
 /// The start of the first request names such a session until it has a chapter. Its client's
-/// record is read when the session begins to work, to wait, or to rest.
+/// record is read when the session begins to work, to wait, or to rest, and when it ends. One
+/// that ends without any request goes, because there is nothing to reopen.
 pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
     let Some(source) = conversation(task).filter(|_| is_unnamed(task)) else {
         return;
     };
     let now = (state_of(task), source);
+    let ended = now.0 == SessionState::Closed;
     let mut looked = lock(&state.home_kept().looked);
     if looked.insert(task.id.clone(), now.clone()) == Some(now) {
         return;
@@ -295,6 +297,16 @@ pub(crate) fn name(state: &DaemonState, task: &TaskRecord) {
             if let Ok(Some((source, old, new))) = read {
                 let from = TitleFrom::Request(&source);
                 state.retitle_from(&id, &old, new, Some(from)).await;
+                return;
+            }
+            if ended {
+                let (reader, record) = (state.clone(), id.clone());
+                let unused = move || super::recent::is_unused(&reader, &record);
+                if let Ok(true) = crate::blocking::run(unused).await {
+                    let same =
+                        |task: &_| is_unnamed(task) && state_of(task) == SessionState::Closed;
+                    let _ = state.dismiss_if(&id, same).await;
+                }
                 return;
             }
         }

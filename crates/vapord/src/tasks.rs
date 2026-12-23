@@ -42,6 +42,12 @@ pub(crate) fn exit_code(task: &TaskRecord) -> Option<i32> {
     }
 }
 
+/// A session that a person started has no request to put back in the prompt. Without its
+/// conversation there is nothing to reopen, so its row goes when it ends.
+pub(crate) fn leaves_nothing(task: &TaskRecord) -> bool {
+    task.origin == TaskOrigin::Terminal && !task.facets.contains_key(NATIVE_SESSION_FACET)
+}
+
 pub(crate) fn cut_off(task: &TaskRecord) -> bool {
     task.facets.contains_key(CUT_OFF)
         || task.rex_block.is_some()
@@ -514,7 +520,7 @@ impl TaskStore {
     }
 
     /// Marks a session failed when its wrapper vanished without reporting an exit.
-    /// A terminal session is forgotten unless it ran in Rex and can be resumed.
+    /// One that [`leaves_nothing`] is forgotten.
     pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
         self.lost_with_recovery(session_id, now_secs, None)
     }
@@ -562,15 +568,7 @@ impl TaskStore {
         task.updated_at_secs = now_secs;
         self.dirty.insert(task.id.clone());
         let task = task.clone();
-        // A terminal session outside Rex also ends this way when its tab is closed, so
-        // only one Rex hosted (whose closed pane says so instead) is kept to be resumed.
-        let hosted = task
-            .rex_block
-            .as_deref()
-            .is_some_and(|b| !b.trim().is_empty());
-        // Vapor's screen opens it again when it knows the conversation.
-        let known = task.facets.contains_key(NATIVE_SESSION_FACET);
-        if task.origin == TaskOrigin::Terminal && !(hosted && known) {
+        if leaves_nothing(&task) {
             self.tasks.remove(&id);
         }
         Some(task)
@@ -1211,10 +1209,7 @@ mod tests {
             .session_lost(&SessionId("sess-1".into()), 200)
             .expect("lost");
         assert_eq!(lost.origin, TaskOrigin::Terminal);
-        assert!(
-            store.list().is_empty(),
-            "terminal sessions leave no history"
-        );
+        assert!(store.list().is_empty(), "nobody knows its conversation");
         assert!(
             store
                 .session_lost(&SessionId("sess-1".into()), 201)
@@ -1354,14 +1349,14 @@ mod tests {
         let back = store.adopt(&adopt, Some(this_host()), None, 300);
         assert_eq!(back.resumable_conversation(), None);
 
-        // Outside Rex the same end means its tab was closed: it is forgotten.
+        // Its terminal can be another one than Rex. Vapor reopens it in Rex.
         let mut store = TaskStore::new();
         let mut adopt = adopt_request("sess-3", "claude:a");
         adopt.native_session_id = Some(conversation.into());
         adopt.rex_block = None;
         store.adopt(&adopt, Some(this_host()), None, 100);
         store.session_lost(&SessionId("sess-3".into()), 200);
-        assert!(store.list().is_empty());
+        assert_eq!(store.list().len(), 1);
     }
 
     fn attached_store() -> TaskStore {
