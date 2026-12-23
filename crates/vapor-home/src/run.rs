@@ -1626,6 +1626,28 @@ mod tests {
         assert_eq!(answers, [&Given::Text("first\nsecond".into())]);
     }
 
+    // The line has asked for Esc since 12 s. A slow connection keeps their order, so the rest of
+    // the paste comes just before that key.
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn the_esc_that_a_stopped_paste_asks_for_can_come_late_without_leaving_the_answer() {
+        let sent = sent(
+            a_question(),
+            &[
+                (1_000, "\x1b[B"),
+                (2_000, "\x1b[200~first"),
+                (13_000, "\rsecond\x1b[201~\x1b"),
+                (14_000, " and third"),
+                (15_000, "\r"),
+            ],
+        );
+        let given = vapor_proto::home::Given::Text("first\nsecond and third".into());
+        assert!(
+            matches!(sent.as_slice(), [HomeRequest::Answer { given: text, .. }] if *text == given),
+            "{sent:?}"
+        );
+    }
+
     // In a screen that has started again, the rest of the paste would be keys, and each of its
     // line breaks an Enter.
     // [screen.restart] [screen.letters]
