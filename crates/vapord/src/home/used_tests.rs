@@ -590,3 +590,114 @@ fn a_model_goes_by_the_name_that_the_price_list_has() {
         assert_eq!(listed(client, model), name, "{model}");
     }
 }
+
+// Temporary: it fails on purpose and prints which tests notice when a rule is off.
+#[test]
+fn every_rule_off() {
+    const RULES: &[&str] = &[
+        "",
+        "other bytes",
+        "half a line",
+        "long line",
+        "boundary",
+        "synthetic",
+        "own thread",
+        "totals",
+        "helper says",
+        "calls beside",
+        "root",
+        "side chat",
+        "helpers",
+        "first line",
+        "together",
+        "in every file",
+        "grows",
+        "once",
+        "goes on",
+        "from before",
+        "opencode",
+        "another login",
+        "quiet",
+        "asked again",
+        "since",
+        "oldest",
+        "no price",
+        "no numbers",
+        "long context",
+        "week",
+    ];
+    let tests: &[(&str, fn())] = &[
+        (
+            "a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client",
+            a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client,
+        ),
+        (
+            "a_conversation_on_another_login_adds_only_what_is_new",
+            a_conversation_on_another_login_adds_only_what_is_new,
+        ),
+        (
+            "what_has_no_price_or_no_numbers_makes_the_sum_at_least",
+            what_has_no_price_or_no_numbers_makes_the_sum_at_least,
+        ),
+        (
+            "calls_that_shorten_a_conversation_count_from_their_own_file",
+            calls_that_shorten_a_conversation_count_from_their_own_file,
+        ),
+        (
+            "a_file_that_was_written_anew_counts_nothing_twice",
+            a_file_that_was_written_anew_counts_nothing_twice,
+        ),
+        (
+            "a_daemon_that_starts_again_goes_on_where_it_was",
+            a_daemon_that_starts_again_goes_on_where_it_was,
+        ),
+        (
+            "a_copy_of_answers_that_nobody_remembers_counts_nothing",
+            a_copy_of_answers_that_nobody_remembers_counts_nothing,
+        ),
+        (
+            "a_week_is_today_and_the_six_days_before_it",
+            a_week_is_today_and_the_six_days_before_it,
+        ),
+        (
+            "a_mission_from_before_the_counting_says_at_least",
+            a_mission_from_before_the_counting_says_at_least,
+        ),
+        (
+            "a_mission_without_any_use_has_no_number",
+            a_mission_without_any_use_has_no_number,
+        ),
+        (
+            "prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again",
+            prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again,
+        ),
+        (
+            "an_archived_mission_rests_once_everything_is_read",
+            an_archived_mission_rests_once_everything_is_read,
+        ),
+        (
+            "a_day_begins_at_midnight_where_the_person_is",
+            a_day_begins_at_midnight_where_the_person_is,
+        ),
+        (
+            "a_model_goes_by_the_name_that_the_price_list_has",
+            a_model_goes_by_the_name_that_the_price_list_has,
+        ),
+    ];
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut said = String::new();
+    for rule in RULES {
+        vapor_proto::home::OFF.with(|off| off.set(rule));
+        let failed = tests
+            .iter()
+            .filter(|(_, test)| std::panic::catch_unwind(test).is_err());
+        let failed: Vec<_> = failed
+            .map(|(name, _)| &name[..name.len().min(48)])
+            .collect();
+        said += &format!("rule {rule:?}: {} {}\n", failed.len(), failed.join(", "));
+    }
+    vapor_proto::home::OFF.with(|off| off.set(""));
+    std::panic::set_hook(hook);
+    panic!("no failure, only the table:\n{said}");
+}

@@ -279,7 +279,14 @@ impl Books {
                 Some(Followed {
                     path: file.path.into(),
                     since: file.since,
-                    reader: serde_json::from_str(&file.reader).ok()?,
+                    reader: {
+                        let reader: Reader = serde_json::from_str(&file.reader).ok()?;
+                        if vapor_proto::home::off("goes on") {
+                            Reader::new(reader.writer, &reader.own)
+                        } else {
+                            reader
+                        }
+                    },
                     done: None,
                 })
             });
@@ -293,12 +300,15 @@ impl Books {
             tokens: None,
         };
         let mut gaps = Vec::new();
-        if mission.created < began {
+        if mission.created < began && !vapor_proto::home::off("from before") {
             // Nobody wrote down which conversations it had before that, or its manager's turns.
             gaps.push(unknown("vapor", &mission.id, began));
         }
         for task in db.mission_sessions(&mission.id)? {
             if super::sessions::client(&task) == Client::OpenCode {
+                if vapor_proto::home::off("opencode") {
+                    continue;
+                }
                 // Vapor reads no numbers from it, so the days on which it worked are unknown.
                 let when = task.updated_at_secs;
                 let name = format!("{}/{}", task.id, day(when, (at.offset)(when)));
@@ -328,7 +338,9 @@ impl Books {
         let key = (id.to_owned(), task.conversation_account()?);
         let changed = task.updated_at_secs;
         let silent = at.now > changed + SEARCH && self.missing.get(&key) == Some(&changed);
-        if silent || self.found.contains(&key) {
+        let elsewhere = vapor_proto::home::off("another login")
+            && self.found.iter().any(|(id, _)| *id == key.0);
+        if silent || elsewhere || self.found.contains(&key) {
             return None;
         }
         let login = at.logins.iter().find(|login| login.id == key.1);
@@ -424,7 +436,7 @@ impl Books {
                 }
             }
         }
-        Ok(quiet)
+        Ok(quiet || vapor_proto::home::off("quiet"))
     }
 
     /// What this model costs. Trail knows it, and is asked once a day.
@@ -451,7 +463,7 @@ impl Books {
                 *answers &= rate.is_ok();
                 rate.unwrap_or(None)
             });
-            if *answers {
+            if *answers || vapor_proto::home::off("asked again") {
                 *price = Price {
                     rates,
                     usual: PROBE,
@@ -486,7 +498,13 @@ fn part(
         return Ok(Err(()));
     };
     let oldest = at.now.saturating_sub(REMEMBERED.unsigned_abs() * DAY);
-    let since = file.since.max(oldest);
+    let since = if vapor_proto::home::off("since") {
+        oldest
+    } else if vapor_proto::home::off("oldest") {
+        file.since
+    } else {
+        file.since.max(oldest)
+    };
     let answer = |answer: Answer| UsedAnswer {
         id: answer.id,
         day: day(answer.at, (at.offset)(answer.at)),
@@ -583,15 +601,20 @@ fn fuel(
     for day in days {
         let known = day.tokens == [0; 5];
         let price = if known { Price::default() } else { price(day) };
-        let mut gap = day.unknown > 0 || day.largest > price.usual;
+        let none = vapor_proto::home::off("no price") && price.rates[0].is_none();
+        let long = day.largest > price.usual && !none && !vapor_proto::home::off("long context");
+        let mut gap = (day.unknown > 0 && !vapor_proto::home::off("no numbers")) || long;
         let mut cost = 0;
         for (tokens, rate) in day.tokens.iter().zip(price.rates) {
             match rate {
                 Some(rate) => cost += u128::from(*tokens) * u128::from(rate),
-                None => gap |= *tokens > 0,
+                None => gap |= *tokens > 0 && !vapor_proto::home::off("no price"),
             }
         }
-        let sums = [Some(&mut all), (day.day > today - 7).then_some(&mut week)];
+        let sums = [
+            Some(&mut all),
+            (day.day > today - 7 - i64::from(vapor_proto::home::off("week"))).then_some(&mut week),
+        ];
         for sum in sums.into_iter().flatten() {
             sum.0 += cost;
             sum.1 |= gap;

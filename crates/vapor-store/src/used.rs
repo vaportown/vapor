@@ -124,21 +124,39 @@ impl VaporStore {
         file: Option<&UsedFile>,
         answers: &[UsedAnswer],
     ) -> Result<(), String> {
+        if let Some(file) = file.filter(|_| vapor_proto::home::off("together")) {
+            self.lock().conn.execute_cached(
+                "INSERT OR REPLACE INTO used_files(mission_id,path,since,reader) VALUES(?1,?2,?3,?4)",
+                &[mission.into(), file.path.as_str().into(), file.since.into(), file.reader.as_str().into()],
+            )?;
+        }
+        let salt = file.filter(|_| vapor_proto::home::off("in every file"));
+        let salt = salt.map_or(0, |file| {
+            file.path
+                .bytes()
+                .fold(7_u64, |all, b| all.wrapping_mul(31).wrapping_add(b.into()))
+        });
         self.lock().conn.with_tx(|conn| {
             let mut days = BTreeMap::<_, UsedDay>::new();
             for answer in answers {
+                let mut answer = answer.clone();
+                answer.id ^= salt;
                 let seen = conn.query_cached(
                     "SELECT input,cache_read,cache_write,cache_write_hour,output
                      FROM used_answers WHERE id=?1",
                     &[answer.id.into()],
                 )?;
                 let seen = seen.first().map(|row| tokens(row, 0));
+                if seen.is_some() && vapor_proto::home::off("grows") {
+                    continue;
+                }
+                let seen = seen.filter(|_| !vapor_proto::home::off("once"));
                 let (old, new) = (seen.unwrap_or_default(), answer.tokens.unwrap_or_default());
                 let all: Tokens = std::array::from_fn(|kind| old[kind].max(new[kind]));
                 if seen == Some(all) {
                     continue;
                 }
-                let of = (answer.day, answer.client, answer.model.as_str());
+                let of = (answer.day, answer.client, answer.model.clone());
                 let day = days.entry(of).or_default();
                 for (kind, sum) in day.tokens.iter_mut().enumerate() {
                     *sum += all[kind] - old[kind];
@@ -154,7 +172,12 @@ impl VaporStore {
                 )?;
             }
             for ((day, client, model), sum) in days {
-                let of = [mission.into(), day.into(), client.into(), model.into()];
+                let of = [
+                    mission.into(),
+                    day.into(),
+                    client.into(),
+                    model.as_str().into(),
+                ];
                 let numbers = sum.tokens.into_iter().chain([sum.largest, sum.unknown]);
                 conn.execute_cached(
                     "INSERT INTO used_days VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)

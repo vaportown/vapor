@@ -515,3 +515,114 @@ fn a_rollout_says_in_its_first_line_whom_it_helps() {
     write("e.jsonl", &[codex_meta("late", Some(OWN))]);
     assert_eq!(look(), ["late".to_owned()].into());
 }
+
+// Temporary: it fails on purpose and prints which tests notice when a rule is off.
+#[test]
+fn every_rule_off() {
+    const RULES: &[&str] = &[
+        "",
+        "other bytes",
+        "half a line",
+        "long line",
+        "boundary",
+        "synthetic",
+        "own thread",
+        "totals",
+        "helper says",
+        "calls beside",
+        "root",
+        "side chat",
+        "helpers",
+        "first line",
+        "together",
+        "in every file",
+        "grows",
+        "once",
+        "goes on",
+        "from before",
+        "opencode",
+        "another login",
+        "quiet",
+        "asked again",
+        "since",
+        "oldest",
+        "no price",
+        "no numbers",
+        "long context",
+        "week",
+    ];
+    let tests: &[(&str, fn())] = &[
+        (
+            "every_line_of_an_answer_has_the_same_id_and_the_same_numbers",
+            every_line_of_an_answer_has_the_same_id_and_the_same_numbers,
+        ),
+        (
+            "what_claude_code_wrote_itself_used_nothing",
+            what_claude_code_wrote_itself_used_nothing,
+        ),
+        (
+            "a_fork_has_the_same_answers_as_the_conversation_before_it",
+            a_fork_has_the_same_answers_as_the_conversation_before_it,
+        ),
+        (
+            "a_shortened_conversation_or_an_answer_without_numbers_says_that_something_is_missing",
+            a_shortened_conversation_or_an_answer_without_numbers_says_that_something_is_missing,
+        ),
+        (
+            "a_call_that_shortens_a_conversation_has_the_model_it_was_sent_to",
+            a_call_that_shortens_a_conversation_has_the_model_it_was_sent_to,
+        ),
+        (
+            "a_call_that_names_no_row_has_no_model",
+            a_call_that_names_no_row_has_no_model,
+        ),
+        (
+            "a_forked_rollout_counts_its_own_answers_and_no_running_total",
+            a_forked_rollout_counts_its_own_answers_and_no_running_total,
+        ),
+        (
+            "a_codex_that_only_writes_totals_leaves_one_gap",
+            a_codex_that_only_writes_totals_leaves_one_gap,
+        ),
+        (
+            "antigravity_numbers_each_step_of_a_conversation",
+            antigravity_numbers_each_step_of_a_conversation,
+        ),
+        (
+            "a_line_counts_when_its_end_is_there_and_never_again",
+            a_line_counts_when_its_end_is_there_and_never_again,
+        ),
+        (
+            "a_file_that_got_shorter_or_was_written_anew_is_read_from_its_beginning",
+            a_file_that_got_shorter_or_was_written_anew_is_read_from_its_beginning,
+        ),
+        (
+            "a_line_that_is_too_long_is_passed_over",
+            a_line_that_is_too_long_is_passed_over,
+        ),
+        (
+            "a_run_without_a_conversation_says_what_each_model_used",
+            a_run_without_a_conversation_says_what_each_model_used,
+        ),
+        (
+            "a_rollout_says_in_its_first_line_whom_it_helps",
+            a_rollout_says_in_its_first_line_whom_it_helps,
+        ),
+    ];
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut said = String::new();
+    for rule in RULES {
+        vapor_proto::home::OFF.with(|off| off.set(rule));
+        let failed = tests
+            .iter()
+            .filter(|(_, test)| std::panic::catch_unwind(test).is_err());
+        let failed: Vec<_> = failed
+            .map(|(name, _)| &name[..name.len().min(48)])
+            .collect();
+        said += &format!("rule {rule:?}: {} {}\n", failed.len(), failed.join(", "));
+    }
+    vapor_proto::home::OFF.with(|off| off.set(""));
+    std::panic::set_hook(hook);
+    panic!("no failure, only the table:\n{said}");
+}

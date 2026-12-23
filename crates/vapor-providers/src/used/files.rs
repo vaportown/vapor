@@ -47,7 +47,10 @@ impl Reader {
         let (mut answers, more) = self.place.read(&mut file, self.writer, &self.own, limit)?;
         // Only an older Claude Code leaves out the calls that shorten a conversation.
         let shortened = |a: &Answer| a.tokens.is_none() && a.model.is_empty();
-        if self.writer == Writer::Claude && answers.iter().any(shortened) {
+        if self.writer == Writer::Claude
+            && answers.iter().any(shortened)
+            && !vapor_proto::home::off("calls beside")
+        {
             let its = |at: &&Path| at.file_stem().is_some_and(|name| name == self.own.as_str());
             let folder = path.ancestors().find(its).map(|at| at.with_extension(""));
             if folder.is_some_and(|at| at.join("subagents/model-calls").join(CALLS).is_file()) {
@@ -125,7 +128,9 @@ impl Helpers {
                     self.known.insert(path);
                 } else {
                     // Codex is still at its first line, so look again.
-                    self.folders.remove(&folder);
+                    if !vapor_proto::home::off("first line") {
+                        self.folders.remove(&folder);
+                    }
                 }
             }
         }
@@ -133,6 +138,9 @@ impl Helpers {
 
     /// The files of a conversation's agents that are new since the last time.
     pub fn of(&mut self, path: &Path, reader: &Reader) -> Vec<(PathBuf, Reader)> {
+        if vapor_proto::home::off("helpers") {
+            return Vec::new();
+        }
         match reader.writer {
             Writer::Claude if path.file_stem().is_some_and(|n| n == reader.own.as_str()) => {
                 let news = self.news(path.with_extension("").join("subagents"));
@@ -187,8 +195,13 @@ fn head(path: &Path) -> Option<(String, String)> {
         .thread_source
         .is_some_and(|from| from == "tui_side_chat");
     let of = match (meta.parent_thread_id, side) {
-        (Some(parent), _) => Some(meta.session_id.unwrap_or(parent)),
-        (None, true) => meta.forked_from_id,
+        (Some(parent), _) => Some(if vapor_proto::home::off("root") {
+            parent
+        } else {
+            meta.session_id.unwrap_or(parent)
+        }),
+        (None, true) if !vapor_proto::home::off("side chat") => meta.forked_from_id,
+        (None, true) => None,
         (None, false) => None,
     };
     let own = String::from(meta.id);

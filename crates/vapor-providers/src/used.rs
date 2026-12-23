@@ -107,7 +107,7 @@ impl Place {
         limit: u64,
     ) -> io::Result<(Vec<Answer>, bool)> {
         let len = file.metadata()?.len();
-        if self.before(file)? != self.mark {
+        if self.before(file)? != self.mark && !vapor_proto::home::off("other bytes") {
             *self = Self::default();
         }
         file.seek(SeekFrom::Start(self.at))?;
@@ -117,7 +117,7 @@ impl Place {
             line.clear();
             let read = input.by_ref().take(LINE).read_until(b'\n', &mut line)? as u64;
             let whole = line.ends_with(b"\n");
-            if !whole && read < LINE {
+            if !whole && read < LINE && !vapor_proto::home::off("half a line") {
                 // The client is still at this line. It comes again with its end.
                 break;
             }
@@ -125,7 +125,7 @@ impl Place {
             if whole && !self.inside {
                 answers.extend(writer.read(&line, own, &mut self.memory));
             }
-            self.inside = !whole;
+            self.inside = !whole && !vapor_proto::home::off("long line");
         }
         let more = self.at < len && self.at - from >= limit;
         self.mark = self.before(file)?;
@@ -238,7 +238,9 @@ fn claude(line: &str) -> Option<Answer> {
     let row: ClaudeRow = serde_json::from_str(line).ok()?;
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.subtype == "compact_boundary" {
-        // An older Claude Code doesn't write down the call that shortened the conversation.
+        if vapor_proto::home::off("boundary") {
+            return None;
+        }
         return Some(Answer {
             id: id("claude", &row.uuid),
             at,
@@ -248,7 +250,7 @@ fn claude(line: &str) -> Option<Answer> {
     }
     let message = row.message.filter(|_| row.kind == "assistant")?;
     // Claude Code writes its own errors as answers of this model. They used nothing.
-    if message.model == "<synthetic>" {
+    if message.model == "<synthetic>" && !vapor_proto::home::off("synthetic") {
         return None;
     }
     // The answers in `calls.jsonl.record` have no message ID, so the request's comes first.
@@ -390,12 +392,14 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
     let row: CodexRow = serde_json::from_str(line).ok()?;
     let payload = row.payload?;
     if row.kind == "session_meta" {
-        memory.says |= payload.parent_thread_id.is_some();
+        memory.says |= payload.parent_thread_id.is_some() && !vapor_proto::home::off("helper says");
         return None;
     }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.kind == "token_usage_record" {
-        if payload.thread_id != own || payload.response_id.is_empty() {
+        if (payload.thread_id != own && !vapor_proto::home::off("own thread"))
+            || payload.response_id.is_empty()
+        {
             return None;
         }
         memory.says = true;
@@ -411,7 +415,7 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
         && payload
             .info
             .is_some_and(|info| info.last_token_usage.is_some());
-    (answered && !memory.says).then(|| Answer {
+    (answered && (!memory.says || vapor_proto::home::off("totals"))).then(|| Answer {
         id: id("codex", own),
         at,
         model: String::new(),
