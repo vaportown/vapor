@@ -205,9 +205,9 @@ fn check(mission: &Mission, cx: &Cx) -> Option<String> {
         return None;
     }
     let at = mission.next_check?;
-    // The row has the minute, so this has it, too. `when` rounds to hours after `in 59m`.
+    // The row has the minute, so this has it, too. `when` rounds to hours from a day on.
     let words = match at.saturating_sub(cx.now) {
-        3_570.. => clock(at, cx.now, cx.utc_offset),
+        86_400.. => clock(at, cx.now, cx.utc_offset),
         _ => when(at, cx.now, cx.utc_offset),
     };
     Some(format!("check {words}"))

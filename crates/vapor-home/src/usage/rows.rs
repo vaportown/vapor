@@ -304,7 +304,7 @@ fn exact(at: Secs, cx: &Cx) -> String {
 /// The same to the hour when it is more than a day away: `Sat 7pm`.
 fn rounded(at: Secs, cx: &Cx) -> String {
     match at - cx.now {
-        DAY.. => forecast::about(at, cx.now, cx.utc_offset),
+        DAY.. => forecast::when(at, cx.now, cx.utc_offset),
         _ => exact(at, cx),
     }
 }
