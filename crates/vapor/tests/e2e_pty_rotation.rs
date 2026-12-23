@@ -10397,15 +10397,17 @@ perl -0777 -e '
     fn claude_handoff_after(label: &str, history: &[serde_json::Value]) -> String {
         let takes = "stty -echo\ncat idle\n\
              IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n";
-        claude_typed_after(label, history, None, takes)
+        claude_typed_after(label, history, None, samples::CLAUDE_IDLE, takes)
     }
 
-    /// As above, for a client that works in `folder` below the launch folder by then. `takes`
-    /// is what the next client does: it writes what it reads to the file `received`.
+    /// As above, for a client that works in `folder` below the launch folder by then, and
+    /// shows `screen` at its limit. `takes` is what the next client does: it writes what it
+    /// reads to the file `received`.
     fn claude_typed_after(
         label: &str,
         history: &[serde_json::Value],
         folder: Option<&str>,
+        screen: &str,
         takes: &str,
     ) -> String {
         let dir = unique_temp_dir(label);
@@ -10421,7 +10423,7 @@ perl -0777 -e '
         let rows: String = history.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&before, rows).unwrap();
         let before = before.display();
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let screen = frame_file(&dir, "at-limit", screen);
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
             &first,
@@ -10436,7 +10438,7 @@ cat '{before}' > "$log"
 now=$({STAMP})
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{here}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
-cat '{idle}'
+cat '{screen}'
 IFS= read -r unexpected || :
 exit 8
 "#
@@ -10519,8 +10521,8 @@ exit 8
     }
 
     /// The person types while Claude Code works, and it keeps the message until the turn ends.
-    /// The limit ends that turn. The message goes along to the next login once. One that they
-    /// took back doesn't.
+    /// The limit ends that turn. The next login gets the message once, typed or in the handoff
+    /// file. It never gets one that they took back.
     fn real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit() {
         const WAITS: &str = "Also cover the timeout.";
         const TAKEN_BACK: &str = "Rename the module, too.";
@@ -10553,10 +10555,18 @@ perl -0777 -e '
     print $idle;
   }
 ' idle working
+cat handoffs/* >> received 2>/dev/null || :
 "#;
-        let typed = claude_typed_after("claude-waiting-message", &history, None, takes);
-        assert_eq!(typed.matches(WAITS).count(), 1, "{typed}");
-        assert!(!typed.contains(TAKEN_BACK), "{typed}");
+        let given = claude_typed_after(
+            "claude-waiting-message",
+            &history,
+            None,
+            samples::CLAUDE_IDLE,
+            takes,
+        );
+        let start: String = given.chars().take(3000).collect();
+        assert_eq!(given.matches(WAITS).count(), 1, "{start}");
+        assert!(!given.contains(TAKEN_BACK), "{start}");
     }
 
     /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
@@ -10568,6 +10578,7 @@ perl -0777 -e '
             "claude-other-folder",
             &claude_turn("Move the export to the new interface.", 1),
             Some(".claude/worktrees/export"),
+            samples::CLAUDE_LIMIT_WAIT,
             takes,
         );
         assert!(
