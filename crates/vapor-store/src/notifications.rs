@@ -586,13 +586,9 @@ pub(crate) fn clear_in(conn: &SqliteConn, w: &Write<'_>, key: &str) -> Result<()
     Ok(())
 }
 
-/// A session's dismissal and an answer for a conversation that was reset
-/// must not start a turn through either the inbox or a Mission's log.
-pub(crate) fn caller_only(session: Option<&str>, key: &str, action: Option<&str>) -> bool {
-    session.is_some_and(|session| {
-        key.starts_with(&format!("session/{session}/waiting/"))
-            || (action == Some("dismiss") && key.starts_with(&format!("session/{session}/ask/")))
-    })
+/// After a conversation reset, only the caller still waiting by ID gets the answer.
+pub(crate) fn caller_only(session: Option<&str>, key: &str) -> bool {
+    session.is_some_and(|session| key.starts_with(&format!("session/{session}/waiting/")))
 }
 
 /// Applies one step to a record in the caller's transaction.
@@ -619,18 +615,21 @@ fn step_in(
         write(conn, &row, false, w.now)?;
         record(conn, &row, effect.events(), w)?;
         let session = row.content.refs.session.as_deref();
+        if caller_only(session, &row.key) {
+            return Ok(Ok((row, effect)));
+        }
+        // A dismissal tells the manager to proceed without an answer, even
+        // after the worker exits. It never starts a turn in the worker.
+        crate::missions::settled(conn, &row, w.now)?;
         let action = row
             .life
             .resolution
             .as_ref()
             .and_then(|r| r.action.as_deref());
-        if caller_only(session, &row.key, action) {
-            return Ok(Ok((row, effect)));
-        }
-        crate::missions::settled(conn, &row, w.now)?;
         // Save the delivery with the answer, including for questions opened
         // by 0.7.85. A restart before the inbox write must not lose it.
         if effect == Effect::Answered
+            && action != Some("dismiss")
             && row.content.need == Need::Question
             && let Some(session) = session
             && row.key.starts_with(&format!("session/{session}/ask/"))

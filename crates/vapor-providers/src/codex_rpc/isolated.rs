@@ -36,15 +36,29 @@ fn client(
     if !profile.is_absolute() || !Path::new(bin).is_absolute() {
         return Err(INVALID.into());
     }
-    let mut cmd = Command::new(bin);
+    // The three profile pins are for app-server only. Passing forced_login_method
+    // to codex exec can sign out an API key login and delete its key.
+    let mut cmd = profile_command(
+        bin,
+        &[
+            r#"web_search="disabled""#,
+            "mcp_servers={}",
+            r#"model_reasoning_effort="low""#,
+            "notify=[]",
+            r#"history.persistence="none""#,
+            "analytics.enabled=false",
+            "feedback.enabled=false",
+            "otel.log_user_prompt=false",
+            r#"otel.exporter="none""#,
+            r#"otel.trace_exporter="none""#,
+            r#"otel.metrics_exporter="none""#,
+        ],
+    )?;
     cmd.current_dir(work)
         .env_clear()
         .env("TMPDIR", work)
         .env("CODEX_HOME", profile)
-        .env("DO_NOT_TRACK", "1")
-        // These pins are for app-server only. Passing forced_login_method to
-        // codex exec can sign out an API key login and delete its key.
-        .args(CODEX_PROFILE_PINS);
+        .env("DO_NOT_TRACK", "1");
     // macOS needs the user's home to find the login keychain. Keep the empty
     // home unless we know the profile has no auth.json.
     let keychain = matches!(
@@ -59,21 +73,6 @@ fn client(
         } else {
             cmd.env(name, work);
         }
-    }
-    for value in [
-        r#"web_search="disabled""#,
-        "mcp_servers={}",
-        r#"model_reasoning_effort="low""#,
-        "notify=[]",
-        r#"history.persistence="none""#,
-        "analytics.enabled=false",
-        "feedback.enabled=false",
-        "otel.log_user_prompt=false",
-        r#"otel.exporter="none""#,
-        r#"otel.trace_exporter="none""#,
-        r#"otel.metrics_exporter="none""#,
-    ] {
-        cmd.args(["-c", value]);
     }
     for feature in FEATURES {
         cmd.args(["--disable", feature]);
