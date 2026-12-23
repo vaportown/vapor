@@ -29,10 +29,11 @@ use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
-use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex};
+use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex, SessionState};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|careful|uncounted|queue|offline]
+     [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
+     [--state uncounted|queue|offline]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -213,12 +214,38 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (315, 87, true),
         (360, 93, false),
     ];
+    // The list of the sessions in all of its forms, in panes that people have.
+    let list = [
+        ("list", "busy", "", "", ""),
+        ("list-answered", "answered", "", "", ""),
+        ("list-one", "one", "", "", ""),
+        ("list-many", "many", "", "", ""),
+        ("list-crowd", "crowd", "", "", ""),
+        ("list-stopped", "stopped", "", "", ""),
+        ("list-old-daemon", "old-daemon", "", "", ""),
+        ("list-working", "busy", "9 work", "", ""),
+        ("list-closed", "busy", "closed in the last", "", ""),
+        ("list-chapters", "busy", "Draft the 2.4", "right", ""),
+        ("list-folded", "busy", "Port the search", "left", ""),
+        ("list-newest", "busy", "Port the search", "shift+tab", ""),
+    ];
+    let real = [
+        (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
+        (54, 44, false),
+        (54, 45, true),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+    ];
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(missions.iter().map(|view| (view, &lists[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
@@ -237,7 +264,14 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 ..Shot::default()
             };
             let name = format!("{view}-{cols}x{rows}{}", if light { "-light" } else { "" });
-            let (canvas, theme) = shot.draw()?;
+            let (canvas, theme) = match shot.draw() {
+                Ok(drawn) => drawn,
+                // A pane may have no room for the words to tap. The others are still worth it.
+                Err(why) => {
+                    println!("{name} is missing. {why}");
+                    continue;
+                }
+            };
             std::fs::write(
                 folder.join(format!("{name}.svg")),
                 draw_svg(&canvas, &theme, &shot),
@@ -252,7 +286,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
-    // what is in it. In a higher pane the lists would stand at the bottom.
+    // what is in it.
     for cols in [150, 80, 40] {
         let mut shot = Shot {
             cols,
@@ -261,8 +295,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             state: "site".into(),
             ..Shot::default()
         };
-        let words = shot.draw()?.0.grid.text();
-        shot.rows = words.trim_end().lines().count() as u16 + 1;
+        while let Some(free) = free_rows(&shot.draw()?.0.grid.text()) {
+            shot.rows -= free;
+        }
         for (light, theme) in [(false, ""), (true, "-light")] {
             shot.light = light;
             let frame = in_color(&shot.draw()?.0);
@@ -272,6 +307,15 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
     Ok(())
+}
+
+/// How many rows a pane could do without: all but one of its longest run of empty rows, which
+/// is above the missions.
+fn free_rows(text: &str) -> Option<u16> {
+    let rows: Vec<_> = text.lines().map(|row| row.trim().is_empty()).collect();
+    let runs = rows.chunk_by(|one, next| one == next);
+    let longest = runs.filter(|run| run[0]).map(<[bool]>::len).max()?;
+    u16::try_from(longest - 1).ok().filter(|free| *free > 0)
 }
 
 /// From the first action of a login to its last one, which asks first.
@@ -309,6 +353,11 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
+            "crowd" => (sample::many(400), ""),
+            "answered" => (answered(), ""),
+            "one" => (one(), ""),
+            "stopped" => (stopped(), ""),
+            "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
@@ -423,6 +472,52 @@ fn uncounted() -> Home {
     for mission in &mut home.missions {
         (mission.code, mission.fuel, mission.limit) = Default::default();
     }
+    home
+}
+
+/// The same day while nothing needs the person.
+fn answered() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let sessions = home.sessions.iter_mut();
+    for session in sessions.filter(|s| s.state == SessionState::NeedsYou) {
+        session.state = SessionState::Working;
+    }
+    home
+}
+
+/// One session, which works.
+fn one() -> Home {
+    let mut home = sample::busy();
+    home.sessions.truncate(1);
+    home.needs.clear();
+    home.missions.clear();
+    home
+}
+
+/// A day on which some sessions were cut off, and others wait for usage.
+fn stopped() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    for (n, session) in home.sessions.iter_mut().enumerate() {
+        match n {
+            1 | 8 => (session.state, session.cut_off) = (SessionState::Done, true),
+            2 | 3 | 9 => {
+                let until = Some(sample::NOW + 47 * 3_600 * n as u64 / 2);
+                session.state = SessionState::WaitingForUsage { until };
+            }
+            4 => session.state = SessionState::Done,
+            _ => {}
+        }
+    }
+    home
+}
+
+/// What an earlier daemon sends. It doesn't know what goes on, nor how many were closed.
+fn old_daemon() -> Home {
+    let mut home = sample::busy();
+    home.live.clear();
+    home.recently_closed = 0;
     home
 }
 

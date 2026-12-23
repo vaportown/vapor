@@ -214,7 +214,7 @@ def other_sessions(home):
     mine.tab.sees("The files are gone.")
     home.check(not [call for call in home.calls("manager turn") if "whether Vapor approves a coding agent" in call["prompt"]], "a judge looked at the request of a session with approvals off")
     screen.key("ctrl+f")
-    screen.tap("Closed")
+    screen.tap("closed in the last 7 days")
     screen.sees("Say goodbye")
     screen.picture("closed")
     screen.tap("Say goodbye")

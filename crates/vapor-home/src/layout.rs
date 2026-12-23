@@ -236,7 +236,13 @@ impl Frame {
             if row.key.is_empty() {
                 continue;
             }
-            let same = |other: &Row| other.item() == row.item();
+            // In setup, the button belongs to the switch above it, because it is a yes to the
+            // price that stands there. Only one of them has the highlight.
+            let apart = row.which == Which::Setup;
+            let same = |other: &Row| {
+                let one = !other.spots.is_empty() && other.tap == row.tap;
+                other.item() == row.item() && (one || !apart)
+            };
             let first = self.rows.iter().position(same).unwrap_or(i);
             let last = self.rows.iter().rposition(same).unwrap_or(i);
             for (on, other) in lit.iter_mut().zip(&self.rows).take(last + 1).skip(first) {
@@ -626,7 +632,7 @@ fn is_headed(lines: &[Line]) -> bool {
 }
 
 /// Empty rows above a part.
-fn gap(lines: &[Line], tall: bool) -> usize {
+pub fn gap(lines: &[Line], tall: bool) -> usize {
     usize::from(tall || !is_headed(lines))
 }
 
@@ -705,7 +711,7 @@ impl Stack {
         }
         let mut free = 0;
         if let Some((from, which)) = low_from {
-            free = rows.saturating_sub(top.len() + list.len() + 1);
+            free = rows.saturating_sub(top.len() + list.len());
             if let Some(space) = self.space {
                 free = space.min(rows.saturating_sub(top.len() + list.len()));
             } else if let Some((what, key, y)) = &scroll.tapped
@@ -715,7 +721,7 @@ impl Stack {
             {
                 // It stays where it was, unless its end would leave the pane.
                 let (_, last) = item(&list, first);
-                free = kept.min(rows.saturating_sub(top.len() + last + 2));
+                free = kept.min(rows.saturating_sub(top.len() + last + 1));
             }
             list.splice(from..from, repeat_n(blank(which), free));
         }
@@ -1231,11 +1237,10 @@ mod tests {
         };
         let tall = rows(24);
         assert_eq!(tall[5..10], ["title", "request", "answers", "", "more"]);
-        assert_eq!(tall[10..15].concat(), "");
-        // One row stays empty at the end.
+        assert_eq!(tall[10..17].concat(), "");
         let last = ["", "missions", "", "outlook", "", "one", "two"];
-        assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
-        assert_eq!(rows(19)[9..14], ["more", "", "", "missions", ""]);
+        assert_eq!((tall.len(), &tall[17..]), (24, &last.map(String::from)[..]));
+        assert_eq!(rows(19)[9..14], ["more", "", "", "", "missions"]);
     }
 
     // [screen.rows]
@@ -1258,22 +1263,19 @@ mod tests {
             ..freely(0)
         };
         assert_eq!(
-            place("", 22, &mut Scroll::default())[17..],
+            place("", 22, &mut Scroll::default())[18..],
             ["", "a", "b", "c"]
         );
-        let mut scroll = tapped("a", 18);
-        assert_eq!(
-            place("a", 22, &mut scroll)[17..],
-            ["", "a", "one", "two", "b"]
-        );
+        let mut scroll = tapped("a", 19);
+        assert_eq!(place("a", 22, &mut scroll)[18..], ["", "a", "one", "two"]);
         // The end of the last one has to be in view, so that one moves as far as it must.
-        let rows = place("c", 22, &mut tapped("c", 20));
-        assert_eq!(rows[15..], ["", "a", "b", "c", "one", "two"]);
+        let rows = place("c", 22, &mut tapped("c", 21));
+        assert_eq!(rows[16..], ["", "a", "b", "c", "one", "two"]);
         // It closes again, and the next key brings everything back to the bottom.
-        assert_eq!(place("", 22, &mut scroll)[17..], ["", "a", "b", "c"]);
+        assert_eq!(place("", 22, &mut scroll)[18..], ["", "a", "b", "c"]);
         assert!(scroll.follow());
         assert_eq!(
-            place("a", 22, &mut scroll)[15..],
+            place("a", 22, &mut scroll)[16..],
             ["", "a", "one", "two", "b", "c"]
         );
 
