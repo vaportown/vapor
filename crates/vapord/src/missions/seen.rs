@@ -64,8 +64,8 @@ type Found = Result<PathBuf, Duration>;
 pub(super) struct Eyes {
     sessions: HashMap<String, Noted>,
     files: HashMap<String, Found>,
-    /// Folders that git can copy, and when it was asked about the others.
-    folders: HashMap<PathBuf, Result<(), Duration>>,
+    /// Once Git can make a copy, a later failure must never allow a shared start.
+    folders: HashMap<PathBuf, (Duration, Option<bool>)>,
 }
 
 impl Eyes {
@@ -151,18 +151,19 @@ impl Eyes {
     }
 
     /// Whether git can make worktrees of this folder. Asking git starts a program.
-    pub(super) fn has_commit(&mut self, folder: &Path, clock: Clock) -> bool {
-        if git::repository(folder).is_none() {
-            return false;
+    pub(super) fn has_commit(&mut self, folder: &Path, clock: Clock) -> Option<bool> {
+        if let Some(&(at, has)) = self.folders.get(folder)
+            && (has == Some(true)
+                || at == clock.awake
+                || (has.is_none() && clock.awake < at + MISSING))
+        {
+            return has;
         }
-        match self.folders.get(folder) {
-            Some(Ok(())) => return true,
-            Some(Err(at)) if clock.awake < *at + MISSING => return false,
-            _ => {}
+        if git::dot_git(folder).ok()?.is_none() {
+            return Some(false);
         }
         let has = git::has_commit(folder);
-        let known = if has { Ok(()) } else { Err(clock.awake) };
-        self.folders.insert(folder.to_owned(), known);
+        self.folders.insert(folder.to_owned(), (clock.awake, has));
         has
     }
 

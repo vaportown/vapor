@@ -71,9 +71,9 @@ impl Record {
     }
 
     /// The newest moments, oldest first.
-    pub fn moments(&self) -> Vec<Moment> {
+    pub fn moments(&self) -> impl Iterator<Item = &Moment> {
         let done = self.shelf.entries.iter().filter(|entry| !entry.open);
-        done.map(|entry| entry.moment.clone()).collect()
+        done.map(|entry| &entry.moment)
     }
 }
 

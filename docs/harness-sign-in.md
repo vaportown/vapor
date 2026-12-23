@@ -36,7 +36,7 @@ Replace `claude:work` with your ID. To sign in yourself, on macOS or Linux, run 
 vapor harness login claude:work
 ```
 
-Vapor says that the login is signed in after Claude Code names the account. If the login was on hold because of its sign-in, the hold ends.
+Vapor confirms the sign-in after Claude Code names the account. A hold you set stays in place, even if you mentioned sign-in in the reason. To end it, run `vapor harness unhold claude:work` with your harness ID.
 
 `vapor harness renew` works in these steps:
 

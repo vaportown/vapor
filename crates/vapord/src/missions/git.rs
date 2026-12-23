@@ -16,11 +16,24 @@ const QUICK: Duration = Duration::from_secs(20);
 const CHECKOUT: Duration = Duration::from_secs(300);
 const MOST: usize = 1024 * 1024;
 
+/// Only a missing entry rules out a repository. A broken link or an unreadable
+/// directory must never give a worker permission to use the original folder.
+pub(super) fn dot_git(folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    for at in folder.canonicalize()?.ancestors() {
+        let dot = at.join(".git");
+        match dot.symlink_metadata() {
+            Ok(_) => return Ok(Some(dot)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// The folder that every worktree of a repository shares, such as `/src/app/.git`. It costs a
 /// few looks at the disk, so the program may ask at every check.
 pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
-    let mut found = folder.ancestors().map(|at| at.join(".git"));
-    let dot = found.find(|at| at.exists())?;
+    let dot = dot_git(folder).ok()??;
     if dot.is_dir() {
         return dot.canonicalize().ok();
     }
@@ -35,9 +48,25 @@ pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
     shared.canonicalize().ok()
 }
 
-/// A repository without a commit has nothing that a worktree could start from.
-pub(super) fn has_commit(folder: &Path) -> bool {
-    quick(folder, &["rev-parse", "-q", "--verify", "HEAD"]).is_ok()
+/// Git explicitly identifies an unborn branch. A failed command tells us nothing.
+pub(super) fn has_commit(folder: &Path) -> Option<bool> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "--untracked-files=no",
+        "--ignore-submodules=all",
+    ];
+    let out = git_output(folder, &args, QUICK).ok()?;
+    if !out.stderr.is_empty() {
+        return None;
+    }
+    let status = std::str::from_utf8(&out.stdout).ok()?;
+    let oid = status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.oid "))?;
+    Some(oid != "(initial)")
 }
 
 /// A worker's own copy of the mission's folder.
@@ -83,11 +112,14 @@ pub(super) fn copy(
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let place = at.to_string_lossy();
         // A worker that comes back after its worktree went away has a branch already.
-        let known = format!("refs/heads/{branch}");
-        let add = if quick(folder, &["rev-parse", "-q", "--verify", &known]).is_ok() {
-            vec!["worktree", "add", &place, &branch]
-        } else {
+        let known = quick(
+            folder,
+            &["branch", "--list", "--format=%(refname)", &branch],
+        )?;
+        let add = if known.is_empty() {
             vec!["worktree", "add", "-b", &branch, &place, "HEAD"]
+        } else {
+            vec!["worktree", "add", &place, &branch]
         };
         git(folder, &add, CHECKOUT)?;
     }
@@ -495,7 +527,9 @@ mod tests {
     fn a_repository_without_a_commit_has_no_copies() {
         let dir = tempfile::tempdir().unwrap();
         run(dir.path(), &["init", "-q"]);
-        assert!(!has_commit(dir.path()));
+        assert_eq!(has_commit(dir.path()), Some(false));
+        std::fs::remove_file(dir.path().join(".git/HEAD")).unwrap();
+        assert_eq!(has_commit(dir.path()), None);
         assert!(repository(dir.path()).is_some());
         assert!(describe(Path::new("/"), &BTreeMap::new()).contains("isn't under git"));
     }
