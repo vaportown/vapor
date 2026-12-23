@@ -633,6 +633,49 @@ mod tests {
         assert!(back((0, None), (9_500, Some(week_ends))));
     }
 
+    // [limit.wait] Vapor reads a login every few minutes, so at a refusal its reading often
+    // still shows room.
+    #[test]
+    fn a_login_whose_reading_lagged_at_the_refusal_is_back_after_its_reset() {
+        let now = 1_800_000_000;
+        let (refused, reset) = (now - 900, now - 120);
+        let window = |used, resets_at_secs, window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(resets_at_secs),
+                window_secs,
+            })
+        };
+        let reading = |at, used, reset| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(used, reset, 18_000),
+            weekly: window(4_100, now + 300_000, 604_800),
+            ..Default::default()
+        };
+        let runner = runner();
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(refused - 170, 9_300, reset));
+        runner.note_limited(&login, refused);
+        let limited = |login: &AccountRecord, at| {
+            let pool = Snapshot {
+                accounts: vec![login.clone()],
+                at,
+                ..Default::default()
+            };
+            !pool.still_limited(&runner).is_empty()
+        };
+        // The next reading agrees with the client and names the end.
+        login.usage = Some(reading(refused + 10, 10_000, reset));
+        assert!(limited(&login, refused + 11));
+        // The five hours after that end are new, and Vapor has read them.
+        login.usage = Some(reading(reset + 60, 0, reset + 18_000));
+        assert!(
+            !limited(&login, now),
+            "a login with room stays off the list"
+        );
+    }
+
     // [limit.wait] Claude can acknowledge a claim before the meters are available.
     #[test]
     fn a_receipt_after_the_refusal_reopens_only_a_ready_claude_login() {
