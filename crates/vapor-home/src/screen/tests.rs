@@ -36,6 +36,8 @@ struct Fake {
     head: Option<Head>,
     /// Has a row for each of so many items, as far as there is room.
     fills: u16,
+    /// What it hands over for the last row.
+    foot: Foot,
 }
 
 #[derive(Clone, Default)]
@@ -131,6 +133,10 @@ impl Part for FakePart {
 
     fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
         self.shared.0.borrow().head.clone()
+    }
+
+    fn foot(&self, _home: &Home, _cx: &Cx) -> Foot {
+        self.shared.0.borrow().foot.clone()
     }
 
     fn key(&mut self, key: Key, home: &Home, _cx: &Cx) -> Did {
@@ -1296,6 +1302,32 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     assert_eq!(shown(&mut stage).1, "b more 19");
     stage.press(Code::Enter, 6_000);
     assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
+}
+
+// [screen.rows]
+#[test]
+fn the_last_row_always_has_words() {
+    let mut stage = Stage::sized(54, 24, &["s1", "s2"]);
+    let last = |stage: &mut Stage| {
+        let row = stage.text().pop().unwrap_or_default();
+        row.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(last(&mut stage), "⇥ models · ⇧⇥ effort ↵ start");
+    stage.needs(2, vec![need("a", "ls")], 1_000);
+    stage.press(Code::Down, 2_000);
+    assert_eq!(last(&mut stage), "a ↵ open");
+    stage.press(Code::Down, 3_000);
+    assert_eq!(last(&mut stage), "s1 ↵ open");
+    // The words of the part itself come first, with the sign of the key where rows are tight.
+    let foot = |words: &str| Foot {
+        left: Vec::new(),
+        right: vec![Token::new(Tone::Dim, words)],
+    };
+    stage.parts[SESSIONS].0.borrow_mut().foot = foot("Enter unfold");
+    stage.screen.stale = true;
+    assert_eq!(last(&mut stage), "s1 ↵ unfold");
+    stage.screen.resize(80, 24);
+    assert_eq!(last(&mut stage), "s1 Enter unfold");
 }
 
 // [screen.rows]

@@ -61,6 +61,8 @@ const FOOT: [u16; 2] = [12, 6];
 const TALL: u16 = 38;
 /// The rows of most requests.
 const ASKED: usize = 5;
+/// From this width on, a row has room for the names of keys, such as `Shift+Tab`.
+const WORDS: u16 = 63;
 /// Rows that the sessions keep while the others want more: four of them, and the count of the
 /// rest.
 const SOME: usize = 5;
@@ -895,17 +897,35 @@ impl Screen {
             return;
         }
         let which = self.focus;
-        let mut foot = self.parts[which as usize].foot(&self.home, &self.cx(which));
-        if foot == Foot::default() {
-            foot = self.about_highlight();
+        let Foot {
+            mut left,
+            mut right,
+        } = self.parts[which as usize].foot(&self.home, &self.cx(which));
+        if left.is_empty() || right.is_empty() {
+            let about = self.about_highlight();
+            if left.is_empty() {
+                left = about.left;
+            }
+            if right.is_empty() {
+                right = about.right;
+            }
         }
         let main = self.columns.main;
         let width = main.across().len().saturating_sub(2) as u16;
-        let line = Line {
+        let mut line = Line {
             form: Form::Foot,
             key: "foot".into(),
-            ..fit::line(foot.left, foot.right, width)
+            ..fit::line(left, right, width)
         };
+        // Some parts name the key and some have its sign. In a tight row, it is the sign.
+        for piece in &mut line.right {
+            if let Piece::Text { text, .. } = piece
+                && main.width < WORDS
+                && let Some(does) = text.strip_prefix("Enter ")
+            {
+                *text = format!("↵ {does}");
+            }
+        }
         let last = self.rows - 1;
         if self.foot_rows > 1 {
             let all = Margins {
@@ -924,8 +944,7 @@ impl Screen {
         self.frame.foot(Region::Main, main, last, (which, line));
     }
 
-    /// The same for a part that hands nothing over: the title of the highlighted item, and what
-    /// Enter does there.
+    /// What a part leaves out there: the title of the highlighted item, and what Enter does.
     fn about_highlight(&self) -> Foot {
         let dim = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
         if self.focus == Which::Prompt {
@@ -942,13 +961,18 @@ impl Screen {
         let pieces = item.flat_map(|line| &line.left);
         let words = |is: fn(Tone) -> bool| {
             pieces.clone().find_map(|piece| match piece {
-                Piece::Text { text, tone, .. } if is(*tone) => Some(text.trim()),
+                Piece::Text { text, tone, .. } if is(*tone) => {
+                    Some(text.trim()).filter(|text| !text.is_empty())
+                }
                 _ => None,
             })
         };
-        let title = words(|tone| matches!(tone, Tone::Title | Tone::Name));
-        let title = title.or_else(|| words(|tone| tone == Tone::Text));
-        let does = words(|tone| tone == Tone::On).unwrap_or("open");
+        let pill = words(|tone| tone == Tone::On);
+        let title = words(|tone| matches!(tone, Tone::Title | Tone::Name))
+            .or_else(|| words(|tone| tone == Tone::Text))
+            // A name in the gray of a group. Beside a chosen word, it would be another choice.
+            .or_else(|| words(|_| true).filter(|_| pill.is_none()));
+        let does = pill.unwrap_or("open");
         Foot {
             left: dim(title.unwrap_or_default()),
             right: dim(&format!("↵ {does}")),
@@ -1024,8 +1048,8 @@ impl Screen {
         };
         let (all, mut spare) = free(tall || narrow);
         if tall && !narrow {
-            // A few rows of each list matter more than those between the lists.
-            spare = spare.max(free(false).1.min(SOME + 2));
+            // The first few sessions matter more than the empty rows between the lists.
+            spare = spare.max(free(false).1.min(SOME));
         }
         let queue = parts[0].1.len();
         let keeps = if self.has_tiles() { 0 } else { SOME };

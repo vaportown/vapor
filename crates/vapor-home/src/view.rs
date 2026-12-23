@@ -373,7 +373,8 @@ impl Head {
 }
 
 /// The last row of the screen, which all parts share. The one with the highlight says what
-/// stands there. While it says nothing, the prompt's words do.
+/// stands there. Where it says nothing, the screen writes the title of the highlighted row, and
+/// `↵ open`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Foot {
     /// What the highlighted row had to shorten, written out: the whole address of a login, the
