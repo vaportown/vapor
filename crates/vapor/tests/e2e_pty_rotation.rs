@@ -726,6 +726,49 @@ exec perl -e '
         drop(shell);
     }
 
+    // A person lets a client start a server and expects it to go on after the session.
+    fn real_pty_a_server_outlives_the_session_that_started_it() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+        let home = unique_temp_dir("server-outlives");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let mut account = make_claude_account("codex:work", "Work", &home);
+        account.provider = ProviderKind::Codex;
+        store.upsert_account(account).unwrap();
+        let note = home.join("server");
+        write_executable_script(
+            &home.join("codex"),
+            &format!(
+                "#!/bin/sh\n[ -t 0 ] || exit 0\ntrap '' HUP\n\
+                 sleep 1000 >/dev/null 2>&1 &\necho $! > '{}'\n",
+                note.display()
+            ),
+        );
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_vapor"));
+        cmd.env_clear();
+        cmd.cwd(&*home);
+        cmd.env("HOME", &*home);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", home.display()));
+        cmd.env(
+            "VAPOR_DAEMON_URL",
+            format!("unix://{}/absent.sock", home.display()),
+        );
+        cmd.args(["codex", "--no-primer", "--approvals", "off"]);
+        let mut wrapper = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        let mut output = pair.master.try_clone_reader().unwrap();
+        std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
+        wrapper.wait().unwrap();
+        drop(pair.master);
+        let server = fs::read_to_string(note).unwrap();
+        let server = server.trim().parse::<u32>().unwrap();
+        let runs = vapor_os::process::footprint_bytes(server).is_some();
+        // SAFETY: this ends the server that this test started.
+        unsafe { libc::kill(server as libc::pid_t, libc::SIGKILL) };
+        assert!(runs, "the server ended with its session");
+    }
+
     enum TerminalExit {
         FailedClient,
         TerminatedWrapper,
@@ -9714,6 +9757,7 @@ perl -0777 -e '
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
+        real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,

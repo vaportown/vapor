@@ -15,11 +15,12 @@ use vapor_os::private_file::{self, Create};
 /// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
 const VOID: &str = "void";
 
-/// Whether this wrapper may start the client of `session`. Call it on every start of a
-/// wrapper that belongs to a session, also after it replaced itself with a newer version.
+/// Whether this wrapper may start the client of `session`. Call it once, before the client
+/// starts.
 ///
-/// One living process at a time gets a yes, and keeps it until it ends. A wrapper that Rex
-/// runs again after a restart gets it back. An opening that [`fence`] stopped gets a no.
+/// One wrapper gets a yes for each opening. A second pane gets a no, also after the first
+/// client ended, because its work would start again from the beginning. An opening that
+/// [`fence`] stopped gets a no too. The next yes comes after [`allow`].
 ///
 /// When the file can't be used, the answer is yes. A session has to start on a full disk
 /// too, and there the daemon can't have stopped it either.
@@ -122,7 +123,7 @@ fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
     let Some((mut file, mark)) = locked(home, session)? else {
         return Ok(None);
     };
-    if mark == VOID {
+    if !mark.is_empty() {
         return Ok(None);
     }
     write_mark(&mut file, &pid.to_string())?;
@@ -147,9 +148,7 @@ fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
 fn write_mark(file: &mut File, mark: &str) -> io::Result<()> {
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
-    file.write_all(mark.as_bytes())?;
-    // Rex runs a pane's command again after a reboot, so a stopped opening must stay stopped.
-    file.sync_all()
+    file.write_all(mark.as_bytes())
 }
 
 #[cfg(test)]
@@ -175,14 +174,16 @@ mod tests {
         assert!(holds(&home, session, 11));
         assert!(!holds(&home, session, 12));
         assert!(claim(&home, other, 12), "sessions don't share a claim");
-        // Rex runs the same command again after a restart, and the session comes back.
         first.unwrap().unlock().unwrap();
         assert!(!runs(&home, session));
         // Another program can have this process ID by now.
         assert!(!holds(&home, session, 11));
-        assert!(hold(&home, session, 13).unwrap().is_some());
-        // Its client ran, so this opening can't be called one that never started.
+        // Its client ran. A second pane must not start the work again, and this opening
+        // can't be called one that never started.
+        assert!(!claim(&home, session, 12));
         assert!(!fence(&home, session));
+        assert!(allow(&home, session).unwrap());
+        assert!(claim(&home, session, 13));
         fs::remove_dir_all(home).unwrap();
     }
 
