@@ -28,7 +28,7 @@ use vapor_core::followup::{
 };
 use vapor_proto::{ProviderKind, PublicTurn};
 use vapor_providers::completed_turn::CompletedTurn;
-use vapor_providers::judge::{FollowupReviewResult, ReviewFailure};
+use vapor_providers::judge::FollowupReviewResult;
 
 use crate::autopilot::{Observed, Pace, TermModes};
 use crate::session_approval::Policy;

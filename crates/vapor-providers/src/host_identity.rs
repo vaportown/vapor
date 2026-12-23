@@ -41,11 +41,6 @@ pub fn valid_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b':'))
 }
 
-/// The opaque account ID stored by a successful cloud sign-in.
-pub fn valid_user_id(id: &str) -> bool {
-    id.len() <= 128 && valid_id(id)
-}
-
 fn read_id(path: &Path) -> std::io::Result<HostId> {
     use std::io::Read;
     let mut raw = String::new();
