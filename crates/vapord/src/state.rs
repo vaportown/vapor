@@ -348,10 +348,27 @@ pub(crate) fn base_title(task: &TaskRecord) -> String {
     title.unwrap_or_else(|| task.cwd.clone())
 }
 
+/// The words that a title was made from, and the conversation they are in.
+#[derive(Clone, Copy)]
+pub(crate) enum TitleFrom<'a> {
+    Chapter(&'a str),
+    /// The first request of a session that a person started.
+    Request(&'a str),
+}
+
+/// The conversation whose first request gave the session the title that it has.
+fn named_by_request(task: &TaskRecord) -> Option<&str> {
+    let saved = task.facets.get(DaemonState::CHAPTER_TITLE)?;
+    let source = saved["source"].as_str();
+    source.filter(|_| saved["request"] == task.title.as_str())
+}
+
 /// A better name for a session that still has its first title: what its client wrote on the
-/// terminal, or the start of its prompt. A session that has a name keeps it.
+/// terminal, or the start of its prompt. A session that has a name keeps it, unless that is the
+/// start of its first request. The client's title says more.
 fn first_name(task: &TaskRecord, terminal_title: Option<&str>) -> Option<String> {
-    if !task.title.trim().is_empty() && task.title != base_title(task) {
+    let named = !task.title.trim().is_empty() && task.title != base_title(task);
+    if named && named_by_request(task).is_none() {
         return None;
     }
     builtin_session_name(&NameSignals {
@@ -1242,7 +1259,14 @@ impl DaemonState {
         }
         if let Some(title) = first_name(task, terminal_title) {
             let (state, id, old) = (self.clone(), task.id.clone(), task.title.clone());
-            spawn_background(async move { state.retitle(&id, &old, title).await });
+            // Forgetting the first request takes back a title that came after it, too.
+            let source = named_by_request(task).map(str::to_owned);
+            spawn_background(async move {
+                let from = source.as_deref().map(TitleFrom::Chapter);
+                state.retitle_from(&id, &old, title, from).await
+            });
+        } else if terminal_title.is_none() {
+            crate::home::sessions::name(self, task);
         }
     }
 
@@ -1258,7 +1282,7 @@ impl DaemonState {
         id: &str,
         old: &str,
         title: String,
-        source: Option<&str>,
+        from: Option<TitleFrom<'_>>,
     ) -> bool {
         let task = {
             let Ok(mut tasks) = self.inner.tasks.write() else {
@@ -1267,7 +1291,7 @@ impl DaemonState {
             let Some(mut task) = tasks.get(id).filter(|task| task.title == old) else {
                 return false;
             };
-            if let Some(source) = source {
+            if let Some(from) = from {
                 // Rex can record a person's choice without changing the title text.
                 if task.facets.contains_key(rex_panes::NAMED) {
                     return false;
@@ -1279,8 +1303,13 @@ impl DaemonState {
                     Some(saved) => saved["previous"].as_str().unwrap_or(old),
                     None => old,
                 };
+                let (source, request) = match from {
+                    TitleFrom::Chapter(source) => (source, None),
+                    TitleFrom::Request(source) => (source, Some(&title)),
+                };
                 let saved = serde_json::json!({
                     "source": source, "previous": previous, "generated": title,
+                    "request": request,
                 });
                 task.facets.insert(Self::CHAPTER_TITLE.into(), saved);
             }
