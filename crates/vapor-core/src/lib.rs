@@ -21,6 +21,7 @@ pub mod naming;
 pub mod quota_history;
 pub mod ranking;
 pub mod rotation;
+pub mod secrets;
 pub mod shepherd;
 pub mod typed_input;
 pub mod usage_outlook;
