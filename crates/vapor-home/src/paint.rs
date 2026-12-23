@@ -6,7 +6,7 @@
 use crate::bar;
 use crate::grid::{Grid, Safe};
 use crate::layout::{Frame, Row, Spot, What, is_pill};
-use crate::motion;
+use crate::motion::{self, Film};
 use crate::pictures::{self, Album, Picture, Shown};
 use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
 use crate::view::{CellWidth, FIELD, Form, Ground, Tone};
@@ -247,8 +247,8 @@ pub struct Painter {
     /// Pixels in a cell, from left to right and from top to bottom.
     cell: (u16, u16),
     album: Album,
-    /// The picture of the last ripple, and when it has faded.
-    ripple: Option<(u32, u64)>,
+    /// The film that was played last, and when it has faded.
+    film: Option<(u32, u64)>,
     /// How far the signs of what works have come, and when they took that step.
     step: usize,
     stepped: u64,
@@ -264,7 +264,7 @@ impl Painter {
             size: (0, 0),
             cell: pictures::CELL,
             album: Album::default(),
-            ripple: None,
+            film: None,
             step: 0,
             stepped: 0,
             elsewhere: false,
@@ -303,7 +303,7 @@ impl Painter {
 
     fn clear_pictures(&mut self, out: &mut String) {
         self.album.clear(out);
-        if let Some((id, _)) = self.ripple.take() {
+        if let Some((id, _)) = self.film.take() {
             pictures::drop_image(out, id);
         }
     }
@@ -315,18 +315,11 @@ impl Painter {
         out
     }
 
-    /// A ring that leaves the text cursor, for a session that has just started. The terminal
-    /// plays it over the frame that was drawn last.
+    /// A ring that leaves the text cursor, for a session that has just started.
     pub fn ripple(&mut self, ms: u64) -> String {
-        let mut out = String::new();
-        let canvas = self.shown.as_ref().filter(|_| self.theme.motion);
-        let art = self.theme.paper().art();
-        let (Some((x, y)), Some(_)) = (canvas.and_then(|c| c.cursor), art) else {
-            return out;
+        let Some((x, y)) = self.shown.as_ref().and_then(|c| c.cursor) else {
+            return String::new();
         };
-        if let Some((id, _)) = self.ripple.take() {
-            pictures::drop_image(&mut out, id);
-        }
         // A cell is about twice as high as it is wide.
         let reach = (motion::REACH, motion::REACH / 2);
         let from = (x.saturating_sub(reach.0), y.saturating_sub(reach.1));
@@ -334,12 +327,42 @@ impl Painter {
             (x + reach.0).min(self.size.0) - from.0,
             (y + reach.1).min(self.size.1) - from.1,
         );
-        let film = motion::ripple(ACCENT, area, (x - from.0, y - from.1));
+        let start = (x - from.0, y - from.1);
+        self.play(from, area, ms, || motion::ripple(ACCENT, area, start))
+    }
+
+    /// A light behind the words in these cells, because they have just changed.
+    pub fn flash(&mut self, from: (u16, u16), cells: u16, ms: u64) -> String {
+        self.play(from, (cells, 1), ms, || motion::flash(ACCENT, cells))
+    }
+
+    /// The terminal plays a film once by itself, over the frame that was drawn last. Where it
+    /// shows no pictures, or nothing may move, there is none.
+    fn play(
+        &mut self,
+        from: (u16, u16),
+        area: (u16, u16),
+        ms: u64,
+        film: impl FnOnce() -> Film,
+    ) -> String {
+        let mut out = String::new();
+        let shown = self.shown.as_ref().filter(|_| self.theme.motion);
+        let (Some(shown), Some(_)) = (shown, self.theme.paper().art()) else {
+            return out;
+        };
+        let cursor = shown.cursor;
+        if let Some((id, _)) = self.film.take() {
+            pictures::drop_image(&mut out, id);
+        }
+        let film = film();
         let (id, copy) = (self.album.number(), self.album.number());
         motion::play(&mut out, id, &film);
         pictures::place(&mut out, (id, copy), from, area);
-        self.ripple = Some((id, ms + u64::from(motion::RIPPLE)));
-        together(&format!("{out}\x1b[{};{}H", y + 1, x + 1))
+        self.film = Some((id, ms + film.long()));
+        if let Some((x, y)) = cursor {
+            let _ = write!(out, "\x1b[{};{}H", y + 1, x + 1);
+        }
+        together(&out)
     }
 
     /// When the signs of what works take their next step. While nothing works, nobody has to wake
@@ -401,13 +424,13 @@ impl Painter {
         if new.follows != old.follows {
             out.push_str(if new.follows { MOVES } else { CLICKS });
         }
-        // A ripple that has faded can't be seen, so it goes when something else changes.
-        if let Some((id, end)) = self.ripple
+        // A film that has faded can't be seen, so it goes when something else changes.
+        if let Some((id, end)) = self.film
             && ms >= end
             && !out.is_empty()
         {
             pictures::drop_image(&mut out, id);
-            self.ripple = None;
+            self.film = None;
         }
         match (old.cursor, new.cursor) {
             (Some(_), None) => out.push_str("\x1b[?25l"),
@@ -914,5 +937,13 @@ mod tests {
         });
         still.draw(&drawn(0), 12, 0);
         assert_eq!(still.ripple(0), "");
+        assert_eq!(still.flash((4, 0), 6, 0), "");
+
+        // A light takes the place of a ring that still plays.
+        wall.play(&painter.ripple(10_000));
+        let bytes = painter.flash((4, 0), 6, 10_100);
+        assert!(bytes.contains("\x1b[1;5H") && bytes.ends_with("\x1b[2;3H\x1b[?2026l"));
+        wall.play(&bytes);
+        assert_eq!(wall.places().len(), 5);
     }
 }

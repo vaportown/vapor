@@ -112,6 +112,8 @@ pub enum Effect {
     Reopen,
     /// Something started from the prompt.
     Started,
+    /// The words from this cell on have just changed, this many cells wide.
+    Flash((u16, u16), u16),
     End(Exit),
 }
 
@@ -741,6 +743,16 @@ impl Screen {
         self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         self.want();
+        if let Some(tap) = self.parts[Which::Prompt as usize].flashes() {
+            let mut rows = self.frame.rows.iter();
+            let spot = rows.find_map(|row| {
+                let mut spots = row.spots.iter();
+                let spot = spots.find(|spot| spot.tap.as_ref() == Some(&tap))?;
+                Some(((spot.x, row.y), spot.width))
+            });
+            let flash = spot.map(|(from, cells)| Effect::Flash(from, cells));
+            self.effects.extend(flash);
+        }
         &self.frame
     }
 

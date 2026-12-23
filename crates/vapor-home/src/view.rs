@@ -667,6 +667,11 @@ pub trait Part {
         None
     }
 
+    /// A word that has just changed by a key, once. A short light stands behind it.
+    fn flashes(&mut self) -> Option<Tap> {
+        None
+    }
+
     /// What the part shows beside the preview in a wide pane. Its [`Part::lines`] aren't on
     /// screen then. The loop decides how many tiles stand side by side, how high they are, and
     /// what scrolls. Only sessions have tiles.

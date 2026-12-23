@@ -439,7 +439,7 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                         screen.daemon(FromDaemon::Reply(number, answer(number)), ms);
                     }
                     Effect::Edit(part, text) => screen.edited(part, Ok(text + WORDS[3])),
-                    Effect::Reopen | Effect::Started | Effect::End(_) => {}
+                    Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::End(_) => {}
                 }
             }
             let (cols, rows) = (screen.cols, screen.rows);

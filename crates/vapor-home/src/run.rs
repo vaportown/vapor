@@ -581,7 +581,7 @@ fn drive_loop<'a>(
             }
         }
         screen.settle(ms);
-        let mut started = false;
+        let (mut started, mut flash) = (false, None);
         loop {
             // What is on screen can call for something, too.
             screen.prepare();
@@ -617,6 +617,7 @@ fn drive_loop<'a>(
                         }
                     }
                     Effect::Started => started = true,
+                    Effect::Flash(from, cells) => flash = Some((from, cells)),
                     Effect::End(Exit::Restart) => restart = true,
                     Effect::End(exit) => break 'ended Ended::Exit(exit),
                 }
@@ -642,6 +643,8 @@ fn drive_loop<'a>(
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
+        } else if let Some((from, cells)) = flash {
+            bytes += &painter.flash(from, cells, ms);
         }
         if !bytes.is_empty()
             && let Err(e) = host.write(bytes.as_bytes())
