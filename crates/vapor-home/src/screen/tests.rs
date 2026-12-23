@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::grid::Safe;
+use crate::layout::What;
 use crate::view::Tap;
 use proptest::prelude::*;
 use std::cell::RefCell;
@@ -588,9 +590,7 @@ fn long_words_never_push_the_highlight_out_of_view() {
     let mut stage = Stage::new();
     stage.parts[SESSIONS].show(&["s1", "s2"]);
     let long = "The provider said no. ".repeat(40);
-    stage
-        .screen
-        .daemon(FromDaemon::Offline(long.clone()), 1_000);
+    stage.screen.daemon(away(&long, true), 1_000);
     stage.parts[SESSIONS].answer(Did::And(Then::Say(long)));
     stage.ctrl('f', 2_000);
     for (cols, rows) in [(20, 8), (30, 24), (80, 24), (160, 12)] {
@@ -749,16 +749,47 @@ fn an_open_list_has_the_screen_under_the_prompt() {
     assert_eq!(stage.parts[SESSIONS].heard(), ["Esc"]);
 }
 
+fn away(words: &str, stuck: bool) -> FromDaemon {
+    FromDaemon::Offline {
+        words: words.into(),
+        stuck,
+    }
+}
+
 #[test]
-fn a_lost_daemon_shows_until_it_is_back() {
+fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
     let mut stage = Stage::new();
-    let words = "Lost the daemon. Trying again.";
-    stage
-        .screen
-        .daemon(FromDaemon::Offline(words.into()), 1_000);
-    assert_eq!(stage.row(words), stage.row("Claude  Opus") + 1);
-    stage.needs(2, Vec::new(), 2_000);
-    assert!(!stage.text().concat().contains(words));
+    let (before, lost) = (stage.text(), "Lost the daemon.");
+    stage.screen.daemon(away("Lost it.", false), 1_000);
+    stage.screen.daemon(away(lost, false), 1_050);
+    assert_eq!(stage.screen.wake_at(), Some(4_000));
+    stage.screen.settle(3_999);
+    assert_eq!(stage.text(), before);
+    // It is back.
+    stage.needs(2, Vec::new(), 3_999);
+    assert_eq!(stage.screen.wake_at(), None);
+    // The next time it stays away. Nothing moves while the person types.
+    stage.screen.daemon(away(lost, false), 5_000);
+    stage.press(Code::Char('x'), 7_900);
+    assert_eq!(stage.screen.wake_at(), Some(8_300));
+    stage.screen.settle(8_299);
+    assert_eq!(stage.text(), before);
+    stage.screen.settle(8_300);
+    assert_eq!(stage.screen.wake_at(), None);
+    assert_eq!(stage.row(lost), stage.row("Claude  Opus") + 1);
+    stage.needs(3, Vec::new(), 9_000);
+    assert_eq!(stage.text(), before);
+}
+
+#[test]
+fn what_only_the_person_can_mend_shows_at_once_and_in_red() {
+    let mut stage = Stage::new();
+    for (words, stuck, tone) in [("Run it.", true, Tone::Low), ("Wait.", false, Tone::Dim)] {
+        stage.screen.daemon(away(words, stuck), 1_000);
+        let rows = &stage.screen.frame().rows;
+        let row = rows.iter().find(|row| row.key == "offline").unwrap();
+        assert_eq!(row.spots[0].what, What::Words(Safe::new(words), tone));
+    }
 }
 
 #[test]
@@ -784,7 +815,7 @@ fn each_part_gets_back_what_it_kept() {
 enum Act {
     Input(Input),
     Needs(usize),
-    Offline,
+    Away(bool),
     Resize(u16, u16),
     Open(usize, bool),
     Show(usize, usize),
@@ -814,7 +845,7 @@ fn act() -> impl Strategy<Value = Act> {
         2 => (-4_i16..5).prop_map(|by| Act::Input(Input::Wheel(by))),
         1 => ".{0,9}".prop_map(|text| Act::Input(Input::Paste(text))),
         2 => (0_usize..4).prop_map(Act::Needs),
-        1 => Just(Act::Offline),
+        1 => any::<bool>().prop_map(Act::Away),
         2 => (0_u16..120, 0_u16..40).prop_map(|(c, r)| Act::Resize(c, r)),
         1 => (1_usize..5, any::<bool>()).prop_map(|(part, open)| Act::Open(part, open)),
         2 => (0_usize..6, 0_usize..5).prop_map(|(part, items)| Act::Show(part, items)),
@@ -835,7 +866,7 @@ proptest! {
                     version += 1;
                     stage.needs(version, ITEMS[..n].iter().map(|i| need(i, "ls")).collect(), ms);
                 }
-                Act::Offline => stage.screen.daemon(FromDaemon::Offline("Lost.".into()), ms),
+                Act::Away(stuck) => stage.screen.daemon(away("Lost.", stuck), ms),
                 Act::Resize(cols, rows) => stage.screen.resize(cols, rows),
                 Act::Open(part, open) => stage.parts[part].0.borrow_mut().open = open,
                 Act::Show(part, items) => {

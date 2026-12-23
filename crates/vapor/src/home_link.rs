@@ -21,6 +21,10 @@ const RESTARTED: &str = "VAPOR_HOME_RESTARTED";
 const INSIDE: &str = "This screen is only for you. Run `vapor home` outside an agent session.";
 const FIRST_WAIT: Duration = Duration::from_millis(50);
 const LONGEST_WAIT: Duration = Duration::from_secs(2);
+/// How often to look for a daemon that was just started or lost, before the person has to do
+/// something about it. With the waits between them, this takes about nine seconds.
+const TRIES: u8 = 9;
+const WAITING: &str = "Waiting for Vapor's daemon.";
 const REPLY_WITHIN: Duration = Duration::from_secs(30);
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -39,6 +43,7 @@ pub(crate) fn run() -> Result<(), String> {
         restarted: std::env::var_os(RESTARTED).is_some(),
         reply_within: REPLY_WITHIN,
         line_limit: LINE_LIMIT,
+        tries: TRIES,
     };
     let release = crate::update_cli::hold_release();
     let options = Options {
@@ -87,6 +92,7 @@ struct Daemon {
     restarted: bool,
     reply_within: Duration,
     line_limit: u64,
+    tries: u8,
 }
 
 /// Why the feed ended.
@@ -96,7 +102,10 @@ enum Ended {
     /// The daemon sends a format this program can't read.
     OtherFormat,
     NotRunning,
-    Dropped(String),
+    /// The next try may work.
+    Lost(String),
+    /// Nobody but the person can change this.
+    Refused(String),
 }
 
 enum Failed {
@@ -148,43 +157,57 @@ impl Daemon {
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(words) => {
-                let _ = into.send(FromDaemon::Offline(words));
+                let _ = into.send(FromDaemon::Offline { words, stuck: true });
                 return;
             }
         };
-        let (mut wait, mut said, mut started, mut read_before) = (FIRST_WAIT, false, false, false);
+        let (mut wait, mut tries, mut said) = (FIRST_WAIT, 0, None);
+        let (mut started, mut read_before) = (false, false);
         loop {
             let mut read = false;
             let ended = runtime.block_on(self.feed(into, &mut read));
             if read {
-                (wait, said, read_before) = (FIRST_WAIT, false, true);
+                (wait, tries, said, read_before) = (FIRST_WAIT, self.tries, None, true);
             }
-            let words = match ended {
+            let (words, stuck) = match ended {
                 Ended::Closed => return,
                 Ended::OtherFormat if read_before || !self.restarted => {
                     let _ = into.send(FromDaemon::Restart);
                     return;
                 }
-                Ended::OtherFormat => {
-                    "The daemon runs another version of Vapor. Run `vapor daemon restart`.".into()
-                }
+                Ended::OtherFormat => (
+                    "The daemon runs another version of Vapor. Run `vapor daemon restart`.".into(),
+                    true,
+                ),
                 Ended::NotRunning => {
                     // Once, so that a person who stops the daemon keeps it stopped.
                     let start = self.start.as_ref().filter(|_| !started);
                     started = true;
                     match start.map(|start| start()) {
-                        Some(Ok(())) => "Starting Vapor's daemon.".into(),
-                        Some(Err(why)) => format!("The daemon didn't start: {why}"),
-                        None => "The daemon isn't running. Run `vapor daemon start`.".into(),
+                        Some(Ok(())) => {
+                            tries = self.tries;
+                            (WAITING.into(), false)
+                        }
+                        Some(Err(why)) => (format!("The daemon didn't start: {why}"), true),
+                        None if tries > 0 => {
+                            tries -= 1;
+                            (WAITING.into(), false)
+                        }
+                        None => (
+                            "The daemon isn't running. Run `vapor daemon start`.".into(),
+                            true,
+                        ),
                     }
                 }
-                Ended::Dropped(words) => words,
+                Ended::Lost(words) => (words, false),
+                Ended::Refused(words) => (words, true),
             };
-            if !said {
-                if into.send(FromDaemon::Offline(words)).is_err() {
+            let words = FromDaemon::Offline { words, stuck };
+            if said.as_ref() != Some(&words) {
+                if into.send(words.clone()).is_err() {
                     return;
                 }
-                said = true;
+                said = Some(words);
             }
             std::thread::sleep(wait);
             wait = next_wait(wait);
@@ -193,13 +216,13 @@ impl Daemon {
 
     /// One connection to the feed. Sets `read` once an event arrives.
     async fn feed(&self, into: &Sender<FromDaemon>, read: &mut bool) -> Ended {
-        let lost = || Ended::Dropped("Lost the daemon. Trying again.".into());
+        let lost = || Ended::Lost("Lost the daemon. Trying again.".into());
         let token = match (self.token)() {
             Ok(token) => token,
             // A daemon that never ran has not written the token yet.
             Err(why) => {
                 return match crate::client::local_stream(&self.at).await {
-                    Ok(_) => Ended::Dropped(why),
+                    Ok(_) => Ended::Refused(why),
                     Err(_) => Ended::NotRunning,
                 };
             }
@@ -220,10 +243,12 @@ impl Daemon {
             404 => Some(
                 "The running daemon is older than this screen. Run `vapor daemon restart`.".into(),
             ),
-            status => Some(format!("The daemon answered with error {status}.")),
+            status => {
+                return Ended::Lost(format!("The daemon answered with error {status}."));
+            }
         };
         if let Some(words) = refused {
-            return Ended::Dropped(words);
+            return Ended::Refused(words);
         }
         let mut line = Vec::new();
         loop {

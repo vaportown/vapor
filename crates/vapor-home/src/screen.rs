@@ -67,6 +67,18 @@ pub enum Effect {
     End(Exit),
 }
 
+/// A daemon that restarts is back before this, and then nothing has to move.
+const PATIENCE: u64 = 3_000;
+
+/// Why the daemon doesn't answer.
+#[derive(Debug)]
+struct Away {
+    words: String,
+    stuck: bool,
+    /// When to say so. Nothing once the words are on screen.
+    say_at: Option<u64>,
+}
+
 /// Words in the place of the choice line.
 #[derive(Debug)]
 struct Said {
@@ -92,7 +104,7 @@ pub struct Screen {
     ms: u64,
 
     said: Option<Said>,
-    offline: Option<String>,
+    away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
     /// The person has done something, so the highlight stays where it is.
@@ -151,7 +163,7 @@ impl Screen {
             utc_offset: 0,
             ms: 0,
             said: None,
-            offline: None,
+            away: None,
             quitting: false,
             touched: false,
             pressed: None,
@@ -189,9 +201,11 @@ impl Screen {
         self.stale = true;
     }
 
-    /// When something waits for the screen to have been still for a moment.
+    /// When something that waits may change the screen. Nothing does while the person types.
     pub fn wake_at(&self) -> Option<u64> {
-        (!self.held.is_empty()).then_some(self.still_until)
+        let held = self.held.front().map(|_| 0);
+        let away = self.away.as_ref().and_then(|away| away.say_at);
+        Some(held.or(away)?.max(self.still_until))
     }
 
     pub fn effects(&mut self) -> Vec<Effect> {
@@ -292,9 +306,10 @@ impl Screen {
         if let Some(said) = &self.said {
             speak(&mut head, few(&said.words, width, most));
         }
-        if let Some(words) = &self.offline {
-            let line = |row| Line::new("offline", vec![Piece::new(Tone::Low, row)]);
-            head.extend(few(words, width, most).into_iter().map(line));
+        if let Some(away) = self.away.as_ref().filter(|away| away.say_at.is_none()) {
+            let tone = if away.stuck { Tone::Low } else { Tone::Dim };
+            let line = |row| Line::new("offline", vec![Piece::new(tone, row)]);
+            head.extend(few(&away.words, width, most).into_iter().map(line));
         }
 
         let used = 2 + head.len();
@@ -497,14 +512,30 @@ impl Screen {
         while let Some(event) = self.held.pop_front() {
             (self.by_daemon, self.stale) = (true, true);
             match event {
-                FromDaemon::Offline(words) => self.offline = Some(words),
+                FromDaemon::Offline { words, stuck } => {
+                    let waits = match self.away.take() {
+                        Some(away) => away.say_at,
+                        None => Some(ms + PATIENCE),
+                    };
+                    let say_at = waits.filter(|_| !stuck);
+                    self.away = Some(Away {
+                        words,
+                        stuck,
+                        say_at,
+                    });
+                }
                 FromDaemon::Restart => self.effects.push(Effect::End(Exit::Restart)),
                 FromDaemon::Event(event) => {
-                    self.offline = None;
+                    self.away = None;
                     self.change(event);
                 }
                 FromDaemon::Reply(number, reply) => self.reply(number, reply),
             }
+        }
+        if let Some(away) = &mut self.away
+            && away.say_at.take_if(|at| ms >= *at).is_some()
+        {
+            (self.by_daemon, self.stale) = (true, true);
         }
     }
 
