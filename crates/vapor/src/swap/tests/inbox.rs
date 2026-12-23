@@ -354,9 +354,99 @@ fn the_mission_reserve_blocks_automatic_turns_but_not_answers() {
     assert_eq!(written.text(), "Firsty");
     assert_eq!(pty.enters_written.get(), 0);
 
-    renew(None);
+    router.forward(b"\r");
+    assert_eq!(written.text(), "Firsty\r");
+    assert!(!send(b"Second"));
+    renew(Some(vapor_core::Renewal::Kept));
     assert!(send(b"Second"));
-    assert_eq!(written.text(), "FirstySecond");
+    assert_eq!(written.text(), "Firsty\rSecond");
+    assert_eq!(heartbeat.current().unwrap().token, LeaseToken(7));
+
+    renew(Some(vapor_core::Renewal::Leave));
+    renew(None);
+    assert!(send(b"Third"));
+    assert_eq!(written.text(), "Firsty\rSecondThird");
+}
+
+#[test]
+fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
+    struct ReserveOnly;
+    impl PoolTransport for ReserveOnly {
+        fn acquire_lease(
+            &self,
+            _: AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            Ok(None)
+        }
+        fn acquire_reserve(
+            &self,
+            req: AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            assert_eq!(req.exclude_accounts, [AccountId("codex:empty".into())]);
+            Ok(Some(renewal::test_renewal(None).lease))
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            Ok(vec![])
+        }
+        fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+            unreachable!()
+        }
+        fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    let runner =
+        PtySessionRunner::new(RunnerConfig::new(ProviderKind::Codex, "/work"), ReserveOnly);
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    let view = ScreenView::read(&pty);
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    router.set_at_limit(true);
+    let mut before = availability::Snapshot::default();
+    let (mut park, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    assert!(park.offer_reserve(&view, &pty, router.selection()));
+    let mut ask = || {
+        let reserve = park.reserve_enter(&view, &pty, router.selection());
+        let req = AcquireLeaseRequest {
+            session_id: SessionId("session".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            exclude_accounts: vec![AccountId("codex:empty".into())],
+            allow_cross_provider: false,
+            allow_model_fallback: false,
+            has_queued_images: false,
+            ttl_secs: 300,
+        };
+        runner.acquire(req, Some((&mut before, reserve))).unwrap()
+    };
+    assert!(ask().is_none());
+    router.forward(b"\x1b[I");
+    assert!(ask().is_none());
+    router.forward(b"\r");
+    assert_eq!(written.text(), "\x1b[I\r");
+    assert_eq!(ask().unwrap().token, LeaseToken(7));
+    router.forward(b"x");
+    assert!(ask().is_none());
+
+    for keys in [
+        b"\x1b[200~\r\x1b[201~".as_slice(),
+        b"\x1b[B\r",
+        b"x\r",
+        b"\r\r",
+    ] {
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        router.set_at_limit(true);
+        router.forward(keys);
+        assert!(!park.reserve_enter(&view, &pty, router.selection()));
+    }
+    pty.provider = ProviderKind::Claude;
+    pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+    let (mut menu, _) = runner.park_at_limit(&pty.account, false, 0, &before);
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.selection()));
 }
 
 #[test]
