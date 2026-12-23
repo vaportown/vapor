@@ -248,11 +248,9 @@ fn chapter_title(
     layout: Option<&Layout>,
     id: &str,
 ) -> Option<(String, String, String)> {
-    let task = state.get_task(id)?;
-    if !is_here(state, &task)
-        || mission_of(&task).is_some()
-        || Panes::of(layout).named(&task).is_some()
-    {
+    let task = state.get_task(id).filter(|task| is_here(state, task))?;
+    // A mission names its own sessions, and a person may name a pane in Rex.
+    if mission_of(&task).is_some() || Panes::of(layout).named(&task).is_some() {
         return None;
     }
     let kept = state.home_kept();
