@@ -204,7 +204,6 @@ fn scoped_router(
             )),
         )
         .merge(crate::routing_preview::routes())
-        .merge(crate::missions::routes(local))
         .merge(crate::workspace_http::routes())
         .merge(person_actions)
         .route("/v1/tasks", get(list_tasks))
@@ -487,19 +486,6 @@ pub async fn serve_unix(listener: tokio::net::UnixListener, state: DaemonState) 
         router(state).into_make_service_with_connect_info::<Peer>(),
     )
     .await
-}
-
-/// Serves `vapord` over a bound Unix domain socket listener with graceful shutdown.
-#[cfg(unix)]
-pub async fn serve_unix_with_shutdown<F>(
-    listener: tokio::net::UnixListener,
-    state: DaemonState,
-    shutdown: F,
-) -> io::Result<()>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    serve_unix_with_auth_and_shutdown(listener, state, None, shutdown).await
 }
 
 /// Serves `vapord` over a bound Unix domain socket listener with optional Bearer auth and graceful shutdown.

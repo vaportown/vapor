@@ -103,7 +103,7 @@ async fn automatic_summary_can_share_only_a_verified_idle_login() {
     let idle = automatic(None)
         .await
         .expect("a finished turn can use its idle login");
-    assert!(state.mission_capacity_binding(id, None).await.is_none());
+    assert!(state.spare_capacity(id, None).await.is_none());
     let helper = acquire(&state, "summary").await;
     assert!(automatic(None).await.is_none(), "a second helper must wait");
     assert!(automatic(Some(helper.token)).await.as_ref() == Some(&idle));
