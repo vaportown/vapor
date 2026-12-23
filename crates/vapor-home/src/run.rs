@@ -1911,6 +1911,23 @@ mod tests {
         assert!(sent.iter().any(answer), "{sent:?}");
     }
 
+    // The disk is full, or the folder belongs to somebody else. The next program needs nothing from
+    // this one, and a pane in Rex closes with its program.
+    // [screen.restart]
+    #[test]
+    fn a_screen_that_cannot_hand_over_its_answers_starts_again_all_the_same() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let screen = show(Options {
+            // Nothing fits below a file, not even for root.
+            saved: Some(file.path().join("screen.json")),
+            ..Options::default()
+        });
+        let restart = Event::Daemon(1, FromDaemon::Restart);
+        screen.input.send(restart).unwrap();
+        let ended = screen.ended.join().unwrap();
+        assert!(matches!(ended, Ok(Ended::Exit(Exit::Restart))), "{ended:?}");
+    }
+
     // [screen.letters]
     #[test]
     fn only_enter_after_a_slow_paste_starts_work() {

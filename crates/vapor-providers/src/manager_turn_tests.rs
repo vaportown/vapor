@@ -464,6 +464,28 @@ fn every_client_gets_the_persons_unread_words_in_full_and_in_order() {
     }
 }
 
+/// The store writes a worker's question and its answer as one entry, in the person's name.
+#[test]
+fn a_manager_reads_no_password_that_a_worker_asked_about() {
+    let dir = test_dir();
+    for read in [false, true] {
+        let mut bench = Bench::new();
+        bench.log.push(Entry {
+            seq: if read { 2 } else { 4 },
+            author: Author::Person,
+            kind: EntryKind::Answer,
+            text: "The log shows TOKEN=hunter2. Use it?\n\nAnswer: No. Use TOKEN=theirs.".into(),
+            ..bench.log[2].clone()
+        });
+        let prompt = bench.with(|facts| facts.write(&dir).unwrap());
+        let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
+        assert!(log.contains("TOKEN=theirs"), "{log}");
+        for text in [prompt, log] {
+            assert!(!text.contains("hunter2"), "{text}");
+        }
+    }
+}
+
 /// A turn runs on any login with room, so what a worker saw can go to another company. What the
 /// person and the chat wrote stays whole, because the manager passes it on.
 #[test]

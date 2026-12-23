@@ -295,6 +295,13 @@ fn a_text_without_a_secret_stays_as_it_is() {
     none(&wrong);
 }
 
+/// What `go test -v` and Automake print about a test that passed.
+#[test]
+fn a_test_that_passed_keeps_its_name() {
+    let lines = ["--- PASS: TestParse (0.00s)", "PASS: parser_test"];
+    assert_eq!(lines.map(redact_secrets), lines);
+}
+
 #[test]
 fn a_second_pass_changes_nothing() {
     let mut wrong = Vec::new();

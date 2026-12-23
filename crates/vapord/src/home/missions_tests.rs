@@ -520,6 +520,47 @@ async fn a_session_reads_no_password_that_a_worker_saw() {
     assert_eq!(seen, only);
 }
 
+/// The store writes a question and its answer into the log as one entry, in the person's name.
+#[tokio::test]
+async fn a_session_reads_no_password_that_a_worker_asked_about() {
+    use vapor_proto::home::{Given, HomeRequest};
+    let (_home, state) = state();
+    let id = new_mission(&state, "k").await;
+    let (_, worker) = session(&state, "s1", Some((&id, Role::Worker))).await;
+    let (_, stranger) = session(&state, "s2", None).await;
+    let question = json!({"request_id": "a", "title": "The log shows TOKEN=hunter2. Use it?"});
+    let request = axum::http::Request::post("/v2/notifications")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {worker}"))
+        .body(Body::from(question.to_string()))
+        .unwrap();
+    let app = crate::http::router(state.clone());
+    assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+    let needs = crate::home::needs::read(&state);
+    let asks = |need: &vapor_proto::home::Need| need.text.contains("hunter2");
+    let need = needs.into_iter().find(asks).unwrap();
+    let answer = HomeRequest::Answer {
+        need: need.id,
+        seen: need.seen,
+        given: Given::Text("No. Use TOKEN=theirs.".into()),
+    };
+    let reply = crate::home::carry_out(&state, answer).await;
+    assert_eq!(reply, HomeReply::Done);
+
+    let show = Request::Show {
+        mission: Some(id.clone()),
+        log: 50,
+    };
+    let shown = serde_json::to_string(&ask(&state, &stranger, &show).await).unwrap();
+    let db = state.vapor_store().unwrap();
+    let chat = chat_prompt(&db.mission_record(&id).unwrap().unwrap(), &log(&state, &id));
+    let seen = [("another session", shown), ("the chat", chat)].map(|(who, text)| {
+        assert!(text.contains("TOKEN=theirs"), "{text}");
+        (who, text.contains("hunter2"))
+    });
+    assert_eq!(seen, [("another session", false), ("the chat", false)]);
+}
+
 #[test]
 fn a_chat_uses_the_persons_model_unless_the_mission_forbids_it() {
     let (opus, sol, terra) = (Family::Opus, Family::Sol, Family::Terra);
