@@ -25,7 +25,7 @@ const REDACTED: &str = "•••";
 /// Programs whose first argument is a subcommand ("git push", "cargo test"). Every other
 /// program shows its name alone, because its first argument can be a host, a database,
 /// a file, or text.
-const SUBCOMMAND_PROGRAMS: &[&str] = &[
+pub(crate) const SUBCOMMAND_PROGRAMS: &[&str] = &[
     "brew",
     "bun",
     "bundle",
@@ -56,10 +56,11 @@ const SUBCOMMAND_PROGRAMS: &[&str] = &[
 ];
 
 /// Shell keywords and builtins that start a stage without running the work.
-const SHELL_KEYWORDS: &[&str] = &["!", "do", "elif", "else", "if", "then", "until", "while"];
+pub(crate) const SHELL_KEYWORDS: &[&str] =
+    &["!", "do", "elif", "else", "if", "then", "until", "while"];
 
 /// Stages that set up or close a shell construct; the line skips them when it can.
-const SHELL_SETUP: &[&str] = &[
+pub(crate) const SHELL_SETUP: &[&str] = &[
     ":", "[", "case", "cd", "declare", "done", "esac", "export", "false", "fi", "for", "local",
     "popd", "pushd", "readonly", "select", "set", "shopt", "test", "trap", "true", "unset",
 ];
@@ -331,7 +332,7 @@ fn windows_path(word: &str) -> bool {
 }
 
 /// The script of `bash -c SCRIPT`, with `-c` anywhere among the shell's leading flags.
-fn shell_script(args: &[String]) -> Option<&String> {
+pub(crate) fn shell_script(args: &[String]) -> Option<&String> {
     let mut i = 0;
     while let Some(flag) = args.get(i) {
         if flag == "-o" || flag == "+o" || flag == "-O" || flag == "+O" {
@@ -359,7 +360,7 @@ fn shell_script(args: &[String]) -> Option<&String> {
 
 /// A first argument that reads as a subcommand: lowercase letters, digits, and `-`, not
 /// a flag, at most 24 characters and three digits.
-fn is_subcommand_word(word: &str) -> bool {
+pub(crate) fn is_subcommand_word(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with('-')
         && word.len() <= 24
@@ -384,13 +385,13 @@ fn is_assignment(word: &str) -> bool {
 }
 
 /// How a wrapper reads its options.
-struct WrapperFlags {
+pub(crate) struct WrapperFlags {
     /// Short options that take a value, written as one letter each.
-    short_value: &'static str,
+    pub(crate) short_value: &'static str,
     /// Short options that take none.
-    short_bare: &'static str,
-    long_value: &'static [&'static str],
-    long_bare: &'static [&'static str],
+    pub(crate) short_bare: &'static str,
+    pub(crate) long_value: &'static [&'static str],
+    pub(crate) long_bare: &'static [&'static str],
 }
 
 const SUDO: WrapperFlags = WrapperFlags {
@@ -448,7 +449,12 @@ const TIMEOUT: WrapperFlags = WrapperFlags {
 
 /// The index after a wrapper's options, starting at `i`, or `None` when an option is not
 /// one the wrapper is known to take.
-fn skip_flags(words: &[String], mut i: usize, flags: &WrapperFlags, env: bool) -> Option<usize> {
+pub(crate) fn skip_flags(
+    words: &[String],
+    mut i: usize,
+    flags: &WrapperFlags,
+    env: bool,
+) -> Option<usize> {
     while let Some(w) = words.get(i) {
         if w == "--" {
             return Some(i + 1);
@@ -491,7 +497,7 @@ fn skip_flags(words: &[String], mut i: usize, flags: &WrapperFlags, env: bool) -
 
 /// The words after leading environment assignments and `sudo`, `env`, `time`, and
 /// `timeout N` wrappers. `Err` names a wrapper whose options are not certain.
-fn strip_wrappers(words: &[String]) -> Result<&[String], &'static str> {
+pub(crate) fn strip_wrappers(words: &[String]) -> Result<&[String], &'static str> {
     let mut i = 0;
     while let Some(w) = words.get(i) {
         if is_assignment(w) {
@@ -962,7 +968,8 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 /// A path's file name, or `None` for a home folder or a path with no name.
-fn file_name(path: &str) -> Option<String> {
+#[must_use]
+pub fn file_name(path: &str) -> Option<String> {
     if is_payload(&path.to_ascii_lowercase()) {
         return None;
     }
@@ -1031,7 +1038,7 @@ fn redact_emails(text: &str) -> String {
 /// Spans shaped like secrets replaced by [`REDACTED`]: email addresses, values after credential names,
 /// well-known key prefixes, the word after `Bearer`, random-looking runs, and long blobs,
 /// then what the filter for a model's text finds.
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     let named = redact_named(&redact_emails(text));
     let runs = redact_runs(&named);
     sanitize(&redact_secrets(&runs).replace("[redacted]", REDACTED))
