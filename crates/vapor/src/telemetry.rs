@@ -138,7 +138,6 @@ impl Run {
 /// Subcommands that agent sessions run on their own; `command_run` leaves them out.
 const AGENT_COMMANDS: &[&str] = &[
     "event",
-    "report",
     "notification",
     "presence",
     "attention",
@@ -216,7 +215,6 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "presence" => "presence",
         "attention" => "attention",
         "ask" => "ask",
-        "report" => "report",
         "land" => "land",
         "routing" => "routing",
         "opencode" if second == Some("benchmarks") => OPENCODE_BENCHMARKS,

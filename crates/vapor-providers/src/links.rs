@@ -154,7 +154,7 @@ mod tests {
         }
         for (kind, request) in [
             (Command, "cat code/lib.rs new/file.txt circle/x away/../y"),
-            (Command, "all/data/versions/1/vapor report done"),
+            (Command, "all/data/versions/1/vapor guide"),
             (Edit, "Edit file: code/lib.rs"),
         ] {
             assert_eq!(hard_floor_with(kind, request, &facts), None, "{request}");

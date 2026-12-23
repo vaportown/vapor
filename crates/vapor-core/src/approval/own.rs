@@ -350,7 +350,7 @@ mod tests {
         for command in [
             "cat ~/src/vapor/Cargo.toml vapor/pool.json",
             "cat ~/.config/vapor-notes/x ~/.config/vaporwave/y",
-            "~/.local/share/vapor/current/vapor report done",
+            "~/.local/share/vapor/current/vapor guide",
             "ls ~/.local/share/vapor/versions",
             "cat ~/.local/state/vapor/handoffs/a.json",
             "cat ~/.config/vapor/profiles/codex/1/sessions/x.jsonl",

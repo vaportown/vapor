@@ -56,7 +56,6 @@ USAGE:
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor guide                             Print the reference for agents in a Vapor session
   vapor ask <question...>                 From a session: ask the person and wait for the answer
-  vapor report <title...> [--problem]     From a session: leave the person a report
   vapor notification --help               Read and answer what needs you on this host
   vapor msg send|reply --help             Ask a question or reply to another session on this host
   vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
