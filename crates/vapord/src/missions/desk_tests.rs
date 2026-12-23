@@ -170,10 +170,6 @@ impl Hands for Stand {
         logins.find(|(id, _)| *id == login.0).unwrap().1 = Some(until);
     }
 
-    fn usual(&self) -> Family {
-        Family::Opus
-    }
-
     fn begin(&self, new: NewSession) -> Result<String, No> {
         let id = new.key;
         if self.world().checks_program {
@@ -191,7 +187,8 @@ impl Hands for Stand {
             task.cwd = new.folder;
             task.state = TaskState::Launching;
             task.facets.insert(FACET.into(), facet(&mission, role));
-            let started = Started::new(new.family, new.effort);
+            let mut started = Started::new(new.family, new.effort);
+            started.ultra = started.ultra.or(new.ultra.then_some(true));
             task.facets.insert(Started::FACET.into(), json!(started));
             if new.family.client() != Client::OpenCode {
                 // Its conversation, with the login that has it.
@@ -1965,6 +1962,91 @@ fn a_worker_waits_for_a_login_and_starts_by_itself() {
     bed.stand.world().used_up = false;
     bed.wait(30);
     assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
+}
+
+// A manager that names no level leaves it to the person's own one.
+#[test]
+fn a_worker_without_a_level_runs_at_the_persons_level() {
+    use vapor_proto::home::{Choice, Target};
+
+    let bed = Bed::new();
+    let best = Choice {
+        target: Target::Model(Family::Opus),
+        effort: Some(Effort::Max),
+        ultra: false,
+        folder: None,
+    };
+    let saved = crate::home::models::set_default(&bed.stand.state, best);
+    bed.stand.tokio.block_on(saved).unwrap();
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&session).unwrap();
+    let started = Started::of(&task).unwrap();
+    let want = (Family::Opus, Some(Effort::Max));
+    assert_eq!((started.family, started.effort), want);
+}
+
+#[test]
+fn a_worker_inherits_ultra_only_from_the_mission() {
+    use vapor_proto::home::{Choice, Target};
+
+    for on in [false, true] {
+        let bed = Bed::new();
+        let saved = Choice {
+            target: Target::Model(Family::Opus),
+            effort: Some(Effort::Max),
+            ultra: !on,
+            folder: None,
+        };
+        let save = crate::home::models::set_default(&bed.stand.state, saved);
+        bed.stand.tokio.block_on(save).unwrap();
+        let id = bed.start("Uploads");
+        bed.stand.change(&format!("{id}-chat"), |task| {
+            let mut start = Started::new(Family::Opus, Some(Effort::Xhigh));
+            start.ultra = Some(on);
+            task.facets.insert(Started::FACET.into(), json!(start));
+        });
+        let mut actions = hire();
+        actions[0]["model"] = json!("astra");
+        actions[0]["client"] = json!("codex");
+        actions[0]["effort"] = json!("low");
+        bed.clients([says("w1 has it.", T0 + DAY, actions)]);
+        bed.wait(120);
+        bed.wait(30);
+        let session = bed.worker(&id).session.unwrap();
+        let task = bed.stand.state.get_task(&session).unwrap();
+        let started = Started::of(&task).unwrap();
+        assert_eq!(started.effort, Some(Effort::Xhigh));
+        assert_eq!(bed.worker(&id).effort, started.effort);
+        assert_eq!(started.ultra == Some(true), on);
+    }
+}
+
+#[test]
+fn a_worker_can_think_harder_but_cannot_switch_on_ultra() {
+    let low = Started::new(Family::Opus, Some(Effort::Low));
+    for (named, wanted) in [
+        (None, Effort::Medium),
+        (Some(Effort::Low), Effort::Medium),
+        (Some(Effort::High), Effort::High),
+        (Some(Effort::Ultra), Effort::Medium),
+        (Some(Effort::Persistent), Effort::Medium),
+    ] {
+        let worker = worker_start(&low, Quality::Best, Family::Astra, named);
+        assert_eq!(worker.effort, Some(wanted));
+        assert_ne!(worker.ultra, Some(true));
+        assert!(!worker.persistent);
+    }
+    let best = Started::new(Family::Opus, None);
+    let neon = worker_start(&best, Quality::Best, Family::Neon, None);
+    assert_eq!(neon.effort, Some(Effort::Xhigh));
+    let opus = worker_start(&best, Quality::Balanced, Family::Opus, None);
+    assert_eq!(opus.effort, Some(Effort::Medium));
+    let local = Started::new(Family::Local, None);
+    assert_eq!(
+        worker_start(&local, Quality::Best, Family::Local, None),
+        local
+    );
 }
 
 #[test]

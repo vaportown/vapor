@@ -642,6 +642,25 @@ fn a_worker_runs_on_any_client() {
     }
 }
 
+#[test]
+fn a_manager_cannot_order_ultra_or_persistent_as_a_level() {
+    for level in [Effort::Ultra, Effort::Persistent, Effort::High] {
+        let mut bed = Bed::new();
+        bed.wait(120);
+        let start = Act::Start {
+            client: Client::Codex,
+            model: Family::Astra,
+            effort: Some(level),
+            brief: "Fix it.".into(),
+        };
+        bed.answer(T0 + DAY, false, vec![start]);
+        assert_eq!(
+            bed.worker("w1").effort,
+            (level == Effort::High).then_some(level)
+        );
+    }
+}
+
 // A manager decides alone, so it takes nothing weaker than the person's own model.
 #[test]
 fn a_manager_hires_nothing_weaker_than_the_persons_model() {

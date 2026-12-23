@@ -1719,7 +1719,7 @@ impl<'a> Work<'a> {
         manager.workers.push(Worker {
             name: name.clone(),
             model,
-            effort,
+            effort: effort.filter(|e| e.is_step()),
             brief: brief.into(),
             scheduled,
             stage: Stage::Queued,

@@ -85,8 +85,6 @@ pub(super) trait Hands: Send + Sync {
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room;
     /// The client refused a turn with this model.
     fn empty(&self, login: &AccountId, model: Family);
-    /// The model of a worker that a schedule starts.
-    fn usual(&self) -> Family;
     fn begin(&self, new: NewSession) -> Result<String, No>;
     fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No>;
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No>;
@@ -146,10 +144,6 @@ impl Hands for Real {
 
     fn empty(&self, login: &AccountId, model: Family) {
         self.1.block_on(manager_limit(&self.0, login, model));
-    }
-
-    fn usual(&self) -> Family {
-        missions::default_model(&self.0)
     }
 
     fn begin(&self, new: NewSession) -> Result<String, No> {
