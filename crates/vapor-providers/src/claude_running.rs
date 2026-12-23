@@ -54,6 +54,8 @@ pub struct Running {
 /// was nobody's choice.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Aside {
+    /// Vapor typed the last request by itself.
+    pub(crate) vapor_asked: bool,
     /// The model that the client put another one in the place of: after a message that the
     /// safeguards flagged, or when the login didn't have it at that moment.
     model: Option<String>,

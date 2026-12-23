@@ -27,7 +27,7 @@ use vapor_core::followup::{
     is_vapor_automated_prompt,
 };
 use vapor_proto::{ProviderKind, PublicTurn};
-use vapor_providers::completed_turn::CompletedTurn;
+use vapor_providers::completed_turn::{CompletedTurn, can_follow};
 use vapor_providers::judge::FollowupReviewResult;
 
 use crate::autopilot::{Observed, Pace, TermModes};
@@ -653,7 +653,7 @@ impl AutoFollowup {
                             };
                         if let TurnRead::Ready(turn) = result
                             && !turn.from_screen_tail
-                            && turn.at_ms >= *sent_ms
+                            && can_follow(turn.at_ms, *sent_ms)
                             && turn.earlier_requests.is_empty()
                             && turn.user_prompt.as_ref() == Some(&paste.line)
                             && !turn.assistant_response.trim().is_empty()
@@ -1895,6 +1895,7 @@ mod tests {
     fn a_slow_followup_receipt_releases_the_editor_and_can_resume_only_its_own_turn() {
         for case in [
             "exact",
+            "whole second",
             "other",
             "stale",
             "input",
@@ -1942,6 +1943,8 @@ mod tests {
             match case {
                 "extra request" => reply.earlier_requests.push("Stop here.".into()),
                 "other" | "late spinner" => reply.user_prompt = Some("Another request.".into()),
+                // Antigravity's time for an answer that came right after the request.
+                "whole second" => reply.at_ms = sent_ms - sent_ms % 1000,
                 "stale" => reply.at_ms = sent_ms - 1,
                 "input" => f.selection_generation += 1,
                 "policy" => af.policy_changed(sent_ms + 35),
@@ -1957,7 +1960,7 @@ mod tests {
                 let action = tick(&mut af, f, reply.clone());
                 assert_eq!(
                     matches!(action, FollowupAction::StartJudge { .. }),
-                    matches!(case, "exact" | "late work") && elapsed == 150,
+                    matches!(case, "exact" | "whole second" | "late work") && elapsed == 150,
                     "{case} {elapsed} ms"
                 );
                 assert!(matches!(
