@@ -351,7 +351,6 @@ fn ran(lines: usize) -> Recent {
             removed: None,
         }],
         more: false,
-        live: Vec::new(),
     }
 }
 

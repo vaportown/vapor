@@ -856,14 +856,16 @@ async fn only_the_person_can_look() {
     };
     let look = |token| {
         let sessions = vec!["a".to_owned()];
-        let look = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        let rows = Vec::new();
+        let look = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
         ask(Request::post(ACT), token, Body::from(look))
     };
     let feed = Request::get(format!("{FEED}?format={FORMAT}"));
     let feed = ask(feed, "fixture", Body::empty()).await.unwrap();
     let id = feed.headers()["x-vapor-feed"].to_str().unwrap().to_owned();
     let numbered = async |number: u64, sessions| {
-        let body = serde_json::to_vec(&HomeRequest::Look { sessions }).unwrap();
+        let rows = Vec::new();
+        let body = serde_json::to_vec(&HomeRequest::Look { sessions, rows }).unwrap();
         let request = Request::post(ACT).header("x-vapor-look", format!("{id}.{number}"));
         let response = ask(request, "fixture", Body::from(body)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
