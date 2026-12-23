@@ -1354,7 +1354,8 @@ fn a_session_started_by_hand_opens_again_as_it_ran() {
             "runs gpt-6.3-astra max; picks gpt-6.3-astra xhigh",
         ),
         ("again codex:one", "gpt-6.3-astra xhigh", ""),
-        ("claude:one", "claude-opus-5-6 xhigh", ""),
+        // Codex names no switch beside a level, so the session is without it.
+        ("claude:one", "claude-opus-5-6 xhigh without", ""),
     ]);
     Walk::by_hand(ProviderKind::Codex, "").goes(&[
         ("codex:one", "? ?", "runs gpt-6.2-sol medium"),
