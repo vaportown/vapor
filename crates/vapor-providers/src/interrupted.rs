@@ -34,8 +34,8 @@
 //! was recorded settles it, and `decide` leaves it to the person from then on. A caller that
 //! could not type anything simply records nothing and is asked again on its next read.
 //!
-//! Nothing here reads credentials, and no message text leaves a parser: a failure's
-//! [`TurnFailure::summary`] is built from the record's classified fields only.
+//! Nothing here reads credentials. A failure's [`TurnFailure::summary`] contains only
+//! classified fields, known client notices, and recognized public help links.
 
 use crate::antigravity::{QUOTA_ERROR_PATTERNS, parse_rfc3339_to_unix_secs};
 use serde_json::Value;
@@ -80,11 +80,51 @@ pub const ANTIGRAVITY_SIGN_IN_EXPIRED: &str = "Antigravity sign-in expired";
 /// Claude Code's notice, without the optional private reference number.
 pub const CLAUDE_ACCOUNT_HELD: &str = "Your account is on hold and can't use Claude Code. View details or appeal: https://claude.ai/restricted";
 
-pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
+const CODEX_WORKSPACE_ACCESS: &str =
+    "This account is not currently authorized to use Codex in this workspace.";
+const CODEX_HOLDS: &[&str] = &[
+    CODEX_WORKSPACE_ACCESS,
+    "Your account has been deactivated.",
+    "Your OpenAI account has been deactivated.",
+    "Your account has been suspended.",
+    "Your account has been disabled.",
+    "Your account has been closed.",
+    "Your workspace has been deactivated.",
+    "You do not have an account because it has been deleted or deactivated.",
+];
+const CODEX_HOLD_CODES: &[&str] = &[
+    "account_deactivated",
+    "account_suspended",
+    "account_disabled",
+    "organization_deactivated",
+    "workspace_deactivated",
+];
+
+// Only carry a public help link the service supplied. Never forward
+// request IDs, sign-in links, or arbitrary text from an HTTP response.
+fn codex_help_link(word: &str) -> bool {
     matches!(
-        (provider, reason),
-        (vapor_proto::ProviderKind::Claude, CLAUDE_ACCOUNT_HELD)
+        word,
+        "help.openai.com"
+            | "https://help.openai.com"
+            | "https://help.openai.com/"
+            | "https://openai.com/form/appeal/"
+            | "https://openai.com/form/appeal"
     )
+}
+
+pub fn provider_hold(provider: vapor_proto::ProviderKind, reason: &str) -> bool {
+    match provider {
+        vapor_proto::ProviderKind::Claude => reason == CLAUDE_ACCOUNT_HELD,
+        vapor_proto::ProviderKind::Codex => {
+            let notice = reason
+                .rsplit_once(' ')
+                .filter(|(_, link)| codex_help_link(link))
+                .map_or(reason, |(text, _)| text);
+            CODEX_HOLDS.contains(&notice) || CODEX_HOLD_CODES.contains(&notice)
+        }
+        vapor_proto::ProviderKind::Antigravity => false,
+    }
 }
 
 /// A provider refusal has no deadline and can sit under a temporary operator hold.
@@ -102,8 +142,8 @@ pub struct TurnFailure {
     pub kind: FailureKind,
     /// When the failure was recorded, epoch milliseconds (0 if the record has no timestamp).
     pub at_ms: u64,
-    /// Short human-readable cause for UI/logs, e.g. "API overloaded (529)". Built from the
-    /// record's classified fields, never its message text: single line, at most 120 chars.
+    /// Short human-readable cause for UI and logs, e.g. "API overloaded (529)".
+    /// One line of at most 120 characters, with no arbitrary response text.
     pub summary: String,
     /// The transient failures the transcript text holds in the six hours up to this one,
     /// this one included. Always 1 for a Claude or Codex usage limit.
@@ -493,15 +533,81 @@ fn codex_usage_limit(error: &Value) -> bool {
     }
 }
 
+fn codex_hold(error: &Value) -> Option<String> {
+    let info = &error["codex_error_info"];
+    let code = info.as_str().filter(|code| CODEX_HOLD_CODES.contains(code));
+    if code.is_none()
+        && !info.is_null()
+        && info != "other"
+        && info != "unauthorized"
+        && !codex_http_status(info).is_some_and(|status| status == 401 || status == 403)
+    {
+        return None;
+    }
+    let message = error["message"].as_str().unwrap_or_default().trim();
+    let message = message
+        .strip_prefix("stream disconnected before completion: ")
+        .unwrap_or(message);
+    let message = message
+        .strip_prefix("unexpected status 401 Unauthorized: ")
+        .or_else(|| message.strip_prefix("unexpected status 403 Forbidden: "))
+        .unwrap_or(message);
+    // Codex appends connection details after the JSON response body.
+    let response = if message.starts_with('{') {
+        serde_json::Deserializer::from_str(message)
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+    } else {
+        None
+    };
+    let (body, words) = match &response {
+        Some(value) => {
+            let body = value
+                .get("error")
+                .or_else(|| value.get("detail"))
+                .unwrap_or(value);
+            (body, body["message"].as_str().unwrap_or_default())
+        }
+        None => (error, message),
+    };
+    let sentence = CODEX_HOLDS.iter().copied().find(|sentence| {
+        words
+            .strip_prefix(*sentence)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    });
+    let notice = sentence.or(code).or_else(|| {
+        ["code", "type"]
+            .into_iter()
+            .filter_map(|field| body[field].as_str())
+            .find(|value| CODEX_HOLD_CODES.contains(value))
+    })?;
+    let link = words
+        .split_whitespace()
+        .map(|s| s.trim_end_matches('.'))
+        .find(|s| codex_help_link(s));
+    Some(match link {
+        Some(link) => format!("{notice} {link}"),
+        None => notice.to_owned(),
+    })
+}
+
 /// A failed refresh can arrive as "other". Only the client's complete
 /// instruction to sign back in counts, and only on a terminal error.
-fn codex_refusal(error: &Value) -> Option<FailureKind> {
+fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     if codex_usage_limit(error) {
-        return Some(FailureKind::UsageLimit);
+        return Some((
+            FailureKind::UsageLimit,
+            "Codex usage limit reached".to_owned(),
+        ));
     }
+    if let Some(notice) = codex_hold(error) {
+        return Some((FailureKind::AccountHeld, notice));
+    }
+    let expired = || (FailureKind::SignInExpired, CODEX_SIGN_IN_EXPIRED.to_owned());
     let info = &error["codex_error_info"];
     if info == "unauthorized" || codex_http_status(info).is_some_and(|status| status == 401) {
-        return Some(FailureKind::SignInExpired);
+        return Some(expired());
     }
     if !info.is_null() && info != "other" {
         return None;
@@ -512,7 +618,7 @@ fn codex_refusal(error: &Value) -> Option<FailureKind> {
     if rest
         == " because you have since logged out or signed in to another account. Please sign in again."
     {
-        return Some(FailureKind::SignInExpired);
+        return Some(expired());
     }
     let why = rest.strip_suffix(". Please log out and sign in again.")?;
     matches!(
@@ -521,16 +627,10 @@ fn codex_refusal(error: &Value) -> Option<FailureKind> {
             | " because your refresh token was already used"
             | " because your refresh token was revoked"
     )
-    .then_some(FailureKind::SignInExpired)
+    .then(expired)
 }
 
-fn codex_summary(error: &Value, kind: FailureKind) -> String {
-    match kind {
-        FailureKind::UsageLimit => return "Codex usage limit reached".to_owned(),
-        FailureKind::AccountHeld => return "Codex account on hold".to_owned(),
-        FailureKind::SignInExpired => return CODEX_SIGN_IN_EXPIRED.to_owned(),
-        FailureKind::Transient => {}
-    }
+fn codex_transient_summary(error: &Value) -> String {
     match &error["codex_error_info"] {
         Value::String(kind) => match kind.as_str() {
             "server_overloaded" => "Codex server overloaded",
@@ -635,7 +735,7 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// activity, or completion that replied answers it. A `stream_error` is
 /// Codex reconnecting, not a failed turn.
 ///
-/// A usage limit or expired sign-in also counts when its bare `error` event
+/// A usage limit, account hold, or expired sign-in also counts when its bare `error` event
 /// is the last word so far. The tail may begin mid-file. An incomplete
 /// last line postpones the decision.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
@@ -789,23 +889,26 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
         bare_completion = false;
         let at_ms = record_ms(&row["timestamp"]);
         let Some(latest) = &mut latest else {
-            let kind = if codex_transient(error) {
-                FailureKind::Transient
-            } else if loose_error {
+            let (kind, summary) = if let Some(refusal) = codex_refusal(error) {
+                if loose_error {
+                    return None;
+                }
+                refusal
+            } else if codex_transient(error) {
+                (FailureKind::Transient, codex_transient_summary(error))
+            } else {
                 return None;
-            } else {
-                codex_refusal(error)?
             };
-            let cause: &[u8] = if kind == FailureKind::SignInExpired {
-                b"auth"
-            } else {
-                &[]
+            let cause: &[u8] = match kind {
+                FailureKind::AccountHeld => summary.as_bytes(),
+                FailureKind::SignInExpired => b"auth",
+                _ => &[],
             };
             let failure = TurnFailure {
                 id: failure_id("codex", &row["timestamp"], cause, line),
                 kind,
                 at_ms: at_ms.unwrap_or(0),
-                summary: codex_summary(error, kind),
+                summary,
                 recent: 1,
             };
             if kind != FailureKind::Transient {

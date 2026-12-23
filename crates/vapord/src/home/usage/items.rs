@@ -380,8 +380,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_deactivated_codex_account_gets_one_notice_without_a_sign_in_action() {
+        let reason = "Your account has been deactivated. https://help.openai.com/";
+        check_login_item(
+            login("codex:work", 0, 0),
+            reason,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: reason.into(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn an_expired_codex_sign_in_opens_one_item_until_the_login_returns() {
-        check_sign_in_item(
+        check_login_item(
             login("codex:work", 0, 0),
             vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED,
             vapor_providers::onboarding::signed_out_of_codex(),
@@ -391,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_antigravity_sign_in_opens_one_item_until_the_login_returns() {
-        check_sign_in_item(
+        check_login_item(
             AccountRecord {
                 provider: vapor_proto::ProviderKind::Antigravity,
                 ..login("antigravity:local", 0, 0)
@@ -402,10 +416,10 @@ mod tests {
         .await;
     }
 
-    async fn check_sign_in_item(
+    async fn check_login_item(
         mut original: AccountRecord,
         reason: &str,
-        signed_out: AccountReadiness,
+        expected: AccountReadiness,
     ) {
         let state = DaemonState::new(Default::default(), None, None);
         let now = DaemonState::now_secs();
@@ -435,20 +449,37 @@ mod tests {
         };
         report(&vapor_proto::SessionId("other".into())).await;
         assert!(texts(&state).is_empty());
+        let held = vapor_providers::interrupted::provider_hold(original.provider, reason);
         for _ in 0..2 {
             report(&lease.session_id).await;
             look(&state, now).unwrap();
             let row = state.account(id).await.unwrap();
-            assert_eq!(row.readiness, signed_out);
+            assert_eq!(row.readiness, expected);
             assert_eq!(row.usage, original.usage);
             assert_eq!(texts(&state).len(), 1);
             let need = needs::read(&state).remove(0);
             let Reply::One { answers } = need.reply else {
-                panic!("missing sign-in action")
+                panic!("missing login actions")
             };
-            assert_eq!(answers[0].label, "Sign in");
+            if held {
+                assert!(need.text.contains(reason));
+                assert!(!crate::auto_claim::unattended_allowed(&row));
+                assert_eq!(answers.len(), 1);
+                assert_eq!(answers[0].label, "Dismiss");
+            } else {
+                assert_eq!(answers[0].label, "Sign in");
+            }
         }
-        state.upsert_account(original).await.unwrap();
+        if held {
+            state
+                .ledger()
+                .write()
+                .await
+                .observe_account_readiness(id, AccountReadiness::Ready)
+                .unwrap();
+        } else {
+            state.upsert_account(original).await.unwrap();
+        }
         look(&state, now).unwrap();
         assert!(texts(&state).is_empty());
     }

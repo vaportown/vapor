@@ -8441,6 +8441,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
+    fn real_pty_codex_moves_off_a_deactivated_account_without_claiming_a_reset() {
+        check_rollout_limit(RolloutLimit::AccountHeld);
+    }
+
     fn real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset() {
         check_rollout_limit(RolloutLimit::SignInExpired);
     }
@@ -8603,6 +8607,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Append,
         UnknownScreen,
         SignInExpired,
+        AccountHeld,
         Question,
         QueuedQuestion,
         RedrawDuringAdmission,
@@ -8758,7 +8763,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             || rewritten
             || matches!(
                 case,
-                RolloutLimit::UnknownScreen | RolloutLimit::SignInExpired | RolloutLimit::Resumed
+                RolloutLimit::UnknownScreen
+                    | RolloutLimit::SignInExpired
+                    | RolloutLimit::AccountHeld
+                    | RolloutLimit::Resumed
             );
         let publish = format!(
             "exec 3>&-\nmv '{}' '{}'",
@@ -8907,11 +8915,13 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
             ),
-            RolloutLimit::SignInExpired => format!("cat '{}'", frame_file(&dir, "expired", samples::CODEX_IDLE)),
+            RolloutLimit::SignInExpired | RolloutLimit::AccountHeld => format!("cat '{}'", frame_file(&dir, "expired", samples::CODEX_IDLE)),
             RolloutLimit::UnknownScreen | RolloutLimit::Resumed => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
-        let result = if case == RolloutLimit::SignInExpired {
+        let result = if case == RolloutLimit::AccountHeld {
+            r#""last_agent_message":null,"error":{"message":"Your account has been deactivated.","codex_error_info":"unauthorized"}"#
+        } else if case == RolloutLimit::SignInExpired {
             r#""last_agent_message":null,"error":{"message":"Your access token could not be refreshed. Please log out and sign in again.","codex_error_info":"unauthorized"}"#
         } else if warning {
             r#""last_agent_message":"Ready to publish.""#
@@ -9213,15 +9223,22 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             .count();
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
-        if case == RolloutLimit::SignInExpired {
+        let login_refusal = match case {
+            RolloutLimit::SignInExpired => {
+                Some(vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED)
+            }
+            RolloutLimit::AccountHeld => Some("Your account has been deactivated."),
+            _ => None,
+        };
+        if let Some(expected) = login_refusal {
             assert!(events.lock().unwrap().iter().any(|event| matches!(event,
                 PoolEvent::LimitHit { reason, resolved_by_reset: false, .. }
-                if reason == vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED
+                if reason == expected
             )));
         }
         assert_eq!(
             claims.load(Ordering::SeqCst),
-            u64::from(refused && case != RolloutLimit::SignInExpired)
+            u64::from(refused && login_refusal.is_none())
         );
         if resumed
             || typing_at_launch
@@ -11184,6 +11201,7 @@ exit 8
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
         real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset,
+        real_pty_codex_moves_off_a_deactivated_account_without_claiming_a_reset,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_input_during_admission_stays_with_the_original,

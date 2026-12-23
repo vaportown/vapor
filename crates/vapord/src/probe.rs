@@ -465,6 +465,17 @@ pub(crate) async fn probe_observations(
                         account.readiness = vapor_providers::onboarding::signed_out_of_codex();
                         return Some((idx, Observation::without_meter(account)));
                     }
+                    // The RPC checks the account on both sides of the meter request.
+                    // Neither a sign-in alone nor an empty response lifts a hold.
+                    if vapor_providers::interrupted::account_held(&account)
+                        && read.as_ref().is_ok_and(|r| {
+                            r.verified_chatgpt
+                                && (r.account_id.is_some() || r.email.is_some())
+                                && (r.usage.five_hour.is_some() || r.usage.weekly.is_some())
+                        })
+                    {
+                        account.readiness = vapor_proto::AccountReadiness::Ready;
+                    }
                     read.map_err(|why| failed(&why)).ok().map(|r| {
                         let identity = if collect_identity
                             && unique_profile
@@ -3714,6 +3725,36 @@ done
             .await
             .unwrap();
         assert_eq!(snap.accounts[0].readiness, AccountReadiness::Ready);
+
+        // A provider hold survives both a failed read and a cached meter.
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account has been deactivated.".into(),
+        };
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger
+                .observe_account_readiness(&account.id, held.clone())
+                .unwrap();
+            ledger.clear_account_usage(&account.id).unwrap();
+        }
+        fs::create_dir_all(home.join(".config/vapor")).unwrap();
+        fs::write(home.join(".config/vapor/usage.json"),
+            r#"{"providers":{"codex":{"accounts":[{"id":"default","five_hour":{"usedPercent":5}}]}}}"#).unwrap();
+        for (bin, expected) in [
+            ("missing-codex", held),
+            (codex_bin.to_str().unwrap(), AccountReadiness::Ready),
+        ] {
+            let snap = state
+                .probe_local_usage_with_home_and_bins(&home, "missing-agy", "missing-claude", bin)
+                .await
+                .unwrap();
+            assert_eq!(snap.accounts[0].readiness, expected);
+            if bin == "missing-codex" {
+                let cached = snap.accounts[0].usage.as_ref().unwrap();
+                assert_eq!(cached.five_hour.as_ref().unwrap().used, BasisPoints(500));
+            }
+        }
 
         let _ = fs::remove_dir_all(&home);
     }

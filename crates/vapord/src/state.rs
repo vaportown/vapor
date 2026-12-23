@@ -2413,8 +2413,10 @@ impl DaemonState {
                     .store(true, Ordering::Release);
                 self.mission_accounts_changed();
                 if held {
-                    self.forget_claude_login(account_id);
-                    self.forget_resets(account_id);
+                    if provider == ProviderKind::Claude {
+                        self.forget_claude_login(account_id);
+                        self.forget_resets(account_id);
+                    }
                     crate::home::usage::items::provider_held(self, &account, reason);
                 } else if provider == ProviderKind::Claude {
                     crate::claude_login::notify(self, account_id, &account.label, now, None);
@@ -3101,8 +3103,11 @@ impl DaemonState {
                     let left = account.provider == ProviderKind::Codex
                         && account.readiness == codex_out
                         && current.readiness == before.readiness;
-                    let came_back =
-                        native && *vapor_core::lease::provider_readiness(current) == codex_out;
+                    let hold_lifted = native
+                        && account.readiness == AccountReadiness::Ready
+                        && vapor_providers::interrupted::account_held(current);
+                    let came_back = hold_lifted
+                        || native && *vapor_core::lease::provider_readiness(current) == codex_out;
                     let update_claude_readiness = account.provider == ProviderKind::Claude
                         && account.readiness != current.readiness;
                     if left {
@@ -3117,6 +3122,12 @@ impl DaemonState {
                         .any(|a| a.provider == ProviderKind::Codex && a.id != account.id);
                     if came_back && several {
                         // Someone may have signed in to the login of another profile.
+                        if hold_lifted {
+                            updated = ledger.observe_account_readiness(
+                                &account.id,
+                                vapor_providers::onboarding::checking_codex_seat(),
+                            );
+                        }
                         needs_seat_comparison = true;
                     } else if came_back {
                         let ready = AccountReadiness::Ready;
@@ -3531,6 +3542,7 @@ impl DaemonState {
                         Some(self.host_id()),
                         &hostname,
                     )
+                    && !vapor_providers::interrupted::account_held(row)
                     && (requester == vapor_providers::codex_rpc::ClaimRequester::Person
                         || crate::auto_claim::unattended_allowed(row))
             })

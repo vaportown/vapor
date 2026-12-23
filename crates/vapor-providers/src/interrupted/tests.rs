@@ -712,6 +712,99 @@ fn a_codex_turn_that_lost_its_sign_in_needs_another_login() {
 }
 
 #[test]
+fn codex_account_holds_take_precedence_over_refreshing_the_login() {
+    let message = "Your account has been deactivated.";
+    let response = json!({"error":{
+        "code":"account_deactivated",
+        "message":format!("{message} Contact https://help.openai.com/ for assistance. Reference: private")
+    }});
+    let http = format!("unexpected status 401 Unauthorized: {response}, url: private");
+    let notice = format!("{message} https://help.openai.com/");
+    let error = |info: Value, message: &str| {
+        codex(
+            5_000,
+            json!({"type":"error","codex_error_info":info,"message":message}),
+        )
+    };
+    for (row, expected) in [
+        (error(json!("unauthorized"), &http), notice.as_str()),
+        (
+            error(
+                json!({"http_connection_failed":{"http_status_code":403}}),
+                CODEX_WORKSPACE_ACCESS,
+            ),
+            CODEX_WORKSPACE_ACCESS,
+        ),
+        (
+            error(json!("account_deactivated"), "private"),
+            "account_deactivated",
+        ),
+        (
+            error(
+                json!("other"),
+                r#"unexpected status 403 Forbidden: {"detail":{"code":"workspace_deactivated"}}"#,
+            ),
+            "workspace_deactivated",
+        ),
+        (
+            codex(
+                5_000,
+                json!({"type":"task_complete", "error":{
+                    "codex_error_info":"other","message":"Your account has been suspended."
+                }}),
+            ),
+            "Your account has been suspended.",
+        ),
+    ] {
+        let text = lines(std::slice::from_ref(&row));
+        let failure = codex_turn_failure(&text).unwrap();
+        well_formed(&failure);
+        assert_eq!(failure.kind, FailureKind::AccountHeld);
+        assert_eq!(failure.summary, expected);
+        assert!(provider_hold(vapor_proto::ProviderKind::Codex, expected));
+        assert!(!provider_hold(vapor_proto::ProviderKind::Claude, expected));
+        assert!(matches!(
+            decide(&failure, &[], None, NOW_MS),
+            LeaveToPerson(_)
+        ));
+        assert_ne!(
+            failure.id,
+            codex_turn_failure(&lines(&[failed(5_000, json!("unauthorized"))]))
+                .unwrap()
+                .id
+        );
+        assert_eq!(codex_turn_failure(text.trim_end()), None);
+        assert_eq!(codex_turn_failure(&lines(&[row, started(1_000)])), None);
+    }
+    for event in [
+        "user_message",
+        "agent_message",
+        "exec_command_end",
+        "stream_error",
+    ] {
+        let row = codex(5_000, json!({"type":event, "message":http}));
+        assert_eq!(codex_turn_failure(&lines(&[row])), None);
+    }
+    for words in [
+        "Forbidden",
+        "Tool reported: Your account has been deactivated.",
+        "unexpected status 403 Forbidden: {",
+        "Your account has been deactivated.example",
+    ] {
+        let row = error(
+            json!({"http_connection_failed":{"http_status_code":403}}),
+            words,
+        );
+        assert_eq!(codex_turn_failure(&lines(&[row])), None);
+    }
+    let row = error(
+        json!("other"),
+        &format!("{message} https://help.openai.com.example.test/"),
+    );
+    assert_eq!(codex_turn_failure(&lines(&[row])).unwrap().summary, message);
+}
+
+#[test]
 fn only_a_terminal_codex_error_can_report_a_failed_refresh() {
     let changed = codex(
         5_000,
