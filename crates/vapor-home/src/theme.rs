@@ -60,6 +60,10 @@ impl Rgb {
 /// Vapor's orange. It marks the row with the text cursor or the highlight, and nothing else.
 pub const ACCENT: Rgb = Rgb([232, 93, 42]);
 
+/// What an edit added and removed. Both are softer than the red that asks for something.
+const GREEN: Rgb = Rgb([62, 152, 87]);
+const RED: Rgb = Rgb([205, 84, 90]);
+
 /// What small gray text needs, with a little to spare over the 4.5 of WCAG.
 const READABLE: f32 = 4.6;
 
@@ -86,15 +90,30 @@ impl Colors {
         self.paper.toward(self.ink, share)
     }
 
-    /// Red for what failed or runs out: darker on a light background, lighter on a dark one.
+    /// Red for what failed or runs out.
     pub fn alarm(self) -> Rgb {
-        let red = Rgb([214, 48, 49]);
+        self.readable(Rgb([214, 48, 49]))
+    }
+
+    /// Soft words, or the same gray as other words where the theme has less contrast.
+    fn quiet(self) -> Rgb {
+        let soft = self.shade(0.7);
+        if soft.contrast(self.paper) >= READABLE {
+            soft
+        } else {
+            self.gray()
+        }
+    }
+
+    /// This color, only as much darker on a light background, or lighter on a dark one, as it
+    /// has to be for words.
+    fn readable(self, color: Rgb) -> Rgb {
         let far = [Rgb([0; 3]), Rgb([255; 3])]
             .into_iter()
             .max_by(|a, b| a.contrast(self.paper).total_cmp(&b.contrast(self.paper)))
             .unwrap_or(self.ink);
         (0..=20_u8)
-            .map(|step| red.toward(far, f32::from(step) / 20.0))
+            .map(|step| color.toward(far, f32::from(step) / 20.0))
             .find(|c| c.contrast(self.paper) >= READABLE)
             .unwrap_or(far)
     }
@@ -176,6 +195,10 @@ impl Theme {
                     ..plain
                 },
             },
+            Tone::Quiet => self.shades().map_or(plain, |c| ink(c.quiet())),
+            // Without colors, the sign before the words says it.
+            Tone::Added => self.shades().map_or(plain, |c| ink(c.readable(GREEN))),
+            Tone::Removed => self.shades().map_or(plain, |c| ink(c.readable(RED))),
             Tone::On => match self.shades() {
                 Some(c) => Look {
                     paper: Some(Paint::Rgb(c.ink)),
@@ -299,7 +322,11 @@ mod tests {
             let gray = colors.gray().contrast(paper);
             // A theme that is hard to read by itself isn't made worse.
             prop_assert!(gray >= READABLE || colors.gray() == ink, "{gray}");
-            prop_assert!(colors.alarm().contrast(paper) >= 4.5);
+            let quiet = colors.quiet().contrast(paper);
+            prop_assert!(quiet >= READABLE || colors.quiet() == ink, "{quiet}");
+            for color in [colors.alarm(), colors.readable(GREEN), colors.readable(RED)] {
+                prop_assert!(color.contrast(paper) >= 4.5, "{color:?}");
+            }
         }
     }
 }

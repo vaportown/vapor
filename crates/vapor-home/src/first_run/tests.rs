@@ -19,6 +19,9 @@ const WIDE: Cx = Cx {
     focused: true,
     now: 0,
     utc_offset: 0,
+    room: None,
+    tiles: false,
+    beside: None,
 };
 
 fn here(claude: Found, codex: Found, antigravity: Found) -> Here {

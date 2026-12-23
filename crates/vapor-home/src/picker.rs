@@ -776,6 +776,9 @@ pub(crate) mod tests {
         focused: true,
         now: crate::sample::NOW,
         utc_offset: 0,
+        room: None,
+        tiles: false,
+        beside: None,
     };
 
     /// The day of the drawings, with room for every model.
