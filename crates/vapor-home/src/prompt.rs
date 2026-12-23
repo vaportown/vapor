@@ -1622,6 +1622,30 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
 
+    // [prompt.used-up]
+    #[test]
+    fn the_choice_and_enter_explain_a_hold_and_keep_the_prompt() {
+        for cols in [40, 60, 80] {
+            let mut t = Try::new();
+            t.cx.width = Margins::of(cols).width;
+            picker::tests::hold_claude(&mut t.home, None);
+            assert!(t.drawn(cols).contains("on hold"));
+            t.press("enter");
+            assert_eq!(t.line(), "Every login for Opus is on hold.");
+            assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
+
+            // A hold on Claude doesn't explain a limit on Codex.
+            for model in &mut t.home.models[1].models {
+                model.room = Room::UsedUp { until: None };
+            }
+            t.press("@sol space");
+            assert!(t.line().contains("no room"));
+            t.press("enter");
+            assert_eq!(t.line(), "No login has room for Sol.");
+            assert!(t.sent.is_empty());
+        }
+    }
+
     #[test]
     fn a_prompt_that_did_not_start_comes_back_with_its_choice() {
         let mut t = Try::new();

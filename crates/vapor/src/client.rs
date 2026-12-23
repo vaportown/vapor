@@ -971,6 +971,16 @@ impl VaporClient {
             .snapshot()
     }
 
+    /// A missing row in the fallback file cannot authorize deleting a profile.
+    /// A standalone client has only the local pool, which it rereads from disk.
+    pub(crate) async fn snapshot_for_cleanup(&self) -> Result<PoolSnapshot, String> {
+        let mut direct = self.clone();
+        if direct.endpoint.is_some() {
+            direct.fallback = None;
+        }
+        direct.snapshot().await
+    }
+
     /// Triggers an immediate probe on `vapord` (`POST /v1/probe`) and returns the refreshed
     /// `PoolSnapshot`, falling back to `self.snapshot().await` if the daemon is unreachable.
     pub async fn probe(&self) -> Result<PoolSnapshot, String> {
