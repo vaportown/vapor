@@ -430,7 +430,7 @@ def settings(home):
     home.say("config.toml after the way back:", [line for line in config.read_text().splitlines() if line not in CONFIG.splitlines()])
     me.update()
     until(lambda: {**kept(), "other-clients": False} == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
-    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off", finding="37 of the rehearsal")
+    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off")
     home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
     me.all_well()
 
@@ -623,7 +623,7 @@ def missions_at_work(home):
         home.check(len(lines(name, words)) == 1, f"“{words}” stands in the log of “{name}” {len(lines(name, words))} times")
     state, line, _ = now_missions(me)["roof"]
     home.check(state == "paused" and "previous version" in line, f"a mission whose session ended in the old version is {state} with “{line}”")
-    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}", finding="38 of the rehearsal")
+    home.check("brief changed" not in line, f"nobody changed the brief of this mission, and Vapor says: {line}")
     passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
     home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")
     screen.picture("missions-in-the-end")
