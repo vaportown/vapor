@@ -900,11 +900,15 @@ impl Prompt {
     // ---- Keys ----
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let enter = key == Key::plain(Code::Enter);
         // The words came with this key, so nobody has read them yet.
-        if self.hear(home, cx) && key == Key::plain(Code::Enter) {
+        if self.hear(home, cx) && enter {
             return Did::Done;
         }
-        if ready(home) || self.voice.is_open() {
+        // Whoever goes on while the last words come has the keys back. An open list keeps its
+        // Enter then, and only a start waits for the words.
+        let back = self.voice.is_open() && self.voice.now().is_none();
+        if (ready(home) || self.voice.is_open()) && !(enter && back) {
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
                 self.under = Under::Nothing;
@@ -925,6 +929,7 @@ impl Prompt {
         if let Under::Folders(..) = self.under {
             return self.press_in_folders(key, home, cx);
         }
+        let list = !matches!(self.under, Under::Nothing);
         if let Some(did) = self.press_in_names(key, home) {
             return did;
         }
@@ -933,6 +938,10 @@ impl Prompt {
                 return Did::And(Then::Focus(Which::Setup));
             }
             Code::Enter if plain && self.new_row() => self.typed(home),
+            // A choice in a list waits for the next prompt when nothing is written yet.
+            Code::Enter if plain && !(list && self.blank()) && self.voice.wait() => {
+                self.under = Under::Nothing;
+            }
             Code::Enter if plain => return self.start(home, cx),
             Code::Tab if plain => match &self.under {
                 Under::Models(_) => self.under = Under::Nothing,
