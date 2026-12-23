@@ -506,10 +506,6 @@ impl CodexHistory {
         self.public.add_replies(self.forms.take_replies());
     }
 
-    fn record(&mut self, record: &Value) {
-        self.record_line(record, "", ReviewRowKind::Keep);
-    }
-
     fn record_line(&mut self, record: &Value, line: &str, row_kind: ReviewRowKind) {
         let item = record.get("payload").unwrap_or(record);
         let kind = item["type"].as_str();
@@ -1110,6 +1106,12 @@ mod tests {
     use vapor_proto::{AccountId, AccountReadiness};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    impl CodexHistory {
+        pub(super) fn record(&mut self, record: &Value) {
+            self.record_line(record, "", ReviewRowKind::Keep);
+        }
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);

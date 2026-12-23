@@ -2,7 +2,6 @@
 # Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
 set -euo pipefail
 out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
-# Code that waits for another lane is unused for a while. The full CI still reports it.
 # These crates take longest to compile, so their tests get a job of their own.
 daemon=(vapord vapor-store)
 
@@ -140,11 +139,11 @@ case "$1" in
     # The release builds use --locked, and the steps below would change the file without a word.
     step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
     step fmt cargo fmt --all -- --check || failed=1
-    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code && complete || failed=1
+    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1
     exit "$failed" ;;
   mac)
     : > "$out"; failed=0
-    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
+    step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings
     step build-mac cargo test --workspace --no-run --message-format=short
     complete
     step tests-mac cargo test --workspace --no-fail-fast || failed=1
