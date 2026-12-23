@@ -240,8 +240,18 @@ impl Work<'_> {
         }
         held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
         let full = match (limit.filter(|_| active), self.view.seen.week) {
-            // Vapor started a moment ago, and still counts.
-            (Some(_), None) => return,
+            // Vapor started a moment ago, and still counts. What held the mission back still
+            // does, unless its time is over or somebody has raised the limit.
+            (Some(limit), None) => {
+                let now = self.view.now;
+                if held
+                    .full
+                    .is_none_or(|full| limit <= full.limit && now < full.until)
+                {
+                    return;
+                }
+                None
+            }
             (Some(limit), Some(week)) => {
                 let until = week.until(limit);
                 until.map(|until| (Full { limit, until }, week))
