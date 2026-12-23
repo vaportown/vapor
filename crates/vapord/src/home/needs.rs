@@ -14,7 +14,7 @@ pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
 use super::{No, Reply, sessions, touch};
 use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
-use menus::Shown;
+use menus::{Delivery, Shown};
 use serde_json::json;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
@@ -34,6 +34,7 @@ const ALLOW: &str = "allow_once";
 const REJECT: &str = "reject_once";
 
 const CHANGED: &str = "It changed. Open the session.";
+const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
 
 /// In the order to answer them: what stops an agent, then what waited longest. What the person
 /// put off comes last, in the order they put it off.
@@ -241,12 +242,9 @@ pub(crate) async fn answer(
         Given::One(id) if id == REJECT => false,
         _ => return Err(No::new(Refusal::Changed, CHANGED)),
     };
-    if state
-        .notifications()
-        .menus
-        .press(session, &seen, allow)
-        .await
-    {
+    let notes = state.notifications();
+    let delivered = notes.menus.press(session, &seen, allow).await;
+    if delivered == Delivery::Pressed {
         let state = state.clone();
         crate::spawn_background(async move {
             // The prompt comes back when the client asks for the same thing again.
@@ -257,7 +255,10 @@ pub(crate) async fn answer(
     }
     // Someone may have answered in the pane.
     find(state, need).await?;
-    Err(No::new(Refusal::Changed, CHANGED))
+    Err(match delivered {
+        Delivery::Unknown => No::new(Refusal::Failed, UNSURE),
+        _ => No::new(Refusal::Changed, CHANGED),
+    })
 }
 
 /// Puts an item last. The time only says in which order, so it comes after every other one, also
