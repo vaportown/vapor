@@ -110,14 +110,15 @@ fn vapor_goes_to_the_screen_in_rex_only_from_a_pane_of_rex() {
 
     let (listener, at) = listener();
     let asked = std::thread::spawn(move || {
-        let shown = async { link(at).show(Some("b".into())).await };
+        let (pane, folder) = (Some("b".into()), Some("/src/site".into()));
+        let shown = async { link(at).show(pane, folder).await };
         runtime().unwrap().block_on(shown)
     });
     let (mut socket, head, body) = accept(&listener);
     is_from_this_screen(&head);
     let request: HomeRequest = serde_json::from_slice(&body).unwrap();
-    let from = Some("b".to_owned());
-    assert_eq!(request, HomeRequest::Show { from });
+    let (from, folder) = (Some("b".to_owned()), Some("/src/site".to_owned()));
+    assert_eq!(request, HomeRequest::Show { from, folder });
     answer(
         &mut socket,
         200,
@@ -126,6 +127,18 @@ fn vapor_goes_to_the_screen_in_rex_only_from_a_pane_of_rex() {
     drop(socket);
     let shown = ("g".to_owned(), Some("Look there.".to_owned()));
     assert_eq!(asked.join().unwrap(), Ok(shown));
+}
+
+#[test]
+fn the_whole_home_folder_is_no_folder_for_a_prompt() {
+    let folder = tempfile::tempdir().unwrap();
+    let home = folder.path().join("home");
+    let (work, alias) = (home.join("work"), folder.path().join("alias"));
+    std::fs::create_dir_all(&work).unwrap();
+    std::os::unix::fs::symlink(&home, &alias).unwrap();
+    let typed_in = |shell: &PathBuf| work_folder(shell.clone(), Some(alias.clone()));
+    assert_eq!([&home, &alias].map(typed_in), [None, None]);
+    assert_eq!(typed_in(&work), work.to_str().map(str::to_owned));
 }
 
 fn is_all(message: FromDaemon) -> bool {
