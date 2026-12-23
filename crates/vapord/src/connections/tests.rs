@@ -454,8 +454,9 @@ async fn an_inbox_answers_its_session_and_the_person_and_the_archive_only_the_pe
             ("GET", inbox.clone(), 200),
             ("POST", format!("{inbox}/none"), 404),
             ("DELETE", inbox, 204),
+            ("PUT", format!("/v1/sessions/{session}/sight"), 204),
         ] {
-            let body = json!({"outcome": "sent"});
+            let body = json!({"outcome": "sent", "count": 1});
             let (status, _) = send(&state, (method, &path), token, peer, &body).await;
             let expected = if answers { done } else { 403 };
             assert_eq!(status, expected, "{method} {session} {token:?} {peer:?}");

@@ -35,6 +35,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod sight;
 mod turn;
 mod wish;
 use program_status::ReportedStatuses;
@@ -2714,6 +2715,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_retry_wait: Option<Box<dyn Fn() + Send + Sync>>,
     on_event: Option<ReportCallback>,
     limit_record: RefCell<Option<limit_record::Current>>,
+    sight: sight::Teller,
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
     /// Decides post-turn follow-ups in place of the configured judges. For tests.
@@ -2792,6 +2794,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_handoff: None,
             on_event: None,
             limit_record: RefCell::default(),
+            sight: Default::default(),
             on_retry_wait: None,
             judge: None,
             followup_judge: None,
@@ -6481,6 +6484,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 self.emit_event(event);
             }
+            self.tell_sight(&active, now);
             if let Some(title) = context.take_title(Some(now)) {
                 context.facts.task = Some(title.clone());
                 self.emit_event(PoolEvent::SessionTitle {

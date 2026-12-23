@@ -8,6 +8,7 @@
 
 mod change;
 mod pull;
+mod sights;
 
 use super::recent::View;
 use std::collections::HashMap;
@@ -18,6 +19,8 @@ use vapor_providers::recent::Doing;
 
 pub(super) use change::{Change, Changes};
 pub(super) use pull::{Pull, Pulls};
+pub(super) use sights::Sights;
+pub(crate) use sights::sight;
 
 /// What passes sooner than this never shows.
 const STANDS: Duration = Duration::from_secs(1);
@@ -30,8 +33,10 @@ const AFTER: Secs = 10;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Facts {
     pub(super) change: Option<Change>,
+    pub(super) steps: Vec<Live>,
     pub(super) pull: Option<Pull>,
     pub(super) doing: Option<Doing>,
+    pub(super) beside: u32,
 }
 
 /// The lines of what one screen shows.
@@ -133,12 +138,17 @@ impl Line {
             self.calm = Calm::default();
             return Some(vec![change]);
         }
+        let mut live = if working {
+            facts.steps.clone()
+        } else {
+            Vec::new()
+        };
         // A pull request goes on, or ends, after the turn.
-        let pull = facts.pull.and_then(|pull| pull.live(clock));
-        let mut live = Vec::from_iter(pull);
+        live.extend(facts.pull.and_then(|pull| pull.live(clock)));
         if working {
             let doing = self.calm.show(doing, now, clock);
             live.extend(doing.map(Live::Doing));
+            live.extend((facts.beside > 0).then_some(Live::Beside(facts.beside)));
         } else {
             // It waits, for a prompt or for an answer. The next turn begins anew.
             self.calm = Calm::default();
