@@ -493,11 +493,16 @@ fn a_rollout_says_in_its_first_line_whom_it_helps() {
     let mut other = codex_meta("other", None);
     other["payload"]["session_id"] = json!("other");
     other["payload"]["forked_from_id"] = json!(OWN);
+    // A helper's helper names the conversation where all of it began, too.
     write("a.jsonl", &[codex_meta("helper", Some(OWN))]);
+    write("f.jsonl", &[codex_meta("its helper", Some("helper"))]);
     write("b.jsonl", &[side]);
     write("c.jsonl", &[other]);
     write("d.jsonl.zst", &[]);
     write("e.jsonl", &[]);
+    // A folder that is as old as this isn't listed again without a reason.
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    File::open(&day).unwrap().set_modified(past).unwrap();
     let mut helpers = Helpers::default();
     let reader = Reader::new(Writer::Codex, OWN);
     let mut look = || {
@@ -506,7 +511,8 @@ fn a_rollout_says_in_its_first_line_whom_it_helps() {
         let its = its.into_iter().map(|(_, reader)| reader.own);
         its.collect::<std::collections::BTreeSet<_>>()
     };
-    assert_eq!(look(), ["helper".to_owned(), "side".to_owned()].into());
+    let all = ["helper", "its helper", "side"];
+    assert_eq!(look(), all.map(String::from).into());
     assert_eq!(look(), [].into(), "they are known");
     // Codex was still at its first line.
     write("e.jsonl", &[codex_meta("late", Some(OWN))]);

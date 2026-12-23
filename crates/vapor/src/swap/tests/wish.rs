@@ -624,3 +624,125 @@ fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() 
         }
     }
 }
+
+/// Claude Code prefers each of these to the login in its folder, and the level in the shell to
+/// the one that its options name. The commands that the agent runs have all of them.
+#[test]
+fn a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it() {
+    const TEST: &str =
+        "swap::tests::wish::a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it";
+    const OPTIONS: &str = "VAPOR_TEST_SHELL_KEYS";
+    const SAY: &str = r#"printf '%s:%s,%s,%s,%s,%s;\r\n' "$1" "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-none}" "${CLAUDE_CODE_OAUTH_TOKEN-none}" "${CLAUDE_CODE_EFFORT_LEVEL-none}" "${FROM_OWN-none}""#;
+    let Some(options) = std::env::var_os(OPTIONS) else {
+        const LOGIN: &str = "none,none,none,none,none";
+        for (service, options, client, says_so) in [
+            ("https://api.anthropic.com", "--effort max", LOGIN, true),
+            // A program can read what this one prints.
+            ("", "--effort max -p hello", LOGIN, false),
+            // The person chose who pays, so everything stays as it is.
+            (
+                "https://gateway.example",
+                "--effort max",
+                "key,token,login,none,none",
+                false,
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let own = home.path().join("own.sh");
+            fs::write(&own, "export FROM_OWN=yes\n").unwrap();
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(OPTIONS, options)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+                .env("HOME", home.path())
+                .env("ANTHROPIC_API_KEY", "key")
+                .env("ANTHROPIC_AUTH_TOKEN", "token")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "login")
+                .env("ANTHROPIC_BASE_URL", service)
+                .env("CLAUDE_CODE_EFFORT_LEVEL", "low")
+                .env("CLAUDE_ENV_FILE", &own)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            assert!(ended.status.success(), "{said}");
+            assert!(said.contains(&format!("CLIENT:{client};")), "{said}");
+            assert!(said.contains("COMMAND:key,token,login,none,yes;"), "{said}");
+            let told = said.contains(vapor_providers::claude_payer::NOTICE);
+            assert_eq!(told, says_so, "{said}");
+        }
+        return;
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    write_script(
+        &home.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+    echo '{{"loggedIn":true,"authMethod":"claude.ai","email":"ann@example.com"}}'
+    exit 0
+fi
+say() {{ {SAY}; }}
+say CLIENT
+. "$CLAUDE_ENV_FILE"
+say COMMAND
+"#
+        ),
+    );
+    let store = LocalPoolStore::in_memory();
+    store
+        .upsert_account(login(&home, ProviderKind::Claude, "one"))
+        .unwrap();
+    let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+    config.extra_args = words(options.to_str().unwrap());
+    let out = BufWriter::default();
+    PtySessionRunner::new(config, store)
+        .run_with_writer(out.clone(), None)
+        .unwrap();
+    println!("{}", out.text());
+}
+
+/// `--continue` opens the last conversation of the folder as it ran, whichever login has it.
+#[test]
+fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
+    use ProviderKind::Claude;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let [one, two] = ["one", "two"].map(|name| login(dir.path(), Claude, name));
+    let store = LocalPoolStore::in_memory();
+    let older = "01a29d9f-6a00-7222-8333-000000000000";
+    for (login, id, age, effort, ultra) in [
+        (&one, older, 60, "medium", "ultra_effort_exit"),
+        (&two, CONVERSATION, 0, "max", "ultra_effort_enter"),
+    ] {
+        store.upsert_account(login.clone()).unwrap();
+        let folder = Path::new(login.config_dir.as_deref().unwrap());
+        let path = claude::conversation_path(folder, cwd, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [
+            json!({"type": "user", "message": {"role": "user", "content": "Paint the door."}}),
+            json!({"type": "attachment", "attachment": {"type": ultra}}),
+            json!({"type": "assistant", "effort": effort, "message": {"model": "claude-opus-5-6"}}),
+        ];
+        let rows = rows.map(|mut row| {
+            row["sessionId"] = id.into();
+            row["cwd"] = cwd.into();
+            format!("{row}\n")
+        });
+        fs::write(&path, rows.concat()).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    }
+    let mut config = RunnerConfig::new(Claude, cwd);
+    config.primer = false;
+    config.extra_args = words("--continue");
+    let mut runner = PtySessionRunner::new(config, store);
+    runner.name_what_continues();
+    runner.remember_what_it_resumes();
+    let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
+    assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");
+    let resumes = ["--resume", CONVERSATION];
+    assert!(argv.windows(2).any(|two| two == resumes), "{argv:?}");
+}
