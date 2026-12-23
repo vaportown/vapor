@@ -59,7 +59,3 @@ vapor-os = { workspace = true, features = ["secrets", "test-store"] }
 rusqlite = "0.41"
 tokio = { workspace = true, features = ["test-util"] }
 
-[[test]]
-name = "native_helper"
-harness = false
-

@@ -66,25 +66,6 @@ impl SessionsTable {
     }
 }
 
-/// Return the complete validated table that a native renderer can install atomically.
-#[cfg(feature = "surface")]
-#[uniffi::export]
-pub fn sessions_table_presentation(
-    document: Option<Vec<u8>>,
-) -> Result<Vec<u8>, crate::bindings::SurfaceError> {
-    let layout = match document {
-        None => SessionsTable::shipped(),
-        Some(bytes) => {
-            SessionsTable::parse(&bytes).ok_or_else(|| crate::bindings::SurfaceError::Invalid {
-                message: "Invalid Sessions layout".into(),
-            })?
-        }
-    };
-    serde_json::to_vec(&layout).map_err(|_| crate::bindings::SurfaceError::Invalid {
-        message: "Could not encode Sessions layout".into(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

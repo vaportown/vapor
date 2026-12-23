@@ -3867,7 +3867,7 @@ exec cat "$CLAUDE_CONFIG_DIR/usage.json"
             Some(now + 3_600)
         );
         assert_eq!(retained.weekly.as_ref().unwrap().used, BasisPoints(5400));
-        assert_eq!(single.mission_capacity_binding(&first.id, None).await, None);
+        assert_eq!(single.spare_capacity(&first.id, None).await, None);
         let readings = probe_observations(
             std::slice::from_ref(recent),
             &home,

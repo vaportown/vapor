@@ -439,7 +439,7 @@ fn dispatch(
             }
             let receive = matches!(action, Action::Receive(_));
             let enqueue = matches!(action, Action::Send(_));
-            let response = input.exchange(state, db, task, action, now)?;
+            let response = input.exchange(db, task, action, now)?;
             if receive {
                 live.prompt.send_replace(input.idle && !input.waiting);
             }
@@ -477,7 +477,6 @@ impl Offer {
 
     fn exchange(
         &mut self,
-        state: &DaemonState,
         db: &VaporStore,
         task: &TaskRecord,
         action: Action,
@@ -525,13 +524,7 @@ impl Offer {
                     && self.steer_turn.is_some()
                     && self.steer_turn == send.steer_turn
                     && self.prompt_revision == send.prompt_revision;
-                let (receipt, fresh) = state
-                    .with_text_check(|check| {
-                        let allowed = current && check(&send.text)?;
-                        Ok(db.reserve_steer(&send, allowed, now))
-                    })
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
-                    .map_err(storage)?;
+                let (receipt, fresh) = db.reserve_steer(&send, current, now).map_err(storage)?;
                 if fresh {
                     self.steering = Some(Steering {
                         send,
@@ -550,15 +543,7 @@ impl Offer {
                 {
                     return Err(Error::CONFLICT);
                 }
-                let receipt = state
-                    .with_text_check(|check| {
-                        if !check(&send.text)? {
-                            return Ok(Err(Refusal::Unavailable));
-                        }
-                        Ok(db.queue_input(&send, now))
-                    })
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
-                    .map_err(storage)?;
+                let receipt = db.queue_input(&send, now).map_err(storage)?;
                 if receipt.phase == Phase::Queued {
                     self.waiting = true;
                     if send.timing == Timing::Reply {
@@ -585,10 +570,7 @@ impl Offer {
                         && started.elapsed() < Duration::from_secs(8)
                         && self.steer_turn.is_some()
                         && self.steer_turn == send.steer_turn
-                        && self.prompt_revision == send.prompt_revision
-                        && state
-                            .with_text_check(|check| check(&send.text))
-                            .unwrap_or(false);
+                        && self.prompt_revision == send.prompt_revision;
                     if !permitted {
                         db.settle_input(
                             &self.target,
@@ -612,11 +594,8 @@ impl Offer {
                 if !self.idle || !self.waiting {
                     return Ok(answer(None::<ClaimedInput>));
                 }
-                let claim = state
-                    .with_text_check(|check| {
-                        Ok(db.claim_input(&self.target, &p.binding, now, check))
-                    })
-                    .map_err(|_| Error::SERVICE_UNAVAILABLE)?
+                let claim = db
+                    .claim_input(&self.target, &p.binding, now)
                     .map_err(storage)?;
                 self.reply = None;
                 if let Some(turn) = &claim {
