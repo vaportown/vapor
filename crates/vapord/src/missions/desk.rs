@@ -752,13 +752,17 @@ impl Desk {
                 continue;
             }
             let session = worker.and_then(|worker| worker.session.as_deref());
-            let merged = session.and_then(|id| self.merged(&db, id));
+            let source = session.and_then(|id| self.merge_source(&db, id));
             let folder = Path::new(&managed.mission.folder);
-            if !git::tidy(folder, &kept, merged.as_deref()) {
-                let reason = if merged.is_none() {
-                    "Vapor couldn't confirm which commit GitHub merged."
-                } else {
-                    "Git couldn't confirm a clean, unlocked worktree at the merged commit."
+            if !source.as_ref().is_some_and(|s| git::tidy(folder, &kept, s)) {
+                let reason = match source {
+                    None => "Vapor couldn't verify the worker's landing.",
+                    Some(git::Merge::Local) => {
+                        "Vapor couldn't verify a clean worktree and a local merge into the mission branch."
+                    }
+                    Some(git::Merge::GitHub(_)) => {
+                        "Git couldn't confirm a clean, unlocked worktree at the commit GitHub merged."
+                    }
                 };
                 let entry = NewEntry {
                     author: Author::Vapor,
@@ -779,12 +783,16 @@ impl Desk {
         }
     }
 
-    /// The commit that was merged from a worker's pull request.
-    fn merged(&self, db: &VaporStore, session: &str) -> Option<String> {
-        let landing = self.state.get_task(session)?.landing()?;
+    /// An unreadable landing must never look like a session without one.
+    fn merge_source(&self, db: &VaporStore, session: &str) -> Option<git::Merge> {
+        let task = self.state.get_task(session)?;
+        if !task.facets.contains_key(vapor_proto::LANDING_FACET) {
+            return Some(git::Merge::Local);
+        }
+        let landing = task.landing()?;
         let host = &self.state.host_id().0;
         let row = db.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
-        crate::landing::merged_head(&row, session, &landing)
+        crate::landing::merged_head(&row, session, &landing).map(git::Merge::GitHub)
     }
 }
 

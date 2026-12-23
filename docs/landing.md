@@ -21,4 +21,6 @@ Use `vapor land --cancel` to stop a watch. Cancelling cannot undo a completed me
 
 ## Check a mission worker’s branch
 
-After a worker finishes, Vapor checks that its branch and worktree still point to the commit GitHub reported as the pull request’s head at merge. If Vapor can’t verify the commit, it keeps both and records why in the mission log. This includes older watches that didn’t save the merged head.
+If a worker watched a pull request, Vapor checks that its branch and worktree still point to the head commit GitHub reported at merge. Older watches that didn’t save the merged head keep both.
+
+For a worker without a watch, Vapor checks whether the branch checked out in the mission folder contains the worker’s exact commit. Matching files alone don’t count. If Vapor can’t verify the merge, it keeps the worktree and branch and records why in the mission log.
