@@ -19,6 +19,8 @@ from home import MAC, Miss, Skip, comes, until
 HERE = Path(__file__).resolve().parent
 INSTALLER = HERE.parent / "install.sh"
 UPDATED = "Vapor was updated. Starting its new service. Your sessions go on."
+# What the programs under test answer. Each release answers only the format of its own screen.
+FORMAT = int(re.search(r"\bFORMAT: u32 = (\d+);", (HERE.parents[1] / "crates/vapor-proto/src/home.rs").read_text())[1])
 
 
 def program(pid):
@@ -168,8 +170,9 @@ print(json.dumps(answer))'
         return self.ask("POST", path, what)
 
     def feed(self):
-        """Everything that the new screen knows: the first line of its feed. Each version answers only its own format."""
-        number = 1 if self.version() == "0.8.0" else 2
+        """Everything that the new screen knows: the first line of its feed."""
+        version = self.version()
+        number = FORMAT if version == self.new else {"0.8.0": 1}.get(version, 2)
         return self.ask("GET", f"/v1/home/feed?format={number}", read=lambda answer: json.loads(answer.readline()))["all"]
 
     def version(self):
