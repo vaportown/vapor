@@ -825,8 +825,8 @@ pub(crate) fn routes(
         .route("/events/stream", get(events_stream))
         // The wrapper's reports sit behind the same guard, and take its token.
         .merge(crate::reports_v2::routes())
-        // So do the notification routes.
-        .merge(crate::notifications_v2::routes())
+        // So do the notification routes, which also check who reads.
+        .merge(crate::notifications_v2::routes().layer(axum::Extension(guard.clone())))
         .fallback(not_found);
     let routes = if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         routes.merge(crate::presence::routes()).merge(
