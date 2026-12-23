@@ -1041,7 +1041,7 @@ impl LivePty {
             },
         )?;
         pty.modes.feed(&carry.modes);
-        pty.review_route = carry.review_route.into();
+        pty.review_route = reviewer(carry.provider, carry.review_route.into());
         pty.resumed = carry.resumed.clone();
         pty.forks = carry.forks;
         pty.opening_history = carry.only_opened.then_some((0, 0));
@@ -8634,7 +8634,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && self.judge.is_none()
             && self.spawn_customizer.is_none()
         {
-            self.approval_control.hook_route()
+            reviewer(account.provider, self.approval_control.hook_route())
         } else {
             ReviewRoute::Terminal
         };
@@ -8673,6 +8673,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             left_out.then_some(mode::LEFT_OUT)
         };
         Ok((spec, review_route, launch_notice))
+    }
+}
+
+/// Who reviews what a client asks when its connection offers `route`. Antigravity draws its menu
+/// also after a yes of a hook, so its wrapper reviews that menu, as it does for Codex.
+fn reviewer(kind: ProviderKind, route: ReviewRoute) -> ReviewRoute {
+    match (kind, route) {
+        (ProviderKind::Antigravity, ReviewRoute::Native) => ReviewRoute::Terminal,
+        (_, route) => route,
     }
 }
 
@@ -11851,6 +11860,30 @@ mod tests {
         let account = old.account.clone();
         let new = LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
         assert_eq!(new.native_id.as_deref(), Some("second"));
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn a_client_that_is_taken_over_gets_a_reviewer_that_can_answer_it() {
+        for (kind, expected) in [
+            (ProviderKind::Claude, ReviewRoute::Native),
+            (ProviderKind::Antigravity, ReviewRoute::Terminal),
+        ] {
+            let (mut old, _tx, _, _) = idle_handoff_client();
+            old.provider = kind;
+            old.review_route = ReviewRoute::Native;
+            let mut account = old.account.clone();
+            account.provider = kind;
+            let size = TermSize {
+                rows: 24,
+                cols: 100,
+            };
+            let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+            let child = Box::new(FakeChild::default());
+            let new =
+                LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
+            assert_eq!(new.review_route, expected, "{kind:?}");
+        }
     }
 
     #[test]
@@ -17566,9 +17599,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 assert_eq!(&spec.argv[..2], [mode, "auto"]);
             }
             control.offer_hook(0, true);
-            let (_, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
+            let (spec, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
             control.offer_hook(0, false);
-            assert_eq!(installed, ReviewRoute::Native);
+            let hooked = spec.argv.iter().any(|arg| {
+                arg.contains("approve-hook") || arg.contains("/.local/state/vapor/hooks/agy/")
+            });
+            let native = account.provider == ProviderKind::Claude;
+            assert_eq!(installed == ReviewRoute::Native, native);
+            assert_eq!(hooked, native, "{:?}", spec.argv);
             assert_eq!(
                 runner.build_spawn_spec_with_hook(account, false).unwrap().1,
                 ReviewRoute::Terminal
@@ -17653,15 +17691,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             ApprovalMode::Auto,
             true,
         );
-        assert_eq!(agy_auto[0], "--add-dir");
-        assert!(
-            agy_auto[1].contains("/.local/state/vapor/hooks/agy/"),
-            "{agy_auto:?}"
-        );
-        assert_eq!(
-            &agy_auto[2..],
-            ["--mode", "auto", "--model", "gemini-4-neon"]
-        );
+        // Its menu comes whatever a hook says, so it gets none.
+        assert_eq!(agy_auto, ["--mode", "auto", "--model", "gemini-4-neon"]);
         for explicit in [
             &["--mode", "plan"][..],
             &["--mode=accept-edits"][..],
