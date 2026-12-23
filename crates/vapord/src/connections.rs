@@ -175,12 +175,16 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
     if wrappers.is_empty() {
         return Ok(());
     }
-    let pid = match peer {
-        Peer::Process(pid) => Some(pid),
-        Peer::Tcp { server, client } => vapor_os::peer::loopback_client_pid(server, client),
+    let look = || match peer {
+        Peer::Process(pid) => vapor_os::peer::belongs_to(pid, &wrappers),
+        Peer::Tcp { server, client } => {
+            vapor_os::peer::client_belongs_to(server, client, &wrappers)
+        }
         Peer::Unknown => None,
     };
-    match pid.and_then(|pid| vapor_os::peer::belongs_to(pid, &wrappers)) {
+    // Programs start and end meanwhile, so one look can miss the sender or one above it. Look
+    // again before refusing what the person may have sent.
+    match look().or_else(look) {
         Some(false) => Ok(()),
         Some(true) => Err(refuse(
             StatusCode::FORBIDDEN,

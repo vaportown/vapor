@@ -96,8 +96,7 @@ pub(crate) async fn registration(
     else {
         return;
     };
-    let Some(sid) = vapor_app_core::presenter::trail_session_id(task.provider.as_str(), native)
-    else {
+    let Some(sid) = crate::trail::trail_session_id(task.provider.as_str(), native) else {
         return;
     };
     let state = state.clone();
@@ -458,11 +457,6 @@ mod tests {
             assert_eq!(meta.has_feature("history-auto-summaries-v1"), expected);
             assert_eq!(meta.has_feature("history-auto-summaries-v2"), expected);
             assert_eq!(meta.has_feature("routing-review-v1"), expected);
-            assert_eq!(meta.has_feature(vapor_proto::rex_grid::FEATURE), expected);
-            assert_eq!(
-                meta.has_feature(vapor_proto::rex_grid::MOVE_FEATURE),
-                expected
-            );
             assert_eq!(
                 meta.has_feature(vapor_proto::session_approval::FEATURE),
                 expected

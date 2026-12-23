@@ -19,6 +19,8 @@ const MANY: u16 = 200;
 /// From this height on, the tiles of such a pane show what the sessions did last.
 pub const HIGH: u16 = 60;
 
+/// Cells for the words of the first steps, at most.
+const FIRST: u16 = 61;
 /// Cells for the words of one tile, at least and at most.
 const TILE: (u16, u16) = (47, 60);
 /// Empty cells between two tiles.
@@ -51,6 +53,14 @@ impl Columns {
             side: None,
             tiles: None,
         }
+    }
+
+    /// The first steps. Their rows are short, so a button at the right end stays near them.
+    pub fn first(cols: u16) -> Self {
+        let mut columns = Self::one(cols);
+        let width = &mut columns.main.width;
+        *width = FIRST.min(*width);
+        columns
     }
 
     pub fn of(cols: u16) -> Self {
