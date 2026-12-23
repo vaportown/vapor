@@ -167,7 +167,7 @@ pub struct Worker {
     /// Its newest turn that is in the log.
     #[serde(default)]
     pub reported: Option<String>,
-    /// The log says that it is silent.
+    /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
     /// The newest failed check or merge that is in the log.
@@ -395,6 +395,8 @@ pub enum Pane {
     Started(String),
     /// Nothing started and nothing will, and why.
     Never(String),
+    /// No login has room for its model at the moment. Ask again later, under the same key.
+    Later(String),
 }
 
 /// How a turn of the manager ended.
@@ -426,6 +428,8 @@ pub enum Do {
     /// The pane for this key is late. Finds out whether it runs, and otherwise stops it.
     Settle {
         key: String,
+        /// Its session, once it has one.
+        session: Option<String>,
     },
     Close {
         session: String,
@@ -611,6 +615,8 @@ pub fn shown(
         SessionState::WaitingForUsage { until } => Some(*until),
         _ => None,
     });
+    let later = |w: &Worker| w.silent && matches!(w.stage, Stage::Opening { asked: false, .. });
+    let waits = waits.or_else(|| manager.workers.iter().any(later).then_some(None));
     if asked || states.contains(&SessionState::NeedsYou) {
         MissionState::NeedsYou
     } else if manager.turn.is_some()
@@ -657,6 +663,7 @@ impl<'a> View<'a> {
                     (chat.closed, chat.dealt) = (None, false);
                 }
                 Pane::Started(_) => chat.opening = None,
+                Pane::Later(_) => {}
                 Pane::Never(_) => {
                     chat.opening = None;
                     chat.tries += 1;
@@ -667,6 +674,7 @@ impl<'a> View<'a> {
             }
             return work.finish();
         }
+        let active = work.active();
         let workers = &mut work.step.manager.workers;
         let i = workers.iter().position(|w| w.key == key)?;
         let worker = &mut workers[i];
@@ -679,7 +687,18 @@ impl<'a> View<'a> {
                 worker.stage = Stage::Open;
                 worker.session = Some(session);
             }
+            // It opens when the mission goes on.
+            (Pane::Never(_), Stage::Opening { asked: false, .. }) if !active => {
+                worker.stage = Stage::Queued;
+            }
             (Pane::Never(why), Stage::Opening { .. }) => work.failed(i, &why),
+            // The manager hears of it once, and may choose another model.
+            (Pane::Later(why), Stage::Opening { .. }) if !worker.silent => {
+                worker.silent = true;
+                let (name, why) = (&worker.name, why.trim_end_matches('.'));
+                let text = format!("{name} can't start yet: {why}. Vapor keeps trying.");
+                work.vapor(EntryKind::Problem, i, text);
+            }
             // It was stopped while its pane opened. That pane has to close.
             (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
                 worker.session = Some(session);
@@ -737,10 +756,10 @@ impl<'a> View<'a> {
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
+            let session = mission.chat.clone().filter(|_| !pane.fresh);
             if pane.asked && passed(now, pane.since, OPENING) {
-                todo.push(Do::Settle { key });
+                todo.push(Do::Settle { key, session });
             } else if !pane.asked && may_open {
-                let session = mission.chat.clone().filter(|_| !pane.fresh);
                 todo.push(Do::OpenChat { key, session });
             }
         }
@@ -752,22 +771,24 @@ impl<'a> View<'a> {
             });
         }
         for worker in &manager.workers {
-            let key = worker.key.clone();
+            let (key, session) = (worker.key.clone(), worker.session.clone());
             match &worker.stage {
                 Stage::Opening { asked: false, .. } if may_open => todo.push(Do::Open {
                     key,
                     worker: worker.name.clone(),
-                    session: worker.session.clone(),
+                    session,
                 }),
-                Stage::Opening { since, asked: true } if passed(now, *since, OPENING) => {
-                    todo.push(Do::Settle { key });
+                // Vapor may have asked for it, and stopped before it could note that.
+                Stage::Opening { asked: false, .. } if mission.status != Status::Active => {
+                    todo.push(Do::Settle { key, session });
                 }
-                Stage::Ended { closing: true, .. } => todo.push(match &worker.session {
-                    Some(session) => Do::Close {
-                        session: session.clone(),
-                    },
+                Stage::Opening { since, asked: true } if passed(now, *since, OPENING) => {
+                    todo.push(Do::Settle { key, session });
+                }
+                Stage::Ended { closing: true, .. } => todo.push(match session {
+                    Some(session) => Do::Close { session },
                     // It was stopped before Rex answered.
-                    None => Do::Settle { key },
+                    None => Do::Settle { key, session },
                 }),
                 Stage::Open => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
@@ -949,7 +970,12 @@ impl<'a> Work<'a> {
         let session = self.seen(self.view.mission.chat.as_ref());
         let active = self.active();
         let chat = &mut self.step.manager.chat;
-        let how = match session.map(|s| &s.doing) {
+        let doing = session.map(|s| &s.doing);
+        // Its pane opened, whatever became of it since.
+        if !matches!(doing, None | Some(Doing::Opening)) {
+            chat.opening = chat.opening.take().filter(|opening| !opening.asked);
+        }
+        let how = match doing {
             None => {
                 chat.closing = false;
                 return;
@@ -963,9 +989,6 @@ impl<'a> Work<'a> {
             }
             Some(_) => {
                 (chat.closed, chat.dealt) = (None, false);
-                if chat.opening.as_ref().is_some_and(|o| o.asked) {
-                    chat.opening = None;
-                }
                 return;
             }
         };
@@ -1095,7 +1118,8 @@ impl<'a> Work<'a> {
             return;
         }
         worker.reported = Some(turn.clone());
-        worker.owes = false;
+        // Text that was typed since then is more work.
+        worker.owes = worker.tell.as_ref().is_some_and(|tell| tell.at.is_some());
         worker.failed = 0;
         let id = worker.session.clone();
         // A result that the worker wrote itself is enough.
@@ -1133,10 +1157,12 @@ impl<'a> Work<'a> {
 
     fn landing(&mut self, i: usize, session: &SeenSession) {
         let worker = &mut self.step.manager.workers[i];
-        if let Some((key, text)) = &session.landing
-            && worker.landing.as_ref() != Some(key)
+        let key = session.landing.as_ref().map(|(key, _)| key.clone());
+        // When it is fixed and then fails in the same way, that is news again.
+        let before = std::mem::replace(&mut worker.landing, key);
+        if let Some((_, text)) = &session.landing
+            && worker.landing != before
         {
-            worker.landing = Some(key.clone());
             let text = format!("{}: {text}", worker.name);
             self.vapor(EntryKind::Problem, i, text);
         }
@@ -1156,6 +1182,8 @@ impl<'a> Work<'a> {
         match tell.at {
             // A turn ran since. The worker may have finished it between two looks.
             Some(_) if tell.after != turn => worker.tell = None,
+            // Text that started nothing waits, and leaves the folder to others.
+            Some(at) if !ready && passed(now, at, TYPED) => worker.owes = false,
             _ if !ready => {}
             Some(at) if !passed(now, at, TYPED) => {}
             None if can_be_typed(&tell.text) => {
@@ -1176,19 +1204,17 @@ impl<'a> Work<'a> {
     }
 
     fn closed(&mut self, i: usize, how: &How) {
-        let active = self.active();
         let worker = &mut self.step.manager.workers[i];
         let (name, owes) = (worker.name.clone(), worker.owes);
         let why = match how {
             How::Person => Why::Closed,
             How::Group => Why::Group,
+            How::Quit if owes => Why::Finished,
             // Nothing is lost when its work was done.
-            _ if !owes => Why::Finished,
-            How::Quit => Why::Finished,
-            // A paused mission starts nothing. It deals with this when it goes on.
-            How::Crashed(_) | How::Lost if !active => return,
+            _ if !owes && worker.tell.is_none() => Why::Finished,
             How::Crashed(why) => return self.failed(i, why),
-            How::Lost => {
+            // It goes on where it was, or with what it was told.
+            How::Quit | How::Lost => {
                 worker.keep_words();
                 worker.stage = Stage::Queued;
                 return;
@@ -1216,13 +1242,18 @@ impl<'a> Work<'a> {
 
     /// The first time, the program opens it again. The second time, the manager decides.
     fn failed(&mut self, i: usize, why: &str) {
+        let when = if self.active() {
+            ""
+        } else {
+            " when the mission goes on"
+        };
         let worker = &mut self.step.manager.workers[i];
         worker.failed += 1;
         worker.keep_words();
-        let name = worker.name.clone();
+        let (name, why) = (worker.name.clone(), why.trim_end_matches('.'));
         if worker.failed == 1 {
             worker.stage = Stage::Queued;
-            let text = format!("{name} failed: {why}. Vapor opens it again.");
+            let text = format!("{name} failed: {why}. Vapor opens it again{when}.");
             self.vapor(EntryKind::Note, i, text);
         } else {
             worker.stage = Stage::Ended {

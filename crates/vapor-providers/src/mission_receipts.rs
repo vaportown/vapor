@@ -63,6 +63,15 @@ pub fn allow(home: &Path, session: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Whether the wrapper that claimed this session is still running.
+pub fn runs(home: &Path, session: &str) -> bool {
+    match locked(home, session) {
+        Ok(Some((file, _))) => release(&file).is_err(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// Closing the file would release it too, but not at once: a program that the daemon starts
 /// at this moment has a copy of it.
 fn release(file: &File) -> io::Result<()> {
@@ -146,9 +155,11 @@ mod tests {
         assert!(!claim(&home, session, 12));
         assert!(!fence(&home, session));
         assert!(!allow(&home, session).unwrap());
+        assert!(runs(&home, session));
         assert!(claim(&home, other, 12), "sessions don't share a claim");
         // Rex runs the same command again after a restart, and the session comes back.
         first.unwrap().unlock().unwrap();
+        assert!(!runs(&home, session));
         assert!(hold(&home, session, 13).unwrap().is_some());
         // Its client ran, so this opening can't be called one that never started.
         assert!(!fence(&home, session));
