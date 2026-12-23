@@ -108,7 +108,7 @@ impl LivePty {
             {
                 return false;
             }
-            let state = classify(provider, &pty.screen);
+            let state = pty.editor_state();
             let edit = last_edit(pty);
             let now = Instant::now();
             now.duration_since(settle_from) >= step * PROMPT_SETTLE_STEPS
@@ -152,7 +152,7 @@ impl LivePty {
         // the no-echo exception even if the editor appears empty again.
         let status_before = self.report_epoch;
         let paste_before = self.modes.bracketed_paste;
-        if !is_admitted_state(classify(provider, &self.screen)) {
+        if !is_admitted_state(self.editor_state()) {
             return Ok(PromptDelivery::EditorChanged { typed: false });
         }
         // A welcome redraw can change bracketed paste after admission.
@@ -285,9 +285,8 @@ impl LivePty {
             }
             // A client can defer echoing until its first read. Only its original,
             // unchanged empty editor can take that first Enter without showing the draft.
-            let unchanged_editor = attempt == 1
-                && unchanged(self)
-                && is_admitted_state(classify(provider, &self.screen));
+            let unchanged_editor =
+                attempt == 1 && unchanged(self) && is_admitted_state(self.editor_state());
             if !unchanged_editor && !self.shows_prompt(&collapsed) {
                 return Ok(PromptDelivery::EditorChanged { typed: true });
             }

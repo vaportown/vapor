@@ -1096,11 +1096,7 @@ fn extract_reset_label(text: &str) -> Option<&str> {
 /// Rejects non-UTC timezone suffixes, invalid calendar dates (e.g., Feb 29 on a
 /// non-leap year), and resolved timestamps more than `span + 3600` seconds away
 /// from `observed_at_secs`.
-pub(crate) fn parse_utc_reset_label(
-    label: &str,
-    observed_at_secs: u64,
-    span_secs: u64,
-) -> Option<u64> {
+pub fn parse_utc_reset_label(label: &str, observed_at_secs: u64, span_secs: u64) -> Option<u64> {
     if observed_at_secs > MAX_SUPPORTED_EPOCH_SECS {
         return None;
     }

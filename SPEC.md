@@ -83,7 +83,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - At a usage limit, a session goes on in the same pane with another login of its client that has room. `[limit.switch]`
 - When no login of its client has room, the session goes on in another client, unless you reopened it. `[limit.other-client]`
 - When no login is left to move to, the session waits until one has room, at the first reset or sooner. `[limit.wait]`
-- The old process stops only after the new one is ready and the limit is confirmed again. `[limit.safe]`
+- When Vapor replaces it, the old process stops only after the new one is ready and the limit is confirmed again. `[limit.safe]`
 - If you type a draft while Vapor starts a replacement client, Vapor cancels the switch and keeps the draft in the original session. `[limit.draft]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
 - `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
