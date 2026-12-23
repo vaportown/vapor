@@ -1348,6 +1348,8 @@ impl Part for Queue {
         let [speak, cancel, send] = KEYS.map(|(name, _)| name.to_owned());
         let right = match self.voice.now().filter(|_| self.hears(need)) {
             Some(now) => {
+                // In a low pane the heading with this sign can be out of view.
+                left = self.voice.head(&now);
                 let taps = Taps {
                     speak,
                     cancel,
@@ -1449,12 +1451,17 @@ impl Part for Queue {
             }
             return Did::Done;
         }
+        let spoke = self.spoken.is_some();
         if self.hear(home, cx) {
             // The answer has just gone out, and the key was meant for what stood here before.
             return match key.letter() {
                 Some(_) => Did::Pass,
                 None => Did::Done,
             };
+        }
+        // Nobody confirmed the last words, and the person hasn't seen that yet.
+        if spoke && self.unheard.is_some() && key.code == Code::Enter {
+            return Did::Done;
         }
         let items = self.items(home, cx);
         let index = self.current(&items);
@@ -1564,6 +1571,13 @@ impl Part for Queue {
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
             return self.key(Key::plain(*code), home, cx);
+        }
+        // "Send" waits for the last words, as Enter does. It says nothing about a download.
+        let state = self.voice.now().map(|now| now.state);
+        let speaks = state.is_some_and(|state| state != State::Asking);
+        let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
+        if speaks && self.items(home, &under(cx)).iter().any(send) {
+            return self.key(Key::plain(Code::Enter), home, cx);
         }
         self.hush();
         if self.finished().is_some() {

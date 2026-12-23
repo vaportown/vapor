@@ -2748,6 +2748,62 @@ fn a_voice_that_stops_by_itself_sends_nothing_and_says_why() {
     assert!(!why(&queue), "{}", draw(&queue, &home, WIDE));
 }
 
+// [queue.answer-once]
+#[test]
+fn send_waits_for_the_last_words_as_enter_does() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Unit tests"), ("1", "Lint"), ("other", "Other…")]),
+    };
+    let home = home([need("checks", "Merge", "What should run?", reply), keys()]);
+    let voice = Voice::pretend();
+    let mut queue = Queue::default().with_voice(voice.clone(), true);
+    queue.enter(From::Above, &home, &cx(WIDE));
+    let other = [Code::Enter, Code::Right, Code::Right, Code::F2];
+    press(&mut queue, &home, &other);
+    assert_eq!(hear(&mut queue, &home, &voice, &[LISTENS, DRAFT]), None);
+
+    assert_eq!(tap(&mut queue, &home, "Send"), Did::Done);
+    assert_eq!(voice.now().state, State::Finishing);
+    let sent = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
+    let both = "Unit tests\nSettings and themes.";
+    assert_eq!(sent, Some(said(&home.needs[0], both)));
+}
+
+// [queue.person-answers]
+#[test]
+fn an_enter_that_meets_a_failure_sends_no_guess() {
+    let failed = r#"{"is":"failed","why":"lost"}"#;
+    let home = home([name(), store()]);
+    let (mut queue, voice) = speaking(&home);
+    // The loop hasn't looked yet, so the person can't know.
+    voice.say(failed);
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(queue.wants(&home, &cx(WIDE)), None);
+    let rows = queue.lines(&home, &cx(WIDE));
+    assert!(
+        rows.iter().any(|row| row.text().ends_with('.')),
+        "it says why"
+    );
+    // The next one is for what stands there.
+    let guess = Did::And(Then::Ask(said(&home.needs[0], "settings")));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), guess);
+}
+
+/// In a low pane the heading is out of view, and the last row says that somebody listens.
+#[test]
+fn a_low_pane_shows_that_the_voice_is_on() {
+    let down = || Act::Key(Key::plain(Code::Down));
+    let acts = [
+        Act::Resize(34, 9),
+        Act::Feed(vec![(0, 0), (2, 1)]),
+        down(),
+        down(),
+        Act::Wait(400),
+        Act::Tap(0),
+    ];
+    assert_eq!(follow((80, 24), &acts), Ok(Vec::new()));
+}
+
 #[test]
 fn f2_speaks_only_into_a_field() {
     let home = home([store(), name()]);
@@ -3023,7 +3079,9 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             }
         }
         let now = on_screen(screen.frame());
-        if open(voice.now().state) && !now.contains("Voice") {
+        let mut spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
+        let sign = |what: &What| matches!(what, What::Words(text, _) if text.split_whitespace().any(|w| w == "Voice"));
+        if open(voice.now().state) && !spots.any(|spot| sign(&spot.what)) {
             return Err(format!("nobody sees that it listens after {act:?}"));
         }
         let since = |word: String| {
