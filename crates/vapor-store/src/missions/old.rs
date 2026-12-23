@@ -240,8 +240,8 @@ fn reconcile(
         withdraw_all(conn, host, id, now)?;
         notifications::clear_in(conn, &by_vapor(host, now), &key)?;
         conn.execute_cached(
-            "UPDATE missions SET status='archived',check_at=NULL WHERE id=?1",
-            &[id.into()],
+            "UPDATE missions SET status='archived',check_at=NULL,updated=?2 WHERE id=?1",
+            &[id.into(), now.into()],
         )?;
         return note(
             conn,
