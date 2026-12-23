@@ -47,27 +47,27 @@ def in_the_list(home):
     home.check(len(home.app.tree()) <= 5, f"Vapor made more than three groups: {[name for _, name, _ in home.app.tree()]}")
 
 
+def price(home, provider, release):
+    """Ask Trail for the cost of the counts the stand-in reports for a summary."""
+    trail = str(next(home.bin.glob("vapor-trail*")))
+    usage = dict(provider=provider, model=release, input=1200, output=90, cache_read=0, cache_write=0)
+    receipt = home.run(trail, "helper-receipt", text=json.dumps(usage))
+    home.check(receipt.returncode == 0, f"Trail could not price {release}. {receipt.stderr}")
+    return json.loads(receipt.stdout)["microfuel"]
+
+
 @journey("sessions.chapters", limit=200)
 def chapters(home):
     """Sonnet writes a chapter even when Trail only has a price for an earlier Sonnet."""
     # Indexing an unpriced model can refresh Trail's rates midway through the journey.
     home.env.update(VAPOR_TRAIL_OFFLINE="1", VAPOR_TRAIL_NO_CACHE="1")
-    trail = str(next(home.bin.glob("vapor-trail*")))
-
-    def price(release):
-        # The counts the stand-in reports for its summary.
-        usage = dict(provider="anthropic", model=release, input=1200, output=90, cache_read=0, cache_write=0)
-        receipt = home.run(trail, "helper-receipt", text=json.dumps(usage))
-        home.check(receipt.returncode == 0, f"Trail could not price {release}. {receipt.stderr}")
-        return json.loads(receipt.stdout)["microfuel"]
-
     # Trail 0.6.17 prices 5.5. Keep testing the next release when it learns 5.6.
     release = "claude-sonnet-5-5"
-    amount = price(release)
+    amount = price(home, "anthropic", release)
     home.check(amount, f"Trail has no price for {release}")
     for minor in range(6, 100):
         model = f"claude-sonnet-5-{minor}"
-        newer = price(model)
+        newer = price(home, "anthropic", model)
         if newer is None:
             break
         release, amount = model, newer
@@ -117,3 +117,38 @@ def chapters(home):
     home.check(charges == [(model, amount)], f"Trail priced {release} at {amount} microfuel, but Vapor recorded {charges}")
     home.check(daily == 20_000_000, f"the daily limit changed to {daily} microfuel")
     home.say(f"{model} wrote the chapter. Vapor counted {amount} microfuel at the price of {release}.")
+
+
+@journey("sessions.chapters", limit=200)
+def codex_chapter(home):
+    """Without a Claude login, the free Codex login writes the chapter with Terra."""
+    home.env.update(VAPOR_TRAIL_OFFLINE="1", VAPOR_TRAIL_NO_CACHE="1")
+    # Distinct titles tell us which login wrote the chapter.
+    home.login("codex", chapter_title="Upload tests", week_resets=30)
+    ben = home.login("codex", "ben@example.com", ".codex-ben", chapter_title="Upload checks")
+    home.begin()
+    home.vapor("harness", "add", "--provider", "codex", "--config-dir", str(ben), "--email", "ben@example.com")
+    home.act(do="set", to={"summarize-with-claude-codex-antigravity": True})
+    me = home.screen()
+    me.size(156, 60)
+    me.sees("Codex ana", "Codex ben")
+    time.sleep(2)  # The session must start after the second the person said yes.
+    home.plan(**{"Check the upload": [["work", 2], ["say", "The upload retries after the lock is released."]]})
+    home.start_session("Check the upload", "sol")
+    busy = home.client("Check the upload")["login"]
+    expected = {"ana@example.com": "Upload checks", "ben@example.com": "Upload tests"}[busy]
+    me.sees("1 done")
+    database = home.root / ".local/share/vapor/vapor.db"
+    if not comes(lambda: expected in me.text(), 100):
+        with sqlite3.connect(database) as store:
+            issue = store.execute("SELECT last_issue FROM automatic_summary_options").fetchone()
+        raise Miss(f"No “{expected}” from the idle Codex login. Last summary check {issue}")
+    me.picture("terra")
+    with sqlite3.connect(database) as store:
+        charges = store.execute("SELECT model, amount FROM mission_digest_calls WHERE mission='automatic-summaries'").fetchall()
+        daily, = store.execute("SELECT daily FROM automatic_summaries").fetchone()
+    model = "gpt-6.2-terra"
+    amount = price(home, "openai", model) or price(home, "openai", "gpt-6.1-terra")
+    home.check(amount and charges == [(model, amount)], f"Expected one Terra charge of {amount} microfuel, got {charges}")
+    home.check(daily == 20_000_000, f"the daily limit changed to {daily} microfuel")
+    home.say(f"Without Claude, {model} wrote the chapter for {amount} microfuel.")
