@@ -6905,8 +6905,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reason: self.switch_reason.borrow().clone(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
-                    // After the handoff, never before: the daemon forgets a task's process
-                    // when it hears of a switch, and has to be told again whose it is.
+                    // After the handoff, never before: the daemon hears of the switch, and
+                    // then which conversation the next client runs.
                     if let Some(cb) = &self.on_spawn {
                         cb(
                             std::process::id(),
