@@ -14,15 +14,15 @@
 //! does, and the log.
 
 use crate::fit::{self, Token};
-use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
     age, cut, wrap,
 };
+use crate::{queue, tiles};
 use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Secs, Session,
-    SessionState,
+    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, NeedKind, Secs,
+    Session, SessionState,
 };
 
 /// From this width on, the log in the list says who wrote each line.
@@ -167,9 +167,17 @@ fn any(home: &Home, now: Secs) -> bool {
 }
 
 /// The sign of a session in the same state, as `tiles::sign` has it.
-fn sign(state: MissionState) -> Piece {
-    let (tone, sign) = match state {
-        MissionState::NeedsYou => (Tone::Caution, "!"),
+fn sign(mission: &Mission, home: &Home) -> Piece {
+    use NeedKind::{Permission, Question, SignIn};
+    let asks = |need: &&Need| {
+        need.mission.as_ref() == Some(&mission.id)
+            && matches!(need.kind, Permission | Question | SignIn)
+    };
+    let (tone, sign) = match mission.state {
+        MissionState::NeedsYou => match home.needs.iter().find(asks) {
+            Some(need) => return queue::sign(need),
+            None => (Tone::Caution, "!"),
+        },
         MissionState::Working => (Tone::Working, "●"),
         MissionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
         MissionState::Done => (Tone::Done, "○"),
@@ -359,7 +367,7 @@ fn warns(mission: &Mission) -> Tone {
 }
 
 /// One row for each of these, with everything in columns.
-fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
+fn table(missions: &[&Mission], scale: Scale, home: &Home, cx: &Cx) -> Vec<Line> {
     let longest = missions.iter().map(|m| one_line(&m.title).width()).max();
     let width = usize::from(cx.width);
     // The cells that a title needs before the rest may have any. In a narrow row the code and
@@ -383,7 +391,7 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
             words.or(40, "").ends()
         });
         let left = vec![
-            Token::of(sign(mission.state)),
+            Token::of(sign(mission, home)),
             Token::title(Tone::Title, one_line(&mission.title), least),
             Token::new(Tone::Dim, &*mission.code).or(30, "").gap("  "),
             bars.unwrap_or_else(Token::none).gap("  "),
@@ -397,13 +405,13 @@ fn table(missions: &[&Mission], scale: Scale, cx: &Cx) -> Vec<Line> {
 
 /// The first of two rows: the title, and what the mission does. That has shorter words before
 /// the title is cut. Nothing stands in columns here, so the title gets all the other cells.
-fn titled(mission: &Mission, cx: &Cx) -> Line {
+fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let title = one_line(&mission.title);
     // The sign and the cell after it have theirs already.
     let least = usize::from(cx.width).saturating_sub(2 + DOES);
     let least = title.width().min(least);
     let title = Token::title(Tone::Title, title, least).gap(" ");
-    let left = vec![Token::of(sign(mission.state)), title];
+    let left = vec![Token::of(sign(mission, home)), title];
     fit::line(left, vec![state(mission, cx)], cx.width)
 }
 
@@ -686,7 +694,7 @@ impl Missions {
         let title = Piece::new(Tone::Title, one_line(&mission.title));
         mission.state != MissionState::Archived
             && self.shown(&in_order(home, false), cx).0 == 2
-            && titled(mission, cx).left.contains(&title)
+            && titled(mission, home, cx).left.contains(&title)
     }
 
     /// All rows of a mission. `scale` is there when each one takes two.
@@ -845,10 +853,10 @@ impl Part for Missions {
         let scale = Scale::of(&missions);
         let (mut rows, two) = match each {
             2 => (
-                missions.iter().map(|m| titled(m, cx)).collect(),
+                missions.iter().map(|m| titled(m, home, cx)).collect(),
                 Some(scale),
             ),
-            _ => (table(&missions, scale, cx), None),
+            _ => (table(&missions, scale, home, cx), None),
         };
         let mut lines = Vec::new();
         for nth in &shown {
@@ -874,7 +882,10 @@ impl Part for Missions {
         lines.push(line);
         if self.archived {
             // One row says enough about each of these.
-            for (mission, row) in archived.iter().zip(table(&archived, Scale::default(), cx)) {
+            for (mission, row) in archived
+                .iter()
+                .zip(table(&archived, Scale::default(), home, cx))
+            {
                 lines.extend(self.item(mission, row, None, home, cx));
             }
         }
@@ -1024,7 +1035,7 @@ impl Part for Missions {
         let title = one_line(&mission.title);
         let least = usize::from(Head::room(cx.width)).saturating_sub(DOES);
         let title = Token::title(Tone::Title, &title, title.width().min(least));
-        let head = Head::about(sign(mission.state), vec![title]).tap(format!("open {key}"));
+        let head = Head::about(sign(mission, home), vec![title]).tap(format!("open {key}"));
         Some(head.right(vec![state(mission, cx)]))
     }
 
