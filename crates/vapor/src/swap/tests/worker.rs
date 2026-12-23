@@ -108,6 +108,31 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
     }
 }
 
+// [limit.switch]
+/// The service can refuse a conversation on a login that has room. The switch then leaves the
+/// session's own login in.
+#[test]
+fn a_new_conversation_begins_on_the_same_login_while_that_has_room() {
+    let goes = |used: u16, anew: bool| {
+        let own = login("codex:own", Some(used));
+        let store = LocalPoolStore::in_memory();
+        for login in [own.clone(), login("codex:other", Some(0))] {
+            store.upsert_account(login).unwrap();
+        }
+        let runner = PtySessionRunner::new(RunnerConfig::new(ProviderKind::Codex, "/work"), store);
+        let mut request = asks(&runner.config);
+        if !anew {
+            request.exclude_accounts.push(own.id.clone());
+        }
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        lease.unwrap().unwrap().account_id.0
+    };
+    assert_eq!(goes(5_000, true), "codex:own");
+    assert_eq!(goes(10_000, true), "codex:other");
+    assert_eq!(goes(5_000, false), "codex:other");
+}
+
 // [missions.wait]
 #[test]
 fn a_worker_costs_money_only_where_no_other_login_could_take_it() {

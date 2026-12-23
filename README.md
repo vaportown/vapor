@@ -4,7 +4,7 @@ Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts 
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/screen-light.png">
-  <img alt="Vapor in a wide Rex pane. At the left, the prompt, two requests, missions, and the usage of each login. In the middle, one permission request in full, with its answers. At the right, all sessions." src="docs/images/screen.png">
+  <img alt="Vapor in a wide Rex pane. At the left, the prompt, four requests, the sessions, missions, and the usage of nine logins. One session is highlighted. At the right, its chapters and last steps, with the lines of code it changed." src="docs/images/screen.png">
 </picture>
 
 Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex group. If it's already open, Vapor brings it forward. Use `vapor --here` to open the screen in the current terminal.
@@ -15,7 +15,7 @@ Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex 
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
 - **Usage.** The heading says for each client when you'll run out, such as `Codex ~Sat 11am`, or how much is left. Where the pane has room, a curve shows the days ahead, and a line beside it says if a part of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left, how long that lasts, and when it resets. It names a login by three letters, and the last row of the screen shows the whole address and the speeds behind the estimate, such as `4%/h for 5h, then 2%/h`.
 
-At 92 columns, a preview opens on the right for the request or session you point at. It shows what the session is doing, its chapters, and its last steps. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
+At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
 
 ## Install
 
@@ -80,7 +80,7 @@ vapor claude
 
 In a Rex pane, the session runs right there. In another terminal, it opens in a new tab in Rex, with the same folder and options. The tab has Rex's environment, so variables that you set in the other terminal don't come along. Add `--here` to run it in that terminal, for example over SSH. A command without a screen, such as `vapor claude -p`, runs where you type it.
 
-`vapor claude --continue` opens the last conversation in this folder, whichever login has it. It runs with the model, effort, and ultracode setting that it last had.
+`vapor claude --continue` opens the last conversation in this folder, whichever login has it. It runs with the model, effort, and ultracode setting that it last had. If a running session has that conversation open, Vapor starts nothing and says how to get there.
 
 Your login pays for a Claude Code session, even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
@@ -100,7 +100,7 @@ At a limit, Vapor claims the login's free reset if at least a third of a week co
 
 Claude Code can go on with paid credits once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits. After that, only a message that you send yourself uses credits.
 
-A Claude Code or Codex session opens the same conversation on the next login of its client, in the folder or worktree where it works. Vapor asks it to continue a turn that was cut off, then sends the messages that waited in Claude Code. Codex sends its waiting messages itself before the switch. Vapor types nothing after a finished answer. If the conversation doesn't open, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
+A Claude Code or Codex session opens the same conversation on the next login of its client, in the folder or worktree where it works. Vapor asks it to continue a turn that was cut off, then sends the messages that waited in Claude Code. Codex sends its waiting messages itself before the switch. While it holds one back, Vapor waits and tells you. Vapor types nothing after a finished answer. If the conversation doesn't open, or Codex refuses it there, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 
 In a new conversation, the client goes on with the work that was cut off. After a finished answer or an open question, it recaps instead. If Vapor couldn't read the old conversation, **Needs you** says so, and you tell the new client what to do next.
 

@@ -99,7 +99,9 @@ jobs:
         run: |
           cargo test --locked --workspace --all-targets --no-run
           sync
-          python3 -I - <<'PY'
+          # The tests write many small files, which took a tenth of the time on a slow disk.
+          mkdir /dev/shm/tests
+          TMPDIR=/dev/shm/tests python3 -I - <<'PY'
           import json, subprocess, time
 
           with open("budgets.json") as file:
