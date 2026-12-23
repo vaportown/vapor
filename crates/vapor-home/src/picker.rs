@@ -671,8 +671,11 @@ pub(crate) fn list(
                 let room = width.saturating_sub(taken);
                 let words = about.iter().find(|words| words.width() <= room).cloned();
                 // The end of a path says the most.
-                let path = matches!(name, Word::Folder(_)) && room > 4;
-                words.or_else(|| Some(tail(about.last()?, room)).filter(|_| path))
+                let is_path = matches!(name, Word::Folder(_)) && room > 4;
+                words.or_else(|| {
+                    let path = about.last().filter(|_| is_path)?;
+                    Some(tail(path, room))
+                })
             };
             let mut words = fitting(&end);
             if words.is_none() && matches!(name, Word::Command(_)) {

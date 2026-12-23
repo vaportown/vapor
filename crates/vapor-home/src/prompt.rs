@@ -505,10 +505,9 @@ impl Prompt {
             }
             Command::Clear => {
                 // The folder is where the person is, and not a choice for one prompt.
-                self.pick = Pick {
-                    folder: self.pick.folder.take(),
-                    ..Pick::default()
-                };
+                let folder = self.pick.folder.take();
+                self.pick = Pick::default();
+                self.pick.folder = folder;
                 self.clear();
             }
         }
@@ -3259,7 +3258,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = in_folder(&PATHS);
         t.press("see space @prom");
         assert_eq!(
-            (words(&t), &*t.foot()[t.foot().len() - 12..]),
+            (words(&t), &t.foot()[t.foot().len() - 12..]),
             (vec![">@src/prompt.rs".into()], "Enter choose")
         );
         t.press("enter");
