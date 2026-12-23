@@ -4,10 +4,11 @@
 //! When the person's logins run out, worked out from their own meters.
 //!
 //! The line above the logins claims this much: at the recent speed, counting only the
-//! resets that are scheduled and those Vapor claims by itself, every login that can take
-//! work is empty at this time and stays empty for half an hour or more. The readings and
+//! resets that are scheduled and those Vapor claims by itself, sessions will have to wait
+//! for half an hour or more. A manager can still use its reserve. The readings and
 //! the time come in as arguments, so the same history always gives the same line.
 
+use crate::ranking::RESERVE_ENDS_SECS;
 use vapor_proto::home::{Client, Login, LoginState, Outlook, Secs};
 use vapor_proto::{BasisPoints, QuotaWindow, UsageReading};
 
@@ -62,6 +63,12 @@ pub struct Meter {
     pub slides: bool,
     /// Nothing can use it until Vapor switches to it, so an old reading is right.
     pub parked: bool,
+    /// When routing can retry a limit reported by a session.
+    pub limited_until: u64,
+    /// Earliest automatic claim allowed by the reset journal.
+    pub claim_after: u64,
+    /// Minimum time between automatic claims.
+    pub claim_cooldown: u64,
     /// When the resets that Vapor claims by itself expire.
     pub credits: Vec<u64>,
     /// Resets that a person can claim.
@@ -77,13 +84,20 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     if usable().next().is_none() {
         return Outlook::NoneUsable;
     }
-    let read = pool(meters, now, reserve);
+    let read = pool(meters, now);
     if read.is_empty() {
         return Outlook::NotRead;
     }
     let to_claim = usable().map(|m| m.to_claim).sum();
-    if !read.iter().any(Tank::has_room) && claimable(&read, now).is_none() {
-        let resets = read.iter().filter_map(Tank::back).min();
+    if next(&read, now, reserve).is_none() && claimable(&read, now).is_none() {
+        if read.iter().any(|tank| tank.has_room(now)) {
+            return Outlook::Depleted {
+                at: now,
+                resets: back_for_sessions(&read, now, reserve),
+                to_claim,
+            };
+        }
+        let resets = back_for_sessions(&read, now, false);
         return Outlook::Empty { resets, to_claim };
     }
     let total = |pool: &[Tank]| pool.iter().map(|t| t.left).sum::<f64>();
@@ -93,7 +107,7 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         return Outlook::Stale { read: now - age };
     }
     let meters: &[Meter] = &meters.iter().map(|m| gone_on(m, now)).collect::<Vec<_>>();
-    let pool = pool(meters, now, reserve);
+    let pool = pool(meters, now);
     let left = total(&pool);
     let too_soon = Outlook::TooSoon {
         left: whole(left / pool.iter().map(|t| t.full).sum::<f64>() * 100.0),
@@ -105,7 +119,7 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
         // Nothing is used and nothing expires, so there is no time to name.
         return too_soon;
     }
-    let walk = Walk::new(pool, now, recent, usual);
+    let walk = Walk::new(pool, now, recent, usual, reserve);
     if let Some((at, resets)) = walk.dry {
         return Outlook::Depleted {
             at,
@@ -132,18 +146,13 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     }
 }
 
-/// The logins that can take work. `reserve` holds back the last tenth of the last one.
-fn pool(meters: &[Meter], now: u64, reserve: bool) -> Vec<Tank<'_>> {
-    let usable = meters.iter().filter(|m| m.usable);
-    let mut pool: Vec<Tank> = usable.filter_map(|m| Tank::new(m, now)).collect();
-    let last = pool
-        .iter_mut()
-        .filter(|t| t.has_room())
-        .max_by_key(|t| t.order());
-    if let Some(last) = last.filter(|t| reserve && t.reset.is_none_or(|at| at > now + HOUR)) {
-        last.keep(RESERVE);
-    }
-    pool
+/// Include the managers' reserve in the total. Only sessions have to leave it alone.
+fn pool(meters: &[Meter], now: u64) -> Vec<Tank<'_>> {
+    meters
+        .iter()
+        .filter(|m| m.usable)
+        .filter_map(|m| Tank::new(m, now))
+        .collect()
 }
 
 /// Keeps the run-out that the line shows until the estimate has moved by an hour and by a
@@ -159,7 +168,8 @@ pub fn steady(shown: Option<Outlook>, new: Outlook, now: u64) -> Outlook {
             },
         ) if shown.min(at) > now + HOUR => {
             let moved = shown.abs_diff(at);
-            let keep = moved < HOUR || moved * 5 <= at - now;
+            let keep =
+                (moved < HOUR || moved * 5 <= at - now) && resets.is_none_or(|back| shown < back);
             Outlook::Depleted {
                 at: if keep { shown } else { at },
                 resets,
@@ -179,6 +189,9 @@ fn speeds(meters: &[Meter], now: u64) -> Option<(f64, f64)> {
     }
     let usual = used / open as f64;
     let (used, open) = used_and_open(meters, now, RECENT);
+    if open == 0 {
+        return None;
+    }
     let recent = if open >= HOUR {
         used / open as f64
     } else {
@@ -195,6 +208,9 @@ pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
         return None;
     }
     let (used, open) = used_and_open(std::slice::from_ref(meter), now, look);
+    if open == 0 {
+        return None;
+    }
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
 }
@@ -254,26 +270,19 @@ fn points<'a>(
     points.filter(|p| p.at <= now).collect()
 }
 
-/// Points used between two moments, or nothing when the readings can't say.
+/// Only two distinct observations of the same window measure use. The reset
+/// can move while the window is unused, before the first use starts its clock.
 fn rise(before: Point, after: Point) -> Option<f64> {
-    let gap = after.at.saturating_sub(before.at);
+    if before.at >= after.at || before.resets.is_some_and(|at| at <= after.at) {
+        return None;
+    }
+    let moved = before.used > 0.0
+        && before
+            .resets
+            .zip(after.resets)
+            .is_some_and(|(a, b)| a.abs_diff(b) > HOUR);
     let fell = before.used - after.used;
-    let due = before.resets.is_some_and(|at| at <= after.at);
-    if fell <= 0.0 {
-        // A week in use keeps its reset. Another one means another login or an early reset.
-        let moved = before.used > 0.0
-            && !due
-            && before
-                .resets
-                .zip(after.resets)
-                .is_some_and(|(a, b)| a.abs_diff(b) > HOUR);
-        return (!moved).then_some(-fell);
-    }
-    if fell < RESET_FALL && !due {
-        return Some(0.0);
-    }
-    // Use before the reset is lost in a long gap.
-    (gap <= 2 * HOUR).then_some(after.used)
+    (!moved && fell < RESET_FALL).then_some((-fell).max(0.0))
 }
 
 /// Points used in the last `look` seconds, and the seconds in which some login had room.
@@ -289,9 +298,10 @@ fn used_and_open(meters: &[Meter], now: u64, look: u64) -> (f64, u64) {
     let mut open = Vec::new();
     for meter in meters {
         let points = points(meter, now, |r| Some(&r.weekly));
+        let mut measured = false;
         for pair in points.windows(2) {
             let (before, after) = (pair[0], pair[1]);
-            if after.at <= since || after.at <= before.at {
+            if after.at <= since {
                 continue;
             }
             let Some(rise) = rise(before, after) else {
@@ -301,10 +311,16 @@ fn used_and_open(meters: &[Meter], now: u64, look: u64) -> (f64, u64) {
             let share = (after.at - from) as f64 / (after.at - before.at) as f64;
             used += rise * share * meter.size;
             if before.used < 100.0 {
+                measured = true;
                 open.push((from, after.at));
             }
         }
-        if let Some(last) = points.last().filter(|p| p.used < 100.0) {
+        // A recent poll can round out a measured interval, never start one by itself.
+        if measured
+            && let Some(last) = points
+                .last()
+                .filter(|p| p.used < 100.0 && now - p.at <= LATE)
+        {
             open.push((last.at.max(since), now));
         }
     }
@@ -324,7 +340,11 @@ fn gone_on(meter: &Meter, now: u64) -> Meter {
     let mut meter = meter.clone();
     let late = |r: &&UsageReading| {
         let reset = r.weekly.resets_at_secs.is_some_and(|at| at <= now);
-        meter.usable && !meter.parked && !reset && now.saturating_sub(r.to_secs) > LATE
+        meter.usable
+            && !meter.parked
+            && meter.limited_until <= now
+            && !reset
+            && now.saturating_sub(r.to_secs) > LATE
     };
     let last = meter.readings.iter().rfind(|r| r.from_secs <= now);
     let Some(mut next) = last.filter(late).cloned() else {
@@ -332,7 +352,10 @@ fn gone_on(meter: &Meter, now: u64) -> Meter {
     };
     let since = next.to_secs;
     let hours = (now - since) as f64 / HOUR as f64;
-    let more = speed(&meter, since, RECENT).unwrap_or(0.0) * hours;
+    let Some(rate) = speed(&meter, since, RECENT).filter(|_| now - since < RECENT) else {
+        return meter;
+    };
+    let more = rate * hours;
     let add = |window: &mut QuotaWindow, points: f64| {
         let used = (percent(window.used) + points).min(100.0);
         window.used = BasisPoints((used * 100.0).round() as u16);
@@ -382,12 +405,13 @@ struct Tank<'a> {
     id: &'a str,
     left: f64,
     full: f64,
-    /// Held back for the managers of missions, on top of what is left.
-    kept: f64,
     size: f64,
     reset: Option<u64>,
     period: u64,
     slides: bool,
+    limited_until: u64,
+    claim_after: u64,
+    claim_cooldown: u64,
     /// Soonest first.
     credits: Vec<u64>,
     five: Option<Five>,
@@ -438,11 +462,13 @@ impl<'a> Tank<'a> {
             id: &meter.id,
             left: left * meter.size,
             full: 100.0 * meter.size,
-            kept: 0.0,
             size: meter.size,
             reset,
             period,
             slides: meter.slides,
+            limited_until: meter.limited_until,
+            claim_after: meter.claim_after,
+            claim_cooldown: meter.claim_cooldown,
             credits,
             five,
             age: if meter.parked {
@@ -453,20 +479,37 @@ impl<'a> Tank<'a> {
         })
     }
 
-    /// Holds these points back for the managers of missions.
-    fn keep(&mut self, points: f64) {
-        self.kept = self.left.min(points * self.size);
-        self.left -= self.kept;
-        self.full -= points * self.size;
+    fn has_room(&self, t: u64) -> bool {
+        t >= self.limited_until
+            && self.left > NOTHING
+            && self.five.as_ref().is_none_or(|f| f.left > NOTHING)
     }
 
-    fn fill(&mut self) {
-        self.left = self.full;
-        self.kept = 100.0 * self.size - self.full;
+    fn holds_reserve(&self, t: u64) -> bool {
+        t >= self.limited_until
+            && self.left + NOTHING >= RESERVE * self.size
+            && self
+                .five
+                .as_ref()
+                .is_none_or(|f| f.left + NOTHING >= RESERVE)
     }
 
-    fn has_room(&self) -> bool {
-        self.left > NOTHING && self.five.as_ref().is_none_or(|f| f.left > NOTHING)
+    /// As in ranking::leaves_reserve, each shared window lets go in its own last hour.
+    fn available(&self, t: u64, keep: bool) -> f64 {
+        if t < self.limited_until {
+            return 0.0;
+        }
+        let held = |reset: Option<u64>| {
+            if keep && reset.is_none_or(|at| at > t + RESERVE_ENDS_SECS) {
+                RESERVE
+            } else {
+                0.0
+            }
+        };
+        let week = self.left - held(self.reset) * self.size;
+        self.five.as_ref().map_or(week, |five| {
+            week.min((five.left - held(five.reset)) * self.size / five.per_week)
+        })
     }
 
     /// Vapor uses the login that resets soonest first.
@@ -474,21 +517,11 @@ impl<'a> Tank<'a> {
         (self.reset.unwrap_or(u64::MAX), self.id)
     }
 
-    /// When a login without room has some again, if a reset is scheduled.
-    fn back(&self) -> Option<u64> {
-        let five = self.five.as_ref().filter(|f| f.left <= NOTHING);
-        let five = five.and_then(|f| f.reset);
-        if self.left > NOTHING {
-            return five;
-        }
-        self.reset.map(|at| five.map_or(at, |five| five.max(at)))
-    }
-
     /// Fills up at a reset. What the login loses at its first one goes into `lost`.
     fn refill(&mut self, t: u64, lost: &mut Option<(f64, u64)>) {
         if let Some(at) = self.reset.filter(|at| *at <= t) {
             lost.get_or_insert((self.left, at));
-            self.fill();
+            self.left = self.full;
             self.reset = (!self.slides).then_some(at + self.period);
         }
         if let Some(five) = self
@@ -501,30 +534,50 @@ impl<'a> Tank<'a> {
         }
     }
 
-    /// Uses up to `need` points and returns how many it had.
-    fn take(&mut self, need: f64, t: u64) -> f64 {
+    /// Spend points that both limits allow.
+    fn take(&mut self, taken: f64, t: u64) {
         if self.slides {
             self.reset.get_or_insert(t + self.period);
         }
-        let mut taken = need.min(self.left);
         if let Some(five) = &mut self.five {
             five.reset.get_or_insert(t + FIVE_HOURS);
             let rate = five.per_week / self.size;
-            taken = taken.min(five.left / rate);
             five.left -= taken * rate;
         }
         self.left -= taken;
-        taken
+    }
+
+    /// The login must have used up a window that the reset covers. A reserve or a
+    /// session refusal alone never qualifies it.
+    fn credit(&self, t: u64) -> Option<u64> {
+        if t < self.claim_after {
+            return None;
+        }
+        let wait = if self.slides { HOUR } else { DAY };
+        let full = |left: f64, reset: Option<u64>| {
+            left <= NOTHING && reset.is_some_and(|at| at > t.saturating_add(wait))
+        };
+        let short = self.slides && self.five.as_ref().is_some_and(|f| full(f.left, f.reset));
+        if !short && !full(self.left, self.reset) {
+            return None;
+        }
+        self.credits.iter().copied().find(|by| *by > t)
     }
 
     fn claim(&mut self, t: u64) {
         self.credits.retain(|by| *by > t);
         self.credits.remove(0);
-        self.fill();
+        self.claim_after = t.saturating_add(self.claim_cooldown);
+        self.limited_until = 0;
         // Claude's week keeps the reset that it had.
         if self.slides {
-            self.reset = Some(t + self.period);
+            let next = t + self.period;
+            if self.left <= NOTHING {
+                self.claim_after = self.claim_after.max(next);
+            }
+            self.reset = Some(next);
         }
+        self.left = self.full;
         if let Some(five) = &mut self.five {
             five.left = 100.0;
             five.reset = None;
@@ -532,23 +585,60 @@ impl<'a> Tank<'a> {
     }
 }
 
-/// The login whose reset Vapor would claim at `t`: the reset hasn't expired, and the login
-/// would wait more than an hour for its own, or more than a day if that stays when it was.
-fn claimable(pool: &[Tank], t: u64) -> Option<usize> {
-    let waits = |tank: &Tank| {
-        let least = if tank.slides { HOUR } else { DAY };
-        tank.reset.is_some_and(|at| at > t + least)
+/// Recheck who holds the reserve as logins drain and refill.
+fn next(pool: &[Tank], t: u64, reserve: bool) -> Option<(usize, f64)> {
+    let holders = if reserve {
+        pool.iter().filter(|tank| tank.holds_reserve(t)).count()
+    } else {
+        0
     };
     pool.iter()
         .enumerate()
-        .filter(|(_, tank)| waits(tank))
-        .filter_map(|(i, tank)| Some((tank.credits.iter().find(|by| **by > t)?, i)))
+        .filter_map(|(i, tank)| {
+            let keep = reserve && holders <= usize::from(tank.holds_reserve(t));
+            let room = tank.available(t, keep);
+            (room > NOTHING).then_some((i, room))
+        })
+        .min_by_key(|(i, _)| pool[*i].order())
+}
+
+/// Both limits must let work through. A reserve ends before a reset, an empty limit at it.
+fn back_for_sessions(pool: &[Tank], t: u64, reserve: bool) -> Option<u64> {
+    let opens = |left: f64, reset: Option<u64>| {
+        if left <= NOTHING {
+            reset
+        } else if reserve && left <= RESERVE + NOTHING {
+            reset.map(|at| at.saturating_sub(RESERVE_ENDS_SECS).max(t))
+        } else {
+            Some(t)
+        }
+    };
+    let natural = pool.iter().filter_map(|tank| {
+        let week = opens(tank.left / tank.size, tank.reset)?;
+        let five = match &tank.five {
+            Some(five) => opens(five.left, five.reset)?,
+            None => t,
+        };
+        Some(week.max(five).max(tank.limited_until))
+    });
+    let claims = pool.iter().filter_map(|tank| {
+        let at = tank.claim_after;
+        (at > t && tank.credit(at).is_some()).then_some(at)
+    });
+    natural.chain(claims).min()
+}
+
+/// Use the credit that will expire first.
+fn claimable(pool: &[Tank], t: u64) -> Option<usize> {
+    pool.iter()
+        .enumerate()
+        .filter_map(|(i, tank)| Some((tank.credit(t)?, i)))
         .min()
         .map(|(_, i)| i)
 }
 
 struct Walk {
-    /// When every login is empty, and when the first one has room again.
+    /// When sessions have to wait, and when the first login can take work again.
     dry: Option<(u64, Option<u64>)>,
     /// The last reset that is known now. The walk ends there.
     end: u64,
@@ -560,13 +650,13 @@ struct Walk {
 
 impl Walk {
     /// Speeds are in points a second.
-    fn new(mut pool: Vec<Tank>, now: u64, recent: f64, usual: f64) -> Self {
+    fn new(mut pool: Vec<Tank>, now: u64, recent: f64, usual: f64, reserve: bool) -> Self {
         let end = pool.iter().filter_map(|t| t.reset).max();
         // No plan has a limit longer than a month.
         let end = end.unwrap_or(now + WEEK).min(now + 5 * WEEK);
         let mut lost = vec![None; pool.len()];
         let mut dry = None;
-        let total = |pool: &[Tank]| pool.iter().map(|t| t.left + t.kept).sum::<f64>();
+        let total = |pool: &[Tank]| pool.iter().map(|t| t.left).sum::<f64>();
         let mut path = Vec::new();
         let mut t = now;
         while t < end {
@@ -577,12 +667,10 @@ impl Walk {
             let speed = if t < now + FIVE_HOURS { recent } else { usual };
             let mut need = speed * STEP as f64;
             while need > NOTHING {
-                let next = pool
-                    .iter_mut()
-                    .filter(|t| t.has_room())
-                    .min_by_key(|t| t.order());
-                if let Some(tank) = next {
-                    need -= tank.take(need, t);
+                if let Some((i, room)) = next(&pool, t, reserve) {
+                    let taken = need.min(room);
+                    pool[i].take(taken, t);
+                    need -= taken;
                 } else if let Some(i) = claimable(&pool, t) {
                     pool[i].claim(t);
                 } else {
@@ -594,7 +682,7 @@ impl Walk {
                 continue;
             }
             path.push((t, total(&pool)));
-            let back = pool.iter().filter_map(Tank::back).min();
+            let back = back_for_sessions(&pool, t, reserve);
             if back.is_none_or(|at| at >= t + OUTAGE) {
                 dry.get_or_insert((t, back));
             }
