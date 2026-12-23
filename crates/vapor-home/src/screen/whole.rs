@@ -943,6 +943,27 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
+// [screen.rows] [sessions.count]
+#[test]
+fn a_few_sessions_stay_in_view_in_every_low_pane() {
+    let sizes = [(54, 24), (80, 30), (54, 38), (104, 39), (54, 40), (99, 45)];
+    for ((cols, rows), asked) in sizes.into_iter().flat_map(|at| [(at, false), (at, true)]) {
+        let mut home = sample::busy();
+        if !asked {
+            home.needs.clear();
+        }
+        let ids: Vec<_> = home.sessions.iter().map(|s| s.id.clone()).collect();
+        let mut screen = opened(home, true, cols, rows);
+        let main = filled(screen.frame()).filter(|row| row.region == Region::Main);
+        let keys: HashSet<_> = main.map(|row| row.key.clone()).collect();
+        let shown = ids.iter().filter(|id| keys.contains(*id)).count();
+        let text = text(&mut screen);
+        assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
+        assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
+        assert!(text.contains("USAGE"), "{cols}x{rows}\n{text}");
+    }
+}
+
 #[test]
 fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     let find = Key {
