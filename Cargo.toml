@@ -182,6 +182,16 @@ opt-level = 2
 [profile.test.package."miniz_oxide@0.8"]
 opt-level = 2
 
+# PNG decoding uses 0.8 directly. Compression goes through flate2 and its backend.
+[profile.test.package.flate2]
+opt-level = 2
+
+[profile.test.package."miniz_oxide@0.9"]
+opt-level = 2
+
+[profile.test.package.zlib-rs]
+opt-level = 2
+
 [profile.release]
 # Keep the I/O code small. Optimize routing and approval checks for speed.
 # Size optimization in the terminal parser keeps the shared image within

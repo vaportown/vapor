@@ -9,6 +9,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 ## The screen
 
 - The screen shows the prompt, what needs you, sessions, missions, and usage in order, skips empty rows, and adds a preview and sessions on the right when space allows. `[screen.rows]`
+- When no sessions are open, a dim count of sessions closed in the last seven days opens the Closed list and disappears when the count reaches zero. `[screen.way-back]`
 - Letters and pasted text go to the text cursor, which starts in the prompt. `[screen.letters]`
 - A click or a tap can do everything that a key can do on a row, and pointing at a row changes only the preview. `[screen.tap]`
 - A row that is new or has moved ignores Enter and taps for 400 ms. `[screen.guard]`
@@ -20,14 +21,12 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Prompt
 
-- Enter uses the client, model, effort, and folder shown below the prompt, and running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
-- Enter starts a session in the background, and the next prompt has the same folder and the default model and effort. `[prompt.start]`
-- One Enter starts one session, even when the reply is lost. `[prompt.start-once]`
+- Enter uses the client, model, effort, and folder shown below the prompt. Vapor never chooses a model from the words in the prompt. Running `vapor` in a project sets the folder only for an empty prompt. `[prompt.choice]`
+- One Enter starts one session in the background, even if the reply is lost. The next prompt keeps the folder and restores the default model and effort. `[prompt.start]`
 - Tab opens a board of every client, model, and effort level, and a wide window shows beside it what the chosen model has left. `[prompt.board]`
 - A known name after `@` selects a client, model, effort, folder, or mission, and unknown names stay in the prompt. `[prompt.names]`
 - A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
-- Until you save a default, it is Claude's Opus, or the first model of a client that you have. `[prompt.default]`
-- Vapor runs the model you picked, and never chooses one from the words in the prompt. `[prompt.your-model]`
+- Until you save a default, Vapor prefers Claude's Opus or the preferred model of your first available client. If the preferred model is missing, Vapor selects the first model on that row. `[prompt.default]`
 - Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`
 - A prompt can start a mission, and its text becomes the brief. `[prompt.mission]`
 
@@ -53,7 +52,8 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The list shows all, working, done, or closed sessions, in Rex's order or by last update. `[sessions.filter]`
 - Search covers titles and every chapter, puts the best match first, and answers a letter within 8 ms over 1,500 chapters. `[sessions.search]`
 - Opening a session brings its pane forward, with a median response time under 20 ms within a Rex group. `[sessions.open]`
-- Reopening a closed session from the list resumes its saved conversation or starts again with its original prompt if it has none, and after a restart of Rex one item offers to reopen the sessions that ended with it. `[sessions.reopen]`
+- Reopening a closed session resumes its saved conversation or, if it has none, puts its request and choice back in the prompt for Enter to start it again. After a restart of Rex, one item offers to reopen the sessions that ended with it. `[sessions.reopen]`
+- Reopening a session keeps its model, effort, and limits on automatic help even with Rex recovery off, and the preview shows what the client actually runs. `[sessions.options]`
 
 ## Missions
 
@@ -71,7 +71,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Usage
 
-- One line says when every login will be empty and what resets next, or how much will expire unused. `[usage.line]`
+- One line says when every login will be empty and what resets next, or what percentage of the full weekly allowance will expire unused. `[usage.line]`
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`

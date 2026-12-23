@@ -1207,7 +1207,7 @@ mod tests {
         }
     }
 
-    // [prompt.start-once]
+    // [prompt.start]
     #[test]
     fn the_start_is_on_disk_before_dispatch_and_replays_without_another_enter() {
         let folder = tempfile::tempdir().unwrap();

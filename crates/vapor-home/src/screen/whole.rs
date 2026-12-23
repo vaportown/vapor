@@ -414,9 +414,8 @@ fn walk(cases: u32) {
             let shown = Canvas::new(frame, rows, &theme).grid.text();
             if cols >= 20 && rows >= 8 && !wheel {
                 let main = frame.main().map(|i| frame.rows[i].which);
-                // One line, because the check prints no more than that.
-                let last = format!("{cols}x{rows}, last first: {so_far:?}");
-                prop_assert_eq!(main, Some(focus), "the highlight is in view, {}\n{}", last, shown);
+                prop_assert_eq!(main, Some(focus),
+                    "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
             }
             let bytes = painter.draw(frame, rows, ms);
             let control = only_ours(&bytes, pictures).chars().find(|c| c.is_control());
@@ -841,4 +840,76 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
     assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
     assert!(rows.next().unwrap().contains("Fable"), "{after}");
+}
+
+// [screen.way-back] [sessions.reopen]
+#[test]
+fn the_last_closed_session_returns_to_the_prompt_without_sending() {
+    for cols in [60, 240] {
+        let mut home = sample::busy();
+        let session = home.sessions.remove(13);
+        home.sessions.clear();
+        home.needs.clear();
+        home.missions.clear();
+        home.recently_closed = 1;
+        let choice = home.choices.default.clone();
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(cols, 30);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.frame();
+        assert!(screen.shows(Which::Sessions));
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. })))
+        );
+        screen.move_to(Which::Sessions);
+        screen.stale = true;
+        screen.frame();
+        let enter = || Input::Key(Key::plain(Code::Enter));
+        screen.input(enter(), 1000);
+        screen.frame();
+        let asked = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::FindClosed { .. }) => Some(n),
+                _ => None,
+            })
+            .expect("Enter on the count asks for Closed");
+        let found = HomeReply::Found {
+            sessions: vec![session],
+            chapters: vec![],
+        };
+        screen.daemon(FromDaemon::Reply(asked, found), 1500);
+        screen.frame();
+        screen.input(enter(), 2500);
+        let opened = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::Open { .. }) => Some(n),
+                _ => None,
+            })
+            .expect("Enter on the closed session asks to open it");
+        let draft = HomeReply::Draft {
+            prompt: "Check the build".into(),
+            choice,
+        };
+        screen.daemon(FromDaemon::Reply(opened, draft), 3500);
+        screen.frame();
+        assert_eq!(screen.focus, Which::Prompt);
+        screen.input(enter(), 3501);
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Started))
+        );
+        screen.input(enter(), 4500);
+        assert!(screen.effects().iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Start {prompt, from: Some(_), ..}) if prompt == "Check the build")));
+    }
 }
