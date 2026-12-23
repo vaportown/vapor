@@ -8,7 +8,7 @@ use crate::{
 };
 use axum::{
     Extension, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -16,10 +16,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
-use vapor_search::{
-    SearchIndex,
-    history::{self, Page},
-};
+use vapor_search::{SearchIndex, history};
 
 #[path = "automatic_summaries.rs"]
 pub(crate) mod automatic;
@@ -31,15 +28,11 @@ mod chapters;
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .merge(automatic::routes())
-        .route("/v1/history/prompts", get(read))
         .route("/v1/history/chapters", get(chapters::read))
         .route("/v1/history/turn", get(chapters::media::turn))
         .route("/v1/history/attachment", get(chapters::media::attachment))
         .route("/v1/history/session-summaries", post(chapters::summaries))
-        .route("/v1/history/apply", post(apply))
-        .route("/v1/history/plan", post(plan))
         .route("/v1/history/forget", post(forget))
-        .layer(DefaultBodyLimit::max(5 * 1024 * 1024))
 }
 
 pub(crate) type Origin = Option<Extension<ConnectInfo<Peer>>>;
@@ -135,119 +128,6 @@ fn refusal(
     peer: Origin,
 ) -> Option<Response> {
     crate::http::local_person_refusal(state, guard, headers, peer.map(|p| p.0.0))
-}
-
-async fn read(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Origin,
-    headers: HeaderMap,
-    Query(mut query): Query<history::Query>,
-) -> Response {
-    if let Some(response) = refusal(&state, &guard, &headers, peer) {
-        return response;
-    }
-    if query.validate().is_err() {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let empty = || {
-        if query.cursor.is_some() {
-            StatusCode::BAD_REQUEST.into_response()
-        } else {
-            ([(header::CACHE_CONTROL, "no-store")], Json(Page::default())).into_response()
-        }
-    };
-    let Some(path) = state.database_path().map(|p| history::path(&p)) else {
-        return empty();
-    };
-    match path.try_exists() {
-        Ok(false) => return empty(),
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Ok(true) => {}
-    }
-    let host = state.host_id().0.clone();
-    query.q = history::scrub(&query.q);
-    let page = crate::blocking::run(move || {
-        SearchIndex::open_history(&path, false)?.history_page(&host, &query)
-    })
-    .await;
-    match page {
-        Ok(Ok(page)) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
-        Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-}
-
-async fn apply(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Origin,
-    headers: HeaderMap,
-    PrivateJson(batch): PrivateJson<history::Batch>,
-) -> Response {
-    if let Some(response) = refusal(&state, &guard, &headers, peer) {
-        return response;
-    }
-    process(&state, batch, true).await
-}
-
-async fn plan(
-    State(state): State<DaemonState>,
-    Extension(guard): Extension<Arc<Guard>>,
-    peer: Origin,
-    headers: HeaderMap,
-    PrivateJson(batch): PrivateJson<history::Batch>,
-) -> Response {
-    if let Some(response) = refusal(&state, &guard, &headers, peer) {
-        return response;
-    }
-    process(&state, batch, false).await
-}
-
-async fn process(state: &DaemonState, batch: history::Batch, persist: bool) -> Response {
-    if !history::valid_session(&batch.session_id) || batch.changes.len() > history::MAX_DOCS {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let mut texts = batch
-        .changes
-        .iter()
-        .filter_map(|c| match c {
-            history::Change::Upsert { text, .. } => Some(text),
-            _ => None,
-        })
-        .chain(&batch.project);
-    if texts.any(|text| text.len() > history::MAX_TEXT) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    let path = state.database_path().map(|p| history::path(&p));
-    let host = state.host_id().0.clone();
-    let result = crate::blocking::run(move || {
-        if persist {
-            let path = path.ok_or_else(|| {
-                vapor_search::SearchError::Index("History storage unavailable".into())
-            })?;
-            SearchIndex::open_history(&path, true)?.history_apply(&host, batch)
-        } else if let Some(path) = path
-            && path.try_exists().map_err(|_| {
-                vapor_search::SearchError::Index("History storage unavailable".into())
-            })?
-        {
-            SearchIndex::open_history(&path, false)?.history_plan(&host, batch)
-        } else {
-            SearchIndex::open_in_memory()?.history_plan(&host, batch)
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(changed)) => {
-            if persist && changed > 0 {
-                crate::home::touch(state);
-            }
-            Json(json!({"changed":changed})).into_response()
-        }
-        Ok(Err(vapor_search::SearchError::Invalid(_))) => StatusCode::BAD_REQUEST.into_response(),
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
 }
 
 #[derive(Deserialize)]
@@ -414,7 +294,6 @@ mod tests {
         for path in [
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/models",
-            "/v1/history/prompts",
         ] {
             assert_eq!(
                 request(path, &session).await.unwrap().status(),
@@ -430,7 +309,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn planning_and_writes_use_the_same_person_boundary_and_forget_survives_reimport() {
+    async fn only_the_person_sets_the_summaries_and_forgets_a_session() {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::new(
             RoutingPolicy::default(),
@@ -440,8 +319,6 @@ mod tests {
         .with_home_dir(dir.path().to_owned());
         state.set_local_token("owner-fixture".into());
         let session = "claude:000000000000000000000001";
-        let body = json!({"session_id":session,"project":"fixture","changes":[
-          {"action":"upsert","kind":"prompt","exchange_id":"e_000000000000000000000002","started_at_secs":8,"text":"searchable test phrase"}]});
         let app = crate::http::router(state.clone());
         let token = state
             .tokens()
@@ -459,7 +336,6 @@ mod tests {
                 .unwrap();
             app.clone().oneshot(req)
         };
-        let target = history::path(&state.database_path().unwrap());
         for (caller, expected) in [
             (&*token, StatusCode::FORBIDDEN),
             ("owner-fixture", StatusCode::OK),
@@ -513,37 +389,6 @@ mod tests {
             .status(),
             StatusCode::OK
         );
-        assert_eq!(
-            send("/v1/history/apply", &token, body.clone())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            send("/v1/history/plan", "owner-fixture", body.clone())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-        assert!(!target.exists());
-        assert_eq!(
-            send("/v1/history/apply", "owner-fixture", body.clone())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-        let index = SearchIndex::open_history(&target, false).unwrap();
-        assert_eq!(
-            index
-                .history_page(&state.host_id().0, &history::Query::default())
-                .unwrap()
-                .items
-                .len(),
-            1
-        );
         let forget = json!({"session_id":session});
         assert_eq!(
             send("/v1/history/forget", &token, forget.clone())
@@ -559,19 +404,12 @@ mod tests {
                 .status(),
             StatusCode::OK
         );
-        assert_eq!(
-            send("/v1/history/apply", "owner-fixture", body)
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        let path = history::path(&state.database_path().unwrap());
+        let index = SearchIndex::open_history(&path, false).unwrap();
         assert!(
             index
-                .history_page(&state.host_id().0, &history::Query::default())
+                .history_session_has_exclusions(&state.host_id().0, session)
                 .unwrap()
-                .items
-                .is_empty()
         );
     }
 
@@ -655,7 +493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_person_can_read_prompt_history() {
+    async fn only_the_person_can_read_the_history() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
         state.set_local_token("local-test".into());
         let (wrapper, session) = state
@@ -670,7 +508,7 @@ mod tests {
             (local.clone(), session.as_str(), StatusCode::FORBIDDEN),
             (local, "local-test", StatusCode::OK),
         ] {
-            let mut req = Request::builder().uri("/v1/history/prompts");
+            let mut req = Request::builder().uri("/v1/history/auto-summaries");
             if !token.is_empty() {
                 req = req.header("authorization", format!("Bearer {token}"));
             }

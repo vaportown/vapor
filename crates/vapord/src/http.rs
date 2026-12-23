@@ -1324,8 +1324,6 @@ mod tests {
             "/v1/sessions/adopt",
             "/v1/sessions/recover-rex",
             "/v1/history/session-summaries",
-            "/v1/history/plan",
-            "/v1/history/apply",
             "/v1/history/forget",
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
