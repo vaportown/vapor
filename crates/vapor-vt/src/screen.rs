@@ -892,8 +892,7 @@ impl VtScreen {
                 if let Some(ch) = self.last_char {
                     // One terminal stops at the end of the row, and another goes on below it.
                     if n + self.cursor_col + usize::from(self.wrap_pending) > self.cols {
-                        self.drift = self.cols;
-                        self.lost |= self.wraps;
+                        self.lose_cursor();
                     }
                     for _ in 0..n.min(self.rows * self.cols) {
                         self.put_char(ch);
@@ -908,6 +907,12 @@ impl VtScreen {
         self.cursor_col = col.min(self.cols - 1);
         self.wrap_pending = false;
         self.drift = 0;
+    }
+
+    /// The cursor can stand in any column, and in another row where the terminal wraps.
+    fn lose_cursor(&mut self) {
+        self.drift = self.cols;
+        self.lost |= self.wraps;
     }
 
     fn go_to_row(&mut self, row: usize) {
@@ -1143,10 +1148,9 @@ impl VtScreen {
             Place::Own(columns) | Place::Joins(columns) => columns,
             Place::Nowhere => 0,
         };
-        if columns + slack > 0 {
-            // The cursor can already be in the next row.
-            let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
-            self.lost |= self.wraps && self.drift > 0 && end + self.drift > self.cols;
+        let end = self.cursor_col + usize::from(self.wrap_pending) + columns;
+        if columns + slack > 0 && self.drift > 0 && end + self.drift > self.cols {
+            self.lose_cursor();
         }
         match place {
             Place::Own(columns) => {
@@ -1159,8 +1163,7 @@ impl VtScreen {
                 self.add_mark(ch);
                 if more > 0 && self.wrap_pending {
                     // The program counts on a column that isn't there.
-                    self.drift += 1;
-                    self.lost |= self.wraps;
+                    self.lose_cursor();
                 } else {
                     self.write(&[WIDE_END][..more]);
                 }
@@ -1225,7 +1228,7 @@ impl VtScreen {
         }
         let state = &mut self.states[self.cursor_row];
         state.mixed = true;
-        if state.marks.len() < self.cols {
+        if state.marks.len() < self.cols.max(256) {
             let at = state.marks.partition_point(|(other, _)| *other <= col);
             state.marks.insert(at, (col, ch));
             self.bump_epoch();
