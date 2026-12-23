@@ -5,8 +5,8 @@
 //! reply or include a question, its choices, or a draft in the result.
 
 use crate::rows::{
-    eq_norm_compact_rows, eq_norm_hint_rows, is_blank, is_decorative, menu_option,
-    split_once_hint_sep, strip_box_frame,
+    above_title_rule, eq_norm_compact_rows, eq_norm_hint_rows, is_blank, is_decorative,
+    menu_option, split_once_hint_sep, strip_box_frame,
 };
 use crate::{ProviderKind, codex_screen};
 
@@ -134,9 +134,9 @@ fn exit_plan_heading(rows: &[String]) -> bool {
 }
 
 fn answer_panel(provider: ProviderKind, lines: &[String]) -> bool {
-    let pointer = match provider {
-        ProviderKind::ClaudeCode => '❯',
-        ProviderKind::Codex => '›',
+    let (pointer, lines) = match provider {
+        ProviderKind::ClaudeCode => ('❯', above_title_rule(lines)),
+        ProviderKind::Codex => ('›', lines),
         ProviderKind::Antigravity => return false,
     };
     let Some(last) = lines

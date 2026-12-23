@@ -31,6 +31,7 @@ mod own_login;
 mod program_status;
 mod prompt;
 mod recap;
+mod renderer;
 mod renewal;
 pub(crate) mod running;
 mod selection;
@@ -737,7 +738,7 @@ struct LivePty {
     login_lookup: Option<LoginLookup>,
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
-    placement: Option<claude::Placement>,
+    placement: Vec<claude::Placement>,
     /// The Claude conversation this launch's command line resumes or forks: the one the
     /// client's copy question is about.
     resumed: Option<String>,
@@ -916,6 +917,7 @@ impl LivePty {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
+        renderer::only_one(&mut cmd, spec);
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
         identity.apply(&mut cmd);
@@ -1194,7 +1196,7 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            placement: None,
+            placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
             resumed: None,
@@ -2163,13 +2165,14 @@ impl LivePty {
     }
 
     fn kill_and_reap(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        renderer::hang_up(&mut *self.child);
+        renderer::wait_for_end(&mut *self.child, Instant::now() + END_GRACE);
     }
 
-    /// Ends the client out of sight, within [`END_GRACE`]. What it prints then, and how it
-    /// ends, is no part of the session.
+    /// Ends the client out of sight. What it prints then, and how it ends, is no part of the
+    /// session.
     fn end(self) {
+        let until = renderer::patience(self.provider, self.started, Instant::now(), END_GRACE);
         let Self {
             mut child,
             rx,
@@ -2177,20 +2180,9 @@ impl LivePty {
             master,
             ..
         } = self;
-        if matches!(child.try_wait(), Ok(None)) {
-            // This killer only hangs up.
-            let _ = child.clone_killer().kill();
-        }
+        renderer::hang_up(&mut *child);
         std::thread::spawn(move || {
-            let until = Instant::now() + END_GRACE;
-            while matches!(child.try_wait(), Ok(None)) {
-                if Instant::now() >= until {
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = child.wait();
+            renderer::wait_for_end(&mut *child, until);
             // Its output needs a reader until here, or it could wait forever to print. And a
             // terminal that closes sends an Enter, which a client could still take.
             drop((rx, writer, master));
@@ -2205,9 +2197,9 @@ impl LivePty {
     fn take_back(&mut self, cwd: &str, ended: SystemTime) -> Vec<CopyTakenBack> {
         let mut left = Vec::new();
         left.extend(self.take_back_copy(cwd, ended));
-        if let Some(placement) = self.placement.take() {
-            // A placement the client changed stays; so does the copy it moved aside.
-            left.extend(placement_kept(&placement, self.started_at));
+        // A placement the client changed stays; so does the copy it moved aside.
+        for placement in std::mem::take(&mut self.placement).iter().rev() {
+            left.extend(placement_kept(placement, self.started_at));
         }
         left
     }
@@ -2243,14 +2235,18 @@ impl LivePty {
     }
 }
 
+/// The conversation that a file of Claude Code or Codex belongs to, by the file's name.
+fn conversation_in(file: &Path) -> Option<&str> {
+    let name = file.file_stem()?.to_str()?;
+    codex::conversation_of(file).or(claude::is_conversation_id(name).then_some(name))
+}
+
 /// Takes back `placement`, made at `at`, and returns its record when it stays.
 fn placement_kept(placement: &claude::Placement, at: SystemTime) -> Option<CopyTakenBack> {
     let claude::Undone::Kept(_) = claude::undo_placement(placement) else {
         return None;
     };
-    // Claude Code's file has the conversation's ID as its name. Codex's name ends with it.
-    let name = placement.path.file_stem()?.to_str()?;
-    let id = name.get(name.len().checked_sub(36)?..)?;
+    let id = conversation_in(&placement.path)?;
     Some(CopyTakenBack {
         from_id: id.to_owned(),
         to_id: None,
@@ -2706,7 +2702,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// Taken by the next launch.
     next_conversation: RefCell<NextConversation>,
     /// The conversation the last spawn spec placed for its launch to resume.
-    placed: RefCell<Option<claude::Placement>>,
+    placed: RefCell<Vec<claude::Placement>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
     /// A client of this session asked about trust in a way that a person can decline and go
     /// on. Only they know what they said, so the next client's question is theirs too.
@@ -2753,6 +2749,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     chosen: RefCell<running::Kept>,
     /// The permission mode of the session.
     held: RefCell<mode::Held>,
+    /// Whether the session's last Claude Code drew in fullscreen.
+    fullscreen: Cell<Option<bool>>,
     /// What a session of this computer locks while it starts its next client.
     turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
@@ -2787,7 +2785,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             copied: RefCell::new(None),
             fork: RefCell::new(None),
             next_conversation: RefCell::default(),
-            placed: RefCell::new(None),
+            placed: RefCell::default(),
             pending_carries: RefCell::new(Vec::new()),
             transport,
             releases: RefCell::default(),
@@ -2822,6 +2820,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
+            fullscreen: Cell::default(),
             turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
@@ -3389,7 +3388,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(mode) = mode::on_screen(active.provider, &lines) {
             self.held.borrow_mut().shown(mode);
         }
-        if active.provider == ProviderKind::Claude && running::border_says_ultracode(&lines) {
+        if active.provider != ProviderKind::Claude {
+            return;
+        }
+        self.fullscreen.set(Some(active.modes.alt_screen));
+        if running::border_says_ultracode(&lines) {
             let mut kept = self.kept.borrow_mut();
             kept.entry(active.provider).or_default().ultracode_is_on();
         }
@@ -7789,10 +7792,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             Err(err) => {
                 self.pending_carries.borrow_mut().clear();
-                if let Some(kept) =
-                    placement.and_then(|placement| placement_kept(&placement, SystemTime::now()))
-                {
-                    self.record_left(&lease.account_id, lease.provider, kept);
+                for placement in placement.iter().rev() {
+                    if let Some(kept) = placement_kept(placement, SystemTime::now()) {
+                        self.record_left(&lease.account_id, lease.provider, kept);
+                    }
                 }
                 Err(err)
             }
@@ -8015,14 +8018,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
         let project = project_of(&source, id, &self.config.cwd);
-        let placement = if client == ProviderKind::Codex {
-            vapor_providers::codex::place_conversation(&source, &target, id, now)?
+        let mut placed = if client == ProviderKind::Codex {
+            codex::place_conversation(&source, &target, id, now)?
         } else {
-            claude::place_conversation(&source, &target, &project, id, now)?
+            vec![claude::place_conversation(
+                &source, &target, &project, id, now,
+            )?]
         };
-        if placement.wrote.is_some() {
-            self.placed.replace(Some(placement));
-        }
+        placed.retain(|placement| placement.wrote.is_some());
+        self.placed.borrow_mut().append(&mut placed);
         if client == ProviderKind::Codex {
             return Ok(());
         }
@@ -8182,7 +8186,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
             && vapor_providers::mode::left_open(account.provider, &extra);
-        self.placed.replace(None);
+        self.placed.borrow_mut().clear();
         self.pending_carries.borrow_mut().clear();
         // A later launch gets the conversation from the switch. What Claude resumes without
         // a restore is placed below, where its options are complete.
@@ -8374,6 +8378,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .map(|(_, v)| std::ffi::OsString::from(v))
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
+        renderer::keep(&mut spec, account.provider, self.fullscreen.get());
         // The primer looks at the settings that this brings up to date.
         vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
@@ -8518,30 +8523,7 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
             }
         }
         if provider == ProviderKind::Codex {
-            if matches!(
-                arg.as_str(),
-                "-m" | "--model"
-                    | "-c"
-                    | "--config"
-                    | "-s"
-                    | "--sandbox"
-                    | "-a"
-                    | "--ask-for-approval"
-                    | "-p"
-                    | "--profile"
-                    | "-C"
-                    | "--cd"
-                    | "-i"
-                    | "--image"
-                    | "--add-dir"
-                    | "--enable"
-                    | "--disable"
-                    | "--local-provider"
-                    | "--remote"
-                    | "--remote-auth-token-env"
-                    | "--env"
-                    | "--color"
-            ) {
+            if codex::takes_value(arg) {
                 out.extend_from_slice(args.get(i..i + 2)?);
                 i += 2;
                 continue;
@@ -11047,6 +11029,7 @@ mod tests {
     mod continuity;
     mod inbox;
     mod limit_record;
+    mod renderer;
     mod reopen;
     mod replies;
     mod second_look;
@@ -13236,7 +13219,7 @@ mod tests {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
-            placement: None,
+            placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
             resumed: None,
