@@ -4119,6 +4119,7 @@ impl DaemonState {
                 if recovering.as_ref().is_none_or(|job| job.is_finished()) {
                     recovering = state.recover_lost_sessions();
                 }
+                crate::home::needs::lost::look(&state).await;
             }
         })
     }
