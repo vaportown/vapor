@@ -5,6 +5,182 @@
 
 use super::*;
 
+// [missions.reserve]
+#[test]
+fn real_pty_finishes_the_turn_and_waits_for_room_before_sending_the_queue() {
+    use vapor_core::Renewal::{Kept, Leave};
+    use vapor_proto::{InboxSettle, Lease};
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+
+    struct Pool {
+        store: LocalPoolStore,
+        renewals: AtomicU64,
+        keys: mpsc::Sender<HostInput>,
+        progress: Arc<InputProgress>,
+    }
+    impl Pool {
+        fn send(&self, bytes: &[u8]) {
+            let _ = self.keys.send(self.progress.observe(bytes));
+        }
+    }
+    impl PoolTransport for Pool {
+        fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+            self.store.acquire_lease(req)
+        }
+        fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+            panic!("a boolean would discard Leave")
+        }
+        fn renew_or_leave(&self, _: LeaseToken, _: u64) -> Result<vapor_core::Renewal, String> {
+            match self.renewals.fetch_add(1, Ordering::SeqCst) {
+                0 => Ok(Leave),
+                1 => {
+                    // The heartbeat has recorded Leave. A focus report lets the
+                    // child finish its turn without simulating a keystroke.
+                    self.send(b"\x1b[I");
+                    Ok(Leave)
+                }
+                _ => Ok(Kept),
+            }
+        }
+        fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+            self.store.release_lease(token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            self.store.list_accounts()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let login = claude_account("claude:a", dir.path(), AccountReadiness::Ready);
+    let store = LocalPoolStore::in_memory();
+    store.upsert_account(login.clone()).unwrap();
+    frame_file(dir.path(), "working", CLAUDE_WORKING);
+    frame_file(dir.path(), "idle", CLAUDE_IDLE);
+    frame_file(
+        dir.path(),
+        "draft",
+        &CLAUDE_IDLE.replace("❯ ", "❯ Vapor: Next"),
+    );
+    let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+    config.pace.idle_settle = Duration::ZERO;
+    config.pace.enter_delay = Duration::ZERO;
+    config.auto_continue = false;
+    config.auto_followup = false;
+    config.primer = false;
+    let ttl = config.lease_ttl_secs;
+    let (keys, receiver) = mpsc::channel();
+    let input = HostInputQueue {
+        progress: Arc::default(),
+        receiver,
+    };
+    let pool = Pool {
+        store,
+        renewals: AtomicU64::new(0),
+        keys,
+        progress: Arc::clone(&input.progress),
+    };
+    let runner = PtySessionRunner::new(config, pool).with_spawn_customizer(|_, mut spec| {
+        spec.program = "python3".into();
+        spec.argv = vec![
+            "-I".into(),
+            "-S".into(),
+            "-c".into(),
+            r#"
+import signal, sys, tty
+signal.alarm(15)
+tty.setraw(0)
+def show(name):
+    sys.stdout.buffer.write(open(name + ".frame", "rb").read())
+    sys.stdout.buffer.flush()
+def expect(keys):
+    received = sys.stdin.buffer.read(len(keys))
+    assert received == keys, (received, keys)
+show("working")
+expect(b"\x1b[I")
+show("idle")
+expect(b"mine\r")
+show("working")
+expect(b"\x1b[I")
+show("idle")
+expect(b"\x1b[I")
+expect(b"Vapor: Next")
+show("draft")
+expect(b"\r")
+show("working")
+expect(b"\x1b[I")
+"#
+            .into(),
+        ];
+        spec
+    });
+    let (clock, ticks) = mpsc::channel();
+    runner.heartbeat_ticks.set(Some(ticks));
+    let (lease, active) = runner.lease_and_spawn().unwrap();
+    let first = lease.expires_at_secs;
+    let (queue, messages) = mpsc::channel();
+    let host = BufWriter::default();
+    let (settle, settled) = mpsc::channel();
+    let pool = Arc::clone(&runner.transport);
+    let client = Arc::clone(&pool);
+    let receipt = Arc::clone(&pool);
+    let stage = AtomicU64::new(0);
+    let runner = runner
+        .with_event_callback(move |event| {
+            let PoolEvent::SessionStatus { activity, .. } = event else {
+                return;
+            };
+            match (stage.load(Ordering::SeqCst), activity) {
+                (0, SessionActivity::Working) => {
+                    queue.send(InboxMessage::simple("queued", "Next")).unwrap();
+                    clock.send(first).unwrap();
+                    clock.send(first + ttl).unwrap();
+                }
+                (1, SessionActivity::Idle) => client.send(b"mine\r"),
+                (2, SessionActivity::Working) => {
+                    // End the typing grace period before the next idle frame.
+                    client.progress.last_typed_ms.store(0, Ordering::Relaxed);
+                    client.send(b"\x1b[I");
+                }
+                (3, SessionActivity::Idle) => {
+                    // The person's Enter did not release the queue. Mark the
+                    // second idle prompt before letting the heartbeat return Kept.
+                    client.send(b"\x1b[I");
+                    clock.send(first + 2 * ttl).unwrap();
+                }
+                _ => return,
+            }
+            stage.fetch_add(1, Ordering::SeqCst);
+        })
+        .with_inbox(
+            messages,
+            move |id, outcome| {
+                let _ = settle.send((id, outcome));
+                receipt.send(b"\x1b[I");
+            },
+            Arc::default(),
+        );
+    let result = runner
+        .run_active(host.clone(), Some(input), None, lease, active)
+        .unwrap();
+    let text = host.text();
+    assert_eq!(result.exit_code, 0, "{text}");
+    assert_eq!(pool.renewals.load(Ordering::SeqCst), 3);
+    assert_eq!(text.matches("mission reserve").count(), 1);
+    let (_, idle) = text.split_once("Done.").unwrap();
+    assert!(
+        idle.split_once("Thinking")
+            .unwrap()
+            .0
+            .contains("mission reserve")
+    );
+    assert_eq!(
+        settled.try_iter().collect::<Vec<_>>(),
+        [("queued".to_owned(), InboxSettle::SENT)]
+    );
+    assert_eq!(result.active_account_id, login.id);
+    assert_eq!(result.swap_epoch, SwapEpoch(0));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
     use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};

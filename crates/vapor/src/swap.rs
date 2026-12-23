@@ -378,6 +378,8 @@ pub type SizeSource = Arc<dyn Fn() -> Option<TermSize> + Send + Sync>;
 struct InputProgress {
     read: AtomicU64,
     flushed: AtomicU64,
+    /// Milliseconds since the router started, or zero before the first keystroke.
+    last_typed_ms: AtomicU64,
     /// Publish a read and its reply classification together to handoffs.
     /// Other checks still see the read as soon as classification starts.
     handoff_replies: Mutex<u64>,
@@ -454,7 +456,6 @@ impl HostInputQueue {
 struct InputRouter {
     target: Arc<Mutex<SharedPtyWriter>>,
     started: Instant,
-    last_typed_ms: Arc<AtomicU64>,
     input: Arc<InputProgress>,
     /// Enters by which the person submitted a new turn ([`TurnKeys`]).
     enters: Arc<AtomicU64>,
@@ -712,7 +713,6 @@ impl InputRouter {
         Self {
             target: Arc::new(Mutex::new(target)),
             started: Instant::now(),
-            last_typed_ms: Arc::new(AtomicU64::new(0)),
             input,
             enters: Arc::new(AtomicU64::new(0)),
             new_resets: Arc::new(AtomicU64::new(0)),
@@ -788,7 +788,9 @@ impl InputRouter {
         let mut submitted = false;
         if input.from_person {
             let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
+            self.input
+                .last_typed_ms
+                .store(elapsed.max(1), Ordering::Relaxed);
             if let Ok(mut keys) = self.keys.lock() {
                 let read = keys.read(bytes, self.at_limit.load(Ordering::Relaxed));
                 submitted = read.submits > 0 && matches!(bytes.last(), Some(b'\r' | b'\n'));
@@ -853,7 +855,7 @@ impl InputRouter {
 
     /// Time since a person last typed into the session, or `None` if they never have.
     fn since_last_typed(&self) -> Option<Duration> {
-        let at = self.last_typed_ms.load(Ordering::Relaxed);
+        let at = self.input.last_typed_ms.load(Ordering::Relaxed);
         if at == 0 {
             return None;
         }
