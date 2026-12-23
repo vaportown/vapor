@@ -355,6 +355,7 @@ struct RuntimeNotes {
     local_logins: RwLock<crate::signins::Logins>,
     /// Each local Claude harness's sign-in expiry, and its renewals.
     claude_logins: crate::claude_login::LoginNotes,
+    trouble: crate::probe::Trouble,
     /// Host-exclusive login slot switch state (e.g., Antigravity).
     slot_switches: crate::slot_switch::SlotSwitchNotes,
     local_leases: LocalLeases,
@@ -444,6 +445,7 @@ impl Default for RuntimeNotes {
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
             claude_logins: crate::claude_login::LoginNotes::default(),
+            trouble: crate::probe::Trouble::default(),
             slot_switches: crate::slot_switch::SlotSwitchNotes::default(),
             native_codex_displays: RwLock::default(),
             account_import_lock: Mutex::default(),
@@ -4420,7 +4422,7 @@ impl DaemonState {
                 rotation,
             },
         );
-        let (updated, logins) = if rotation.is_some() {
+        let pass = if rotation.is_some() {
             meters.await
         } else {
             tokio::join!(
@@ -4430,6 +4432,8 @@ impl DaemonState {
             )
             .0
         };
+        self.inner.runtime.trouble.note(pass.trouble, rotation);
+        let (updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
         let mut changed = BTreeSet::new();
@@ -5194,7 +5198,8 @@ impl DaemonState {
             account.config_dir.as_deref(),
             Self::now_secs(),
         )
-        .await?;
+        .await
+        .ok()?;
         let after = crate::trail::claude_status(&bin, &profile)
             .await
             .and_then(payer)?;
