@@ -944,8 +944,9 @@ impl DaemonState {
             PoolEvent::LimitHit {
                 account_id,
                 provider,
+                reason,
                 ..
-            } => {
+            } if reason != vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED => {
                 self.record_internal_health_event(
                     account_id,
                     *provider,
@@ -2354,12 +2355,38 @@ impl DaemonState {
         reason: &str,
     ) -> io::Result<()> {
         let now = Self::now_secs();
-        let holds = self.inner.ledger.read().await.leases().any(|lease| {
+        let owns_login = |lease: &vapor_proto::Lease| {
             &lease.session_id == session_id
                 && &lease.account_id == account_id
                 && lease.provider == provider
                 && lease.expires_at_secs > now
-        });
+        };
+        if provider == ProviderKind::Claude
+            && reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED
+        {
+            let mut ledger = self.inner.ledger.write().await;
+            if !ledger.leases().any(owns_login)
+                || ledger.get_account(account_id).is_none_or(|account| {
+                    account.provider != provider
+                        || matches!(account.readiness, AccountReadiness::Held { .. })
+                })
+            {
+                return Ok(());
+            }
+            let stored = ledger.observe_account_readiness(account_id, AccountReadiness::SignedOut);
+            drop(ledger);
+            if let Some(account) = stored {
+                self.inner
+                    .runtime
+                    .limit_persist_pending
+                    .store(true, Ordering::Release);
+                self.mission_accounts_changed();
+                crate::claude_login::notify(self, account_id, &account.label, now, None);
+                self.emit_event(PoolEvent::AccountUpdated(account));
+            }
+            return Ok(());
+        }
+        let holds = self.inner.ledger.read().await.leases().any(owns_login);
         if provider == ProviderKind::Antigravity
             && reason == "Antigravity third-party usage limit reached"
         {
