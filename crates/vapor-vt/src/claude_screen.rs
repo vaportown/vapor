@@ -933,7 +933,7 @@ fn placeholder(prompt: &str) -> bool {
 /// row, which it cuts off at the edge, and keeps the cursor on the first letter. Typed or pasted
 /// text takes their place. Tab and the right arrow take them over, and then they have ordinary
 /// ink, as every draft has.
-pub(crate) fn rows(screen: &VtScreen) -> Vec<String> {
+pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
     let mut lines = screen.visible_lines();
     let (row, col) = screen.cursor();
     let Some((top, bottom, _)) = composer_bounds(&lines) else {
