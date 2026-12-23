@@ -633,3 +633,11 @@ async fn a_query_reads_only_fixed_metadata_and_refuses_redirects_and_large_respo
         assert_eq!(answer.is_some(), valid);
     }
 }
+
+impl DaemonState {
+    /// Something on this port answers for Vapor Browser. Without it, a test has no browser.
+    pub(crate) fn browser_stand_in(&self, port: u16) {
+        let browser = &self.inner.runtime.browser;
+        browser.stand_in.set(port).expect("a test has one browser");
+    }
+}
