@@ -12369,6 +12369,100 @@ sleep 15
         assert_eq!(said, expected, "{screen}");
     }
 
+    /// After `/new`, `/clear`, or `/fork` the installed Codex (0.179) keeps the old conversation's
+    /// file open beside the new one, at the limit too. The file whose last turn was refused is the
+    /// one that the person sees. The next login gets that conversation, or a note about its work.
+    fn real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last() {
+        const OLD: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        const NEW: &str = "01a29d9f-9b00-7222-8333-444455557777";
+        for base in [
+            "",
+            r#","forked_from_id":"01a29d9f-6a00-7222-8333-444455556666""#,
+        ] {
+            let dir = unique_temp_dir("codex-two-conversations");
+            let cwd = dir.to_string_lossy().into_owned();
+            let store = LocalPoolStore::in_memory();
+            for (id, age_secs) in [("codex:a", 0), ("codex:b", 3_600)] {
+                let profile = dir.join(id.replace(':', "-"));
+                fs::create_dir_all(profile.join("sessions/2026/12/22")).unwrap();
+                let mut account = make_claude_account(id, id, &profile);
+                account.provider = ProviderKind::Codex;
+                account.usage = Some(claude_reading(age_secs, 50, 50));
+                store.upsert_account(account).unwrap();
+            }
+            let client = dir.join("client");
+            write_executable_script(
+                &client,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+if [ "$(wc -l < '{cwd}/starts')" -gt 1 ]; then
+    cat '{idle}'
+    IFS= read -r line || exit 3
+    printf '%s' "$line" > '{cwd}/received'
+    exit 0
+fi
+day=$CODEX_HOME/sessions/2026/12/22
+exec 3>>"$day/rollout-2026-12-22T12-00-00-{OLD}.jsonl" 4>>"$day/rollout-2026-12-22T13-00-00-{NEW}.jsonl"
+row() {{ printf '{{"timestamp":"%s","type":"%s","payload":{{%s}}}}\n' "$({STAMP})" "$2" "$3" >&$1; }}
+turn() {{
+    row $1 session_meta '"id":"'$2'","cwd":"{cwd}","source":"cli","thread_source":"user","model_provider":"openai"'"$3"
+    row $1 event_msg '"type":"task_started","turn_id":"'$2'"'
+    row $1 turn_context '"turn_id":"'$2'","cwd":"{cwd}","model":"gpt-6.3-astra","effort":"high"'
+    row $1 response_item '"type":"message","role":"user","content":[{{"type":"input_text","text":"'"$4"'"}}]'
+    row $1 event_msg '"type":"item_completed","turn_id":"'$2'","item":{{"type":"UserMessage","content":[{{"type":"text","text":"'"$4"'"}}]}}'
+}}
+turn 3 {OLD} '' 'Finish the export.'
+row 3 response_item '"type":"message","role":"assistant","content":[{{"type":"output_text","text":"The export is finished."}}]'
+row 3 event_msg '"type":"task_complete","turn_id":"{OLD}","last_agent_message":"The export is finished."'
+turn 4 {NEW} '{base}' 'Write the import.'
+cat '{working}'
+sleep 0.3
+row 4 event_msg '"type":"task_complete","turn_id":"{NEW}","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+cat '{limit}'
+sleep 15
+"#,
+                    idle = frame_file(&dir, "idle", samples::CODEX_IDLE),
+                    limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                    working = frame_file(&dir, "working", samples::CODEX_WORKING),
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+            config.primer = false;
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let screen = SharedBuf::default();
+            PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .run_with_writer(screen.clone(), None)
+                .unwrap();
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            let starts: Vec<_> = starts.lines().collect();
+            let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+            let notes: String = fs::read_dir(dir.join("handoffs"))
+                .into_iter()
+                .flatten()
+                .filter_map(|file| fs::read_to_string(file.ok()?.path()).ok())
+                .collect();
+            let seen = format!(
+                "{starts:?}\ntyped: {received}\nnotes: {notes}\n{}",
+                screen.as_string()
+            );
+            assert_eq!(starts.len(), 2, "{seen}");
+            assert!(!starts[1].contains(&format!("resume {OLD}")), "{seen}");
+            assert!(
+                starts[1].ends_with(&format!("resume {NEW}"))
+                    || format!("{} {received} {notes}", starts[1]).contains("Write the import."),
+                "the next login knows nothing of the work: {seen}"
+            );
+        }
+    }
+
     /// The next login opens the conversation that runs. Where its Claude Code can't, one more
     /// login gets a try. After that, work that was cut off goes on in a new conversation with
     /// the handoff, and a session that has nothing to do stays where it is. About a long
@@ -13099,6 +13193,7 @@ exit 8
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
         real_pty_codex_goes_on_in_the_same_conversation_on_each_login,
+        real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,

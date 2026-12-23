@@ -8978,9 +8978,7 @@ fn conversation_from_scan(
 }
 
 fn owned_conversation(files: Vec<PathBuf>) -> Option<PathBuf> {
-    let mut selected = None;
-    let mut seen = std::collections::BTreeSet::new();
-
+    let mut own = std::collections::BTreeSet::new();
     for raw in files {
         // The client may also have terminals, pipes, logs, and sockets open.
         // Do not follow links or ever open a FIFO to parse metadata.
@@ -8992,24 +8990,19 @@ fn owned_conversation(files: Vec<PathBuf>) -> Option<PathBuf> {
         let Ok(path) = raw.canonicalize() else {
             continue;
         };
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let keep = stem.starts_with("rollout-")
+        let stem = path.file_stem().and_then(|s| s.to_str());
+        if stem.is_some_and(|stem| stem.starts_with("rollout-"))
             && path
                 .ancestors()
                 .any(|dir| dir.file_name().and_then(|n| n.to_str()) == Some("sessions"))
-            && is_primary_codex_rollout(&path);
-        // One process may serve two primary conversations. Neither the latest
-        // write nor the name of the file proves which owns the visible editor.
-        if keep && selected.replace(path).is_some() {
-            return None;
+            && is_primary_codex_rollout(&path)
+        {
+            own.insert(path);
         }
     }
-    selected
+    // One process may serve two primary conversations, and the one behind can
+    // write last. So the time of a file doesn't tell which one the person sees.
+    codex::on_the_screen(own)
 }
 
 fn split_failure(failure: Option<TurnFailure>) -> (Option<TurnFailure>, Option<Status>) {

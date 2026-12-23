@@ -5,8 +5,10 @@
 
 use crate::claude::{Placement, replace_file, undo_placement};
 use crate::conversation::read_first_json_record;
+use crate::interrupted::{DEFAULT_TAIL_BYTES, read_tail};
+use serde_json::Value;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use vapor_proto::is_conversation_id;
@@ -103,6 +105,40 @@ pub fn conversation_of(file: &Path) -> Option<&str> {
     Name::of(file).map(|name| name.conversation)
 }
 
+/// Of the conversations that one client has open, the one in which the person asked for something
+/// last. After `/new`, `/clear`, `/fork`, or `/resume` Codex keeps the one from before open, and
+/// that one can go on working behind the new one. `None` when two fit.
+#[must_use]
+pub fn on_the_screen(files: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut files: Vec<_> = files.into_iter().collect();
+    if files.len() < 2 {
+        return files.pop();
+    }
+    let mut open: Vec<_> = files.into_iter().map(|f| (last_asked(&f), f)).collect();
+    open.sort();
+    let (asked, file) = open.pop()?;
+    (open.last()?.0 < asked).then_some(file)
+}
+
+/// When the person last asked for something in this file, then when the file began. A fork starts
+/// with the requests from before. For a goal Codex begins turns by itself, so those don't count.
+fn last_asked(file: &Path) -> (Option<String>, Option<String>) {
+    let time = |row: &Value| row["timestamp"].as_str().map(str::to_owned);
+    let began = read_first_json_record(file).as_ref().and_then(time);
+    // One turn can write megabytes.
+    let end = read_tail(file, 16 * DEFAULT_TAIL_BYTES).unwrap_or_default();
+    let asked = end.lines().rev().find_map(|line| {
+        if !line.contains("user_message") && !line.contains("UserMessage") {
+            return None;
+        }
+        let row: Value = serde_json::from_str(line).ok()?;
+        let item = &row["payload"];
+        let asks = item["type"] == "user_message" || item["item"]["type"] == "UserMessage";
+        asks.then(|| time(&row)).flatten()
+    });
+    (asked.or_else(|| began.clone()), began)
+}
+
 /// The files below `folder` in `profile` whose names fit, relative to `profile`. `None` when a
 /// folder is a link or can't be read.
 fn files(profile: &Path, folder: &str, fits: impl Fn(&Name) -> bool) -> Option<Vec<PathBuf>> {
@@ -181,8 +217,9 @@ fn bases(profile: &Path, file: &Path) -> Option<Vec<(PathBuf, u64)>> {
 /// with the files that it builds on, so that `codex resume <id>` finds all of it there.
 ///
 /// A login that had the conversation before remembers its file and opens that one. So another
-/// file with later turns would stay unread there, and the conversation is refused. A copy that
-/// goes on from here stays as it is.
+/// file with later turns would stay unread there, and the conversation is refused. It is also
+/// refused where the person went on with it in that login: Codex shows one of the two, and the
+/// turns in the other would be gone. A copy that goes on from here stays as it is.
 pub fn place_conversation(
     source: &Path,
     target: &Path,
@@ -221,7 +258,8 @@ pub fn place_conversation(
         // Nobody changes turns that were written, but the conversation of this file can have
         // gone on in either login.
         let has = fs::metadata(&to).map_or(0, |found| found.len());
-        if !starts_alike(&source.join(base), &to, has.min(*end)) {
+        let both = has.min(*end);
+        if alike(&source.join(base), &to, both) < both {
             return Err(another());
         }
         if has < *end {
@@ -232,7 +270,11 @@ pub fn place_conversation(
     // A client that only opened the conversation can have written to it. So a newer copy can
     // lack the last turns.
     let len = fs::metadata(&from).map_or(u64::MAX, |found| found.len());
-    if !starts_alike(&from, &to, len) {
+    let both = alike(&from, &to, len);
+    if both < len {
+        if asked_after(&to, both) {
+            return Err(another());
+        }
         copies.push((from, to));
     }
     let mut placed: Vec<Placement> = Vec::new();
@@ -250,16 +292,26 @@ pub fn place_conversation(
     Ok(placed)
 }
 
-/// Whether the first `len` bytes of two files are the same.
-fn starts_alike(a: &Path, b: &Path, len: u64) -> bool {
-    let start = |file: &Path| Some(BufReader::new(File::open(file).ok()?).take(len).bytes());
-    len == 0
-        || start(a).zip(start(b)).is_some_and(|(a, b)| {
-            let same = a
-                .zip(b)
-                .take_while(|pair| matches!(pair, (Ok(a), Ok(b)) if a == b));
-            same.count() as u64 == len
-        })
+/// How many bytes the rows have that two files begin with alike, within their first `len` bytes.
+fn alike(a: &Path, b: &Path, len: u64) -> u64 {
+    let rows = |file: &Path| {
+        let start = File::open(file).ok()?.take(len);
+        Some(BufReader::new(start).split(b'\n').map_while(Result::ok))
+    };
+    rows(a).zip(rows(b)).map_or(0, |(a, b)| {
+        let same = a.zip(b).take_while(|(a, b)| a == b);
+        same.map(|(row, _)| row.len() as u64 + 1).sum()
+    })
+}
+
+/// Whether somebody asked for something in this file after its first `len` bytes.
+fn asked_after(file: &Path, len: u64) -> bool {
+    let Ok(mut file) = File::open(file) else {
+        return false;
+    };
+    let _ = file.seek(SeekFrom::Start(len));
+    let mut rows = BufReader::new(file).split(b'\n').map_while(Result::ok);
+    rows.any(|row| String::from_utf8_lossy(&row).contains(r#""role":"user""#))
 }
 
 #[cfg(test)]
@@ -396,6 +448,108 @@ mod tests {
         write(&b.join(&file), &format!("{longer}opened\n"), 4_000);
         place(&a, &b, 78);
         assert_eq!(read(&b), read(&a));
+    }
+
+    /// The person can go on with a conversation in each login, in two windows or without Vapor.
+    /// Then either file has turns that the other lacks, and Codex shows only one file there.
+    #[test]
+    fn turns_that_only_the_other_login_has_stay_where_codex_finds_them() {
+        let user = |text: &str| {
+            format!(
+                "{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\
+                 \"content\":[{{\"type\":\"input_text\",\"text\":\"{text}\"}}]}}}}\n"
+            )
+        };
+        let (_root, a, b) = logins();
+        let file = Path::new(DAY).join(name(".jsonl"));
+        let begun = format!("{}{}", meta(ID, ""), user("Sort the menu."));
+        write(&a.join(&file), &begun, 1_000);
+        place_conversation(&a, &b, ID, 5).unwrap();
+        let there = format!("{begun}{}", user("Check the prices."));
+        write(&b.join(&file), &there, 2_000);
+        write(
+            &a.join(&file),
+            &format!("{begun}{}", user("Print the menu.")),
+            3_000,
+        );
+        let placed = place_conversation(&a, &b, ID, 6);
+        let left = fs::read_to_string(b.join(&file)).unwrap();
+        assert_eq!(left, there, "{placed:?}");
+        assert!(placed.is_err(), "{placed:?}");
+    }
+
+    #[test]
+    fn the_conversation_in_which_the_person_asked_last_is_on_the_screen() {
+        const NEXT: &str = "0199c7d2-9b00-7a40-9c1d-0123456789ab";
+        let row = |time: &str, payload: &str| {
+            format!(
+                "{{\"timestamp\":\"2026-12-22T{time}.000Z\",\"type\":\"event_msg\",\
+                 \"payload\":{{{payload}}}}}\n"
+            )
+        };
+        let began = |time| row(time, "\"type\":\"started\"");
+        let asked = |time| {
+            let item = "\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\"}";
+            row(time, item)
+        };
+        // An older Codex writes this row.
+        let once_asked = |time| row(time, "\"type\":\"user_message\"");
+        let turn = |time| row(time, "\"type\":\"task_started\"");
+        let output = row(
+            "10:03:00",
+            &format!("\"output\":\"{}\"", "x".repeat(17 * DEFAULT_TAIL_BYTES)),
+        );
+        let old = began("09:00:00") + &asked("10:00:00");
+        let new = began("10:01:00") + &asked("10:02:00");
+        for (case, old, new, seen) in [
+            ("a new one", old.clone(), new.clone(), NEXT),
+            ("nothing asked yet", old.clone(), began("10:01:00"), NEXT),
+            (
+                "a goal goes on",
+                old.clone() + &turn("10:09:00"),
+                new.clone(),
+                NEXT,
+            ),
+            (
+                "a fork",
+                old.clone(),
+                began("10:01:00") + &asked("10:00:00"),
+                NEXT,
+            ),
+            (
+                "back again",
+                old.clone() + &once_asked("10:05:00"),
+                new.clone(),
+                ID,
+            ),
+            (
+                "a long turn",
+                old.clone(),
+                new.clone() + &output + &turn("10:04:00"),
+                NEXT,
+            ),
+            (
+                "a long turn behind",
+                old + &output + &turn("10:04:00"),
+                new,
+                NEXT,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let [first, second] = [("09-00-00", ID), ("10-01-00", NEXT)].map(|(time, id)| {
+                root.path()
+                    .join(format!("rollout-2026-12-22T{time}-{id}.jsonl"))
+            });
+            write(&first, &old, 9_000);
+            write(&second, &new, 1_000);
+            for open in [[&first, &second], [&second, &first]] {
+                let shown = on_the_screen(open.map(PathBuf::clone)).unwrap();
+                assert_eq!(conversation_of(&shown), Some(seen), "{case}");
+            }
+            assert_eq!(on_the_screen([first.clone()]), Some(first.clone()));
+            assert_eq!(on_the_screen([first.clone(), first]), None);
+        }
+        assert_eq!(on_the_screen([]), None);
     }
 
     /// The other conversation that the one in [`built`] started from.
