@@ -37,8 +37,12 @@ impl Notes {
             .unwrap_or_default()
     }
 
+    /// Nothing to say leaves the login as it is.
     pub fn put_on(&self, login: &mut AccountRecord) {
-        login.facets.insert(NOTES.into(), serde_json::json!(self));
+        login.facets.remove(NOTES);
+        if *self != Self::default() {
+            login.facets.insert(NOTES.into(), serde_json::json!(self));
+        }
     }
 }
 
@@ -325,5 +329,7 @@ mod tests {
         assert_eq!(Notes::of(&row).at_work, 2);
         row.facets.insert(NOTES.into(), "damaged".into());
         assert_eq!(Notes::of(&row), Notes::default());
+        Notes::default().put_on(&mut row);
+        assert!(!row.facets.contains_key(NOTES));
     }
 }
