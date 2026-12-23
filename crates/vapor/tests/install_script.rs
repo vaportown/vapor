@@ -97,6 +97,91 @@ impl Computer {
     }
 }
 
+// [update.signed]
+#[test]
+fn the_installer_checks_both_the_latest_and_a_named_release_for_withdrawal() {
+    let computer = Computer::new();
+    let home = computer.home.path();
+    let tools = computer.other();
+    write_executable(
+        tools.join("curl"),
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        https://*) url="$1" ;;
+    esac
+    shift
+done
+case "$url" in
+    https://github.com/vaportown/vapor/releases/latest)
+        echo https://github.com/vaportown/vapor/releases/tag/v0.8.0 ;;
+    "https://vapor.town/api/update/check?product=vapor&version=0.8.0&channel=stable&os="*"&arch="*"&install=script")
+        [ "$ANSWER" != offline ] || exit 22
+        printf '%s' "$ANSWER" > "$out" ;;
+    *) echo "$url" >> "$HOME/downloads"; : > "$out" ;;
+esac
+"#,
+        0o755,
+    );
+    write_executable(tools.join("sleep"), "#!/bin/sh\nexit 0\n", 0o755);
+    let downloads = home.join("downloads");
+    let install = |tag: &str, answer: &str| {
+        let result = Command::new("/bin/sh")
+            .args(["-c", include_str!("../../../scripts/install.sh")])
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("VAPOR_VERSION", tag)
+            .env("ANSWER", answer)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        String::from_utf8(result.stderr).unwrap()
+    };
+    for tag in ["", "v0.8.0", "v0.8.0+build"] {
+        for answer in [
+            r#"{"blocked":["0.8.0"]}"#,
+            "{\n  \"latest\": null,\n  \"blocked\" : [\"0.7.9\", \"v0.8.0+other\"]\n}",
+        ] {
+            let why = install(tag, answer);
+            assert!(why.contains("was withdrawn"), "{why}");
+        }
+    }
+    for answer in [
+        "offline",
+        "{}",
+        r#"{"blocked":null}"#,
+        r#"{"blocked":[false]}"#,
+        r#"{"blocked":["0.8.\u0030"]}"#,
+        r#"{"latest":{"blocked":[]}}"#,
+        r#"{"blocked":[],"blocked":["0.8.0"]}"#,
+        r#"{"blocked":[]"#,
+    ] {
+        let why = install("v0.8.0", answer);
+        assert!(why.contains("vapor.town"), "{why}");
+    }
+    assert!(!downloads.exists());
+    assert!(!home.join(".config/vapor/install.json").exists());
+    assert_eq!(
+        computer.shell(&[computer.installed()], "vapor"),
+        "this one\n"
+    );
+
+    // A later attempt can proceed. Stop it at the empty checksum file.
+    let why = install(
+        "v0.8.0",
+        r#"{"latest":{"version":"0.8.0","critical":false},
+            "rolloutPercent":100,"blocked":["0.8.10","0.8.0-beta.1"]}"#,
+    );
+    assert!(why.contains("SHA256SUMS"), "{why}");
+    assert!(
+        fs::read_to_string(downloads)
+            .unwrap()
+            .ends_with("/SHA256SUMS\n")
+    );
+}
+
 #[test]
 fn the_last_line_starts_this_copy_in_the_shell_that_ran_the_script() {
     let computer = Computer::new();
