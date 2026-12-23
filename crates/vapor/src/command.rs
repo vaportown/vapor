@@ -8,9 +8,7 @@ use crate::daemon::{
 };
 use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::rex::{RexEnv, rex_status_summary};
-use crate::surface_session::FeedStatus;
 use crate::swap::{PtySessionRunner, RunnerConfig};
-use crate::terminal_reads::RexLink;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -23,7 +21,6 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, ProviderKind,
 };
-use vapor_tui::{TuiAction, TuiConfig, app::workspace_read::Destination, run_tui_with_chooser};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -34,12 +31,8 @@ fn personal_workspace() -> bool {
         && env::var_os(crate::client::CLOUD_TOKEN_ENV).is_none()
 }
 
-use crate::mission_panel;
-mod conversation;
 mod harness_login;
 mod opencode;
-mod session_marks;
-mod work_list;
 use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
 
 #[derive(Debug)]
@@ -50,16 +43,6 @@ impl Drop for FileLock {
         // A child between fork and exec can keep the file description open.
         // Release the lock as soon as our operation ends.
         let _ = self.0.unlock();
-    }
-}
-
-pub(crate) async fn active_offer(
-    subject: &vapor_proto::session_approval::Subject,
-) -> Option<vapor_proto::session_input::Availability> {
-    use vapor_tui::app::reply::{InputRequest, InputResponse};
-    match conversation::input(&InputRequest::Read(subject.clone())).await? {
-        InputResponse::Offer(offer) => Some(offer),
-        InputResponse::Receipt(_) => None,
     }
 }
 
@@ -92,10 +75,6 @@ enum Command {
     /// The one screen. `here` keeps it in this terminal, also in Rex.
     Home {
         here: bool,
-    },
-    Tui {
-        override_graphics: Option<bool>,
-        first_run: bool,
     },
     NativeResumeWrapper {
         task_id: String,
@@ -310,32 +289,14 @@ where
     }
 }
 
-fn tui_apps_path(daemon: &str, personal: bool, data: Option<PathBuf>) -> Option<PathBuf> {
-    if !personal || daemon.trim_end_matches('/') != DEFAULT_DAEMON_URL {
-        return None;
+/// The name of the old screen opens the new one, and its flags change nothing.
+fn parse_tui_args(mut flags: impl Iterator<Item = String>) -> Result<Command, String> {
+    let old = ["--graphics", "--no-graphics", "--directory"];
+    match flags.find(|flag| !old.contains(&flag.as_str())).as_deref() {
+        None => Ok(Command::Home { here: false }),
+        Some("-h" | "--help") => Ok(Command::Help),
+        Some(flag) => Err(format!("unknown flag `{flag}` for `vapor tui`")),
     }
-    data.map(|root| root.join("apps"))
-}
-
-fn parse_tui_args<I>(iter: I) -> Result<Command, String>
-where
-    I: Iterator<Item = String>,
-{
-    let mut override_graphics: Option<bool> = None;
-    for flag in iter {
-        match flag.as_str() {
-            "--no-graphics" => override_graphics = Some(false),
-            "--graphics" => override_graphics = Some(true),
-            "-h" | "--help" => return Ok(Command::Help),
-            other => {
-                return Err(format!("unknown flag `{other}` for `vapor tui`"));
-            }
-        }
-    }
-    Ok(Command::Tui {
-        override_graphics,
-        first_run: false,
-    })
 }
 
 fn parse_doctor_args<I>(iter: I) -> Result<Command, String>
@@ -1316,263 +1277,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Completions(crate::completions::Action::Help) => {
             println!("{}", crate::completions::help_text());
             Ok(0)
-        }
-        Command::Tui {
-            override_graphics,
-            first_run,
-        } => {
-            use std::io::IsTerminal;
-            let _release = crate::update_cli::hold_release();
-            let client = VaporClient::from_env()?;
-            let daemon_label =
-                env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
-            let rex_env = RexEnv::detect();
-            let rex_summary = if rex_env.is_inside_rex() {
-                format!(
-                    "rex: {}",
-                    rex_env
-                        .server
-                        .as_deref()
-                        .or(rex_env.session.as_deref())
-                        .unwrap_or("active")
-                )
-            } else {
-                "rex: standalone".to_string()
-            };
-
-            // Do not open this person's app library from a paired host or a session.
-            let personal = personal_workspace();
-            let first_run = first_run
-                && std::io::stdin().is_terminal()
-                && std::io::stdout().is_terminal()
-                && crate::onboarding::eligible(&client, personal, &daemon_label);
-            let mut feed = client.surface_feed().await;
-            let initial_snapshot = if feed.is_some() || first_run {
-                Default::default()
-            } else {
-                client.snapshot().await?
-            };
-            let offer_opencode = personal
-                && daemon_label.trim_end_matches('/') == DEFAULT_DAEMON_URL
-                && opencode::available();
-            let config = TuiConfig {
-                first_run: first_run.then_some(crate::onboarding::request),
-                space_transport: Some(crate::client::spaces::exchange),
-                local_apps: tui_apps_path(&daemon_label, personal, vapor_os::paths::data_dir()),
-                initial_snapshot,
-                override_graphics,
-                rex_summary,
-                rex_focus_available: client.endpoint().is_some_and(|ep| ep.is_local()),
-                daemon_label,
-                ..TuiConfig::default()
-            };
-
-            let manual_missions = mission_panel::can_create(&client, personal);
-            let handle = tokio::runtime::Handle::current();
-            let running = tokio::task::spawn_blocking(move || {
-                let status = std::cell::Cell::new(if feed.is_some() {
-                    FeedStatus::Active
-                } else {
-                    FeedStatus::Unavailable
-                });
-                let feed = std::cell::RefCell::new(feed.take());
-                let reads = std::cell::RefCell::new(crate::terminal_reads::TerminalReads::default());
-                let mut have_snapshot = feed.borrow().is_none() && !first_run;
-                let mut refresh_after_setup = first_run;
-                let inputs = std::cell::RefCell::new(conversation::Requests::default());
-                if manual_missions {
-                    inputs.borrow_mut().discover_kept(&handle);
-                }
-                let mission_panel = std::cell::RefCell::new(mission_panel::MissionPanel::new());
-                let work = std::cell::RefCell::new(work_list::Reader::default());
-                let rex_panel = std::cell::RefCell::new(crate::rex_panel::RexPanel::default());
-                let marks = std::cell::RefCell::new(session_marks::SessionMarks::new(manual_missions));
-                let summary_panel =
-                    std::cell::RefCell::new(crate::summary_panel::SummaryPanel::new());
-                let slot_host = env::var("VAPOR_HOST_ID").ok().filter(|s| !s.is_empty());
-                let mut child = None;
-                let result = run_tui_with_chooser(
-                    config,
-                    offer_opencode.then_some(|| {
-                        child = handle.block_on(opencode::prepare_tui());
-                        child.is_some()
-                    }),
-                    |action, state| match action {
-                        _ if status.get() == FeedStatus::Denied => {}
-                        Some(action @ (TuiAction::NextMissions | TuiAction::PreviousMissions))
-                            if state.showing_sessions() => {
-                                if manual_missions {
-                                    let next = action == TuiAction::NextMissions;
-                                    work.borrow_mut().start(state, &client, &handle, Some(next));
-                                }
-                            }
-                        Some(
-                            action @ (TuiAction::LoadMissions
-                            | TuiAction::MissionHistory { .. }
-                            | TuiAction::NextMissions
-                            | TuiAction::PreviousMissions
-                            | TuiAction::SetupMission
-                            | TuiAction::PrepareMission
-                            | TuiAction::CreateMission
-                            | TuiAction::MissionControl { .. }),
-                        ) => {
-                            work.borrow_mut().cancel();
-                            mission_panel
-                                .borrow_mut()
-                                .start(action, state, &client, &handle);
-                        }
-                        Some(TuiAction::ProbeNow) => reads.borrow_mut().probe(state, &client, &handle, status.get()),
-                        Some(TuiAction::OpenResetUrl(url)) => {
-                            reads.borrow_mut().open_link(state, &handle, RexLink::Reset(url));
-                        }
-                        Some(TuiAction::ReadChapters) => {
-                            summary_panel.borrow_mut().read_chapters(state, &handle);
-                        }
-                        Some(TuiAction::OpenInRex(task)) => {
-                            rex_panel.borrow_mut().focus(task, &client, &handle);
-                        }
-                        Some(TuiAction::SessionMark(request)) => {
-                            marks.borrow_mut().start(request, state, &handle);
-                        }
-                        Some(TuiAction::LoadVisuals(ref visible) | TuiAction::LoadSummaries(ref visible)) => {
-                            let mut panel = summary_panel.borrow_mut();
-                            panel.start(state, visible, &handle);
-                            // One host per batch. Keep the draft transform request
-                            // even when no sessions are visible in the composer.
-                            let host = slot_host.as_deref().or_else(|| {
-                                visible
-                                    .first_host()
-                                    .map(|first| panel.local_host().unwrap_or(first))
-                            });
-                            let periodic = matches!(action, Some(TuiAction::LoadVisuals(_)));
-                            if periodic && personal && status.get() == FeedStatus::Active
-                                && let Some(local) = panel.local_host()
-                            {
-                                reads.borrow_mut().activity(state, local, &handle);
-                            }
-                            reads.borrow_mut().visuals(state, &client, &handle, host, visible.ids_for(host), periodic);
-                        }
-                        Some(TuiAction::LoadIcons(shas)) => {
-                            reads.borrow_mut().icons(state, &client, &handle, shas);
-                        }
-                        Some(TuiAction::LoadForum) => {
-                            let target = Destination::forum(state);
-                            reads.borrow_mut().open(target, state, &client, &handle);
-                        }
-                        Some(TuiAction::LoadPlugins) => {
-                            let host = slot_host.clone().or_else(|| state.selected_task()
-                                .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone())));
-                            let target = Destination::catalog(state, host);
-                            reads.borrow_mut().open(target, state, &client, &handle);
-                        }
-                        Some(TuiAction::OpenWorkspacePage(page)) => {
-                            let target = Destination::page(state, page);
-                            reads.borrow_mut().open(target, state, &client, &handle);
-                        }
-                        Some(TuiAction::ReadOriginal(request)) => {
-                            inputs.borrow_mut().original(request, &handle);
-                        }
-                        Some(TuiAction::ReadAttachment { request, save }) => {
-                            inputs.borrow_mut().media(request, save, &handle);
-                        }
-                        Some(TuiAction::OpenPanelDocs) => {
-                            let url="https://github.com/vaportown/vapor-spec/blob/main/FIELD.md#apps-in-the-shared-panel";
-                            reads.borrow_mut().open_link(state, &handle, RexLink::AppDocs(url));
-                        }
-                        Some(TuiAction::MissionEdit(request)) => {
-                            inputs.borrow_mut().edit(request,&client,&handle);
-                        }
-                        Some(TuiAction::MissionChat(question)) => {
-                            inputs.borrow_mut().chat(question,&client,&handle);
-                        }
-                        Some(TuiAction::Kept(request)) => {
-                            inputs.borrow_mut().kept(request,&handle);
-                        }
-                        Some(TuiAction::SessionInput(request)) => {
-                            inputs.borrow_mut().start(request, state, &handle);
-                        }
-                        Some(TuiAction::Dispatch(prompt)) => {
-                            rex_panel
-                                .borrow_mut()
-                                .dispatch(state, prompt, &client, &handle);
-                        }
-                        None => {
-                            if manual_missions {
-                                work.borrow_mut().start(state, &client, &handle, None);
-                            }
-                            if status.get() == FeedStatus::Active {
-                                // The helper may have read the pool before setup added harnesses.
-                                if std::mem::take(&mut refresh_after_setup)
-                                    && let Some(session) = &mut *feed.borrow_mut()
-                                {
-                                    session.after_mutation();
-                                }
-                            } else {
-                                reads.borrow_mut().refresh(state, &client, &handle, std::mem::take(&mut have_snapshot));
-                            }
-                        }
-                    },
-                    |state| {
-                        if status.get() != FeedStatus::Denied {
-                            if manual_missions {
-                                state.enable_manual_missions();
-                            }
-                            mission_panel.borrow_mut().collect(state, &client, &handle);
-                        }
-                        if status.get() == FeedStatus::Active
-                            && let Some(session) = &mut *feed.borrow_mut()
-                        {
-                            status.set(session.drain(state, &client));
-                        }
-                        if reads.borrow_mut().collect(state, &client, &handle, status.get())
-                            && let Some(session) = &mut *feed.borrow_mut()
-                        {
-                            session.after_mutation();
-                        }
-                        state.enable_session_input(
-                            manual_missions && status.get() != FeedStatus::Denied,
-                        );
-                        inputs.borrow_mut().collect(state);
-                        work.borrow_mut().collect(state, status.get() == FeedStatus::Denied);
-                        inputs.borrow_mut().refresh_tabs(state,manual_missions && status.get()!=FeedStatus::Denied,&client,&handle);
-                        if status.get() == FeedStatus::Denied {
-                            state.set_session_slots(None, &[], Default::default());
-                        }
-                        let marks_changed = marks.borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied, &handle);
-                        if rex_panel
-                            .borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied)
-                            || marks_changed
-                        {
-                            let mut reads = reads.borrow_mut();
-                            reads.after_launch();
-                            if status.get() == FeedStatus::Unavailable {
-                                reads.refresh(state, &client, &handle, false);
-                            } else if let Some(session) = &mut *feed.borrow_mut() {
-                                session.after_mutation();
-                            }
-                        }
-                        summary_panel
-                            .borrow_mut()
-                            .collect(state, status.get() != FeedStatus::Denied, &handle);
-                    },
-                    || {
-                        if status.get() != FeedStatus::Active {
-                            return None;
-                        }
-                        feed.borrow().as_ref().map(|session| session.ready())
-                    },
-                );
-                if let Some(session) = feed.into_inner() {
-                    handle.block_on(session.stop());
-                }
-                result.map(|_| child).map_err(|e| format!("TUI failed: {e}"))
-            })
-            .await
-            .map_err(|e| format!("TUI task panicked: {e}"))??;
-
-            opencode::finish(running).await
         }
         Command::RexStatus => {
             println!("{}", rex_status_summary());
@@ -3431,24 +3135,6 @@ mod tests {
     }
 
     #[test]
-    fn only_the_personal_default_terminal_uses_the_local_apps_directory() {
-        let data = Some(PathBuf::from("fixture"));
-        assert_eq!(
-            tui_apps_path(DEFAULT_DAEMON_URL, true, data.clone()),
-            Some(Path::new("fixture").join("apps"))
-        );
-        assert_eq!(tui_apps_path(DEFAULT_DAEMON_URL, false, data.clone()), None);
-        assert_eq!(tui_apps_path(DEFAULT_DAEMON_URL, true, None), None);
-        for other in [
-            "unix:///other",
-            "https://example.org",
-            "http://127.0.0.1:1932",
-        ] {
-            assert_eq!(tui_apps_path(other, true, data.clone()), None);
-        }
-    }
-
-    #[test]
     fn the_bare_command_opens_the_screen_and_here_keeps_it_in_this_terminal() {
         let screen = |words: &[&str]| parse_args(vec_s(words));
         assert_eq!(screen(&[]), Ok(Command::Home { here: false }));
@@ -3461,34 +3147,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_tui_commands() {
-        assert!(parse_args(vec_s(&["tui", "--directory"])).is_err());
-        assert_eq!(
-            parse_args(vec_s(&["tui"])).unwrap(),
-            Command::Tui {
-                override_graphics: None,
-                first_run: false,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--no-graphics"])).unwrap(),
-            Command::Tui {
-                override_graphics: Some(false),
-                first_run: false,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--graphics"])).unwrap(),
-            Command::Tui {
-                override_graphics: Some(true),
-                first_run: false,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&["tui", "--help"])).unwrap(),
-            Command::Help
-        );
-        assert!(parse_args(vec_s(&["tui", "--unknown"])).is_err());
+    fn the_name_and_the_flags_of_the_old_screen_open_the_new_one() {
+        let tui = |flags: &[&str]| parse_args(vec_s(&[&["tui"], flags].concat()));
+        for flags in [
+            &[][..],
+            &["--graphics"],
+            &["--no-graphics"],
+            &["--directory"],
+        ] {
+            assert_eq!(tui(flags), Ok(Command::Home { here: false }));
+        }
+        assert_eq!(tui(&["--no-graphics", "--help"]), Ok(Command::Help));
+        assert!(tui(&["--unknown"]).is_err());
     }
 
     #[test]
