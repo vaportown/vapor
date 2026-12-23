@@ -321,6 +321,26 @@ fn a_restored_session_leaves_the_copy_of_another_session_alone() {
     }
 }
 
+/// Claude Code cuts the name of a project whose folder has a long path, and ends it with a
+/// number made from the whole path.
+#[test]
+fn a_session_in_a_folder_with_a_long_path_opens_on_another_login() {
+    let dir = unique_temp_dir("reopened-in-a-long-folder");
+    let logins = full_and_free(ProviderKind::Claude, &dir);
+    let folder = dir.join("a".repeat(120)).join("b".repeat(120));
+    fs::create_dir_all(&folder).unwrap();
+    let cwd = folder.to_string_lossy().into_owned();
+    let file = vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION);
+    let [had, gets] = ["full", "free"].map(|login| dir.join(login).join(&file));
+    fs::create_dir_all(had.parent().unwrap()).unwrap();
+    fs::write(&had, "{}\n").unwrap();
+    let (config, _) = reopened("Vapor", &logins[0], &cwd, &file);
+    let runner = PtySessionRunner::new(config, pool(&logins));
+    let opened = runner.build_spawn_spec(&logins[1], true);
+    assert_eq!(opened.map(drop), Ok(()));
+    assert!(gets.is_file());
+}
+
 // [sessions.reopen] [limit.other-client]
 /// A Codex session that was opened again goes on in Claude Code when no Codex login has room.
 /// Claude Code starts a new conversation for it. Vapor neither looks for the Codex file in

@@ -913,9 +913,13 @@ async fn reopen_inner(
         // The session can have got another conversation since.
         let same = before.as_ref().and_then(conversation) == conversation(&task);
         let copy = copy.filter(|_| same);
+        let runs = |id: &str| holder(&state, id).filter(|other| ended(other).is_none());
+        // A session of 0.7.85 that runs has the copy too when its record says the same.
+        let alike = |other: &TaskRecord| conversation(other) == conversation(&task);
+        let other = successor(&state, &task);
         let other = match &copy {
-            Some(copy) => holder(&state, copy).filter(|other| ended(other).is_none()),
-            None => successor(&state, &task),
+            Some(copy) => runs(copy).or(other.filter(alike)),
+            None => other,
         };
         if let Some(other) = other {
             return Ok(other.id);
