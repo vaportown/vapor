@@ -12908,9 +12908,15 @@ exit 8
     }
 
     /// While the next client starts, Claude Code adds a row to its own file that begins no turn:
-    /// the title it gives the conversation, or the end of a background command. The refusal
-    /// stands as it did, and the move goes through with the client that was started for it.
+    /// the title it gives the conversation, or the end of a background command. It can also draw
+    /// the refusal before it saves it. The refusal stands as it did, and the move goes through
+    /// with the client that was started for it.
     fn real_pty_claude_row_without_a_turn_leaves_the_move_alone() {
+        let refusal = serde_json::json!({
+            "type": "assistant", "timestamp": "NOW", "sessionId": "SESSION",
+            "isApiErrorMessage": true, "error": "rate_limit", "apiError": "usage_limit_reached",
+            "message": {"model": "<synthetic>", "content": "You have reached a usage limit."},
+        });
         let title = serde_json::json!({
             "type": "ai-title", "sessionId": "SESSION", "aiTitle": "Export",
         });
@@ -12919,8 +12925,22 @@ exit 8
             "content": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"make check\" completed (exit code 0)</summary>\n</task-notification>",
         });
         let mut wrong = Vec::new();
-        for (what, row) in [("a title", title), ("a background report", report)] {
-            let starts = claude_move_with_a_row(&row);
+        for (what, before, screen, row) in [
+            ("a title", Some(&refusal), samples::CLAUDE_IDLE, &title),
+            (
+                "a background report",
+                Some(&refusal),
+                samples::CLAUDE_IDLE,
+                &report,
+            ),
+            (
+                "its own refusal",
+                None,
+                samples::CLAUDE_LIMIT_HISTORY,
+                &refusal,
+            ),
+        ] {
+            let starts = claude_move_with_a_row(before, screen, row);
             if starts != 1 {
                 wrong.push(format!(
                     "after {what} the next client started {starts} times"
@@ -12931,8 +12951,12 @@ exit 8
     }
 
     /// Moves a Claude session that adds `row` to its file while the next client starts, and
-    /// returns how often the next client was started.
-    fn claude_move_with_a_row(row: &serde_json::Value) -> usize {
+    /// returns how often the next client was started. The row `before` is there from the start.
+    fn claude_move_with_a_row(
+        before: Option<&serde_json::Value>,
+        screen: &str,
+        row: &serde_json::Value,
+    ) -> usize {
         let dir = unique_temp_dir("row-without-turn");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
@@ -12945,7 +12969,10 @@ exit 8
             .map(|row| format!("{row}\n"))
             .collect();
         fs::write(dir.join("history"), history).unwrap();
+        let before = before.map_or(String::new(), |row| format!("{row}\n"));
+        fs::write(dir.join("before"), before).unwrap();
         fs::write(dir.join("row"), format!("{row}\n")).unwrap();
+        let limited = frame_file(&dir, "limited", screen);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
@@ -12956,13 +12983,14 @@ exit 8
 [ "$1" = "--session-id" ] || exit 7
 id=$2
 log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
-cat history > "$log"
 now=$({STAMP})
-echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+save() {{ sed "s/SESSION/$id/; s/NOW/$now/" "$1" >> "$log"; }}
+cat history > "$log"
+save before
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
-cat '{idle}'
+cat '{limited}'
 while [ ! -e starts ]; do sleep 0.02; done
-sed "s/SESSION/$id/" row >> "$log"
+save row
 : > added
 IFS= read -r unexpected || :
 exit 8

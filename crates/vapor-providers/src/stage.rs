@@ -1421,6 +1421,11 @@ mod tests {
         let system = |subtype: &str| json!({"type":"system","subtype":subtype,"content":"6pm"});
         let answer = json!({"type":"assistant","message":{"id":"m","role":"assistant",
             "content":[{"type":"text","text":"Done."}]}});
+        // The client draws its refusal before it saves it.
+        let refusal = json!({"type":"assistant","isApiErrorMessage":true,"error":"rate_limit",
+            "apiError":"usage_limit_reached","timestamp":"2026-12-23T19:43:43.593Z",
+            "message":{"id":"r","role":"assistant","model":"<synthetic>",
+                "content":[{"type":"text","text":"You've hit your weekly limit"}]}});
         let dir = unique_temp_dir("own-rows");
         let path = dir.join("log.jsonl");
         let after = |added: &str, provider| {
@@ -1440,6 +1445,7 @@ mod tests {
             queue("dequeue", ""),
             user(NOTICE),
             user("<command-name>/rate-limit-options</command-name>"),
+            refusal.clone(),
         ] {
             let added = format!("{row}\n");
             let change = after(&added, ProviderKind::Claude);
@@ -1452,12 +1458,63 @@ mod tests {
             format!("{}\n", user("Then test it.")),
             format!("{answer}\n"),
             format!("{}\n{answer}\n", user(NOTICE)),
+            format!("{answer}\n{refusal}\n"),
+            format!("{}\n{refusal}\n", user("Then test it.")),
             format!("{}\n", system("compact_boundary")),
             "{\"type\":\"ai-title\"".into(),
             "torn\n".into(),
         ] {
             let change = after(&added, ProviderKind::Claude);
             assert_eq!(change, TranscriptChange::Appended, "{added}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Reading a long conversation takes a while, and the client adds rows meanwhile. They are
+    /// judged like those that come later. The rows before them have to be the same.
+    #[test]
+    fn rows_that_arrive_during_a_look_are_no_edit() {
+        let dir = unique_temp_dir("busy-log");
+        let path = dir.join("log.jsonl");
+        let request =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Build it.\"}}\n";
+        let title = "{\"type\":\"ai-title\",\"aiTitle\":\"Build\"}\n";
+        let add = |rows: &str| {
+            let mut file = fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(rows.as_bytes()).unwrap();
+        };
+        for (then, expected) in [
+            (title, TranscriptChange::Unchanged),
+            (request, TranscriptChange::Appended),
+        ] {
+            // While Vapor takes the checkpoint.
+            fs::write(&path, request).unwrap();
+            let seen = TranscriptRevision::read(&path).unwrap();
+            add(then);
+            let checkpoint = seen.for_switch();
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+            // While it compares.
+            fs::write(&path, request).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            add(title);
+            let seen = TranscriptRevision::read(&path).unwrap();
+            add(then);
+            assert_eq!(checkpoint.compare(&seen), TranscriptChange::Appended);
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
+        }
+        // The person took the request back, and another one has the same length.
+        for edited in [request.replace("Build", "Clean"), title.into()] {
+            fs::write(&path, request).unwrap();
+            let seen = TranscriptRevision::read(&path).unwrap();
+            fs::write(&path, &edited).unwrap();
+            // Two quick writes can carry the same time.
+            let file = fs::File::options().append(true).open(&path).unwrap();
+            file.set_modified(seen.modified + std::time::Duration::from_secs(1))
+                .unwrap();
+            let checkpoint = seen.for_switch();
+            add(title);
+            let change = checkpoint.change(ProviderKind::Claude);
+            assert_eq!(change, TranscriptChange::Rewritten, "{edited}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
