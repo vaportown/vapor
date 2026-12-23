@@ -4,14 +4,15 @@
 //! Connects the screen in `vapor-home` to the daemon. `vapor` starts here.
 //!
 //! The requests are HTTP/1.0, so the daemon ends each body by closing and nothing needs
-//! to decode chunks. The feed and each request have their own thread and runtime, so the
-//! screen's thread never waits.
+//! to decode chunks. The feed sends the latest look. Other requests have their own threads,
+//! so the screen never waits.
 
 use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc::Sender};
+use std::sync::{Arc, Mutex, mpsc::Sender};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
 use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
 use vapor_proto::HealthResponse;
@@ -110,6 +111,7 @@ impl Daemon {
             line_limit: LINE_LIMIT,
             tries: TRIES,
             feed_limit: FeedLimit::default(),
+            looks: Mutex::default(),
         })
     }
 
@@ -151,7 +153,7 @@ impl Daemon {
                 return Ok(None);
             }
             let token = (self.token)().map_err(|_| Failed::Connect)?;
-            let (status, _) = self.send(&feed_request(), &token, None).await?;
+            let (status, _, _) = self.send(&feed_request(), &token, None, None).await?;
             Ok::<_, Failed>(matches!(status, 404 | 426).then_some(version))
         };
         // A feed 404 can restart the screen only once. Give its replacement
@@ -167,7 +169,7 @@ impl Daemon {
     async fn version(&self) -> Option<Version> {
         let token = (self.token)().ok()?;
         let asked = async {
-            let (_, body) = self.send("GET /v1/health", &token, None).await.ok()?;
+            let (_, body, _) = self.send("GET /v1/health", &token, None, None).await.ok()?;
             let (mut body, mut json) = (body.take(self.line_limit), Vec::new());
             body.read_to_end(&mut json).await.ok()?;
             serde_json::from_slice::<HealthResponse>(&json).ok()
@@ -217,7 +219,6 @@ fn start_again() -> String {
 
 type Start = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-#[derive(Clone)]
 struct Daemon {
     at: DaemonEndpoint,
     /// The daemon replaces the person's token at every start.
@@ -228,6 +229,31 @@ struct Daemon {
     line_limit: u64,
     tries: u8,
     feed_limit: FeedLimit,
+    looks: Mutex<Option<watch::Sender<Option<Look>>>>,
+}
+
+#[derive(Clone)]
+struct Look {
+    number: u64,
+    request: HomeRequest,
+    into: Sender<FromDaemon>,
+}
+
+impl Daemon {
+    /// Only the screen owns the sender. Dropping it closes even a quiet feed.
+    fn worker(&self) -> Self {
+        Self {
+            at: self.at.clone(),
+            token: self.token.clone(),
+            start: self.start.clone(),
+            restarted: self.restarted,
+            reply_within: self.reply_within,
+            line_limit: self.line_limit,
+            tries: self.tries,
+            feed_limit: self.feed_limit.clone(),
+            looks: Mutex::default(),
+        }
+    }
 }
 
 /// Why the feed ended.
@@ -250,8 +276,8 @@ enum Failed {
     Lost,
 }
 
-/// A response's status, and a reader that holds its body.
-type Response = (u16, BufReader<Box<dyn crate::http1::Stream>>);
+/// A response's status, body, and optional feed ID.
+type Response = (u16, BufReader<Box<dyn crate::http1::Stream>>, Option<u128>);
 
 struct Updates {
     reader: FeedReader,
@@ -266,16 +292,34 @@ impl Updates {
 
 impl Link for Daemon {
     fn listen(&self, into: Sender<FromDaemon>) {
-        let daemon = self.clone();
+        let daemon = self.worker();
+        let (send, mut looks) = watch::channel(None);
+        *self.looks.lock().unwrap() = Some(send);
         let mut updates = Updates {
             reader: self.feed_limit.reader(),
             into,
         };
-        std::thread::spawn(move || daemon.follow(&mut updates));
+        std::thread::spawn(move || daemon.follow(&mut updates, &mut looks));
     }
 
     fn ask(&self, number: u64, request: HomeRequest, into: Sender<FromDaemon>) {
-        let daemon = self.clone();
+        if matches!(request, HomeRequest::Look { .. }) {
+            if let Some(looks) = self.looks.lock().unwrap().as_ref() {
+                looks.send_if_modified(|latest| {
+                    if latest.as_ref().is_some_and(|look| look.number >= number) {
+                        return false;
+                    }
+                    *latest = Some(Look {
+                        number,
+                        request,
+                        into,
+                    });
+                    true
+                });
+            }
+            return;
+        }
+        let daemon = self.worker();
         std::thread::spawn(move || {
             let reply = runtime()
                 .and_then(|runtime| runtime.block_on(daemon.act(&request)))
@@ -305,7 +349,7 @@ fn next_wait(wait: Duration) -> Duration {
 
 impl Daemon {
     /// Reads the feed, and opens it again for as long as the screen listens.
-    fn follow(&self, into: &mut Updates) {
+    fn follow(&self, into: &mut Updates, looks: &mut watch::Receiver<Option<Look>>) {
         let runtime = match runtime() {
             Ok(runtime) => runtime,
             Err(words) => {
@@ -315,9 +359,9 @@ impl Daemon {
         };
         let (mut wait, mut tries, mut said) = (FIRST_WAIT, 0, None);
         let (mut started, mut read_before) = (false, false);
-        loop {
+        while looks.has_changed().is_ok() {
             let mut read = false;
-            let ended = runtime.block_on(self.feed(into, &mut read));
+            let ended = runtime.block_on(self.feed(into, &mut read, looks));
             if read {
                 (wait, tries, said, read_before) = (FIRST_WAIT, self.tries, None, true);
             }
@@ -367,7 +411,12 @@ impl Daemon {
     }
 
     /// One connection to the feed. Sets `read` once an event arrives.
-    async fn feed(&self, into: &mut Updates, read: &mut bool) -> Ended {
+    async fn feed(
+        &self,
+        into: &mut Updates,
+        read: &mut bool,
+        looks: &mut watch::Receiver<Option<Look>>,
+    ) -> Ended {
         let lost = || Ended::Lost("Lost the daemon. Trying again.".into());
         let token = match (self.token)() {
             Ok(token) => token,
@@ -380,8 +429,14 @@ impl Daemon {
             }
         };
         let request = feed_request();
-        let opened = tokio::time::timeout(self.reply_within, self.send(&request, &token, None));
-        let (status, mut body) = match opened.await {
+        let opened =
+            tokio::time::timeout(self.reply_within, self.send(&request, &token, None, None));
+        let closed = async { while looks.changed().await.is_ok() {} };
+        let response = tokio::select! {
+            () = closed => return Ended::Closed,
+            response = opened => response,
+        };
+        let (status, mut body, feed) = match response {
             Ok(Ok(response)) => response,
             Ok(Err(Failed::Connect)) => return Ended::NotRunning,
             Ok(Err(Failed::Lost)) | Err(_) => return lost(),
@@ -398,34 +453,84 @@ impl Daemon {
                 return Ended::Lost(format!("The daemon answered with error {status}."));
             }
         }
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let mut bounded = (&mut body).take(self.line_limit + 1);
-            // A quiet feed sends nothing, so there is no time limit here.
-            if bounded.read_until(b'\n', &mut line).await.is_err()
-                || line.last() != Some(&b'\n')
-                || line.len() as u64 > self.line_limit
-            {
-                return lost();
+        // The first snapshot prompts a fresh look. Never replay one from the last connection.
+        looks.mark_unchanged();
+        let events = async {
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let mut bounded = (&mut body).take(self.line_limit + 1);
+                // A quiet feed sends nothing, so there is no time limit here.
+                if bounded.read_until(b'\n', &mut line).await.is_err()
+                    || line.last() != Some(&b'\n')
+                    || line.len() as u64 > self.line_limit
+                {
+                    return lost();
+                }
+                let Ok(event) = serde_json::from_slice::<HomeEvent>(&line) else {
+                    return lost();
+                };
+                *read = true;
+                if !into.send(FromDaemon::Event(event)) {
+                    return Ended::Closed;
+                }
             }
-            let Ok(event) = serde_json::from_slice::<HomeEvent>(&line) else {
-                return lost();
+        };
+        tokio::select! {
+            ended = events => ended,
+            () = self.send_looks(looks, feed) => Ended::Closed,
+        }
+    }
+
+    async fn send_looks(&self, looks: &mut watch::Receiver<Option<Look>>, feed: Option<u128>) {
+        while looks.changed().await.is_ok() {
+            let Some(look) = looks.borrow_and_update().clone() else {
+                continue;
             };
-            *read = true;
-            if !into.send(FromDaemon::Event(event)) {
-                return Ended::Closed;
+            let mut newer = looks.clone();
+            let superseded = async {
+                // An earlier daemon has to finish one request before we send another.
+                while newer.changed().await.is_ok() && feed.is_none() {}
+            };
+            let send = async {
+                let mut wait = FIRST_WAIT;
+                let order = feed.map(|id| (id, look.number));
+                while matches!(looks.has_changed(), Ok(false)) {
+                    if let Ok(reply) = self.exchange(&look.request, order).await {
+                        let _ = look.into.send(FromDaemon::Reply(look.number, reply));
+                        break;
+                    }
+                    if looks.has_changed().unwrap_or(true) {
+                        break;
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = next_wait(wait);
+                }
+            };
+            tokio::select! {
+                biased;
+                () = superseded => {}
+                () = send => {}
             }
         }
     }
 
     /// Sends one request to the daemon. An error is the words of a refusal.
     async fn act(&self, request: &HomeRequest) -> Result<HomeReply, String> {
+        self.exchange(request, None).await
+    }
+
+    async fn exchange(
+        &self,
+        request: &HomeRequest,
+        order: Option<(u128, u64)>,
+    ) -> Result<HomeReply, String> {
         const UNSURE: &str =
             "Vapor didn't answer. It may still have happened, so look before you try again.";
         let json = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let target = format!("POST {}", wire::ACT);
         // Only starts carry a key the daemon remembers across a restart.
+        let look = matches!(request, HomeRequest::Look { .. });
         let exchange = async {
             let retries = if matches!(request, HomeRequest::Start { .. }) {
                 self.tries
@@ -441,7 +546,7 @@ impl Daemon {
                     wait = next_wait(wait);
                 }
                 let token = (self.token)()?;
-                match self.post(&target, &token, &json).await {
+                match self.post(&target, &token, &json, order, look).await {
                     Ok(reply) => return Ok(reply),
                     Err(Failed::Lost) => why = UNSURE,
                     Err(Failed::Connect) => {}
@@ -455,8 +560,18 @@ impl Daemon {
     }
 
     /// Once authenticated, a refusal is an answer.
-    async fn post(&self, target: &str, token: &str, json: &[u8]) -> Result<HomeReply, Failed> {
-        let (status, body) = self.send(target, token, Some(json)).await?;
+    async fn post(
+        &self,
+        target: &str,
+        token: &str,
+        json: &[u8],
+        order: Option<(u128, u64)>,
+        look: bool,
+    ) -> Result<HomeReply, Failed> {
+        let (status, body, _) = self.send(target, token, Some(json), order).await?;
+        if look && matches!(status, 408 | 429 | 500..=599) {
+            return Err(Failed::Lost);
+        }
         if status != 200 {
             return Ok(HomeReply::Refused {
                 why: Refusal::Failed,
@@ -478,13 +593,14 @@ impl Daemon {
         target: &str,
         token: &str,
         json: Option<&[u8]>,
+        order: Option<(u128, u64)>,
     ) -> Result<Response, Failed> {
-        let response = self.send_once(target, token, json).await?;
+        let response = self.send_once(target, token, json, order).await?;
         if response.0 == 401
             && let Ok(fresh) = (self.token)()
         {
             drop(response);
-            return self.send_once(target, &fresh, json).await;
+            return self.send_once(target, &fresh, json, order).await;
         }
         Ok(response)
     }
@@ -495,6 +611,7 @@ impl Daemon {
         target: &str,
         token: &str,
         json: Option<&[u8]>,
+        order: Option<(u128, u64)>,
     ) -> Result<Response, Failed> {
         // Checks that the peer is on this computer before the token goes to it.
         let mut socket = crate::client::local_stream(&self.at)
@@ -509,6 +626,9 @@ impl Daemon {
             wire::PROCESS,
             std::process::id()
         );
+        if let Some((feed, number)) = order {
+            head.push_str(&format!("x-vapor-look: {feed:032x}.{number}\r\n"));
+        }
         if let Some(json) = json {
             head.push_str(&format!(
                 "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -533,13 +653,19 @@ impl Daemon {
             .next()
             .and_then(|code| hyper::StatusCode::from_bytes(code.as_bytes()).ok())
             .ok_or(Failed::Lost)?;
+        let mut feed = None;
         loop {
             line.clear();
             if head.read_line(&mut line).await.map_err(|_| Failed::Lost)? == 0 {
                 return Err(Failed::Lost);
             }
             if matches!(line.as_str(), "\r\n" | "\n") {
-                return Ok((status.as_u16(), socket));
+                return Ok((status.as_u16(), socket, feed));
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("x-vapor-feed")
+            {
+                feed = u128::from_str_radix(value.trim(), 16).ok();
             }
         }
     }

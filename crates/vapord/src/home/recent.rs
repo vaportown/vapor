@@ -25,34 +25,70 @@ const LONG: Duration = Duration::from_millis(50);
 /// How long to wait before looking again for a record that wasn't there.
 const MISSING: Duration = Duration::from_secs(2);
 
-/// A screen, known by its process, and the sessions that it has in view.
-type Look = (Option<Peer>, watch::Sender<Vec<String>>);
+/// A request number belongs to just one opening of one screen.
+#[derive(Debug)]
+struct Look {
+    screen: Option<Peer>,
+    feed: String,
+    last: Option<u64>,
+    sessions: watch::Sender<Vec<String>>,
+}
 
 /// What the open screens have in view.
 #[derive(Debug, Default)]
 pub(super) struct Looks(Mutex<Vec<Look>>);
 
 impl Looks {
-    /// A screen that opens has nothing in view until it says so.
-    fn open(&self, screen: Option<Peer>) -> watch::Receiver<Vec<String>> {
-        let (look, eyes) = watch::channel(Vec::new());
+    fn open(&self, screen: Option<Peer>, feed: String) -> watch::Receiver<Vec<String>> {
+        let (sessions, eyes) = watch::channel(Vec::new());
         let mut looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        looks.retain(|(other, look)| *other != screen && !look.is_closed());
-        looks.push((screen, look));
+        looks.retain(|other| other.screen != screen);
+        looks.push(Look {
+            screen,
+            feed,
+            last: None,
+            sessions,
+        });
         eyes
     }
 
-    /// Nothing is read for a screen that has no feed.
     pub(super) fn set(&self, screen: Option<Peer>, sessions: Vec<String>) {
-        let looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, look)) = looks.iter().find(|(other, _)| *other == screen) {
-            let _ = look.send(sessions);
+        self.update(screen, sessions, None);
+    }
+
+    /// A retry has the same number. Neither it nor a late request can undo a newer look.
+    pub(super) fn update(
+        &self,
+        screen: Option<Peer>,
+        sessions: Vec<String>,
+        header: Option<&axum::http::HeaderValue>,
+    ) {
+        let mut looks = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(look) = looks.iter_mut().find(|look| look.screen == screen) else {
+            return;
+        };
+        if let Some(header) = header {
+            let Some((feed, number)) = header.to_str().ok().and_then(|s| s.split_once('.')) else {
+                return;
+            };
+            let Ok(number) = number.parse::<u64>() else {
+                return;
+            };
+            if feed != look.feed || look.last.is_some_and(|last| number <= last) {
+                return;
+            }
+            look.last = Some(number);
+        } else if look.last.is_some() {
+            // Earlier screens send no number.
+            return;
         }
+        let _ = look.sessions.send(sessions);
     }
 }
 
 /// Reads for one open screen.
 pub(super) struct Eyes {
+    pub(super) feed: String,
     state: DaemonState,
     look: watch::Receiver<Vec<String>>,
     /// The last words sent stay available while the worker owns the records.
@@ -71,11 +107,22 @@ pub(super) struct Eyes {
 type Batch = (HashMap<String, Seen>, Vec<String>, Vec<Recent>);
 type Reading = BoxFuture<'static, Result<Batch, tokio::task::JoinError>>;
 
+impl Drop for Eyes {
+    fn drop(&mut self) {
+        let looks = &self.state.home_signal().looks;
+        let mut looks = looks.0.lock().unwrap_or_else(|e| e.into_inner());
+        // A replacement feed might already be open for this process.
+        looks.retain(|look| look.feed != self.feed);
+    }
+}
+
 impl Eyes {
     pub(super) fn new(state: &DaemonState, screen: Option<Peer>) -> Self {
+        let feed = crate::rex_link::random();
         Self {
             state: state.clone(),
-            look: state.home_signal().looks.open(screen),
+            look: state.home_signal().looks.open(screen, feed.clone()),
+            feed,
             visible: HashMap::new(),
             published: HashMap::new(),
             seq: 0,
@@ -89,7 +136,7 @@ impl Eyes {
     /// Waits until a session has its turn. One that comes into view has it at once, and then
     /// twice a second. While nothing is in view, this waits.
     async fn due(&mut self) {
-        while self.turn.is_empty() || self.look.has_changed().unwrap_or(false) {
+        while self.turn.is_empty() || self.look.has_changed().unwrap_or(true) {
             let idle = self.look.borrow().is_empty();
             tokio::select! {
                 biased;
@@ -113,6 +160,7 @@ impl Eyes {
 
     fn start(&mut self) -> Reading {
         let state = self.state.clone();
+        let look = self.look.clone();
         let mut seen = std::mem::take(&mut self.seen);
         let mut turn = std::mem::take(&mut self.turn);
         for id in &turn {
@@ -121,6 +169,7 @@ impl Eyes {
         Box::pin(crate::blocking::run(move || {
             let (start, mut news) = (Instant::now(), Vec::new());
             while start.elapsed() < LONG
+                && matches!(look.has_changed(), Ok(false))
                 && let Some(id) = turn.pop()
             {
                 let session = seen.entry(id.clone()).or_insert_with(Seen::new);
@@ -148,9 +197,17 @@ impl Eyes {
             return Vec::new();
         };
         // A session may have closed or left the screen during the read.
-        if self.look.has_changed().unwrap_or(false) {
-            let look = self.look.borrow();
-            self.visible.retain(|id, _| look.contains(id));
+        match self.look.has_changed() {
+            Err(_) => {
+                self.visible.clear();
+                self.published.clear();
+                return Vec::new();
+            }
+            Ok(true) => {
+                let look = self.look.borrow();
+                self.visible.retain(|id, _| look.contains(id));
+            }
+            Ok(false) => {}
         }
         let mut cleared = self.clear_moved();
         seen.retain(|id, _| self.visible.contains_key(id));
@@ -207,6 +264,9 @@ impl Eyes {
 
     /// Everything that the screen shows, for when the whole state travels.
     pub(super) fn all(&mut self) -> Vec<Recent> {
+        if self.look.has_changed().is_err() {
+            return Vec::new();
+        }
         let mut all = self.clear_moved();
         self.published.retain(|id, _| self.visible.contains_key(id));
         all.extend(self.visible.values().flatten().cloned());

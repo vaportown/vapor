@@ -465,6 +465,55 @@ async fn a_session_that_closes_keeps_its_words_while_it_is_in_view() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_the_newest_look_for_this_feed_counts() {
+    let bed = Bed::new().await;
+    let looks = &bed.state.home_signal().looks;
+    let screen = Some(Peer::Process(1));
+    let mut first = Eyes::new(&bed.state, screen);
+    let other = Eyes::new(&bed.state, Some(Peer::Process(2)));
+    let send = |feed: &str, number: u64, ids: &[&str]| {
+        let header = format!("{feed}.{number}").parse().unwrap();
+        looks.update(
+            screen,
+            ids.iter().map(|id| (*id).into()).collect(),
+            Some(&header),
+        );
+    };
+    send(&first.feed, 1, &["a"]);
+    assert_eq!(first.news().await.len(), 1);
+    send(&first.feed, 3, &[]);
+    send(&first.feed, 2, &["a"]);
+    send(&first.feed, 3, &["a"]);
+    send(&other.feed, 4, &["a"]);
+    bed.look(screen, &["a"]);
+    assert!(first.look.borrow().is_empty());
+    assert!(other.look.borrow().is_empty());
+
+    let again = Eyes::new(&bed.state, screen);
+    send(&first.feed, 5, &["a"]);
+    assert!(again.look.borrow().is_empty());
+    drop(first);
+    send(&again.feed, 1, &["a"]);
+    assert_eq!(&*again.look.borrow(), &["a"]);
+    drop(again);
+    assert_eq!(looks.0.lock().unwrap().len(), 1);
+    drop(other);
+    assert!(looks.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacing_a_feed_discards_its_outstanding_read() {
+    let bed = Bed::new().await;
+    let mut first = Eyes::new(&bed.state, None);
+    bed.look(None, &["a"]);
+    let release = first.hold_read().await;
+    let _next = Eyes::new(&bed.state, None);
+    release.send(()).unwrap();
+    assert!(first.news().await.is_empty());
+    assert!(first.all().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn each_screen_gets_what_it_looks_at() {
     let bed = Bed::new().await;
     let screen = |id| Some(Peer::Process(id));
@@ -481,8 +530,7 @@ async fn each_screen_gets_what_it_looks_at() {
     assert!(!one.next().await && !again.next().await);
     // A closed screen leaves nothing behind.
     drop((one, two));
-    Screen::open(&bed, screen(4)).await;
-    assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 2);
+    assert_eq!(bed.state.home_signal().looks.0.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -545,7 +593,7 @@ async fn only_the_person_can_look() {
     assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
     let looks = || {
         let looks = bed.state.home_signal().looks.0.lock().unwrap();
-        looks[0].1.borrow().len()
+        looks[0].sessions.borrow().len()
     };
     assert_eq!(looks(), 0);
     assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);
