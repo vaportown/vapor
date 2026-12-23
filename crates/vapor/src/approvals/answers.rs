@@ -181,7 +181,7 @@ impl Offers {
         }
         let press = self.press.as_mut()?;
         let choice = if press.answer.allow {
-            menu.approve_once
+            menu.once_choice()?
         } else {
             menu.reject()
         };
@@ -253,7 +253,7 @@ impl Offers {
         let Some(shown) = menu.shown.as_ref().filter(|shown| {
             let detail = shown.detail.as_deref().map_or(0, str::len);
             menu.choice_count > 1
-                && menu.selected == menu.approve_once
+                && menu.once_choice() == Some(menu.selected)
                 && shown.text.len() + detail <= MAX_TEXT
         }) else {
             return;

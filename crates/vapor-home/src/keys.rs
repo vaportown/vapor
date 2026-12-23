@@ -45,16 +45,19 @@ pub enum Input {
 const LONGEST_PASTE: usize = 8 * 1024 * 1024;
 /// Longer than any sequence a terminal sends. Beyond this, the end was lost.
 const LONGEST_SEQUENCE: usize = 64 * 1024;
+const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 const KITTY_ESC: &[u8] = b"\x1b[27u";
+pub(crate) const ASK_STATUS: &[u8] = b"\x1b[5n";
+const STATUS_OK: &[u8] = b"\x1b[0n";
 
 #[derive(Debug, Default)]
 pub struct Parser {
     /// The start of a sequence that hasn't ended.
     part: Vec<u8>,
     paste: Option<Vec<u8>>,
-    /// A lone Esc ended the paste, but the rest of its end marker may still follow.
-    after_esc: bool,
+    /// Where the terminal's reply would begin if no more input was pending.
+    status_at: Option<usize>,
 }
 
 /// What the start of the bytes turned out to be.
@@ -69,21 +72,21 @@ enum Step {
 
 impl Parser {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Input>) {
-        let mut bytes = std::mem::take(&mut self.part)
-            .into_iter()
-            .chain(bytes.iter().copied())
-            .collect::<Vec<_>>();
-        if self.after_esc {
-            let rest = &PASTE_END[1..];
-            if bytes.len() < rest.len() && rest.starts_with(&bytes) {
-                self.part = bytes;
+        self.part.extend_from_slice(bytes);
+        if let Some(at) = self.status_at {
+            let next = &self.part[at..];
+            if next.len() < STATUS_OK.len() && STATUS_OK.starts_with(next) {
                 return;
             }
-            self.after_esc = false;
-            if bytes.starts_with(rest) {
-                bytes.drain(..rest.len());
+            self.status_at = None;
+            if next.starts_with(STATUS_OK) {
+                let rest = self.part.split_off(at + STATUS_OK.len());
+                self.part.truncate(at);
+                self.settle(out);
+                self.part = rest;
             }
         }
+        let mut bytes = std::mem::take(&mut self.part);
         loop {
             if let Some(paste) = &mut self.paste {
                 // Keep a possible marker apart from the text. Even when the buffer is full,
@@ -131,9 +134,9 @@ impl Parser {
         }
     }
 
-    /// Something began that hasn't ended. Call [`Parser::settle`] when nothing follows.
+    /// Something began that hasn't ended. A status reply needs no further timer.
     pub fn waiting(&self) -> bool {
-        !self.part.is_empty() || self.paste.is_some()
+        self.status_at.is_none() && (!self.part.is_empty() || self.pasting())
     }
 
     /// Pasted text is still arriving, which may take longer than one key.
@@ -144,28 +147,34 @@ impl Parser {
     /// Escape in a block of pasted text belongs to the text. Only a separate key can
     /// interrupt it. A partial marker gets the same time as the paste itself.
     pub(crate) fn wait_for_paste(&self, last: &[u8]) -> bool {
-        self.after_esc
-            || (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
-            || (self.part.starts_with(b"\x1b[2") && b"\x1b[200~".starts_with(&self.part))
+        (self.pasting() && last != b"\x1b" && last != KITTY_ESC)
+            || (self.part.len() > 1 && PASTE_START.starts_with(&self.part))
     }
 
-    /// Nothing more came. An Esc on its own was the Esc key, and Esc with one letter was that
-    /// letter with Alt.
+    /// Silence alone can't distinguish Esc from the first byte of a paste. The terminal
+    /// queues its status reply behind the bytes it already sent. Only a reply that
+    /// comes next can confirm an interruption. Without a reply, keep the prefix.
+    pub(crate) fn idle(&mut self, out: &mut Vec<Input>) -> bool {
+        if self.pasting() || (!self.part.is_empty() && PASTE_START.starts_with(&self.part)) {
+            self.status_at = Some(self.part.len());
+            true
+        } else {
+            self.settle(out);
+            false
+        }
+    }
+
+    /// The input ended. A lone Esc was the Esc key, but a cut marker isn't Alt+[.
     pub fn settle(&mut self, out: &mut Vec<Input>) {
+        self.status_at = None;
         if self.pasting() {
-            self.after_esc = self.part == b"\x1b";
             self.part.clear();
             self.end_paste(out);
             return;
         }
-        if self.after_esc {
-            self.after_esc = false;
-            self.feed(&[], out);
-            return;
-        }
         match std::mem::take(&mut self.part).as_slice() {
             [0x1b] => out.push(Input::Key(Key::plain(Code::Esc))),
-            [0x1b, c @ 0x20..=0x7e] => out.push(Input::Key(Key {
+            [0x1b, c @ 0x20..=0x7e] if *c != b'[' => out.push(Input::Key(Key {
                 alt: true,
                 ..Key::plain(Code::Char(char::from(*c)))
             })),
@@ -522,6 +531,38 @@ mod tests {
         );
         // The end never came.
         assert_eq!(one(b"\x1b[200~lost"), Input::Paste("lost".into()));
+    }
+
+    #[test]
+    fn even_a_pause_after_every_byte_keeps_the_whole_paste_together() {
+        let (mut parser, mut out) = (Parser::default(), Vec::new());
+        for byte in "\x1b[200~one\r\n鍵\x1b[31m\rtwo\x1b[201~".bytes() {
+            parser.feed(&[byte], &mut out);
+            if parser.waiting() {
+                parser.idle(&mut out);
+            }
+        }
+        assert_eq!(out, [Input::Paste("one\n鍵[31m\ntwo".into())]);
+    }
+
+    #[test]
+    fn a_status_reply_can_itself_be_split() {
+        for (start, expected) in [
+            (&b"\x1b"[..], vec![pressed(Code::Esc, 0)]),
+            (b"\x1b[", vec![]),
+            (b"\x1b[200~draft", vec![Input::Paste("draft".into())]),
+        ] {
+            let (mut parser, mut out) = (Parser::default(), Vec::new());
+            parser.feed(start, &mut out);
+            assert!(parser.idle(&mut out));
+            for b in b"\x1b[0" {
+                parser.feed(&[*b], &mut out);
+                assert!(out.is_empty());
+            }
+            parser.feed(b"nz", &mut out);
+            assert_eq!(out.pop(), Some(pressed(Code::Char('z'), 0)));
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]

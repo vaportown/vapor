@@ -58,6 +58,17 @@ structure QuotaWindow where
   windowSecs   : Nat
 deriving DecidableEq, Repr
 
+/-- Whether at most a tenth of a five-hour limit is left, matching
+`ranking.rs::is_five_hour_demoted`. Once its reset has passed, the limit is empty. -/
+def fiveHourDemoted (fiveHour : Option QuotaWindow) (nowSecs : Nat) : Bool :=
+  fiveHour.any fun w =>
+    w.used.isDemoted && w.resetsAtSecs.all fun reset => decide (nowSecs < reset)
+
+theorem fiveHourDemoted_expired (w : QuotaWindow) (reset nowSecs : Nat)
+    (h : w.resetsAtSecs = some reset) (hExp : reset ≤ nowSecs) :
+    fiveHourDemoted (some w) nowSecs = false := by
+  simp [fiveHourDemoted, h, Nat.not_lt.mpr hExp]
+
 /-- The next reset that a login has scheduled, in the order of `ranking.rs::rank_key`: its
 week's, or its five-hour limit's when it has no week. A reset that has passed schedules
 nothing. -/
@@ -88,7 +99,7 @@ theorem scheduledReset_without_week (five : QuotaWindow) (nowSecs : Nat) :
 /-- The place of a login in the order, matching `crates/vapor-core/src/ranking.rs::RankKey`.
 
 Ordering priority (smaller key is preferred):
-1. `demoted = false` before `demoted = true` (5h usage `< 9000` bp before `>= 9000` bp)
+1. `demoted = false` before `demoted = true` (`fiveHourDemoted`)
 2. A login with a scheduled reset before one without
 3. A sooner reset before a later one
 4. Lexicographic `accountId` tie-break (`compare a b = .lt`)
@@ -104,7 +115,7 @@ deriving DecidableEq, Repr
 matching `crates/vapor-core/src/ranking.rs::rank_key`. -/
 def computeRankKey (fiveHour weekly : Option QuotaWindow) (nowSecs : Nat)
     (accountId : String) : RankKey :=
-  { demoted := fiveHour.any fun w => w.used.isDemoted
+  { demoted := fiveHourDemoted fiveHour nowSecs
     unscheduled := (scheduledReset fiveHour weekly nowSecs).isNone
     resetsAtSecs := (scheduledReset fiveHour weekly nowSecs).getD 0
     accountId := accountId }
@@ -321,12 +332,15 @@ theorem rankLeBool_iff (a b : RankKey) :
       rw [← compareRankKey_eq_iff, h] at heq
       cases heq
 
-/-- Any login with 5-hour usage `< 9000` bp, or without a 5-hour reading, strictly outranks
-any login with 5-hour usage `>= 9000` bp, regardless of their weeks, resets, and IDs. -/
+/-- Any login with 5-hour usage `< 9000` bp, with five hours that are over, or without a
+5-hour reading strictly outranks any login with 5-hour usage `>= 9000` bp in five hours that
+go on, regardless of their weeks, resets, and IDs. -/
 theorem demoted_always_after_healthy
     (five1 five2 week1 week2 : Option QuotaWindow) (nowSecs : Nat) (id1 id2 : String)
-    (hHealthy : ∀ w, five1 = some w → w.used.val < bpNinetyPercent)
-    (hDemoted : ∃ w, five2 = some w ∧ w.used.val ≥ bpNinetyPercent) :
+    (hHealthy : ∀ w, five1 = some w → w.used.val < bpNinetyPercent ∨
+      ∃ reset, w.resetsAtSecs = some reset ∧ reset ≤ nowSecs)
+    (hDemoted : ∃ w, five2 = some w ∧ w.used.val ≥ bpNinetyPercent ∧
+      ∀ reset, w.resetsAtSecs = some reset → nowSecs < reset) :
     rankLt (computeRankKey five1 week1 nowSecs id1)
       (computeRankKey five2 week2 nowSecs id2) := by
   apply Or.inl
@@ -334,11 +348,16 @@ theorem demoted_always_after_healthy
   · cases five1 with
     | none => rfl
     | some w =>
-      have h := BasisPoints.isDemoted_false_of_lt (hHealthy w rfl)
-      exact h
-  · rcases hDemoted with ⟨w, rfl, hFull⟩
-    have h := BasisPoints.isDemoted_true_of_ge hFull
-    exact h
+      rcases hHealthy w rfl with hRoom | ⟨reset, hReset, hOver⟩
+      · simp [computeRankKey, fiveHourDemoted, BasisPoints.isDemoted_false_of_lt hRoom]
+      · exact fiveHourDemoted_expired w reset nowSecs hReset hOver
+  · rcases hDemoted with ⟨w, rfl, hFull, hAhead⟩
+    cases hReset : w.resetsAtSecs with
+    | none =>
+      simp [computeRankKey, fiveHourDemoted, BasisPoints.isDemoted_true_of_ge hFull, hReset]
+    | some reset =>
+      simp [computeRankKey, fiveHourDemoted, BasisPoints.isDemoted_true_of_ge hFull, hReset,
+        hAhead reset hReset]
 
 /-- At equal demotion, a login with a scheduled reset strictly outranks one without,
 regardless of ID: only its allowance expires. -/

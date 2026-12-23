@@ -1018,9 +1018,6 @@ pub struct RunnerConfig {
     pub host_id: HostId,
     pub cwd: String,
     pub model: Option<String>,
-    /// Nothing sets these two. They go when `rex/recovery/recorder.rs` stops reading them.
-    pub mission_run_id: Option<String>,
-    pub private_mailbox: bool,
     pub extra_args: Vec<String>,
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch.
@@ -1092,8 +1089,6 @@ impl RunnerConfig {
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
-            mission_run_id: None,
-            private_mailbox: false,
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
@@ -1578,7 +1573,6 @@ impl LivePty {
                 .and_then(|(pid, profile)| {
                     Some(crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
                         kind: provider,
@@ -1603,7 +1597,6 @@ impl LivePty {
                     .zip(profile)
                     .map(|(pid, profile)| crate::trail::NativeSource {
                         harness: account.id.0.clone(),
-                        mission_run_id: None,
                         bin: spec.program.clone(),
                         profile_key: vapor_providers::trail::profile_key(&profile)
                             .unwrap_or_default(),
@@ -3860,6 +3853,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let mut client_reported = false;
             if active.redraw_restore.is_some_and(|at| Instant::now() >= at) {
                 active.redraw_restore = None;
+                approver.withdraw_offer();
                 active.resize(self.size.get());
                 view = ScreenView::read(&active);
             }
@@ -3871,13 +3865,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     self.size.set(size);
                     // The host's own resize makes the client redraw; no nudge is owed.
                     active.redraw_restore = None;
+                    approver.withdraw_offer();
                     active.resize(size);
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
                     }
-                    // Rows cut or padded to the new width are not something the client
-                    // drew. Read the screen as it now stands (nothing, until the client
-                    // redraws) instead of acting on what was read at the old width.
+                    // A new size invalidates even an identical-looking menu.
                     view = ScreenView::read(&active);
                 }
             }
@@ -8190,7 +8183,7 @@ impl ScreenView {
                 && vapor_vt::codex_model_change_lines(&lines),
             recap_card: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_recap_card_lines(&lines),
-            approval: read_approval_request_lines(provider, &lines, cols),
+            approval: vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
@@ -12133,6 +12126,47 @@ mod tests {
         );
     }
 
+    // [queue.unsure] A status update cannot turn the surviving prefix into a new request.
+    #[test]
+    fn a_resized_menu_waits_for_the_whole_command() {
+        use crate::approvals::ApprovalMode;
+        let (mut pty, _reader, _written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let mut approver = Approver::new(ApprovalMode::Auto, SessionId("resize".into()), pace);
+        let start = Instant::now();
+        let menu = approval_screens()[1].1;
+        let long = menu
+            .replace("\x1b[H", "\x1b[H.\r\n")
+            .replace("cargo test", &format!("ls{}&& echo more", " ".repeat(68)));
+        pty.draw(long.as_bytes());
+        assert!(
+            ScreenView::read(&pty)
+                .approval
+                .unwrap()
+                .summary
+                .ends_with("echo more")
+        );
+        pty.resize(TermSize { rows: 24, cols: 70 });
+        pty.draw(b"\x1b[1;1H*");
+        let prefix = read_approval_request_lines(
+            vapor_vt::ProviderKind::Codex,
+            &pty.screen.visible_lines(),
+            70,
+        );
+        assert_eq!(prefix.unwrap().summary, "ls");
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_none());
+        for ms in [0, 100] {
+            let step = terminal_step(&mut approver, &mut pty, start + Duration::from_millis(ms));
+            assert!(step.keys.is_none() && step.judge.is_none() && step.records.is_empty());
+        }
+        pty.draw(menu.as_bytes());
+        assert_eq!(
+            ScreenView::read(&pty).approval.unwrap().summary,
+            "cargo test"
+        );
+    }
+
     fn approval_screens() -> [(ProviderKind, &'static str, &'static str, &'static str); 3] {
         use vapor_vt::samples::*;
         let codex = "\x1b[2J\x1b[H  Would you like to run the following command?\r\n\r\n  Thread: /root/check\r\n\r\n  Environment: local\r\n\r\n  Reason: Run the test suite.\r\n\r\n  $ cargo test\r\n\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel or o to open thread";
@@ -15072,6 +15106,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    /// What Vapor itself puts before the options of every Codex launch.
+    fn own_codex_options() -> Vec<String> {
+        let mut own = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
+        own
+    }
+
     #[test]
     fn codex_launch_defaults_to_native_auto_review_and_preserves_explicit_permissions() {
         use crate::approvals::ApprovalMode;
@@ -15093,12 +15134,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.primer = false;
             config.extra_args = args.iter().map(ToString::to_string).collect();
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-            (
-                runner.build_spawn_spec(&account, true).unwrap().argv,
-                runner
-                    .build_spawn_spec(&account, false)
-                    .map(|spec| spec.argv),
-            )
+            // Codex would ask about updates at a move, too.
+            let options = |initial| {
+                let argv = runner.build_spawn_spec(&account, initial)?.argv;
+                assert_eq!(argv[..2], vapor_providers::codex::NO_UPDATE_QUESTION);
+                Ok::<_, String>(argv[2..].to_vec())
+            };
+            (options(true).unwrap(), options(false))
         };
         let launch = |args: &[&str], mode, requested| {
             let (initial, replacement) = build(args, mode, requested);
@@ -16727,8 +16769,8 @@ esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
-        // The original options and the primer follow the user to the replacement account.
-        let mut options = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        // The original options and Vapor's own follow the user to the replacement account.
+        let mut options = own_codex_options();
         options.extend(reviewed);
         assert_eq!(
             argvs[0].1,
@@ -16974,8 +17016,7 @@ esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2);
-        let mut expected_replacement =
-            vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        let mut expected_replacement = own_codex_options();
         expected_replacement.extend(flags);
         let mut expected_initial = expected_replacement.clone();
         expected_initial.extend(["--".to_string(), "Read /tmp/old-handoff.md".to_string()]);
@@ -17289,26 +17330,14 @@ esac
         assert_eq!(argvs.len(), 2);
         assert_eq!(argvs[0].0, "codex:a");
         assert_eq!(argvs[1].0, "codex:b");
-        assert_eq!(
-            argvs[0].1,
-            vec![
-                "-c".to_string(),
-                vapor_providers::primer::codex_setting(),
-                "-m".to_string(),
-                "gpt-6.3-astra".to_string(),
-                "resume".to_string(),
-                "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
-            ]
-        );
-        assert_eq!(
-            argvs[1].1,
-            vec![
-                "-c".to_string(),
-                vapor_providers::primer::codex_setting(),
-                "-m".to_string(),
-                "gpt-6.3-astra".to_string(),
-            ]
-        );
+        let mut options = own_codex_options();
+        options.extend(["-m".to_string(), "gpt-6.3-astra".to_string()]);
+        assert_eq!(argvs[1].1, options);
+        options.extend([
+            "resume".to_string(),
+            "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
+        ]);
+        assert_eq!(argvs[0].1, options);
     }
 
     /// What a session that could not move off a limit says to the person: the limit, what

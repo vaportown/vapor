@@ -9,7 +9,7 @@
 
 use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
-use crate::keys::{Input, Parser};
+use crate::keys::{ASK_STATUS, Input, Parser};
 use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
@@ -153,9 +153,9 @@ pub enum Ended {
 
 /// The terminal's text color and background, in case the person changes them.
 const ASK_COLORS: &str = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
-/// An Esc on its own is the Esc key when nothing follows it for this long.
+/// When to check whether a lone Esc was the Esc key.
 const ESC: u64 = 30;
-/// The end of pasted text got lost when nothing follows for this long.
+/// When to check whether the end of pasted text got lost.
 const PASTE: u64 = 10_000;
 /// Input that arrives together is drawn together, but never later than this.
 const TOGETHER: u64 = 8;
@@ -333,7 +333,9 @@ fn drive_loop<'a>(
         let ms = clock.ms();
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
-            parser.settle(&mut inputs);
+            if parser.idle(&mut inputs) {
+                host.write(ASK_STATUS)?;
+            }
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
                 screen.input(input, ms);
@@ -1070,6 +1072,31 @@ mod tests {
 
     // [screen.letters]
     #[test]
+    fn no_pause_in_a_paste_can_press_enter() {
+        let paste = b"\x1b[200~hello\rworld\x1b[201~";
+        for cut in 1..paste.len() {
+            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE, PASTE + 1] {
+                let home = HomeEvent::All(Box::new(sample::quiet()));
+                let at = 500 + pause;
+                let events = vec![
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                    (500, Event::Bytes(paste[..cut].into())),
+                    (at, Event::Bytes(paste[cut..].into())),
+                    (at + 500, Event::Bytes(b"!\r".into())),
+                ];
+                let played = play(events, at + 501);
+                assert!(
+                    matches!(played.requests.as_slice(), [HomeRequest::Start { prompt, .. }]
+                        if prompt == "hello\nworld!"),
+                    "cut {cut}, pause {pause} ms: {:?}",
+                    played.requests
+                );
+            }
+        }
+    }
+
+    // [screen.letters]
+    #[test]
     fn only_enter_after_a_slow_paste_starts_work() {
         let home = HomeEvent::All(Box::new(sample::quiet()));
         let mut events = vec![
@@ -1099,9 +1126,10 @@ mod tests {
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 (500, Event::Bytes(b"\x1b[200~violet\rindigo".into())),
                 (600, Event::Bytes(end.into())),
-                (600 + wait, Event::Bytes(b"\x7f".into())),
+                (600 + wait, Event::Bytes(b"\x1b[0n\x7f".into())),
             ];
             let played = play(events, 700 + wait);
+            assert!(played.written.iter().any(|s| s.as_bytes() == ASK_STATUS));
             assert!(played.requests.is_empty());
             let shown = played.shown;
             assert!(

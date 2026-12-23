@@ -64,7 +64,7 @@ struct Seen {
     region: Region,
     which: Which,
     key: String,
-    /// Counts the rows of one item.
+    /// Counts the rows of one item, also those that the edge hides.
     nth: usize,
     /// A question has its words: the same prompt with another command in it is a new question.
     words: String,
@@ -74,7 +74,8 @@ struct Seen {
     place: (u16, u16),
     /// How far it stands from the highlight.
     from: (i32, i32),
-    /// Since when it has stood in this place.
+    /// Since when it has been in view, and since when in this place.
+    since: u64,
     still: u64,
     /// When the daemon brought it or moved it away from the highlight, or when words that
     /// have to be read came into view.
@@ -115,13 +116,14 @@ impl Targets {
             };
             let item = row.item();
             let count = counts.entry(item).or_insert(0);
-            let nth = *count;
+            let nth = row.cut.before + *count;
             *count += 1;
             let place = place(row);
             let away = |at: u16, target: u16| i32::from(at) - i32::from(target);
             let from = (away(place.0, x), away(place.1, y));
             let old = before.get(&(item, nth));
             let old = old.filter(|old| old.words == words);
+            let since = old.map_or(ms, |old| old.since);
             let still = old.filter(|old| old.place == place);
             let still = still.map_or(ms, |old| old.still);
             // The person may move the highlight meanwhile. That doesn't make a row older.
@@ -137,6 +139,7 @@ impl Targets {
                 more: row.more,
                 place,
                 from,
+                since,
                 still,
                 came,
             });
@@ -146,6 +149,15 @@ impl Targets {
             target,
             whole: frame.whole,
         };
+    }
+
+    /// The rows of the list that an answer is about and that have been in view for a moment,
+    /// wherever they stood: the key of each, and its number among the rows with this key.
+    pub fn in_view(&self, ms: u64) -> impl Iterator<Item = (Which, &str, usize)> {
+        let there = |s: &&Seen| s.asks && s.region == Region::Main;
+        let rows = self.rows.iter().filter(there);
+        let rows = rows.filter(move |s| ms >= s.since + HOLD);
+        rows.map(|s| (s.which, s.key.as_str(), s.nth))
     }
 
     /// The rows in view of the item that this row belongs to, in the same region.
@@ -188,7 +200,7 @@ fn words(row: &Row) -> String {
         .iter()
         .filter_map(|s| match &s.what {
             What::Words(text, tone) if *tone != Tone::Dim => Some(text.as_str()),
-            What::Words(..) | What::Bar { .. } | What::Mark(_) => None,
+            What::Words(..) | What::Bar { .. } | What::Curve(_) | What::Mark(_) => None,
         })
         .collect()
 }
@@ -373,6 +385,45 @@ mod tests {
         assert_eq!(ready(10, 10_000, 19_000), not_yet, "one of them is missing");
         assert_eq!(ready(11, 20_000, 20_399), not_yet);
         assert_eq!(ready(11, 20_000, 20_400), (true, [true; 3]));
+    }
+
+    // [queue.show-all]
+    #[test]
+    fn a_row_was_in_view_once_it_was_there_for_a_moment_wherever_it_stood() {
+        // A request of 40 rows that all say the same, in a list with room for 10.
+        let at = |offset| {
+            let row = Line {
+                asks: true,
+                ..Line::new("n1", vec![Piece::new(Tone::Text, "sleep 5")])
+            };
+            let stack = Stack {
+                parts: vec![(Which::Queue, vec![row; 40])],
+                open: true,
+                ..Stack::default()
+            };
+            let mut scroll = Scroll {
+                offset,
+                free: true,
+                ..Scroll::default()
+            };
+            stack.place(80, 12, &mut scroll)
+        };
+        let rows = |targets: &Targets, ms| {
+            let rows = targets.in_view(ms).map(|(_, _, nth)| nth);
+            rows.collect::<Vec<_>>()
+        };
+        let mut targets = Targets::default();
+        targets.note(&at(0), 1_000, false);
+        assert!(rows(&targets, 1_399).is_empty());
+        assert_eq!(rows(&targets, 1_400), Vec::from_iter(0..10));
+        // The list moves under the eye, and the rows that stay in view go on counting.
+        targets.note(&at(3), 1_300, false);
+        assert_eq!(rows(&targets, 1_400), Vec::from_iter(3..10));
+        assert_eq!(rows(&targets, 1_700), Vec::from_iter(3..13));
+        // The wheel turns so fast that nobody sees what goes by.
+        targets.note(&at(16), 2_000, false);
+        targets.note(&at(30), 2_000, false);
+        assert_eq!(rows(&targets, 2_400), Vec::from_iter(30..40));
     }
 
     // [queue.show-all]
