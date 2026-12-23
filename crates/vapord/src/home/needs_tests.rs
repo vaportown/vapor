@@ -192,6 +192,10 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(blind.unwrap_err().0, Refusal::Changed);
 
     let shown = shows(Some((1, "Run git push")), None);
+    // An older wrapper ignores an expiry field. Leave its menu in the pane.
+    let (status, _) = post(&state, wrapper(), &token, "/v2/permission-menu", &shown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
     let held = post(&state, wrapper(), &token, menu::PATH, &shown);
     let person = async {
         let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
@@ -205,11 +209,8 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
         let (status, reply) = held.await;
         assert_eq!(status, StatusCode::OK);
         let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
-        let reject = menu::Answer {
-            id: 1,
-            allow: false,
-        };
-        assert_eq!(reply.answer, Some(reject));
+        let reject = reply.answer.unwrap();
+        assert_eq!((reject.id, reject.allow), (1, false));
         let done = shows(None, Some((1, true)));
         post(&state, wrapper(), &token, menu::PATH, &done).await
     };

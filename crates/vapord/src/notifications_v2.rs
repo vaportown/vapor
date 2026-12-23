@@ -461,7 +461,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .merge(
             Router::new()
-                .route("/permission-menu", post(needs::report))
+                .route("/permission-menu/timed", post(needs::report))
                 .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
         )
 }
