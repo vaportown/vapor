@@ -3463,7 +3463,7 @@ exit 8
         let profile = dir.join("profile");
         fs::create_dir_all(&profile).unwrap();
         let mut login = make_claude_account("claude:a", "Claude A", &profile);
-        login.usage = Some(claude_reading(0, 100, 50));
+        login.usage = Some(claude_reading(60, 90, 50));
         let store = LocalPoolStore::in_memory();
         store.upsert_account(login.clone()).unwrap();
         login.usage = Some(claude_reading(0, 0, 50));
