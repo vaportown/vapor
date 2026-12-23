@@ -382,8 +382,8 @@ proptest! {
                 "{:?}", control
             );
             prop_assert!(screen.grid == before.0 || screen.screen_epoch > before.1);
-            for (row, stale) in screen.grid.iter().zip(&screen.stale) {
-                prop_assert!(*stale || !row.contains(&OLD), "{:?}", control);
+            for (row, state) in screen.grid.iter().zip(&screen.states) {
+                prop_assert!(state.stale || !row.contains(&OLD), "{:?}", control);
             }
         }
         let mut chunks = chunks.iter().cycle();

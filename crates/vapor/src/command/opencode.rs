@@ -60,6 +60,7 @@ pub(super) enum Action {
     Local(Option<String>),
     /// The session with this ID, in the pane that the daemon opened for it.
     Task(String),
+    Version,
     Help,
 }
 
@@ -89,6 +90,7 @@ pub(super) fn parse(mut args: Vec<String>) -> Result<Action, String> {
             "resolve" => Action::Resolve,
             "--local" => Action::Local(None),
             "--help" | "-h" => Action::Help,
+            "--version" | "-v" => Action::Version,
             _ => return Err(USAGE.into()),
         },
         [cmd, flag] if cmd == "status" && flag == "--json" => Action::Status { json: true },
@@ -552,6 +554,11 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
         return Ok(0);
     }
     match action {
+        Action::Version => {
+            // Vapor runs only this one.
+            println!("{}", install::VERSION);
+            return Ok(0);
+        }
         Action::Status { json } => return assist::status(json),
         Action::Setup(page) => return assist::setup(page),
         Action::Handoff(source) => return assist::handoff(source),
@@ -592,6 +599,7 @@ async fn personal(
     vapor_os::process::adopt_orphans();
     match action {
         Action::Help
+        | Action::Version
         | Action::Status { .. }
         | Action::Setup(_)
         | Action::Handoff(_)

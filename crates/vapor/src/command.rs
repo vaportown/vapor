@@ -30,8 +30,10 @@ mod harness_login;
 mod opencode;
 mod settings;
 mod to_daemon;
+mod usage;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
 use to_daemon::{Registration, ToDaemon};
+pub(crate) use usage::asks_for_help;
 
 #[derive(Debug)]
 struct FileLock(fs::File);
@@ -78,6 +80,11 @@ enum Command {
         task_id: String,
     },
     RunProvider {
+        provider: ProviderKind,
+        extra_args: Vec<String>,
+    },
+    /// What a client says about itself, such as its help or its version.
+    AskClient {
         provider: ProviderKind,
         extra_args: Vec<String>,
     },
@@ -185,9 +192,24 @@ where
         return Ok(Command::Home { here: false });
     };
 
-    match crate::compat::aliases::command(first.as_str()) {
+    let command = crate::compat::aliases::command(first.as_str());
+    let mut iter = usage::or_help(command, iter.collect()).into_iter();
+    match command {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "-V" | "--version" | "version" => Ok(Command::Version),
+        // The other commands know the word themselves.
+        "-V"
+        | "--version"
+        | "version"
+        | "--here"
+        | "home"
+        | "search"
+        | "approve-hook"
+        | "native-resume-wrapper"
+            if iter.as_slice() == ["--help"] =>
+        {
+            Ok(Command::Help)
+        }
+        "-V" | "--version" | "version" => alone(iter, Command::Version, "version"),
         "tui" => parse_tui_args(iter),
         "--here" | "home" => match iter.next() {
             None => Ok(Command::Home { here: true }),
@@ -241,18 +263,9 @@ where
         "model-wrapper" => {
             Err("An older version of Vapor used this pane. You can close it.".into())
         }
-        "claude" => Ok(Command::RunProvider {
-            provider: ProviderKind::Claude,
-            extra_args: iter.collect(),
-        }),
-        "codex" => Ok(Command::RunProvider {
-            provider: ProviderKind::Codex,
-            extra_args: iter.collect(),
-        }),
-        "agy" | "antigravity" => Ok(Command::RunProvider {
-            provider: ProviderKind::Antigravity,
-            extra_args: iter.collect(),
-        }),
+        "claude" => Ok(client(ProviderKind::Claude, iter.collect())),
+        "codex" => Ok(client(ProviderKind::Codex, iter.collect())),
+        "agy" | "antigravity" => Ok(client(ProviderKind::Antigravity, iter.collect())),
         "harness" | "harnesses" => parse_pool_args(iter),
         "daemon" => parse_daemon_args(iter),
         "rex" => parse_rex_args(iter),
@@ -275,7 +288,10 @@ where
         },
         "search" => {
             let usage = "usage: vapor search <query> [--project <name>]";
-            let query = iter.next().filter(|q| !q.trim().is_empty()).ok_or(usage)?;
+            let query = iter
+                .next()
+                .filter(|q| !q.trim().is_empty() && !q.starts_with("--"))
+                .ok_or(usage)?;
             let project = match iter.next().as_deref() {
                 None => None,
                 Some("--project") => Some(iter.next().ok_or("missing project name")?),
@@ -293,6 +309,45 @@ where
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
+    }
+}
+
+fn client(provider: ProviderKind, extra_args: Vec<String>) -> Command {
+    if crate::rex::typed::asks_the_client(&extra_args) {
+        Command::AskClient {
+            provider,
+            extra_args,
+        }
+    } else {
+        Command::RunProvider {
+            provider,
+            extra_args,
+        }
+    }
+}
+
+/// A command that takes no more words.
+fn alone(
+    mut words: impl Iterator<Item = String>,
+    parsed: Command,
+    command: &str,
+) -> Result<Command, String> {
+    match words.next() {
+        None => Ok(parsed),
+        Some(word) => Err(format!(
+            "unexpected argument `{word}` for `vapor {command}`"
+        )),
+    }
+}
+
+/// The harness ID after `vapor harness` and one of its parts.
+fn harness_id(words: &mut impl Iterator<Item = String>, part: &str) -> Result<String, String> {
+    match words.next().filter(|word| !word.is_empty()) {
+        None => Err(format!("missing `<harness-id>` for `vapor harness {part}`")),
+        Some(flag) if flag.starts_with('-') => {
+            Err(format!("unknown flag `{flag}` for `vapor harness {part}`"))
+        }
+        Some(id) => Ok(id),
     }
 }
 
@@ -315,7 +370,6 @@ where
         return match (iter.next().as_deref(), iter.next()) {
             (None, None) => Ok(Command::CodexDoctor { json: false }),
             (Some("--json"), None) => Ok(Command::CodexDoctor { json: true }),
-            (Some("-h" | "--help"), None) => Ok(Command::Help),
             _ => Err("usage: vapor doctor codex [--json]".into()),
         };
     }
@@ -344,9 +398,9 @@ where
     };
 
     match sub.as_str() {
-        "ls" | "list" => Ok(Command::PoolLs),
-        "import" => Ok(Command::PoolImport),
-        "status" => Ok(Command::PoolStatus),
+        "ls" | "list" => alone(iter, Command::PoolLs, "harness ls"),
+        "import" => alone(iter, Command::PoolImport, "harness import"),
+        "status" => alone(iter, Command::PoolStatus, "harness status"),
         "health" => {
             let mut json = false;
             let mut provider: Option<ProviderKind> = None;
@@ -357,7 +411,6 @@ where
                         let raw = next_flag_value(&mut iter, "--provider")?;
                         provider = Some(parse_provider(&raw)?);
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness health`"));
                     }
@@ -387,7 +440,6 @@ where
                                 )
                             })?;
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness resets`"));
                     }
@@ -400,26 +452,12 @@ where
             })
         }
         "switch" | "activate" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness {sub}`"
-                ));
-            }
-            Ok(Command::PoolSwitch { account_id })
+            let account_id = harness_id(&mut iter, &sub)?;
+            let switch = Command::PoolSwitch { account_id };
+            alone(iter, switch, &format!("harness {sub}"))
         }
         "hold" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<harness-id>` for `vapor harness hold`".to_string());
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
+            let account_id = harness_id(&mut iter, "hold")?;
             let mut reason: Option<String> = None;
             let mut until: Option<u64> = None;
             while let Some(flag) = iter.next() {
@@ -431,7 +469,6 @@ where
                         let when = next_flag_value(&mut iter, "--until")?;
                         until = Some(parse_until(&when)?);
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness hold`"));
                     }
@@ -444,18 +481,8 @@ where
             })
         }
         "unhold" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<harness-id>` for `vapor harness unhold`".into());
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness unhold`"
-                ));
-            }
-            Ok(Command::PoolUnhold { account_id })
+            let account_id = harness_id(&mut iter, "unhold")?;
+            alone(iter, Command::PoolUnhold { account_id }, "harness unhold")
         }
         "rm" | "remove" => {
             let mut account_id: Option<String> = None;
@@ -463,7 +490,6 @@ where
             for arg in iter {
                 match arg.as_str() {
                     "--force" | "-f" => force = true,
-                    "-h" | "--help" => return Ok(Command::Help),
                     other if other.starts_with('-') => {
                         return Err(format!("unknown flag `{other}` for `vapor harness rm`"));
                     }
@@ -482,24 +508,15 @@ where
                 .ok_or_else(|| "missing `<harness-id>` for `vapor harness rm`".to_string())?;
             Ok(Command::PoolRm { account_id, force })
         }
-        "login" => Ok(harness_login::parse(iter)?.map_or(Command::Help, Command::HarnessLogin)),
+        "login" => harness_login::parse(iter).map(Command::HarnessLogin),
         "claim-reset" | "renew" => {
-            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err(format!("missing `<harness-id>` for `vapor harness {sub}`"));
-            };
-            if matches!(account_id.as_str(), "-h" | "--help") {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = iter.next() {
-                return Err(format!(
-                    "unexpected argument `{extra}` for `vapor harness {sub}`"
-                ));
-            }
-            Ok(if sub == "renew" {
+            let account_id = harness_id(&mut iter, &sub)?;
+            let command = if sub == "renew" {
                 Command::PoolRenew { account_id }
             } else {
                 Command::PoolClaimReset { account_id }
-            })
+            };
+            alone(iter, command, &format!("harness {sub}"))
         }
         "add" => {
             let mut id: Option<String> = None;
@@ -534,7 +551,6 @@ where
                     "--browser-profile" => {
                         browser_profile = Some(next_flag_value(&mut iter, "--browser-profile")?);
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor harness add`"));
                     }
@@ -573,10 +589,11 @@ where
     }
 }
 
-fn parse_daemon_args<I>(mut iter: I) -> Result<Command, String>
+fn parse_daemon_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
+    let mut iter = iter.peekable();
     let Some(sub) = iter.next() else {
         return Err(
             "missing `daemon` subcommand (expected: install, start, stop, uninstall, status)"
@@ -606,7 +623,6 @@ where
                     "--force" => {
                         opts.force = true;
                     }
-                    "-h" | "--help" => return Ok(Command::Help),
                     other => {
                         return Err(format!("unknown flag `{other}` for `vapor daemon install`"));
                     }
@@ -614,16 +630,14 @@ where
             }
             Ok(Command::DaemonInstall(opts))
         }
-        "start" => Ok(Command::DaemonStart),
-        "restart" => match iter.next().as_deref() {
-            None => Ok(Command::DaemonRestart { force: false }),
-            Some("--force") => Ok(Command::DaemonRestart { force: true }),
-            Some("-h" | "--help") => Ok(Command::Help),
-            Some(other) => Err(format!("unknown flag `{other}` for `vapor daemon restart`")),
-        },
-        "stop" => Ok(Command::DaemonStop),
-        "uninstall" => Ok(Command::DaemonUninstall),
-        "status" => Ok(Command::DaemonStatus),
+        "start" => alone(iter, Command::DaemonStart, "daemon start"),
+        "restart" => {
+            let force = iter.next_if(|word| word == "--force").is_some();
+            alone(iter, Command::DaemonRestart { force }, "daemon restart")
+        }
+        "stop" => alone(iter, Command::DaemonStop, "daemon stop"),
+        "uninstall" => alone(iter, Command::DaemonUninstall, "daemon uninstall"),
+        "status" => alone(iter, Command::DaemonStatus, "daemon status"),
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
             "unknown `daemon` subcommand `{other}` (expected: install, start, restart, stop, uninstall, status)"
@@ -672,7 +686,7 @@ where
             Ok(Command::RexRestore((*id).into()))
         }
         ["typed", file] => Ok(Command::RexTyped(file.into())),
-        ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
+        ["--help"] => Ok(Command::Help),
         _ => Err(
             "Usage: vapor rex key | open | status | recovery on [--continue] | recovery off".into(),
         ),
@@ -861,7 +875,7 @@ fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
         if flag == "--session" {
             let val = iter
                 .next()
-                .filter(|v| !v.is_empty())
+                .filter(|v| !v.is_empty() && !v.starts_with('-'))
                 .ok_or_else(|| MISSING.to_string())?;
             task_id = Some(val);
         } else if let Some(val) = flag.strip_prefix("--session=") {
@@ -1064,20 +1078,29 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
         };
-        return match result {
-            Ok(0) => ExitCode::SUCCESS,
-            Ok(_) => ExitCode::FAILURE,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        };
+        return exit_code(result);
     }
+    let parsed = parse_args(args.clone());
+    let only_a_text = asks_for_help(&args)
+        || matches!(
+            parsed,
+            Ok(Command::Help
+                | Command::AskClient { .. }
+                | Command::OpenCode(opencode::Action::Version))
+        );
+    let parsed = match parsed {
+        // Nothing is opened, asked, or written down for it.
+        Ok(cmd) if only_a_text && handed.is_none() => return exit_code(run_command(cmd).await),
+        parsed => parsed,
+    };
     let telemetry = crate::telemetry::begin(&args);
-    let cmd = match parse_args(args.clone()) {
+    let cmd = match parsed {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
+            if let Some(usage) = usage::after(&args, &err) {
+                eprintln!("usage: {usage}");
+            }
             telemetry.finish(crate::telemetry::Outcome::Usage);
             return ExitCode::from(2);
         }
@@ -1139,21 +1162,41 @@ impl Command {
     }
 }
 
-/// Says what went wrong, and gives the program its exit code.
 fn finish(telemetry: crate::telemetry::Run, result: Result<i32, String>) -> ExitCode {
+    let outcome = match result {
+        Ok(code) => crate::telemetry::Outcome::Exit(code),
+        Err(_) => crate::telemetry::Outcome::Failed,
+    };
+    let code = exit_code(result);
+    telemetry.finish(outcome);
+    code
+}
+
+/// Says what went wrong, and gives the program its exit code.
+fn exit_code(result: Result<i32, String>) -> ExitCode {
     match result {
-        Ok(code) => {
-            telemetry.finish(crate::telemetry::Outcome::Exit(code));
-            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
-        }
+        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
         Err(err) => {
             use std::io::Write;
             // The terminal that closed during the command can also own stderr.
             let _ = writeln!(std::io::stderr(), "error: {}", terminal_safe(&err));
-            telemetry.finish(crate::telemetry::Outcome::Failed);
             ExitCode::from(1)
         }
     }
+}
+
+/// Becomes the client, which answers without a login.
+fn ask_client(provider: ProviderKind, mut words: Vec<String>) -> Result<i32, String> {
+    // It doesn't know Vapor's own flags.
+    extract_task_flag(&mut words)?;
+    extract_autopilot_flags(&mut words, |_| None)?;
+    let program = match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "agy",
+    };
+    let error = vapor_os::update::exec(std::process::Command::new(program).args(words));
+    Err(format!("Vapor couldn't start `{program}`: {error}"))
 }
 
 /// A Unix time as `2026-12-19 14:02Z`.
@@ -1923,6 +1966,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             }
             Ok(0)
         }
+        Command::AskClient {
+            provider,
+            extra_args,
+        } => ask_client(provider, extra_args),
         Command::RunProvider {
             provider,
             mut extra_args,
@@ -3272,7 +3319,6 @@ mod tests {
         for args in [
             &["rex", "restore", "../outside"][..],
             &["rex", "restore", id, "extra"],
-            &["rex", "restore", "--help"],
             &["rex", "recovery", "off", "--continue"],
         ] {
             assert!(parse_args(vec_s(args)).is_err(), "{args:?}");
