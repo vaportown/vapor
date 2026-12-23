@@ -58,7 +58,8 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ApprovalState, AttentionKind,
     ClaimResetResponse, ClaimResetStatus, HandoffBundle, HandoffReceipt, HostId, InboxMessage,
     LeaseToken, ModelTier, NativeSessionCopy, NativeSessionCopyOutcome, PoolEvent, ProviderKind,
-    QueuedPrompt, SessionActivity, SessionDeliveryState, SessionId, SwapEpoch,
+    QueuedPrompt, SessionActivity, SessionDeliveryState, SessionId, SwapEpoch, SwitchMissed,
+    SwitchMissedWhy,
 };
 use vapor_providers::claude_auth::StatusLogin;
 use vapor_providers::completed_turn::{
@@ -2589,6 +2590,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     switch_reason: RefCell<Option<String>>,
     /// The harnesses the current rotation tried that did not take over, and why.
     switch_misses: RefCell<Vec<(String, SwitchMiss)>>,
+    /// The login the current rotation tried last.
+    tried: RefCell<Option<AccountId>>,
     /// The Claude conversation a launch that resumes one continues, once the client copied
     /// it to another account under a new id, and the harness that holds the copy.
     copied: RefCell<Option<ResumeConversation>>,
@@ -2667,6 +2670,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             config,
             switch_reason: RefCell::new(None),
             switch_misses: RefCell::new(Vec::new()),
+            tried: RefCell::new(None),
             copied: RefCell::new(None),
             fork: RefCell::new(None),
             next_conversation: RefCell::default(),
@@ -3950,6 +3954,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 let changed = waiting.watch.changed(now, &self, &active.account);
                 if !reserve && waiting.generation != input.generation {
+                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
                     self.own_wait.take();
                     attempts = Default::default();
                     park = None;
@@ -4430,6 +4435,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 if !limit.check_request(source_revision.as_ref()) {
+                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Record);
                     limit.stop_switch(
                         CHANGED_REQUEST,
                         router.enters() + active.enters_written.get(),
@@ -4695,6 +4701,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The login refused the turn, whatever ended the question about the others.
                     self.note_limited(&active.account, refused_at);
                     if !answered {
+                        let why = if !selection.current() {
+                            SwitchMissedWhy::Person
+                        } else if is_limit_state(view.classification).is_some() {
+                            SwitchMissedWhy::NoAnswer
+                        } else {
+                            SwitchMissedWhy::Client
+                        };
+                        self.switch_missed(&active, &mut limit, why);
                         limit.read(
                             view.classification,
                             router.enters() + active.enters_written.get(),
@@ -4706,6 +4720,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 // A limit callback can itself give the person time to respond.
                 if !selection.current() {
+                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Person);
                     continue;
                 }
 
@@ -4738,6 +4753,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     input_at_detection,
                 };
                 self.switch_misses.borrow_mut().clear();
+                self.tried.take();
                 let (outcome, delivery, before_lease) = if self.own_ready(Instant::now()) {
                     (
                         WalkOutcome::Exhausted,
@@ -4779,6 +4795,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.conversation_source.clone(),
                 );
                 if outcome == WalkOutcome::Withdrawn {
+                    let why = match delivery {
+                        SwitchDelivery::Stopped(MISSING_FOLDER) => SwitchMissedWhy::Folder,
+                        _ if !selection.current() => SwitchMissedWhy::Person,
+                        SwitchDelivery::Stopped(_) | SwitchDelivery::RecheckLog => {
+                            SwitchMissedWhy::Record
+                        }
+                        _ => SwitchMissedWhy::Client,
+                    };
+                    self.switch_missed(&active, &mut limit, why);
                     // The last check can consume EOF. Let the normal exit path
                     // settle the last frame before supervising another request.
                     if active.eof_seen {
@@ -4924,6 +4949,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // while it waited: a turn that began meanwhile ends the latch.
                     view = ScreenView::read(&active);
                     if at_work(view.classification) {
+                        self.switch_missed(&active, &mut limit, SwitchMissedWhy::Client);
                         parked_transcript_failure = None;
                     }
                     let still_at_limit = is_limit_state(view.classification).is_some()
@@ -4948,12 +4974,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let misses = self.switch_misses.borrow();
                         let retry_start = limit.startup_retry.schedule(&mut waiting, &misses);
                         park = Some(waiting);
-                        let notice = rotation_wait_notice(
-                            wait,
-                            &misses,
-                            self.own_ready(Instant::now()),
-                            retry_start,
-                        );
+                        let own_ready = self.own_ready(Instant::now());
+                        // With switching off, nobody asked for another login.
+                        if !own_ready && before_lease.allows_switch(&self.config, false) {
+                            let why = if matches!(delivery, SwitchDelivery::NoAnswer) {
+                                SwitchMissedWhy::NoAnswer
+                            } else if misses.iter().any(|(_, miss)| *miss != SwitchMiss::Limited) {
+                                SwitchMissedWhy::NotStarted
+                            } else {
+                                SwitchMissedWhy::NoRoom
+                            };
+                            self.switch_missed(&active, &mut limit, why);
+                        }
+                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry_start);
                         host_out
                             .write_all(notice.as_bytes())
                             .and_then(|()| host_out.flush())
@@ -6603,6 +6636,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         Ok(Some(offer)) => {
                             let target_account = &offer.account;
+                            self.tried.replace(Some(target_account.id.clone()));
                             let screen_tail =
                                 vapor_core::secrets::redact_secrets(&active.screen.tail_text(80));
                             let built_handoff = if let Some(prior) = evidence.forward {
@@ -6679,6 +6713,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }));
                         }
                         Err(err) => {
+                            delivered = SwitchDelivery::NoAnswer;
                             let (next, _) = rotation.step(RotationInput::NoAccountAvailable {
                                 now_secs: now_secs(),
                                 reason: err,
@@ -6865,7 +6900,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         if rewritten && still_limited {
                             delivered = SwitchDelivery::Stopped(CHANGED_REQUEST);
-                        } else if (transcript_advanced && active.provider == ProviderKind::Codex)
+                        } else if (transcript_advanced
+                            && active.provider != ProviderKind::Antigravity)
                             || (still_limited && agy_changed)
                         {
                             delivered = SwitchDelivery::RecheckLog;
@@ -8604,6 +8640,8 @@ enum SwitchDelivery {
     RecheckLog,
     /// No other login can fix this refusal. Leave the original client in charge.
     Stopped(&'static str),
+    /// The pool did not say which login has room.
+    NoAnswer,
     Other,
 }
 
@@ -11255,6 +11293,7 @@ mod tests {
         warning_only: false,
         redeemed: true,
         enters_at: 3,
+        missed: Vec::new(),
     };
 
     #[test]

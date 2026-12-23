@@ -801,6 +801,9 @@ impl Week {
         let Some(turn) = turn else {
             return Ok(());
         };
+        if !matches!(turn.model, Family::Opus | Family::Astra) {
+            return Err(format!("The manager chose {:?}.", turn.model));
+        }
         let new = &mission.log[mission.last_start as usize..turn.read as usize];
         let requested = new.iter().any(|entry| {
             entry.author == Author::Person
