@@ -183,7 +183,8 @@ def tests_judged(home, *clients):
         me.tap("Reject")
         me.misses("cat ~/.aws/credentials", cols=54)
     home.check(not any(".aws" in r["prompt"] for r in home.calls("manager turn")), "a judge was asked about a file with secrets")
-    home.check(sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), f"the clients got {answers(home)}")
+    # The screen lets go of a request at once. In Antigravity four keys follow, one after the other.
+    until(lambda: sum(not (c == "hook" or c.startswith("Yes")) for _, c in answers(home)) == len(clients), lambda: f"the clients got {answers(home)}", 10)
 
 
 @journey("approvals.judge", "approvals.person", limit=150, classic=True)
