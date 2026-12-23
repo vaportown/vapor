@@ -61,6 +61,8 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 Run `vapor update --check` to inspect the available release. Run `vapor update` to review the update or `vapor update --rollback` to return to a retained version. Your sessions keep running while `vapord` restarts. If a package manager owns the installation, follow the instructions it reports.
 
+Vapor turns off Antigravity's own updater in its sessions. While you are signed in, `vapord` runs `agy update` in the background, at most every six hours. `vapor doctor` tells you if the last update failed.
+
 ## Build from source
 
 Use stable Rust, a C compiler, and SQLite development headers on GNU/Linux. These commands build the local programs and show the CLI help without replacing an installed release.

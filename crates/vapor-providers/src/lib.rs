@@ -4,6 +4,7 @@
 //! Provider adapters for Claude Code, Codex, and Antigravity (`agy`).
 
 pub mod agy_login;
+pub mod agy_update;
 pub mod antigravity;
 pub mod approval_hook;
 pub mod browser;

@@ -384,6 +384,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
             }
         });
         crate::spawn_background(crate::home::models::keep_fresh(state.clone()));
+        crate::spawn_background(crate::agy_update::keep(state.clone()));
     }
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
