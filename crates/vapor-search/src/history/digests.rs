@@ -223,6 +223,8 @@ fn chapter(
     read_text(conn, host, session, id, Kind::ChapterSummary)
 }
 
+const READ_TEXT: &str = "SELECT text FROM docs WHERE source_kind=?1 ORDER BY id";
+
 fn read_text(
     conn: &SqliteConn,
     host: &str,
@@ -231,10 +233,7 @@ fn read_text(
     kind: Kind,
 ) -> Result<Option<String>, String> {
     let root = key(kind, session, id, host);
-    let rows = conn.query_cached(
-        "SELECT text FROM docs WHERE source_kind=?1 ORDER BY id",
-        &[root.into()],
-    )?;
+    let rows = conn.query_cached(READ_TEXT, &[root.into()])?;
     let mut text = String::new();
     for (n, row) in rows.iter().enumerate() {
         let passage = row.get_string(0);
@@ -822,6 +821,122 @@ mod tests {
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].short_turn, "First turn");
         assert_eq!(turns[1].chapter_so_far, "Two observations");
+    }
+
+    #[test]
+    fn reopening_an_old_history_seeks_passages_in_order_without_scanning_or_sorting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&dir.path().join("vapor.db"));
+        let db = SearchIndex::open_history(&file, true).unwrap();
+        publish(&db, &source(1), true, "First turn", "Saved chapter");
+        db.conn
+            .exec_batch("DROP INDEX IF EXISTS docs_source_kind_id")
+            .unwrap();
+        let before = db.history_revision().unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            let db = SearchIndex::open_history(&file, false).unwrap();
+            let plan = db
+                .conn
+                .query(
+                    &format!("EXPLAIN QUERY PLAN {READ_TEXT}"),
+                    &[key(Kind::ChapterSummary, SESSION, &id(1), HOST).into()],
+                )
+                .unwrap();
+            let steps: Vec<_> = plan.iter().map(|row| row.get_string(3)).collect();
+            assert!(
+                steps.iter().any(|step| step.contains("SEARCH docs")),
+                "{steps:?}"
+            );
+            assert!(
+                !steps.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{steps:?}"
+            );
+            assert_eq!(db.history_revision().unwrap(), before);
+            assert_eq!(
+                chapter(&db.conn, HOST, SESSION, &id(1)).unwrap().as_deref(),
+                Some("Saved chapter")
+            );
+        }
+    }
+
+    #[test]
+    fn measure_chapter_load_on_an_old_history() {
+        use std::time::Instant;
+
+        // Run the large comparison only on this lane. Its check saves files in logs.
+        if std::env::var("GITHUB_REF_NAME").as_deref() != Ok("rex/word-fixes") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = path(&dir.path().join("vapor.db"));
+        let db = SearchIndex::open_history(&file, true).unwrap();
+        for n in 1..=1500 {
+            publish(&db, &source(n), true, "Reviewed the chart", "Chart review");
+        }
+        // Fill the rest with synthetic legacy prompt passages and their vectors.
+        let conn = &db.conn;
+        conn.exec_batch("DROP INDEX IF EXISTS docs_source_kind_id; BEGIN")
+            .unwrap();
+        let page_size = conn.query("PRAGMA page_size", &[]).unwrap()[0].get_u64(0);
+        let prompt = "A sample request. ".repeat(35);
+        let mut prompts = 0;
+        while conn.query("PRAGMA page_count", &[]).unwrap()[0].get_u64(0) * page_size < 200_000_000
+        {
+            for _ in 0..100 {
+                prompts += 1;
+                let root = key(Kind::Prompt, SESSION, &id(prompts), HOST);
+                conn.execute_cached(
+                    "INSERT INTO docs(doc,kind,parent,host,class,project,at_ms,title,text,ident,basis,source_kind)
+                     VALUES(?1,'turn',?2,?3,'content','example',0,'',?4,'','',?1)",
+                    &[root.into(), SESSION.into(), HOST.into(), prompt.as_str().into()],
+                ).unwrap();
+                conn.execute_cached(
+                    "INSERT INTO vecs VALUES(last_insert_rowid(),'fixture',zeroblob(384),zeroblob(3072))",
+                    &[],
+                ).unwrap();
+            }
+        }
+        conn.exec_batch("COMMIT").unwrap();
+        drop(db);
+        let bytes = file.metadata().unwrap().len();
+
+        // Cold means a fresh SQLite connection. The OS may cache the file throughout.
+        let read_twice = || {
+            let db = SearchIndex {
+                conn: SqliteConn::open_file(&file).unwrap(),
+            };
+            let read = || {
+                let start = Instant::now();
+                let turns = db.digest_lane(HOST, SESSION).unwrap().unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(turns.len(), 1500);
+                assert!(turns.iter().all(|turn| turn.starts_chapter));
+                (elapsed, serde_json::to_vec(&turns).unwrap())
+            };
+            let (cold, first) = read();
+            let (warm, second) = read();
+            assert_eq!(first, second);
+            (cold, warm, first)
+        };
+        let (before_cold, before_warm, before) = read_twice();
+        let open = || {
+            let start = Instant::now();
+            let db = SearchIndex::open_history(&file, false).unwrap();
+            let elapsed = start.elapsed();
+            drop(db);
+            elapsed
+        };
+        let upgrade = open();
+        let reopen = open();
+        let (after_cold, after_warm, after) = read_twice();
+        assert_eq!(before, after);
+        let logs = PathBuf::from(std::env::var_os("RUNNER_TEMP").unwrap()).join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("chapter-load.txt"), format!(
+            "1500 chapters, {prompts} prompts, {bytes} bytes\nBefore cold {before_cold:?}, warm {before_warm:?}\nUpgrade {upgrade:?}, reopen {reopen:?}\nAfter cold {after_cold:?}, warm {after_warm:?}\n"
+        )).unwrap();
     }
 
     #[test]

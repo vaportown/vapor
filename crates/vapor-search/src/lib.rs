@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS docs (
 );
 CREATE INDEX IF NOT EXISTS docs_kind_at ON docs(kind, at_ms DESC);
 CREATE INDEX IF NOT EXISTS docs_source_rowid ON docs(source_rowid);
+-- Older histories split one summary into passages ordered by id.
+CREATE INDEX IF NOT EXISTS docs_source_kind_id ON docs(source_kind, id);
 -- `doc` in facts and vecs is docs.id.
 CREATE TABLE IF NOT EXISTS facts (
     doc INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
