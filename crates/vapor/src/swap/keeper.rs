@@ -41,7 +41,31 @@ pub(super) struct Keeper {
 enum Receipt {
     Found,
     Missing(stage::TranscriptRevision),
+    NoRecordYet,
     Unknown,
+}
+
+impl Receipt {
+    fn allows_repeat(&self, reader: &FailureReader) -> bool {
+        match self {
+            Self::Missing(revision) => revision.unchanged(),
+            // A first turn can create its own log. Check for a newly
+            // published file again at the writer lock.
+            Self::NoRecordYet => match reader.provider {
+                ProviderKind::Claude => reader.named_claude_path().is_none(),
+                ProviderKind::Antigravity => {
+                    reader
+                        .named_antigravity_file("transcript_full.jsonl")
+                        .is_none()
+                        && reader.named_antigravity_file("transcript.jsonl").is_none()
+                }
+                ProviderKind::Codex => {
+                    reader.probe.is_none() && reader.last_verified_codex.is_none()
+                }
+            },
+            Self::Found | Self::Unknown => false,
+        }
+    }
 }
 
 impl Keeper {
@@ -87,7 +111,7 @@ impl Keeper {
         }
     }
 
-    // Compare with the first complete record seen after this paste. A new
+    // Compare with the first stable tail seen after this paste. A new
     // writer or a timestamp change alone tells us nothing about the editor.
     fn record_grew(&mut self, receipt: &Receipt) -> bool {
         let Receipt::Missing(revision) = receipt else {
@@ -111,7 +135,17 @@ impl Keeper {
 
     fn receipt(&mut self, reader: &mut FailureReader, output: Instant) -> Receipt {
         let Some(path) = reader.conversation_for_completed_turn(output) else {
-            return Receipt::Unknown;
+            // A pending scan or a vanished writer is not a new conversation.
+            return if self.checked.is_none()
+                && reader.probe.is_none()
+                && reader.last_verified_codex.is_none()
+                && !reader.agy_scan_blocked
+                && reader.agy_pending_full.borrow().is_none()
+            {
+                Receipt::NoRecordYet
+            } else {
+                Receipt::Unknown
+            };
         };
         if reader.provider == ProviderKind::Antigravity {
             let full = path.with_file_name("transcript_full.jsonl");
@@ -151,14 +185,33 @@ impl Keeper {
                 Receipt::Unknown
             };
         }
-        let Ok(records) = read_tail(path, DEFAULT_TAIL_BYTES) else {
+        // A burst of tool output can push the receipt beyond the usual
+        // tail between polls. Cover new bytes without rereading old turns.
+        let current = &revision.watermark;
+        let appended = self
+            .first_record
+            .as_ref()
+            .filter(|first| first.path == current.path && first.inode == current.inode)
+            .map_or(0, |first| current.byte_len.saturating_sub(first.byte_len));
+        const MAX_WINDOW: usize = 4 * 1024 * 1024;
+        let window = appended.clamp(DEFAULT_TAIL_BYTES as u64, MAX_WINDOW as u64) as usize;
+        let Ok(mut records) = read_tail(path, window) else {
             return Receipt::Unknown;
         };
-        // A positive match in a bounded tail suffices. Only a complete,
-        // well-formed, stable log can prove that the paste was lost.
-        let mut complete =
-            records.len() as u64 == revision.watermark.byte_len && !records.contains('\u{fffd}');
-        for row in records.split_inclusive('\n') {
+        // read_tail drops a leading fragment. One tool result can fill
+        // the entire window, leaving no complete rows at all.
+        if records.is_empty() && current.byte_len > window as u64 && window < MAX_WINDOW {
+            let Ok(wider) = read_tail(path, MAX_WINDOW) else {
+                return Receipt::Unknown;
+            };
+            records = wider;
+        }
+        // Even an incomplete tail can confirm a request. It cannot
+        // authorize another paste if we missed part of a new write.
+        let mut complete = (current.byte_len == 0 || !records.is_empty())
+            && records.len() as u64 >= appended
+            && !records.contains('\u{fffd}');
+        for row in records.split_inclusive('\n').rev() {
             if !row.ends_with('\n')
                 || !serde_json::from_str::<serde_json::Value>(row)
                     .is_ok_and(|v| v["type"].is_string())
@@ -397,18 +450,14 @@ impl LivePty {
                 .is_some_and(|screen| self.last_change != screen || grew)
                 && !pending.repeated
                 && now.duration_since(empty) >= SECOND * 20;
-            if !typed || repeat && matches!(&receipt, Receipt::Missing(rev) if rev.unchanged()) {
+            if !typed || repeat && receipt.allows_repeat(reader) {
                 let enters = self.enters_written.get();
                 let delivery = self.deliver_prompt(
                     &pending.line,
                     host,
                     &config.pace,
                     config.answer_status_query,
-                    || {
-                        !untouched()
-                            || (repeat
-                                && !matches!(&receipt, Receipt::Missing(rev) if rev.unchanged()))
-                    },
+                    || !untouched() || (repeat && !receipt.allows_repeat(reader)),
                 )?;
                 let entered = self.enters_written.get() != enters;
                 pending.wrote(self.paste_screen.take(), entered, now);
