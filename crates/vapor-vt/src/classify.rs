@@ -80,10 +80,21 @@ pub fn classify(provider: ProviderKind, screen: &VtScreen) -> ScreenClassificati
     }
     classify_lines(
         provider,
-        &screen.visible_lines(),
+        &client_rows(provider, screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
+}
+
+/// The visible rows as the readers of a client's state take them: without the words that Claude
+/// Code itself puts into an empty editor, such as its suggestion for the next prompt. Rows alone
+/// don't show whose words they are.
+#[must_use]
+pub fn client_rows(provider: ProviderKind, screen: &VtScreen) -> Vec<String> {
+    match provider {
+        ProviderKind::ClaudeCode => claude_screen::rows(screen),
+        ProviderKind::Codex | ProviderKind::Antigravity => screen.visible_lines(),
+    }
 }
 
 /// Classifies already-extracted visible screen lines for `provider`, avoiding repeated
@@ -244,7 +255,7 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
 /// and neither does one without an editor this crate recognises.
 #[must_use]
 pub fn shows_draft(provider: ProviderKind, screen: &VtScreen) -> bool {
-    settled(screen) && shows_draft_lines(provider, &screen.visible_lines())
+    settled(screen) && shows_draft_lines(provider, &client_rows(provider, screen))
 }
 
 /// [`shows_draft`] for screen lines read directly.
@@ -316,7 +327,7 @@ pub fn has_empty_working_composer(provider: ProviderKind, screen: &VtScreen) -> 
     }
     has_empty_working_composer_lines(
         provider,
-        &screen.visible_lines(),
+        &client_rows(provider, screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
@@ -361,7 +372,7 @@ fn prompt_echo_inner(
     if !settled(screen) {
         return None;
     }
-    let lines = screen.visible_lines();
+    let lines = client_rows(provider, screen);
     let main;
     let (rows, width, marks): (&[String], usize, &[char]) = match provider {
         ProviderKind::Codex => {
@@ -552,7 +563,7 @@ pub fn classify_claude_code(screen: &VtScreen) -> ClaudeCodeState {
         return ClaudeCodeState::Unknown;
     }
     claude_code_state(
-        &screen.visible_lines(),
+        &claude_screen::rows(screen),
         Some(screen.cols()),
         Some(screen.cursor()),
     )
@@ -576,8 +587,8 @@ pub fn classify_claude_code_lines(lines: &[String]) -> ClaudeCodeState {
 ///   progress.
 /// - `Working`: the composer's status rows offer `esc to interrupt`, or a progress row sits
 ///   at the margin right above the composer.
-/// - `EmptyInputBox`: the composer is empty, or holds one of the client's own placeholders
-///   with the cursor on its first letter, where the client keeps it.
+/// - `EmptyInputBox`: the composer is empty, or holds the client's own words with the cursor on
+///   their first letter, where the client keeps it.
 /// - `LimitDialog`: with no composer on screen, the screen ends in the client's limit menu.
 /// - `Unknown`: anything else, including a draft or a credit notice without a running turn.
 fn claude_code_state(
@@ -1668,6 +1679,94 @@ mod tests {
         ] {
             assert_eq!(codex(other.clone()), None, "{other}");
         }
+    }
+
+    /// The updates are as Claude Code 2.1.357 drew them in its two renderers, with other words.
+    #[test]
+    fn a_suggestion_for_the_next_prompt_is_an_empty_editor() {
+        use crate::samples::CLAUDE_IDLE;
+        let claude = ProviderKind::ClaudeCode;
+        let screen = |updates: &[&str]| {
+            let mut screen = feed_screen(12, 80, CLAUDE_IDLE);
+            for update in updates {
+                screen.feed(format!("\x1b[?2026h{update}\x1b[?25h\x1b[?2026l").as_bytes());
+            }
+            screen
+        };
+        const SUGGESTS: &str = "\x1b[4;3H\x1b[2mRun the tests again.\x1b[m\x1b[3G";
+        for again in [
+            &[SUGGESTS][..],
+            // One that is cut off at the edge.
+            &["\x1b[4;3H\x1b[2mLook at the made-up configur…\x1b[m\x1b[3G"],
+            // Drawn a second time, over another suggestion, and after a draft was deleted.
+            &[SUGGESTS, SUGGESTS],
+            &[
+                "\x1b[4;3H\x1b[2mAsk for a review of it.\x1b[m\x1b[3G",
+                SUGGESTS,
+                "\x1b[4;23H\x1b[K\x1b[3G",
+            ],
+            &["\x1b[4;3Hrun\x1b[K", "\x1b[4;3H\x1b[K", SUGGESTS],
+        ] {
+            let screen = screen(again);
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::EmptyInputBox
+            );
+            assert!(!shows_draft(claude, &screen), "{again:?}");
+            // Vapor never takes the client's words for its own, even if they are the same.
+            assert_eq!(prompt_echo(claude, &screen, "Run the tests again."), None);
+            // Rows without their ink could as well be a draft.
+            let (rows, cursor) = (screen.visible_lines(), Some(screen.cursor()));
+            let state = classify_lines(claude, &rows, Some(80), cursor);
+            assert_eq!(
+                state,
+                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+            );
+        }
+        let suggested = screen(&[SUGGESTS]);
+        for (what, updates) in [
+            (
+                "a text pasted over it",
+                &["\x1b[4;3HLook at the log.\x1b[K"][..],
+            ),
+            ("its first letter typed", &["\x1b[4;3HR\x1b[K"]),
+            ("taken over with Tab", &["\x1b[4;3HRun the tests again."]),
+            (
+                "taken over, and Home",
+                &["\x1b[4;3HRun the tests again.", "\x1b[4;3H"],
+            ),
+            ("the cursor behind it", &["\x1b[4;23H"]),
+            ("the cursor inside it", &["\x1b[4;4H"]),
+            ("one letter in other ink", &["\x1b[4;7Ht\x1b[3G"]),
+            (
+                "a hint behind a command",
+                &["\x1b[4;3H/model \x1b[2m[model]\x1b[m\x1b[K\x1b[10G"],
+            ),
+            (
+                "a second row",
+                &[
+                    "\x1b[5;1H  of it\x1b[K\x1b[6;1H────────────────────────────────────────\x1b[4;3H",
+                ],
+            ),
+            ("a shell command", &["\x1b[4;1H!\x1b[4;3H"]),
+        ] {
+            let mut screen = suggested.clone();
+            let epoch = screen.screen_epoch();
+            for update in updates {
+                screen.feed(format!("\x1b[?2026h{update}\x1b[?25h\x1b[?2026l").as_bytes());
+            }
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::Unknown,
+                "{what}"
+            );
+            assert!(shows_draft(claude, &screen), "{what}");
+            let moved_only = what.starts_with("the cursor");
+            assert_eq!(screen.screen_epoch() == epoch, moved_only, "{what}");
+        }
+        let pasted = screen(&[SUGGESTS, "\x1b[4;3HLook at the log.\x1b[K"]);
+        let echo = prompt_echo(claude, &pasted, "Look at the log.");
+        assert_eq!(echo, Some(PromptEcho::Complete));
     }
 
     #[test]

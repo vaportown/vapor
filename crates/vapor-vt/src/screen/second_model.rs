@@ -54,16 +54,21 @@ fn control() -> impl Strategy<Value = Control> {
         2 => (select(vec![7, 25, 47, 1047, 1048, 1049]), any::<bool>())
             .prop_map(|(mode, on)| Control::Mode(mode, on)),
         1 => select(b"hl".to_vec()).prop_map(|last| Control::Csi(vec![4], last)),
+        3 => select(vec![0, 2, 2, 22]).prop_map(|ink| Control::Csi(vec![ink], b'm')),
         1 => prop_oneof![Just(Control::SoftReset), Just(Control::Escape(b'c'))],
     ]
 }
 
+/// What stands in a cell, and whether it is in dim ink.
+type Cell = (char, bool);
+const BLANK: Cell = (' ', false);
+
 struct Second {
     height: usize,
     width: usize,
-    /// The main screen and the alternate one, each with what it saved of the cursor.
-    screens: [Vec<Vec<char>>; 2],
-    saved: [(usize, usize, bool); 2],
+    /// The main screen and the alternate one, each with what it saved of the cursor and the ink.
+    screens: [Vec<Vec<Cell>>; 2],
+    saved: [(usize, usize, bool, bool); 2],
     shown: usize,
     row: usize,
     col: usize,
@@ -73,6 +78,7 @@ struct Second {
     bottom: usize,
     wraps: bool,
     inserts: bool,
+    dim: bool,
     last: Option<char>,
 }
 
@@ -81,8 +87,8 @@ impl Second {
         Self {
             height,
             width,
-            screens: [(); 2].map(|()| vec![vec![' '; width]; height]),
-            saved: [(0, 0, false); 2],
+            screens: [(); 2].map(|()| vec![vec![BLANK; width]; height]),
+            saved: [(0, 0, false, false); 2],
             shown: 0,
             row: 0,
             col: 0,
@@ -91,18 +97,19 @@ impl Second {
             bottom: height - 1,
             wraps: true,
             inserts: false,
+            dim: false,
             last: None,
         }
     }
 
-    fn rows(&mut self) -> &mut Vec<Vec<char>> {
+    fn rows(&mut self) -> &mut Vec<Vec<Cell>> {
         &mut self.screens[self.shown]
     }
 
     /// Takes a row out and puts a blank one in, `times` times.
     fn shift(&mut self, times: usize, out: usize, back: usize) {
         for _ in 0..times.min(self.height) {
-            let blank = vec![' '; self.width];
+            let blank = vec![BLANK; self.width];
             self.rows().remove(out);
             self.rows().insert(back, blank);
         }
@@ -123,12 +130,13 @@ impl Second {
             self.down();
         }
         let (row, col, width, inserts) = (self.row, self.col, self.width, self.inserts);
+        let cell = (ch, self.dim);
         let cells = &mut self.rows()[row];
         if inserts {
-            cells.insert(col, ch);
+            cells.insert(col, cell);
             cells.truncate(width);
         } else {
-            cells[col] = ch;
+            cells[col] = cell;
         }
         self.full = col + 1 == width;
         self.col += usize::from(!self.full);
@@ -136,11 +144,11 @@ impl Second {
     }
 
     fn save(&mut self) {
-        self.saved[self.shown] = (self.row, self.col, self.full);
+        self.saved[self.shown] = (self.row, self.col, self.full, self.dim);
     }
 
     fn restore(&mut self) {
-        (self.row, self.col, self.full) = self.saved[self.shown];
+        (self.row, self.col, self.full, self.dim) = self.saved[self.shown];
     }
 
     fn show(&mut self, screen: usize) {
@@ -149,7 +157,7 @@ impl Second {
     }
 
     fn clear(&mut self) {
-        self.rows().iter_mut().for_each(|row| row.fill(' '));
+        self.rows().iter_mut().for_each(|row| row.fill(BLANK));
     }
 
     fn mode(&mut self, mode: u16, on: bool) {
@@ -178,9 +186,9 @@ impl Second {
     }
 
     fn soft_reset(&mut self) {
-        self.saved[self.shown] = (0, 0, false);
+        self.saved[self.shown] = (0, 0, false, false);
         (self.top, self.bottom) = (0, self.height - 1);
-        (self.wraps, self.inserts) = (true, false);
+        (self.wraps, self.inserts, self.dim) = (true, false, false);
     }
 
     fn csi(&mut self, numbers: &[u16], last: u8) {
@@ -238,7 +246,7 @@ impl Second {
                                 _ => false,
                             };
                         if erased {
-                            *cell = ' ';
+                            *cell = BLANK;
                         }
                     }
                 }
@@ -247,13 +255,13 @@ impl Second {
                 let cells = &mut self.rows()[row];
                 for at in 0..n.min(width - col) {
                     match last {
-                        b'X' => cells[col + at] = ' ',
+                        b'X' => cells[col + at] = BLANK,
                         b'P' => {
                             cells.remove(col);
-                            cells.push(' ');
+                            cells.push(BLANK);
                         }
                         _ => {
-                            cells.insert(col, ' ');
+                            cells.insert(col, BLANK);
                             cells.pop();
                         }
                     }
@@ -285,6 +293,16 @@ impl Second {
             b's' if numbers.is_empty() => self.save(),
             b'u' => self.restore(),
             b'h' | b'l' if number(0) == 4 => self.inserts = last == b'h',
+            b'm' => {
+                let numbers = if numbers.is_empty() {
+                    &[0][..]
+                } else {
+                    numbers
+                };
+                for number in numbers {
+                    self.dim = *number == 2 || (self.dim && ![0, 22].contains(number));
+                }
+            }
             b'b' => {
                 if let Some(ch) = self.last {
                     for _ in 0..n.min(height * width) {
@@ -363,7 +381,7 @@ proptest! {
         let mut whole = screen.clone();
         let mut second = Second::blank(height, width);
         for row in second.rows() {
-            row[..width - 1].fill(OLD);
+            row[..width - 1].fill((OLD, false));
         }
         second.text('a');
 
@@ -374,7 +392,9 @@ proptest! {
             screen.feed(&bytes);
             second.apply(control);
             stream.extend(bytes);
-            prop_assert_eq!(&screen.grid, second.rows(), "{:?}", control);
+            let letters = |row: &Vec<Cell>| row.iter().map(|cell| cell.0).collect();
+            let drawn: Vec<Vec<char>> = second.rows().iter().map(letters).collect();
+            prop_assert_eq!(&screen.grid, &drawn, "{:?}", control);
             let cursor = (second.row, second.col, second.full);
             prop_assert_eq!(
                 (screen.cursor_row, screen.cursor_col, screen.wrap_pending),
@@ -382,8 +402,11 @@ proptest! {
                 "{:?}", control
             );
             prop_assert!(screen.grid == before.0 || screen.screen_epoch > before.1);
-            for (row, state) in screen.grid.iter().zip(&screen.states) {
+            for (y, (row, state)) in screen.grid.iter().zip(&screen.states).enumerate() {
                 prop_assert!(state.stale || !row.contains(&OLD), "{:?}", control);
+                // The screen may not know of dim ink, but never calls other ink dim.
+                let drawn = &second.rows()[y][state.dim.0..state.dim.1];
+                prop_assert!(drawn.iter().all(|cell| cell.0 == ' ' || cell.1), "{:?}", control);
             }
         }
         let mut chunks = chunks.iter().cycle();
