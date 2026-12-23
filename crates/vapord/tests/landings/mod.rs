@@ -2834,3 +2834,83 @@ async fn explicit_merge_upgrade_enables_merging_and_sets_method_in_place() {
     world.tick().await;
     assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
 }
+
+// GitHub answers 502, or the Mac is offline, just when Vapor wants to withdraw the
+// merge. The daemon has accepted the cancel. It has to keep it until GitHub answers,
+// or the pull request merges after all.
+#[tokio::test]
+async fn an_accepted_cancel_waits_until_github_answers() {
+    let mut world = World::new("cancel-offline").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert_eq!(world.forge.merges().len(), 1);
+    let path = format!("/v1/landings/{id}");
+    assert_eq!(world.call("DELETE", &path, None).await.0, 202);
+
+    let queued = world.forge.0.lock().unwrap().pr.clone();
+    world.forge.set(|a| a.pr = Err("HTTP 502".into()));
+    world.tick().await;
+    world.forge.set(|a| a.pr = queued);
+    world.now += 600;
+    world.tick().await;
+    assert_eq!(world.forge.recalls(), [(REPO.into(), PR)]);
+    assert!(!auto_merge(&world), "the cancelled pull request merges");
+}
+
+// GitHub keeps auto-merge on when somebody with write access pushes, and its event
+// stays the same. It is still the request that Vapor made for this session.
+#[tokio::test]
+async fn a_cancel_after_a_push_withdraws_the_merge_that_vapor_asked_for() {
+    for push_was_read in [false, true] {
+        let mut world = World::new("cancel-after-push").await;
+        world.session("w1").await;
+        let id = world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world.tick().await;
+        assert_eq!(world.forge.merges().len(), 1);
+        world.forge.head(SHA_B, Bucket::Pending);
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().auto_merge = true);
+        if push_was_read {
+            world.tick().await;
+        }
+        let path = format!("/v1/landings/{id}");
+        world.call("DELETE", &path, None).await;
+        world.tick().await;
+        assert!(
+            !auto_merge(&world),
+            "the cancelled pull request merges; push read first: {push_was_read}"
+        );
+    }
+}
+
+// Version 0.7.85 left the merge to GitHub, which merged on the approval, whenever it
+// came. Now Vapor waits for it, for a day. After that nothing merges any more, and
+// whoever asked for the merge has to hear that.
+#[tokio::test]
+async fn a_merge_that_waits_for_an_approval_does_not_end_without_a_word() {
+    let mut world = World::new("expire-told").await;
+    let record = world.session("w1").await;
+    world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().review = Some(ReviewBlock::Required));
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+    world.now += vapor_core::landing::MAX_AGE_SECS;
+    world.tick().await;
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "timed out after 24 hours".into())
+    );
+    assert_eq!(world.inbox(&record).len(), 1);
+}
+
+fn auto_merge(world: &World) -> bool {
+    let answers = world.forge.0.lock().unwrap();
+    answers.pr.as_ref().unwrap().auto_merge
+}

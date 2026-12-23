@@ -6803,4 +6803,114 @@ mod tests {
         assert!(summary.contains("Saved log tail: "), "{summary}");
         assert!(!summary.contains("job/9002"), "{summary}");
     }
+
+    // GitHub names the event after the merge method: pull requests 782, 784, 786, and
+    // 794 of this repository each have one AutoSquashEnabledEvent and nothing else. A
+    // query for the merge type alone gets an empty list, and no cancel can ever prove
+    // that the request was Vapor's own.
+    #[test]
+    fn the_enable_event_is_asked_for_by_the_name_that_github_gives_it() {
+        for (method, item, kind) in [
+            (
+                MergeMethod::Squash,
+                "AUTO_SQUASH_ENABLED_EVENT",
+                "AutoSquashEnabledEvent",
+            ),
+            (
+                MergeMethod::Merge,
+                "AUTO_MERGE_ENABLED_EVENT",
+                "AutoMergeEnabledEvent",
+            ),
+            (
+                MergeMethod::Rebase,
+                "AUTO_REBASE_ENABLED_EVENT",
+                "AutoRebaseEnabledEvent",
+            ),
+        ] {
+            let query = &merge_args("PR_84", HEAD, method)[3];
+            assert!(
+                query.contains(item) && query.contains(kind),
+                "{method:?}: {query}"
+            );
+        }
+    }
+
+    // vercel/next.js pull request 103623: enabledAt 18:17:04, createdAt 18:17:05. One
+    // squash request in eleven has such a pair.
+    #[test]
+    fn an_enable_event_written_a_second_later_is_still_the_receipt() {
+        let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
+        value["autoMergeRequest"] = serde_json::json!({"enabledAt":"2026-12-19T18:17:04Z"});
+        value["timelineItems"] =
+            serde_json::json!({"nodes":[{"id":"event-1","createdAt":"2026-12-19T18:17:05Z"}]});
+        let reply =
+            serde_json::json!({"data":{"enablePullRequestAutoMerge":{"pullRequest":value}}});
+        assert_eq!(merge_receipt(&reply, 20, HEAD).as_deref(), Some("event-1"));
+    }
+
+    // rust-lang/rust-clippy pull request 18238: GitHub returns both runs of `changelog`
+    // for the same commit, a failure and, 94 minutes later, a success. `gh pr checks`
+    // shows the newer one.
+    #[test]
+    fn a_run_that_a_newer_run_replaced_cannot_fail_the_commit() {
+        let run = |id: u64, workflow: &str, conclusion: &str, at: &str| {
+            serde_json::json!({
+                "__typename": "CheckRun", "databaseId": id, "name": "changelog",
+                "status": "COMPLETED", "conclusion": conclusion,
+                "startedAt": at, "completedAt": at, "isRequired": true,
+                "detailsUrl": format!("https://github.com/o/r/actions/runs/{id}/job/{id}"),
+                "checkSuite": {"workflowRun": {
+                    "event": "pull_request", "createdAt": at, "workflow": {"name": workflow}
+                }}
+            })
+        };
+        let state_after = |nodes: &[Value]| {
+            let reply = serde_json::json!([{"data":{"repository":{"object":{
+                "oid": HEAD, "statusCheckRollup": {"contexts": {
+                    "nodes": nodes, "totalCount": nodes.len(), "pageInfo": {"hasNextPage": false}
+                }}
+            }}}}]);
+            let checks = parse_commit_checks(&reply.to_string(), HEAD).unwrap();
+            let mut state = LandingState::new("o/r", 20, "", true, 0);
+            step(
+                &mut state,
+                checks.into_poll(parse_pr(PR_OPEN, 20).unwrap()),
+                10,
+            );
+            (state.phase, state.detail)
+        };
+        let (before, after) = ("2026-12-11T14:56:00Z", "2026-12-11T16:30:23Z");
+        for replaced in ["FAILURE", "CANCELLED"] {
+            let old = run(1, "Checks", replaced, before);
+            let new = run(2, "Checks", "SUCCESS", after);
+            // Another workflow's check with the same name is a check of its own.
+            let (phase, _) = state_after(&[new.clone(), run(3, "Other", replaced, before)]);
+            assert_eq!(phase, LandingPhase::Failed, "{replaced}");
+            for nodes in [[old.clone(), new.clone()], [new, old]] {
+                assert_eq!(
+                    state_after(&nodes),
+                    (LandingPhase::Merging, String::new()),
+                    "{replaced}"
+                );
+            }
+        }
+        assert!(COMMIT_CHECKS.contains("startedAt"));
+    }
+
+    // GitHub refuses auto-merge for whatever it could merge now, also while a check
+    // that it does not require still runs. `gh pr merge --auto` merges at once then.
+    #[test]
+    fn a_pull_request_that_github_could_merge_now_is_merged_directly() {
+        let refusal = |status: &str| {
+            format!(
+                "GraphQL: Pull request Pull request is in {status} status (enablePullRequestAutoMerge)"
+            )
+        };
+        for status in ["clean", "unstable", "has_hooks"] {
+            assert!(should_fallback_direct_merge(&refusal(status)), "{status}");
+        }
+        for status in ["blocked", "behind", "dirty", "draft"] {
+            assert!(!should_fallback_direct_merge(&refusal(status)), "{status}");
+        }
+    }
 }
