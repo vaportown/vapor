@@ -131,9 +131,21 @@ impl Record {
     }
 
     /// The newest moments, oldest first.
-    pub fn moments(&self) -> impl Iterator<Item = &Moment> {
-        let done = self.shelf.entries.iter().filter(|entry| !entry.open);
-        done.map(|entry| &entry.moment)
+    pub fn moments(&self) -> impl Iterator<Item = Moment> {
+        self.shelf.entries.iter().map(|entry| {
+            let moment = &entry.moment;
+            if !moment.open {
+                return moment.clone();
+            }
+            // Antigravity records the proposed changes before it asks for permission.
+            Moment {
+                text: moment.text.clone(),
+                lines: Vec::new(),
+                added: None,
+                removed: None,
+                ..*moment
+            }
+        })
     }
 }
 
@@ -151,8 +163,6 @@ struct Shelf {
 struct Entry {
     /// The call behind the moment. Its result names the same one.
     call: String,
-    /// The client hasn't said that it happened. The person may still refuse it.
-    open: bool,
     moment: Moment,
 }
 
@@ -187,11 +197,10 @@ impl Shelf {
         self.changed = true;
         self.entries.push_back(Entry {
             call: call.to_owned(),
-            // A command or edit can still be refused until its result arrives.
-            open: matches!(kind, MomentKind::Ran | MomentKind::Edited) && !call.is_empty(),
             moment: Moment {
                 at: self.now,
                 kind,
+                open: matches!(kind, MomentKind::Ran | MomentKind::Edited) && !call.is_empty(),
                 text: clean(text, TEXT),
                 lines: Vec::new(),
                 added: None,
@@ -206,10 +215,10 @@ impl Shelf {
     fn result(&mut self, call: &str, finished: bool) -> Option<&mut Moment> {
         let its = |entry: &&mut Entry| !call.is_empty() && entry.call == call;
         let entry = self.entries.iter_mut().rev().find(its)?;
-        if entry.open && !finished {
+        if entry.moment.open && !finished {
             return None;
         }
-        (self.changed, entry.open) = (true, false);
+        (self.changed, entry.moment.open) = (true, false);
         Some(&mut entry.moment)
     }
 
