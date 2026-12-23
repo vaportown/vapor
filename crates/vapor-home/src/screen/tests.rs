@@ -499,11 +499,11 @@ fn a_heading_stands_above_the_rows_of_its_part_or_alone() {
     stage.parts[MISSIONS].show(&[]);
     stage.screen.resize(30, 24);
     let row = stage.row("❖ MISSIONS") as usize;
-    assert_eq!(stage.text()[row], "  ❖ Missions · 1");
+    assert_eq!(stage.text()[row], format!("{:─<30}", "─ ❖ MISSIONS · 1 "));
     stage.press(Code::Down, 2_000);
     stage.press(Code::Down, 2_000);
     assert_eq!(stage.screen.focus, Which::Missions);
-    assert_eq!(stage.text()[row], "▎ ❖ Missions · 1");
+    assert_eq!(stage.text()[row], format!("{:━<30}", "━ ❖ MISSIONS · 1 "));
     stage.press(Code::Enter, 4_000);
     assert_eq!(stage.parts[MISSIONS].heard(), ["enter Above", "Enter"]);
 }
@@ -1052,10 +1052,12 @@ fn a_long_list_has_the_screen_under_the_prompt() {
     );
     // A phone has no room for the choice line, but words that matter still show.
     stage.screen.resize(40, 12);
-    assert_eq!(stage.text()[1..5], ["  text", "", "▎ count", "  s1"]);
+    let heading = format!("{:━<40}", "━ ◎ SESSIONS ");
+    assert_eq!(stage.text()[1..5], ["  text", &heading, "▎ count", "  s1"]);
     stage.parts[SESSIONS].answer(Did::And(Then::Say("Rex isn't running.".into())));
     stage.press(Code::Enter, 2_000);
-    assert_eq!(stage.text()[1..4], ["  text", "  Rex isn't running.", ""]);
+    let told = "  Rex isn't running.";
+    assert_eq!(stage.text()[1..4], ["  text", told, &heading]);
 
     // From the prompt, Esc closes the list below it.
     stage.press(Code::Up, 3_000);
