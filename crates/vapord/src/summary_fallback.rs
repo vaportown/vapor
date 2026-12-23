@@ -24,7 +24,6 @@ pub(super) struct Receipt {
     pub(super) attempt: Attempt,
     pub(super) model: String,
     pub(super) provider: Option<ProviderKind>,
-    pub(super) harness: Option<String>,
 }
 
 impl Job<'_> {
@@ -165,7 +164,6 @@ impl Job<'_> {
                 let _ = self.state.release_lease(lease.token).await;
                 Ok(Receipt {
                     attempt: result?,
-                    harness: Some(account.id.0),
                     provider: Some(account.provider),
                     model: route.model,
                 })
@@ -190,7 +188,6 @@ impl Job<'_> {
                     .await?;
                 Ok(Receipt {
                     attempt,
-                    harness: None,
                     provider: None,
                     model: name,
                 })
