@@ -1083,7 +1083,7 @@ impl RunnerConfig {
         Self {
             provider,
             tier: ModelTier::Frontier,
-            session_id: SessionId(format!("vapor-{pid}-{now}")),
+            session_id: SessionId::new(pid, now),
             host_id: HostId(host),
             cwd: cwd.into(),
             model: None,
@@ -1581,7 +1581,7 @@ impl LivePty {
         } else {
             None
         };
-        let conversation_source = (provider == ProviderKind::Codex || index_metadata)
+        let conversation_source = (provider != ProviderKind::Claude || index_metadata)
             .then(|| {
                 let profile = match provider {
                     ProviderKind::Antigravity => agy_brain_dir(&account)
@@ -9275,7 +9275,7 @@ impl LeaseHeartbeat {
                             let id = if run_turn {
                                 metadata.observe(&conv)?
                             } else if run_conv {
-                                conv.codex_conversation_id()?
+                                conv.conversation_id()?
                             } else {
                                 return None;
                             };

@@ -234,11 +234,11 @@ impl NativeSource {
         Some(vapor_providers::trail::account_key(self.kind, &subject))
     }
 
-    /// The unique primary Codex conversation UUID currently open by this child,
-    /// without requiring first-party subscription billing checks (so `codex resume`
+    /// The unique primary Codex or Antigravity conversation UUID currently open by this
+    /// child, without requiring first-party subscription billing checks (so `codex resume`
     /// and non-default profiles still detect `/new` conversation switches).
-    pub(crate) fn codex_conversation_id(&self) -> Option<String> {
-        if self.kind != ProviderKind::Codex {
+    pub(crate) fn conversation_id(&self) -> Option<String> {
+        if self.kind == ProviderKind::Claude {
             return None;
         }
         self.open_source(false).map(|(id, _)| id)
@@ -249,6 +249,10 @@ impl NativeSource {
     }
 
     fn open_source(&self, require_openai_provider: bool) -> Option<(String, std::path::PathBuf)> {
+        #[cfg(test)]
+        use tests::writable_files;
+        #[cfg(not(test))]
+        use vapor_os::process::writable_files;
         use vapor_providers::trail::uuid;
         if self.kind == ProviderKind::Claude
             && let Some(id) = &self.explicit_id
@@ -275,6 +279,14 @@ impl NativeSource {
             }
             return Some((id.clone(), path));
         }
+        let files = writable_files(self.pid)?;
+        if self.kind == ProviderKind::Antigravity {
+            let profile = self.profile.canonicalize().ok()?;
+            if let Some(id) = antigravity_presence(&profile, &files) {
+                let log = format!("brain/{id}/.system_generated/logs/transcript.jsonl");
+                return Some((id, profile.join(log)));
+            }
+        }
         let root = match self.kind {
             ProviderKind::Claude => self
                 .profile
@@ -287,11 +299,7 @@ impl NativeSource {
         .ok()?;
 
         let mut matches = std::collections::BTreeSet::new();
-        #[cfg(test)]
-        use tests::writable_files;
-        #[cfg(not(test))]
-        use vapor_os::process::writable_files;
-        for path in writable_files(self.pid)? {
+        for path in files {
             if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl")
                 || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
             {
@@ -327,6 +335,22 @@ impl NativeSource {
         }
         (matches.len() == 1).then(|| matches.pop_first()).flatten()
     }
+}
+
+/// Antigravity can keep several databases open, and it opens its transcript only while it
+/// works. Its own writable presence lock names the foreground conversation all the time.
+pub(crate) fn antigravity_presence(
+    profile: &std::path::Path,
+    files: &[std::path::PathBuf],
+) -> Option<String> {
+    let dir = profile.join("presence");
+    let mut ids = files
+        .iter()
+        .filter(|p| p.parent() == Some(&dir) && p.extension().is_some_and(|e| e == "lock"))
+        .filter_map(|p| p.file_stem()?.to_str())
+        .filter(|id| vapor_providers::trail::uuid(id));
+    let first = ids.next()?;
+    ids.all(|id| id == first).then(|| first.to_owned())
 }
 
 /// Both paths are canonical. A transcript in another profile, a nested
@@ -423,7 +447,7 @@ fn file_version(profile: &std::path::Path, path: &std::path::Path) -> Option<Fil
 impl MetadataIndex {
     pub(crate) fn observe(&mut self, source: &NativeSource) -> Option<String> {
         let Ok(helper) = vapor_providers::trail::executable_path() else {
-            return source.codex_conversation_id();
+            return source.conversation_id();
         };
         self.observe_with(source, &helper, |cmd| {
             // The sampler runs off the PTY and lease renewal threads. A busy
@@ -1099,6 +1123,45 @@ mod tests {
             );
             assert_eq!(calls.get(), 2);
         }
+    }
+
+    #[test]
+    fn antigravity_may_open_many_databases_but_must_own_one_presence_lock() {
+        const ID: &str = "12345678-aaaa-4bbb-8ccc-0123456789ab";
+        let root = std::path::Path::new("/local");
+        let mut files = vec![
+            root.join(format!("conversations/{ID}.db")),
+            root.join(format!("unrelated/{ID}.lock")),
+            root.join("presence/not-an-id.lock"),
+        ];
+        assert!(antigravity_presence(root, &files).is_none());
+        let held = root.join(format!("presence/{ID}.lock"));
+        files.extend([held.clone(), held]);
+        assert_eq!(antigravity_presence(root, &files).as_deref(), Some(ID));
+        files.push(root.join("presence/12345678-aaaa-4bbb-8ccc-0123456789ac.lock"));
+        assert!(antigravity_presence(root, &files).is_none());
+    }
+
+    #[test]
+    fn an_idle_antigravity_client_names_its_conversation() {
+        let id = "12345678-aaaa-4bbb-8ccc-0123456789ab";
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let _lock = writer_for(0, Some(profile.join(format!("presence/{id}.lock"))));
+        let source = NativeSource {
+            pid: 0,
+            bin: "fixture".into(),
+            cwd: "/sample".into(),
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile,
+            kind: ProviderKind::Antigravity,
+            explicit_id: None,
+        };
+        assert_eq!(source.conversation_id().as_deref(), Some(id));
+        // Its transcript doesn't exist before the first turn.
+        let helper = std::path::Path::new("synthetic-trail");
+        let seen = MetadataIndex::default().observe_with(&source, helper, |_| unreachable!());
+        assert_eq!(seen.as_deref(), Some(id));
     }
 
     /// A lease's payer is fixed at its first verified sample. A different payer under the
