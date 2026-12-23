@@ -2764,6 +2764,124 @@ fn a_hidden_replacement_cannot_wait_for_a_person_to_answer_its_folder_question()
     }
 }
 
+/// The client can write something at the very moment when Vapor has a key for its question. The key
+/// stays back then. Nobody else can answer a hidden client, so Vapor reads and decides again.
+#[test]
+fn a_hidden_client_gets_every_key_although_it_writes_at_the_same_moment() {
+    use vapor_vt::samples::{
+        CLAUDE_ACCOUNT_COPY_CONFIRM as CONFIRM, CLAUDE_ACCOUNT_COPY_QUESTION as COPY,
+        CLAUDE_FOLDER_QUESTION as FOLDER, CLAUDE_IDLE as IDLE,
+    };
+    const DOWN: &str = "\x1b[B";
+    const UP: &str = "\x1b[A";
+    let point = |frame: &str, to: &str| {
+        let frame = frame.replace('❯', " ");
+        frame.replace(&format!("  {to}"), &format!("❯ {to}"))
+    };
+    let copy = [
+        (COPY.to_owned(), DOWN),
+        (point(COPY, "Change login"), DOWN),
+        (point(COPY, "Copy to"), "\r"),
+        (CONFIRM.to_owned(), UP),
+        (point(CONFIRM, "Continue\r"), "\r"),
+    ];
+    let folder = [
+        (FOLDER.to_owned(), DOWN),
+        (point(FOLDER, "Yes, I trust"), "\r"),
+    ];
+    let pace = Pace {
+        deadline: Duration::from_secs(30),
+        ..Pace::default().faster(20)
+    };
+    for pictures in [&copy[..], &folder] {
+        let (mut pty, reader, written, _) = idle_handoff_client();
+        let now = Instant::now();
+        let login = Some("user@example.com".to_owned());
+        pty.copier = AccountCopier::new(true, login, now, pace);
+        let project = vec!["/tmp/vapor-fixture/project".to_owned()];
+        let answerer = FolderAnswerer::new(true, project, now, pace);
+        let mut next = pictures.iter();
+        let (mut got, mut needs) = (String::new(), "");
+        // How often Vapor has looked at this picture. A key is due after the third time.
+        let mut looks = 0;
+        let result = wait_for_replacement_admission(
+            &mut pty,
+            Duration::from_secs(30),
+            &SessionApproval::new(true),
+            answerer,
+            |_, _| {
+                looks += 1;
+                if !needs.is_empty() && written.text() == got {
+                    if looks == 5 {
+                        let title = PtyEvent::Output(b"\x1b]0;made up\x07".to_vec());
+                        reader.tx.send(title).unwrap();
+                    }
+                    return true;
+                }
+                got.push_str(needs);
+                assert_eq!(written.text(), got);
+                looks = 0;
+                if let Some((picture, key)) = next.next() {
+                    needs = key;
+                    reader
+                        .send(PtyEvent::Output(picture.clone().into()))
+                        .unwrap();
+                    // It has written more, and that is still on its way.
+                    reader.reads.fetch_add(1, Ordering::Release);
+                } else {
+                    needs = "";
+                    reader.send(PtyEvent::Output(IDLE.into())).unwrap();
+                }
+                true
+            },
+        );
+        assert!(matches!(result, AdmissionResult::Admitted), "{got:?}");
+        assert_eq!(written.text(), got);
+        assert!(next.next().is_none());
+    }
+}
+
+/// In a pane that the person sees, a key that stayed back goes out only if they haven't typed.
+#[test]
+fn a_key_that_stayed_back_waits_for_the_output_and_never_follows_the_person() {
+    use crate::autopilot::LeftToPerson::{Stuck, Typed};
+    for (types, arrives, secs, sent, left) in [
+        ("", true, 2, "\r", None),
+        ("x", true, 2, "x", Some(Typed)),
+        ("", false, 7, "", None),
+        // The time for a question is over.
+        ("", false, 20, "", Some(Stuck)),
+    ] {
+        let (mut pty, reader, written, pace) = idle_handoff_client();
+        let now = Instant::now();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
+        let question = AccountCopyQuestion {
+            stage: vapor_vt::AccountCopyStage::OtherAccount,
+            login: "user@example.com".into(),
+            selected: 2,
+            accept: 2,
+            choice_count: 3,
+        };
+        let look = |pty: &mut LivePty, secs| {
+            let at = now + Duration::from_secs(secs);
+            pty.answer_copy(at, Some(&question), Some(router.selection()));
+        };
+        look(&mut pty, 0);
+        reader.reads.fetch_add(1, Ordering::Release);
+        look(&mut pty, 1);
+        assert_eq!(written.text(), "");
+        assert_eq!(pty.copier.left_to_person(), None);
+        if !types.is_empty() {
+            router.forward(types.as_bytes());
+        }
+        pty.absorbed_reads += u64::from(arrives);
+        look(&mut pty, secs);
+        assert_eq!(written.text(), sent);
+        assert_eq!(pty.copier.left_to_person(), left);
+    }
+}
+
 /// A busy computer starts a client slowly, and an empty terminal doesn't tell a slow client
 /// from one that hangs.
 #[test]
