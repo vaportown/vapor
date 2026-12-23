@@ -7,7 +7,7 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Card, Ground, Line, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Card, Form, Ground, Line, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
 use vapor_proto::home::Client;
@@ -71,6 +71,11 @@ impl Margins {
         self.from.saturating_add(self.cols)
     }
 
+    /// The cells of a line that runs through the column, and of the shade behind a heading.
+    pub fn across(&self) -> Range<u16> {
+        self.from..self.end().min(self.left + self.width + 2)
+    }
+
     fn holds(&self, col: u16) -> bool {
         (self.from..self.end()).contains(&col)
     }
@@ -124,6 +129,8 @@ pub struct Row {
     pub asks: bool,
     pub more: bool,
     pub card: Card,
+    pub form: Form,
+    pub lit: bool,
     pub ground: Ground,
     /// The ground lies behind the whole tile, also behind its marks.
     pub wide: bool,
@@ -364,12 +371,12 @@ impl Frame {
         }
     }
 
-    /// Adds a row of its own under a column.
-    pub fn foot(&mut self, margins: Margins, y: u16, line: Line) {
+    /// Adds a row that stands under a column and doesn't scroll.
+    pub fn foot(&mut self, region: Region, margins: Margins, y: u16, (which, line): (Which, Line)) {
         self.rows.push(Row {
-            region: Region::Side,
+            region,
             y,
-            ..fit(Which::Prompt, line, margins)
+            ..fit(which, line, margins)
         });
     }
 
@@ -482,12 +489,22 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
     let mut left = spots(line.left);
     let mut right = spots(line.right);
     let card = line.card.within(margins.width);
-    // On a hairline, a piece of it stands before the first word.
+    // On a line, a piece of it stands before the first word.
     let across = usize::from(card.is_line());
-    let from = usize::from(margins.left) + across;
-    let room = card.room(margins.width);
-    let edge = from + usize::from(room);
-    let indent = usize::from(line.indent.min(room));
+    let (from, edge) = {
+        let Range { start, end } = margins.across();
+        let (from, edge) = match line.form {
+            Form::Row => {
+                let from = margins.left + u16::from(card.is_line());
+                (from, from + card.room(margins.width))
+            }
+            Form::Rule => (margins.left, end.saturating_sub(margins.left - start)),
+            Form::Title | Form::Foot => (start + 1, end.saturating_sub(1)),
+        };
+        (usize::from(from), usize::from(edge.max(from)))
+    };
+    let across = across + usize::from(line.form == Form::Rule);
+    let indent = usize::from(line.indent).min(edge - from);
     let start = from + indent - usize::from(padded(left.first()));
     // The first words of the left side matter more than the last ones of the right.
     let least = width(&left).min(8);
@@ -544,6 +561,8 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         asks: line.asks,
         more: line.more,
         card,
+        form: line.form,
+        lit: line.lit,
         ground: line.ground,
         wide: false,
         shown: false,
@@ -581,8 +600,8 @@ pub struct Stack {
     pub parts: Vec<(Which, Vec<Line>)>,
     /// One part is open and has the rest of the screen, so its headings stay in place.
     pub open: bool,
-    /// The pane has rows to spare, so longer parts stand further apart.
-    pub roomy: bool,
+    /// Headings take three rows, and an empty one stands above each of them.
+    pub tall: bool,
     /// This many parts at the end stand at the bottom, as long as there is room above them.
     pub low: usize,
     /// While a list is open, leave this much space above the lower parts.
@@ -591,13 +610,14 @@ pub struct Stack {
 
 type Placed = (Which, Line);
 
-/// Empty rows above a part. In a roomy pane, a longer one stands further from the last.
-fn gap(which: Which, rows: usize, roomy: bool) -> usize {
-    if roomy && rows > 1 && which != Which::Queue {
-        2
-    } else {
-        1
-    }
+/// Whether these rows begin with a line, which sets them apart from what stands above.
+fn is_headed(lines: &[Line]) -> bool {
+    lines.first().is_some_and(|line| line.form != Form::Row)
+}
+
+/// Empty rows above a part.
+fn gap(lines: &[Line], tall: bool) -> usize {
+    usize::from(tall || !is_headed(lines))
 }
 
 /// The rows of a part without the empty ones around them.
@@ -618,6 +638,7 @@ pub fn is_blank(line: &Line) -> bool {
         && line.tap.is_none()
         && line.ground == Ground::None
         && line.card == Card::None
+        && line.form == Form::Row
         && !line.marked
 }
 
@@ -626,14 +647,15 @@ impl Stack {
     /// above the lower parts. Keep the open list at its old height when there is room.
     pub fn measure(&mut self, list: Which, at: Option<usize>) -> usize {
         let board = self.board.iter().rposition(|l| !is_blank(l));
-        let mut rows = 1 + self.head.len() + board.map_or(0, |i| i + 1);
+        let first = usize::from(!is_headed(&self.head));
+        let mut rows = first + self.head.len() + board.map_or(0, |i| i + 1);
         let low = self.parts.len().saturating_sub(self.low);
         for (i, (which, lines)) in self.parts.iter_mut().enumerate() {
             *lines = trim(std::mem::take(lines));
             if lines.is_empty() {
                 continue;
             }
-            rows += gap(*which, lines.len(), self.roomy);
+            rows += gap(lines, self.tall);
             if i >= low && *which == list {
                 self.space = at.map(|at| at.saturating_sub(rows));
             }
@@ -650,7 +672,11 @@ impl Stack {
     pub fn place_in(self, margins: Margins, rows: u16, scroll: &mut Scroll) -> Frame {
         let rows = usize::from(rows);
         let blank = |which| (which, Line::blank());
-        let mut top: Vec<Placed> = vec![blank(Which::Prompt)];
+        let mut top: Vec<Placed> = Vec::new();
+        // A heading begins in the first row.
+        if !is_headed(&self.head) {
+            top.push(blank(Which::Prompt));
+        }
         top.extend(self.head.into_iter().map(|l| (Which::Prompt, l)));
         let mut list: Vec<Placed> = Vec::new();
         let ends = self.board.iter().rposition(|line| !is_blank(line));
@@ -664,7 +690,7 @@ impl Stack {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));
                 }
-                list.extend(repeat_n(blank(which), gap(which, lines.len(), self.roomy)));
+                list.extend(repeat_n(blank(which), gap(&lines, self.tall)));
                 list.extend(lines.into_iter().map(|l| (which, l)));
             }
         }
@@ -1183,7 +1209,7 @@ mod tests {
     fn the_last_parts_stand_at_the_bottom_while_there_is_room() {
         let rows = |rows| {
             let stack = Stack {
-                roomy: true,
+                tall: true,
                 low: 3,
                 ..busy()
             };
@@ -1192,10 +1218,10 @@ mod tests {
         let tall = rows(24);
         assert_eq!(tall[5..10], ["title", "request", "answers", "", "more"]);
         assert_eq!(tall[10..15].concat(), "");
-        // A longer part stands two rows apart, and one row stays empty at the end.
-        let last = ["missions", "", "", "outlook", "", "one", "two"];
+        // One row stays empty at the end.
+        let last = ["", "missions", "", "outlook", "", "one", "two"];
         assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
-        assert_eq!(rows(19)[9..14], ["more", "", "missions", "", ""]);
+        assert_eq!(rows(19)[9..14], ["more", "", "", "missions", ""]);
     }
 
     // [screen.rows]
@@ -1394,12 +1420,12 @@ mod tests {
             part in proptest::collection::vec(any_line(), 0..20),
             (cols, rows) in (0_u16..130, 0_u16..30),
             offset in 0_usize..40,
-            (open, free, roomy) in any::<(bool, bool, bool)>(),
+            (open, free, tall) in any::<(bool, bool, bool)>(),
             low in 0_usize..3,
             tapped in proptest::option::of(("[ab]", 0_usize..30)),
         ) {
             let parts = vec![(Which::Queue, part.clone()), (Which::Usage, part)];
-            let stack = Stack { head, board, parts, open, roomy, low, space: None };
+            let stack = Stack { head, board, parts, open, tall, low, space: None };
             let tapped = tapped.map(|(key, y)| (Which::Usage, key, y));
             let mut scroll = Scroll { offset, free, tapped };
             let frame = stack.clone().place(cols, rows, &mut scroll);
