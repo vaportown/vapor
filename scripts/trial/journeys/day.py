@@ -4,6 +4,8 @@
 """Days with several usage limits. Nobody touches a session after its first prompt, and every one of them finishes."""
 import json
 import re
+import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -126,6 +128,32 @@ def four_sessions(home):
     home.check(not comes(lambda: len(home.calls("prompt")) > 12, 6), "a session was told to go on more than once")
 
 
+def watch(home, done):
+    """Only on this branch: says each change of what the service knows about the logins of Codex, its leases, and the sessions."""
+    seen, short = {}, lambda login: str(login or "").replace("-example", "")
+    while not done.is_set():
+        try:
+            pool, now = json.loads(home.ask("/v1/snapshot")), {}
+            for row in pool["accounts"]:
+                if row["provider"] == "codex":
+                    usage = row.get("usage") or {}
+                    now["login " + short(row["id"])] = {"used": (usage.get("weekly") or {}).get("used"), "read": usage.get("observed_at_secs"),
+                                                          "ready": row["readiness"], "notes": row.get("facets", {}).get("vapor.at_limit")}
+            for lease in pool["leases"]:
+                now[f"lease {lease['session_id'][:4]}"] = {"on": short(lease["account_id"]), "since": lease["acquired_at_secs"], "token": lease["token"]}
+            with sqlite3.connect(home.root / ".local/share/vapor/vapor.db", timeout=1) as store:
+                for (record,) in store.execute("SELECT record_json FROM core_tasks"):
+                    task = json.loads(record)
+                    now[f"session {(task.get('session_id') or '')[:4]}"] = {"title": task["title"], "state": task["state"], "on": short(task.get("account_id"))}
+            for key in sorted(now.keys() | seen.keys()):
+                if now.get(key) != seen.get(key):
+                    home.say(f"{time.time():.2f}", key, json.dumps(now.get(key)))
+            seen = now
+        except Exception as e:
+            home.say(f"{time.time():.2f}", "no answer", type(e).__name__)
+        time.sleep(0.05)
+
+
 @journey("limit.other-client", "limit.switch", "limit.safe", "usage.order", limit=420)
 def claude_full(home):
     """Every login of Claude Code is used up until next week, three of Codex have a part of their week left, and Antigravity has nearly all of
@@ -147,6 +175,8 @@ def claude_full(home):
                  "Sort the photos": [["work", 900]], "Test the door": [["work", 900]],
                  "Write the letter": [["work", 1], ["say", "The letter is written."]], GOES_ON: [["work", 900]]})
     names = ["Fix the upload", "Sort the photos", "Test the door", "Write the letter"]
+    done = threading.Event()
+    threading.Thread(target=watch, args=(home, done), daemon=True).start()
     me = home.screen()
     me.sees("Cdx ana")  # The first login is called "Codex (default)" until Vapor has read whose it is. The line in the pane says the name.
     for name in names:
@@ -180,7 +210,9 @@ def claude_full(home):
     since = time.time()
     for name in names[:3]:
         home.tell(name, "steps", steps=[["limit", "week"]])
+    home.say(f"{time.time():.2f}", "the limit")
     now = all_on("codex", old.keys() - {letter}, 3)
+    done.set()
     me.picture("claude-full")
     spread = sorted(c["login"].split("@")[0] for c in now.values())
     home.check(spread == ["ana", "ana", "ben"], f"the three aren't spread over the logins as their weeks allow: {spread}")

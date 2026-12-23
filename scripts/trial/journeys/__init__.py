@@ -28,6 +28,6 @@ def journey(*says, limit=60, new=False, classic=False):
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
 
-# Only on this branch: where do the three sessions go on a Mac, twelve times?
-for n in range(12):
+# Only on this branch: where do the three sessions go on a Mac, and what does the service know then?
+for n in range(8):
     JOURNEYS[f"day.claude-full-again-{n}"] = JOURNEYS["day.claude-full"]
