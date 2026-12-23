@@ -8,6 +8,8 @@
 //! JSON payload, parses 5-hour and 7-day quota windows using pure-integer
 //! Gregorian UTC date math (zero `chrono` dependency), and passively inspects
 //! `<config_dir>/.claude.json` for the 5-hour limit reset offer flag.
+//!
+//! [`written`] has what the client wrote down by itself. Ask that first.
 
 use crate::antigravity::{FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS};
 use serde::{Deserialize, Serialize};
@@ -23,6 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_proto::{
     AccountId, AccountRecord, BasisPoints, ProviderKind, QuotaGroup, QuotaWindow, UsageSnapshot,
 };
+
+mod written;
+pub use written::{Written, written};
 
 /// Isolation and safety flags for the zero-turn Claude `/usage` probe.
 pub const CLAUDE_USAGE_FLAGS: [&str; 15] = [
@@ -295,7 +300,17 @@ pub fn parse_claude_usage_json(
     }
 
     let Some(windows) = parsed_windows else {
-        return Err("no Claude usage windows found in /usage text body".to_string());
+        // Without a connection the client prints what went wrong instead.
+        let said = clean_usage_text(&candidates[0]);
+        let said: String = said
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect();
+        return Err(format!("Claude Code said: {said}"));
     };
 
     // `/usage` alone cannot confirm whether Anthropic is offering a free weekly reset
@@ -383,6 +398,10 @@ pub fn limit_reset_offered(config_dir: &Path) -> bool {
 /// Runs `claude_bin` synchronously in a private `0700` temporary working directory
 /// with [`CLAUDE_USAGE_FLAGS`], [`CLAUDE_USAGE_ARGS`], `TZ=UTC`, and optional
 /// `CLAUDE_CONFIG_DIR`, enforcing `timeout` cleanly and cleaning up on exit.
+///
+/// `/usage` also searches the last week of conversations to say what used the limits. In a
+/// busy login that is several gigabytes and takes minutes, so where the system can, the
+/// client starts without its conversations.
 pub fn probe_claude_usage_sync(
     claude_bin: &str,
     config_dir: Option<&Path>,
@@ -391,7 +410,14 @@ pub fn probe_claude_usage_sync(
 ) -> Result<ClaudeUsageReport, String> {
     let temp_dir = PrivateTempDir::create()?;
 
-    let mut cmd = Command::new(claude_bin);
+    let folder = config_dir
+        .map(Path::to_owned)
+        .or_else(crate::claude_auth::inherited_profile)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".claude")));
+    let mut cmd = match folder {
+        Some(folder) => vapor_os::process::without_folder(claude_bin, &folder.join("projects")),
+        None => Command::new(claude_bin),
+    };
     cmd.current_dir(temp_dir.path())
         .args(CLAUDE_USAGE_FLAGS)
         .args(CLAUDE_USAGE_ARGS)
@@ -406,7 +432,7 @@ pub fn probe_claude_usage_sync(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn `{claude_bin}`: {e}"))?;
+        .map_err(|e| format!("Claude Code didn't start: {e}"))?;
 
     let stdout_pipe = child
         .stdout
@@ -434,8 +460,8 @@ pub fn probe_claude_usage_sync(
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
                     return Err(format!(
-                        "claude /usage probe timed out after {}ms",
-                        timeout.as_millis()
+                        "Claude Code took more than {} seconds",
+                        timeout.as_secs()
                     ));
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -459,13 +485,9 @@ pub fn probe_claude_usage_sync(
         .map_err(|_| "stderr reader thread panicked".to_string())??;
 
     if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-        let snippet = stderr_text.trim();
-        return Err(if snippet.is_empty() {
-            format!("claude /usage probe failed with status {status}")
-        } else {
-            format!("claude /usage probe failed with status {status}: {snippet}")
-        });
+        let said = String::from_utf8_lossy(&stderr_bytes);
+        let said = said.trim().lines().next().unwrap_or("no reason given");
+        return Err(format!("Claude Code stopped with {status}: {said}"));
     }
 
     let stdout_str = String::from_utf8(stdout_bytes)
@@ -2207,6 +2229,16 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_reading_says_what_the_client_said() {
+        let printed = json!({"type": "result", "num_turns": 0,
+            "result": "Failed to load usage data: offline\nTry again later"});
+        assert_eq!(
+            parse_claude_usage_json(&printed.to_string(), 1_800_000_000).unwrap_err(),
+            "Claude Code said: Failed to load usage data: offline"
+        );
+    }
+
+    #[test]
     fn limit_reset_offered_reads_growthbook_flag_safely() {
         let dir = PrivateTempDir::create().expect("temp dir");
         assert!(!limit_reset_offered(dir.path()));
@@ -2232,7 +2264,7 @@ mod tests {
     fn probe_claude_usage_sync_invokes_mock_binary_with_strict_flags_and_env() {
         let fixture_dir = PrivateTempDir::create().expect("fixture dir");
         let config_dir = fixture_dir.path().join("cfg");
-        fs::create_dir(&config_dir).expect("create config dir");
+        fs::create_dir_all(config_dir.join("projects")).expect("create config dir");
         fs::write(
             config_dir.join(".claude.json"),
             r#"{"cachedGrowthBookFeatures":{"tengu_cedar_ember":{"enabled":true}}}"#,
@@ -2253,6 +2285,11 @@ fi
 if [ "$#" -ne 22 ]; then
   echo "unexpected argc=$#" >&2
   exit 13
+fi
+# Searching the conversations is what makes the client slow.
+if [ "$(uname)" = "Darwin" ] && ls "$CLAUDE_CONFIG_DIR/projects" >/dev/null 2>&1; then
+  echo "found the conversations" >&2
+  exit 14
 fi
 # Verify key safety flags are present in order.
 [ "$1" = "--setting-sources" ]

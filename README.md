@@ -650,7 +650,7 @@ Use the [developer tools](https://vapor.town/developers) to review a change befo
 [Read the diagram as text or regenerate the SVGs](docs/diagrams/README.md).
 
 - **Terminal.** `vapor` runs the coding client in a pseudo-terminal through `portable-pty`. `vapor-vt` parses the byte stream. The wrapper answers `OSC 7501` capability queries so the client can report when it needs permission, an answer, or a sign-in.
-- **Routing.** `vapord` reads usage through `claude -p /usage`, `codex app-server`, and `agy usage --json`. It issues a `LeaseToken` to coordinate concurrent sessions.
+- **Routing.** `vapord` reads usage from the limits that Claude Code saves in its profile, `claude -p /usage` when those are more than five minutes old, `codex app-server`, and `agy usage --json`. It issues a `LeaseToken` to coordinate concurrent sessions.
 - **Rotation.** `InPlaceRotation` decides when to switch processes. Its invariants cover changes to the original session, typed input in the replacement, and queued prompts. See [the rotation model](specs/README.md).
 - **Plugins.** The Ed25519 signature covers `["vapor-vpkg-v1", id, version, permissions, source]`. The signed package runs through `vapor-plugin-host`.
 
