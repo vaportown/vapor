@@ -260,6 +260,28 @@ fn a_login_that_stopped_says_why_and_until_when() {
 }
 
 #[test]
+fn a_speed_says_only_what_has_been_measured() {
+    let mut home = one(|_| {});
+    let mut says = |speed, usual_speed| {
+        let login = &mut home.usage.logins[0];
+        (login.speed, login.usual_speed) = (speed, usual_speed);
+        let facts = text(&facts(&home.usage.logins[0], &home, false, 60, &cx(60)));
+        let speed = facts
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Speed"));
+        speed.map(|says| says.trim().to_owned())
+    };
+    assert_eq!(says(None, None), None, "a new login");
+    let mut check = |speed, usual, words: &str| {
+        assert_eq!(says(Some(speed), usual).as_deref(), Some(words));
+    };
+    check(0, None, "none in 3 hours");
+    check(30, None, "3%/h over 3 hours");
+    check(0, Some(0), "none in two days");
+    check(0, Some(20), "none over 3 hours, 2%/h over two days");
+}
+
+#[test]
 fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
     let mut home = one(|login| {
         login.week = Some(vapor_proto::home::Curve {

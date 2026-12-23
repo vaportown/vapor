@@ -57,6 +57,8 @@ struct Shown {
     facts: Facts,
     minute: Secs,
     usage: Usage,
+    /// When all of its curves were new.
+    drawn: Secs,
 }
 
 fn lock<T>(notes: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -166,16 +168,23 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            let before = last.map(|last| last.usage);
-            let said = before.as_ref().map(|before| before.outlook);
+            let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);
-            if let Some(before) = before {
-                keep_curves(before, &mut usage);
+            // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
+            // one. So the ones before stay that long while only the readings change.
+            let same = |last: &Shown| {
+                now < last.drawn + 600 && last.facts.without_use() == facts.without_use()
+            };
+            let mut drawn = now;
+            if let Some(last) = last.filter(same) {
+                drawn = last.drawn;
+                keep_curves(last.usage, &mut usage);
             }
             Shown {
                 facts,
                 minute,
                 usage,
+                drawn,
             }
         }
         (Some(last), None) => last,
@@ -192,13 +201,11 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
     shown.insert(last).usage.clone()
 }
 
-/// Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new one. So the
-/// one before stays that long while the same is left.
+/// Takes each curve from before that ends with the same percentage.
 fn keep_curves(before: Usage, usage: &mut Usage) {
     let keep = |old: Option<Curve>, new: &mut Option<Curve>| {
         if let (Some(old), Some(new)) = (old, new)
             && old.past.last() == new.past.last()
-            && new.read < old.read + 600
         {
             *new = old;
         }
@@ -395,27 +402,37 @@ mod tests {
         room_for_manager(rows, &HostId("here".into()), &avoid, NOW)
     }
 
-    #[test]
-    fn a_curve_stays_for_ten_minutes_while_the_same_is_left() {
-        let usage = |read, left| Usage {
-            outlook: Outlook::NotRead,
-            logins: Vec::new(),
-            curve: Some(Curve {
-                read,
-                step: 3_600,
-                past: vec![700, left],
-                ahead: Vec::new(),
-            }),
-            same_client: false,
+    #[tokio::test]
+    async fn a_curve_stays_for_ten_minutes_while_only_the_readings_change() {
+        let dir = crate::TempDir::new("vapord-curves");
+        let state = start(&dir);
+        let before = only(5_000, 14_400);
+        keep_reading(&state, &before.id, before.usage.as_ref().unwrap()).await;
+        let curve = || read(&state).logins.remove(0).week.unwrap();
+        // When a new reading was made, and the one that the curve ends with.
+        let times = async |left, ago| {
+            let row = only(left, ago);
+            let at = row.usage.as_ref().unwrap().observed_at_secs;
+            state.upsert_account(row).await.unwrap();
+            (at, curve().read)
         };
-        let shown = |read, left| {
-            let mut new = usage(read, left);
-            keep_curves(usage(NOW, 590), &mut new);
-            new.curve.map(|curve| curve.read)
-        };
-        assert_eq!(shown(NOW + 599, 590), Some(NOW));
-        assert_eq!(shown(NOW + 600, 590), Some(NOW + 600));
-        assert_eq!(shown(NOW + 60, 589), Some(NOW + 60), "something was used");
+        let (first, shown) = times(4_000, 200).await;
+        assert_eq!(shown, first);
+        assert_eq!(times(4_000, 150).await.1, first, "the same is left");
+        let (second, shown) = times(3_900, 100).await;
+        assert_eq!(shown, second, "something was used");
+        let ten_minutes_ago = || lock(&state.usage_notes().shown).as_mut().unwrap().drawn -= 600;
+        ten_minutes_ago();
+        let (third, shown) = times(3_900, 50).await;
+        assert_eq!(shown, third);
+
+        // Nothing runs on a login on hold, whatever the last curve said.
+        assert!(!curve().ahead.is_empty());
+        let id = &before.id;
+        state.hold_account(id, "travel".into()).await.unwrap();
+        assert!(curve().ahead.is_empty());
+        state.unhold_account(id).await.unwrap();
+        assert!(!curve().ahead.is_empty());
     }
 
     #[test]
@@ -580,14 +597,14 @@ mod tests {
         let dir = crate::TempDir::new("vapord-readings");
         let state = start(&dir);
         assert_eq!(read(&state).outlook, Outlook::NotSetUp);
-        let before = only(5_000, 7_200);
+        let before = only(5_000, 10_800);
         keep_reading(&state, &before.id, before.usage.as_ref().unwrap()).await;
         state.upsert_account(only(4_000, 0)).await.unwrap();
         drop(state);
         let state = start(&dir);
         let row = || read(&state).logins.remove(0);
-        // Ten points in two hours.
-        assert_eq!((row().speed, row().trouble), (Some(50), None));
+        // Ten points in three hours.
+        assert_eq!((row().speed, row().trouble), (Some(33), None));
         let why = "Codex took too long to answer".to_owned();
         let found = BTreeMap::from([(before.id, why.clone())]);
         state.usage_trouble().note(found, None);

@@ -497,7 +497,38 @@ fn speed_is_measured_while_a_login_has_room() {
         reading(NOW, 1.0, back + WEEK),
     ];
     assert_eq!(speed(&meter("a", readings), NOW, RECENT), Some(1.0));
-    assert_eq!(speed(&meter("a", vec![]), NOW, RECENT), None);
+}
+
+#[test]
+fn a_new_login_has_no_speed_and_no_curve_before_there_is_something_to_measure() {
+    let known = |ago: &[u64]| {
+        let readings = ago.iter().map(|ago| UsageReading {
+            five_hour: Some(window(10.0, NOW + HOUR, FIVE_HOURS)),
+            ..reading(NOW - ago, 20.0, NOW + DAY)
+        });
+        let new = meter("a", readings.collect());
+        let curves = [
+            curves::week(&new, NOW),
+            curves::day(&new, NOW),
+            curves::all(&[new.clone()], NOW, false),
+        ];
+        let speeds = [RECENT, USUAL].map(|look| speed(&new, NOW, look));
+        (speeds, curves.map(|curve| curve.is_some()))
+    };
+    let nothing = ([None, None], [false; 3]);
+    assert_eq!(known(&[]), nothing);
+    assert_eq!(known(&[0]), nothing);
+    assert_eq!(known(&[3 * HOUR - 1, 0]), nothing);
+    // Three hours without use are a speed.
+    assert_eq!(known(&[3 * HOUR, 0]), ([Some(0.0); 2], [true; 3]));
+}
+
+#[test]
+fn a_pool_that_was_empty_for_days_keeps_its_curve() {
+    let empty = |ago| reading(NOW - ago, 100.0, NOW + DAY);
+    let readings = [70, 50, 0].map(|hours| empty(hours * HOUR));
+    let curve = curves::all(&[meter("a", readings.into())], NOW, false).unwrap();
+    assert_eq!((curve.past.len(), curve.past.last()), (71, Some(&0)));
 }
 
 #[test]

@@ -43,6 +43,16 @@ pub(super) struct Facts {
 }
 
 impl Facts {
+    /// What the curves depend on, apart from the readings and the time.
+    pub(super) fn without_use(&self) -> Self {
+        let mut facts = self.clone();
+        for row in &mut facts.rows {
+            row.usage = None;
+            (row.active_sessions, row.active_frontier_sessions) = (0, 0);
+        }
+        facts
+    }
+
     /// The forecast, and the rows in the order Vapor uses the logins.
     pub(super) fn read(&self, history: &History, now: Secs) -> Usage {
         let holders = reserve_holders(&self.rows, now);
@@ -78,6 +88,9 @@ impl Facts {
             // Those with room first, then the empty ones as they reset.
             let back = (state == LoginState::Empty).then(|| empty_until(row, now));
             let tenths = |look| speed(&meter, now, look).map(|speed| (speed * 10.0).round() as u32);
+            // Two days without use are only known after two days.
+            let first = meter.readings.first();
+            let two_days = first.is_some_and(|first| first.from_secs + USUAL <= now);
             let login = Login {
                 id: row.id.0.clone(),
                 client: client(row.provider),
@@ -85,7 +98,7 @@ impl Facts {
                 plan: row.login_plan().map(str::to_owned),
                 windows: windows(row, now),
                 speed: tenths(RECENT),
-                usual_speed: tenths(USUAL),
+                usual_speed: tenths(USUAL).filter(|_| two_days),
                 sessions: row.active_sessions,
                 read: row.usage.as_ref().map(|usage| usage.observed_at_secs),
                 trouble: self.trouble(row, &state),
@@ -474,11 +487,13 @@ mod tests {
             curve,
             ..
         } = facts.read(&history, NOW);
-        // 12% in three hours, and 24% in the day that it has been read.
-        assert_eq!(
-            (logins[0].speed, logins[0].usual_speed),
-            (Some(40), Some(10))
-        );
+        // 12% in three hours. Nobody knows what the day before this one was like.
+        assert_eq!((logins[0].speed, logins[0].usual_speed), (Some(40), None));
+        let mut longer = history.clone();
+        let readings = longer.values_mut().next().unwrap();
+        readings.insert(0, was(7_200, 48 * HOUR));
+        let speeds = facts.read(&longer, NOW).logins.remove(0);
+        assert_eq!((speeds.speed, speeds.usual_speed), (Some(40), Some(5)));
         let Outlook::Depleted { at, .. } = outlook else {
             panic!("{outlook:?}");
         };

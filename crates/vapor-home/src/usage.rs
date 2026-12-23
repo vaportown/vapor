@@ -329,14 +329,14 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         facts.push((window.name.as_str(), left + &resets.unwrap_or_default()));
     }
     if let Some(recent) = login.speed {
-        let usual = login.usual_speed.unwrap_or(0);
-        let says = match recent.max(usual) {
-            0 => "none in two days".into(),
-            _ => format!(
-                "{} over 3 hours, {} over two days",
-                rate(recent),
-                rate(usual)
-            ),
+        let says = match (recent, login.usual_speed) {
+            (0, None) => "none in 3 hours".into(),
+            (0, Some(0)) => "none in two days".into(),
+            (_, None) => format!("{} over 3 hours", rate(recent)),
+            (_, Some(usual)) => {
+                let (recent, usual) = (rate(recent), rate(usual));
+                format!("{recent} over 3 hours, {usual} over two days")
+            }
         };
         facts.push(("Speed", says));
     }

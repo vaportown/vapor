@@ -188,9 +188,12 @@ fn speeds(meters: &[Meter], now: u64) -> Option<(f64, f64)> {
 }
 
 /// Percent of this login's week that went in an hour, while it had room, over the last
-/// `look` seconds. `None` before its first reading.
+/// `look` seconds or what is known of them. `None` while that is too little to measure.
 pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
-    meter.readings.first().filter(|r| r.from_secs <= now)?;
+    let first = meter.readings.first()?;
+    if first.from_secs + ENOUGH > now {
+        return None;
+    }
     let (used, open) = used_and_open(std::slice::from_ref(meter), now, look);
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))

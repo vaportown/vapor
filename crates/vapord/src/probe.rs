@@ -3432,6 +3432,9 @@ exit 3
     async fn a_login_that_never_answers_cannot_hold_the_pass() {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("claude");
+        let asked = home.path().join("asked");
+        // It gives up after a while. The end of the test takes the folder away, and with that
+        // it stops at once.
         vapor_test_support::write_executable(
             &bin,
             r#"#!/bin/sh
@@ -3439,10 +3442,11 @@ exit 3
 cd "$CLAUDE_CONFIG_DIR" || exit 2
 : > asked
 tries=0
-while [ ! -f over ] && [ "$tries" -lt 500 ]; do
+while [ -f asked ] && [ "$tries" -lt 500 ]; do
     tries=$((tries + 1))
     sleep 0.01
 done
+rm -f asked
 exit 3
 "#,
             0o700,
@@ -3465,12 +3469,12 @@ exit 3
             ProbeScope::default(),
         );
         let time_passes = async {
-            until_exists(&home.path().join("asked")).await;
+            until_exists(&asked).await;
             tokio::time::pause();
             tokio::time::advance(LOGIN_WITHIN).await;
         };
         let (pass, ()) = tokio::join!(pass, time_passes);
-        fs::write(home.path().join("over"), "").unwrap();
+        assert!(asked.exists(), "the pass waited until the client gave up");
         let read: Vec<_> = pass.observations.iter().map(|o| &o.account.id).collect();
         assert_eq!(read, [&accounts[1].id]);
         assert_eq!(pass.trouble[&accounts[0].id], TOO_LONG);
