@@ -765,7 +765,7 @@ impl Part for Queue {
             }
             if more > 0 {
                 let mut count = count(needs_you(more, "more "));
-                count.marked = cx.focused && rest;
+                (count.marked, count.indent) = (cx.focused && rest, indent(cx));
                 lines.extend([Line::blank(), count]);
             }
             return lines;

@@ -29,6 +29,7 @@ pub mod summaries;
 #[cfg(any(test, feature = "test-template"))]
 mod template;
 pub mod usage_readings;
+mod wrappers;
 
 use std::collections::BTreeMap;
 use std::path::Path;

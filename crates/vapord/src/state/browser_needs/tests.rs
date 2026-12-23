@@ -366,77 +366,43 @@ fn handoff(state: &DaemonState) {
 }
 
 #[tokio::test]
-async fn a_committed_handoff_keeps_one_notification_and_the_first_observation() {
+async fn a_request_stays_on_its_session_through_a_switch_of_the_login() {
     let state = DaemonState::new(Default::default(), None, None);
     let task = adopted(&state, "wrapper").await;
     let mut poll = Poll::default();
     let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
     observe(&state, &mut poll, &request, 1);
     let first = rows(&state, false)[0].id.clone();
+    let shows = async || {
+        let need = &tasks(&state).await[0]["facets"]["vapor.browser"];
+        assert_eq!(need["since_secs"], 1);
+        let open = rows(&state, false);
+        assert_eq!((open.len(), &open[0].id), (1, &first));
+    };
     handoff(&state);
-    assert_eq!(state.get_task(&task.id).unwrap().pid, None);
-    let active = state.browser_targets();
-    assert!(active.is_empty());
-    assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
-    poll.update(&state, &active, None, 2);
+    shows().await;
+    observe(&state, &mut poll, &request, 2);
+    shows().await;
     let mut req = adoption("wrapper", Some(state.host_id().clone()));
     req.provider = ProviderKind::Codex;
     req.account_id = AccountId("codex:work".into());
-    let resumed = state.adopt_session(req).await.unwrap();
-    assert_eq!(resumed.id, task.id);
-    assert_eq!(resumed.pid, task.pid);
-    // An idle poll that sampled the gap finishes after registration.
-    poll.update(&state, &active, None, 3);
-    observe(&state, &mut poll, &request, 4);
-    assert_eq!(
-        tasks(&state).await[0]["facets"]["vapor.browser"]["since_secs"],
-        1
-    );
-    let open = rows(&state, false);
-    assert_eq!(open.len(), 1);
-    assert_eq!(open[0].id, first);
+    assert_eq!(state.adopt_session(req).await.unwrap().id, task.id);
+    shows().await;
+    observe(&state, &mut poll, &request, 3);
+    shows().await;
     assert_eq!(rows(&state, true).len(), 1);
 }
 
 #[tokio::test]
-async fn an_interrupted_switch_cannot_leave_a_browser_notification_open() {
-    let state = DaemonState::new(Default::default(), None, None);
-    let task = adopted(&state, "wrapper").await;
-    let mut poll = Poll::default();
-    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
-    observe(&state, &mut poll, &request, 1);
-    handoff(&state);
-    assert_eq!(rows(&state, false).len(), 1);
-    {
-        let mut waiting = state.inner.runtime.browser.waiting.write().unwrap();
-        waiting
-            .iter_mut()
-            .find(|p| p.target.id == task.id)
-            .unwrap()
-            .switching_until = Some(std::time::Instant::now());
-    }
-    poll.update(&state, &[], None, 2);
-    assert!(rows(&state, false).is_empty());
-}
-
-#[tokio::test]
-async fn dismissing_a_switching_session_ends_the_notification_without_waiting_for_registration() {
-    let state = DaemonState::new(Default::default(), None, None);
-    let task = adopted(&state, "wrapper").await;
-    let mut poll = Poll::default();
-    let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
-    observe(&state, &mut poll, &request, 1);
-    handoff(&state);
-    state.hold_tasks().remove(&task.id);
-    poll.update(&state, &[], None, 2);
-    assert!(rows(&state, false).is_empty());
-}
-
-#[tokio::test]
-async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_handoff() {
+async fn another_wrapper_does_not_inherit_a_request() {
+    use std::process::{Command, Stdio};
     for dispatched in [false, true] {
         let state = DaemonState::new(Default::default(), None, None);
-        let mut task = adopted(&state, "wrapper").await;
+        let mut first = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let next = adoption("wrapper", Some(state.host_id().clone()));
+        let mut req = next.clone();
+        req.pid = first.id();
+        let mut task = state.adopt_session(req).await.unwrap();
         if dispatched {
             task.origin = vapor_proto::TaskOrigin::Dispatch;
             state.hold_tasks().upsert(task.clone());
@@ -445,38 +411,31 @@ async fn a_remote_registration_invalidates_the_pending_pause_even_during_a_hando
         let request = [one("a", "handoff", true, json!({"sessionId":"wrapper"}))];
         observe(&state, &mut poll, &request, 1);
         let active = state.browser_targets();
-        handoff(&state);
-        let remote = adoption("wrapper", Some(HostId("elsewhere".into())));
-        let other = if dispatched {
-            state
-                .attach_task(
-                    &task.id,
-                    AttachTaskRequest {
-                        pid: remote.pid,
-                        host_id: remote.host_id,
-                        session_id: remote.session_id,
-                        account_id: remote.account_id,
-                        rex_block: None,
-                        native_session_id: None,
-                    },
-                )
-                .await
-                .unwrap()
-                .unwrap()
+        assert_eq!(rows(&state, false).len(), 1);
+
+        drop(first.stdin.take());
+        first.wait().unwrap();
+        if dispatched {
+            let attach = AttachTaskRequest {
+                pid: next.pid,
+                host_id: next.host_id,
+                session_id: next.session_id,
+                account_id: next.account_id,
+                rex_block: None,
+                native_session_id: None,
+            };
+            let attached = state.attach_task(&task.id, attach).await.unwrap();
+            assert!(attached.is_some());
         } else {
-            state.adopt_session(remote).await.unwrap()
-        };
-        assert!(other.pid.is_none());
-        assert!(state.browser_targets().is_empty());
-        assert!(tasks(&state).await[0]["facets"]["vapor.browser"].is_null());
+            state.adopt_session(next).await.unwrap();
+        }
         assert!(rows(&state, false).is_empty());
+        // Neither a late reply nor the next one brings it back.
         poll.update(&state, &active, Some(reply(&request)), 3);
-        assert!(rows(&state, false).is_empty());
-        let mut replacement = adoption("wrapper", Some(state.host_id().clone()));
-        replacement.pid += 1;
-        state.adopt_session(replacement).await.unwrap();
         observe(&state, &mut poll, &request, 4);
-        assert!(tasks(&state).await[0]["attention"].is_null());
+        assert!(rows(&state, false).is_empty());
+        let row = &tasks(&state).await[0];
+        assert!(row["facets"]["vapor.browser"].is_null() && row["attention"].is_null());
     }
 }
 

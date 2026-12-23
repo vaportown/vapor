@@ -1,23 +1,115 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Stored connections are gone. What stays is the check that a request did not come
-//! from inside a session, which private reads, answers in Needs you, and session starts
-//! rely on. `checked_name_text` passes its text through until its callers let go of it.
+//! Who sent a request: the person, a session's wrapper, or a program that runs in a session.
+//! Private reads, answers in Needs you, and session starts rely on it. The daemon knows it
+//! from the wrappers that registered here and from the process behind the connection.
+//! `checked_name_text` passes its text through until its callers let go of it.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Mutex, MutexGuard};
 
 use axum::Json;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use vapor_proto::{HostId, SessionId};
 
-use crate::events_v2::Guard;
+use crate::events_v2::{Guard, HostRule};
 use crate::http::Peer;
 use crate::state::DaemonState;
 use crate::tokens::Writer;
 
+/// The process of each session's wrapper, with the moment it began. A session's record can
+/// end, go, or change its session while that process runs on, so a wrapper is known here from
+/// its registration until its process ends.
+#[derive(Debug, Default)]
+pub(crate) struct Wrappers(Mutex<HashMap<String, (u32, String)>>);
+
+impl Wrappers {
+    /// The wrappers that run. One that ended is forgotten, because its number can belong to
+    /// another program by now.
+    fn running(&self) -> MutexGuard<'_, HashMap<String, (u32, String)>> {
+        let mut known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|_, (pid, birth)| runs(*pid, birth));
+        known
+    }
+}
+
+/// Whether the process `pid` that began at `birth` runs. When either beginning can't be read,
+/// any process with this number counts.
+fn runs(pid: u32, birth: &str) -> bool {
+    match vapor_os::peer::process_birth(pid) {
+        Some(now) if !birth.is_empty() => now == birth,
+        _ => vapor_os::process::is_alive(pid) != Some(false),
+    }
+}
+
 impl DaemonState {
-    pub(crate) async fn checked_name_text(&self, text: String) -> std::io::Result<String> {
+    pub(crate) async fn checked_name_text(&self, text: String) -> io::Result<String> {
         Ok(text)
+    }
+
+    /// Knows the wrapper that registers a session, off the async thread.
+    pub(crate) async fn register_wrapper(
+        &self,
+        session: &SessionId,
+        host: Option<&HostId>,
+        pid: u32,
+    ) -> io::Result<()> {
+        let pid = (host == Some(self.host_id())).then_some(pid);
+        let (state, session) = (self.clone(), session.clone());
+        crate::blocking::run(move || state.note_wrapper(&session, pid))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Knows the process `pid` as the wrapper of `session` until it ends. While it runs, no
+    /// other process registers that session. `pid` is `None` for a wrapper on another host.
+    fn note_wrapper(&self, session: &SessionId, pid: Option<u32>) -> io::Result<()> {
+        let mut known = self.wrappers().running();
+        if let Some((wrapper, _)) = known.get(&session.0) {
+            return if pid == Some(*wrapper) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "This session's wrapper runs, and only that wrapper can register it.",
+                ))
+            };
+        }
+        let Some(pid) = pid.filter(|pid| vapor_os::process::is_alive(*pid) != Some(false)) else {
+            return Ok(());
+        };
+        let birth = vapor_os::peer::process_birth(pid).unwrap_or_default();
+        known.insert(session.0.clone(), (pid, birth.clone()));
+        drop(known);
+        let kept = self.vapor_store().and_then(|db| {
+            db.remember_wrapper(&session.0, pid, &birth)
+                .map_err(io::Error::other)
+        });
+        if let Err(err) = kept {
+            eprintln!("vapord: a restart will not know the wrapper of a session: {err}");
+        }
+        Ok(())
+    }
+
+    /// Reads back which wrappers still run, once when the daemon starts. A database from
+    /// before 0.8 has only the sessions' records to tell.
+    pub fn recall_wrappers(&self) -> io::Result<()> {
+        let kept = self.vapor_store()?.running_wrappers(runs);
+        let kept = kept.map_err(io::Error::other)?.into_iter();
+        self.wrappers()
+            .running()
+            .extend(kept.map(|(session, pid, birth)| (session, (pid, birth))));
+        for task in self.watched_tasks()? {
+            if let Some(session) = &task.session_id {
+                // Refused when the session is known already.
+                let _ = self.note_wrapper(session, task.pid);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -40,29 +132,46 @@ fn refuse(status: StatusCode, message: impl Into<String>) -> Refused {
     Refused(status, message.into())
 }
 
-/// The process ids of the session wrappers running on this host, as the daemon tracks
-/// them.
-fn wrapper_pids(state: &DaemonState) -> Vec<u32> {
-    state
-        .watched_tasks()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|t| t.pid)
-        .collect()
+/// The host that a registration comes from. A wrapper registers itself, so the process that it
+/// names is the one that sends the request. Once that process has ended, a program inside
+/// another session can't take its session over.
+pub(crate) fn registering_host(
+    state: &DaemonState,
+    rule: HostRule,
+    peer: Option<Peer>,
+    (session, pid): (&SessionId, u32),
+    named: Option<HostId>,
+) -> Result<Option<HostId>, Refused> {
+    let here = Some(state.host_id().clone());
+    match peer {
+        Some(peer) if peer.is(pid) => {
+            let known = state.task_id_for_session(&session.0).is_some();
+            if known && wrapper(state, &session.0).is_none() {
+                not_from_a_session(state, Some(Peer::Process(pid)))?;
+            }
+            Ok(here)
+        }
+        // A request handed to the router in-process has no connection to look at.
+        None if !matches!(rule, HostRule::Remote | HostRule::Relay) => Ok(named),
+        _ if named == here => Err(refuse(
+            StatusCode::FORBIDDEN,
+            "Only the wrapper itself can register its session, on its own host.",
+        )),
+        _ => Ok(named),
+    }
 }
 
 /// Whether the wrapper of any session sent a request.
 pub(crate) fn from_a_wrapper(state: &DaemonState, peer: Option<Peer>) -> bool {
-    peer.is_none_or(|peer| wrapper_pids(state).into_iter().any(|pid| peer.is(pid)))
+    peer.is_none_or(|peer| state.wrappers().running().values().any(|w| peer.is(w.0)))
 }
 
-/// Refuses a request whose sending process descends from a running session's
-/// wrapper. This attributes a request to a session; it does not prove the person sent
-/// it.
+/// Refuses a request whose sending process belongs to a running session. This attributes a
+/// request to a session; it does not prove the person sent it.
 pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Result<(), Refused> {
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
-    let wrappers = wrapper_pids(state);
+    let wrappers: Vec<u32> = state.wrappers().running().values().map(|w| w.0).collect();
     if wrappers.is_empty() {
         return Ok(());
     }
@@ -71,7 +180,7 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
         Peer::Tcp { server, client } => vapor_os::peer::loopback_client_pid(server, client),
         Peer::Unknown => None,
     };
-    match pid.and_then(|pid| vapor_os::peer::descends_from(pid, &wrappers)) {
+    match pid.and_then(|pid| vapor_os::peer::belongs_to(pid, &wrappers)) {
         Some(false) => Ok(()),
         Some(true) => Err(refuse(
             StatusCode::FORBIDDEN,
@@ -87,15 +196,20 @@ pub(crate) fn not_from_a_session(state: &DaemonState, peer: Option<Peer>) -> Res
 /// The process of a session's wrapper, while it runs. `session` is the ID of its record or of
 /// its wrapper.
 pub(crate) fn wrapper(state: &DaemonState, session: &str) -> Option<u32> {
-    let task = state
-        .get_task(session)
-        .or_else(|| state.get_task(&state.task_id_for_session(session)?))?;
-    task.pid
-        .filter(|pid| vapor_os::process::is_alive(*pid) == Some(true))
+    let named = state.with_approval_task(session, |record| record.session_id.clone());
+    let wrapper = named
+        .flatten()
+        .map_or_else(|| session.to_owned(), |id| id.0);
+    Some(state.wrappers().running().get(&wrapper)?.0)
+}
+
+/// Whether a session's own wrapper sent a request.
+pub(crate) fn from_wrapper(state: &DaemonState, peer: Option<Peer>, session: &str) -> bool {
+    peer.is_none_or(|peer| wrapper(state, session).is_some_and(|wrapper| peer.is(wrapper)))
 }
 
 /// Refuses a request that no program of this session sent: neither its wrapper nor anything
-/// that runs under it.
+/// that belongs to it.
 pub(crate) fn from_session(
     state: &DaemonState,
     peer: Option<Peer>,
@@ -104,7 +218,7 @@ pub(crate) fn from_session(
     // A request handed to the router in-process has no connection to look at.
     let Some(peer) = peer else { return Ok(()) };
     let own = wrapper(state, session).is_some_and(|wrapper| match peer {
-        Peer::Process(pid) => vapor_os::peer::descends_from(pid, &[wrapper]) == Some(true),
+        Peer::Process(pid) => vapor_os::peer::belongs_to(pid, &[wrapper]) == Some(true),
         Peer::Tcp { server, client } => vapor_os::peer::held_under(wrapper, client, server),
         Peer::Unknown => false,
     });
@@ -126,10 +240,10 @@ pub(crate) fn from_itself_or_the_person(
     peer: Option<Peer>,
     session: &str,
 ) -> Result<(), Refused> {
-    let writer = guard.authenticated_writer(headers).ok();
+    let writer = guard.authenticated_writer(headers, peer).ok();
     let own = match &writer {
         Some(Writer::Wrapper { session: by } | Writer::Session { session: by }) => by == session,
-        _ => peer.is_none_or(|peer| wrapper(state, session).is_some_and(|pid| peer.is(pid))),
+        _ => from_wrapper(state, peer, session),
     };
     if own {
         return Ok(());

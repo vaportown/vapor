@@ -12,7 +12,8 @@ use vapor_proto::home::{Model, Room as ModelRoom, Session, SessionState, Window}
 use vapor_proto::missions::{Act, Author, Entry, EntryKind, MissionRecord, Status};
 
 const NOW: Secs = 1_000_000;
-const CONVERSATION: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+/// Its first half is 10:00 on 22 December 2026.
+const CONVERSATION: &str = "01a29d31-8d00-7000-8000-000000000001";
 const CLIENTS: [ProviderKind; 3] = [
     ProviderKind::Claude,
     ProviderKind::Codex,
@@ -195,6 +196,8 @@ impl Bench {
             summary: "Changed the form.".into(),
             mission: None,
             role: None,
+            login: None,
+            branch: None,
         }];
         let logins = [Login {
             id: "claude:sam@example.com".into(),
@@ -671,6 +674,14 @@ fn a_conversation_is_found_by_its_id() {
         let other = id.replace('a', "b");
         assert_eq!(transcript(&login, &home, "/work/app", &other), None);
     }
+    // West of London the conversation began on the day before. The newest file counts.
+    let name = format!("rollout-2026-12-21T23-00-00-{id}.jsonl");
+    let path = make(format!(".codex/sessions/2026/12/21/{name}"));
+    let codex = login(ProviderKind::Codex, None);
+    let later = SystemTime::now() + Duration::from_secs(60);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(later).unwrap();
+    assert_eq!(transcript(&codex, &home, "/work/app", id), Some(path));
     // A login with a folder of its own keeps its conversations there.
     let id = "0a1b2c3d-0000-4000-8000-000000000003";
     let path = make(format!("own/projects/x/{id}.jsonl"));
