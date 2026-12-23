@@ -630,11 +630,27 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
 fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     let db = store();
     let id = start(&db, "a").id;
-    for (name, role) in [("worker", Role::Worker), ("chat", Role::Chat)] {
-        db.upsert_task(&session(&id, role, name)).unwrap();
+    let save = |full: serde_json::Value| {
+        let mut held = step(&db.mission_record(&id).unwrap().unwrap());
+        held.manager = serde_json::json!({
+            "limit": {"full": full},
+            "workers": [
+                {"session": "worker", "stage": "open"},
+                {"session": "ended", "stage": {"ended": {"why": "finished", "closing": false}}}
+            ]
+        })
+        .to_string();
+        assert!(db.step_mission(HOST, &held, NOW).unwrap());
+    };
+    save(serde_json::Value::Null);
+    for (mission, role, name) in [
+        (id.as_str(), Role::Worker, "worker"),
+        (&id, Role::Worker, "ended"),
+        (&id, Role::Chat, "chat"),
+        ("m-gone", Role::Worker, "other"),
+    ] {
+        db.upsert_task(&session(mission, role, name)).unwrap();
     }
-    db.upsert_task(&session("m-gone", Role::Worker, "other"))
-        .unwrap();
     let fails = |session: &str, n: u32| {
         let put = crate::landings::InboxPut {
             id: &format!("landing/{session}/{n}"),
@@ -653,17 +669,14 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     set(MissionAct::Pause);
     fails("worker", 1);
     assert!(!arrives("worker"));
-    // The person can go on with the chat of a paused mission.
-    fails("chat", 1);
-    assert!(arrives("chat"));
+    // The person can go on in the chat, and in a session that the mission is done with.
+    for other in ["chat", "ended", "other"] {
+        fails(other, 1);
+        assert!(arrives(other), "{other}");
+    }
     set(MissionAct::Resume);
     assert!(arrives("worker"));
 
-    let save = |full: serde_json::Value| {
-        let mut held = step(&db.mission_record(&id).unwrap().unwrap());
-        held.manager = serde_json::json!({"limit": {"full": full}}).to_string();
-        assert!(db.step_mission(HOST, &held, NOW).unwrap());
-    };
     save(serde_json::json!({"limit": 500, "until": NOW + 60}));
     fails("worker", 2);
     assert!(!arrives("worker"));
@@ -671,9 +684,6 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     assert!(arrives("chat"));
     save(serde_json::Value::Null);
     assert!(arrives("worker"));
-
-    fails("other", 1);
-    assert!(arrives("other"), "its mission is gone");
 }
 
 // [missions.limit] Another worker can reach the limit before a wrapper asks for its text.
