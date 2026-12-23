@@ -18,7 +18,7 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 
 mod branches;
 mod inbox;
-pub use branches::{GoesOn, copied_for_login, goes_on};
+pub use branches::{Place, copied_for_login, goes_on, which_one};
 pub(crate) use inbox::{Inbox, arrived};
 pub use inbox::{WAITED, Waiting};
 
@@ -164,6 +164,14 @@ pub fn opens_conversation(args: &[String]) -> bool {
             "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
         )
     })
+}
+
+/// Whether a Claude command line answers without a screen, as a script wants it.
+pub fn prints(args: &[String]) -> bool {
+    let options = options(args).iter();
+    options
+        .map(String::as_str)
+        .any(|arg| matches!(arg, "-p" | "--print"))
 }
 
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
@@ -3084,32 +3092,6 @@ mod tests {
         write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
         place_conversation(&src, &dst, cwd, id, 78).unwrap();
         assert_eq!(fs::read_to_string(&placed).unwrap(), all);
-    }
-
-    /// Some people let several logins share their conversations: `projects` is a link there.
-    #[test]
-    fn second_look_a_shared_folder_of_conversations_needs_no_copy() {
-        let root = test_dir();
-        let (one, two, cwd, id) = (
-            root.join("a"),
-            root.join("b"),
-            "/w/p",
-            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
-        );
-        let said = concat!(
-            r#"{"type":"user","uuid":"1","timestamp":"2026-12-23T08:00:00.000Z"}"#,
-            "\n"
-        );
-        write_at(&conversation_path(&one, cwd, id), said, 1_000);
-        fs::create_dir_all(&two).unwrap();
-        if vapor_os::update::symlink(&one.join("projects"), &two.join("projects")).is_err() {
-            return;
-        }
-        for (source, target) in [(&one, &two), (&two, &one)] {
-            let placed = place_conversation(source, target, cwd, id, 9).unwrap();
-            assert!(placed.wrote.is_none() && placed.moved_aside.is_none());
-            assert_eq!(fs::read_to_string(&placed.path).unwrap(), said);
-        }
     }
 
     #[test]

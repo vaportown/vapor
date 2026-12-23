@@ -146,7 +146,7 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
             instead: None,
             closes: Closes::AfterSuccess,
         };
-        let block = rex_link::open_sign_in(&state, pane).await?;
+        let block = rex_link::open_sign_in(&state, login, pane).await?;
         drop(turn);
         rex_link::focus_sign_in(&state, &block).await
     });
@@ -177,7 +177,9 @@ mod tests {
     use crate::home::carry_out;
     use crate::home::usage::{read, tests::request};
     use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use vapor_proto::home::{Changed, HomeRequest, LoginState, Rex};
 
     /// A daemon with one login of Codex.
@@ -317,9 +319,7 @@ mod tests {
         let connected = fake.daemon();
         let rex = fake.serve(groups(), willing);
         until(&connected, Rex::Connected).await;
-        let state = connected
-            .clone()
-            .with_rex_client(std::sync::Arc::new(Missing));
+        let state = connected.clone().with_rex_client(Arc::new(Missing));
         let no = No::new(Refusal::Failed, "Run vapor update.");
         assert_eq!(
             sign_in(&state, "Sign in".into(), "claude".into()).await,
@@ -329,22 +329,61 @@ mod tests {
         assert!(rex.lock().unwrap().is_empty());
     }
 
+    /// A Rex that shows the pane of a sign-in.
+    fn shows(ask: &Value) -> Option<Value> {
+        let mut answer = willing(ask)?;
+        if ask["run"] == "focus" {
+            answer["done"]["shown"] = true.into();
+        }
+        if ask["run"] == "open" {
+            let tabs = [tab("w-9", "b-new")];
+            let ours = json!({"id": "made-Sessions", "name": "Sessions", "tabs": tabs});
+            answer["layout"] = json!({"groups": [groups()[0], ours]});
+        }
+        Some(answer)
+    }
+
+    #[tokio::test]
+    async fn a_second_press_goes_on_with_the_sign_in_that_waits() {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let waits = Arc::new(AtomicBool::new(true));
+        let now = Arc::clone(&waits);
+        let rex = fake.serve(groups(), move |ask| {
+            let mut answer = shows(ask)?;
+            if ask["run"] == "look" {
+                let inside = if now.load(Relaxed) { "vapor" } else { "ended" };
+                answer["done"][inside] = true.into();
+            }
+            Some(answer)
+        });
+        until(&state, Rex::Connected).await;
+        let opened = || {
+            let asked = rex.lock().unwrap();
+            let last = asked.last().unwrap();
+            assert_eq!([&last["run"], &last["block"]], ["focus", "b-new"]);
+            let opens = asked.iter().filter(|ask| ask["run"] == "open");
+            opens.cloned().collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            assert_eq!(ask(&state, LoginAct::SignIn).await, HomeReply::Done);
+            assert_eq!(opened().len(), 1);
+        }
+        // One that failed stays readable until the next one takes its place.
+        waits.store(false, Relaxed);
+        assert_eq!(ask(&state, LoginAct::SignIn).await, HomeReply::Done);
+        let opened = opened();
+        assert_eq!(opened.len(), 2);
+        let failed = json!({"group": "made-Sessions", "block": "b-new"});
+        assert_eq!(opened[1]["instead"], failed);
+        assert_ne!(opened[1]["key"], opened[0]["key"]);
+    }
+
     #[tokio::test]
     async fn a_sign_in_opens_in_a_pane_and_comes_forward() {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
-        let rex = fake.serve(groups(), |ask| {
-            let mut answer = willing(ask)?;
-            if ask["run"] == "focus" {
-                answer["done"]["shown"] = true.into();
-            }
-            if ask["run"] == "open" {
-                let tabs = [tab("w-9", "b-new")];
-                let ours = json!({"id": "made-Sessions", "name": "Sessions", "tabs": tabs});
-                answer["layout"] = json!({"groups": [groups()[0], ours]});
-            }
-            Some(answer)
-        });
+        let rex = fake.serve(groups(), shows);
         until(&state, Rex::Connected).await;
         let again = HomeRequest::Login {
             id: "codex:a".into(),

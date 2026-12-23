@@ -7,10 +7,9 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Form, Ground, Line, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Form, Ground, Line, Mark, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
-use vapor_proto::home::Client;
 
 /// Beyond this width the eye loses the row on the way to a number at the right.
 const WIDEST: u16 = 100;
@@ -59,6 +58,13 @@ impl Margins {
         }
     }
 
+    /// One column in the place of several that are as wide as this one.
+    #[must_use]
+    pub const fn over(self, columns: u16) -> Self {
+        let cols = self.cols * columns;
+        Self::around(self.from, cols - (self.cols - self.width))
+    }
+
     pub const fn mark(&self) -> u16 {
         self.left - 2
     }
@@ -103,7 +109,7 @@ pub enum What {
     Words(Safe, Tone),
     Bar { left: u8, tone: Tone },
     Curve(Slice),
-    Mark(Client),
+    Mark(Mark),
 }
 
 /// One row of a column.
@@ -194,7 +200,6 @@ impl Row {
     pub const fn on_ground(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
         match self.region {
-            Region::Tiles if self.wide => self.around(),
             Region::Tiles => left + 1..left + width,
             Region::Main | Region::Side => left..left + width,
         }
@@ -209,8 +214,6 @@ pub struct Frame {
     /// Where a line at the edge of a column shows which part of a longer list is in view: its
     /// cell, and its rows.
     pub thumbs: Vec<(u16, Range<u16>)>,
-    /// A column shows more about the item under the pointer.
-    pub previews: bool,
     /// The preview shows every row that an answer is about.
     pub whole: bool,
 }
@@ -221,7 +224,6 @@ impl Frame {
             cols,
             rows: Vec::new(),
             thumbs: Vec::new(),
-            previews: false,
             whole: false,
         }
     }
@@ -283,12 +285,12 @@ impl Frame {
         }
     }
 
-    /// Adds the preview. It scrolls by itself, and its rows start where the prompt does. The
-    /// highlight never goes there.
+    /// Adds the preview in these rows of the screen. It scrolls by itself, and the highlight
+    /// never goes there.
     pub fn beside(
         &mut self,
         margins: Margins,
-        rows: u16,
+        rows: Range<u16>,
         which: Which,
         lines: Vec<Line>,
         scroll: &mut Scroll,
@@ -301,19 +303,18 @@ impl Frame {
         let asks = lines.iter().filter(|line| line.asks).count();
         let list = lines.into_iter().map(|l| (which, quiet(l))).collect();
         scroll.free = true;
-        let (list, thumb) = view(list, usize::from(rows.saturating_sub(2)), true, scroll);
+        let (list, thumb) = view(list, rows.len(), true, scroll);
         let first = self.rows.len();
-        self.fill(Region::Side, margins, 1, list, thumb);
+        self.fill(Region::Side, margins, rows.start, list, thumb);
         self.whole = self.rows[first..].iter().filter(|row| row.asks).count() == asks;
-        self.previews = true;
     }
 
-    /// Adds the tiles, each at its place, and the rows above them, which don't scroll. `at` is
-    /// the item with the highlight.
+    /// Adds the tiles, each at its place, in these rows of the screen, and what stands above
+    /// them, which doesn't scroll. `at` is the item with the highlight.
     pub fn tiles(
         &mut self,
-        (first, rows): (Margins, u16),
-        (head, wall): (Vec<Line>, &Wall),
+        (first, rows): (Margins, Range<u16>),
+        (above, wall): (Vec<(Margins, Line)>, &Wall),
         at: Option<&str>,
         scroll: &mut Scroll,
         tile: impl Fn(&str, u16) -> Vec<Line>,
@@ -328,10 +329,10 @@ impl Frame {
                 ..row
             });
         };
-        for (y, line) in (1..HEAD.min(rows)).zip(head) {
-            put(first, y, line, false, Cut::default());
+        for (y, (margins, line)) in (0..rows.start.min(rows.end)).zip(above) {
+            put(margins, y, line, false, Cut::default());
         }
-        let room = tile_rows(rows);
+        let room = rows.len();
         if !scroll.free
             && let Some(place) = at.and_then(|key| wall.find(key))
         {
@@ -345,7 +346,7 @@ impl Frame {
         let y = |row: usize| {
             (start..end)
                 .contains(&row)
-                .then(|| HEAD + (row - start) as u16)
+                .then(|| rows.start + (row - start) as u16)
         };
         for (column, row, name) in &wall.names {
             if let Some(y) = y(*row) {
@@ -391,7 +392,7 @@ impl Frame {
         let thumb = thumb(room, start, wall.rows);
         if !thumb.is_empty() {
             let edge = self.cols.saturating_sub(1);
-            let y = |row: usize| HEAD + row as u16;
+            let y = |row: usize| rows.start + row as u16;
             self.thumbs.push((edge, y(thumb.start)..y(thumb.end)));
         }
     }
@@ -417,21 +418,14 @@ impl Frame {
     /// when the selected tile is out of view and Enter has no target.
     pub fn target(&self) -> Option<usize> {
         self.rows.iter().rposition(|row| match row.region {
-            Region::Tiles => row.y >= HEAD && row.marked,
+            Region::Tiles => row.marked && row.cursor.is_none(),
             _ => row.marked || row.cursor.is_some(),
         })
     }
 }
 
-/// Rows above the tiles: an empty one, and two for the count and the search.
-const HEAD: u16 = 3;
 /// A tile with at most this many rows has no room for a ground of its own under the title.
 const LOW: usize = 3;
-
-/// Rows that the tiles have in a pane of this many. The last one stays empty.
-pub fn tile_rows(rows: u16) -> usize {
-    usize::from(rows.saturating_sub(HEAD + 1))
-}
 
 /// Words to press, or chosen ones, with one space on each side are the inside of a pill. The
 /// space hangs into the margin, so that the words line up with the rows around them.
@@ -465,7 +459,7 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     let width = usize::from(slice.cells);
                     (What::Curve(slice), width, None)
                 }
-                Piece::Mark(client) => (What::Mark(client), crate::view::MARK, None),
+                Piece::Mark(mark) => (What::Mark(mark), mark.cells().into(), None),
             };
             Spot {
                 x: 0,
@@ -889,6 +883,7 @@ mod tests {
     use crate::columns::Height;
     use crate::view::Group;
     use proptest::prelude::*;
+    use vapor_proto::home::Client;
 
     fn words(text: &str) -> Piece {
         Piece::new(Tone::Text, text)
@@ -1203,7 +1198,13 @@ mod tests {
             let mut side: Vec<_> = logs.map(line).collect();
             side[4].marked = true;
             let mut frame = alone.clone();
-            frame.beside(Margins::around(70, 45), 12, Which::Sessions, side, scroll);
+            frame.beside(
+                Margins::around(70, 45),
+                1..11,
+                Which::Sessions,
+                side,
+                scroll,
+            );
             frame
         };
         let mut scroll = Scroll::default();
@@ -1290,7 +1291,7 @@ mod tests {
     }
 
     /// The rows with their places, of a wall with the tiles `a` and `b` beside each other and
-    /// `c` under them. In a pane of 10 rows, there is room for 6 of their 8.
+    /// `c` under them. There is room for 6 of their 8 rows.
     fn tiles(at: Option<&str>, scroll: &mut Scroll) -> Frame {
         let group = Group {
             name: Some(Line::new("name", vec![words("Group")])),
@@ -1307,8 +1308,9 @@ mod tests {
             (0..rows).map(row).collect()
         };
         let mut frame = Frame::empty(90);
-        let head = lines("", &["count"]);
-        frame.tiles((first, 10), (head, &wall), at, scroll, tile);
+        let above = [(first.over(2), "count"), (first, "find")];
+        let above = above.map(|(margins, words)| (margins, lines("", &[words]).remove(0)));
+        frame.tiles((first, 2..8), (above.into(), &wall), at, scroll, tile);
         frame
     }
 
@@ -1329,18 +1331,22 @@ mod tests {
         };
         let frame = tiles(Some("b"), &mut scroll);
         let first = [
-            (60, 1, "count"),
-            (60, 3, "Group"),
-            (60, 4, "a0"),
-            (60, 5, "a1"),
-            (60, 6, "a2"),
-            (74, 4, "b0"),
-            (74, 5, "b1"),
-            (74, 6, "b2"),
-            (60, 8, "c0"),
+            (60, 0, "count"),
+            (60, 1, "find"),
+            (60, 2, "Group"),
+            (60, 3, "a0"),
+            (60, 4, "a1"),
+            (60, 5, "a2"),
+            (74, 3, "b0"),
+            (74, 4, "b1"),
+            (74, 5, "b2"),
+            (60, 7, "c0"),
         ];
         assert_eq!(places(&frame), at(&first));
-        assert_eq!(frame.thumbs, [(89, 3..7)]);
+        assert_eq!(frame.thumbs, [(89, 2..6)]);
+        // The heading runs across both columns.
+        let across = |row: usize| frame.rows[row].margins.across();
+        assert_eq!((across(0), across(1)), (60..88, 60..74));
         // One row has the mark, and all of them are the same thing to tap.
         let of = |key: &'static str| frame.rows.iter().filter(move |row| row.key == key);
         assert_eq!(
@@ -1354,11 +1360,11 @@ mod tests {
 
         // It scrolls as far as it must, and says where the whole of a tile is in view.
         let frame = tiles(Some("c"), &mut scroll);
-        let last = [(60, 6, "c0"), (60, 7, "c1"), (60, 8, "c2")];
-        assert_eq!(places(&frame)[5..], at(&last));
-        assert_eq!(places(&frame)[1], (60, 3, "a1".into()));
-        assert_eq!((scroll.offset, frame.rows[1].cut.above), (2, Some(0)));
-        assert_eq!(frame.thumbs, [(89, 5..9)]);
+        let last = [(60, 5, "c0"), (60, 6, "c1"), (60, 7, "c2")];
+        assert_eq!(places(&frame)[6..], at(&last));
+        assert_eq!(places(&frame)[2], (60, 2, "a1".into()));
+        assert_eq!((scroll.offset, frame.rows[2].cut.above), (2, Some(0)));
+        assert_eq!(frame.thumbs, [(89, 4..8)]);
         tiles(Some("a"), &mut scroll);
         assert_eq!(scroll.offset, 0);
         // The wheel can go anywhere but beyond the end.
@@ -1395,7 +1401,8 @@ mod tests {
                 cells,
                 tone: Tone::Text
             }),
-            Just(Piece::Mark(Client::Codex)),
+            Just(Piece::Mark(Mark::Client(Client::Codex))),
+            Just(Piece::Mark(Mark::Vapor)),
         ];
         let side = proptest::collection::vec(piece, 0..4);
         let stick = prop_oneof![Just(Stick::No), Just(Stick::Top), Just(Stick::Heading)];

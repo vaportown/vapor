@@ -741,10 +741,34 @@ fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
     config.primer = false;
     config.extra_args = words("--continue");
     let mut runner = PtySessionRunner::new(config, store);
-    runner.name_what_continues();
+    assert_eq!(runner.name_what_continues(), Ok(None));
     runner.remember_what_it_resumes();
     let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
     assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");
     let resumes = ["--resume", CONVERSATION];
     assert!(argv.windows(2).any(|two| two == resumes), "{argv:?}");
+}
+
+/// Antigravity has one choice of a model for all sessions, and `/model` in any of them changes
+/// it. The record of a session names the model that gave each answer.
+#[test]
+fn second_look_an_antigravity_session_stays_on_its_own_model() {
+    const ID: &str = "fd17dd86-15a9-42bf-8938-b90c8c718059";
+    let dir = tempfile::tempdir().unwrap();
+    let one = login(dir.path(), ProviderKind::Antigravity, "one");
+    let logs = Path::new(one.config_dir.as_deref().unwrap())
+        .join(format!("brain/{ID}/.system_generated/logs"));
+    fs::create_dir_all(&logs).unwrap();
+    // As version 1.6.3 writes them.
+    let asked = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-23T12:00:00Z","content":"<USER_REQUEST>\nExport it.\n</USER_REQUEST>"}"#;
+    let answer = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T12:00:05Z","content":"Done.","model":"claude-opus-5-5-high"}"#;
+    fs::write(
+        logs.join("transcript.jsonl"),
+        format!("{asked}\n{answer}\n"),
+    )
+    .unwrap();
+    let mut follower = crate::swap::running::Follower::new(&one.id, ID);
+    let read = follower.read(&one, dir.path(), "/work", 1 << 20);
+    let (before, _) = read.expect("nobody reads what an Antigravity session runs on");
+    assert_eq!(before.model.as_deref(), Some("claude-opus-5-5-high"));
 }

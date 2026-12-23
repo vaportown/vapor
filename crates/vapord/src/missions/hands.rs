@@ -82,7 +82,8 @@ pub(super) trait Hands: Send + Sync {
     /// Whether Rex takes requests.
     fn rex(&self) -> bool;
     fn logins(&self) -> Vec<AccountRecord>;
-    fn worker_models(&self) -> Vec<ModelRow>;
+    /// What a worker could start with, in a mission that may use these models.
+    fn worker_models(&self, allowed: &[Family]) -> Vec<ModelRow>;
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room;
     /// The client refused a turn with this model.
     fn empty(&self, login: &AccountId, model: Family);
@@ -112,8 +113,8 @@ impl Hands for Real {
         self.1.block_on(self.0.accounts())
     }
 
-    fn worker_models(&self) -> Vec<ModelRow> {
-        models::read(&self.0)
+    fn worker_models(&self, allowed: &[Family]) -> Vec<ModelRow> {
+        models::for_worker(&self.0, allowed)
     }
 
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room {
