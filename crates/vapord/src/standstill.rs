@@ -22,6 +22,9 @@ const REST: Duration = Duration::from_secs(10);
 /// A disk or a whole computer can be slow for a while. After a minute it is something else.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// How often the watch wakes up while it waits for one look.
+const STEPS: u32 = 7;
+
 /// What a look asks for, one after the other.
 const PARTS: [&str; 4] = ["sessions", "store", "logins", "requests"];
 
@@ -75,15 +78,17 @@ fn keep(
         }
     };
     let watcher = move || {
-        loop {
-            match answers.recv_timeout(rest + patience) {
-                Ok(()) => {}
+        // In small steps: if the whole process stood still for a while, as in a debugger, only
+        // one of them is over, and the next look answers.
+        let mut quiet = 0;
+        while quiet < STEPS {
+            match answers.recv_timeout((rest + patience) / STEPS) {
+                Ok(()) => quiet = 0,
+                Err(RecvTimeoutError::Timeout) => quiet += 1,
                 Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
-                    return end(PARTS[part.load(Ordering::Relaxed)]);
-                }
             }
         }
+        end(PARTS[part.load(Ordering::Relaxed)]);
     };
     let _ = Builder::new().name("look".into()).spawn(looker);
     let _ = Builder::new().name("standstill".into()).spawn(watcher);
