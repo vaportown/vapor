@@ -162,7 +162,8 @@ struct Limits {
     starts: Duration,
     /// The same while the microphone is open. Eight levels come every second then.
     speaks: Duration,
-    /// From the last sound to the last word.
+    /// After the last sound, from one word to the next. A recognizer that doesn't answer then
+    /// loses nothing: the words on the screen stay.
     finishes: Duration,
     /// Without a word or a key.
     silence: Duration,
@@ -177,7 +178,7 @@ impl Default for Limits {
         Self {
             starts: Duration::from_secs(10),
             speaks: Duration::from_secs(5),
-            finishes: Duration::from_secs(5),
+            finishes: Duration::from_millis(1500),
             silence: Duration::from_secs(120),
             ends: Duration::from_secs(1),
             leaves: Duration::from_millis(200),
@@ -307,8 +308,9 @@ impl Talk {
     /// Takes one line of the program. The answer says whether the screen should look again.
     fn take(&mut self, line: Line, at: Instant) -> bool {
         let state = self.now.state;
-        // From the last sound on, only the last word counts.
-        if state != State::Finishing {
+        // From the last sound on, only words count.
+        let words = matches!(line, Line::Words { .. } | Line::Draft { .. });
+        if state != State::Finishing || words {
             self.seen = at;
         }
         match (line, state) {
@@ -931,6 +933,31 @@ mod tests {
     }
 
     #[test]
+    fn a_recognizer_that_never_answers_gets_a_second_and_a_half_and_no_word_is_lost() {
+        let limits = Limits::default();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut talk = open(start);
+        talk.take(line(r#"{"is":"words","text":"Open the folder,"}"#), start);
+        talk.take(line(r#"{"is":"draft","text":"then test"}"#), start);
+        // Nothing answers the pause, and after Enter one more word comes, but no end.
+        talk.turn(State::Paused, after(100));
+        talk.turn(State::Finishing, after(1000));
+        talk.take(line(r#"{"is":"draft","text":"then test it"}"#), after(2000));
+        talk.take(line(r#"{"is":"level","level":3}"#), after(3000));
+        assert!(!talk.late(after(3499), &limits));
+        assert!(talk.late(after(3500), &limits));
+        let why = "The last words are missing. Read the prompt before you start it.";
+        let words = |text: &str| Heard::Words(text.into());
+        let all = [
+            words("Open the folder,"),
+            words("then test it"),
+            Heard::Failed(why.into()),
+        ];
+        assert_eq!(talk.heard, all);
+    }
+
+    #[test]
     fn a_long_download_goes_on_as_long_as_macos_works_on_it() {
         let limits = Limits::default();
         let start = Instant::now();
@@ -1128,6 +1155,7 @@ mod tests {
         let (voice, looks) = stand_in(&format!("{LISTENS}{NUMBER}exec sleep 600"), finishes);
         voice.start();
         until(&voice, &looks, |now| !now.draft.is_empty());
+        voice.pause();
         voice.finish();
         let heard = all(&voice, &looks);
         assert!(

@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vapor_os::{host, paths, private_file};
 
-/// Empty in a build without it. `build.rs` puts it there.
-pub(super) const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
+/// Empty in a build without it. `build.rs` puts it there. The linker keeps it even while nothing
+/// starts it, so that a release can always compare the bytes.
+#[used]
+pub(super) static PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vapor-voice"));
 
 /// What starts the program, or one sentence that says why nothing can listen here.
 pub(super) fn command() -> Result<Command, String> {
