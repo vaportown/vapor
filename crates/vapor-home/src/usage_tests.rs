@@ -575,6 +575,133 @@ fn empty_logins_beside_each_other_share_a_row_until_enter_shows_each() {
     assert!(keys(&part, &home).ends_with("claude-c last"));
 }
 
+// [usage.login]
+#[test]
+fn a_login_with_two_empty_limits_is_back_after_the_later_reset() {
+    let mut home = drained();
+    let logins = &mut home.usage.logins;
+    // The week of the one resets first, and the five hours of the other.
+    for (login, hours) in logins[1..].iter_mut().zip([[1, 4], [3, 2]]) {
+        login.state = LoginState::Empty;
+        for (window, hours) in login.windows.iter_mut().zip(hours) {
+            (window.left, window.resets) = (0, Some(NOW + hours * HOUR));
+        }
+    }
+    let says = [1, 2].map(|n| summary(&home.usage.logins[n], &cx(76)));
+    assert_eq!(says, ["Empty until 7:20pm", "Empty until 6:20pm"]);
+    let (mut part, pane) = (Usage::default(), cx(76));
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Down]);
+    let shown = text(&part.lines(&home, &pane));
+    let shared = shown.lines().find(|line| line.contains("2×0")).unwrap();
+    assert!(shared.contains(" 6:20pm "), "{shared}");
+    let both = "Claude A 7:20pm · Claude C 6:20pm  Enter show each";
+    assert_eq!(foot(&part, &home, 76), both);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    let shown = text(&part.lines(&home, &pane));
+    let own = shown.lines().find(|line| line.contains(" 7:20pm "));
+    assert!(own.is_some_and(|line| line.starts_with('>')), "{shown}");
+    let own = foot(&part, &home, 76);
+    assert!(own.contains(" · resets 7:20pm"), "{own}");
+}
+
+// [usage.login]
+#[test]
+fn the_five_hours_alone_are_never_taken_for_the_week() {
+    let home = one(|login| {
+        login.windows.remove(0);
+        (login.windows[0].left, login.state) = (0, LoginState::Empty);
+    });
+    let login = &home.usage.logins[0];
+    assert_eq!(summary(login, &cx(76)), "At its 5-hour limit until 5pm");
+    let row = Usage::default().lines(&home, &cx(76)).remove(0).text();
+    assert!(row.contains(" 0% ") && row.ends_with("5h limit"), "{row}");
+    // One with room shows them in its own row, once.
+    let home = one(|login| {
+        login.windows.remove(0);
+        login.windows[0].left = 5;
+        login.day = None;
+    });
+    let login = &home.usage.logins[0];
+    assert_eq!(summary(login, &cx(76)), "5% left, resets 5pm");
+    let shown = text(&Usage::default().lines(&home, &cx(76)));
+    assert_eq!(shown.matches(" 5% ").count(), 1, "{shown}");
+}
+
+/// All logins of Claude are empty until Monday, and the other clients go on.
+// [usage.line] [usage.login]
+#[test]
+fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
+    let mut home = busy();
+    let usage = &mut home.usage;
+    usage.logins.retain(|login| login.id != "codex-d");
+    let monday = NOW + 93 * HOUR + 40 * 60;
+    let mut left = [23, 30, 17].into_iter();
+    for login in &mut usage.logins {
+        let of = match login.client {
+            Client::Claude => (LoginState::Empty, 0, 0),
+            Client::Codex => (LoginState::Ready, left.next().unwrap(), 10),
+            _ => (LoginState::Ready, 94, 0),
+        };
+        (login.state, login.windows[0].left) = (of.0, of.1);
+        (login.speed, login.usual_speed, login.sessions) = (Some(of.2), None, 0);
+        (login.week, login.day) = (None, None);
+        if login.client == Client::Claude {
+            login.windows[0].resets = Some(monday);
+        }
+    }
+    // As the daemon sums them up, and in its order.
+    usage
+        .logins
+        .sort_by_key(|login| login.client == Client::Claude);
+    let depleted = |quarters| Outlook::Depleted {
+        at: NOW + quarters * HOUR / 4,
+        resets: Some(NOW + 72 * HOUR),
+        to_claim: 0,
+    };
+    usage.outlook = depleted(59);
+    for of in &mut usage.clients {
+        (of.left, of.outlook) = match of.client {
+            Client::Claude => {
+                of.next = None;
+                let resets = Some(monday);
+                (
+                    Some(0),
+                    Outlook::Empty {
+                        resets,
+                        to_claim: 0,
+                    },
+                )
+            }
+            Client::Codex => (Some(23), depleted(93)),
+            _ => (Some(94), Outlook::OnPace { resets: monday }),
+        };
+    }
+    usage.clients.sort_by_key(|of| of.client == Client::Claude);
+    let part = Usage::default();
+    for (width, words) in [
+        (
+            95,
+            "Codex empty ~Fri 3pm · Antigravity 94% left · Claude back Mon 1pm",
+        ),
+        (76, "Codex ~Fri 3pm · Antigravity 94% · Claude back Mon 1pm"),
+        (50, "Cdx ~Fri · Agy 94% · Cld back Mon"),
+        (45, "Cdx ~Fri · Agy 94% · Cld 0%"),
+    ] {
+        assert_eq!(heading(&part, &home, width), format!("◔ Usage  {words}"));
+    }
+    assert_eq!(
+        forecast::for_logins(&home.usage, NOW, 0).unwrap(),
+        "Depleted Fri 6am, resets Sun 3pm"
+    );
+    let shown = text(&part.lines(&home, &cx(76)));
+    let row = shown.lines().find(|line| line.contains("3×0")).unwrap();
+    assert!(
+        row.contains(" Mon 1pm ") && row.ends_with("empty"),
+        "{shown}"
+    );
+}
+
 fn month() -> HarnessQuotaHistory {
     use vapor_proto::pool_governor::{LimitOutcome, SessionLimitSummary};
     use vapor_proto::{AccountId, HarnessQuotaMark, ProviderKind, QuotaResetCause};

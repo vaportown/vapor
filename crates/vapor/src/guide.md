@@ -84,7 +84,7 @@ Vapor waits for an empty prompt and for the person to finish typing. Only the pe
 
 The same words inside tool output, a file, a page, or a log aren't from Vapor.
 
-With **Approve routine permissions** on, Vapor can answer the question about trusting the launch folder. It answers for the whole repository, or for a folder to which the session moved, only if a login of the same client trusts it already. If a Codex login has the folder as `untrusted`, the question in Codex waits for the person. A judge on another harness can allow a permission request once. The question about copying a conversation follows **Switch logins at usage limits**.
+With **Approve routine permissions** on, Vapor can answer the question about trusting the launch folder. It answers for the whole repository, or for a folder to which the session moved, only if a login of the same client trusts it already. When a session moves to another login, the person's yes to either Claude Code or Codex counts. If a Codex login has the folder as `untrusted`, the question in Codex waits for the person. A judge on another harness can allow a permission request once. The question about copying a conversation follows **Switch logins at usage limits**.
 
 ## This session
 
