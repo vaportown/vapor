@@ -1329,6 +1329,7 @@ echo '{reply}' >> "$project/$id.jsonl""#
 {WATCHDOG}
 set -eu
 {launch}
+echo "$id" > ran
 project="$CLAUDE_CONFIG_DIR/projects/{slug}"
 session="$CLAUDE_CONFIG_DIR/sessions/$$.json"
 now=$({STAMP})
@@ -1352,8 +1353,21 @@ exit 8
         write_executable_script(
             &second,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\ntest -e matched || exit 2\nstty -echo\ncat '{idle}'\n\
-             IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+test -e matched || exit 2
+# It gets the conversation that ran, by its own id, however that one was opened.
+id=$(cat ran)
+case " $* " in
+  *" --continue "*) exit 4;;
+  *" --resume $id "*) test -s "$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl" || exit 5;;
+  *) exit 6;;
+esac
+stty -echo
+cat '{idle}'
+IFS= read -r line || exit 3
+printf '%s' "$line" > received
+"#
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
@@ -10699,6 +10713,181 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    /// `vapor claude --continue` and `vapor claude --resume` open a conversation of the login
+    /// that they start on. The next login doesn't hold it, so its client says so and ends. A
+    /// session that was opened like this still moves at its limit.
+    fn real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit() {
+        let mut stayed = Vec::new();
+        for option in ["--continue", "--resume"] {
+            let dir = unique_temp_dir("opened-by-hand-limit");
+            let (a, b) = (dir.join("a"), dir.join("b"));
+            fs::create_dir_all(&a).unwrap();
+            fs::create_dir_all(&b).unwrap();
+            let (first, second) = (dir.join("first"), dir.join("second"));
+            write_executable_script(
+                &first,
+                &format!(
+                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\ncat '{}'\n\
+                     dd bs=1 count=1 of=typed 2>/dev/null\nexit 8\n",
+                    frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
+                ),
+            );
+            write_executable_script(
+                &second,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+previous=
+for word in "$@" ''; do
+  case "$word" in
+    -c|--continue) echo 'No conversation found to continue'; exit 1;;
+  esac
+  case "$previous" in
+    -r|--resume) case "$word" in ''|-*) echo 'No past sessions to resume'; exit 1;; esac;;
+  esac
+  previous=$word
+done
+stty -echo
+cat '{}'
+IFS= read -r line || exit 3
+printf '%s' "$line" > received
+"#,
+                    frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+                ),
+            );
+            let mut config =
+                RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+            config.extra_args = vec![option.to_owned()];
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let (outcome, screen, _, _) = run_claude_pool(
+                config,
+                &[("claude:a", &a, &first), ("claude:b", &b, &second)],
+            );
+            let outcome = outcome.unwrap();
+            if outcome.active_account_id.0 != "claude:b" || !dir.join("received").exists() {
+                stayed.push(format!("opened with {option}:\n{screen}"));
+            }
+        }
+        assert!(stayed.is_empty(), "{}", stayed.join("\n"));
+    }
+
+    /// The next login opens the conversation that runs. Where its Claude Code can't, one more
+    /// login gets a try. After that, work that was cut off goes on in a new conversation with
+    /// the handoff, and a session that has nothing to do stays where it is.
+    fn real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open() {
+        const ID: &str = "11111111-2222-4333-8444-000000000009";
+        for (others, refusals, work, expected) in [
+            (&["b"][..], 9, true, &["same", "new"][..]),
+            (&["b", "c"], 1, true, &["same", "same"]),
+            (&["b", "c"], 9, true, &["same", "same", "new"]),
+            (&["b"], 9, false, &["same"]),
+        ] {
+            let dir = unique_temp_dir("claude-does-not-open");
+            let cwd = dir.to_string_lossy().into_owned();
+            let slug = slug_for_cwd(&cwd);
+            let (first, next) = (dir.join("first"), dir.join("next"));
+            let leaves = if work {
+                "IFS= read -r unexpected || :"
+            } else {
+                "until [ -s starts ]; do sleep 0.1; done\nsleep 1.5"
+            };
+            write_executable_script(
+                &first,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+set -eu
+[ "$1" = "--continue" ]
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/{ID}.jsonl"
+mkdir -p "$(dirname "$log")" "$CLAUDE_CONFIG_DIR/sessions"
+now=$({STAMP})
+echo '{{"type":"user","message":{{"role":"user","content":"Finish the export."}}}}' > "$log"
+echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"{ID}","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"
+echo '{{"pid":'$$',"sessionId":"{ID}","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+cat '{}'
+{leaves}
+exit 8
+"#,
+                    frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
+                ),
+            );
+            write_executable_script(
+                &next,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+login=$(basename "$CLAUDE_CONFIG_DIR")
+log="$CLAUDE_CONFIG_DIR/projects/{slug}/{ID}.jsonl"
+case " $* " in
+  *" --resume {ID} "*)
+    echo "$login same" >> starts
+    if [ "$(wc -l < starts)" -le {refusals} ] || [ ! -s "$log" ]; then
+      echo 'No conversation found with session ID: {ID}'
+      exit 1
+    fi;;
+  *)
+    echo "$login new" >> starts
+    # What Vapor left here for the client that ended is gone again.
+    [ ! -e "$log" ] || exit 4;;
+esac
+stty -echo
+cat '{}'
+IFS= read -r line || exit 3
+printf '%s' "$line" > received
+"#,
+                    frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            config.extra_args = vec!["--continue".to_owned()];
+            config.pace = fast_pace();
+            config.primer = false;
+            config.auto_continue = work;
+            config.handoff_dir = dir.join("handoffs");
+            let logins: Vec<_> = std::iter::once("a")
+                .chain(others.iter().copied())
+                .map(|name| (format!("claude:{name}"), dir.join(name)))
+                .collect();
+            for (_, profile) in &logins {
+                fs::create_dir_all(profile).unwrap();
+            }
+            let pool: Vec<_> = (logins.iter().enumerate())
+                .map(|(at, (id, profile))| {
+                    let client = if at == 0 { &first } else { &next };
+                    (id.as_str(), profile.as_path(), client.as_path())
+                })
+                .collect();
+            let (outcome, screen, _, _) = run_claude_pool(config, &pool);
+            let outcome = outcome.unwrap();
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            let starts: Vec<_> = (starts.lines())
+                .filter_map(|line| line.split_once(' '))
+                .collect();
+            let opened: Vec<_> = starts.iter().map(|(_, what)| *what).collect();
+            if work {
+                assert_eq!(opened, expected, "{starts:?}\n{screen}");
+                let line = fs::read_to_string(dir.join("received")).unwrap();
+                assert!(
+                    line.contains("Resume only the interrupted request"),
+                    "{line}"
+                );
+            } else {
+                // A client that can't start gets one more try later.
+                assert!(opened.iter().all(|what| *what == "same"), "{starts:?}");
+            }
+            if others.len() > 1 {
+                assert_ne!(starts[0].0, starts[1].0, "a try on each login");
+            }
+            let on = if work { starts.last().unwrap().0 } else { "a" };
+            assert_eq!(
+                outcome.active_account_id.0,
+                format!("claude:{on}"),
+                "{screen}"
+            );
+        }
+    }
+
     /// A reading of a Claude login: how much of its five hours and of its week is used.
     fn claude_reading(age_secs: u64, five_hour: u16, week: u16) -> vapor_proto::UsageSnapshot {
         let observed_at_secs = std::time::SystemTime::now()
@@ -11026,6 +11215,8 @@ exit 8
         real_pty_codex_on_its_reserve_model_moves_to_a_login_with_room,
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
+        real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
+        real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
         real_pty_a_moved_session_looks_for_its_login_again,
