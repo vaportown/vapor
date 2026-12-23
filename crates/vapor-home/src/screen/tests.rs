@@ -1009,6 +1009,28 @@ fn a_part_with_nothing_left_gives_the_highlight_back() {
 
 // [screen.rows]
 #[test]
+fn a_list_that_loses_its_heading_gives_the_highlight_back() {
+    let mut stage = Stage::new();
+    {
+        let mut fake = stage.parts[SESSIONS].0.borrow_mut();
+        (fake.items, fake.fills) = (Vec::new(), 3);
+        fake.head = Some(Head::of(Which::Sessions));
+    }
+    stage.screen.stale = true;
+    assert_eq!(stage.row("sessions 0"), 5);
+    stage.press(Code::Down, 1_000);
+    assert_eq!(stage.screen.focus, Which::Sessions);
+    // It would have a row to fill its room with, but nothing to say in its short form.
+    stage.parts[SESSIONS].0.borrow_mut().head = None;
+    stage.needs(2, Vec::new(), 2_000);
+    assert_eq!(stage.screen.focus, Which::Prompt);
+    let frame = stage.screen.frame();
+    let target = frame.target().map(|row| frame.rows[row].which);
+    assert_eq!(target, Some(Which::Prompt));
+}
+
+// [screen.rows]
+#[test]
 fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
     for cols in [40, 60, 80] {
         for part in [QUEUE, SESSIONS, MISSIONS, USAGE] {

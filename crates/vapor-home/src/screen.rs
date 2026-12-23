@@ -512,6 +512,10 @@ impl Screen {
 
     /// The rows of a part in the column of the prompt.
     fn lines(&self, which: Which) -> Vec<Line> {
+        self.lines_in(which, &self.cx(which))
+    }
+
+    fn lines_in(&self, which: Which, cx: &Cx) -> Vec<Line> {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
             Which::Queue if self.focus == Which::Queue => false,
@@ -522,9 +526,9 @@ impl Screen {
         if hidden {
             return Vec::new();
         }
-        let (part, cx) = (&self.parts[which as usize], self.cx(which));
-        let mut lines = part.lines(&self.home, &cx);
-        let head = part.head(&self.home, &cx).or_else(|| {
+        let part = &self.parts[which as usize];
+        let mut lines = part.lines(&self.home, cx);
+        let head = part.head(&self.home, cx).or_else(|| {
             // A part that says nothing about its heading gets one with its name.
             let named = !matches!(which, Which::Prompt | Which::Setup);
             (named && !lines.is_empty()).then(|| Head::of(which))
@@ -561,7 +565,13 @@ impl Screen {
             let field = !head.is_empty() && self.parts[which as usize].open();
             return field || groups.iter().any(|group| !group.items.is_empty());
         }
-        !self.lines(which).is_empty()
+        // Only a list whose short form says something gets any rows. The room of the last frame
+        // may have been for more than there is by now.
+        let cx = Cx {
+            room: None,
+            ..self.cx(which)
+        };
+        !self.lines_in(which, &cx).is_empty()
     }
 
     /// The parts in the order in which the highlight walks through them. Sessions in columns
