@@ -642,6 +642,9 @@ pub struct Need {
     /// one key away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub care: bool,
+    /// It is about something that went wrong.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     pub reply: Reply,
     pub since: Secs,
     /// When the asker stops waiting. Nothing else ends by itself.
@@ -1408,8 +1411,8 @@ mod tests {
         });
         let need: Need = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(
-            (need.held.as_ref(), need.care, need.until),
-            (None, false, None)
+            (need.held.as_ref(), need.care, need.until, need.failed),
+            (None, false, None, false)
         );
         assert!(matches!(&need.reply, Reply::One { answers } if !answers[0].opens));
         assert_eq!(serde_json::to_value(&need).unwrap(), old);

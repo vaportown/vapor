@@ -67,6 +67,7 @@ fn need(id: &str, from: &str, text: &str, reply: Reply) -> Need {
         detail: None,
         held: None,
         care: false,
+        failed: false,
         reply,
         since: NOW - 240,
         until: None,
@@ -1061,6 +1062,28 @@ fn a_risky_request_has_no_answer_one_key_away() {
     read(&mut queue, &long, &cx(WIDE));
     assert_eq!(press(&mut queue, &long, &[Code::Enter]), say(CHOOSE));
     assert_eq!(press(&mut queue, &long, &[Code::Right, Code::Enter]), allow);
+}
+
+#[test]
+fn an_error_does_not_look_like_finished_work() {
+    let look = Need {
+        kind: NeedKind::Review,
+        ..login()
+    };
+    let error = Need {
+        failed: true,
+        ..look.clone()
+    };
+    let told = |need: Need| {
+        let home = home([need]);
+        let queue = entered(&home);
+        let first = first_row(&queue, &home);
+        (first, foot(&queue, &home, WIDE))
+    };
+    let row = |sign| format!(">{sign} Compare two libraries |Cdx · 4m");
+    let foot = |kind| format!("{kind} · The session  ↵ open");
+    assert_eq!(told(look), (row("✓"), foot("To look at")));
+    assert_eq!(told(error), (row("✗"), foot("Problem")));
 }
 
 #[test]

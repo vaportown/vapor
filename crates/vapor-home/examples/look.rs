@@ -492,8 +492,16 @@ fn needs() -> Home {
         reply: Reply::Pane,
         ..browser.clone()
     };
+    let error = Need {
+        id: "need-error".into(),
+        failed: true,
+        from: "Move billing to its own service".into(),
+        session: Some("s6".into()),
+        text: "The checks failed twice, so nothing was merged.".into(),
+        ..work.clone()
+    };
     home.needs.swap(1, 2);
-    home.needs.extend([login, work]);
+    home.needs.extend([login, work, error]);
     home
 }
 

@@ -404,6 +404,7 @@ fn page(cx: &Cx) -> usize {
 /// What an item is. Each sign says one thing.
 fn sign(need: &Need) -> Piece {
     let (tone, sign) = match need.kind {
+        _ if need.failed => (Tone::NeedsYou, "✗"),
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
         NeedKind::Permission => (Tone::Caution, "!"),
         NeedKind::Question => (Tone::Text, "?"),
@@ -428,6 +429,7 @@ const fn name(kind: NeedKind) -> (&'static str, &'static str) {
 /// The same for the foot, which has more room.
 const fn called(need: &Need) -> &'static str {
     match need.kind {
+        _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",
         NeedKind::Permission => "Permission",
         NeedKind::Question => "Question",
