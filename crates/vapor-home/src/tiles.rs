@@ -140,7 +140,7 @@ fn body(session: &Session, moments: &[Moment], cx: &Cx, height: usize) -> Vec<Li
 }
 
 /// The heading above the preview of a session: its title and its age, as in its row.
-pub(crate) fn head(session: &Session, home: &Home, cx: &Cx) -> Head {
+pub(crate) fn heading(session: &Session, home: &Home, cx: &Cx) -> Head {
     let title = session.title.width().min(headroom(session, cx));
     let title = Token::title(Tone::Title, &*session.title, title);
     let when = Token::new(Tone::Dim, updated(session, cx));
@@ -174,7 +174,7 @@ pub fn preview(
     about(rows, session, recent, (chapters, 0), home, cx, &plain)
 }
 
-/// The same under the [`head`], after a search or without one. `mark` puts the letters that
+/// The same under the [`heading`], after a search or without one. `mark` puts the letters that
 /// matched into pieces of their own, and the chapter with this number in the list is in view.
 pub(crate) fn found(
     session: &Session,

@@ -1215,7 +1215,7 @@ fn a_light_shade_follows_the_pointer_in_every_pane() {
         let rows = stage.screen.frame().rows.iter().filter(|row| row.shown);
         rows.map(|row| row.key.clone()).collect()
     };
-    for cols in [40, 54, 99] {
+    for cols in [40, 54, 91] {
         let mut stage = Stage::sized(cols, 40, &["s1", "s2"]);
         assert_eq!(shaded(&mut stage), [""; 0]);
         stage.point(Which::Sessions, "s2", 1_000);
