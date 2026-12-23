@@ -1,5 +1,7 @@
 # Speak a prompt
 
+This release has the voice switched off. The page describes what F2 does once it is on.
+
 Press F2 on Vapor's screen and speak. The words appear in the prompt, where you can edit them before you start the session. You need a Mac with macOS 26 or later, and Vapor has to run on that Mac.
 
 F2 also works under **Needs you**, in the field of **Other…** and of a question without choices. Enter sends the answer after the last words, and only to the request that you read.

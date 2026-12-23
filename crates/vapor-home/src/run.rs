@@ -53,6 +53,10 @@ impl Exit {
     }
 }
 
+/// Whether somebody can speak on this screen. While it is off, F2, `/voice`, and their rows on
+/// the page of keys don't exist.
+const VOICE: bool = false;
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The file that keeps the last screen and the unsent prompt. Without one, nothing is kept.
@@ -125,7 +129,7 @@ impl Options {
             folder: None,
             feed: None,
             usage_history: None,
-            voice: true,
+            voice: VOICE,
         }
     }
 }
