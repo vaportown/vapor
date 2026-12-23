@@ -72,6 +72,18 @@ pub fn runs(home: &Path, session: &str) -> bool {
     }
 }
 
+/// Whether the wrapper that claimed this session is the process `pid`, and still runs.
+pub fn holds(home: &Path, session: &str, pid: u32) -> bool {
+    // Reading takes no lock, so it never keeps another wrapper from its claim.
+    let read = || {
+        let mut mark = String::new();
+        let file = private_file::open_regular(&path(home, session)?)?;
+        file.take(32).read_to_string(&mut mark)?;
+        io::Result::Ok(mark)
+    };
+    read().is_ok_and(|mark| mark == pid.to_string()) && runs(home, session)
+}
+
 /// Closing the file would release it too, but not at once: a program that the daemon starts
 /// at this moment has a copy of it.
 fn release(file: &File) -> io::Result<()> {
@@ -98,6 +110,14 @@ fn starts(home: &Path) -> PathBuf {
     home.join(".local/state/vapor/starts")
 }
 
+fn path(home: &Path, session: &str) -> io::Result<PathBuf> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    if session.is_empty() || session.len() > 200 || !session.bytes().all(plain) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(starts(home).join(session))
+}
+
 fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
     let Some((mut file, mark)) = locked(home, session)? else {
         return Ok(None);
@@ -111,13 +131,9 @@ fn hold(home: &Path, session: &str, pid: u32) -> io::Result<Option<File>> {
 
 /// The session's file and what it holds, or nothing while another process has it.
 fn locked(home: &Path, session: &str) -> io::Result<Option<(File, String)>> {
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-    if session.is_empty() || session.len() > 200 || !session.bytes().all(plain) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let dir = starts(home);
-    private_file::create_dir(&dir, true)?;
-    let mut file = private_file::open(&dir.join(session), Create::OpenOrCreate)?;
+    let path = path(home, session)?;
+    private_file::create_dir(&starts(home), true)?;
+    let mut file = private_file::open(&path, Create::OpenOrCreate)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
@@ -156,10 +172,14 @@ mod tests {
         assert!(!fence(&home, session));
         assert!(!allow(&home, session).unwrap());
         assert!(runs(&home, session));
+        assert!(holds(&home, session, 11));
+        assert!(!holds(&home, session, 12));
         assert!(claim(&home, other, 12), "sessions don't share a claim");
         // Rex runs the same command again after a restart, and the session comes back.
         first.unwrap().unlock().unwrap();
         assert!(!runs(&home, session));
+        // Another program can have this process ID by now.
+        assert!(!holds(&home, session, 11));
         assert!(hold(&home, session, 13).unwrap().is_some());
         // Its client ran, so this opening can't be called one that never started.
         assert!(!fence(&home, session));
