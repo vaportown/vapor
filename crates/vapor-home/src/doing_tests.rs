@@ -65,13 +65,33 @@ fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
 }
 
 #[test]
-fn a_change_of_the_session_itself_stands_alone() {
-    let live = vec![
-        Live::Changing(Changing::Compacting),
-        Live::Doing("Editing upload_test.rs".into()),
-        Live::Beside(3),
+fn a_change_of_the_session_itself_stands_alone_in_every_state() {
+    let mut home = sample::busy();
+    let mut session = home.sessions[0].clone();
+    let states = [
+        SessionState::Working,
+        SessionState::NeedsYou,
+        SessionState::WaitingForUsage { until: None },
+        SessionState::Done,
     ];
-    assert_eq!(shown(live, 60), "Compacting its conversation");
+    for (change, words) in [
+        (Changing::Compacting, "Compacting its conversation"),
+        (Changing::Login("claude-b".into()), "Switching to Claude B"),
+    ] {
+        home.live = vec![Now {
+            id: session.id.clone(),
+            live: vec![
+                Live::Doing("Editing upload_test.rs".into()),
+                Live::Changing(change),
+                Live::Beside(3),
+            ],
+        }];
+        for state in states {
+            session.state = state;
+            assert_eq!(line(&session, &home, &cx(60), 60).text(), words);
+            assert_eq!(above(&session, &home, 60).unwrap().text(), words);
+        }
+    }
 }
 
 #[test]

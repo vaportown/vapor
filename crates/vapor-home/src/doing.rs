@@ -23,11 +23,14 @@ fn words(text: &str) -> Token {
 /// The row in this many cells. It is quiet, so that a change in it never holds up an answer.
 pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line {
     let live = home.live(&session.id);
+    if let Some(change) = change(live, home) {
+        return fit::line(vec![change], Vec::new(), width);
+    }
     let (left, right) = match session.state {
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => {
             (vec![words(&doing(session, home, cx))], Vec::new())
         }
-        SessionState::Working => now(session, live, home),
+        SessionState::Working => now(session, live),
         SessionState::Done | SessionState::Closed => {
             let mut left = pulls(live);
             if !session.summary.is_empty() {
@@ -48,8 +51,11 @@ pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line 
 /// while the words above it change.
 pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> {
     let live = home.live(&session.id);
+    if let Some(change) = change(live, home) {
+        return Some(fit::line(vec![change], Vec::new(), width));
+    }
     let (left, right) = match session.state {
-        SessionState::Working => now(session, live, home),
+        SessionState::Working => now(session, live),
         SessionState::Done | SessionState::Closed => (pulls(live), Vec::new()),
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => return None,
     };
@@ -62,15 +68,17 @@ fn pulls(live: &[Live]) -> Vec<Token> {
     pulls.flat_map(|live| told(live, 0)).collect()
 }
 
-/// What the client and the daemon say now. A change of the session itself stands alone.
-fn now(session: &Session, live: &[Live], home: &Home) -> (Vec<Token>, Vec<Token>) {
-    let change = live.iter().find_map(|live| match live {
-        Live::Changing(change) => Some(changing(change, home)),
+/// A change of the session itself stands alone, in every state. One that stopped at a limit still
+/// waits for usage while it moves to another login.
+fn change(live: &[Live], home: &Home) -> Option<Token> {
+    live.iter().find_map(|live| match live {
+        Live::Changing(change) => Some(words(&changing(change, home))),
         _ => None,
-    });
-    if let Some(change) = change {
-        return (vec![words(&change)], Vec::new());
-    }
+    })
+}
+
+/// What the client and the daemon say now.
+fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
     let mut left: Vec<Token> = Vec::new();
     let mut right = Vec::new();
     for live in live {
