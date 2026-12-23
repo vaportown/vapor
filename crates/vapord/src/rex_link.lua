@@ -29,7 +29,7 @@ for _, listener in ipairs(server.listeners or {}) do
     socket = (listener.addresses or {})[1]
   end
 end
-say({ up = { instance = server.instance_id, socket = socket } })
+say({ up = { socket = socket } })
 
 -- Where each pane of a layer starts, so that Vapor lists a tab's panes in reading order.
 local function corners(node, at)
@@ -62,13 +62,12 @@ local function read_tabs(group)
 end
 
 -- `fresh` marks the groups that haven't changed since they were read.
-local tabs_of, fresh, waiting, last = {}, {}, false, nil
+local tabs_of, fresh, placed, waiting, last = {}, {}, {}, false, nil
 
-local function report()
-  waiting = false
+local function read()
   local answer = rex.call("session.list")
   if not answer then return end
-  local groups, kept = {}, {}
+  local groups, kept, now = {}, {}, {}
   for _, session in ipairs(answer.sessions or {}) do
     local id = session.session_id
     if not fresh[id] then
@@ -76,9 +75,29 @@ local function report()
       tabs_of[id] = read_tabs(id)
     end
     kept[id] = tabs_of[id]
+    for _, tab in ipairs(kept[id]) do
+      for _, pane in ipairs(tab.panes or {}) do now[pane.block] = true end
+    end
     groups[#groups + 1] = { id = id, name = session.label, tabs = list(kept[id]) }
   end
   tabs_of = kept
+  return groups, now
+end
+
+local function report()
+  waiting = false
+  local groups, now = read()
+  if not groups then return end
+  -- A pane that moved to another group isn't closed, but the group it left may say so first.
+  for block in pairs(placed) do
+    if not now[block] then
+      fresh = {}
+      groups, now = read()
+      break
+    end
+  end
+  if not groups then return end
+  placed = now
   local text = rex.json.encode(groups)
   if text ~= last then
     last = text
@@ -123,30 +142,67 @@ function run.focus(ask)
   return { shown = false, why = refused }
 end
 
+local function process(group, block)
+  return rex.call("block.method", { session_id = group, block_id = block, method = "process" }) or {}
+end
+
+-- An empty group. Its tabs come one by one, so that a repeated key can't bring back a tab that
+-- belongs to another session.
+function run.group(ask)
+  local made, why = rex.call("session.create", { label = ask.name, idempotency_key = ask.key })
+  return made and { group = made.session_id }, why
+end
+
 function run.open(ask)
-  local tab = {
-    window_label = ask.title,
-    layout = { block = {
-      flavor = "com.superlogical.terminal.shell",
-      label = ask.title,
-      -- An error that ends the client stays readable.
-      options = { cwd = ask.folder, command = ask.command, exit = { on_completion = false } },
-    } },
-  }
-  if ask.group then
-    tab.session_id, tab.focus, tab.idempotency_key = ask.group, false, ask.key
-    local made, why = rex.call("session.new_window", tab)
-    return made and { group = ask.group, block = made.block_ids[1] }, why
+  local layout = { block = {
+    flavor = "com.superlogical.terminal.shell",
+    label = ask.title,
+    -- An error that ends the client stays readable.
+    options = { cwd = ask.folder, command = ask.command, exit = { on_completion = false } },
+  } }
+  local old = ask.instead
+  if old then
+    -- A pane whose program has ended makes room for the new one.
+    local was = process(old.group, old.block)
+    local made = was.last_exit and not was.child and rex.call("session.new_split", {
+      session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
+      layout = layout, focus = false, idempotency_key = ask.key,
+    })
+    if made then
+      rex.call("block.close", { session_id = old.group, block_id = old.block })
+      return { group = old.group, block = made.block_ids[1] }
+    end
   end
-  local made, why = rex.call("session.create", {
-    label = ask.name, initial_windows = { tab }, idempotency_key = ask.key,
+  local made, why = rex.call("session.new_window", {
+    session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
+    idempotency_key = ask.key,
   })
-  return made and { group = made.session_id, block = made.initial_windows[1].block_ids[1] }, why
+  return made and { group = ask.group, block = made.block_ids[1] }, why
 end
 
 function run.close(ask)
   local closed, why = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
+  if closed and ask.tidy then
+    local view = rex.call("session.view", { session_id = ask.group })
+    if view and #(view.windows or {}) == 0 then
+      rex.call("session.destroy", { session_id = ask.group })
+    end
+  end
   return closed and {}, why
+end
+
+-- A program that was started in a pane can register from somewhere else, such as tmux. So the
+-- pane gets the title only while the session's own process is in front.
+function run.label(ask)
+  local front = process(ask.group, ask.block).foreground
+  if not front or front.pid ~= ask.pid then return {} end
+  local written, why = rex.call("session.set_block_label", {
+    session_id = ask.group, block_id = ask.block, label = ask.label,
+  })
+  if written and ask.tab then
+    rex.call("session.set_window_label", { session_id = ask.group, window_id = ask.tab, label = ask.label })
+  end
+  return written and { written = true }, why
 end
 
 local text = ""

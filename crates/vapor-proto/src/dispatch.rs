@@ -1,6 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
+use crate::home::{Effort, Family};
 use crate::{HostId, ProviderKind};
 use serde::{Deserialize, Serialize};
 
@@ -197,6 +198,22 @@ pub struct RoutedDispatchResponse {
 #[must_use]
 pub fn usable_launch_id(id: &str) -> bool {
     !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+/// The model a session was started with. A session that a person started in a terminal has none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    pub family: Family,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+impl Started {
+    pub const FACET: &str = "vapor.choice";
+
+    pub fn of(task: &crate::TaskRecord) -> Option<Self> {
+        serde_json::from_value(task.facets.get(Self::FACET)?.clone()).ok()
+    }
 }
 
 impl crate::TaskRecord {
