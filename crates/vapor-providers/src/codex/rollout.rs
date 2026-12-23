@@ -3,7 +3,7 @@
 
 //! The files in which Codex keeps a conversation, and their copies for another login.
 
-use crate::claude::{Placement, place_file, undo_placement};
+use crate::claude::{Placement, replace_file, undo_placement};
 use crate::conversation::read_first_json_record;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
@@ -181,7 +181,8 @@ fn bases(profile: &Path, file: &Path) -> Option<Vec<(PathBuf, u64)>> {
 /// with the files that it builds on, so that `codex resume <id>` finds all of it there.
 ///
 /// A login that had the conversation before remembers its file and opens that one. So another
-/// file with later turns would stay unread there, and the conversation is refused.
+/// file with later turns would stay unread there, and the conversation is refused. A copy that
+/// goes on from here stays as it is.
 pub fn place_conversation(
     source: &Path,
     target: &Path,
@@ -227,10 +228,16 @@ pub fn place_conversation(
             copies.push((source.join(base), to));
         }
     }
-    copies.push((source.join(&file), target.join(&file)));
+    let (from, to) = (source.join(&file), target.join(&file));
+    // A client that only opened the conversation can have written to it. So a newer copy can
+    // lack the last turns.
+    let len = fs::metadata(&from).map_or(u64::MAX, |found| found.len());
+    if !starts_alike(&from, &to, len) {
+        copies.push((from, to));
+    }
     let mut placed: Vec<Placement> = Vec::new();
     for (from, to) in &copies {
-        match place_file(from, to, id, now_secs) {
+        match replace_file(from, to, id, now_secs) {
             Ok(placement) => placed.push(placement),
             Err(err) => {
                 for placement in placed.iter().rev() {
@@ -378,10 +385,17 @@ mod tests {
         assert_eq!(undo_placement(&back), Undone::Removed);
         assert_eq!(read(&a), format!("{}one\n", meta(ID, "")));
 
-        // On its own login nothing is written, and a newer copy stays.
-        assert_eq!(place_conversation(&a, &a, ID, 9), Ok(Vec::new()));
-        assert_eq!(place(&a, &b, 9).wrote, None);
+        // On its own login nothing is written, and a copy that goes on from here stays.
+        for to in [&a, &b] {
+            assert_eq!(place_conversation(&a, to, ID, 9), Ok(Vec::new()));
+        }
         assert_eq!(read(&b), longer);
+
+        // A client that opened the copy wrote to it after the last turn elsewhere.
+        write(&a.join(&file), &format!("{longer}four\n"), 3_000);
+        write(&b.join(&file), &format!("{longer}opened\n"), 4_000);
+        place(&a, &b, 78);
+        assert_eq!(read(&b), read(&a));
     }
 
     /// The other conversation that the one in [`built`] started from.

@@ -8303,6 +8303,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .model
             .as_deref()
             .filter(|_| !foreign && kept.is_none());
+        // Nobody sees what a later client asks at its start, or one that opens by itself.
+        if account.provider == ProviderKind::Codex
+            && (!include_initial_prompt || self.opens().is_some())
+            && let Some(profile) = provider_config_dir(account, account.provider)
+            && let Some(setting) = codex::declines_newer_models(&profile)
+        {
+            extra.splice(0..0, setting);
+        }
         let mut spec = adapter.build_spawn_spec(account, &self.config.cwd, model, &extra)?;
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec

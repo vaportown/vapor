@@ -1517,6 +1517,8 @@ mod tests {
             if kind == ProviderKind::Codex {
                 let words = vapor_providers::codex::NO_UPDATE_QUESTION;
                 primed.argv.splice(0..0, words.map(str::to_owned));
+                let declined = ["-c", r#"notice.model_migrations={"a"="b"}"#];
+                primed.argv.splice(0..0, declined.map(str::to_owned));
             }
             vapor_providers::primer::apply(kind, &mut primed, Some(home.path()));
             assert_ne!(primed.argv, plain.argv, "{argv:?} got the primer");

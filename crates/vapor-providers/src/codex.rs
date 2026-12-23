@@ -34,6 +34,25 @@ pub const NO_UPDATE_QUESTION: [&str; 2] = ["-c", "check_for_update_on_startup=fa
 /// client. Vapor opens it for the person, so it goes on in its own.
 pub const STAYS_IN_ITS_FOLDER: [&str; 2] = ["-c", "tui.resume_cwd=\"session\""];
 
+/// The setting in which Codex keeps the newer models that the person declined.
+pub(crate) const DECLINED_MODELS: &str = "notice.model_migrations=";
+
+/// Codex asks at its start whether to leave a model that has a newer one, in each login anew.
+/// A client that starts out of sight can't ask, and the session keeps its model. The login's
+/// own list names the newer ones.
+#[must_use]
+pub fn declines_newer_models(profile: &Path) -> Option<[String; 2]> {
+    let list = fs::read(profile.join("models_cache.json")).ok()?;
+    let list: serde_json::Value = serde_json::from_slice(&list).ok()?;
+    let newer = list["models"].as_array()?.iter().filter_map(|model| {
+        // TOML quotes a name as JSON does.
+        let (old, new) = (&model["slug"], &model["upgrade"]["model"]);
+        (old.is_string() && new.is_string()).then(|| format!("{old}={new}"))
+    });
+    let newer = newer.collect::<Vec<_>>().join(",");
+    (!newer.is_empty()).then(|| ["-c".into(), format!("{DECLINED_MODELS}{{{newer}}}")])
+}
+
 /// Keep the current model when Codex approaches its usage limit.
 pub const NO_MODEL_NUDGE: [&str; 2] = ["-c", "notice.hide_rate_limit_model_nudge=true"];
 

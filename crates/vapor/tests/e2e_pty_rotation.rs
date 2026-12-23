@@ -444,6 +444,15 @@ mod unix_e2e {
     }
 
     /// Writes a whole screen frame to a file a mock CLI can `cat`, and returns its path.
+    /// Gives `login` another file of the conversation that the first login has. Codex would open
+    /// that one, so a move there starts a new conversation with a handoff.
+    fn has_another_state_of_it(login: &Path) {
+        let day = login.join("sessions/2026/12/11");
+        fs::create_dir_all(&day).unwrap();
+        let name = "rollout-2026-12-11T00-00-00-11111111-2222-4333-8444-000000000001.jsonl";
+        fs::write(day.join(name), "{}\n").unwrap();
+    }
+
     fn frame_file(dir: &Path, name: &str, frame: &str) -> String {
         let path = dir.join(format!("{name}.frame"));
         fs::write(&path, frame).unwrap();
@@ -9536,6 +9545,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         fs::create_dir_all(&handoff_dir).unwrap();
         fs::create_dir_all(&sessions_day).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
+        has_another_state_of_it(&cfg_b);
 
         // A regular Codex harness without a folder uses CODEX_HOME or ~/.codex.
         // Bind this launcher to the profile that holds the synthetic conversation.
@@ -10919,6 +10929,7 @@ perl -0777 -e '
         store.upsert_account(codex).unwrap();
         if chain {
             fs::create_dir_all(&other).unwrap();
+            has_another_state_of_it(&other);
             let mut second =
                 make_claude_account(if paid { "claude:b" } else { "codex:b" }, "B", &other);
             if !paid {
@@ -11981,7 +11992,8 @@ sleep 30
 
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. At each limit the next login opens the same conversation. Codex shows
-    /// the old refusal there again, and that isn't a new one.
+    /// the old refusal there again, and that isn't a new one. Nobody could answer a question about
+    /// a newer model or about the folder there.
     fn real_pty_codex_goes_on_in_the_same_conversation_on_each_login() {
         const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
         let dir = unique_temp_dir("codex-same-conversation");
@@ -11991,6 +12003,9 @@ sleep 30
         for (id, age_secs) in [("codex:a", 3_600), ("codex:b", 0), ("codex:c", 1_800)] {
             let profile = dir.join(id.replace(':', "-"));
             fs::create_dir_all(&profile).unwrap();
+            let models = serde_json::json!({"models":[{"slug":"gpt-6.3-astra","upgrade":null},
+                {"slug":"gpt-5.6-sol","upgrade":{"model":"gpt-6.2-sol"}}]});
+            fs::write(profile.join("models_cache.json"), models.to_string()).unwrap();
             let mut account = make_claude_account(id, id, &profile);
             account.provider = ProviderKind::Codex;
             account.usage = Some(claude_reading(age_secs, 50, 50));
@@ -12040,6 +12055,7 @@ sleep 15
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+        config.primer = false;
         config.extra_args = ["resume", ID, "Finish the export."]
             .map(str::to_owned)
             .to_vec();
@@ -12058,8 +12074,11 @@ sleep 15
         let starts: Vec<_> = starts.lines().collect();
         assert_eq!(starts.len(), 3, "{starts:?}\n{screen}");
         assert!(starts[0].starts_with("codex-b: "), "{starts:?}");
+        let declines = r#" -c notice.model_migrations={"gpt-5.6-sol"="gpt-6.2-sol"} "#;
+        assert!(!starts[0].contains(declines), "{starts:?}");
         for start in &starts[1..] {
             let opens = format!(r#" -c tui.resume_cwd="session" resume {ID}"#);
+            assert!(start.contains(declines), "{starts:?}");
             assert!(start.ends_with(&opens), "{starts:?}");
         }
         assert_eq!(outcome.exit_code, 0, "{screen}");

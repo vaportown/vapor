@@ -766,43 +766,46 @@ pub fn place_conversation(
     if !is_conversation_id(id) {
         return Err(format!("`{id}` is not a Claude conversation id"));
     }
-    place_file(
-        &conversation_path(source, cwd, id),
-        &conversation_path(target, cwd, id),
-        id,
-        now_secs,
-    )
-}
-
-/// Copies the file of conversation `id` from `from` to `to`, as [`place_conversation`] says.
-pub(crate) fn place_file(
-    from: &Path,
-    to: &Path,
-    id: &str,
-    now_secs: u64,
-) -> Result<Placement, String> {
+    let from = conversation_path(source, cwd, id);
+    let to = conversation_path(target, cwd, id);
     let modified = |path: &Path| {
         fs::symlink_metadata(path)
             .ok()
             .filter(|m| m.file_type().is_file())
             .map(|m| m.modified().unwrap_or(SystemTime::UNIX_EPOCH))
     };
-    let (have, want) = (modified(to), modified(from));
+    let (have, want) = (modified(&to), modified(&from));
+    if have.is_none() && want.is_none() {
+        return Err(format!(
+            "conversation {id} was not found at {}",
+            from.display()
+        ));
+    }
+    if have >= want {
+        return Ok(Placement {
+            path: to,
+            wrote: None,
+            moved_aside: None,
+            source: from,
+        });
+    }
+    replace_file(&from, &to, id, now_secs)
+}
+
+/// Copies the file `from` of conversation `id` to `to`. What was there stays beside it.
+pub(crate) fn replace_file(
+    from: &Path,
+    to: &Path,
+    id: &str,
+    now_secs: u64,
+) -> Result<Placement, String> {
     let mut placement = Placement {
         path: to.to_owned(),
         wrote: None,
         moved_aside: None,
         source: from.to_owned(),
     };
-    if from == to || want.is_none() {
-        return have
-            .map(|_| placement)
-            .ok_or_else(|| format!("conversation {id} was not found at {}", from.display()));
-    }
-    if have >= want {
-        return Ok(placement);
-    }
-    if have.is_some() {
+    if to.symlink_metadata().is_ok_and(|had| had.is_file()) {
         let mut kept = to.as_os_str().to_owned();
         kept.push(format!(".before-resume-{now_secs}"));
         let kept = PathBuf::from(kept);
