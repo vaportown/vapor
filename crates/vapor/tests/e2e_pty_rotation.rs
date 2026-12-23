@@ -7932,7 +7932,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         });
         config.initial_prompt = Some(CONTINUE_PROMPT.into());
         let (family, effort) = (Family::Opus, None);
-        config.started = Some((dir.to_path_buf(), Started { family, effort }));
+        config.started = Some((dir.to_path_buf(), Started::new(family, effort)));
         let clients = [script_a, script_b].map(|file| file.to_string_lossy().into_owned());
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, pool)

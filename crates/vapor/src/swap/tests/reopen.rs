@@ -144,7 +144,7 @@ fn a_session_opens_again_although_no_login_has_room() {
                     &[("full", "sonnet", sonnet, &[]), ("free", "opus", opus, &[])],
                 );
                 let (family, effort) = (Family::Opus, None);
-                config.started = Some((dir.to_path_buf(), Started { family, effort }));
+                config.started = Some((dir.to_path_buf(), Started::new(family, effort)));
             }
             "a new session" => config.resume = None,
             _ => {}
