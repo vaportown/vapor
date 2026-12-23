@@ -587,16 +587,20 @@ mod unix_e2e {
             r#"#!/bin/sh
 case "$*" in
     --version) echo 'codex-cli 0.181.0'; exit 0 ;;
+    *'developer_instructions='*'features list') echo primer >> "$0.probes" ;;
     *'features list') echo "$*" >> "$0.probes" ;;
     *'app-server'*) exit 2 ;;
     *) echo "$*" >> "$CODEX_HOME/started" ;;
 esac
 case "$*" in
+    *'developer_instructions='*)
+        echo 'Error: unknown configuration field `developer_instructions` for -c/--config.' >&2
+        exit 1 ;;
     *'check_for_update_on_startup='*)
         echo 'Error: unknown configuration field `check_for_update_on_startup` for -c/--config.' >&2
         exit 1 ;;
     *'notice.hide_rate_limit_model_nudge='*)
-        echo 'Error: unknown configuration field `notice.hide_rate_limit_model_nudge` for -c/--config.' >&2
+        echo 'Error: unknown configuration field `notice` for -c/--config.' >&2
         exit 1 ;;
     *'sandbox_mode='*)
         echo 'Error: unknown configuration field `sandbox_mode` for -c/--config.' >&2
@@ -618,7 +622,6 @@ esac
                 )
                 .args([
                     "codex",
-                    "--no-primer",
                     "--approvals",
                     mode,
                     "-c",
@@ -630,6 +633,7 @@ esac
                 .unwrap()
         };
         // Each invocation has a fresh process cache. The second uses the saved answer.
+        let warning = "This Codex doesn't take Vapor's instructions, so its agent doesn't know Vapor's commands.";
         for prompt in ["first", "second"] {
             let output = launch("off", prompt);
             assert!(
@@ -637,10 +641,13 @@ esac
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let pane = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(pane.matches(warning).count(), 1, "{pane}");
         }
         assert_eq!(
             fs::read_to_string(home.join("codex.probes")).unwrap(),
             concat!(
+                "primer\n",
                 "-c check_for_update_on_startup=false -c notice.hide_rate_limit_model_nudge=true features list\n",
                 "-c notice.hide_rate_limit_model_nudge=true features list\n",
             )
@@ -649,6 +656,7 @@ esac
         let blocked = launch("auto", "third");
         let why = String::from_utf8_lossy(&blocked.stderr);
         assert!(!blocked.status.success());
+        assert!(!String::from_utf8_lossy(&blocked.stdout).contains(warning));
         assert!(
             why.contains("sandbox_mode") && why.contains("0.181.0"),
             "{why}"

@@ -1032,7 +1032,7 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
     config.pace = pace;
     let now = Instant::now();
     let mut keep = keeper::Keeper::new(keeper::Kind::Own, CONTINUE_PROMPT, 0, now);
-    keep.wrote(true, false, now);
+    keep.wrote(Some(pty.last_change), false, now);
     pty.keeper = Some(Box::new(keep));
     let mut tick = |pty: &mut LivePty, seconds| {
         pty.keep_prompt(
@@ -1079,24 +1079,104 @@ fn a_minute_of_redraws_and_a_question_do_not_spend_the_first_enter() {
 }
 
 #[test]
-fn only_a_readable_record_and_twenty_idle_seconds_allow_one_replacement_paste() {
+fn a_paste_drawn_after_forty_five_seconds_is_typed_and_sent_once() {
+    check_late_paste(PasteResponse::LateEcho);
+}
+
+#[test]
+fn a_silent_client_gets_no_second_paste_before_or_after_the_deadline() {
+    check_late_paste(PasteResponse::Silent);
+}
+
+#[test]
+fn a_redraw_or_record_growth_allows_one_replacement_paste() {
+    check_late_paste(PasteResponse::Welcome);
+    check_late_paste(PasteResponse::LogGrew);
+}
+
+#[test]
+fn a_lost_paste_is_retried_once_with_a_three_megabyte_record() {
+    check_late_paste(PasteResponse::LongHistory);
+}
+
+#[test]
+fn a_logged_prompt_before_a_burst_of_tool_output_prevents_a_second_paste() {
+    check_late_paste(PasteResponse::LoggedBurst);
+}
+
+#[test]
+fn a_first_handoff_can_retry_after_a_redraw_before_antigravity_creates_its_log() {
+    check_late_paste(PasteResponse::FirstTurn);
+}
+
+enum PasteResponse {
+    LateEcho,
+    Silent,
+    Welcome,
+    LogGrew,
+    LongHistory,
+    LoggedBurst,
+    FirstTurn,
+}
+
+fn check_late_paste(response: PasteResponse) {
+    use vapor_vt::samples::{ANTIGRAVITY_IDLE, CODEX_IDLE, CODEX_WORKING};
+    let text = "Run the checks";
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("rollout.jsonl");
     let (mut pty, _tx, written, pace) = idle_handoff_client();
-    pty.provider = ProviderKind::Codex;
-    pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+    let first_turn = matches!(response, PasteResponse::FirstTurn);
+    let (provider, idle, kind) = if first_turn {
+        (
+            ProviderKind::Antigravity,
+            ANTIGRAVITY_IDLE,
+            keeper::Kind::Handoff,
+        )
+    } else {
+        (ProviderKind::Codex, CODEX_IDLE, keeper::Kind::Queued)
+    };
+    pty.provider = provider;
+    pty.draw(idle.as_bytes());
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let mut reader = FailureReader::new(&pty, "/work");
-    reader.child_pid = Some(42);
-    reader.probed_output = Some(pty.last_change);
-    reader.tree_path = Some(log.clone());
+    let clean = "{\"type\":\"session_meta\"}\n";
+    if first_turn {
+        reader.child_pid = None;
+        reader.native_id = None;
+        reader.agy_brain = Some(dir.path().to_owned());
+    } else {
+        reader.child_pid = Some(42);
+        reader.tree_path = Some(log.clone());
+        if matches!(response, PasteResponse::LongHistory) {
+            let large = "x".repeat(3 * 1024 * 1024);
+            fs::write(
+                &log,
+                format!("{{\"type\":\"response_item\",\"data\":\"{large}\"}}\n{clean}"),
+            )
+            .unwrap();
+        } else {
+            fs::write(&log, clean).unwrap();
+        }
+    }
     let mut config = RunnerConfig::new(pty.provider, "/work");
     config.pace = pace;
     let now = Instant::now();
-    let mut keep = keeper::Keeper::new(keeper::Kind::Queued, "Run the checks", 0, now);
-    keep.wrote(true, false, now);
+    let mut keep = keeper::Keeper::new(kind, text, 0, now);
+    assert!(
+        pty.write_handoff_part(
+            text.as_bytes(),
+            &mut io::sink(),
+            false,
+            Duration::ZERO,
+            |_| true
+        )
+        .unwrap()
+    );
+    keep.wrote(pty.paste_screen.take(), false, now);
     pty.keeper = Some(Box::new(keep));
     let mut tick = |pty: &mut LivePty, seconds| {
+        // The Codex writer stays open through every redraw.
+        reader.probed_output = Some(pty.last_change);
         pty.keep_prompt(
             &mut io::sink(),
             router.selection(),
@@ -1107,26 +1187,89 @@ fn only_a_readable_record_and_twenty_idle_seconds_allow_one_replacement_paste() 
         )
         .unwrap()
     };
-    let clean = "{\"type\":\"session_meta\"}\n";
-    fs::write(&log, clean).unwrap();
     tick(&mut pty, 0);
+    pty.draw(b"\x1b]0;title only\x07");
+    if matches!(response, PasteResponse::Welcome) {
+        pty.draw(CODEX_IDLE.replace("Done.", "Welcome.").as_bytes());
+    }
     tick(&mut pty, 19);
-    fs::write(&log, "{\"type\":").unwrap();
+    assert_eq!(written.text(), text);
+    if matches!(response, PasteResponse::Welcome) {
+        // Even a visible redraw cannot authorize a retry on a partial record.
+        fs::write(&log, format!("{clean}{{\"type\":")).unwrap();
+    } else if matches!(
+        response,
+        PasteResponse::Silent | PasteResponse::LateEcho | PasteResponse::LogGrew
+    ) {
+        // Rewriting the same bytes is not growth.
+        fs::write(&log, clean).unwrap();
+    }
     tick(&mut pty, 20);
-    assert!(written.text().is_empty());
-    fs::write(&log, clean).unwrap();
-    tick(&mut pty, 21);
+    assert_eq!(written.text(), text);
+    match response {
+        PasteResponse::LateEcho => {
+            for second in 21..45 {
+                assert!(tick(&mut pty, second) == keeper::Update::Waiting);
+            }
+            assert_eq!(written.text(), text);
+            pty.draw(
+                CODEX_IDLE
+                    .replace("Ask Codex to do anything", text)
+                    .as_bytes(),
+            );
+            assert!(tick(&mut pty, 45) == keeper::Update::Enter(keeper::Kind::Queued));
+            pty.draw(CODEX_WORKING.as_bytes());
+            assert!(tick(&mut pty, 46) == keeper::Update::Accepted(keeper::Kind::Queued));
+            assert_eq!(written.text(), format!("{text}\r"));
+            assert!(pty.keeper.is_none());
+            return;
+        }
+        PasteResponse::Silent => {
+            assert!(tick(&mut pty, 599) == keeper::Update::Waiting);
+            assert!(pty.blocked_handoff.is_none());
+            assert!(tick(&mut pty, 600) == keeper::Update::Notice);
+            assert!(tick(&mut pty, 601) == keeper::Update::Waiting);
+            assert!(pty.blocked_handoff.is_some());
+            assert_eq!(written.text(), text);
+            return;
+        }
+        PasteResponse::FirstTurn | PasteResponse::LongHistory => {
+            pty.draw(idle.replace("\x1b[H", "\x1b[HWelcome.\r\n").as_bytes());
+        }
+        PasteResponse::LoggedBurst => {
+            let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+            let tool = serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"x".repeat(DEFAULT_TAIL_BYTES)}});
+            fs::write(&log, format!("{clean}{user}\n{tool}\n{clean}")).unwrap();
+            assert!(tick(&mut pty, 22) == keeper::Update::Accepted(kind));
+            assert!(pty.keeper.is_none());
+            assert_eq!(written.text(), text);
+            return;
+        }
+        PasteResponse::Welcome => fs::write(&log, clean).unwrap(),
+        PasteResponse::LogGrew => {
+            fs::write(&log, format!("{clean}{{\"type\":")).unwrap();
+            tick(&mut pty, 21);
+            assert_eq!(written.text(), text);
+            fs::write(&log, clean.repeat(2)).unwrap();
+        }
+    }
     tick(&mut pty, 22);
     tick(&mut pty, 43);
-    assert_eq!(written.text(), "Run the checks\r");
+    let expected = format!("{text}{text}\r");
+    assert_eq!(written.text(), expected);
     assert!(pty.blocked_handoff.is_none());
     assert!(tick(&mut pty, 600) == keeper::Update::Notice);
     assert!(tick(&mut pty, 601) == keeper::Update::Waiting);
     assert!(pty.blocked_handoff.is_some());
-    pty.draw(vapor_vt::samples::CODEX_WORKING.as_bytes());
+    let working = if first_turn {
+        vapor_vt::samples::ANTIGRAVITY_WORKING
+    } else {
+        CODEX_WORKING
+    };
+    pty.draw(working.as_bytes());
     assert!(matches!(tick(&mut pty, 602), keeper::Update::Accepted(_)));
     assert!(pty.blocked_handoff.is_none());
-    assert_eq!(written.text(), "Run the checks\r");
+    assert_eq!(written.text(), expected);
 }
 
 #[test]
@@ -1154,7 +1297,7 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
         fs::write(&log, format!("{user}\n")).unwrap();
         let now = Instant::now();
         let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
-        keep.wrote(true, true, now);
+        keep.wrote(Some(pty.last_change), true, now);
         pty.keeper = Some(Box::new(keep));
         let router = InputRouter::new(Arc::clone(&pty.writer));
         let config = RunnerConfig::new(pty.provider, "/work");
