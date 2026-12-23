@@ -3307,3 +3307,27 @@ fn walk(cases: u32) {
         prop_assert_eq!(followed.map_err(|why| format!("{why}, {size:?}, after {acts:?}")), Ok(()));
     });
 }
+
+/// Someone who speaks and then moves to another answer means that one.
+// [queue.person-answers]
+#[test]
+fn an_enter_on_another_answer_sends_that_answer_and_not_the_words() {
+    let reply = Reply::One {
+        answers: answers(&[("yes", "Yes"), ("no", "No"), ("other", "Other…")]),
+    };
+    let home = home([need("go", "Go on", "Go on with it?", reply)]);
+    let voice = Voice::pretend();
+    let mut queue = Queue::default().with_voice(voice.clone(), true);
+    queue.enter(From::Above, &home, &cx(WIDE));
+    press(&mut queue, &home, &[Code::Right, Code::Right, Code::F2]);
+    assert_eq!(hear(&mut queue, &home, &voice, &[LISTENS, DRAFT]), None);
+    for code in [Code::Up, Code::Left] {
+        press(&mut queue, &home, &[code]);
+        eprintln!("after {code:?}, the voice is {:?}", voice.now().state);
+        eprintln!("{}", draw(&queue, &home, WIDE));
+        eprintln!("{}", foot(&queue, &home, WIDE));
+    }
+    let did = press(&mut queue, &home, &[Code::Enter]);
+    let later = hear(&mut queue, &home, &voice, &[WORDS, OVER]);
+    assert_eq!((did, later), (answer("go", Given::One("no".into())), None));
+}
