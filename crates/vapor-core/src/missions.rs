@@ -304,7 +304,7 @@ pub struct Trouble {
     /// Why the last one failed. The next one reads this.
     pub why: String,
     pub retry_at: Option<Secs>,
-    /// The newest log entry when the last one failed.
+    /// The end of the log when the last failed turn began.
     pub read: u64,
 }
 
@@ -798,10 +798,16 @@ impl<'a> View<'a> {
         let mut work = Work::new(self);
         work.step.manager.turn = None;
         if work.active() {
+            // A new decision invalidates the answer. A failed attempt still
+            // counts toward the warning and the delay between retries.
+            let stale = work.void(turn);
+            if stale {
+                work.retry_turn();
+            }
             match outcome {
-                _ if work.void(turn) => work.retry_turn(),
                 Outcome::Limit => {}
                 Outcome::Failed(why) => work.trouble(turn, why),
+                Outcome::Answer(..) if stale => {}
                 Outcome::Answer(answer, next) => {
                     if let Err(why) = work.apply(turn, &answer, next) {
                         work = Work::new(self);
@@ -1775,7 +1781,8 @@ impl<'a> Work<'a> {
     fn trouble(&mut self, turn: &Turn, why: String) {
         let trouble = &mut self.step.manager.trouble;
         trouble.failed += 1;
-        trouble.read = self.view.mission.last_line;
+        // An edit that arrived during this attempt still needs its first try.
+        trouble.read = turn.read;
         if !trouble.logins.contains(&turn.login) {
             trouble.logins.push(turn.login.clone());
         }

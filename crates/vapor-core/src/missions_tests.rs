@@ -758,9 +758,30 @@ fn a_note_that_arrives_during_a_failed_turn_still_gets_one_try() {
     bed.fails();
     bed.write(Author::Person, EntryKind::Message, "Check the links.");
     bed.fails();
+    assert_eq!(bed.manager.trouble.failed, 3);
+    assert_eq!(bed.asks[0].key, FAILING);
     assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
     bed.wait(WRITING);
     assert_eq!(bed.turn().id, 4);
+    bed.fails();
+    assert_eq!(bed.mission.check_at, Some(bed.now + 2 * HOUR));
+}
+
+#[test]
+fn an_edit_during_a_failure_gets_a_turn_when_the_worker_is_busy_again() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(REST);
+    bed.fails();
+    bed.fails();
+    bed.does(W1, Doing::Working);
+    bed.write(Author::Chat, EntryKind::Decision, "Changed the folder.");
+    bed.fails();
+    assert_eq!(bed.manager.trouble.failed, 3);
+    assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
+    bed.wait(WRITING);
+    assert_eq!(bed.turn().read, bed.mission.last_line);
     bed.fails();
     assert_eq!(bed.mission.check_at, Some(bed.now + 2 * HOUR));
 }
