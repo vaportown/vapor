@@ -72,7 +72,7 @@ pub struct NewEntry {
     pub kind: EntryKind,
     pub text: String,
     pub session: Option<String>,
-    /// The same key in the same mission is written once.
+    /// A caller's key is unique within its session and the destination mission.
     pub key: Option<String>,
 }
 
@@ -340,10 +340,20 @@ fn unread(conn: &SqliteConn, mission: &MissionRecord, through: u64) -> Result<Ve
 
 /// Adds an entry and returns its number. An entry whose key is already there is left alone.
 fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64, String> {
+    append_with_key(conn, id, new, new.key.clone(), now)
+}
+
+fn append_with_key(
+    conn: &SqliteConn,
+    id: &str,
+    new: &NewEntry,
+    key: Option<String>,
+    now: Secs,
+) -> Result<u64, String> {
     if new.text.trim().is_empty() || new.text.len() > MAX_TEXT {
         return Err("A log entry has 1 to 65,536 bytes of text.".into());
     }
-    if let Some(key) = &new.key
+    if let Some(key) = &key
         && let Some(row) = conn
             .query_cached(
                 "SELECT seq FROM mission_log WHERE request_id=?1 AND mission_id=?2",
@@ -365,7 +375,7 @@ fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64,
                 word(&new.kind)?.into(),
                 new.text.trim_end().into(),
                 new.session.clone().into(),
-                new.key.clone().into(),
+                key.into(),
             ],
         )?
         .first()
@@ -642,7 +652,7 @@ impl VaporStore {
         self.write_missions(|conn| {
             if let Some(row) = conn
                 .query_cached(
-                    "SELECT mission_id FROM mission_log WHERE request_id=?1",
+                    "SELECT mission_id FROM mission_log WHERE request_id=?1 AND kind='brief'",
                     &[key.as_str().into()],
                 )?
                 .first()
@@ -762,9 +772,17 @@ impl VaporStore {
 
     /// Adds an entry and returns its number. The manager reads it on its next turn.
     pub fn add_to_mission(&self, id: &str, new: &NewEntry, now: Secs) -> Result<u64, String> {
+        // The daemon supplies the author and session. Only Vapor may use its own
+        // keys here. A caller can put anything in a key, including slashes.
+        let key = match (&new.author, &new.key) {
+            (Author::Vapor, _) | (_, None) => new.key.clone(),
+            (_, Some(key)) => Some(
+                serde_json::to_string(&("log", &new.session, key)).map_err(|e| e.to_string())?,
+            ),
+        };
         self.write_missions(|conn| {
             get(conn, id)?;
-            append(conn, id, new, now)
+            append_with_key(conn, id, new, key, now)
         })
     }
 
