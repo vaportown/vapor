@@ -3,6 +3,7 @@
 
 //! Takes the terminal for the screen, and puts it back as it was, also after a crash.
 
+use crate::pictures;
 use crate::run::{Event, Host};
 use std::io::{self, Read, Write};
 use std::panic::{self, PanicHookInfo};
@@ -20,8 +21,8 @@ use vapor_os::terminal::{Ear, Heard, Size, Stop, Terminal};
 /// the terminal turns light or dark, keys that can be told apart, a thin cursor, and a title.
 const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[?2031h\x1b[>1u\
     \x1b[5 q\x1b[22;0t\x1b]2;Vapor\x07";
-/// The same, backwards. Pictures go first, because some terminals keep them.
-const LEAVE: &str = "\x1b_Ga=d,d=A,q=2\x1b\\\x1b[23;0t\x1b[0 q\x1b]112\x07\x1b[<u\x1b[?2031l\
+/// The same, backwards.
+const LEAVE: &str = "\x1b[23;0t\x1b[0 q\x1b]112\x07\x1b[<u\x1b[?2031l\
     \x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l";
 
 /// The terminal this program runs in.
@@ -40,6 +41,9 @@ struct Shared {
     terminal: Terminal,
     /// The screen has the terminal.
     up: AtomicBool,
+    /// Something about pictures was sent. A terminal that never was asked about them may
+    /// print a command to remove them.
+    pictures: AtomicBool,
     /// Crashes on other threads, to print once the screen is gone.
     notes: Mutex<Vec<String>>,
     /// What handled a crash before.
@@ -56,6 +60,9 @@ impl Shared {
     /// Does nothing the second time. Errors have no one left to tell.
     fn leave(&self) {
         if self.up.swap(false, SeqCst) {
+            if self.pictures.load(SeqCst) {
+                let _ = self.terminal.write(pictures::CLEAR.as_bytes());
+            }
             let _ = self.terminal.write(LEAVE.as_bytes());
             let _ = self.terminal.restore();
         }
@@ -87,6 +94,7 @@ impl Tty {
         let shared = Arc::new(Shared {
             terminal,
             up: AtomicBool::new(false),
+            pictures: AtomicBool::new(false),
             notes: Mutex::default(),
             hook: Mutex::new(Some(panic::take_hook())),
         });
@@ -148,6 +156,9 @@ impl Host for Tty {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.windows(3).any(|w| w == b"\x1b_G") {
+            self.shared.pictures.store(true, SeqCst);
+        }
         self.shared.terminal.write(bytes)
     }
 

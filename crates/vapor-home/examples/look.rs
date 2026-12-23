@@ -9,21 +9,23 @@
 //! cargo run -p vapor-home --example look -- --all target/look
 //! ```
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
-use vapor_home::grid::{Grid, sgr};
+use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
 use vapor_home::paint::Canvas;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
-use vapor_home::theme::{Colors, Depth, Look, Paint, Rgb, Theme};
+use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{Code, Key};
 
-const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--color]
+const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|quiet|first-run|queue] [--type TEXT] [--keys \"tab right ctrl+f\"]
      [--svg FILE]
 look --all FOLDER";
@@ -32,6 +34,8 @@ struct Shot {
     cols: u16,
     rows: u16,
     light: bool,
+    /// As in a terminal that shows no pictures.
+    plain: bool,
     color: bool,
     state: String,
     text: Option<String>,
@@ -44,6 +48,7 @@ impl Default for Shot {
             cols: 80,
             rows: 30,
             light: false,
+            plain: false,
             color: false,
             state: "busy".into(),
             text: None,
@@ -63,6 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--height" => shot.rows = value()?.parse()?,
             "--dark" => shot.light = false,
             "--light" => shot.light = true,
+            "--plain" => shot.plain = true,
             "--color" => shot.color = true,
             "--state" => shot.state = value()?,
             "--type" => shot.text = Some(value()?),
@@ -84,7 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The views worth a review, each at the sizes that matter.
+/// The views worth a review, each at the sizes that matter, with a page that shows them all.
 fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::create_dir_all(folder)?;
     let views = [
@@ -96,28 +102,50 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("sessions", "busy", "ctrl+f"),
         ("search", "busy", "ctrl+f l o c k"),
     ];
-    let mut text = String::new();
-    for (name, state, keys) in views {
-        for (cols, rows) in [(30, 24), (40, 24), (60, 24), (80, 30), (80, 12), (160, 50)] {
-            let shot = Shot {
+    let sizes = [
+        (30, 24, false),
+        (40, 24, false),
+        (60, 24, true),
+        (80, 30, false),
+        (80, 30, true),
+        (80, 12, false),
+        (160, 50, false),
+    ];
+    let (mut text, mut page) = (String::new(), String::from(PAGE));
+    for (view, state, keys) in views {
+        let _ = writeln!(page, "<h2>{view}</h2>");
+        for (cols, rows, light) in sizes {
+            let mut shot = Shot {
                 cols,
                 rows,
-                light: cols == 60,
+                light,
                 state: state.into(),
                 keys: keys.into(),
                 ..Shot::default()
             };
+            let name = format!("{view}-{cols}x{rows}{}", if light { "-light" } else { "" });
             let (canvas, theme) = shot.draw()?;
-            let file = folder.join(format!("{name}-{cols}x{rows}.svg"));
-            std::fs::write(file, draw_svg(&canvas, &theme, &shot))?;
+            std::fs::write(
+                folder.join(format!("{name}.svg")),
+                draw_svg(&canvas, &theme, &shot),
+            )?;
+            let _ = writeln!(page, "<img src=\"{name}.svg\" alt=\"{name}\">");
+            shot.plain = true;
+            let (canvas, _) = shot.draw()?;
             let edge = "─".repeat(usize::from(cols));
-            let _ = writeln!(text, "{name}, {cols} by {rows}\n{edge}");
-            let _ = writeln!(text, "{}{edge}\n", canvas.grid.text());
+            let _ = writeln!(text, "{name}\n{edge}\n{}{edge}\n", canvas.grid.text());
+            // The same with color codes, for a page that shows a terminal.
+            std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
     std::fs::write(folder.join("all.txt"), text)?;
+    std::fs::write(folder.join("index.html"), page)?;
     Ok(())
 }
+
+const PAGE: &str = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Vapor</title>\n<style>\
+    body { background: #888; font: 14px system-ui; margin: 24px }\
+    img { margin: 0 16px 16px 0; vertical-align: top; border-radius: 8px }</style>\n";
 
 impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
@@ -158,6 +186,8 @@ impl Shot {
                 paper: Rgb(paper),
             }),
             depth: Depth::Full,
+            pictures: !self.plain && !self.color,
+            motion: true,
         };
         Ok((Canvas::new(screen.frame(), self.rows, &theme), theme))
     }
@@ -244,72 +274,82 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
         Some(Paint::Rgb(color)) => hex(color),
         _ => own.to_owned(),
     };
-    draw_cells(
-        &mut out,
-        &canvas.grid,
-        |look| {
-            let (fg, bg) = (color(look.ink, &ink), color(look.paper, &paper));
-            if look.swap { (bg, fg) } else { (fg, bg) }
-        },
-        &paper,
-    );
-    if let Some((x, y)) = canvas.cursor {
-        let (x, y) = (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
-        let _ = writeln!(
-            out,
-            "<rect x=\"{x:.2}\" y=\"{:.2}\" width=\"2\" height=\"{:.2}\" fill=\"#e85d2a\"/>",
-            y + 1.0,
-            CELL.1 - 2.0
-        );
-    }
-    out.push_str("</svg>\n");
-    out
-}
-
-fn draw_cells(
-    out: &mut String,
-    grid: &Grid,
-    colors: impl Fn(Look) -> (String, String),
-    paper: &str,
-) {
-    for run in grid.runs() {
-        let (x, y) = (f32::from(run.x) * CELL.0, f32::from(run.y) * CELL.1);
-        let (fg, bg) = colors(run.look);
-        if bg != paper {
+    let runs = canvas.grid.runs();
+    let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
+    // As in the terminal: the cells' own color, the pictures, and the words above them.
+    for run in &runs {
+        let (x, y) = place(run.x, run.y);
+        if run.look.paper.is_some() || run.look.swap {
+            let fill = if run.look.swap {
+                color(run.look.ink, &ink)
+            } else {
+                color(run.look.paper, &paper)
+            };
             let _ = writeln!(
                 out,
-                "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" fill=\"{bg}\"/>",
+                "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" fill=\"{fill}\"/>",
                 f32::from(run.width) * CELL.0,
                 CELL.1
             );
         }
+    }
+    for shown in &canvas.pictures {
+        let (x, y) = place(shown.x, shown.y);
+        let _ = writeln!(
+            out,
+            "<image x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" \
+             preserveAspectRatio=\"none\" href=\"data:image/png;base64,{}\"/>",
+            f32::from(shown.picture.cells()) * CELL.0,
+            CELL.1,
+            STANDARD.encode(shown.picture.draw((34, 72)).png()),
+        );
+    }
+    for run in &runs {
+        let (x, y) = place(run.x, run.y);
+        let fill = if run.look.swap {
+            color(run.look.paper, &paper)
+        } else {
+            color(run.look.ink, &ink)
+        };
+        let bold = if run.look.bold {
+            " font-weight=\"bold\""
+        } else {
+            ""
+        };
+        let faint = if run.look.faint {
+            " opacity=\"0.6\""
+        } else {
+            ""
+        };
         // Each word starts at its own cell, so a font that is a little wider can't drift.
         let mut at = 0_usize;
         for word in run.text.split_inclusive(' ') {
-            let words = word.trim_end();
-            if !words.is_empty() {
-                let text = words
-                    .replace('&', "&amp;")
-                    .replace('<', "&lt;")
-                    .replace('>', "&gt;");
+            let letters = word.trim_end();
+            if !letters.is_empty() {
                 let _ = writeln!(
                     out,
-                    "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{fg}\"{}{}>{text}</text>",
+                    "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{fill}\"{bold}{faint}>{}</text>",
                     x + at as f32 * CELL.0,
                     y + CELL.1 * 0.74,
-                    if run.look.bold {
-                        " font-weight=\"bold\""
-                    } else {
-                        ""
-                    },
-                    if run.look.faint {
-                        " opacity=\"0.6\""
-                    } else {
-                        ""
-                    },
+                    letters
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;"),
                 );
             }
             at += word.width();
         }
     }
+    if let Some((x, y)) = canvas.cursor {
+        let (x, y) = place(x, y);
+        let _ = writeln!(
+            out,
+            "<rect x=\"{x:.2}\" y=\"{:.2}\" width=\"2\" height=\"{:.2}\" fill=\"{}\"/>",
+            y + 1.0,
+            CELL.1 - 2.0,
+            hex(ACCENT)
+        );
+    }
+    out.push_str("</svg>\n");
+    out
 }
