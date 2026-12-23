@@ -607,12 +607,6 @@ impl TaskStore {
                 task.provider = receipt.to_provider;
                 task.state = TaskState::Working;
                 task.attention = None;
-                // Wrappers before 0.4 registered the client's pid, which an account switch
-                // replaces, and never registered again; such a pid may also have been
-                // loaded from disk after an upgrade. Forget it so the liveness sweep
-                // cannot take the old client's death for the session's. Current wrappers
-                // register their own pid again right after sending this event.
-                task.pid = None;
                 task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
                 self.dirty.insert(task.id.clone());
@@ -954,9 +948,8 @@ mod tests {
         assert_eq!(task.origin, TaskOrigin::Terminal);
         assert_eq!(task.state, TaskState::Working);
 
-        // An account switch: the daemon hears of the handoff, which forgets the process,
-        // and then the wrapper registers the same session again. Still one task, on the
-        // new account, with a process the liveness sweep can check.
+        // An account switch: the daemon hears of the handoff, and then the wrapper registers
+        // the same session again. Still one task, on the new account, with its process.
         let switched = store
             .apply_pool_event(
                 &PoolEvent::HandoffCommitted(HandoffReceipt {
@@ -971,10 +964,7 @@ mod tests {
                 108,
             )
             .expect("switched");
-        assert_eq!(
-            switched.pid, None,
-            "a wrapper from before 0.4 registered its client's pid, which the switch replaced"
-        );
+        assert_eq!(switched.pid, Some(4321));
         let again = store.adopt(
             &adopt_request("sess-1", "claude:b"),
             Some(this_host()),

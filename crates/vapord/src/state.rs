@@ -951,11 +951,7 @@ impl DaemonState {
                 {
                     self.approval_controls().interrupt_prompt(&session_id.0);
                 }
-                let task = store.apply_pool_event(&event, Self::now_secs())?;
-                if matches!(event, PoolEvent::HandoffCommitted(_)) {
-                    self.inner.runtime.browser.switching(&task);
-                }
-                Some(task)
+                store.apply_pool_event(&event, Self::now_secs())
             })
         } else {
             None
