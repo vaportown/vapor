@@ -1369,6 +1369,55 @@ async fn a_session_leaves_the_branch_of_another_one_alone() {
     }
 }
 
+/// The person opened one conversation in two sessions, on two logins, and went on in both. After
+/// a restart of Rex each session goes on with its own part.
+#[tokio::test]
+async fn second_look_two_sessions_from_one_conversation_stay_two() {
+    const BEFORE: &str = "2026-12-23T08:00:00.000Z";
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    second_login(&state).await;
+    let home = state.effective_home_dir();
+    let folder = home.join("api");
+    fs::create_dir_all(&folder).unwrap();
+    let copied = json!({"sessionId": CONVERSATION, "messageUuid": BEFORE});
+    let (early, late) = ("2026-12-23T10:37:00.000Z", "2026-12-23T18:07:00.000Z");
+    for (login, profile, id, from, last) in [
+        ("a", "claude", CONVERSATION, Value::Null, early),
+        ("b", "b", SECOND, copied, late),
+    ] {
+        let said = |at: &str, from: &Value| json!({"type": "user", "uuid": at, "timestamp": at, "cwd": folder, "forkedFrom": from});
+        let rows = [
+            json!({"type": "session-owner", "accountUuid": login, "sessionId": id}),
+            said(BEFORE, &from),
+            said(last, &Value::Null),
+        ];
+        let profile = home.join("logins").join(profile);
+        let file = conversation_path(&profile, &folder.to_string_lossy(), id);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, rows.map(|row| row.to_string()).join("\n")).unwrap();
+    }
+    let sessions = [
+        ("first", CONVERSATION, "claude:a"),
+        ("second", SECOND, "claude:b"),
+    ];
+    for (name, id, login) in sessions {
+        recorded(&state, name, id, login, TaskState::Exited);
+    }
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let mut opened = Vec::new();
+    for (name, _, _) in sessions {
+        let answer = reopen(&state, name, "again", None).await.unwrap();
+        let task = state.get_task(name).unwrap();
+        let has = task.facets[NATIVE_SESSION_FACET]["id"].clone();
+        opened.push((answer, has));
+    }
+    let expected = sessions.map(|(name, id, _)| (name.to_owned(), json!(id)));
+    assert_eq!(opened, expected);
+    assert_eq!(opens(&rex.lock().unwrap().clone()).len(), 2);
+}
+
 /// A move to another client leaves the first conversation behind in the middle of its work. Its
 /// ID is the one that somebody has in their notes, days later.
 #[tokio::test]
