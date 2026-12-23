@@ -735,6 +735,8 @@ fn has_disallowed_fast_allow_syntax(line: &str) -> bool {
         }
         match quote {
             Some(q) if ch == q => quote = None,
+            // Parameter expansion can assign a variable even inside double quotes.
+            Some('"') if ch == '$' && chars.get(i + 1) == Some(&'{') => return true,
             Some(_) => {}
             None if ch == '\'' || ch == '"' => quote = Some(ch),
             None if matches!(ch, '(' | ')' | '{' | '}' | '`') => return true,
@@ -840,16 +842,20 @@ fn fast_allow_command(
                 return None;
             }
         }
-        let mut idx = 0;
-        while cmd_words
-            .get(idx)
-            .is_some_and(|w| is_safe_env_assignment(w))
-        {
-            idx += 1;
-        }
-        let cmd = cmd_words.get(idx)?;
-        let rest = &cmd_words[idx + 1..];
-        let prog = base(cmd);
+        // Match the literal program in each segment. Removing quotes can make
+        // an executable look like an assignment or a redirect and skip it.
+        let mut literal = seg.split([' ', '\t']).filter(|word| !word.is_empty());
+        let mut command = cmd_words.iter();
+        let prog = loop {
+            let word = literal.next()?;
+            if word != command.next()?.as_str() {
+                return None;
+            }
+            if !is_safe_env_assignment(word) {
+                break word;
+            }
+        };
+        let rest = command.as_slice();
         if !prints_only_names(prog) {
             // A pattern can hold a `$` that means something else.
             let searches = matches!(prog, "grep" | "egrep" | "fgrep" | "rg" | "jq" | "git");
@@ -881,12 +887,16 @@ fn fast_allow_command(
                     false
                 }
             }
-            "ls" | "ll" | "la" | "pwd" | "which" | "type" | "file" | "stat" | "wc" | "head"
-            | "tail" | "cat" | "nl" | "grep" | "egrep" | "fgrep" | "tree" | "diff" | "cmp"
-            | "uniq" | "cut" | "tr" | "jq" | "true" | "false" | "echo" | "printf" | "date"
-            | "uname" | "whoami" | "id" | "du" | "df" | "realpath" | "dirname" | "basename"
-            | "readlink" | "shasum" | "sha256sum" | "md5" | "md5sum" | "strings" | "nm"
-            | "otool" | "ldd" | "ps" | "pgrep" => true,
+            "ls" | "pwd" | "which" | "type" | "file" | "stat" | "wc" | "head" | "tail" | "cat"
+            | "nl" | "grep" | "egrep" | "fgrep" | "tree" | "diff" | "cmp" | "uniq" | "cut"
+            | "tr" | "jq" | "true" | "false" | "echo" | "date" | "uname" | "whoami" | "id"
+            | "du" | "df" | "realpath" | "dirname" | "basename" | "readlink" | "shasum"
+            | "sha256sum" | "md5" | "md5sum" | "strings" | "nm" | "otool" | "ldd" | "ps"
+            | "pgrep" => true,
+            // The shell builtin can set PATH for the next command.
+            "printf" => !rest
+                .first()
+                .is_some_and(|arg| arg.starts_with("-v") || own::unknown(arg)),
             "rg" => !rest.iter().any(|w| {
                 w == "--pre"
                     || w.starts_with("--pre=")
@@ -988,12 +998,10 @@ fn fast_allow_command(
             }
             "npx" | "bunx" => {
                 oversight == OversightLevel::Fast
-                    && rest.first().is_some_and(|tool| {
-                        matches!(
-                            base(tool),
-                            "tsc" | "vitest" | "jest" | "eslint" | "prettier" | "biome" | "oxlint"
-                        )
-                    })
+                    && matches!(
+                        literal.next()?,
+                        "tsc" | "vitest" | "jest" | "eslint" | "prettier" | "biome" | "oxlint"
+                    )
             }
             "git" => fast_allow_git(rest, oversight, |p| {
                 safe_workspace_dir(p, &possible_cwds).is_some()
@@ -1012,8 +1020,6 @@ fn prints_only_names(program: &str) -> bool {
     matches!(
         program,
         "cd" | "ls"
-            | "ll"
-            | "la"
             | "pwd"
             | "which"
             | "type"
@@ -1584,7 +1590,8 @@ fn fill_variables(words: Vec<String>, variables: &[(String, String)]) -> Vec<Str
         .collect()
 }
 
-/// A word as a program name: without its folder or a leading `\` that skips aliases.
+/// Recognize a risky program even behind a path or a leading `\` that skips aliases.
+/// Only use this to withhold permission.
 fn base(word: &str) -> &str {
     word.rsplit('/')
         .next()
@@ -4021,6 +4028,64 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(data).unwrap();
         assert_eq!(value["screen_tail"], tail);
         assert_eq!(value["kind"], "command");
+    }
+
+    // [approvals.judge] A workspace program can have the name of a familiar command.
+    #[test]
+    fn only_a_bare_program_name_can_skip_review() {
+        let facts = FloorFacts {
+            cwd: CWD,
+            home: HOME,
+            ..Default::default()
+        };
+        for level in [OversightLevel::Fast, OversightLevel::Elevated] {
+            let decide = |line| check_reading(Command, line, &facts, Some(level));
+            for line in ["ls ./tools", "CI=1 ls -la", "git status | head -n 5"] {
+                assert!(matches!(decide(line), ReadingDecision::Allow(_)), "{line}");
+            }
+            for line in [
+                "./ls",
+                "../ls",
+                "tools/ls",
+                "/work/site/tools/ls",
+                "/bin/ls",
+                "'./tools/ls'",
+                "CI=1 ./tools/ls",
+                "ls && tools/git status",
+                "ls | ./tools/head",
+                "ll",
+                "la",
+                "alias ls=./tools/ls; ls",
+                "$TOOLS/ls",
+                "${TOOLS}/ls",
+                "tool=./ls; $tool",
+                "env ./ls",
+                "command ./ls",
+                "echo input | xargs ./ls",
+                "PATH=tools ls",
+                "export PATH=tools:$PATH; ls",
+                "env PATH=tools ls",
+                "printf -v PATH %s tools; ls",
+                "echo \"${PATH:=tools}\"; ls",
+                "'CI=./tools/ls' ls",
+                "'>tools/ls' ls",
+                "tools/cargo test",
+                "npx ./tools/jest",
+                "bunx tools/tsc",
+                "npx '$TOOLS/jest'",
+                "npx '>tools/jest' jest",
+            ] {
+                assert!(!matches!(decide(line), ReadingDecision::Allow(_)), "{line}");
+            }
+            assert_eq!(decide("./tools/ls"), ReadingDecision::Review);
+            assert!(matches!(
+                decide("./tools/rm -rf ~"),
+                ReadingDecision::Block(_)
+            ));
+        }
+        for line in ["npx jest", "bunx tsc"] {
+            assert!(fast_allow_with(Command, line, &facts).is_some(), "{line}");
+        }
     }
 
     #[test]

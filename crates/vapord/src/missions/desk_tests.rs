@@ -1299,6 +1299,30 @@ fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
 }
 
 #[test]
+fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {
+    let bed = Bed::new();
+    let app = repository(&bed);
+    let (head, saved) = (app.join(".git/HEAD"), app.join(".git/saved"));
+    std::fs::rename(&head, &saved).unwrap();
+    let id = bed.start("Uploads");
+    let waits = says("w1 waits for Git.", T0 + DAY, json!([]));
+    bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
+    for _ in 0..20 {
+        bed.wait(120);
+    }
+    let said = bed.log(&id, EntryKind::Problem);
+    let words = "w1 can't start yet: git rev-parse: fatal: not a git repository";
+    assert!(said.len() == 1 && said[0].starts_with(words), "{said:?}");
+    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
+
+    std::fs::rename(saved, head).unwrap();
+    bed.wait(30);
+    let session = bed.worker(&id).session.unwrap();
+    let copy = PathBuf::from(bed.stand.state.get_task(&session).unwrap().cwd);
+    assert!(copy != app && copy.join(".git").is_file());
+}
+
+#[test]
 fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     let bed = Bed::new();
     let app = repository(&bed);
