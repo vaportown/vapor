@@ -76,8 +76,10 @@ fn bad(message: impl Into<String>) -> Refusal {
 async fn report(
     State(state): State<DaemonState>,
     Extension(writer): Extension<Writer>,
+    peer: crate::prompt_history::Origin,
     body: Bytes,
 ) -> Response {
+    let peer = peer.map(|peer| peer.0.0);
     // Applying a report belongs to the daemon. If the HTTP client leaves before
     // the response, the accepted event and its routing effect must still finish.
     let done = crate::spawn_background(async move {
@@ -87,7 +89,7 @@ async fn report(
             let mut limit = None;
             let response = accept_once(
                 &applying,
-                &writer,
+                (&writer, peer),
                 &body,
                 &mut limit,
                 #[cfg(test)]
@@ -238,11 +240,11 @@ fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String>
     db.has_approval_answer(&state.host_id().0, &report.session, &receipt.approval_id)
 }
 
-/// Applies a report once and answers. A report sent with the person's token is
-/// answered with the session's wrapper and session tokens.
+/// Applies a report once and answers. A report that the session's wrapper sends with the
+/// person's token is answered with the session's wrapper and session tokens.
 fn accept_once(
     state: &DaemonState,
-    writer: &Writer,
+    (writer, peer): (&Writer, Option<crate::http::Peer>),
     body: &[u8],
     new_limit: &mut Option<PoolEvent>,
     #[cfg(test)] wrapper_append: Option<&mut Option<u64>>,
@@ -269,12 +271,14 @@ fn accept_once(
     // repeat of a report the daemon applied is answered with the same pair. Only the
     // first report of a session, or its repeat, receives one.
     let pair = match writer {
-        Writer::Person => tokens.issue(&report.session, &report.id).map_err(|e| {
-            Refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("could not make a token: {e}"),
-            )
-        })?,
+        Writer::Person if crate::connections::from_wrapper(state, peer, &report.session) => {
+            tokens.issue(&report.session, &report.id).map_err(|e| {
+                Refusal(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("could not make a token: {e}"),
+                )
+            })?
+        }
         _ => None,
     };
     // One report at a time, so two copies of one report cannot both be applied.
@@ -813,7 +817,7 @@ mod tests {
         report: &[u8],
         new_limit: &mut Option<PoolEvent>,
     ) -> Result<Value, Refusal> {
-        super::accept_once(state, writer, report, new_limit, None)
+        super::accept_once(state, (writer, None), report, new_limit, None)
     }
 
     fn accept(state: &DaemonState, writer: &Writer, report: &[u8]) -> Result<Value, Refusal> {

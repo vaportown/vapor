@@ -318,6 +318,12 @@ pub struct Session {
     pub mission: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<Role>,
+    /// The [`Login::id`] of the login that it runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// The branch that is checked out in its folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// One part of a session's work. A session's chapters are numbered from 1.
@@ -1067,6 +1073,8 @@ mod tests {
             summary: String::new(),
             mission: None,
             role: None,
+            login: None,
+            branch: None,
         }
     }
 
