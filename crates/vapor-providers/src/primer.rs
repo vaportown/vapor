@@ -92,21 +92,16 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
             Applied::Added
         }
         ProviderKind::Codex => {
-            if codex_sets_instructions(&spec.argv[..end]) {
+            if codex_override(&spec.argv, assigns_instructions) {
                 return Applied::Skipped("developer_instructions is set on the command line");
             }
-            let codex_home = spec
+            let login = spec
                 .env
                 .iter()
                 .rev()
                 .find(|(k, _)| k == "CODEX_HOME")
-                .map(|(_, v)| PathBuf::from(v))
-                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
-                .or_else(|| home.map(|h| h.join(".codex")));
-            let mut configs: Vec<PathBuf> = codex_home.into_iter().collect();
-            configs.extend(project_codex_folders(Path::new(&spec.cwd)));
-            configs.push(PathBuf::from("/etc/codex"));
-            for folder in configs {
+                .map(|(_, v)| v.as_str());
+            for folder in codex_config_folders(login, home, &spec.cwd) {
                 match std::fs::read_to_string(folder.join("config.toml")) {
                     Ok(text) if config_sets_instructions(&text) => {
                         return Applied::Skipped("developer_instructions is set in config.toml");
@@ -134,15 +129,18 @@ pub fn apply(kind: ProviderKind, spec: &mut SpawnSpec, home: Option<&Path>) -> A
     }
 }
 
-/// The options of a launch before any `--`, without the primer and without the words that turn
-/// off Codex's question about updates, so checks of the launch's shape see what the owner and
-/// Vapor's routing chose.
+/// Options before `--`, excluding the primer and the Codex flags that
+/// suppress update and model questions. These flags do not affect metering.
 pub fn launch_options(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     let options = &argv[..options_end(argv)];
     let [flag, no_question] = crate::codex::NO_UPDATE_QUESTION;
     let own = match kind {
         ProviderKind::Claude => vec![(CLAUDE_FLAG, PRIMER.to_owned())],
-        ProviderKind::Codex => vec![(flag, codex_setting()), (flag, no_question.to_owned())],
+        ProviderKind::Codex => vec![
+            (flag, codex_setting()),
+            (flag, no_question.to_owned()),
+            (flag, crate::codex::NO_MODEL_NUDGE[1].to_owned()),
+        ],
         ProviderKind::Antigravity => Vec::new(),
     };
     let mut out = Vec::with_capacity(options.len());
@@ -163,8 +161,8 @@ fn options_end(argv: &[String]) -> usize {
     argv.iter().position(|a| a == "--").unwrap_or(argv.len())
 }
 
-fn codex_sets_instructions(options: &[String]) -> bool {
-    let mut iter = options.iter();
+pub(crate) fn codex_override(options: &[String], assigns: fn(&str) -> bool) -> bool {
+    let mut iter = options[..options_end(options)].iter();
     while let Some(arg) = iter.next() {
         let value = match arg.as_str() {
             "-c" | "--config" => iter.next().map(String::as_str),
@@ -172,7 +170,7 @@ fn codex_sets_instructions(options: &[String]) -> bool {
                 .strip_prefix("--config=")
                 .or_else(|| other.strip_prefix("-c")),
         };
-        if value.is_some_and(assigns_instructions) {
+        if value.is_some_and(assigns) {
             return true;
         }
     }
@@ -193,6 +191,21 @@ fn assigns_instructions(line: &str) -> bool {
             .trim_start()
             .starts_with('=')
     })
+}
+
+pub(crate) fn codex_config_folders(
+    login: Option<&str>,
+    home: Option<&Path>,
+    cwd: &str,
+) -> Vec<PathBuf> {
+    let folder = login
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+        .or_else(|| home.map(|h| h.join(".codex")));
+    let mut configs: Vec<_> = folder.into_iter().collect();
+    configs.extend(project_codex_folders(Path::new(cwd)));
+    configs.push(PathBuf::from("/etc/codex"));
+    configs
 }
 
 /// The `.codex` folders Codex reads project settings from: the launch folder and each
