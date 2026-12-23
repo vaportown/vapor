@@ -14,9 +14,15 @@ pub(super) fn summary_key(token: LeaseToken) -> String {
     format!("local_summary_owner.{}", token.0)
 }
 
+/// How long a session that moved counts as at work, whatever its record says. Its new client
+/// shows an empty editor until Vapor has typed the handoff.
+const ARRIVES: u64 = 30;
+
 struct LocalLease {
     lease: Lease,
     owner: Option<String>,
+    /// Whether the session came by a move, and not by a start or by opening again.
+    moved: bool,
 }
 
 // Keep only a per-lease comparison with the original profile and payer.
@@ -64,6 +70,7 @@ impl LocalLeases {
                                         && value.bytes().all(|b| b.is_ascii_hexdigit())
                                 })
                                 .cloned(),
+                            moved: false,
                         },
                     );
                 }
@@ -105,9 +112,27 @@ impl LocalLeases {
                 LocalLease {
                     lease: lease.clone(),
                     owner: None,
+                    moved: false,
                 },
             );
         }
+    }
+
+    pub(super) fn moved(&self, token: LeaseToken) {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = entries.get_mut(&token) {
+            entry.moved = true;
+        }
+    }
+
+    /// The leases of the sessions that have just moved.
+    pub(crate) fn arriving(&self, now: u64) -> BTreeSet<LeaseToken> {
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let arrives = |entry: &&LocalLease| {
+            entry.moved && entry.lease.acquired_at_secs.saturating_add(ARRIVES) > now
+        };
+        let arriving = entries.values().filter(arrives);
+        arriving.map(|entry| entry.lease.token).collect()
     }
 
     pub(super) fn bind_summary_owner(&self, lease: &Lease, binding: &crate::trail::Binding) {
