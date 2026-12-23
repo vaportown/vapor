@@ -425,7 +425,17 @@ pub(crate) async fn probe_observations(
                             Err(why) => failed(&why),
                         }
                     }
-                    if owns_login && let Some(next) = claude_auth::updated(&readiness, &observed) {
+                    if owns_login
+                        && !discard
+                        && usage.is_some()
+                        && observed == AccountReadiness::Ready
+                        && vapor_providers::interrupted::account_held(&account)
+                    {
+                        account.readiness = AccountReadiness::Ready;
+                        readiness_changed = true;
+                    } else if owns_login
+                        && let Some(next) = claude_auth::updated(&readiness, &observed)
+                    {
                         account.readiness = next;
                         readiness_changed = true;
                     }
@@ -455,6 +465,17 @@ pub(crate) async fn probe_observations(
                         account.usage = None;
                         account.readiness = vapor_providers::onboarding::signed_out_of_codex();
                         return Some((idx, Observation::without_meter(account)));
+                    }
+                    // The RPC checks the account on both sides of the meter request.
+                    // Neither a sign-in alone nor an empty response lifts a hold.
+                    if vapor_providers::interrupted::account_held(&account)
+                        && read.as_ref().is_ok_and(|r| {
+                            r.verified_chatgpt
+                                && (r.account_id.is_some() || r.email.is_some())
+                                && (r.usage.five_hour.is_some() || r.usage.weekly.is_some())
+                        })
+                    {
+                        account.readiness = vapor_proto::AccountReadiness::Ready;
                     }
                     read.map_err(|why| failed(&why)).ok().map(|r| {
                         let identity = if collect_identity
@@ -566,6 +587,14 @@ async fn read_claude(
     now_secs: u64,
     until: Instant,
 ) -> Result<ClaudeUsageReport, String> {
+    // A cached meter may predate the hold. Require a successful request
+    // from this profile, with the same payer before and after it.
+    if vapor_providers::interrupted::account_held(account) {
+        let answer = probe_claude_usage_native(bin, account.config_dir.as_deref(), now_secs);
+        return timeout_at(until, answer)
+            .await
+            .map_err(|_| TOO_LONG.to_owned())?;
+    }
     let wrote = || claude_wrote(folder, account, status, now_secs);
     if let Some(report) = wrote().await {
         return Ok(report);
@@ -1624,6 +1653,62 @@ exit 1
         assert_eq!(usage.five_hour.as_ref().unwrap().used, BasisPoints(2_500));
         assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
+        // A failed request or an empty success cannot lift a provider hold.
+        // The global meter only speaks for the active login.
+        let state = crate::state::DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.to_path_buf())
+            .with_host_id(HostId("local".into()));
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account is blocked due to a Terms of Service violation.".into(),
+        };
+        for slot in ["active", "parked"] {
+            let mut row = sample_account(
+                &format!("antigravity:{slot}"),
+                slot,
+                ProviderKind::Antigravity,
+            );
+            row.facets.insert(
+                vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+                serde_json::json!({"state":slot}),
+            );
+            row.readiness = held.clone();
+            state.upsert_account(row).await.unwrap();
+        }
+        let empty = home.join("empty-agy");
+        vapor_test_support::write_executable(&empty, "#!/bin/sh\necho '{\"buckets\":[]}'\n", 0o755);
+        let failed = home.join("failed-agy");
+        vapor_test_support::write_executable(
+            &failed,
+            r#"#!/bin/sh
+echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}'
+"#,
+            0o755,
+        );
+        for (bin, expected) in [
+            ("missing-agy", held.clone()),
+            (failed.to_str().unwrap(), held.clone()),
+            (empty.to_str().unwrap(), held.clone()),
+            (script.to_str().unwrap(), AccountReadiness::Ready),
+        ] {
+            let snap = state
+                .probe_local_usage_with_home_and_bins(&home, bin, "missing", "missing")
+                .await
+                .unwrap();
+            let active = snap
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == "antigravity:active")
+                .unwrap();
+            let parked = snap
+                .accounts
+                .iter()
+                .find(|a| a.id.0 == "antigravity:parked")
+                .unwrap();
+            assert_eq!(active.readiness, expected);
+            assert_eq!(parked.readiness, held);
+        }
+
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1977,6 +2062,35 @@ fi
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"one"}"#;
         let replacement =
             r#"{"loggedIn":true,"authMethod":"claude.ai","orgId":"fixture","accountId":"two"}"#;
+        // Auth status alone cannot lift a hold. The same profile must also
+        // complete a fresh request without switching payer underneath it.
+        let mut suspended = native.clone();
+        suspended.readiness = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+        };
+        state.upsert_account(suspended.clone()).await.unwrap();
+        for (later, expected) in [
+            (None, suspended.readiness.clone()),
+            (Some(replacement), suspended.readiness.clone()),
+            (Some(original), AccountReadiness::Ready),
+        ] {
+            fs::write(profile.join("status"), original).unwrap();
+            if let Some(later) = later {
+                fs::write(profile.join("next"), later).unwrap();
+            }
+            let snap = state
+                .probe_local_usage_with_home_and_bins(
+                    &home,
+                    "missing",
+                    bin.to_str().unwrap(),
+                    "missing",
+                )
+                .await
+                .unwrap();
+            let row = snap.accounts.iter().find(|r| r.id == native.id).unwrap();
+            assert_eq!(row.readiness, expected);
+        }
         for (prior, later, expected) in [
             (
                 AccountReadiness::Ready,
@@ -3664,6 +3778,36 @@ done
             .await
             .unwrap();
         assert_eq!(snap.accounts[0].readiness, AccountReadiness::Ready);
+
+        // A provider hold survives both a failed read and a cached meter.
+        let held = AccountReadiness::Limited {
+            resets_at_secs: None,
+            reason: "Your account has been deactivated.".into(),
+        };
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger
+                .observe_account_readiness(&account.id, held.clone())
+                .unwrap();
+            ledger.clear_account_usage(&account.id).unwrap();
+        }
+        fs::create_dir_all(home.join(".config/vapor")).unwrap();
+        fs::write(home.join(".config/vapor/usage.json"),
+            r#"{"providers":{"codex":{"accounts":[{"id":"default","five_hour":{"usedPercent":5}}]}}}"#).unwrap();
+        for (bin, expected) in [
+            ("missing-codex", held),
+            (codex_bin.to_str().unwrap(), AccountReadiness::Ready),
+        ] {
+            let snap = state
+                .probe_local_usage_with_home_and_bins(&home, "missing-agy", "missing-claude", bin)
+                .await
+                .unwrap();
+            assert_eq!(snap.accounts[0].readiness, expected);
+            if bin == "missing-codex" {
+                let cached = snap.accounts[0].usage.as_ref().unwrap();
+                assert_eq!(cached.five_hour.as_ref().unwrap().used, BasisPoints(500));
+            }
+        }
 
         let _ = fs::remove_dir_all(&home);
     }

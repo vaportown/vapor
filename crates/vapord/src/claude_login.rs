@@ -401,6 +401,15 @@ impl DaemonState {
     }
 
     async fn reconcile_claude_login(&self, id: &AccountId, now: u64) {
+        if self
+            .account(id)
+            .await
+            .as_ref()
+            .is_some_and(vapor_providers::interrupted::account_held)
+        {
+            self.forget_claude_login(id);
+            return;
+        }
         let notes = self.claude_logins();
         let reading = notes.reading(id);
         let failed = lock(&notes.failed).get(id).cloned();
@@ -501,6 +510,12 @@ impl DaemonState {
         let Some(account) = self.account(id).await else {
             return Ok(refused(id, "No harness has this id."));
         };
+        if vapor_providers::interrupted::account_held(&account) {
+            return Ok(refused(
+                id,
+                vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD,
+            ));
+        }
         if account.provider != ProviderKind::Claude {
             return Ok(refused(
                 id,
