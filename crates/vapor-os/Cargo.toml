@@ -1,6 +1,6 @@
 [package]
 name = "vapor-os"
-description = "The one place Vapor's host code asks the operating system: folders, private files, processes, and the sandbox."
+description = "The one place Vapor's host code asks the operating system: folders, private files, and processes."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -59,10 +59,6 @@ socket2 = "0.6.5"
 # Enable the SHA-256 instructions used to check long conversations on Apple silicon.
 [target.'cfg(all(target_arch = "aarch64", target_os = "macos"))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.8"
-seccompiler = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

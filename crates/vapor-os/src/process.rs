@@ -216,6 +216,29 @@ pub fn own_group(command: &mut Command) -> &mut Command {
     }
 }
 
+/// Starts `program` so that it can't read what is in `folder`. Only macOS can hide one folder
+/// from a program. Elsewhere, and when there is no such folder, it starts as usual.
+pub fn without_folder(program: &str, folder: &std::path::Path) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        const TOOL: &str = "/usr/bin/sandbox-exec";
+        const RULE: &str = "(version 1)(allow default)\
+             (deny file-read* (subpath (param \"HIDDEN\")) (with no-log))";
+        // The rule compares with the path behind every link.
+        if let Ok(folder) = folder.canonicalize()
+            && let Some(folder) = folder.to_str()
+            && std::path::Path::new(TOOL).is_file()
+        {
+            let mut command = Command::new(TOOL);
+            // `--` keeps a program that begins with a dash from being an option.
+            command.args(["-D", &format!("HIDDEN={folder}"), "-p", RULE, "--", program]);
+            return command;
+        }
+    }
+    let _ = folder;
+    Command::new(program)
+}
+
 /// Ends the process group `group` (the pid of a process started with [`own_group`]) and
 /// everything in it at once. Refuses 0, 1, an id past the platform's range, and the
 /// caller's own group.
@@ -854,6 +877,25 @@ mod tests {
         // On a thread of its own, so that the other tests keep theirs.
         let raised = std::thread::spawn(raise_priority).join().unwrap();
         assert_eq!(raised, cfg!(target_os = "macos"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_reads_around_the_hidden_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join("a \"hidden\" folder");
+        let (open, secret) = (dir.path().join("open"), hidden.join("secret"));
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(&open, "open").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        let read = |folder: &std::path::Path, file: &std::path::Path| {
+            let mut command = without_folder("cat", folder);
+            command.arg(file).output().unwrap().stdout
+        };
+        assert_eq!(read(&hidden, &open), b"open");
+        let shown = !cfg!(target_os = "macos");
+        assert_eq!(read(&hidden, &secret) == b"secret", shown);
+        assert_eq!(read(&dir.path().join("missing"), &secret), b"secret");
     }
 
     #[cfg(unix)]
