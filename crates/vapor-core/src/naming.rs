@@ -107,15 +107,18 @@ pub fn clean_terminal_title(raw: &str, cwd: &str) -> Option<String> {
     {
         title = head.trim_end();
     }
-    if title.is_empty()
-        || !title.chars().any(char::is_alphanumeric)
+    if title == cwd.trim_end_matches('/') {
+        return None;
+    }
+    // A window title can quote a command, and the command a password.
+    let title = squash(&crate::activity::shorten_message(title));
+    if !title.chars().any(char::is_alphanumeric)
         || title == folder
-        || title == cwd.trim_end_matches('/')
         || APP_NAMES.iter().any(|app| title.eq_ignore_ascii_case(app))
     {
         return None;
     }
-    Some(cut(title, MAX_TITLE_CHARS))
+    Some(cut(&title, MAX_TITLE_CHARS))
 }
 
 /// Tidies a title a naming plugin chose. Keep one bounded line without controls.
@@ -211,9 +214,30 @@ mod tests {
         let cut = clean_terminal_title(raw, "/tmp/work").expect("a name");
         assert_eq!(cut, "reply with just the word ok, nothing else at…");
         assert!(cut.chars().count() <= MAX_TITLE_CHARS);
-        let one_word = "x".repeat(200);
+        // As many ASCII letters in a row would count as a key.
+        let one_word = "ä".repeat(200);
         let cut = clean_terminal_title(&one_word, "/tmp/work").expect("a name");
         assert_eq!(cut.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn a_title_that_quotes_a_command_loses_its_password() {
+        for (raw, name) in [
+            (
+                "✳ Deploy with DB_PASS=hunter2 | app",
+                "Deploy with DB_PASS=•••",
+            ),
+            (
+                "Run mysql --password hunter2 on staging",
+                "Run mysql --password ••• on staging",
+            ),
+            (
+                "Open postgres://app:hunter2@db.example.com/app",
+                "Open db.example.com",
+            ),
+        ] {
+            assert_eq!(clean_terminal_title(raw, "/w/app").as_deref(), Some(name));
+        }
     }
 
     #[test]
