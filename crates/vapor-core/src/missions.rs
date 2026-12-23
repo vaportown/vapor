@@ -730,7 +730,7 @@ impl Manager {
         self.workers.iter().any(|w| w.uses_folder(sessions))
     }
 
-    /// The logins to use only when nothing else has room.
+    /// The logins to use only when nothing else has room. The one that failed last comes last.
     pub fn avoid(&self) -> &[AccountId] {
         &self.trouble.logins
     }
@@ -815,9 +815,16 @@ pub fn available_worker(
         let elsewhere = family.client() != wanted.family.client();
         Some(((less, other, rank, elsewhere), start))
     });
-    candidates
-        .min_by_key(|(order, _)| *order)
-        .map_or_else(|| wanted.clone(), |(_, start)| start)
+    if let Some((_, start)) = candidates.min_by_key(|(order, _)| *order) {
+        return start;
+    }
+    // The list can be another one since the worker was asked for.
+    match allowed.first() {
+        Some(first) if !allowed.contains(&wanted.family) => {
+            worker_start(wish, quality, *first, wanted.effort)
+        }
+        _ => wanted.clone(),
+    }
 }
 
 /// Record what the worker should ask for before a particular login's limits
@@ -2148,9 +2155,8 @@ impl<'a> Work<'a> {
         trouble.failed += 1;
         // An edit that arrived during this attempt still needs its first try.
         trouble.read = turn.read;
-        if !trouble.logins.contains(&turn.login) {
-            trouble.logins.push(turn.login.clone());
-        }
+        trouble.logins.retain(|login| *login != turn.login);
+        trouble.logins.push(turn.login.clone());
         trouble.why = why;
         if trouble.failed >= FAILURES {
             let hours = (1u64 << (trouble.failed - FAILURES).min(3)).min(6);
