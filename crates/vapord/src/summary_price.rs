@@ -3,10 +3,13 @@
 
 //! Ask Trail for a summary's reference price without changing the model that runs.
 
-use super::{ModelFamily, Path, PathBuf, ProviderKind, Value, json, mission_routing, trail};
+use super::{
+    ModelFamily, Path, PathBuf, ProviderKind, Value, automatic::QUOTE_UNAVAILABLE, json,
+    mission_routing, trail,
+};
 use std::{
     io::{BufReader, Read},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use vapor_providers::digest::Usage;
 
@@ -94,43 +97,59 @@ pub(super) async fn forecast(
     let exact = mission_routing::forecast_model(provider, native).ok_or("model")?;
     let (family, _) = ModelFamily::release(exact).ok_or("model")?;
     let provider = vapor_providers::trail::provider(provider);
-    // Share the existing background forecast deadline across all attempts.
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let ask = async |model: &str| {
-        crate::trail::forecast_with_timeout(
-            path,
-            key,
-            Some(fuel),
-            Some(model),
-            deadline.checked_duration_since(Instant::now())?,
-        )
-        .await
-    };
-    let report = ask(exact).await.ok_or("meter")?;
-    if report["has_reference_price"].as_bool().ok_or("meter")? {
-        return Ok((
-            Reference {
-                provider,
-                model: exact.to_owned(),
-            },
-            report,
-        ));
-    }
-    let id = exact.to_owned();
-    let releases = crate::blocking::run(move || candidates(cache, family, &id))
-        .await
-        .map_err(|_| "meter")?;
-    for model in releases {
-        let report = ask(&model).await.ok_or("meter")?;
-        if report["has_reference_price"].as_bool().ok_or("meter")? {
-            return Ok((Reference { provider, model }, report));
+    // Only the forecast reads the login's history. Give it the full deadline
+    // even if we had to look up several releases in Trail's price list.
+    let timeout = Duration::from_secs(15);
+    let reference = tokio::time::timeout(timeout, async {
+        let mut reference = Reference {
+            provider,
+            model: exact.to_owned(),
+        };
+        if reference.has_price(path).await? {
+            return Ok(reference);
         }
+        let id = reference.model.clone();
+        let releases = crate::blocking::run(move || candidates(cache, family, &id))
+            .await
+            .map_err(|_| QUOTE_UNAVAILABLE)?;
+        for model in releases {
+            reference.model = model;
+            if reference.has_price(path).await? {
+                return Ok(reference);
+            }
+        }
+        Err("price")
+    })
+    .await
+    .map_err(|_| QUOTE_UNAVAILABLE)??;
+    let report =
+        crate::trail::forecast_with_timeout(path, key, Some(fuel), Some(&reference.model), timeout)
+            .await
+            .ok_or("meter")?;
+    if !report["has_reference_price"].as_bool().ok_or("meter")? {
+        return Err(QUOTE_UNAVAILABLE);
     }
-    Err("price")
+    Ok((reference, report))
 }
 
 impl Reference {
-    pub(super) async fn price(&self, path: &Path, usage: &Usage) -> Option<(u64, String)> {
+    async fn has_price(&self, path: &Path) -> Result<bool, &'static str> {
+        // Zero usage has no receipt, even for a priced model.
+        let probe = Usage {
+            input_tokens: 1,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_creation: None,
+        };
+        let quote = self.receipt(path, &probe).await.ok_or(QUOTE_UNAVAILABLE)?;
+        if quote.get("microfuel") == Some(&Value::Null) && quote["reason"] == "unpriced_call" {
+            return Ok(false);
+        }
+        Self::amount(&quote).map(|_| true).ok_or(QUOTE_UNAVAILABLE)
+    }
+
+    async fn receipt(&self, path: &Path, usage: &Usage) -> Option<Value> {
         let body = json!({
             "provider": self.provider, "model": self.model,
             "input": usage.input_tokens, "output": usage.output_tokens,
@@ -138,7 +157,14 @@ impl Reference {
             "cache_write": usage.cache_creation_input_tokens,
             "cache_write_1h": usage.cache_creation.as_ref().map(|c| c.ephemeral_1h_input_tokens)
         });
-        let quote = trail(path, "helper-receipt", &body).await?;
+        trail(path, "helper-receipt", &body).await
+    }
+
+    pub(super) async fn price(&self, path: &Path, usage: &Usage) -> Option<(u64, String)> {
+        Self::amount(&self.receipt(path, usage).await?)
+    }
+
+    fn amount(quote: &Value) -> Option<(u64, String)> {
         let amount = quote["microfuel"].as_u64()?;
         let basis = quote["basis"]
             .as_str()
@@ -164,11 +190,30 @@ mod tests {
                 "gemini-4.1-hydrogen-low",
                 &["gemini-4-hydrogen"][..],
             ),
+            (ProviderKind::Antigravity, "gemini-helium-low", &[][..]),
         ] {
             let exact = mission_routing::forecast_model(provider, native).unwrap();
             let (family, _) = ModelFamily::release(exact).unwrap();
             assert_eq!(candidates(None, family, exact), expected);
         }
+    }
+
+    #[test]
+    fn only_helium_releases_can_supply_a_missing_helium_price() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("rates.json");
+        std::fs::write(
+            &cache,
+            json!({"providers":{"google":{
+                "gemini-4-hydrogen":{}, "gemini-5-helium":{}, "gemini-6-helium-preview":{}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            candidates(Some(cache), ModelFamily::Helium, "gemini-helium"),
+            ["gemini-5-helium"]
+        );
     }
 
     #[tokio::test]
@@ -189,15 +234,24 @@ mod tests {
             &bin,
             r#"#!/bin/sh
 set -eu
-test "$1" = forecast
-test "$6" = --model
-echo "$7" >> "$0.asked"
-case "$7" in
-    claude-sonnet-*) priced=false ;;
+case "$1" in
+    helper-receipt)
+        model=$(sed -n 's/.*"model":"\([^"]*\)".*/\1/p')
+        echo "$model" >> "$0.asked"
+        if test -f "$0.broken"; then
+            echo '{"microfuel":null,"reason":"no_usage"}'
+        elif test -f "$0.priced" && grep -Fqx "$model" "$0.priced"; then
+            echo '{"microfuel":1,"basis":"test"}'
+        else
+            echo '{"microfuel":null,"reason":"unpriced_call"}'
+        fi ;;
+    forecast)
+        test "$6" = --model
+        echo "$7" >> "$0.forecasts"
+        grep -Fqx "$7" "$0.priced"
+        echo '{"account":"login","has_reference_price":true,"fit":"no"}' ;;
     *) exit 1 ;;
 esac
-if test -f "$0.priced" && grep -Fqx "$7" "$0.priced"; then priced=true; fi
-printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced"
 "#,
             0o700,
         );
@@ -212,6 +266,8 @@ printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced"
             )
         };
         assert_eq!(check().await.err(), Some("price"));
+        let forecasts = dir.path().join("trail.forecasts");
+        assert!(!forecasts.exists());
         let asked = dir.path().join("trail.asked");
         assert_eq!(
             std::fs::read_to_string(&asked).unwrap(),
@@ -219,10 +275,60 @@ printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced"
         );
         let priced = dir.path().join("trail.priced");
         std::fs::write(&priced, "claude-sonnet-5-9\nclaude-sonnet-5-10\n").unwrap();
+        let broken = dir.path().join("trail.broken");
+        std::fs::write(&asked, "").unwrap();
+        std::fs::write(&broken, "").unwrap();
+        assert_eq!(check().await.err(), Some(QUOTE_UNAVAILABLE));
+        assert_eq!(
+            std::fs::read_to_string(&asked).unwrap(),
+            "claude-sonnet-6\n"
+        );
+        assert!(!forecasts.exists());
+        std::fs::remove_file(broken).unwrap();
         let (reference, report) = check().await.unwrap();
         assert_eq!(reference.model, "claude-sonnet-5-10");
         assert_eq!(report["fit"], "no");
         std::fs::write(priced, "claude-sonnet-5-10\nclaude-sonnet-6\n").unwrap();
         assert_eq!(check().await.unwrap().0.model, "claude-sonnet-6");
+        assert_eq!(
+            std::fs::read_to_string(forecasts).unwrap(),
+            "claude-sonnet-5-10\nclaude-sonnet-6\n"
+        );
+    }
+
+    /// A forecast reads every usage record of the login, which can take many seconds. All of them
+    /// share one deadline, so the search for a price must not need a forecast for each release.
+    /// `helper-receipt` answers from Trail's price list alone.
+    #[tokio::test]
+    async fn second_look_a_release_without_a_price_costs_no_second_forecast() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("trail");
+        vapor_test_support::write_executable(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+    helper-receipt)
+        case "$(cat)" in
+            *'"model":"claude-sonnet-5-5"'*) echo '{"microfuel":1,"basis":"test"}' ;;
+            *) echo '{"microfuel":null,"reason":"unpriced_call"}' ;;
+        esac ;;
+    forecast)
+        echo "$7" >> "$0.forecasts"
+        priced=false
+        if test "$7" = claude-sonnet-5-5; then priced=true; fi
+        printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced" ;;
+    *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let native = "claude-sonnet-5-6";
+        let (reference, _) = forecast(&bin, "login", 4.0, ProviderKind::Claude, native, None)
+            .await
+            .unwrap();
+        assert_eq!(reference.model, "claude-sonnet-5-5");
+        let forecasts = std::fs::read_to_string(dir.path().join("trail.forecasts")).unwrap();
+        assert_eq!(forecasts, "claude-sonnet-5-5\n");
     }
 }

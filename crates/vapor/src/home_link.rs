@@ -15,6 +15,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{Exit, FeedLimit, FeedReader, Options};
+use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
 use vapor_update::version::Version;
@@ -46,8 +47,8 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let typed = !daemon.restarted;
     let folder = std::env::current_dir().ok().filter(|_| typed);
     let folder = folder.and_then(|f| work_folder(f, vapor_os::paths::local_client_home()));
-    let pane = rex_pane(|name| std::env::var(name).ok());
-    if let Some(pane) = pane.filter(|_| typed && !here)
+    let block = crate::rex::RexEnv::detect().block;
+    if let Some(pane) = block.clone().filter(|_| typed && !here)
         && let Ok((_, say)) = daemon.show(Some(pane), folder.clone()).await
     {
         say.iter().for_each(|say| println!("{say}"));
@@ -56,9 +57,11 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     let release = crate::update_cli::hold_release();
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
+        restart: std::env::var(RESTARTED).ok(),
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
         folder,
+        block,
         ..Options::from_env()
     };
     match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {
@@ -86,14 +89,6 @@ fn work_folder(folder: PathBuf, home: Option<PathBuf>) -> Option<String> {
         return None;
     }
     folder.into_os_string().into_string().ok()
-}
-
-/// The Rex pane that this program runs in. A program that was started from a pane, such as an
-/// editor, may hand Rex's variables to a terminal of its own.
-fn rex_pane(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let in_rex = var("TERM_PROGRAM").is_some_and(|program| program == "rex");
-    let pane = var("REX_BLOCK").filter(|block| !block.is_empty());
-    pane.filter(|_| in_rex)
 }
 
 impl Daemon {
@@ -210,11 +205,15 @@ fn start_again() -> String {
             let mut command = std::process::Command::new(program);
             command
                 .args(std::env::args_os().skip(1))
-                .env(RESTARTED, "1");
+                .env(RESTARTED, Saved::restart_name());
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,
     };
+    // Only a failed exec returns here. No replacement will take the file.
+    if let Some(dir) = vapor_os::paths::state_dir() {
+        let _ = std::fs::remove_file(dir.join(Saved::restart_name()));
+    }
     format!("Vapor was updated. Run `vapor` again. ({error})")
 }
 

@@ -65,7 +65,7 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 ## Text Vapor types into this session
 
-Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. If sessions wait an hour without a new summary, `vapor settings summarize-sessions` explains why and when Vapor will try again.
+Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. With summaries on, `vapor settings summarize-sessions` names the clients that may read session text and their shared daily limit. If sessions wait an hour without a new summary, it explains why and when Vapor will try again.
 
 With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
 
