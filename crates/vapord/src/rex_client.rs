@@ -26,14 +26,25 @@ pub trait RexClient: Send + Sync {
 
     /// What a pane runs for the session `id`: `vapor <client> --task <id>`. The prompt stays in
     /// the session's record, so that no process list shows it. Each `opening` has its own key.
-    fn session_command(&self, id: &str, opening: &str, client: &str) -> Vec<String> {
-        wrapper(id, opening, client, None)
+    fn session_command(
+        &self,
+        program: String,
+        id: &str,
+        opening: &str,
+        client: &str,
+    ) -> Vec<String> {
+        wrapper(program, id, opening, client, None)
     }
 
     /// What a pane runs to start `vapor` with these arguments, on this daemon. It gets no
     /// session's ID.
     fn vapor_command(&self, args: &[&str]) -> Vec<String> {
-        vapor(None, None, args)
+        vapor(
+            sibling().unwrap_or_default().to_string_lossy().into_owned(),
+            None,
+            None,
+            args,
+        )
     }
 
     /// The server generation and exact pane must come from one connection.
@@ -308,12 +319,23 @@ impl RexClient for CliRexClient {
         self.resolve_binary().ok()
     }
 
-    fn session_command(&self, id: &str, opening: &str, client: &str) -> Vec<String> {
-        wrapper(id, opening, client, self.daemon_url.as_deref())
+    fn session_command(
+        &self,
+        program: String,
+        id: &str,
+        opening: &str,
+        client: &str,
+    ) -> Vec<String> {
+        wrapper(program, id, opening, client, self.daemon_url.as_deref())
     }
 
     fn vapor_command(&self, args: &[&str]) -> Vec<String> {
-        vapor(None, self.daemon_url.as_deref(), args)
+        vapor(
+            sibling().unwrap_or_default().to_string_lossy().into_owned(),
+            None,
+            self.daemon_url.as_deref(),
+            args,
+        )
     }
 
     fn recovery_view(&self, block: &str) -> Option<View> {
@@ -385,40 +407,62 @@ fn parse_block_root_pid(reply: &str) -> Result<Option<u32>, String> {
         .filter(|pid| *pid != 0))
 }
 
-/// Resolves the `vapor` executable path: sibling of current exe, `~/.local/bin/vapor`,
-/// `/opt/homebrew/bin/vapor`, or fallback `"vapor"`.
-fn resolve_vapor_binary() -> String {
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("vapor");
-        if is_executable_file(&sibling) {
-            return sibling.to_string_lossy().into_owned();
-        }
-    }
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        let local_bin = home.join(".local").join("bin").join("vapor");
-        if is_executable_file(&local_bin) {
-            return local_bin.to_string_lossy().into_owned();
-        }
-    }
-    let homebrew = Path::new("/opt/homebrew/bin/vapor");
-    if is_executable_file(homebrew) {
-        return homebrew.to_string_lossy().into_owned();
-    }
-    "vapor".to_string()
+const UPDATE: &str =
+    "Vapor couldn't find a working copy of vapor beside the daemon. Run vapor update.";
+
+fn sibling() -> Option<PathBuf> {
+    Some(env::current_exe().ok()?.parent()?.join("vapor"))
 }
 
-fn wrapper(id: &str, opening: &str, client: &str, daemon_url: Option<&str>) -> Vec<String> {
+fn checked_wrapper(path: &Path) -> Result<String, &'static str> {
+    let program = path.to_str().ok_or(UPDATE)?;
+    let start = Instant::now();
+    let reply =
+        vapor_os::command_output::capture(Command::new(path).arg("--version"), 1024, || {
+            start.elapsed() >= REX_QUERY_DEADLINE
+        })
+        .map_err(|_| UPDATE)?;
+    if !reply.status.success() {
+        return Err(UPDATE);
+    }
+    if String::from_utf8_lossy(&reply.stdout).trim() != concat!("vapor ", env!("CARGO_PKG_VERSION"))
+    {
+        return Err("Vapor and the daemon have different versions. Run vapor daemon restart.");
+    }
+    Ok(program.to_owned())
+}
+
+/// Check before recording a start or spending a checkpoint. Never search the shell's PATH.
+pub(crate) async fn session_program(
+    state: &crate::state::DaemonState,
+) -> Result<String, &'static str> {
+    let program = if cfg!(test) {
+        state.effective_home_dir().join("vapor")
+    } else {
+        sibling().ok_or(UPDATE)?
+    };
+    crate::blocking::run(move || checked_wrapper(&program))
+        .await
+        .map_err(|_| UPDATE)?
+}
+
+fn wrapper(
+    program: String,
+    id: &str,
+    opening: &str,
+    client: &str,
+    daemon_url: Option<&str>,
+) -> Vec<String> {
     // OpenCode spends the person's money, so it refuses to start inside a session.
     let task = (client != "opencode").then(|| format!("VAPOR_TASK_ID={id}"));
     let opening = format!("{}={opening}", vapor_providers::mission_receipts::OPENING);
     let environment = task.into_iter().chain([opening]);
-    vapor(environment, daemon_url, &[client, "--task", id])
+    vapor(program, environment, daemon_url, &[client, "--task", id])
 }
 
 /// The environment travels inside the command, because a pane gets a login shell's.
 fn vapor(
+    program: String,
     environment: impl IntoIterator<Item = String>,
     daemon_url: Option<&str>,
     args: &[&str],
@@ -426,7 +470,7 @@ fn vapor(
     let mut command = vec!["/usr/bin/env".to_owned()];
     command.extend(environment);
     command.extend(daemon_url.map(|url| format!("VAPOR_DAEMON_URL={url}")));
-    command.push(resolve_vapor_binary());
+    command.push(program);
     command.extend(args.iter().map(|arg| (*arg).to_owned()));
     command
 }
@@ -475,6 +519,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_session_requires_the_daemons_own_version_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("vapor");
+        let check = || checked_wrapper(&program);
+        assert!(check().unwrap_err().contains("vapor update"));
+        let install = |version: &str| {
+            let script =
+                format!("#!/bin/sh\ntest \"$1\" = --version || exit 1\necho vapor {version}\n");
+            vapor_test_support::write_executable(&program, script, 0o755);
+        };
+        install("0.0.1");
+        assert!(check().unwrap_err().contains("vapor daemon restart"));
+        install(env!("CARGO_PKG_VERSION"));
+        assert_eq!(check().unwrap(), program.to_str().unwrap());
+    }
+
+    #[test]
     fn only_the_focus_scripts_own_answer_is_read() {
         let answer = parse_focus_script_answer(
             r#"{"vapor_focus":1,"session_id":"session:1","selected":true,"app_clients":1}"#,
@@ -490,7 +551,14 @@ mod tests {
 
     #[test]
     fn a_panes_command_names_the_daemon_and_no_session() {
-        let command = |url| vapor(None, url, &["harness", "login", "claude"]);
+        let command = |url| {
+            vapor(
+                sibling().unwrap_or_default().to_string_lossy().into_owned(),
+                None,
+                url,
+                &["harness", "login", "claude"],
+            )
+        };
         let own = command(Some("http://127.0.0.1:1"));
         assert_eq!(
             own[..2],

@@ -1519,6 +1519,16 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
+        self.attach_launch(id, req, None, None).await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: AttachTaskRequest,
+        launch: Option<vapor_proto::dispatch::Launched>,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
             .registration_route(&req.session_id, &req.account_id, now)
@@ -1557,7 +1567,16 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
-            let attached = store.attach_registered(&id, &req, Some(state.host_id()), route, now);
+            let attached = store
+                .attach_registered(
+                    &id,
+                    &req,
+                    Some(state.host_id()),
+                    route,
+                    now,
+                    launch.as_ref(),
+                )
+                .map(|task| store.keep_options(task, options));
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1585,6 +1604,14 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
+        self.adopt_with_options(req, None).await
+    }
+
+    pub(crate) async fn adopt_with_options(
+        &self,
+        req: AdoptSessionRequest,
+        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+    ) -> io::Result<TaskRecord> {
         self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
             .await?;
         let now = Self::now_secs();
@@ -1613,6 +1640,7 @@ impl DaemonState {
                 now,
                 title,
             );
+            let task = store.keep_options(task, options);
             let invalidated = self
                 .inner
                 .runtime
@@ -2014,6 +2042,19 @@ impl DaemonState {
             )
         };
         snapshot.accounts.iter_mut().for_each(only_slot);
+        // A waiting session sees only these rows. Mark the room a normal lease
+        // would leave for managers, without changing the stored login.
+        let now = snapshot.generated_at_secs;
+        if let Some(holders) = crate::home::usage::reserve(self, snapshot.accounts.iter(), now) {
+            for row in &mut snapshot.accounts {
+                if crate::trail::local_ready(row, self.host_id(), now)
+                    && vapor_core::ranking::left_at(row, now).is_some_and(|left| left > 0)
+                    && !vapor_core::ranking::leaves_reserve(row, &holders, now)
+                {
+                    row.facets.insert("mission_reserve".into(), true.into());
+                }
+            }
+        }
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
@@ -4494,6 +4535,51 @@ mod tests {
             tier: vapor_proto::ModelTier::Standard,
             acquired_at_secs: now,
             expires_at_secs: now + 60,
+        }
+    }
+
+    // [missions.reserve]
+    #[tokio::test]
+    async fn only_the_local_snapshot_marks_room_held_back_for_a_mission() {
+        use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = metered_account(&state, "codex:work", now).await;
+        for (active, used, reset, expected) in [
+            (false, 9_500, 9_000, false),
+            (true, 10_000, 9_000, false),
+            (true, 9_500, 9_000, true),
+            (true, 9_500, 1_800, false),
+            (true, 8_000, 9_000, false),
+        ] {
+            state.mission_memory().note(active, 0);
+            let usage = UsageSnapshot {
+                observed_at_secs: now,
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints(used),
+                    resets_at_secs: Some(now + reset),
+                    window_secs: 18_000,
+                }),
+                ..Default::default()
+            };
+            state
+                .inner
+                .ledger
+                .write()
+                .await
+                .update_account_usage(&login.id, usage)
+                .unwrap();
+            let local = state.local_snapshot().await;
+            assert_eq!(
+                local.accounts[0].facets.get("mission_reserve"),
+                expected.then_some(&serde_json::Value::Bool(true))
+            );
+            assert!(
+                !state.snapshot().await.accounts[0]
+                    .facets
+                    .contains_key("mission_reserve")
+            );
         }
     }
 

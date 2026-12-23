@@ -18,12 +18,28 @@ use vapor_proto::home::{Chapter, Home, Session};
 const HEAD: &str = "head ";
 /// The key of the offer to write summaries.
 const OFFER: &str = "offer";
+/// A single selectable row when the last open session has closed.
+const RECENT: &str = "recent count";
 
 // ---- What is on screen ----
 
 impl Sessions {
     /// Every session under the name of its group.
     pub(super) fn wall(&self, home: &Home, cx: &Cx) -> Tiles {
+        if !self.open && !super::has_open(home) {
+            if home.recently_closed == 0 {
+                return Tiles::default();
+            }
+            return Tiles {
+                groups: vec![Group {
+                    items: vec![RECENT.into()],
+                    list: true,
+                    ..Group::default()
+                }],
+                low: true,
+                ..Tiles::default()
+            };
+        }
         let sections = self.sections(home);
         if sections.is_empty() && !self.open {
             return Tiles::default();
@@ -90,6 +106,13 @@ impl Sessions {
     }
 
     pub(super) fn one(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        if key == RECENT {
+            return self
+                .short(home, cx)
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect();
+        }
         if key == OFFER {
             return self.offer_tile(cx);
         }
@@ -208,6 +231,7 @@ impl Sessions {
     pub(super) fn stand_at(&mut self, key: &str) {
         self.at = match key.strip_prefix(HEAD) {
             Some(head) => Item::Head(head.into()),
+            None if key == RECENT => Item::Count,
             None if key == OFFER => Item::Offer,
             None => Item::Session(key.into()),
         };
@@ -233,6 +257,9 @@ impl Sessions {
                 Item::Session(id) | Item::Chapter(id, _) => return open(home, &id),
                 Item::Head(head) => self.only(&head, home, cx),
                 Item::Offer => return self.accept(),
+                Item::Count if !self.open && home.recently_closed > 0 && !super::has_open(home) => {
+                    self.start(home, cx)
+                }
                 Item::Count => {}
             },
             Code::Esc if plain && self.open => self.close(cx),
