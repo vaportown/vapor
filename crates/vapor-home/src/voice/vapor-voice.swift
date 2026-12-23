@@ -69,9 +69,11 @@ final class Ear: @unchecked Sendable {
         (self.format, self.feed) = (format, feed)
     }
 
-    /// Until where the recognizer has got sound.
-    var end: CMTime {
-        CMTime(value: lock.withLock { frames }, timescale: CMTimeScale(format.sampleRate))
+    /// The last sound that the recognizer has got. It would wait forever for the one after that.
+    var last: CMTime? {
+        let frames = lock.withLock { frames }
+        let rate = CMTimeScale(format.sampleRate)
+        return frames > 0 ? CMTime(value: frames - 1, timescale: rate) : nil
     }
 
     func hear(_ sound: AVAudioPCMBuffer) {
@@ -255,9 +257,11 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
     say("listening")
 
     let reading = Task {
-        for try await result in transcriber.results {
-            say(result.isFinal ? "words" : "draft", ["text": String(result.text.characters)])
-        }
+        do {
+            for try await result in transcriber.results {
+                say(result.isFinal ? "words" : "draft", ["text": String(result.text.characters)])
+            }
+        } catch { fail(error) }
     }
     let analyzer = SpeechAnalyzer(modules: [transcriber])
     let context = AnalysisContext()
@@ -274,9 +278,10 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
     }
     for await order in orders {
         switch order {
-        case .pause:
+        case .pause where open:
             await close()
-            try await analyzer.finalize(through: ear.end)
+            // A task of its own, so that no order ever waits for the recognizer.
+            if let last = ear.last { Task { try await analyzer.finalize(through: last) } }
         case .resume where !open:
             try sound.open(ear)
             open = true
@@ -288,7 +293,7 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
             await close()
             feed.finish()
             try await analyzer.finalizeAndFinishThroughEndOfInput()
-            try await reading.value
+            await reading.value
             say("over")
             return
         default: break
@@ -299,6 +304,12 @@ func listen(_ path: String?, _ orders: AsyncStream<Order>, _ changed: @escaping 
 /// Vapor throws this away. The tests on GitHub show it.
 func complain(_ error: any Error) {
     fputs("\(error)\n", stderr)
+}
+
+func fail(_ error: any Error) -> Never {
+    complain(error)
+    say("failed", ["why": (error as? Why ?? .other).rawValue])
+    _exit(0)
 }
 
 let (orders, order) = AsyncStream<Order>.makeStream()
@@ -317,8 +328,5 @@ let arguments = CommandLine.arguments
 do {
     let path = arguments.count == 3 && arguments[1] == "--sound" ? arguments[2] : nil
     try await listen(path, orders) { order.yield(.changed) }
-} catch {
-    complain(error)
-    say("failed", ["why": (error as? Why ?? .other).rawValue])
-}
+} catch { fail(error) }
 _exit(0)
