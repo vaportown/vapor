@@ -159,6 +159,13 @@ struct Said {
     until: u64,
 }
 
+struct PasteNotice {
+    stopped: bool,
+    // A late tap can still be aimed at the warning. The last lines of the
+    // paste can move it, and the confirmation can take fewer rows.
+    rows: Vec<(u16, std::ops::Range<u16>)>,
+}
+
 pub struct Screen {
     parts: Parts,
     home: Home,
@@ -182,7 +189,7 @@ pub struct Screen {
     ms: u64,
 
     said: Option<Said>,
-    paste_stopped: bool,
+    paste_notice: Option<PasteNotice>,
     away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
@@ -236,7 +243,13 @@ impl Screen {
     pub fn new(mut parts: Parts, saved: Option<Saved>, block: Option<String>) -> Self {
         let mut home = None;
         let mut resume = None;
+        let mut focus = Which::Prompt;
         if let Some(saved) = saved {
+            if let Some(name) = saved.parts.get("focus").and_then(|v| v.as_str())
+                && let Some(i) = NAMES.iter().position(|n| *n == name)
+            {
+                focus = ALL[i];
+            }
             home = saved.home;
             for (name, value) in saved.parts {
                 if let Some(i) = NAMES.iter().position(|n| *n == name) {
@@ -251,7 +264,7 @@ impl Screen {
             parts,
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
-            focus: Which::Prompt,
+            focus,
             prompt_returned: None,
             open: None,
             list_at: None,
@@ -264,10 +277,10 @@ impl Screen {
             utc_offset: 0,
             ms: 0,
             said: None,
-            paste_stopped: false,
+            paste_notice: None,
             away: None,
             quitting: false,
-            touched: false,
+            touched: focus != Which::Prompt,
             pressed: None,
             tapped: None,
             still_until: 0,
@@ -293,6 +306,11 @@ impl Screen {
             words_due: None,
             elsewhere: false,
         };
+        if screen.known && focus == Which::Queue {
+            // Check the version before the first key, even before a fresh feed arrives.
+            let cx = screen.cx(focus);
+            screen.parts[focus as usize].changed(&screen.home, &cx);
+        }
         if let Some(request) = resume {
             screen.ask(Which::Prompt, request);
         }
@@ -351,12 +369,34 @@ impl Screen {
     }
 
     pub(crate) fn saved_parts(&self) -> serde_json::Map<String, serde_json::Value> {
-        NAMES
+        let mut parts: serde_json::Map<_, _> = NAMES
             .iter()
             .zip(&self.parts)
             .map(|(name, part)| ((*name).to_owned(), part.save()))
             .filter(|(_, value)| !value.is_null())
-            .collect()
+            .collect();
+        if self.focus != Which::Prompt {
+            parts.insert("focus".into(), NAMES[self.focus as usize].into());
+        }
+        parts
+    }
+
+    fn paste_stopped(&self) -> bool {
+        self.paste_notice.as_ref().is_some_and(|n| n.stopped)
+    }
+
+    /// The search and folder fields last only while they are open. Let the
+    /// person leave them before handing the terminal to the new program.
+    pub(crate) fn can_restart(&self) -> bool {
+        !self.paste_stopped()
+            && match self.focus {
+                Which::Sessions => !self.parts[Which::Sessions as usize].open(),
+                Which::Prompt if self.board => !self
+                    .lines(Which::Prompt)
+                    .iter()
+                    .any(|l| l.key == "folder" && l.cursor.is_some()),
+                _ => true,
+            }
     }
 
     pub fn save(&mut self, look: Option<SavedLook>) -> Saved {
@@ -421,6 +461,7 @@ impl Screen {
     fn lines(&self, which: Which) -> Vec<Line> {
         let hidden = match which {
             Which::Prompt | Which::Setup => false,
+            Which::Queue if self.focus == Which::Queue => false,
             Which::Usage if self.home.usage.outlook == Outlook::NotSetUp => true,
             Which::Sessions if self.has_tiles() => true,
             _ => !self.known,
@@ -498,6 +539,20 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        if let Some(notice) = &mut self.paste_notice
+            && notice.stopped
+            && !self.stale
+        {
+            notice.rows.clear();
+            let warning = self
+                .frame
+                .rows
+                .iter()
+                .filter(|r| r.which == Which::Prompt && r.key == END_PASTE);
+            notice
+                .rows
+                .extend(warning.map(|r| (r.y, r.margins.from..r.margins.end())));
+        }
         if let Some(since) = &mut self.prompt_returned {
             since.show(ms);
         }
@@ -636,12 +691,13 @@ impl Screen {
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
         };
-        if self.paste_stopped {
-            say(
-                END_PASTE,
-                Tone::Text,
-                "The paste stopped halfway. Esc ends it.",
-            );
+        if let Some(notice) = &self.paste_notice {
+            let words = if notice.stopped {
+                "The paste stopped halfway. Esc ends it."
+            } else {
+                "The rest of the paste arrived."
+            };
+            say(END_PASTE, Tone::Text, words);
         } else if let Some(said) = &self.said {
             say(CHOICE, Tone::Text, &said.words);
         }
@@ -1030,11 +1086,10 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if self.paste_stopped {
-            if input == Input::Key(Key::plain(Code::Esc)) {
-                self.paste_stopped = false;
-                return;
-            }
+        if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
+            return;
+        }
+        if self.paste_stopped() {
             // A slow connection can bring the rest a page at a time. Insert each
             // piece together so we don't lay out the screen for every letter.
             if let Some(first) = pasted_letter(&input) {
@@ -1048,16 +1103,25 @@ impl Screen {
             }
         }
         match input {
-            Input::Key(key) => self.key(key, arrived),
-            Input::Paste(text) => {
-                self.paste(&text);
-                self.paste_stopped = false;
+            Input::Key(key) => {
+                self.paste_notice.take_if(|n| !n.stopped);
+                self.key(key, arrived);
             }
             Input::PasteStopped(text) => {
-                self.paste_stopped = true;
+                self.paste_notice = Some(PasteNotice {
+                    stopped: true,
+                    rows: Vec::new(),
+                });
                 self.paste(&text);
             }
-            Input::PasteEnd => self.paste_stopped = false,
+            Input::Paste(_) | Input::PasteEnd => {
+                if let Input::Paste(text) = input {
+                    self.paste(&text);
+                }
+                if let Some(notice) = &mut self.paste_notice {
+                    notice.stopped = false;
+                }
+            }
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
@@ -1249,7 +1313,7 @@ impl Screen {
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
-        if !(self.known || matches!(which, Which::Prompt | Which::Setup)) {
+        if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
             return Did::Pass;
         }
         let cx = self.cx(which);
@@ -1265,10 +1329,11 @@ impl Screen {
         self.tiles.scroll.follow();
         self.side.pointed = None;
         self.hush();
+        let stopped = self.paste_stopped();
         let insert = |screen: &mut Self| {
             let cx = screen.cx(screen.focus);
             let field = &mut screen.parts[screen.focus as usize];
-            if screen.paste_stopped {
+            if stopped {
                 field.paste_fragment(text, &screen.home, &cx)
             } else {
                 field.paste(text, &screen.home, &cx)
@@ -1286,12 +1351,23 @@ impl Screen {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         let hit = targets::hit(&self.frame, col, row);
-        if self.paste_stopped {
-            // Keep the rest in this field. Ending the paste doesn't count as pressing Enter.
-            if hit.is_some_and(|hit| hit.which == Which::Prompt && hit.tap.0 == END_PASTE) {
-                self.paste_stopped = false;
+        if let Some(notice) = self.paste_notice.take() {
+            let there = hit
+                .as_ref()
+                .is_some_and(|h| h.which == Which::Prompt && h.tap.0 == END_PASTE);
+            if there
+                || notice
+                    .rows
+                    .iter()
+                    .any(|(y, cols)| *y == row && cols.contains(&col))
+            {
+                return;
             }
-            return;
+            if notice.stopped {
+                // Keep the rest of the paste in this field.
+                self.paste_notice = Some(notice);
+                return;
+            }
         }
         self.pressed = Some(arrived);
         self.quitting = false;

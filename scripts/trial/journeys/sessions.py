@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The list of sessions: its counts, filters, and search, what it leaves alone in Rex, and the chapters."""
-import hashlib, json, sqlite3, time
+import json, sqlite3, time
 
-from home import Miss, comes
+from home import Miss, choice, comes
 from journeys import journey
 
 
@@ -49,9 +49,9 @@ def in_the_list(home):
 
 @journey("sessions.chapters", limit=200)
 def chapters(home):
-    """With summaries on, the client writes a title and a chapter for the work, and the screen shows them."""
-    # Sonnet 5.6 is what the name stands for, and Trail has no price for it yet, so this client is an older one.
-    home.login("claude", models={"sonnet": "claude-sonnet-5-5"})
+    """Sonnet writes a chapter even when Trail only has a price for an earlier Sonnet."""
+    model = "claude-sonnet-5-6"
+    home.login("claude", models={"sonnet": model})
     home.begin()
     home.act(do="set", to={"summarize-sessions": True})
     time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
@@ -60,16 +60,34 @@ def chapters(home):
     me.size(156, 60)
     home.start_session("Fix the upload", "opus")
     me.sees("1 done")
-    trail = str(next(home.bin.glob("vapor-trail*")))
-    key = hashlib.sha256(b"anthropic:" + json.dumps(["org-ana@example.com", "ana@example.com"], separators=(",", ":")).encode()).hexdigest()
-    price = {v: home.run(trail, "forecast", "--account", key, "--fuel", "1", "--model", f"claude-sonnet-{v}").stdout for v in ("5-5", "5-6")}
-    home.check(json.loads(price["5-6"])["has_reference_price"], "Trail has no price for Sonnet 5.6, and without one Vapor writes no summary", finding=77)
-    if not comes(lambda: home.calls("summary"), 90):
-        # The daemon keeps its reason in its own store. Trail says what it knows of the login and the model's price.
-        with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as store:
+    database = home.root / ".local/share/vapor/vapor.db"
+    summaries = comes(lambda: home.calls("summary"), 90)
+    if not summaries:
+        with sqlite3.connect(database) as store:
             rows = {t: store.execute(f"SELECT * FROM {t}").fetchall() for t in ("automatic_summaries", "automatic_summary_options", "automatic_summary_queue")}
-        home.picture("why-not", f"{json.dumps(rows)}\n\n{price['5-5']}\n{home.run(trail, 'list').stdout}")
-        raise Miss(f"nobody asks for a summary: {rows['automatic_summary_options']}")
-    home.say("summary", home.calls("summary")[-1]["answer"])
-    me.sees("Work on", within=40)
+        home.picture("why-not", json.dumps(rows))
+        raise Miss(f"Nobody asks Sonnet for a summary (finding 77). Last check {rows['automatic_summary_options']}")
+    summary = summaries[0]
+    args = next(call["args"] for call in home.calls("called") if call["pid"] == summary["pid"])
+    used, _ = choice(args)
+    home.check(used == model, f"Vapor asked {used} to write the chapter instead of {model}")
+    me.sees(summary["answer"]["chapter_title"], within=40)
     me.picture("chapter")
+
+    # Ask Trail for the stand-in's measured tokens. A later Trail may price 5.6 itself.
+    trail = str(next(home.bin.glob("vapor-trail*")))
+    for release in (model, "claude-sonnet-5-5"):
+        usage = dict(provider="anthropic", model=release, input=1200, output=90, cache_read=0, cache_write=0)
+        receipt = home.run(trail, "helper-receipt", text=json.dumps(usage))
+        home.check(receipt.returncode == 0, f"Trail could not price {release}. {receipt.stderr}")
+        amount = json.loads(receipt.stdout)["microfuel"]
+        if amount:
+            break
+    else:
+        raise Miss("Trail has no price for either Sonnet release")
+    with sqlite3.connect(database) as store:
+        charges = store.execute("SELECT model, amount FROM mission_digest_calls WHERE mission='automatic-summaries'").fetchall()
+        daily, = store.execute("SELECT daily FROM automatic_summaries").fetchone()
+    home.check(charges == [(model, amount)], f"Trail priced {release} at {amount} microfuel, but Vapor recorded {charges}")
+    home.check(daily == 20_000_000, f"the daily limit changed to {daily} microfuel")
+    home.say(f"{model} wrote the chapter. Vapor counted {amount} microfuel at the price of {release}.")

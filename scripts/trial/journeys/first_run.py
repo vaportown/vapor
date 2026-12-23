@@ -24,7 +24,7 @@ def nothing_installed(home):
 
     def tabs():
         return [name for _, _, tabs in home.app.tree() for _, name, _ in tabs]
-    home.check(comes(lambda: not any("login" in name for name in tabs()), 8), f"the tab of the finished sign-in stays: {tabs()}", finding=53)
+    home.check(comes(lambda: not any("login" in name for name in tabs()), 8), f"the tab of the finished sign-in stays: {tabs()}")
     me.tap("Summarize sessions")
     me.sees("[ ] Summarize sessions", "[✓] Claim usage resets")
     me.picture("one-off")

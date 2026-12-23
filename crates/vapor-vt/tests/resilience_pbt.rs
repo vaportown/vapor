@@ -859,6 +859,26 @@ fn homoglyphs_prose_clauses_and_broadened_grants_are_strictly_rejected() {
     );
 }
 
+/// Claude Code goes on past a limit when the account pays for more. The session never stops,
+/// so these notices are all that shows it.
+#[test]
+fn a_session_that_spends_usage_credits_is_not_an_ordinary_prompt() {
+    for notice in [
+        "  You're now using usage credits · Your 5-hour limit resets 10pm",
+        "  ⚠ Usage limit reached · brief included wrap-up, then usage credits",
+    ] {
+        let rows: Vec<String> = [RULE, "❯ ", RULE, notice]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_ne!(
+            classify_claude_code_lines(&rows),
+            ClaudeCodeState::EmptyInputBox,
+            "{notice}"
+        );
+    }
+}
+
 #[test]
 fn compare_the_whole_composer_even_across_paragraphs_and_indented_prompt_marks() {
     let rule = "─".repeat(64);

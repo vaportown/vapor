@@ -39,7 +39,7 @@ def two_logins(home):
     me.sees("Every login is on hold")
     me.picture("both-held")
     line = me.text().split("Describe the work", 1)[1][:60]
-    home.check("no room" not in line, f"the prompt says that a login on hold has no room: {line}", finding=65)
+    home.check("no room" not in line, f"the prompt says that a login on hold has no room: {line}")
 
 
 def history(home, *logins):
@@ -76,7 +76,7 @@ def one_week(home):
         home.say(name, text[text.index("Describe the work"):][:300])
         left = re.search(r"(\d+)% expires", text)
         if name == "expires":
-            home.check(left and int(left[1]) <= 100 - used, f"it says {left and left[0]}, and only {100 - used}% are left", finding=69)
+            home.check(left and int(left[1]) <= 100 - used, f"it says {left and left[0]}, and only {100 - used}% are left")
         me.end()
 
 
@@ -115,6 +115,6 @@ def free_reset(home):
     home.check(not home.calls("reset claimed"), "it claimed the reset without asking")
     me.tap("Claim it", row=1)
     me.misses("has a free reset", within=60)
-    home.check(comes(lambda: "100%" in me.text(), 45), "the login has no numbers after the claimed reset, because Claude’s week keeps its end", finding=76)
+    home.check(comes(lambda: "100%" in me.text(), 45), "the login has no numbers after the claimed reset, because Claude’s week keeps its end")
     me.picture("claimed")
     home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")

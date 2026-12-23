@@ -111,7 +111,7 @@ impl Piece {
     }
 
     pub fn session(session: &Session) -> Self {
-        if session.cut_off {
+        if session.cut_off && session.state != SessionState::NeedsYou {
             Self::new(Tone::NeedsYou, "Cut off ")
         } else {
             Self::state(session.state)

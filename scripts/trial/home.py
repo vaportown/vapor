@@ -131,6 +131,8 @@ class Home:
             with sqlite3.connect(self.root / ".local/share/vapor/vapor.db") as store:
                 rows = store.execute("SELECT record_json, facets_json FROM core_tasks").fetchall()
             (self.out / "last-records.txt").write_text("\n\n".join(f"{record}\n{facets}" for record, facets in rows))
+            asked = (self.ask(f"/v1/tasks/{json.loads(record)['id']}/approvals") for record, _ in rows)
+            (self.out / "last-requests.txt").write_text("\n".join(asked))
             files = (str(f.relative_to(self.root)) for f in self.root.rglob("*") if f.is_file() and "/work/" not in str(f))
             (self.out / "last-files.txt").write_text("\n".join(sorted(files)))
         except Exception as e:
@@ -292,19 +294,23 @@ class Home:
             self.vapor("harness", "import")
             self.act(do="set", to={"summarize-sessions": False}, confirm=True)
 
-    def act(self, **what):
-        """Sends the daemon a request that a screen could send. Good for getting somewhere, not for showing that a screen can."""
+    def ask(self, path, body=None):
+        """One request to the daemon. Its answer as text."""
         line = http.client.HTTPConnection("localhost", timeout=20)
         line.sock = socket.socket(socket.AF_UNIX)
         line.sock.connect(f"{self.x}/d.sock")
         token = (self.root / ".local/share/vapor/local-token").read_text().strip()
-        line.request("POST", "/v1/home/act", json.dumps(what), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        line.request("POST" if body else "GET", path, body, {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
         reply = line.getresponse()
         text = reply.read().decode()
         line.close()
         if reply.status != 200 or '"error"' in text[:9]:
-            raise Miss(f"the daemon says {reply.status} {text[:200]} to {what}")
-        return json.loads(text)
+            raise Miss(f"the daemon says {reply.status} {text[:200]} to {body or path}")
+        return text
+
+    def act(self, **what):
+        """What a screen could send. Good for getting somewhere, not for showing that a screen can."""
+        return json.loads(self.ask("/v1/home/act", json.dumps(what)))
 
     def start_session(self, prompt, model, effort="high", folder="work"):
         """Starts a session without the prompt line, and returns its ID."""
