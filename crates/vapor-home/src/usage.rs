@@ -1085,8 +1085,9 @@ impl Part for Usage {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         if self.step == Some(Step::Settings) {
             // There is no button under them, so the heading says how they work.
-            let now = Token::new(Tone::Dim, "Changes count at once").or(10, "");
-            return Some(settings::head("Settings").left(vec![now]).tap("close"));
+            let now = Token::new(Tone::Dim, "Changes apply at once").or(10, "");
+            let head = settings::head("Settings", "Esc close");
+            return Some(head.left(vec![now]).tap("close"));
         }
         if home.usage.outlook == Outlook::NotSetUp {
             return None;

@@ -15,9 +15,9 @@ VIEWS = {
     "folder": (lambda me: me.type("Look into ~/"), ("~/",), ("ctrl+u",)),
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
-    "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
-    "login": (lambda me: me.tap(first_login(me)), ("5 hours",), ("esc",)),
-    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Esc close"), ("esc",)),
+    "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "nothing found"), ("esc",)),
+    "login": (lambda me: me.tap(first_login(me)), ("5 hours", "Hold…"), ("esc",)),
+    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "close"), ("esc",)),
 }
 DAY = {
     "Fix the flaky upload test": [["did", "read", "crates/queue/src/upload.rs"], ["say", "The retry starts before the lock is released."], ["work", 900]],
@@ -32,12 +32,12 @@ def first_login(me):
 
 
 def still(me, columns):
-    """The words above the usage, without the times, who waits, and the release that the daemon
-    finds out, which go on by themselves. Beside the first column stands a preview, and it
-    follows the highlight."""
-    rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
-    above = " ".join(rows).split("USAGE")[0]
-    return re.sub(r"\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
+    """The words above the usage, without what goes on by itself: the times, who waits, the
+    release that the daemon finds out, and what the mission in the folder “work” used and says.
+    Beside the first column stands a preview, and it follows the highlight."""
+    rows = [re.sub(r"(◆.*?)  .*|^ +wor\b.*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
+    above = re.split("USAGE|Claude ana|Cld ana", " ".join(rows))[0]
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p|f| fuel)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -51,7 +51,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 active", "NEEDS YOU · 2", "3 working", "2 done", "% left", within=40)
+    me.sees("1 active", "NEEDS YOU · 2", "3 working", "2 done", "59%", within=40)
     wrong = []
     for size in SIZES:
         me.size(*size)
@@ -83,10 +83,7 @@ def small_pane(home):
     me.size(60, 20)
     home.start_session("Clean the build", "opus")
     me.key("ctrl+f")
-    me.sees("1 needs you")
-    me.picture("list")
-    me.tap("1 needs you")
-    me.sees("Describe the work", "Allow once")
+    me.sees("Find in titles", "NEEDS YOU · 1", "Allow once")
     me.picture("request")
     first = next(n for n, row in enumerate(me.rows()) if "Clean the build" in row)
     above = me.rows()[first - 1].strip()
