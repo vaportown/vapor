@@ -216,10 +216,10 @@ def copied_twice(home):
 
 
 def redrawn(home):
-    """Why Vapor had clients draw their screens again, and whether it could read them after that."""
+    """Why Vapor had clients draw their screens again, the control that it didn't know, and whether it could read them after that."""
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
         rows = db.execute("SELECT data FROM events WHERE type = 'session.screen.redrawn' ORDER BY seq").fetchall()
-    return [(row["why"], row["helped"]) for row in (json.loads(data) for data, in rows)]
+    return [(row["why"], row["control"], row["helped"]) for row in (json.loads(data) for data, in rows)]
 
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=240, new=True)
@@ -235,7 +235,7 @@ def lost_question(home):
     home.start_session("Fix the upload", "opus")
     second = moved(home, home.client("Fix the upload"), "claude")
     until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
-    until(lambda: redrawn(home) == [("dialog", True)], lambda: f"redraws at the limit: {redrawn(home)}")
+    until(lambda: redrawn(home) == [("dialog", "CSI k", True)], lambda: f"redraws at the limit: {redrawn(home)}")
     me.sees("1 done", within=40)
 
     # The person closes it, and its login is used up when they open it again. So it opens with another one, and the person answers.
@@ -258,7 +258,7 @@ def lost_question(home):
         home.app.key(key)
     home.front("Copy this session to", "Continue", "Go Back", picture="before")
     before = home.app.text()
-    until(lambda: redrawn(home) == [("dialog", True)] * 2, lambda: f"redraws in the pane: {redrawn(home)}")
+    until(lambda: redrawn(home) == [("dialog", "CSI k", True)] * 2, lambda: f"redraws in the pane: {redrawn(home)}")
     home.picture("after", home.app.text())
     home.check(home.app.text() == before, "the person sees another screen after the redraw")
     home.check([r["up"] for r in home.calls("moves rows")] == ["k", "k"], "a second question was drawn without the unknown control")
