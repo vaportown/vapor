@@ -35,7 +35,8 @@ pub struct Queue {
     rest: bool,
     /// Which of the item's choices is highlighted, once the person has moved.
     on: Option<usize>,
-    ticked: Vec<usize>,
+    /// The ticked answers of each version of an item.
+    ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself. This is the first row of the page, or the number
     /// of rows for the answers, and the width that gave these rows.
     page: Option<(usize, u16)>,
@@ -141,18 +142,23 @@ fn target(choice: Choice, need: &Need) -> String {
     format!("{choice:?} {} {}", need.seen, need.id)
 }
 
+/// What the answer at this place says.
+fn words(need: &Need, answer: usize) -> &str {
+    match &need.reply {
+        Reply::One { answers } | Reply::Several { answers } => &answers[answer].label,
+        Reply::Text | Reply::Pane => "",
+    }
+}
+
 fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
     let word = match choice {
         Choice::Answer(n) => {
-            let (Reply::One { answers } | Reply::Several { answers }) = &need.reply else {
-                return String::new();
-            };
             let tick = match ticks(need, n) {
                 true if ticked.contains(&n) => "✓ ",
                 true => "· ",
                 false => "",
             };
-            return format!("{tick}{}", answers[n].label);
+            return format!("{tick}{}", words(need, n));
         }
         Choice::ShowAll => "Show all",
         Choice::Write => "Other…",
@@ -277,7 +283,10 @@ impl Queue {
         self.writing = item.is_some_and(|need| need.reply == Reply::Text);
         self.open &= item.is_some();
         (self.on, self.page, self.rest) = (None, None, false);
-        self.ticked.clear();
+    }
+
+    fn ticks(&self, need: &Need) -> &[usize] {
+        self.ticked.get(&version(need)).map_or(&[], Vec::as_slice)
     }
 
     fn shown<'a>(&self, need: &'a Need, cx: &Cx) -> Shown<'a> {
@@ -348,10 +357,10 @@ impl Queue {
                 self.on = None;
             }
             Choice::Answer(n) if ticks(need, n) => {
-                if self.ticked.contains(&n) {
-                    self.ticked.retain(|t| *t != n);
-                } else {
-                    self.ticked.push(n);
+                let ticked = self.ticked.entry(version(need)).or_default();
+                match ticked.binary_search(&n) {
+                    Ok(at) => _ = ticked.remove(at),
+                    Err(at) => ticked.insert(at, n),
                 }
             }
             Choice::Answer(n) => {
@@ -359,21 +368,23 @@ impl Queue {
                     return self.send(need, Given::One(answers[n].id.clone()), home, cx);
                 }
             }
-            Choice::Write if self.writing => {
-                let field = self.written.entry(need.id.clone()).or_default();
-                if !field.text().trim().is_empty() {
-                    let text = field.take();
-                    return self.send(need, Given::Text(text), home, cx);
-                }
-            }
-            Choice::Write => self.writing = true,
-            Choice::Send if self.ticked.is_empty() => {
-                return Did::And(Then::Say("Choose at least one answer.".into()));
-            }
-            Choice::Send => {
-                self.ticked.sort_unstable();
-                let ids = self.ticked.iter().map(usize::to_string).collect();
-                return self.send(need, Given::Several(ids), home, cx);
+            Choice::Write if !self.writing => self.writing = true,
+            Choice::Write | Choice::Send => {
+                let ticked = self.ticks(need);
+                // It stays until the item is gone, because the daemon may refuse the answer.
+                let own = self.written.get(&need.id).map_or("", Field::text).trim();
+                let given = if !own.is_empty() {
+                    let mut said: Vec<_> = ticked.iter().map(|n| words(need, *n)).collect();
+                    said.push(own);
+                    Given::Text(said.join("\n"))
+                } else if shown.choice() == Choice::Write {
+                    return Did::Done;
+                } else if ticked.is_empty() {
+                    return Did::And(Then::Say("Choose at least one answer.".into()));
+                } else {
+                    Given::Several(ticked.iter().map(usize::to_string).collect())
+                };
+                return self.send(need, given, home, cx);
             }
             Choice::Later => {
                 self.later.retain(|(id, _)| *id != need.id);
@@ -397,17 +408,19 @@ impl Queue {
     /// The choices of an item, and the field for a written answer. `here` is whether the
     /// highlight is on them.
     fn answers(&self, shown: &Shown<'_>, key: &str, here: bool, cx: &Cx) -> Vec<Line> {
-        let mut lines = pills(shown, here.then_some(shown.on), &self.ticked, cx);
+        let ticked = self.ticks(shown.need);
+        let mut lines = pills(shown, here.then_some(shown.on), ticked, cx);
         let text = shown.need.reply == Reply::Text;
         let writes = here && self.writing && shown.choice() == Choice::Write;
-        if shown.whole && (text || writes) {
+        let empty = Field::default();
+        let field = self.written.get(&shown.need.id).unwrap_or(&empty);
+        let shows = text || writes || !field.is_empty();
+        if shows && shown.choices.contains(&Choice::Write) {
             let cx = Cx {
                 rows: WRITTEN,
                 focused: writes,
                 ..*cx
             };
-            let empty = Field::default();
-            let field = self.written.get(&shown.need.id).unwrap_or(&empty);
             let field = field.lines(key, "Write an answer", &cx);
             let blank = cx.narrow().then(Line::blank);
             let at = if text { 0 } else { lines.len() };
@@ -563,6 +576,11 @@ impl Part for Queue {
                     self.writing = true;
                     return Did::Done;
                 }
+                if self.writing && key.code == Code::Up && need.reply != Reply::Text {
+                    // The answers stand above the field.
+                    self.writing = false;
+                    return Did::Done;
+                }
             }
         }
         if key.ctrl || key.alt {
@@ -684,7 +702,6 @@ impl Part for Queue {
     fn leave(&mut self) {
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         (self.rest, self.writing) = (false, false);
-        self.ticked.clear();
     }
 
     fn open(&self) -> bool {
@@ -696,6 +713,7 @@ impl Part for Queue {
         self.sent
             .retain(|s| needs.iter().any(|n| n.id == s.id && n.seen == s.seen));
         self.later.retain(|v| needs.iter().any(|n| is(n, v)));
+        self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
         self.written
             .retain(|id, _| needs.iter().any(|n| n.id == *id));
         let items = self.items(home, cx);

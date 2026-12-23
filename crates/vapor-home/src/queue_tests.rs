@@ -341,6 +341,38 @@ fn several_answers_are_ticked_and_go_together() {
 }
 
 #[test]
+fn ticks_go_together_with_the_persons_own_words() {
+    let reply = Reply::Several {
+        answers: answers(&[("0", "Unit tests"), ("1", "Lint"), ("other", "Other…")]),
+    };
+    let home = home([need("checks", "Merge", "What should run?", reply), keys()]);
+    let own = [Code::Enter, Code::Right, Code::Right, Code::Char('A')];
+    let both = answer("checks", Given::Text("Unit tests\nA".into()));
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &own);
+    assert!(draw(&queue, &home, WIDE).contains("✓ Unit tests    · Lint   [Other…]"));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
+
+    // "Send" is about everything on the screen too.
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &own);
+    press(&mut queue, &home, &[Code::Tab]);
+    let drawn = " ✓ Unit tests    · Lint    Other…   [Send]   Later  | Open\n A";
+    assert!(draw(&queue, &home, WIDE).contains(drawn));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
+
+    // Up leads from the field to the answers above it, and then away. Nothing gets lost.
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &own);
+    assert_eq!(press(&mut queue, &home, &[Code::Up]), Did::Done);
+    assert!(draw(&queue, &home, WIDE).contains("[Other…]   Send    Later  | Open\n A"));
+    assert_eq!(press(&mut queue, &home, &[Code::Up]), Did::Pass);
+    queue.leave();
+    let drawn = " ✓ Unit tests    · Lint    Other…    Send    Later  | Open\n A";
+    assert!(draw(&queue, &home, WIDE).contains(drawn));
+}
+
+#[test]
 fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     let mut long = keys();
     let lines: Vec<_> = (0..60).map(|n| format!("+ line {n}")).collect();
@@ -407,6 +439,21 @@ fn a_refusal_names_its_item_and_brings_it_back() {
     assert!(here.starts_with(">Add rate limits"), "the highlight stays");
     queue.leave();
     assert!(first_row(&queue, &home).contains("Rotate the signing keys"));
+}
+
+#[test]
+fn a_refused_answer_is_still_in_its_field() {
+    let home = home([name()]);
+    let mut queue = entered(&home);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Char('A'), Code::Enter]) else {
+        panic!("no answer went out");
+    };
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "Vapor couldn't save that. Try again.".into(),
+    };
+    queue.reply_to(&to, refused, &home, &cx(WIDE));
+    assert!(draw(&queue, &home, WIDE).contains("\n A\n"));
 }
 
 #[test]

@@ -42,12 +42,13 @@ const ASK_HELP: &str = "Ask the person a question and wait for the answer.
 The question waits in Vapor's list of what needs the person. With no --choice they
 answer with text. Two or more --choice options make it a choice, and --many lets the
 person pick several. They can always answer in their own words instead:
-resolution.action is then reply, and resolution.text has the answer. The command
-waits until the question resolves or --wait seconds pass, prints the record's state
-and resolution as JSON, and exits 0 when the person answered, 3 when the question
-expired, 4 when it was withdrawn or replaced, 5 when the person dismissed it, and 2
-when the wait ran out first. --no-wait prints the record at once. --expires-at takes a
-UTC time like 2030-03-15T12:00:00.000Z and persists after the asking session exits.
+resolution.action is then reply, and resolution.text has the answer, after the options
+that they chose with --many. The command waits until the question resolves or --wait
+seconds pass, prints the record's state and resolution as JSON, and exits 0 when the
+person answered, 3 when the question expired, 4 when it was withdrawn or replaced, 5
+when the person dismissed it, and 2 when the wait ran out first. --no-wait prints the
+record at once. --expires-at takes a UTC time like 2030-03-15T12:00:00.000Z and
+persists after the asking session exits.
 While a question with the same --key is open, asking again finds it instead of opening
 a second one. Once it is answered, the same key asks anew. Keys belong to the session
 that asks.
