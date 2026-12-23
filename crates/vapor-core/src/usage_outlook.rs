@@ -653,6 +653,13 @@ pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
     }
 }
 
+/// The same for something that lasts until then: `for 44m`, or `until 7:30pm`.
+pub fn until(at: Secs, now: Secs, utc_offset: i32) -> String {
+    let when = when(at, now, utc_offset);
+    let long = when.strip_prefix("in ").map(|long| format!("for {long}"));
+    long.unwrap_or_else(|| format!("until {when}"))
+}
+
 /// A time that is estimated: `in 44m`, `7pm`, or `Sat 10pm`.
 pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
     let minutes = (at.saturating_sub(now) + 30) / 60;
