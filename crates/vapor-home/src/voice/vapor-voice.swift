@@ -71,7 +71,7 @@ final class Ear: @unchecked Sendable {
 
     /// The last sound that the recognizer has got. It would wait forever for the one after that.
     var last: CMTime? {
-        let frames = lock.withLock { frames }
+        let frames = lock.withLock { self.frames }
         let rate = CMTimeScale(format.sampleRate)
         return frames > 0 ? CMTime(value: frames - 1, timescale: rate) : nil
     }
