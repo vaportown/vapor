@@ -13,6 +13,7 @@ use crate::keys::{Input, Parser};
 use crate::link::{FromDaemon, Link};
 use crate::paint::Painter;
 use crate::pictures;
+use crate::prompt::Prompt;
 use crate::saved::{self, Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
@@ -26,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
-use vapor_proto::home::Secs;
+use vapor_proto::home::{Secs, TypedIn};
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub struct Options {
     pub motion: bool,
     /// Finds out what is left to set up here, and does it.
     pub setup: Option<Arc<dyn Computer>>,
+    /// The folder where the person typed `vapor`, for the next prompt.
+    pub folder: Option<String>,
 }
 
 impl Default for Options {
@@ -63,6 +66,7 @@ impl Default for Options {
             pictures: true,
             motion: true,
             setup: None,
+            folder: None,
         }
     }
 }
@@ -90,6 +94,7 @@ impl Options {
             motion: var("VAPOR_REDUCE_MOTION").is_empty(),
             terminal: format!("{program} {term}"),
             setup: None,
+            folder: None,
         }
     }
 }
@@ -185,6 +190,10 @@ fn drive_by(
         let into = into.clone();
         let wake = move || drop(into.send(Event::Learned));
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
+    }
+    if let Some(folder) = options.folder.clone() {
+        let at = clock.wall().0;
+        parts[Which::Prompt as usize] = Box::new(Prompt::opened_in(TypedIn { folder, at }));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
     let mut rows = resize(host, &mut screen, &mut painter)?;
@@ -656,6 +665,10 @@ mod tests {
 
     /// Runs the screen from a full minute until `end`.
     fn play(events: Vec<(u64, Event)>, end: u64) -> Played {
+        play_with(&Options::default(), events, end)
+    }
+
+    fn play_with(options: &Options, events: Vec<(u64, Event)>, end: u64) -> Played {
         let ((listening, _input), (written, read), (feed, _feeds)) =
             (channel(), channel(), channel());
         let mut paper = Paper {
@@ -670,7 +683,7 @@ mod tests {
             end,
         };
         let feeds = Feeds(Mutex::new(feed));
-        let ended = drive_by(&clock, &mut paper, &feeds, &Options::default());
+        let ended = drive_by(&clock, &mut paper, &feeds, options);
         assert_eq!(ended.unwrap(), Ended::HungUp);
         drop(paper);
         let written: Vec<String> = read.iter().collect();
@@ -708,6 +721,22 @@ mod tests {
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
         assert!(shown.contains("Claude  Opus  xhigh"), "{shown}");
+    }
+
+    #[test]
+    fn the_first_prompt_goes_to_the_folder_where_vapor_was_typed() {
+        let shown = |folder: Option<&str>| {
+            let options = Options {
+                folder: folder.map(str::to_owned),
+                ..Options::default()
+            };
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+            play_with(&options, events, 1_000).shown
+        };
+        let (typed, last) = (shown(Some("/src/docs")), shown(None));
+        assert!(typed.contains("/src/docs"), "{typed}");
+        assert!(last.contains("/src/api"), "{last}");
     }
 
     #[test]
