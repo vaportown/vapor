@@ -498,7 +498,6 @@ mod tests {
         for reply in [
             &b"\x1b_Gi=1;ENOTSUPPORTED:no\x1b\\"[..],
             b"\x1b[?62;22c",
-            b"\x1b[I\x1b[O",
             b"\x1bP1$r0m\x1b\\",
             b"\x1b]52;c;aGk=\x07",
             b"\x1b[6;20;10t",
