@@ -1207,9 +1207,14 @@ impl Part for Queue {
             return Foot::default();
         };
         let shown = self.shown(need, home, cx);
+        let all = shown.text.len();
         let (does, enter) = match shown.choice() {
             _ if !self.can_choose(&shown, cx) => {
-                ("Read all of it first".into(), "↓ more · Esc back")
+                let to = self.reads(&shown, cx).unwrap_or(0) + page(cx);
+                (
+                    format!("{} of {all} lines", to.min(all)),
+                    "↓ more · Esc back",
+                )
             }
             Some(Choice::ShowAll(rows)) => (format!("{rows} lines"), "↵ show all"),
             Some(Choice::Answer(n)) => {

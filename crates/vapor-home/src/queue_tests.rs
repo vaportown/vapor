@@ -635,14 +635,15 @@ fn a_long_request_is_read_to_its_end_before_it_has_answers() {
     assert!(queue.open());
     read(&mut queue, &home, &cx(WIDE));
     let allow = answer("keys", Given::One("allow_once".into()));
-    let mut pages = 0;
-    while press(&mut queue, &home, &[Code::Enter]) != allow {
+    for to in [19, 38, 57, 61] {
+        assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
         assert!(!draw(&queue, &home, WIDE).contains('['), "nothing to press");
+        let foot = foot(&queue, &home, WIDE);
+        assert!(foot.contains(&format!("{to} of 61 lines")), "{foot}");
         press(&mut queue, &home, &[Code::Down]);
         read(&mut queue, &home, &cx(WIDE));
-        pages += 1;
     }
-    assert_eq!(pages, 4, "61 rows, 19 at a time");
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), allow);
 
     // Someone who hurries past a page has to go back to it.
     let first = say("Read these rows first.");
@@ -1162,9 +1163,9 @@ fn a_long_title_goes_on_in_a_second_row_unless_the_preview_has_it() {
     let one = ">? Add rate limits to every endpoint of the p… |Cdx · 4m";
     assert_eq!(begins(long(words), &column(20), 1), one);
     // One word without a break, and one letter.
-    let word = "x".repeat(50);
+    let word = "z".repeat(50);
     let broken = begins(long(&word), &cx(PHONE), 2);
-    assert_eq!(broken.matches('x').count(), 50, "{broken}");
+    assert_eq!(broken.matches('z').count(), 50, "{broken}");
     assert_eq!(begins(long("a"), &cx(PHONE), 1), ">? a |Cdx · 4m");
 }
 

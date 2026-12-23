@@ -1068,6 +1068,10 @@ impl Screen {
         ] {
             spare = spare.saturating_sub(give(which, spare / part));
         }
+        if high {
+            // These rows are empty, so nothing moves when more requests stand on them.
+            give(Which::Queue, spare);
+        }
         parts
     }
 

@@ -1063,6 +1063,25 @@ fn each_of_twenty_requests_opens_with_its_answers_in_view() {
     }
 }
 
+// [screen.rows]
+#[test]
+fn requests_stand_on_rows_that_nothing_else_needs() {
+    let mut home = sample::busy();
+    let first = home.needs[0].clone();
+    let needs = (0..7).map(|n| Need {
+        id: format!("n{n}"),
+        from: format!("Request {n}"),
+        ..first.clone()
+    });
+    home.needs = needs.collect();
+    let mut screen = on_a_day(home, 219, 60);
+    press(&mut screen, Code::Down, 1_000);
+    let words = text(&mut screen);
+    for n in 0..7 {
+        assert!(words.contains(&format!("Request {n}")), "{words}");
+    }
+}
+
 // [queue.show-all] [queue.unsure]
 #[test]
 fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
@@ -1073,13 +1092,14 @@ fn four_hundred_lines_on_a_phone_are_read_before_they_are_answered() {
     press(&mut screen, Code::Down, 1_000);
     assert!(text(&mut screen).contains("Show all (400 lines)"));
     let mut read = HashSet::new();
-    let sent = (4..200).find(|n| {
+    // Enter shows all of it, and each Down after that goes on by a page.
+    let sent = (3..200).find(|n| {
         let words = text(&mut screen);
         let words = words.split_whitespace();
         let parts = words.filter_map(|word| word.strip_prefix("part-"));
         read.extend(parts.map(str::to_owned));
         let code = if n % 2 == 0 { Code::Down } else { Code::Enter };
-        !answered(&press(&mut screen, code, 500 * n)).is_empty()
+        !answered(&press(&mut screen, code, 1_000 * n)).is_empty()
     });
     assert!(sent.is_some(), "it never gets to the answers");
     assert_eq!(read.len(), 400);
