@@ -147,7 +147,7 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
     let (writer, id, usage) = (state.clone(), id.clone(), usage.clone());
     let keep = move || {
         let db = writer.vapor_store().map_err(|e| e.to_string())?;
-        db.keep_usage_reading(&id, &usage)
+        db.keep_usage_reading(&id, &usage, DaemonState::now_secs())
     };
     if let Ok(Err(error)) = crate::blocking::run(keep).await {
         eprintln!("vapord: could not save a usage reading: {error}");
@@ -159,7 +159,17 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
     let same_client = notes.same_client();
-    let facts = state.logins_now(now).map(|rows| {
+    let facts = state.logins_now(now).map(|mut rows| {
+        let latest = vapor_store::usage_readings::latest_reading_time(now);
+        for row in &mut rows {
+            if row
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.observed_at_secs > latest)
+            {
+                row.usage = None;
+            }
+        }
         let banked = lock(&notes.banked).clone();
         let journal = state.state_path().filter(|_| !banked.is_empty()).map(|_| {
             let path = state.state_dir().join("codex-resets.json");
@@ -179,11 +189,12 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
     });
     let minute = now / 60;
     let mut shown = lock(&notes.shown);
-    let last = match (shown.take(), facts) {
+    let previous = shown.take().filter(|last| last.minute <= minute);
+    let last = match (previous, facts) {
         (Some(last), Some(facts)) if last.facts == facts && last.minute == minute => last,
         (last, Some(facts)) => {
             let db = state.vapor_store().map_err(|e| e.to_string());
-            let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
+            let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK), now));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
             let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);

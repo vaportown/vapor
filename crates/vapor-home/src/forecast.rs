@@ -6,13 +6,22 @@
 //! A run-out is an estimate, so it shows the hour. A reset is scheduled, so it keeps its
 //! minutes within a day.
 
-use crate::view::CellWidth;
+use crate::view::{CellWidth, age};
 use vapor_core::ranking::RESERVE_ENDS_SECS;
 pub use vapor_core::usage_outlook::{about, day, until, when};
 use vapor_proto::home::{LoginState, Outlook, Secs, Usage};
 
 /// The time work resumes can be the end of a reserve, an hour before the reset.
 pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
+    if matches!(usage.outlook, Outlook::TooSoon { .. })
+        && usage.logins.iter().all(|login| login.speed.is_none())
+        && let Some(read) = usage.logins.iter().filter_map(|login| login.read).max()
+    {
+        return Some(match age(now, read).as_str() {
+            "now" => "Usage read now".into(),
+            ago => format!("Usage last read {ago} ago"),
+        });
+    }
     // A session can reach a limit before the meters show it. Routing knows when to
     // try again, but the provider hasn't confirmed a reset at that time.
     if usage.logins.iter().any(crate::usage::unread_limit) {

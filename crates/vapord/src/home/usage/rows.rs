@@ -93,7 +93,7 @@ impl Facts {
             let meter = Meter {
                 id: row.id.0.clone(),
                 usable,
-                readings: readings(row, known.unwrap_or_default()),
+                readings: readings(row, known.unwrap_or_default(), now),
                 size: 1.0,
                 slides: codex,
                 parked: state == LoginState::Parked,
@@ -229,11 +229,16 @@ fn count(resets: &[Option<Secs>]) -> u32 {
 }
 
 /// The history, with the reading that the ledger has when it is newer.
-fn readings(row: &AccountRecord, known: &[UsageReading]) -> Vec<UsageReading> {
-    let mut readings = known.to_vec();
+fn readings(row: &AccountRecord, known: &[UsageReading], now: Secs) -> Vec<UsageReading> {
+    let latest = vapor_store::usage_readings::latest_reading_time(now);
+    let mut readings = known[..known.partition_point(|r| r.from_secs <= latest)].to_vec();
+    if let Some(last) = readings.last_mut().filter(|r| r.to_secs > latest) {
+        last.to_secs = last.from_secs;
+    }
     if let Some(usage) = &row.usage
         && let Some(weekly) = &usage.weekly
-        && known
+        && usage.observed_at_secs <= latest
+        && readings
             .last()
             .is_none_or(|last| last.to_secs < usage.observed_at_secs)
     {
@@ -574,6 +579,58 @@ mod tests {
         assert_eq!(week.ahead[..5], all.ahead[..5]);
         let empty = curves::empty_at(&all).unwrap();
         assert!(empty.abs_diff(at) <= HOUR, "{empty} {at}");
+    }
+
+    // Finding 3. [usage.forecast]
+    #[test]
+    fn the_corrected_meter_wins_before_the_history_write_finishes() {
+        let row = row("a", ProviderKind::Codex, 0, DAY);
+        let history = History::from([(
+            row.id.clone(),
+            vec![
+                UsageReading {
+                    from_secs: NOW - 3 * HOUR,
+                    to_secs: NOW - 60,
+                    weekly: window(200, DAY),
+                    five_hour: None,
+                },
+                UsageReading {
+                    from_secs: NOW + HOUR,
+                    to_secs: NOW + HOUR,
+                    weekly: window(100, DAY),
+                    five_hour: None,
+                },
+            ],
+        )]);
+        let shown = Facts {
+            rows: vec![row],
+            ..Default::default()
+        }
+        .read(&history, NOW);
+        assert_eq!(shown.logins[0].state, LoginState::Empty);
+        assert_eq!(
+            shown.outlook,
+            Outlook::Empty {
+                resets: Some(NOW + DAY),
+                to_claim: 0
+            }
+        );
+        assert_eq!(shown.curve.unwrap().past.last(), Some(&0));
+    }
+
+    // Usage finding 7 and start finding 10. [usage.login] [usage.line]
+    #[test]
+    fn one_reading_never_proves_inactivity() {
+        let mut login = row("a", ProviderKind::Claude, 8_000, DAY);
+        for age in [10 * HOUR, 2 * DAY] {
+            let read_at = NOW - age;
+            login.usage.as_mut().unwrap().observed_at_secs = read_at;
+            let shown = read(std::slice::from_ref(&login), false);
+            let row = &shown.logins[0];
+            assert_eq!((row.speed, row.usual_speed), (None, None));
+            assert!(row.week.is_none() && row.day.is_none() && shown.curve.is_none());
+            assert_eq!(shown.outlook, Outlook::Stale { read: read_at });
+        }
     }
 
     // Finding 5. [usage.forecast]

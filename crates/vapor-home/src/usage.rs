@@ -187,10 +187,16 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
         LoginState::Empty => "empty",
         LoginState::Unknown if login.trouble.is_some() => "see why",
         LoginState::Unknown => "not read",
-        LoginState::Kept => "for missions",
+        LoginState::Kept => "missions",
         LoginState::Ready => match (late(login, now), login.speed) {
             (Some(age), _) => return (format!("{age} old"), Tone::Dim),
-            (_, None) => "",
+            (_, None) => {
+                let read = login.read.map(|at| match age(now, at).as_str() {
+                    "now" => "read now".to_owned(),
+                    ago => format!("{ago} ago"),
+                });
+                return (read.unwrap_or_default(), Tone::Dim);
+            }
             (_, Some(0)) => "idle",
             (_, Some(tenths)) => return (rate(tenths), Tone::Text),
         },
@@ -591,8 +597,13 @@ impl Cells {
         let mut graphs = curve.unwrap_or_default().into_iter().chain(bar);
         let tone = if usable { Tone::Text } else { Tone::Dim };
         let mut last = last_word(login, cx.now);
-        if !two && kept_five.is_some() {
-            last.0 = "5h for missions".into();
+        if login.state == LoginState::Kept && all.is_some() {
+            let limit = if !two && kept_five.is_some() {
+                "5h "
+            } else {
+                ""
+            };
+            last.0 = format!("{limit}for {}", last.0);
         }
         let second_label = (two && kept_five.is_some()).then(|| std::mem::take(&mut last.0));
         let first = self.row(
@@ -1190,6 +1201,43 @@ impl Part for Usage {
     }
 }
 
+#[cfg(test)]
+fn usage_pane(width: u16, now: Secs) -> Cx {
+    Cx {
+        width,
+        rows: 20,
+        focused: true,
+        now,
+        utc_offset: 0,
+        room: None,
+        tiles: false,
+        beside: None,
+    }
+}
+
+// Usage finding 7 and start finding 10. [usage.line] [usage.login]
+#[test]
+fn a_single_reading_shows_its_age_without_claiming_inactivity() {
+    let mut home = crate::sample::quiet();
+    home.usage.logins.truncate(1);
+    home.usage.curve = None;
+    home.usage.outlook = Outlook::TooSoon { left: 59 };
+    let login = &mut home.usage.logins[0];
+    (login.week, login.day, login.speed, login.usual_speed) = (None, None, None, None);
+    let now = crate::sample::NOW;
+    login.read = Some(now - 120);
+    let part = Usage::default();
+    for width in [40, 60, 80] {
+        let cx = usage_pane(width, now);
+        let lines = part.lines(&home, &cx);
+        assert_eq!(lines[0].text(), "Usage last read 2m ago");
+        assert!(lines[2].text().contains("2m ago"));
+        let preview = part.preview(&home.usage.logins[0].id, &home, &cx);
+        assert!(preview.iter().any(|line| line.text().contains("2m ago")));
+        assert!(!preview.iter().any(|line| line.text().contains("Speed")));
+    }
+}
+
 // Finding 4. [usage.line] [usage.login]
 #[test]
 fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
@@ -1207,16 +1255,7 @@ fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
         to_claim: 0,
     };
     for width in [40, 60, 80] {
-        let cx = Cx {
-            width,
-            rows: 20,
-            focused: true,
-            now: noon,
-            utc_offset: 0,
-            room: None,
-            tiles: false,
-            beside: None,
-        };
+        let cx = usage_pane(width, noon);
         let lines = Usage::default().lines(&home, &cx);
         assert_eq!(lines[0].text(), "Sessions paused until 3pm");
         assert!(lines[2].text().contains("5%"));

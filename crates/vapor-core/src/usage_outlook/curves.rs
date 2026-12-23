@@ -9,7 +9,7 @@
 
 use super::{
     DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, Walk, five_per_week, gone_on,
-    points, pool, speed, speeds,
+    points, pool, rise, speed, speeds,
 };
 use vapor_proto::home::{Curve, Secs};
 
@@ -22,9 +22,19 @@ pub const DAY_AHEAD: u64 = 6 * HOUR;
 
 const QUARTER: u64 = HOUR / 4;
 
+fn measured(points: &[Point], now: u64) -> bool {
+    let since = now.saturating_sub(RECENT);
+    points
+        .windows(2)
+        .any(|pair| pair[1].at > since && rise(pair[0], pair[1]).is_some())
+}
+
 /// The limit that covers every model, over the last days.
 pub fn week(meter: &Meter, now: u64) -> Option<Curve> {
     let points = points(meter, now, |r| Some(&r.weekly));
+    if !measured(&points, now) {
+        return None;
+    }
     let last = *points.last()?;
     let speed = |look| speed(meter, last.at, look);
     let (recent, usual) = (speed(RECENT)?, speed(USUAL)?);
@@ -45,6 +55,9 @@ pub fn day(meter: &Meter, now: u64) -> Option<Curve> {
     // A login can lose this limit with its plan.
     meter.readings.last()?.five_hour.as_ref()?;
     let points = points(meter, now, |r| r.five_hour.as_ref());
+    if !measured(&points, now) {
+        return None;
+    }
     let last = *points.last()?;
     let speed = speed(meter, last.at, RECENT)? * five_per_week(&meter.readings);
     let since = now.saturating_sub(DAY_BACK);
@@ -75,7 +88,9 @@ pub fn all(meters: &[Meter], now: u64, reserve: bool) -> Option<Curve> {
         (full > 0.0).then(|| all / full)
     };
     let first = usable.iter().filter_map(|(_, points)| points.first());
-    if first.map(|first| first.at).min()? + ENOUGH > now {
+    if first.map(|first| first.at).min()? + ENOUGH > now
+        || !usable.iter().any(|(_, points)| measured(points, now))
+    {
         return None;
     }
     let pool = pool(&meters, now);

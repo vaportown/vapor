@@ -446,13 +446,11 @@ fn a_late_reading_goes_on_at_the_last_speed() {
     check("read before the work began", from_ref(&old), stale);
     let full = login("Claude B", 100.0, dec(23, 13), 0.0);
     check("next to a full login", &[old, full.clone()], stale);
-    // Little depends on this one, so the line forecasts, and its work still counts.
+    // Older readings cannot supply observations for the last three hours.
     let last = [busy(20.0, 5 * HOUR + 30 * MINUTE), full];
     let gone = last.each_ref().map(|m| gone_on(m, NOW));
-    assert_eq!(gone[0].readings.last().unwrap().weekly.used.0, 10_000);
-    assert_eq!(gone[1], last[1]);
-    assert_eq!(used_and_open(&last, NOW, RECENT).0, 0.0);
-    assert!(used_and_open(&gone, NOW, RECENT).0 > 10.0);
+    assert_eq!(gone, last);
+    assert_eq!(speed(&gone[0], NOW, RECENT), None);
 }
 
 #[test]
@@ -560,7 +558,7 @@ fn only_use_counts_as_speed() {
     assert_eq!(used(&[(60, 10.0, day), (0, 14.0, day)]), 4.0);
     assert_eq!(used(&[(60, 10.5, day), (0, 10.2, day)]), 0.0, "it wavered");
     let later = day + WEEK;
-    assert_eq!(used(&[(60, 90.0, day), (0, 3.0, later)]), 3.0, "a reset");
+    assert_eq!(used(&[(60, 90.0, day), (0, 3.0, later)]), 0.0, "a reset");
     assert_eq!(
         used(&[(600, 90.0, day), (0, 3.0, later)]),
         0.0,
@@ -621,9 +619,51 @@ fn a_new_login_has_no_speed_and_no_curve_before_there_is_something_to_measure() 
     let nothing = ([None, None], [false; 3]);
     assert_eq!(known(&[]), nothing);
     assert_eq!(known(&[0]), nothing);
+    assert_eq!(known(&[USUAL]), nothing);
+    assert_eq!(known(&[USUAL, USUAL]), nothing);
     assert_eq!(known(&[3 * HOUR - 1, 0]), nothing);
     // Three hours without use are a speed.
     assert_eq!(known(&[3 * HOUR, 0]), ([Some(0.0); 2], [true; 3]));
+}
+
+// Usage finding 7 and start finding 10. [usage.forecast]
+#[test]
+fn a_speed_needs_two_distinct_times_on_the_same_window() {
+    let old = meter(
+        "old",
+        vec![
+            reading(NOW - 13 * HOUR, 20.0, NOW + DAY),
+            reading(NOW - 10 * HOUR, 20.0, NOW + DAY),
+        ],
+    );
+    let new = meter("new", vec![reading(NOW, 80.0, NOW + 2 * DAY)]);
+    assert_eq!(speed(&old, NOW, RECENT), None);
+    assert_eq!(speed(&old, NOW, USUAL), Some(0.0));
+    assert_eq!(curves::week(&old, NOW), None);
+    let both = [old, new];
+    check(
+        "no recent readings",
+        &both,
+        Outlook::Stale {
+            read: NOW - 10 * HOUR,
+        },
+    );
+    assert_eq!(curves::all(&both, NOW, false), None);
+
+    let reset = meter(
+        "changed",
+        vec![
+            reading(NOW - RECENT, 90.0, NOW - HOUR),
+            reading(NOW, 10.0, NOW + WEEK),
+        ],
+    );
+    assert_eq!(speed(&reset, NOW, RECENT), None);
+    assert_eq!(curves::week(&reset, NOW), None);
+    assert_eq!(curves::all(from_ref(&reset), NOW, false), None);
+    assert!(!matches!(
+        outlook(&[reset], NOW, false),
+        Outlook::Spare { .. }
+    ));
 }
 
 #[test]
@@ -787,11 +827,14 @@ fn a_day_shows_the_five_hour_limit() {
         hours: 10,
         ..History::new(43.0, dec(21, 13), 1.9)
     };
-    let meter = with_five(history.of("Claude B"), 62.0, NOW + 40 * MINUTE);
+    let mut meter = with_five(history.of("Claude B"), 62.0, NOW + 40 * MINUTE);
+    assert_eq!(curves::day(&meter, NOW), None, "only one five-hour reading");
+    let previous = meter.readings.iter_mut().nth_back(1).unwrap();
+    previous.five_hour = Some(window(30.0, NOW + 40 * MINUTE, FIVE_HOURS));
     let day = curves::day(&meter, NOW).unwrap();
     assert_eq!(
         (day.read, day.step, &day.past[..]),
-        (NOW - MINUTE, 15 * MINUTE, &[620][..])
+        (NOW - MINUTE, 15 * MINUTE, &[700, 680, 660, 640, 620][..])
     );
     // An hour takes 1.9% of the week and 7.4% of the five hours.
     assert_eq!(day.ahead, [601, 583, 1_000]);

@@ -192,8 +192,8 @@ mod tests {
     use super::*;
     use crate::home::needs;
     use crate::home::sessions::tests::task;
+    use crate::home::usage::lock;
     use crate::home::usage::tests::login;
-    use crate::home::usage::{keep_reading, lock};
     use std::collections::BTreeMap;
     use std::time::Duration;
     use vapor_core::ranking::hold_readiness;
@@ -250,7 +250,11 @@ mod tests {
         let (now, id) = (DaemonState::now_secs(), login("codex:work", 0, 0).id);
         // It was full when it was put on hold, and has been read again since.
         let hold = async |at, read, usage| {
-            keep_reading(&state, &id, &week(at, 100, at + HOUR)).await;
+            state
+                .vapor_store()
+                .unwrap()
+                .keep_usage_reading(&id, &week(at, 100, at + HOUR), at)
+                .unwrap();
             let held = BTreeMap::from([(id.clone(), change(at))]);
             *lock(&state.usage_notes().changed) = Some(held);
             state
@@ -303,7 +307,7 @@ mod tests {
             let mut row = with(after);
             row.id.0 = format!("codex:{}", before.len());
             for usage in before {
-                db.keep_usage_reading(&row.id, usage).unwrap();
+                db.keep_usage_reading(&row.id, usage, now).unwrap();
             }
             row.readiness = readiness;
             let item = held(&db, &row, Some(&change(at)), now).unwrap();
@@ -343,6 +347,8 @@ mod tests {
     #[tokio::test]
     async fn a_manager_can_work_while_sessions_wait_for_the_last_hour() {
         let state = DaemonState::new(Default::default(), None, None);
+        // Opening the store restores mission activity from the empty database.
+        state.vapor_store().unwrap();
         let now = DaemonState::now_secs();
         state.mission_memory().note(true, 0);
         let reset = now + 4 * HOUR;

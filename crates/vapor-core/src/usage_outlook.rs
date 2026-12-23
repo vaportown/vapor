@@ -189,6 +189,9 @@ fn speeds(meters: &[Meter], now: u64) -> Option<(f64, f64)> {
     }
     let usual = used / open as f64;
     let (used, open) = used_and_open(meters, now, RECENT);
+    if open == 0 {
+        return None;
+    }
     let recent = if open >= HOUR {
         used / open as f64
     } else {
@@ -205,6 +208,9 @@ pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
         return None;
     }
     let (used, open) = used_and_open(std::slice::from_ref(meter), now, look);
+    if open == 0 {
+        return None;
+    }
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
 }
@@ -264,26 +270,19 @@ fn points<'a>(
     points.filter(|p| p.at <= now).collect()
 }
 
-/// Points used between two moments, or nothing when the readings can't say.
+/// Only two distinct observations of the same window measure use. The reset
+/// can move while the window is unused, before the first use starts its clock.
 fn rise(before: Point, after: Point) -> Option<f64> {
-    let gap = after.at.saturating_sub(before.at);
+    if before.at >= after.at || before.resets.is_some_and(|at| at <= after.at) {
+        return None;
+    }
+    let moved = before.used > 0.0
+        && before
+            .resets
+            .zip(after.resets)
+            .is_some_and(|(a, b)| a.abs_diff(b) > HOUR);
     let fell = before.used - after.used;
-    let due = before.resets.is_some_and(|at| at <= after.at);
-    if fell <= 0.0 {
-        // A week in use keeps its reset. Another one means another login or an early reset.
-        let moved = before.used > 0.0
-            && !due
-            && before
-                .resets
-                .zip(after.resets)
-                .is_some_and(|(a, b)| a.abs_diff(b) > HOUR);
-        return (!moved).then_some(-fell);
-    }
-    if fell < RESET_FALL && !due {
-        return Some(0.0);
-    }
-    // Use before the reset is lost in a long gap.
-    (gap <= 2 * HOUR).then_some(after.used)
+    (!moved && fell < RESET_FALL).then_some((-fell).max(0.0))
 }
 
 /// Points used in the last `look` seconds, and the seconds in which some login had room.
@@ -299,9 +298,10 @@ fn used_and_open(meters: &[Meter], now: u64, look: u64) -> (f64, u64) {
     let mut open = Vec::new();
     for meter in meters {
         let points = points(meter, now, |r| Some(&r.weekly));
+        let mut measured = false;
         for pair in points.windows(2) {
             let (before, after) = (pair[0], pair[1]);
-            if after.at <= since || after.at <= before.at {
+            if after.at <= since {
                 continue;
             }
             let Some(rise) = rise(before, after) else {
@@ -311,10 +311,16 @@ fn used_and_open(meters: &[Meter], now: u64, look: u64) -> (f64, u64) {
             let share = (after.at - from) as f64 / (after.at - before.at) as f64;
             used += rise * share * meter.size;
             if before.used < 100.0 {
+                measured = true;
                 open.push((from, after.at));
             }
         }
-        if let Some(last) = points.last().filter(|p| p.used < 100.0) {
+        // A recent poll can round out a measured interval, never start one by itself.
+        if measured
+            && let Some(last) = points
+                .last()
+                .filter(|p| p.used < 100.0 && now - p.at <= LATE)
+        {
             open.push((last.at.max(since), now));
         }
     }
@@ -346,7 +352,10 @@ fn gone_on(meter: &Meter, now: u64) -> Meter {
     };
     let since = next.to_secs;
     let hours = (now - since) as f64 / HOUR as f64;
-    let more = speed(&meter, since, RECENT).unwrap_or(0.0) * hours;
+    let Some(rate) = speed(&meter, since, RECENT).filter(|_| now - since < RECENT) else {
+        return meter;
+    };
+    let more = rate * hours;
     let add = |window: &mut QuotaWindow, points: f64| {
         let used = (percent(window.used) + points).min(100.0);
         window.used = BasisPoints((used * 100.0).round() as u16);
