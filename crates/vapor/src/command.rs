@@ -1897,7 +1897,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             && vapor_proto::is_conversation_id(&id)
                         {
                             println!(
-                                "This conversation went on in a copy. Vapor opened `{}`, the one with the newest message.",
+                                "The conversation went on as `{}`, which has the newest message, so Vapor opened that one.",
                                 terminal_safe(open)
                             );
                         }
@@ -2477,7 +2477,9 @@ async fn run_provider(
             recoverable,
         });
         let carry_client = client.clone();
+        let turns = config.handoff_dir.with_file_name("next-client.lock");
         let mut runner = PtySessionRunner::new(config, client)
+            .with_turns(turns)
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)

@@ -73,30 +73,26 @@ fn profiles(home: &Path, harnesses: &[(&AccountRecord, PathBuf)]) -> Vec<PathBuf
     profiles
 }
 
-/// Where a conversation goes on.
-pub(crate) struct Live {
-    /// The conversation that was asked about, the copy that was made of it, and so on.
-    pub(crate) ids: Vec<String>,
-    /// The login that has the last one.
-    pub(crate) login: Option<AccountId>,
+/// Follows conversation `id` to the copy with the newest message. Returns the ID, that of the
+/// copy that was made of it, and so on.
+pub(crate) fn goes_on(home: &Path, accounts: &[AccountRecord], id: &str) -> Option<Vec<String>> {
+    let profiles = profiles(home, &harnesses(home, accounts));
+    Some(claude::goes_on(&profiles, id)?.ids)
 }
 
-/// Follows conversation `id` to the copy with the newest message. `follow` gets the ID of a
-/// copy and whether it was made for another login, and says whether it counts.
-pub(crate) fn goes_on(
+/// What a session on `login` went on in, when its record still has conversation `id`. The
+/// newest comes first.
+pub(crate) fn copied_for_login(
     home: &Path,
     accounts: &[AccountRecord],
+    login: &str,
     id: &str,
-    follow: impl Fn(&str, bool) -> bool,
-) -> Option<Live> {
-    let harnesses = harnesses(home, accounts);
-    let live = claude::goes_on(&profiles(home, &harnesses), id, follow)?;
-    let mut owners = harnesses.iter();
-    let login = owners.find(|(_, dir)| same_dir(dir, &live.found.profile));
-    Some(Live {
-        login: login.map(|(account, _)| account.id.clone()),
-        ids: live.ids,
-    })
+) -> Vec<String> {
+    let mut harnesses = harnesses(home, accounts).into_iter();
+    let profile = harnesses.find(|(account, _)| account.id.0 == login);
+    profile
+        .map(|(_, profile)| claude::copied_for_login(&profile, id))
+        .unwrap_or_default()
 }
 
 /// Finds Claude conversation `id` in the profile of every Claude harness in `accounts`
