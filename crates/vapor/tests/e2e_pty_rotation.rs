@@ -7527,6 +7527,153 @@ perl -0777 -MIO::Select -e '
         assert!(asked[0].contains("part-5.json"), "{asked:?}");
     }
 
+    /// A terminal that says where its cursor is whenever a client asks.
+    struct AnsweringTerminal {
+        screen: SharedBuf,
+        input: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl Write for AnsweringTerminal {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            for _ in bytes.windows(4).filter(|part| *part == b"\x1b[6n") {
+                let _ = self.input.send(b"\x1b[24;1R".to_vec());
+            }
+            self.screen.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs a client that draws a long request again for every size of its terminal. First it
+    /// asks where the cursor is, and it draws nothing before the answer has come or two seconds
+    /// have passed, as Codex does. It ends with a key, or after `secs`, and says of each
+    /// drawing for how many rows it was and how long it waited for the answer.
+    fn run_a_client_that_asks(
+        label: &str,
+        mode: ApprovalMode,
+        secs: u32,
+        (sends, typed): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
+    ) -> String {
+        let dir = unique_temp_dir(label);
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let recorded =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../vapor-vt/tests/fixtures/look");
+        let script = dir.join("client.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -MIO::Select -MTime::HiRes=time -e '
+    use strict;
+    $| = 1;
+    my ($small, $large) = <>;
+    my $input = IO::Select->new(\*STDIN);
+    my ($resized, $key, $end, @drawn) = (1, "", time() + {secs});
+    $SIG{{WINCH}} = sub {{ $resized = 1 }};
+    my $reads = sub {{
+        sysread(STDIN, $key, 4096, length $key) if $input->can_read(0.05);
+        $key =~ s/\033\[<[\d;]+[Mm]//g;
+    }};
+    print "\033[?1049h";
+    while ($key eq "" && time() < $end) {{
+        if ($resized) {{
+            $resized = 0;
+            my $rows = (split " ", `stty size`)[0];
+            my $asked = time();
+            print "\033[6n";
+            $reads->() while $key !~ s/\033\[\d+;\d+R// && time() < $asked + 2;
+            push @drawn, sprintf "%d rows after %d ms", $rows, 1000 * (time() - $asked);
+            print $rows > 100 ? $large : $small;
+        }}
+        $reads->();
+        $key =~ s/\033\[\d+;\d+R//g;
+    }}
+    printf "\033[?1049lDONE key=%s: %s.\r\n", unpack("H*", $key), join ", ", @drawn;
+' '{small}' '{large}'
+"#,
+                small = recorded.join("claude-80x24.raw").display(),
+                large = recorded.join("claude-240x500.raw").display(),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy());
+        config.cols = 80;
+        config.pace = fast_pace();
+        config.pace.answer_grace = Duration::from_secs(3);
+        config.approvals.mode = mode;
+        let program = script.to_string_lossy().into_owned();
+        let screen = SharedBuf::default();
+        let host = AnsweringTerminal {
+            screen: screen.clone(),
+            input: sends,
+        };
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_judge(|_| Ok(approve_marker()))
+            .run_with_writer(host, Some(typed))
+            .unwrap();
+        let shown = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{shown}");
+        shown
+    }
+
+    /// The client's last words, without its drawings.
+    fn last_words(shown: &str) -> &str {
+        shown.rsplit_once("DONE ").map_or(shown, |(_, said)| said)
+    }
+
+    // The question went into what the wrapper held back until the client had drawn, and the
+    // client drew nothing before the answer: its pane stood still for two seconds.
+    fn real_pty_a_client_that_asks_before_it_draws_gets_its_answer_during_a_look() {
+        let shown = run_a_client_that_asks(
+            "approval-look-asks",
+            ApprovalMode::Auto,
+            12,
+            mpsc::channel(),
+        );
+        let said = last_words(&shown);
+        assert!(said.starts_with("key=0d: "), "{said}");
+        let waited: Vec<u32> = said
+            .split(" after ")
+            .skip(1)
+            .filter_map(|after| after.split_once(" ms")?.0.parse().ok())
+            .collect();
+        assert!(waited.len() >= 4, "{said}");
+        assert!(waited.iter().all(|ms| *ms < 1_000), "{said}");
+    }
+
+    // Claude Code asks for every movement of the mouse, and each one started a look anew.
+    fn real_pty_a_mouse_that_moves_over_the_pane_starts_no_look() {
+        let (sends, typed) = mpsc::channel();
+        let moves = sends.clone();
+        let mouse = std::thread::spawn(move || {
+            for column in 0..60 {
+                let report = format!("\x1b[<35;{};5M", 10 + column);
+                if moves.send(report.into_bytes()).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let shown =
+            run_a_client_that_asks("approval-look-mouse", ApprovalMode::Off, 4, (sends, typed));
+        mouse.join().unwrap();
+        let said = last_words(&shown);
+        assert!(said.starts_with("key=: 24 rows after "), "{said}");
+        assert!(!said.contains("500 rows"), "{said}");
+    }
+
     /// Claude Code's question about a conversation another account started, or its
     /// confirmation, with the pointer on choice `pointer`, under the end of a conversation a
     /// limit stopped. That end carries the client's offer of usage credits, as it did live.
@@ -15674,6 +15821,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_escalates_a_hard_floor_command_without_a_key,
         real_pty_a_request_taller_than_its_pane_needs_the_person,
         real_pty_a_long_request_is_read_and_approved_on_a_larger_screen,
+        real_pty_a_client_that_asks_before_it_draws_gets_its_answer_during_a_look,
+        real_pty_a_mouse_that_moves_over_the_pane_starts_no_look,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_a_move_below_the_root_answers_for_the_repository,

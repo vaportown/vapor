@@ -108,7 +108,7 @@ impl Looks {
 
 /// What the session loop knows when it asks for a look.
 #[derive(Clone, Copy)]
-pub(super) struct Occasion {
+pub(super) struct Occasion<'a> {
     pub(super) at: Instant,
     /// The size of the person's terminal.
     pub(super) size: TermSize,
@@ -116,7 +116,9 @@ pub(super) struct Occasion {
     pub(super) answering: bool,
     /// Counts the person's input. Someone who uses the pane needs no look.
     pub(super) input: u64,
+    /// Whether they used the keys or the pointer a moment ago.
     pub(super) typing: bool,
+    pub(super) person: &'a InputProgress,
 }
 
 impl LivePty {
@@ -136,13 +138,15 @@ impl LivePty {
         &mut self,
         host: &mut W,
         view: &ScreenView,
-        now: Occasion,
+        now: Occasion<'_>,
     ) -> io::Result<bool> {
         let at = now.at;
         let whole_frame = self.screen.frame_complete() && self.output_current();
         let stood = at.saturating_duration_since(self.last_change);
         match &mut self.looks.on {
             None => {
+                // Also when the client of the last look is gone.
+                now.person.pass_pointer();
                 let settled = whole_frame && stood >= APPROVAL_REDRAW_SETTLE;
                 let went_on = view.at_empty_prompt || at_work(view.classification);
                 let gone = settled && view.approval.is_none() && (went_on || stood >= STANDS);
@@ -157,6 +161,10 @@ impl LivePty {
                     && self.redraw_restore.is_none()
                     && self.looks.wants(view, now.answering);
                 if !self.looks.awaited || !settled || !wait.is_zero() {
+                    return Ok(false);
+                }
+                // The person clicks on the picture of their pane, not on what the client draws.
+                if !now.person.hold_pointer(now.input) {
                     return Ok(false);
                 }
                 let again = self.looks.last.map_or(APART, |(_, apart)| apart * 2);
@@ -206,6 +214,7 @@ impl LivePty {
                     return Ok(false);
                 }
                 host.write_all(held).and_then(|()| host.flush())?;
+                now.person.pass_pointer();
                 self.looks.on = None;
                 self.looks.awaited = false;
                 // The client can draw the menu's rows in another way than before.

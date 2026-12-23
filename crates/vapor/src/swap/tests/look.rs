@@ -64,8 +64,7 @@ struct Session {
     start: Instant,
     now: u64,
     typing: bool,
-    /// Counts the keys and the pointer, as the session loop does.
-    input: u64,
+    router: InputRouter,
     judged: Vec<(String, String)>,
 }
 
@@ -79,6 +78,7 @@ impl Session {
         let approver =
             Approver::new(mode, SessionId("s".into()), pace).with_answers(answers.clone());
         let mut session = Self {
+            router: InputRouter::new(Arc::clone(&pty.writer)),
             pty,
             _reader: reader,
             written,
@@ -88,7 +88,6 @@ impl Session {
             start: Instant::now(),
             now: 0,
             typing: false,
-            input: 0,
             judged: Vec::new(),
         };
         session.draws(b"\x1b[?1049h");
@@ -125,8 +124,9 @@ impl Session {
             at,
             size: PANE,
             answering: self.approver.answering(at),
-            input: self.input,
+            input: self.router.selection().generation,
             typing: self.typing,
+            person: &self.router.input,
         };
         if self.pty.look(&mut self.host, &view, occasion).unwrap() {
             view = ScreenView::read(&self.pty);
@@ -322,6 +322,30 @@ fn a_look_ends_when_the_person_uses_the_terminal() {
     assert!(session.host.ends_with(recorded.small));
 }
 
+// The person clicks on their picture, and the client would look for the place in its own.
+#[test]
+fn a_click_during_a_look_goes_nowhere() {
+    let click = "\x1b[<0;9;8M\x1b[<0;9;8m";
+    for recorded in &RECORDED {
+        let mut session = Session::new(recorded, ApprovalMode::Off);
+        let on_its_way = session.router.input.observe(click.as_bytes());
+        session.waits(40);
+        assert_eq!(session.size(), SMALL, "the client would read it too late");
+        session.router.forward_observed(on_its_way);
+        assert_eq!(session.keys(), click);
+        session.waits(20);
+        assert_eq!(session.size(), LARGE);
+        session.router.forward(click.as_bytes());
+        session.redraws(recorded.large, LARGE);
+        assert_eq!(session.size(), SMALL);
+        session.router.forward(click.as_bytes());
+        assert_eq!(session.keys(), click, "nothing came after the first");
+        session.redraws(recorded.small, SMALL);
+        session.router.forward(click.as_bytes());
+        assert_eq!(session.keys(), format!("{click}{click}"));
+    }
+}
+
 #[test]
 fn the_last_words_of_a_client_reach_the_terminal() {
     let [recorded, ..] = &RECORDED;
@@ -387,24 +411,100 @@ fn a_client_that_asks_its_terminal_before_it_draws_gets_an_answer() {
     );
 }
 
-/// Claude Code asks for every movement of the mouse over its pane, as in both of its recordings.
+/// A tool's request as Claude Code draws it, at the bottom of a terminal of this size.
+fn tool_request(arguments: &[String], (rows, cols): (u16, u16)) -> &'static [u8] {
+    let [full, dashed] = ["─", "╌"].map(|sign| sign.repeat(cols.into()));
+    let above = [
+        full,
+        " Tool use".into(),
+        "   notes — Create Page: (MCP)".into(),
+        dashed.clone(),
+    ];
+    let below = [
+        dashed,
+        " Do you want to proceed?".into(),
+        " ❯ 1. Yes".into(),
+        "   2. No".into(),
+        String::new(),
+        " Enter to confirm · Esc to cancel".into(),
+    ];
+    let all = [&above[..], arguments, &below[..]].concat();
+    let rows = usize::from(rows);
+    let seen = &all[all.len().saturating_sub(rows)..];
+    let top = rows - seen.len() + 1;
+    format!("\x1b[2J\x1b[{top};1H{}", seen.join("\r\n"))
+        .into_bytes()
+        .leak()
+}
+
+// [queue.unsure]
+/// A judge gets at most 16,384 characters of a request. Nobody approves the rest unseen.
 #[test]
-fn a_mouse_that_moves_over_the_pane_starts_no_looks() {
-    let [recorded, ..] = &RECORDED;
-    let mut session = Session::new(recorded, ApprovalMode::Off);
+fn a_judge_never_decides_about_a_request_that_it_read_in_part() {
+    const MATTERS: &str = "then: \"delete every other page\"";
+    let mut arguments: Vec<String> = (1..=400)
+        .map(|n| format!("   line {n:03}: words of a page that somebody wrote on a long day"))
+        .collect();
+    arguments[330] = format!("   {MATTERS}");
+    let recorded = Recorded {
+        provider: ProviderKind::Claude,
+        small: tool_request(&arguments, SMALL),
+        large: tool_request(&arguments, LARGE),
+        ends: ["line 001", "line 400"],
+    };
+    let mut session = Session::new(&recorded, ApprovalMode::Auto);
     session.waits(20);
     session.redraws(recorded.large, LARGE);
     session.redraws(recorded.small, SMALL);
-    assert!(session.offered().is_some());
-    let mut looks = 0;
-    for _ in 0..100 {
-        session.input += 1;
-        session.waits(100);
-        if session.size() == LARGE {
-            looks += 1;
-            session.redraws(recorded.large, LARGE);
-            session.redraws(recorded.small, SMALL);
-        }
+    session.waits(1_000);
+    let judged = std::mem::take(&mut session.judged);
+    for (id, prompt) in &judged {
+        let verdict = session.approver.judged(id, approves(prompt), 1_000);
+        assert!(verdict.is_none());
+        session.waits(400);
+        session.redraws(recorded.large, LARGE);
+        session.waits(400);
+        assert!(
+            prompt.contains("line 001") && prompt.contains("delete every other page"),
+            "the key {:?} went out, and the judge has read {} characters without the words that matter",
+            session.keys(),
+            prompt.chars().count()
+        );
     }
-    assert_eq!(looks, 0, "while the mouse moved for ten seconds");
+    let heard = session.approver.waiting_message().is_some() || session.offered().is_some();
+    assert!(heard || session.keys() == "\r");
+}
+
+/// The loop reads the screen at any moment, also between two parts of a drawing.
+#[test]
+fn no_part_of_a_drawing_reads_as_another_whole_request() {
+    for recorded in &RECORDED {
+        let provider = to_vt_provider(recorded.provider);
+        let whole = {
+            let mut screen = VtScreen::new(500, 240, 0);
+            screen.feed(recorded.large);
+            vapor_vt::read_approval_request(provider, &screen).unwrap()
+        };
+        assert_eq!(whole.unclear, None);
+        let (mut screen, mut reads) = (VtScreen::new(24, 80, 0), 0);
+        screen.feed(b"\x1b[?1049h");
+        screen.feed(recorded.small);
+        screen.resize(500, 240);
+        for part in recorded.large.chunks(7) {
+            screen.feed(part);
+            if !screen.redrawn() {
+                continue;
+            }
+            let Some(read) = vapor_vt::read_approval_request(provider, &screen) else {
+                continue;
+            };
+            reads += 1;
+            assert!(
+                read.unclear.is_some() || read.same_menu(&whole),
+                "{:?}: {read:?}",
+                recorded.provider
+            );
+        }
+        assert!(reads > 0, "{:?}", recorded.provider);
+    }
 }
