@@ -9,10 +9,13 @@
 mod antigravity;
 mod claude;
 mod codex;
+mod doing;
 mod tail;
 
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
+use doing::Calls;
+pub use doing::Doing;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -96,10 +99,10 @@ impl Record {
         }
     }
 
-    /// Reads what is new, or older moments while there are few, and says whether one came or
-    /// changed.
-    pub fn read(&mut self) -> io::Result<bool> {
-        let read = self.tail.read(&mut self.shelf, self.take);
+    /// Reads what is new, and says whether a moment came or changed. While there are few, a
+    /// `deep` look goes back to older ones. What the client does now is always near the end.
+    pub fn read(&mut self, deep: bool) -> io::Result<bool> {
+        let read = self.tail.read(&mut self.shelf, self.take, deep);
         self.shelf.trim();
         read.map(|()| std::mem::take(&mut self.shelf.changed))
     }
@@ -137,7 +140,12 @@ impl Record {
         Ok(None)
     }
 
-    /// Whether the next look goes further back. What it finds stands before these moments.
+    /// What the client does, or what it did last.
+    pub fn doing(&self) -> Option<Doing> {
+        self.shelf.calls.doing()
+    }
+
+    /// Whether the next deep look goes further back. What it finds stands before these moments.
     pub fn more(&self) -> bool {
         self.tail.more()
     }
@@ -165,6 +173,7 @@ impl Record {
 #[derive(Default)]
 struct Shelf {
     entries: VecDeque<Entry>,
+    calls: Calls,
     /// When the row was written that is being read.
     now: Secs,
     changed: bool,

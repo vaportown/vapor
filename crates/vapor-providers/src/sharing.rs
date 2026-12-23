@@ -6,7 +6,8 @@
 //! The folder of a login that shares has links to the files of the person's first login. The
 //! clients also write through them, so a permission rule that the person gives in one login
 //! counts in every one. What the login had before stands beside the links in `before-sharing`,
-//! and [`undo`] brings it back. Nothing of a login is ever deleted.
+//! and [`undo`] brings it back. Nothing of a login is ever deleted. That folder is there as long
+//! as the login shares, also when it is empty.
 //!
 //! Sign-ins, histories, and conversations stay with each login.
 
@@ -23,8 +24,12 @@ use vapor_proto::{AccountRecord, ProviderKind, Sharing};
 
 use crate::claude_auth::same_folder;
 
+mod launch;
 #[cfg(test)]
 mod tests;
+
+pub use launch::apply;
+pub(crate) use launch::{added_words, is_trust};
 
 /// Has what the login had before it shared.
 const BEFORE: &str = "before-sharing";
@@ -157,7 +162,8 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
     }
     fs::read_dir(from)?;
     let _lock = login.lock()?;
-    login.link_all(true).inspect_err(|_| {
+    let made = make_folder(&folder.join(BEFORE));
+    made.and_then(|()| login.link_all(true)).inspect_err(|_| {
         let _ = login.give_back();
     })
 }
@@ -165,13 +171,19 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
 /// Links what the first login got since the last time. What the other login has of its own
 /// stays, except for settings that a client wrote in place of the link: rules that the person
 /// adds in the first login would not count there any more.
+///
+/// A session can ask for this long after the person separated the two logins, so nothing
+/// happens to a folder that doesn't share.
 pub fn refresh(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
     let login = Login::new(client, folder, from);
     if login.is_same() || !from.is_dir() {
         return Ok(());
     }
     let _lock = login.lock()?;
-    login.link_all(false)
+    match login.shares() {
+        true => login.link_all(false),
+        false => Ok(()),
+    }
 }
 
 /// Takes the links away, and brings back what the login had before it shared.
@@ -239,6 +251,10 @@ impl<'a> Login<'a> {
     /// Whether there is nothing to link.
     fn is_same(&self) -> bool {
         self.client == ProviderKind::Antigravity || same_folder(self.folder, self.from)
+    }
+
+    fn shares(&self) -> bool {
+        is_folder(&self.folder.join(BEFORE))
     }
 
     /// Two programs must not move the same files at once. The lock is on the login's folder, so
@@ -451,7 +467,12 @@ impl<'a> Login<'a> {
             }
         }
         self.unlink_below(Path::new(""))?;
-        self.bring_back(Path::new(""))
+        self.bring_back(Path::new(""))?;
+        // The Finder's file can keep the folder there, which says that the login shares.
+        match self.shares() {
+            true => self.put_aside(Path::new(BEFORE), WHILE),
+            false => Ok(()),
+        }
     }
 
     fn unlink(&self, place: &Path) -> io::Result<()> {
@@ -541,9 +562,13 @@ fn is_folder(path: &Path) -> bool {
 }
 
 fn make_parent(path: &Path) -> io::Result<()> {
-    match path.parent().filter(|parent| !parent.exists()) {
-        Some(parent) => private_file::create_dir(parent, true),
-        None => Ok(()),
+    path.parent().map_or(Ok(()), make_folder)
+}
+
+fn make_folder(folder: &Path) -> io::Result<()> {
+    match folder.exists() {
+        true => Ok(()),
+        false => private_file::create_dir(folder, true),
     }
 }
 

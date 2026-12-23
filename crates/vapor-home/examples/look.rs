@@ -157,13 +157,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (99, 82, false),
         (104, 39, false),
         (156, 82, false),
+        (219, 60, false),
         (315, 87, true),
         (360, 93, false),
     ];
     let panes = [
         (30, 24, false),
+        (36, 24, false),
         (40, 24, false),
+        (54, 30, false),
+        (54, 60, false),
         (60, 24, true),
+        (84, 40, false),
         (80, 30, false),
         (80, 30, true),
         (80, 12, false),
@@ -562,24 +567,14 @@ fn hairline(sign: char, x: f32, y: f32) -> Option<String> {
     let (end, below) = (x + CELL.0, y + CELL.1);
     let (cx, cy, r) = (x + CELL.0 / 2.0, y + CELL.1 / 2.0, CELL.0 / 2.0);
     Some(match sign {
-        '─' => format!("M{x:.2} {cy:.2}H{end:.2}"),
-        '│' | '┃' => format!("M{cx:.2} {y:.2}V{below:.2}"),
-        '├' => format!("M{cx:.2} {y:.2}V{below:.2}M{cx:.2} {cy:.2}H{end:.2}"),
-        '┤' => format!("M{cx:.2} {y:.2}V{below:.2}M{x:.2} {cy:.2}H{cx:.2}"),
+        '─' | '━' => format!("M{x:.2} {cy:.2}H{end:.2}"),
+        '│' => format!("M{cx:.2} {y:.2}V{below:.2}"),
         '╭' => format!(
             "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
             cy + r
         ),
-        '╮' => format!(
-            "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
-            cy + r
-        ),
         '╰' => format!(
             "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
-            cy - r
-        ),
-        '╯' => format!(
-            "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
             cy - r
         ),
         _ => return None,
@@ -661,7 +656,6 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             let letters = word.trim_end();
             // A terminal fills its cell with these, whatever the font.
             let block = match letters {
-                "▎" => Some((0.0, 0.25)),
                 "▕" => Some((0.875, 0.125)),
                 _ => None,
             };
@@ -671,7 +665,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
                 .map(|(nth, sign)| hairline(sign, start + nth as f32 * CELL.0, y))
                 .collect();
             if let Some(path) = hairlines.filter(|path| !path.is_empty()) {
-                let wide = if letters == "┃" { 2.4 } else { 1.2 };
+                let wide = if letters.starts_with('━') { 2.4 } else { 1.2 };
                 let _ = writeln!(
                     out,
                     "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"{wide}\"/>"

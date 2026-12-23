@@ -262,17 +262,6 @@ fn runs(started: &Started, home: &Home) -> String {
     words
 }
 
-/// The words of the prompt stand after its sign.
-const SIGN: u16 = 2;
-
-/// The place that is left for them.
-fn beside_the_sign(cx: &Cx) -> Cx {
-    Cx {
-        width: cx.width.saturating_sub(SIGN),
-        ..*cx
-    }
-}
-
 impl Prompt {
     /// The prompt of a screen that starts in this shell.
     pub(crate) fn opened_in(shell: TypedIn) -> Self {
@@ -660,7 +649,7 @@ impl Prompt {
                 {
                     return did;
                 }
-                match self.field.key(key, &beside_the_sign(cx)) {
+                match self.field.key(key, cx) {
                     Typed::Pass => return self.recall(key).unwrap_or(Did::Pass),
                     Typed::Changed => {
                         self.history.edited();
@@ -928,16 +917,9 @@ impl Part for Prompt {
         let typing = matches!(self.under, Under::Nothing | Under::Names { .. });
         let field = Cx {
             focused: cx.focused && typing,
-            ..beside_the_sign(cx)
+            ..*cx
         };
         let mut lines = self.field.lines("prompt", HINT, &field);
-        for (i, line) in lines.iter_mut().enumerate() {
-            let sign = if i == 0 { "❯ " } else { "  " };
-            let tone = if cx.focused { Tone::Title } else { Tone::Dim };
-            line.left.insert(0, Piece::new(tone, sign));
-            line.cursor = line.cursor.map(|at| at + SIGN);
-            line.marked = false;
-        }
         let news = self.news(home, cx).map(|news| news.lines(cx));
         if !ready(home) {
             // Setup says everything else.
@@ -954,7 +936,11 @@ impl Part for Prompt {
         match news {
             _ if self.news_in_foot(home, cx).is_some() => {}
             Some(news) => lines.extend(news),
-            None if cx.tall => lines.push(ends::place(&pick, home, cx, me)),
+            // The headings of an open list say what the keys do.
+            None if cx.tall => {
+                let keys = matches!(self.under, Under::Nothing);
+                lines.push(ends::place(&pick, home, cx, keys, me));
+            }
             None => {}
         }
         match &self.under {
@@ -1000,8 +986,7 @@ impl Part for Prompt {
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
-        let place = cell.saturating_sub(SIGN);
-        if self.field.tap(tap, place, &beside_the_sign(cx)) {
+        if self.field.tap(tap, cell, cx) {
             self.started = None;
             self.under = Under::Nothing;
             return Did::Done;
@@ -1490,38 +1475,38 @@ mod tests {
     // [prompt.models]
     #[test]
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
-        let want = " ≋ Codex · Astra 6.3 · max                                     coa 18% ~25h
- ❯ Fix the flaky upload test
- Models                               arrows · Enter start · Ctrl+S default
- Claude       Opus 5.6    Sonnet   Fable                       cla 62% lasts
- Codex       [Astra 6.3]  Sol      Terra                       coa 18% ~25h
- Antigravity  Neon        Carbon   Helium                        back at 6pm
+        let want = " ≋ Codex · Astra 6.3 · max                                    coa 18% ~25h
+ Fix the flaky upload test
+ Models                              arrows · Enter start · Ctrl+S default
+ Claude       Opus 5.6    Sonnet   Fable                      cla 62% lasts
+ Codex       [Astra 6.3]  Sol      Terra                      coa 18% ~25h
+ Antigravity  Neon        Carbon   Helium                       back at 6pm
  OpenCode     Kimi K2.5 $   DeepSeek V3.2 $   Mistral Large 3 $
               Qwen3 Coder local
  Mission      a manager picks the models
- Effort                                                     Shift+Tab cycle
- low  medium  high  xhigh  max                                  U  Ultra off
+ Effort                                                    Shift+Tab cycle
+ low  medium  high  xhigh  max                                 U  Ultra off
  Recent       1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra max · Codex A                          Esc undo · Enter start
+ gpt-6.3-astra max · Codex A                         Esc undo · Enter start
 ";
         assert_eq!(drawing().drawn(80), want);
     }
 
     #[test]
     fn the_models_look_like_the_drawing_on_a_split_pane() {
-        let want = " ≋ Codex · Astra 6.3 · max           coa 18% ~25h
- ❯ Fix the flaky upload test
- Models             arrows · ↵ start · ⌃S default
- Claude  Opus 5.6   Sonnet  Fable    cla 62% lasts
- Codex  [Astra 6.3] Sol     Terra    coa 18% ~25h
- Antgrv  Neon       Carbon  Helium     back at 6pm
+        let want = " ≋ Codex · Astra 6.3 · max          coa 18% ~25h
+ Fix the flaky upload test
+ Models            arrows · ↵ start · ⌃S default
+ Claude  Opus 5.6   Sonnet  Fable   cla 62% lasts
+ Codex  [Astra 6.3] Sol     Terra   coa 18% ~25h
+ Antgrv  Neon       Carbon  Helium    back at 6pm
  OpnCde  Kimi K2.5 $  DeepSeek V3.2 $
          Mistral Large 3 $  Qwen3 Coder local
  Mission  a manager picks the models
- Effort                                  ⇧⇥ cycle
- low  med  high  xhigh  max           U  Ultra off
+ Effort                                 ⇧⇥ cycle
+ low  med  high  xhigh  max          U  Ultra off
  Recent  1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra max · Codex A               ↵ start
+ gpt-6.3-astra max · Codex A              ↵ start
 ";
         assert_eq!(drawing().drawn(54), want);
     }
@@ -1529,7 +1514,7 @@ mod tests {
     #[test]
     fn the_models_leave_room_for_a_thumb_on_a_phone() {
         let want = " ≋ Astra · max       coa 18% ~25h
- ❯ Fix the flaky upload test
+ Fix the flaky upload test
  Models      ↵ start · ⌃S default
  Claude  Opus    Sonnet   Fable
 
@@ -1696,12 +1681,12 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
- ❯ Fix the flaky upload test @s
+        let want = " ≋ Codex · Sol · max                                          coa 18% ~25h
+ Fix the flaky upload test @s
  Names
 [Sol]         Codex
  Sonnet       Claude
- Sol max · Codex A                                    Esc undo · Enter start
+ Sol max · Codex A                                   Esc undo · Enter start
 ";
         assert_eq!(t.drawn(80), want);
     }

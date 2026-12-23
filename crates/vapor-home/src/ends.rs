@@ -231,9 +231,14 @@ fn of_prompt(cx: &Cx) -> [(&'static str, Hit); 2] {
     }
 }
 
-/// The folder and the keys, in a row of their own under the prompt of a tall pane.
-pub(crate) fn place(pick: &Pick, home: &Home, cx: &Cx, me: Option<&str>) -> Line {
-    let words = keys(&of_prompt(cx));
+/// The folder, and the keys while they work, in a row of their own under the prompt of a tall
+/// pane.
+pub(crate) fn place(pick: &Pick, home: &Home, cx: &Cx, work: bool, me: Option<&str>) -> Line {
+    let words = if work {
+        keys(&of_prompt(cx))
+    } else {
+        Vec::new()
+    };
     let room = usize::from(cx.width).saturating_sub(picker::width(&words) + 2);
     let folder = folder(pick, home, room, me);
     Line::new(CHOICE, folder.into_iter().collect()).right(words)
