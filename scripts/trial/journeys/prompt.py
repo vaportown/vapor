@@ -18,7 +18,7 @@ def models(home):
         me.type(prompt)
         me.sees(prompt, "Claude · Opus 5.6 · max")  # The choice of the last one was for that one alone.
         me.key("tab")
-        me.sees("Models", "Claude", "Codex", "Mission", "Effort")
+        me.sees("MODELS", "Claude", "Codex", "Mission", "EFFORT")
         me.picture(f"models-{client}")
         me.tap(name)
         me.sees(f"· {name}")
