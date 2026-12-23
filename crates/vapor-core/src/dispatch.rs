@@ -41,24 +41,6 @@ pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {
     (Some(candidate), remainder)
 }
 
-/// Where a session that Rex lost opens again.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RoutePlacement {
-    NewSession,
-    NewWindow { session_id: String },
-}
-
-/// The tab that a session gets back after Rex lost it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoutePlan {
-    pub project: String,
-    pub cwd: String,
-    pub session_label: String,
-    pub window_label: String,
-    pub pane_label: String,
-    pub placement: RoutePlacement,
-}
-
 /// What the old screen asks before it jumps to a pane. It goes with that screen.
 pub mod panel {
     /// Only this host's own snapshot says that a jump reaches an exact pane.

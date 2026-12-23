@@ -438,6 +438,8 @@ impl TaskStore {
         let working = task.state == TaskState::Working && task.attention.is_none();
         if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
             note_conversation(task, task.provider, &account, Some(id));
+            // Its pane went away because its program had ended. The person closed nothing.
+            task.facets.remove(crate::home::actions::ENDED);
         }
         task.state = TaskState::Failed;
         task.attention = None;

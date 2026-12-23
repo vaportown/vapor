@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vapor_proto::{AccountId, AccountRecord, HostId, ProviderKind, SessionId};
-use vapor_providers::rex_recovery::{Options, Replacement, Settings, reference};
+use vapor_providers::rex_recovery::{Options, Settings, reference};
 
 /// Removes this wrapper's record, unless a signal from elsewhere is ending the wrapper.
 fn clear(store: &Recovery, session: &SessionId) {
@@ -60,7 +60,6 @@ struct Owner {
     cwd: String,
     cwd_key: String,
     server: Option<Server>,
-    moved: Option<(String, Replacement)>,
     earlier_terminal: Option<String>,
 }
 
@@ -118,7 +117,6 @@ impl Recorder {
             cwd: config.cwd.clone(),
             cwd_key: profile_key(Path::new(&config.cwd))?,
             server: None,
-            moved: restored.and_then(|c| Some((c.conversation.clone(), c.replacement.clone()?))),
             earlier_terminal: None,
         };
         let (marks, session) = (store.clone(), owner.session.clone());
@@ -130,7 +128,7 @@ impl Recorder {
         let worker = std::thread::Builder::new()
             .name("vapor-rex".into())
             .spawn(move || {
-                owner.server = server(&owner.block, None);
+                owner.server = server(&owner.block);
                 record(owner, store, rx, notify);
             })
             .ok()?;
@@ -261,7 +259,7 @@ fn record(
         }
         let Some(client) = &active else { continue };
         if owner.server.is_none() && probed.elapsed() >= retry {
-            owner.server = server(&owner.block, None);
+            owner.server = server(&owner.block);
             probed = Instant::now();
             retry = (retry * 2).min(Duration::from_secs(60));
         }
@@ -277,12 +275,6 @@ fn record(
         if let Some(item) = &next {
             if store.save(item).is_err() {
                 break;
-            }
-            if let Some((conversation, previous)) = owner.moved.take()
-                && previous.previous.is_some()
-                && item.conversation == conversation
-            {
-                let _ = server(&owner.block, Some(&previous));
             }
         } else {
             clear(&store, &owner.session);
