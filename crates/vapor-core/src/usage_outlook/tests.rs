@@ -951,6 +951,46 @@ proptest! {
         prop_assert!(lasts(&less, true) <= lasts(&less, false), "a reserve adds nothing");
     }
 
+    // [usage.forecast]
+    #[test]
+    fn what_each_client_does_adds_up_to_what_all_logins_do(
+        logins in prop::collection::vec((any_login(), 0..3usize), 1..6),
+    ) {
+        let each: Vec<_> = logins.iter().map(|(login, _)| *login).collect();
+        let mut meters = pool(&each);
+        for (meter, (_, client)) in meters.iter_mut().zip(&logins) {
+            meter.client = Client::ALL[*client];
+        }
+        if let Some(work) = demands(&meters, NOW) {
+            let (recent, usual) = speeds(&meters, NOW).unwrap();
+            let sum = |of: fn(&Demand) -> f64| work.iter().map(of).sum::<f64>();
+            prop_assert!((sum(|work| work.recent) - recent).abs() < NOTHING);
+            prop_assert!((sum(|work| work.usual) - usual).abs() < NOTHING);
+        }
+
+        let end = |outlook: &Outlook| match *outlook {
+            Outlook::Empty { .. } => NOW,
+            Outlook::Depleted { at, .. } => at,
+            Outlook::OnPace { .. } | Outlook::Spare { .. } => u64::MAX,
+            other => panic!("{other:?}"),
+        };
+        let [moves, stays] = [true, false].map(|crosses| forecast(&meters, NOW, false, crosses));
+        for said in [&moves, &stays] {
+            let all = end(&said.all);
+            for (client, own) in &said.clients {
+                let known = meters.iter().filter(|m| m.client == *client);
+                let known = known.filter_map(|m| m.readings.last()?.weekly.resets_at_secs);
+                // Nobody knows how long a client lasts after its last reset.
+                prop_assert!(end(own) <= all || known.max().unwrap() <= all);
+                prop_assert!(said.clients.len() > 1 || *own == said.all);
+            }
+        }
+        prop_assert!(end(&moves.all) <= end(&stays.all));
+        for (client, own) in &moves.clients {
+            prop_assert!(end(own) <= end(&stays.clients[client]), "{client:?}");
+        }
+    }
+
     #[test]
     fn the_curve_of_all_logins_ends_where_the_line_says(
         logins in prop::collection::vec(any_login(), 1..5),
