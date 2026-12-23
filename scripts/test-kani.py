@@ -13,9 +13,9 @@ check = runner["check"]
 names = list(runner["EXPECTED"])
 
 
-def sample(unreachable=False):
+def sample(unreachable=False, selected=names):
     lines = [f"Kani Rust Verifier {runner['VERSION']} (cargo plugin)"]
-    for name in names:
+    for name in selected:
         lines.append(f"Checking harness {name}...")
         for i, label in enumerate(runner["EXPECTED"][name], 1):
             lines += [f"Check {i}: {name}.cover.{i}", "\t - Status: SATISFIED",
@@ -43,7 +43,7 @@ def sample(unreachable=False):
         lines += ["SUMMARY:", f" ** 0 of {len(checks) + 1} failed{suffix}",
                   f" ** {i} of {i} cover properties satisfied",
                   "VERIFICATION:- SUCCESSFUL"]
-    lines.append(f"Complete - {len(names)} successfully verified harnesses, 0 failures, {len(names)} total.")
+    lines.append(f"Complete - {len(selected)} successfully verified harnesses, 0 failures, {len(selected)} total.")
     return "\n".join(lines) + "\n"
 
 
@@ -78,6 +78,17 @@ class ResultTests(unittest.TestCase):
                 self.assertIn(text, good)
                 with self.assertRaises(ValueError):
                     check(good.replace(text, "unrelated", 1), 0)
+
+    def test_parallel_results_belong_to_the_selected_proof(self):
+        for index, name in enumerate(names):
+            good = sample(selected=[name])
+            check(good, 0, [name])
+            with self.assertRaises(ValueError):
+                check(good, 0, [names[index - 1]])
+            with self.assertRaises(ValueError):
+                check(good.rsplit("Complete", 1)[0], 0, [name])
+            with self.assertRaises(ValueError):
+                check(good, -15, [name])
 
     def test_complete(self):
         check(sample(), 0)

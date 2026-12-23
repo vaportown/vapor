@@ -68,6 +68,16 @@ pub struct Row {
     pub marked: bool,
     pub edge: Option<char>,
     pub tap: Option<Tap>,
+    pub asks: bool,
+    pub cut: Cut,
+}
+
+/// What the edges of the list hide of an item that has room in it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cut {
+    /// Rows above are hidden. Scrolled to this row, the list shows the whole item.
+    pub above: Option<usize>,
+    pub below: bool,
 }
 
 /// A frame is its rows, from the top. Rows below the last one are empty.
@@ -84,6 +94,13 @@ impl Frame {
             .iter()
             .position(|r| r.cursor.is_some())
             .or_else(|| self.rows.iter().position(|r| r.marked))
+    }
+
+    /// The row that Enter is about. A search field and what it found can both have the
+    /// highlight, and Enter then means what it found.
+    pub fn target(&self) -> Option<usize> {
+        let on = |r: &Row| r.marked || r.cursor.is_some();
+        self.rows.iter().rposition(on)
     }
 }
 
@@ -204,6 +221,8 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         marked: line.marked,
         edge: line.edge,
         tap: line.tap,
+        asks: line.asks,
+        cut: Cut::default(),
     }
 }
 
@@ -217,7 +236,7 @@ pub struct Scroll {
 }
 
 /// What goes on screen, from top to bottom.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Stack {
     /// The prompt and the choice line. They always stay.
     pub head: Vec<Line>,
@@ -262,7 +281,7 @@ impl Stack {
         }
         // The space under the choice line doesn't scroll away.
         if list.first().is_some_and(|(_, l)| is_blank(l)) {
-            top.push(list.remove(0));
+            top.push((Which::Prompt, list.remove(0).1));
         }
 
         let narrow = cols <= 50;
@@ -274,9 +293,14 @@ impl Stack {
             list.len()
         };
         let mut over = (top.len() + least).saturating_sub(rows);
+        // Without the space after the board, the next part would read as more of it.
+        let ends_board = |rows: &[Placed], i: usize| {
+            rows[i].0 != Which::Prompt && i > 0 && rows[i - 1].0 == Which::Prompt
+        };
         for (rows, may) in [(&mut list, !narrow && !self.open), (&mut top, true)] {
             while over > 0 && may {
-                let Some(i) = rows.iter().rposition(|(_, l)| is_blank(l)) else {
+                let spare = |i: &usize| is_blank(&rows[*i].1) && !ends_board(rows, *i);
+                let Some(i) = (0..rows.len()).rev().find(spare) else {
                     break;
                 };
                 rows.remove(i);
@@ -285,31 +309,36 @@ impl Stack {
         }
 
         // Whatever stands under the prompt, the highlight stays in view.
-        let kept = item(&list).map_or(0, |_| list.len().min(4));
+        let kept = highlight(&list).map_or(0, |_| list.len().min(4));
         top.truncate(rows.saturating_sub(kept).max(rows.min(2)));
         let room = rows - top.len();
-        top.extend(view(list, room, self.open, scroll));
+        let whole = top.into_iter().map(|row| (row, Cut::default()));
+        let rows = whole.chain(view(list, room, self.open, scroll));
         Frame {
             margins,
-            rows: top
-                .into_iter()
-                .map(|(which, line)| fit(which, line, margins))
+            rows: rows
+                .map(|((which, line), cut)| Row {
+                    cut,
+                    ..fit(which, line, margins)
+                })
                 .collect(),
         }
     }
 }
 
 /// The rows of the list that are in view.
-fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Vec<Placed> {
-    let (mut shown, list): (Vec<_>, Vec<_>) = list
+fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Vec<(Placed, Cut)> {
+    let (top, list): (Vec<_>, Vec<_>) = list
         .into_iter()
         .partition(|(_, l)| open && l.stick == Stick::Top);
-    shown.truncate(room);
+    let whole = top.into_iter().map(|row| (row, Cut::default()));
+    let mut shown: Vec<_> = whole.take(room).collect();
     let room = room - shown.len();
     let is_heading = |i: usize| open && list[i].1.stick == Stick::Heading;
     if !scroll.free {
-        match item(&list) {
-            Some((first, last)) => {
+        match highlight(&list) {
+            Some(mark) => {
+                let (first, last) = item(&list, mark);
                 let margin = if room >= 10 { 2 } else { 0 };
                 let heading = usize::from((0..first).any(is_heading));
                 let most = first.saturating_sub(margin + heading);
@@ -319,7 +348,8 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Vec<
                 while at < most && continues(&list, at + heading) {
                     at += 1;
                 }
-                scroll.offset = at;
+                // Of an item that is too tall, the row with the highlight matters most.
+                scroll.offset = at.max((mark + 1).saturating_sub(room));
             }
             None if open => {}
             None => scroll.offset = 0,
@@ -333,10 +363,23 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> Vec<
         .find(|i| is_heading(*i))
         .filter(|_| room > 1 && !is_heading(at) && !is_blank(&list[at].1))
         .map(|i| list[i].clone());
+    let (start, end) = (at + usize::from(heading.is_some()), at + room);
+    let named = (0..list.len()).find(|i| is_heading(*i));
+    let cut = |i: usize| {
+        let (first, last) = item(&list, i);
+        // The name of its group takes the row above it.
+        let from = first.saturating_sub(usize::from(named.is_some_and(|name| name < first)));
+        let fits = last < from + room;
+        Cut {
+            above: (fits && first < start).then_some(from),
+            below: fits && last >= end,
+        }
+    };
+    let cuts: Vec<_> = (at..end.min(list.len())).map(cut).collect();
     let from = shown.len();
-    shown.extend(list.into_iter().skip(at).take(room));
+    shown.extend(list.into_iter().skip(at).zip(cuts));
     if let Some(heading) = heading {
-        shown[from] = heading;
+        shown[from] = (heading, Cut::default());
     }
     shown
 }
@@ -347,22 +390,25 @@ fn continues(list: &[Placed], at: usize) -> bool {
     key(at).is_some_and(|(_, key)| !key.is_empty()) && at > 0 && key(at) == key(at - 1)
 }
 
-/// The first and last row of the item to keep in view: the one with the text cursor, the
-/// highlight, or the highlighted model.
-fn item(list: &[Placed]) -> Option<(usize, usize)> {
+/// The row to keep in view: the one with the text cursor, the highlight, or the highlighted
+/// model.
+fn highlight(list: &[Placed]) -> Option<usize> {
     let on = |l: &Line| {
         l.left
             .iter()
             .any(|p| matches!(p, Piece::Text { tone: Tone::On, .. }))
     };
-    let at = list
-        .iter()
+    list.iter()
         .position(|(_, l)| l.cursor.is_some())
         .or_else(|| list.iter().position(|(_, l)| l.marked))
-        .or_else(|| list.iter().position(|(_, l)| on(l)))?;
-    let first = (0..=at).rev().find(|i| !continues(list, *i))?;
-    let last = (at..list.len()).find(|i| !continues(list, i + 1))?;
-    Some((first, last))
+        .or_else(|| list.iter().position(|(_, l)| on(l)))
+}
+
+/// The first and last row of the item that this row belongs to.
+fn item(list: &[Placed], at: usize) -> (usize, usize) {
+    let first = (0..=at).rev().find(|i| !continues(list, *i));
+    let last = (at..list.len()).find(|i| !continues(list, i + 1));
+    (first.unwrap_or(at), last.unwrap_or(at))
 }
 
 #[cfg(test)]
@@ -524,6 +570,14 @@ mod tests {
         };
         assert_eq!(gap(&["Folder", "", ""]), gap(&["Folder"]));
         assert_eq!(gap(&["Folder"]), ["Folder", "", "title", "request"]);
+        // That one is the last to go, or the next part would read as more of the board.
+        let stack = Stack {
+            head: lines("", &["prompt"]),
+            board: lines("", &["Folder"]),
+            ..busy()
+        };
+        let short = shown(&stack.place(80, 11, &mut Scroll::default()));
+        assert_eq!(short[..4], ["prompt", "Folder", "", "title"]);
         // A narrow pane keeps them for thumbs, and the end runs off the bottom.
         assert_eq!(
             rows(40, 12),
@@ -614,6 +668,21 @@ mod tests {
     }
 
     #[test]
+    fn a_row_knows_what_the_edges_hide_of_its_item() {
+        let cuts = |offset| {
+            let mut scroll = Scroll { offset, free: true };
+            let frame = sessions().place(80, 12, &mut scroll);
+            let cut = frame.rows.into_iter().filter(|r| r.cut != Cut::default());
+            cut.map(|r| (r.key, r.cut.above, r.cut.below))
+                .collect::<Vec<_>>()
+        };
+        // The name of the group stands where the title would be.
+        assert_eq!(cuts(10), [("v4".into(), Some(9), false)]);
+        assert_eq!(cuts(9), []);
+        assert_eq!(cuts(7), [("v5".into(), None, true)]);
+    }
+
+    #[test]
     fn a_tall_board_scrolls_to_the_highlighted_model() {
         let mut board = lines(
             "",
@@ -678,7 +747,13 @@ mod tests {
         ) {
             let stack = Stack { head, board, parts: vec![(Which::Usage, part)], open };
             let mut scroll = Scroll { offset, free };
-            let frame = stack.place(cols, rows, &mut scroll);
+            let frame = stack.clone().place(cols, rows, &mut scroll);
+            if let Some((row, offset)) = frame.rows.iter().find_map(|r| Some((r, r.cut.above?))) {
+                // There, all of the item is in view.
+                let there = stack.place(cols, rows, &mut Scroll { offset, free: true });
+                let whole = |r: &Row| r.key == row.key && r.cut == Cut::default();
+                prop_assert!(there.rows.iter().any(whole), "{row:?} {:?}", there.rows);
+            }
             prop_assert!(frame.rows.len() <= usize::from(rows));
             for row in &frame.rows {
                 let mut free = 0;

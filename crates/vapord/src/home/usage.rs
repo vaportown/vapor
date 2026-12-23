@@ -5,20 +5,54 @@
 
 use super::{No, Reply};
 use crate::state::DaemonState;
+use std::sync::atomic::{AtomicBool, Ordering};
 use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
 };
-use vapor_proto::home::{Client, LoginAct, Outlook, Usage};
+use vapor_proto::home::{Client, HomeReply, LoginAct, Outlook, Refusal, Usage};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind,
 };
 
-pub(crate) fn read(_state: &DaemonState) -> Usage {
+/// What the daemon remembers about usage from one read to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Notes {
+    same_client: AtomicBool,
+}
+
+impl Notes {
+    /// The person wants a session to stay with its client at a limit.
+    pub(crate) fn same_client(&self) -> bool {
+        self.same_client.load(Ordering::Relaxed)
+    }
+
+    /// Returns what it was before.
+    pub(crate) fn keep_same_client(&self, on: bool) -> bool {
+        self.same_client.swap(on, Ordering::Relaxed)
+    }
+}
+
+pub(crate) fn read(state: &DaemonState) -> Usage {
     Usage {
         outlook: Outlook::NotSetUp,
         logins: Vec::new(),
+        same_client: state.usage_notes().same_client(),
     }
+}
+
+/// Saves whether a session stays with its client at a limit. It also holds for sessions that
+/// are open now.
+pub(crate) async fn set_same_client(state: &DaemonState, on: bool) -> Reply {
+    let before = state.usage_notes().keep_same_client(on);
+    if let Err(error) = state.persist().await {
+        eprintln!("vapord: could not save which clients a session may use: {error}");
+        state.usage_notes().keep_same_client(before);
+        let say = "Vapor couldn't save that. Try again.";
+        return Err(No::new(Refusal::Failed, say));
+    }
+    super::touch(state);
+    Ok(HomeReply::Done)
 }
 
 pub(crate) async fn act(_state: &DaemonState, _id: String, _act: LoginAct) -> Reply {
@@ -121,7 +155,9 @@ pub(crate) async fn manager_limit(state: &DaemonState, login: &AccountId) {
 mod tests {
     use super::*;
     use vapor_core::ranking::hold_readiness;
-    use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+    use vapor_proto::{
+        AcquireLeaseRequest, BasisPoints, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
+    };
 
     const NOW: u64 = 1_000_000;
 
@@ -200,5 +236,53 @@ mod tests {
         let mut held = first;
         held.readiness = hold_readiness("travel".into(), Some(NOW + 100));
         assert_eq!(room(&[held], &[]), empty(Some(NOW + 500)));
+    }
+
+    #[tokio::test]
+    async fn a_session_stays_with_its_client_when_the_person_says_so() {
+        let dir = crate::TempDir::new("vapord-same-client");
+        let path = dir.join("pool.json");
+        let start = || {
+            let path = Some(path.clone());
+            DaemonState::load_or_new(Default::default(), path, None).unwrap()
+        };
+        // No Claude login has room, and one of Codex has.
+        let moves = async |state: &DaemonState| {
+            let request = AcquireLeaseRequest {
+                session_id: SessionId("one".into()),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: Vec::new(),
+                allow_model_fallback: true,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 60,
+            };
+            let lease = state.acquire_lease(request).await.unwrap();
+            if let Some(lease) = &lease {
+                state.release_lease(lease.token).await.unwrap();
+            }
+            lease.is_some()
+        };
+        let state = start();
+        let mut codex = login("codex", 5_000, 90_000);
+        codex.usage = None;
+        state.upsert_account(codex).await.unwrap();
+        assert!(moves(&state).await, "off by default");
+        set_same_client(&state, true).await.unwrap();
+        assert!(!moves(&state).await);
+        assert!(read(&state).same_client);
+        let state = start();
+        assert!(!moves(&state).await, "it outlives the daemon");
+        set_same_client(&state, false).await.unwrap();
+        assert!(moves(&start()).await);
+
+        // The same file holds the logins, so a policy that can't be read must not lose them.
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["policy"] = "?".into();
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert!(moves(&start()).await);
     }
 }

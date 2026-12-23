@@ -314,6 +314,7 @@ struct RuntimeNotes {
     /// Wakes the feed of every open screen.
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
+    usage: crate::home::usage::Notes,
     health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
     summary_checks: crate::prompt_history::summary_policy::automatic::check::Checks,
@@ -341,10 +342,6 @@ struct RuntimeNotes {
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
     auto_claim_reset: std::sync::atomic::AtomicBool,
-    /// `forum.wake_by_event`, read from `VAPOR_FORUM_WAKE_BY_EVENT` at start.
-    forum_wake_by_event: std::sync::atomic::AtomicBool,
-    /// An extra Mission turn requires an explicit host choice at startup.
-    mission_checkpoint_reminders: bool,
     /// When each account was last claimed for automatically.
     auto_claims: Mutex<BTreeMap<AccountId, u64>>,
     reset_checks: Arc<reset_checks::Checks>,
@@ -398,6 +395,7 @@ impl Default for RuntimeNotes {
         Self {
             home: crate::home::Signal::default(),
             home_kept: crate::home::sessions::Kept::default(),
+            usage: crate::home::usage::Notes::default(),
             health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
@@ -425,12 +423,6 @@ impl Default for RuntimeNotes {
                 std::env::var("VAPOR_AUTO_CLAIM_RESET").ok().as_deref(),
             )
             .into(),
-            forum_wake_by_event: crate::missions::forum_wake::enabled(
-                std::env::var("VAPOR_FORUM_WAKE_BY_EVENT").ok().as_deref(),
-            )
-            .into(),
-            mission_checkpoint_reminders: std::env::var_os("VAPOR_MISSION_CHECKPOINT_REMINDERS")
-                .is_some_and(|value| value == "1"),
             auto_claims: Mutex::default(),
             reset_checks: Arc::default(),
             browser_reset_lock: Mutex::default(),
@@ -719,7 +711,6 @@ impl DaemonState {
         if let Err(err) = db.enable_search_log() {
             eprintln!("vapord: search is unavailable: the search log could not be made: {err}");
         }
-        self.follow_forum_switch(&db);
         crate::home::missions::move_old(self, &db);
         *slot = Some(db.clone());
         Ok(db)
@@ -758,9 +749,11 @@ impl DaemonState {
     ) -> io::Result<Self> {
         let mut ledger = PoolLedger::new();
         let local_leases = LocalLeases::default();
+        let usage = crate::home::usage::Notes::default();
         if let Some(ref path) = state_path {
             match load_snapshot(path) {
                 Ok(snapshot) => {
+                    usage.keep_same_client(saved_same_client(path));
                     local_leases.restore(&snapshot, &host_id);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
                         let watermark = raw.parse::<u64>().map_err(|_| {
@@ -810,6 +803,7 @@ impl DaemonState {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::new(RuntimeNotes {
                     local_leases,
+                    usage,
                     ..RuntimeNotes::default()
                 }),
                 ledger: Arc::new(RwLock::new(ledger)),
@@ -1040,6 +1034,10 @@ impl DaemonState {
 
     pub(crate) fn home_kept(&self) -> &crate::home::sessions::Kept {
         &self.inner.runtime.home_kept
+    }
+
+    pub(crate) fn usage_notes(&self) -> &crate::home::usage::Notes {
+        &self.inner.runtime.usage
     }
 
     /// Broadcasts `event` on the live event channel, updates any linked task record,
@@ -4010,16 +4008,8 @@ impl DaemonState {
         &self.inner.runtime.hook_judge_standby
     }
 
-    pub(crate) fn mission_checkpoint_reminders(&self) -> bool {
-        self.inner.runtime.mission_checkpoint_reminders
-    }
-
     pub(crate) fn auto_claim_flag(&self) -> &std::sync::atomic::AtomicBool {
         &self.inner.runtime.auto_claim_reset
-    }
-
-    pub(crate) fn forum_wake_flag(&self) -> &std::sync::atomic::AtomicBool {
-        &self.inner.runtime.forum_wake_by_event
     }
 
     pub(crate) async fn account(&self, id: &AccountId) -> Option<AccountRecord> {
@@ -5247,9 +5237,12 @@ impl DaemonState {
 
     pub(crate) async fn acquire_from(
         &self,
-        req: AcquireLeaseRequest,
+        mut req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
+        // The person's choice holds for every session, also one that an earlier version of
+        // the wrapper runs.
+        req.allow_cross_provider &= !self.usage_notes().same_client();
         if local
             && req.allow_cross_provider
             && self.inner.policy.allow_cross_provider
@@ -5760,10 +5753,29 @@ impl DaemonState {
             self.as_saved(&mut snapshot.accounts);
             snapshot
         };
-        crate::blocking::run(move || save_snapshot_atomic(&path, &snapshot))
+        let mut policy = self.inner.policy.clone();
+        policy.allow_cross_provider &= !self.usage_notes().same_client();
+        let file = PoolFile { snapshot, policy };
+        crate::blocking::run(move || save_snapshot_atomic(&path, &file))
             .await
             .map_err(io::Error::other)?
     }
+}
+
+/// What `pool.json` holds. A session reads `policy` from it while no daemon runs.
+#[derive(Serialize)]
+struct PoolFile {
+    #[serde(flatten)]
+    snapshot: PoolSnapshot,
+    policy: RoutingPolicy,
+}
+
+/// Whether the pool file says that a session stays with its client. The file also holds every
+/// login, so one without a policy, or with one that can't be read, is still good.
+fn saved_same_client(path: &Path) -> bool {
+    let read = std::fs::read(path).ok();
+    let file = read.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    file.is_some_and(|file| file["policy"]["allow_cross_provider"] == false)
 }
 
 /// Loads a `PoolSnapshot` from a JSON file on disk.
@@ -5773,7 +5785,7 @@ pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
 }
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
-pub fn save_snapshot_atomic(path: &Path, snapshot: &PoolSnapshot) -> io::Result<()> {
+pub fn save_snapshot_atomic(path: &Path, snapshot: &impl Serialize) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

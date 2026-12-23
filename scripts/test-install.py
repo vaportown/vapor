@@ -88,7 +88,7 @@ archive = payload / name
 # Stored gzip still exercises real extraction and checksums; release
 # compression ratio is not part of this inode/state regression.
 with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-    for binary in ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.6.17"):
+    for binary in ("vapor", "vapord", "vapor-plugin-host", next(payload.glob("vapor-trail-*")).name):
         if (payload / binary).exists():
             package.add(payload / binary, arcname=f"{directory}/{binary}")
 checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -145,8 +145,6 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
     releases = home / ".local/share/vapor/versions"
     fixture_env = {"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(root),
                    "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state")}
-    plugins = root / "plugins"
-    plugins.mkdir()
     # The parts run together by default. The daemon tests run each part in its own
     # process at once: they share no state but the payload, which each builds.
     part = os.environ.get("TEST_INSTALL_PART", "all")
@@ -159,7 +157,7 @@ exec /bin/cp "$TEST_INSTALL_PAYLOAD/$name" "$out"
                                "vapord": os.fstat(old_daemon.fileno()).st_ino}
             original_bytes = {"vapor": old_cli.read(), "vapord": old_daemon.read()}
             daemon = subprocess.Popen([str(installed / "vapord"), "--socket", str(sock),
-                                       "--state", str(state), "--plugins-dir", str(plugins),
+                                       "--state", str(state),
                                        "--probe-interval-secs", "0"],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=fixture_env)
             try:
