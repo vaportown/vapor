@@ -11,7 +11,9 @@
 //! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
 //! 426 and the screen restarts itself, so no type here needs to accept unknown values.
 
+use crate::settings::{Setting, Settings};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Raise this when an earlier screen could not read a new feed.
 pub const FORMAT: u32 = 1;
@@ -201,10 +203,22 @@ pub struct Model {
     /// The logins that can run it, in the order in which Vapor would take them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
+    /// Only the levels that would change the order above.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_effort: Vec<(Effort, Vec<String>)>,
     /// The levels it offers, from least to most. Empty when the model sets its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub efforts: Vec<Effort>,
     pub room: Room,
+}
+
+impl Model {
+    pub fn order_for(&self, effort: Option<Effort>) -> &[String] {
+        self.by_effort
+            .iter()
+            .find(|(level, _)| Some(*level) == effort)
+            .map_or(&self.order, |(_, ids)| ids)
+    }
 }
 
 /// One row of the board.
@@ -310,6 +324,8 @@ pub struct Session {
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
     pub state: SessionState,
     pub place: Place,
@@ -745,7 +761,13 @@ pub struct Home {
     /// them. What [`HomeRequest::FindClosed`] found is out of date then.
     #[serde(default)]
     pub closed: u64,
+    /// Sessions closed by this person in the last seven days.
+    #[serde(default)]
+    pub recently_closed: u32,
     pub summaries: Summaries,
+    /// What Vapor does by itself.
+    #[serde(default)]
+    pub settings: Settings,
     /// The queue, in the order to answer it.
     pub needs: Vec<Need>,
     pub missions: Vec<Mission>,
@@ -780,7 +802,11 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub recently_closed: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub summaries: Option<Summaries>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings: Option<Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs: Option<Vec<Need>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -818,7 +844,9 @@ impl Home {
             sessions: Vec::new(),
             chapters: Vec::new(),
             closed: 0,
+            recently_closed: 0,
             summaries: Summaries::Off,
+            settings: Settings::default(),
             needs: Vec::new(),
             missions: Vec::new(),
             usage: Usage {
@@ -883,7 +911,9 @@ impl Home {
         put(&mut self.rex, change.rex);
         put(&mut self.groups, change.groups);
         put(&mut self.closed, change.closed);
+        put(&mut self.recently_closed, change.recently_closed);
         put(&mut self.summaries, change.summaries);
+        put(&mut self.settings, change.settings);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
         put(&mut self.usage, change.usage);
@@ -930,7 +960,9 @@ impl Home {
                 .cloned()
                 .collect(),
             closed: new(&self.closed, &next.closed),
+            recently_closed: new(&self.recently_closed, &next.recently_closed),
             summaries: new(&self.summaries, &next.summaries),
+            settings: new(&self.settings, &next.settings),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
             usage: new(&self.usage, &next.usage),
@@ -1006,6 +1038,9 @@ pub enum HomeRequest {
         key: String,
         prompt: String,
         choice: Choice,
+        /// Keep the limits of a closed session whose request came back to the prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
     },
     /// Brings a session's pane forward, or reopens a closed session.
     Open {
@@ -1051,6 +1086,13 @@ pub enum HomeRequest {
     Summaries {
         on: bool,
     },
+    /// Turns what Vapor does by itself on or off. Those that aren't named stay as they are.
+    Set {
+        to: BTreeMap<Setting, bool>,
+        /// The person saw the whole list, so nobody asks again.
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm: bool,
+    },
     /// The sessions whose tile or preview is in view, open or closed. It replaces the last one,
     /// and an empty one stops the reading. The feed then has a [`Recent`] for each of them.
     ///
@@ -1095,6 +1137,11 @@ pub enum Refusal {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum HomeReply {
     Done,
+    /// The old request may already have run. Only a fresh Enter can send it again.
+    Draft {
+        prompt: String,
+        choice: Choice,
+    },
     /// The ID of the session, or of the mission.
     Started {
         id: String,
@@ -1140,6 +1187,7 @@ mod tests {
             mission: None,
             role: None,
             login: None,
+            launch: None,
             branch: None,
         }
     }
@@ -1162,6 +1210,7 @@ mod tests {
         let mut next = old.clone();
         next.rex = Rex::Connected;
         next.closed = 7;
+        next.recently_closed = 3;
         next.summaries = Summaries::On;
         next.sessions = vec![session("a", "Renamed"), session("c", "Three")];
         next.chapters = vec![chapter("a", 1, "Start"), chapter("a", 2, "More")];
@@ -1202,6 +1251,7 @@ mod tests {
     #[test]
     fn requests_keep_their_wire_names() {
         let start = HomeRequest::Start {
+            from: None,
             key: "k".into(),
             prompt: "Fix it".into(),
             choice: Choice {
@@ -1223,6 +1273,14 @@ mod tests {
             serde_json::to_string(&answer).unwrap(),
             r#"{"do":"answer","need":"n","seen":"s","given":{"one":"allow_once"}}"#
         );
+        let set = HomeRequest::Set {
+            to: BTreeMap::from([(Setting::SwitchLogins, true), (Setting::ClaimResets, false)]),
+            confirm: true,
+        };
+        let line =
+            r#"{"do":"set","to":{"claim-resets":false,"switch-logins":true},"confirm":true}"#;
+        assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), set);
     }
 
     #[test]

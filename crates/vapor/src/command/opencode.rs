@@ -179,11 +179,15 @@ fn choose(
     }
 }
 
+struct Conversation {
+    id: String,
+    prompt: Option<String>,
+}
+
 struct Profile {
     root: PathBuf,
     binary: PathBuf,
-    /// What OpenCode sends first.
-    prompt: Option<String>,
+    conversation: Option<Conversation>,
 }
 
 impl Profile {
@@ -247,8 +251,11 @@ impl Profile {
             .env(CHILD, "1")
             .env("OPENCODE_CONFIG_CONTENT", config.to_string())
             .arg("--standalone");
-        if let Some(prompt) = &self.prompt {
-            cmd.arg(format!("--prompt={prompt}"));
+        if let Some(conversation) = &self.conversation {
+            cmd.arg(format!("--session={}", conversation.id));
+            if let Some(prompt) = &conversation.prompt {
+                cmd.arg(format!("--prompt={prompt}"));
+            }
         }
         cmd
     }
@@ -294,7 +301,7 @@ fn profile(root: &Path, installing: bool) -> Result<Option<Profile>, String> {
     Ok(Some(Profile {
         root: root.join("managed"),
         binary,
-        prompt: None,
+        conversation: None,
     }))
 }
 
@@ -313,7 +320,7 @@ fn describe(review: Review) {
 async fn start_local(
     root: &Path,
     pin: Option<String>,
-    prompt: Option<&str>,
+    conversation: Option<Conversation>,
 ) -> Result<Option<Running>, String> {
     let Some(device) = local::select(pin.as_deref()).await? else {
         return Ok(None);
@@ -334,7 +341,7 @@ async fn start_local(
     let Some(mut profile) = profile(root, false)? else {
         return Ok(None);
     };
-    profile.prompt = prompt.map(str::to_owned);
+    profile.conversation = conversation;
     broker::start(profile, target).await.map(Some)
 }
 
@@ -343,7 +350,7 @@ async fn start_cloud(
     account: &Account,
     login: secrets::openrouter::Login,
     pin: Option<String>,
-    prompt: Option<&str>,
+    conversation: Option<Conversation>,
 ) -> Result<Option<Running>, String> {
     let router = account.router;
     let wallet = account.wallet.clone();
@@ -401,7 +408,7 @@ async fn start_cloud(
     let Some(mut profile) = profile(root, false)? else {
         return Ok(None);
     };
-    profile.prompt = prompt.map(str::to_owned);
+    profile.conversation = conversation;
     broker::start(profile, target).await.map(Some)
 }
 
@@ -550,7 +557,10 @@ You review tools in OpenCode. These sessions run outside the subscription pool.
     finish(personal(action, None).await?).await
 }
 
-async fn personal(action: Action, prompt: Option<&str>) -> Result<Option<Running>, String> {
+async fn personal(
+    action: Action,
+    conversation: Option<Conversation>,
+) -> Result<Option<Running>, String> {
     crate::client::require_person_context("OpenCode")?;
     if !matches!(action, Action::Models { .. } | Action::Usage)
         && !(io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal())
@@ -574,7 +584,7 @@ async fn personal(action: Action, prompt: Option<&str>) -> Result<Option<Running
         | Action::Handoff(_)
         | Action::Task(_)
         | Action::Install => unreachable!(),
-        Action::Local(id) => return start_local(root, id, prompt).await,
+        Action::Local(id) => return start_local(root, id, conversation).await,
         Action::Start(None) => return setup(root, &account).await,
         Action::Login => {
             if let Some(login) = account.connect().await? {
@@ -630,7 +640,7 @@ async fn personal(action: Action, prompt: Option<&str>) -> Result<Option<Running
                     account.credits(&login, checkout::open).await?;
                 }
                 Action::Start(Some(id)) => {
-                    return start_cloud(root, &account, login, Some(id), prompt).await;
+                    return start_cloud(root, &account, login, Some(id), conversation).await;
                 }
                 _ => unreachable!(),
             }

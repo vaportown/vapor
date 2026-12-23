@@ -1813,6 +1813,24 @@ impl VaporClient {
         id: &str,
         req: &AttachTaskRequest,
     ) -> Result<TaskRecord, NotRegistered> {
+        self.attach_launch(
+            id,
+            &vapor_providers::session_options::WithOptions {
+                options: None,
+                request: vapor_proto::dispatch::Attachment {
+                    request: req.clone(),
+                    launch: None,
+                },
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn attach_launch(
+        &self,
+        id: &str,
+        req: &vapor_providers::session_options::WithOptions<vapor_proto::dispatch::Attachment>,
+    ) -> Result<TaskRecord, NotRegistered> {
         let path = format!("/v1/tasks/{}/attach", encode_path_segment(id));
         self.register(&path, req).await
     }
@@ -1822,6 +1840,17 @@ impl VaporClient {
     pub async fn adopt_session(
         &self,
         req: &AdoptSessionRequest,
+    ) -> Result<TaskRecord, NotRegistered> {
+        self.adopt_with_options(&vapor_providers::session_options::WithOptions {
+            request: req.clone(),
+            options: None,
+        })
+        .await
+    }
+
+    pub(crate) async fn adopt_with_options(
+        &self,
+        req: &vapor_providers::session_options::WithOptions<AdoptSessionRequest>,
     ) -> Result<TaskRecord, NotRegistered> {
         self.register("/v1/sessions/adopt", req).await
     }
