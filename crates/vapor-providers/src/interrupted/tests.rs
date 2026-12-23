@@ -25,7 +25,10 @@ fn stamp(at_ms: u64) -> String {
 }
 
 fn lines(rows: &[Value]) -> String {
-    rows.iter().map(|row| format!("{row}\n")).collect()
+    use crate::completed_turn::antigravity_rows::framed;
+    (rows.iter())
+        .map(|row| format!("{}\n", framed(row)))
+        .collect()
 }
 
 #[test]
@@ -1286,6 +1289,42 @@ fn codex_can_mirror_the_handoff_and_record_client_context_before_a_refusal() {
 }
 
 #[test]
+fn claude_can_describe_its_surroundings_behind_the_handoff_before_a_refusal() {
+    use HandoffProgress::{Advanced, PromptOnly};
+    let prompt = "Read the handoff.";
+    let beside =
+        |attachment: Value| claude(7_000, json!({"type":"attachment","attachment":attachment}));
+    let typed = json!({"type":"queued_command","commandMode":"prompt",
+        "origin":{"kind":"human"},"prompt":"Fix the lint."});
+    for (attachment, seen) in [
+        (
+            json!({"type":"environment","content":"A folder"}),
+            PromptOnly,
+        ),
+        (json!({"type":"date","date":"2026-12-23"}), PromptOnly),
+        (typed, Advanced),
+    ] {
+        let rows = [
+            claude(
+                8_000,
+                json!({"type":"user","message":{"role":"user","content":prompt}}),
+            ),
+            beside(attachment.clone()),
+            usage_limit(),
+        ];
+        // The refusal can be on the screen before the client writes it down.
+        for rows in [&rows[..], &rows[..2]] {
+            let claude = vapor_proto::ProviderKind::Claude;
+            assert_eq!(
+                handoff_progress(claude, &lines(rows), prompt, NOW_MS - 10_000),
+                seen,
+                "{attachment}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_later_refusal_does_not_replay_over_work_or_another_request() {
     use HandoffProgress::{Advanced, PromptOnly, Unknown};
     use vapor_proto::ProviderKind;
@@ -1341,6 +1380,13 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
         let read =
             |tail: &str, prompt: &str| handoff_progress(provider, tail, prompt, NOW_MS - 10_000);
         assert_eq!(read(&tail, prompt), PromptOnly);
+        if provider == ProviderKind::Antigravity {
+            // The answer that the refusal cut off is a step of its own.
+            let mut cut_off = step(2, NOW_MS / 1000 - 5, "PLANNER_RESPONSE", "MODEL");
+            cut_off["status"] = json!("ERROR");
+            let tail = lines(&[request.clone(), cut_off, refusal.clone()]);
+            assert_eq!(read(&tail, prompt), PromptOnly);
+        }
         assert_eq!(read(&tail, "Other handoff."), Advanced);
         assert_eq!(read(tail.trim_end(), prompt), Unknown);
         let mirrored = lines(&[request.clone(), request.clone(), refusal.clone()]);
@@ -1358,6 +1404,90 @@ fn a_later_refusal_does_not_replay_over_work_or_another_request() {
             handoff_progress(provider, &acted, prompt, NOW_MS - 6_000),
             Unknown
         );
+    }
+}
+
+#[test]
+fn what_vapor_types_behind_a_server_error_leaves_the_request_open() {
+    use crate::completed_turn::{
+        antigravity_completed_turn, claude_completed_turn, codex_completed_turn,
+    };
+    let claude_turn = |n: u32, request: &str, done: bool| {
+        let ago = 100_000 - u64::from(n) * 2_000;
+        let end = if done {
+            claude(
+                ago - 1_000,
+                json!({"type":"assistant","message":{"id":"done","role":"assistant",
+                    "stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}),
+            )
+        } else {
+            api_error(ago - 1_000, "server_error", Value::Null, json!(503))
+        };
+        let request = json!({"type":"user","message":{"role":"user","content":request}});
+        vec![claude(ago, request), end]
+    };
+    let codex_turn = |n: u32, request: &str, done: bool| {
+        let ago = 100_000 - u64::from(n) * 2_000;
+        let mut end = failed(ago - 1_000, json!("server_overloaded"));
+        if done {
+            end["payload"]["error"] = Value::Null;
+            end["payload"]["last_agent_message"] = json!("Done.");
+        }
+        let request = codex(ago, json!({"type":"user_message","message":request}));
+        let mut rows = vec![started(ago), request, end];
+        for at in [0, 2] {
+            rows[at]["payload"]["turn_id"] = json!(n.to_string());
+        }
+        rows
+    };
+    let agy_turn = |n: u32, request: &str, done: bool| {
+        let at = NOW_MS / 1000 - 100 + u64::from(n) * 2;
+        let end = if done {
+            let answer = step(n * 2 + 1, at + 1, "PLANNER_RESPONSE", "MODEL");
+            with(answer, "content", json!("Done."))
+        } else {
+            agy_failed(n * 2 + 1, at + 1, "UNAVAILABLE (code 503)")
+        };
+        let row = step(n * 2, at, "USER_INPUT", "USER_EXPLICIT");
+        vec![with(row, "content", json!(request)), end]
+    };
+
+    let build = "Build it.";
+    let news = "Vapor: Pull request example/repo#7 merged.";
+    let retried = [vec![(build, false)], vec![(CONTINUE_PROMPT, false); 9]].concat();
+    for (turns, open) in [
+        (vec![(build, false), (news, true)], Some(build)),
+        (vec![(build, false), (CONTINUE_PROMPT, true)], Some(build)),
+        // It had only answered that it waits for its agents.
+        (vec![(build, true), (CONTINUE_PROMPT, true)], Some(build)),
+        ([&retried[..], &[(news, true)]].concat(), Some(build)),
+        // Nothing was left of it, or the person went on to something else.
+        (vec![(build, true), (news, true)], None),
+        (vec![(build, false), ("Write the docs.", true)], None),
+    ] {
+        let text = |turn: &dyn Fn(u32, &str, bool) -> Vec<Value>| {
+            let rows = (0..).zip(&turns);
+            lines(
+                &(rows.flat_map(|(n, (request, done))| turn(n, request, *done)))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let steps = text(&agy_turn);
+        for (client, turn) in [
+            ("claude", claude_completed_turn(&text(&claude_turn))),
+            ("codex", codex_completed_turn(&text(&codex_turn))),
+            ("agy", antigravity_completed_turn(&steps, None)),
+            (
+                "agy with both files",
+                antigravity_completed_turn(&steps, Some(&steps)),
+            ),
+        ] {
+            let turn = turn.expect(client);
+            let newest = turns.last().map(|(request, _)| *request);
+            assert_eq!(turn.user_prompt.as_deref(), newest, "{client}");
+            let first = turn.earlier_requests.first().map(String::as_str);
+            assert_eq!(first, open, "{client}: {turns:?}");
+        }
     }
 }
 
@@ -2348,26 +2478,36 @@ fn an_antigravity_writer_can_reopen_only_for_older_work() {
 }
 
 #[test]
-fn a_late_antigravity_step_must_finish_before_the_notice_at_its_recorded_precision() {
-    let step = with(
+fn a_late_antigravity_step_from_the_second_of_the_notice_came_before_it() {
+    let edit = with(
         step(8, NOW_MS / 1000, "GENERIC", "MODEL"),
         "content",
         json!("Edited parser.rs"),
     );
-    let current =
-        |row: Value, offset| antigravity_limit_still_current(&lines(&[row]), NOW_MS + offset);
-    assert!(!current(step.clone(), 250));
-    assert!(current(step.clone(), 1000));
-    assert!(!current(
-        with(step.clone(), "status", json!("RUNNING")),
-        1000
-    ));
-    assert!(!current(with(step.clone(), "error", json!("failed")), 1000));
-    for (fraction, end) in [("2", 300), ("24", 250), ("249", 250), ("249999", 250)] {
+    // The refusal leaves the answer that it cut off, and a step of its own.
+    let mut cut_off = step(9, NOW_MS / 1000 + 1, "PLANNER_RESPONSE", "MODEL");
+    cut_off["status"] = json!("ERROR");
+    cut_off["error"] = json!("Individual quota reached");
+    let refusal = agy_failed(10, NOW_MS / 1000 + 1, "Individual quota reached");
+    let current = |rows: &[&Value], at| {
+        let rows: Vec<Value> = rows.iter().map(|row| (*row).clone()).collect();
+        antigravity_limit_still_current(&lines(&rows), at)
+    };
+    for last in [
+        edit.clone(),
+        // A task that goes on beside the agent, and a tool that failed.
+        with(edit.clone(), "status", json!("RUNNING")),
+        with(edit.clone(), "error", json!("failed")),
+    ] {
+        assert!(!current(&[&last], NOW_MS - 1), "{last}");
+        assert!(current(&[&last], NOW_MS + 250), "{last}");
+        assert!(current(&[&last, &cut_off, &refusal], NOW_MS + 250));
+    }
+    for (fraction, start) in [("2", 200), ("24", 240), ("249", 249), ("249999", 249)] {
         let timestamp = format!("2027-01-15T12:00:00.{fraction}Z");
-        let precise = with(step.clone(), "created_at", json!(timestamp));
-        assert!(!current(precise.clone(), end - 1));
-        assert!(current(precise, end));
+        let precise = with(edit.clone(), "created_at", json!(timestamp));
+        assert!(!current(&[&precise], NOW_MS + start - 1), "{precise}");
+        assert!(current(&[&precise], NOW_MS + start), "{precise}");
     }
 }
 
@@ -3252,7 +3392,7 @@ proptest! {
         };
         let mut next = step(5, T + 10, "USER_INPUT", "USER_EXPLICIT");
         next["content"] = json!(typed);
-        let updated = format!("{agy_text}\n{next}\n");
+        let updated = format!("{agy_text}\n{}", lines(std::slice::from_ref(&next)));
         prop_assert_eq!(antigravity_turn_failure(&updated), None);
         let progress = |tail: &str| {
             handoff_progress(vapor_proto::ProviderKind::Antigravity, tail, typed.trim(), T * 1000)
@@ -3260,8 +3400,10 @@ proptest! {
         if !typed.trim().is_empty() {
             prop_assert_eq!(progress(&updated), HandoffProgress::PromptOnly);
         }
+        // A handoff is never so long that the client shortens it.
+        next["content"] = json!(format!("{typed}\n<truncated 9 bytes>\n"));
         next["truncated_fields"] = json!(["content"]);
-        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Unknown);
+        prop_assert_eq!(progress(&format!("{agy_text}\n{next}\n")), HandoffProgress::Advanced);
     }
 
     #[test]
