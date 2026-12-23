@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Steps of .github/workflows/lane.yml. Remove both before rex-first merges to main.
 set -euo pipefail
-out="${RUNNER_TEMP:?}/result.txt" part=${1:-}
-# These crates take longest to compile, so their tests get a job of their own.
-daemon=(vapord vapor-store)
+out="${RUNNER_TEMP:?}/result.txt" part=${1:-} failed=0
+# The tests run in parts that take about equally long. `rest` takes every package that isn't named here, so a new one
+# is never forgotten. What is selected together decides the features of what it shares, and the tests of vapor-os
+# need the features that vapor turns on.
+vapor=(vapor vapor-runtime vapor-os)
+vapord=(vapord vapor-store)
+providers=(vapor-providers vapor-core)
 
 # One connection brings 15 to 80 MB/s, and eight at once several hundred.
 # Succeeds only when the file has the digest that GitHub names.
@@ -57,7 +61,6 @@ complete() { git rev-parse HEAD > target/.lane-complete; }
 pack() {
   # A build that stopped halfway still holds parts of older commits, and cargo would take them for new.
   if [[ "$(cat target/.lane-complete 2>/dev/null)" != "$(git rev-parse HEAD)" ]]; then
-    rm -f target/debug/vapor target/debug/vapord # Nobody should try old programs under a new commit's name.
     echo "This run did not compile everything. The last saved build stays."; return 0
   fi
   git rev-parse HEAD > target/.lane-base
@@ -143,59 +146,87 @@ speed() {
   return "$code"
 }
 
-# The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
-long() { # name, command...
-  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then step "$@"; return; fi
-  echo "$1: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
+# Builds and tests the packages that these options select, and keeps the programs for the trial.
+tests() { # cargo's options...
+  local name=${part#test-} program
+  which=("$@")
+  : > "$out"
+  step "build-$name" cargo test "${which[@]}" --no-run --message-format=short
+  complete
+  mkdir -p "$RUNNER_TEMP/bin"
+  for program in vapor vapord vapor-plugin-host; do
+    [[ ! -f "target/debug/$program" ]] || cp "target/debug/$program" "$RUNNER_TEMP/bin/"
+  done
+  step "tests-$name" cargo test "${which[@]}" --no-fail-fast || failed=1
 }
 
-case "$1" in
+# The tests that mostly wait, which a plain `cargo test` leaves out. rex-first always runs them.
+long() { # options for the test programs...
+  local name="tests-long-${part#test-}"
+  if [[ "${GITHUB_REF:-}" == refs/heads/rex-first || "${MESSAGE:-}" == *"[long]"* ]]; then
+    step "$name" cargo test "${which[@]}" --no-fail-fast --tests -- --ignored "$@" || failed=1; return
+  fi
+  echo "$name: NOT RUN. If you changed sessions or what the daemon starts, put [long] into the commit's message." >> "$out"
+}
+
+# Uses the programs that the other parts have left, as a person would.
+trial() { # shard, as in 1/2
+  local bins="$RUNNER_TEMP/bins"
+  if [[ ! -f scripts/trial/run.py ]]; then echo "This commit has no trial yet."; return; fi
+  if [[ "$GITHUB_REF" == refs/heads/rex-first && "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" != "$GITHUB_SHA" ]]; then
+    echo "rex-first has a newer commit, which gets a trial of its own."; return
+  fi
+  [[ -f "$bins/vapor" && -f "$bins/vapord" ]] || { echo "error: this commit's programs are missing. Did they compile?"; return 1; }
+  chmod 755 "$bins"/*
+  bash scripts/stage-trail.sh "$bins"
+  python3 scripts/trial/run.py --bins "$bins" --shard "$1" --out "$RUNNER_TEMP/out"
+}
+
+case "$part" in
   restore) restore "$2" ;;
   pack) pack ;;
   lint)
-    : > "$out"; failed=0
+    : > "$out"
     step repository bash scripts/verify-repo.sh || failed=1
     # The release builds use --locked, and the steps below would change the file without a word.
     step lock cargo tree --locked --quiet --package vapor --depth 0 || failed=1
     step fmt cargo fmt --all -- --check || failed=1
-    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1
-    exit "$failed" ;;
-  mac)
-    : > "$out"; failed=0
+    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings && complete || failed=1 ;;
+  mac-lint)
+    : > "$out"
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings
-    step build-mac cargo test --workspace --no-run --message-format=short
-    complete
-    step tests-mac cargo test --workspace --no-fail-fast || failed=1
-    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
-    step restart python3 scripts/test-daemon-restart.py target/debug || failed=1
-    speed || failed=1
-    exit "$failed" ;;
-  test-daemon)
-    : > "$out"; which=("${daemon[@]/#/--package=}"); failed=0
-    step build-daemon cargo test "${which[@]}" --no-run --message-format=short
-    complete
-    step tests-daemon cargo test "${which[@]}" --no-fail-fast || failed=1
-    # Those that are skipped need Rex or a real login.
-    long tests-long-daemon cargo test "${which[@]}" --no-fail-fast --lib --test daemon_api -- \
-      --ignored --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
-      --skip missions::desk::tests::a_real_client_takes_a_turn || failed=1
-    exit "$failed" ;;
-  test-client)
-    : > "$out"; which=(--workspace "${daemon[@]/#/--exclude=}"); failed=0
-    step build-client cargo test "${which[@]}" --no-run --message-format=short
-    complete
-    step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
-    long tests-long-client cargo test "${which[@]}" --no-fail-fast --test e2e_pty_rotation --test first_session -- --ignored || failed=1
-    long tests-long-wrapper bash scripts/long-tests.sh wrapper || failed=1
-    long tests-long-providers bash scripts/long-tests.sh providers || failed=1
+    complete ;;
+  test-vapor)
+    tests "${vapor[@]/#/--package=}"
+    # It needs a real client.
+    long --skip command::opencode::broker::tests::standalone_openrouter ;;
+  test-vapord)
+    tests "${vapord[@]/#/--package=}"
+    # These need Rex and a real login.
+    long --skip rex_link::tests::two_hundred_jumps_on_a_rex_server \
+      --skip missions::desk::tests::a_real_client_takes_a_turn ;;
+  test-providers)
+    tests "${providers[@]/#/--package=}"
+    long ;;
+  test-rest)
+    tests --workspace "${vapor[@]/#/--exclude=}" "${vapord[@]/#/--exclude=}" "${providers[@]/#/--exclude=}"
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1
-    speed || failed=1
-    exit "$failed" ;;
+    speed || failed=1 ;;
+  programs) tests "${vapor[@]/#/--package=}" "${vapord[@]/#/--package=}" ;;
+  mac-programs)
+    tests "${vapor[@]/#/--package=}" "${vapord[@]/#/--package=}"
+    step restart-guard python3 scripts/test-daemon-restart-guard.py target/debug/vapor || failed=1
+    step restart python3 scripts/test-daemon-restart.py target/debug || failed=1 ;;
+  mac-rest)
+    tests --workspace "${vapor[@]/#/--exclude=}" "${vapord[@]/#/--exclude=}"
+    speed || failed=1 ;;
   lean)
     : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
     export PATH="$HOME/.elan/bin:$PATH"
     step proofs bash proofs/check.sh ;;
+  trial) trial "$2" ;;
 esac
+exit "$failed"
