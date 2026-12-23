@@ -33,8 +33,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::naming::title_from_intent;
 use vapor_core::{
-    NameSignals, PoolLedger, RemoveAccountError, RoutingPolicy,
-    builtin_session_name,
+    NameSignals, PoolLedger, RemoveAccountError, RoutingPolicy, builtin_session_name,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
@@ -1293,7 +1292,8 @@ impl DaemonState {
         let Ok(tasks) = self.inner.tasks.read() else {
             return Vec::new();
         };
-        let ended = |task: &&TaskRecord| matches!(task.state, TaskState::Exited | TaskState::Failed);
+        let ended =
+            |task: &&TaskRecord| matches!(task.state, TaskState::Exited | TaskState::Failed);
         let here = |task: &&TaskRecord| task.host_id.as_ref().is_none_or(|h| h == self.host_id());
         let running = tasks.records().filter(|task| !ended(task) && here(task));
         running
@@ -1377,37 +1377,14 @@ impl DaemonState {
             task.updated_at_secs = Self::now_secs();
             // A resume that never started leaves its conversation untouched: it can be
             // resumed again.
-            if let Some(resume) = task.facets.get(vapor_proto::RESUME_FACET) {
-                let native = resume["from"]
-                    .as_str()
-                    .filter(|from| resume["id"].as_str() == Some(*from))
-                    .map(str::to_owned);
-                // A failed adoption may have taken its staged copy back. A retry
-                // must discover the native source again instead of this record.
-                // A rejected launch never took over the original session.
-                // Leave one retry target, even after a host restart.
-                let parent = resume["from"].as_str().filter(|from| {
-                    task.resumes_native_conversation()
-                        && !task.has_launch_evidence()
-                        && tasks.get(from).is_some_and(|lost| {
-                            lost.resumable_conversation().is_some()
-                                && lost.resumable_conversation() == resume["id"].as_str()
-                        })
-                });
-                let retry = if let Some(native) = native {
-                    native
-                } else if let Some(parent) = parent {
-                    parent.to_owned()
-                } else {
-                    task.facets.insert(
-                        vapor_proto::LOST_FACET.to_owned(),
-                        serde_json::json!({"at": task.updated_at_secs}),
-                    );
-                    task.id.clone()
-                };
+            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+                task.facets.insert(
+                    vapor_proto::LOST_FACET.to_owned(),
+                    serde_json::json!({"at": task.updated_at_secs}),
+                );
                 task.headline = format!(
                     "Could not resume. Open its terminal for details, or try again with \
-                     `vapor sessions resume {retry}`"
+                     `vapor sessions resume {id}`"
                 );
             }
             db.upsert_task(&task).map_err(io::Error::other)?;
@@ -5161,7 +5138,12 @@ mod tests {
         // Sessions run in more projects than that, and none of them is left out.
         let running: Vec<(String, String)> = (0..27)
             .map(|i| format!("repo-{i:02}"))
-            .map(|name| (name.clone(), src_dir.join(name).to_string_lossy().into_owned()))
+            .map(|name| {
+                (
+                    name.clone(),
+                    src_dir.join(name).to_string_lossy().into_owned(),
+                )
+            })
             .collect();
         let scanned = scan_src_git_repos(&home, &host);
         let capped_active = cap_listed_projects(merge_running(scanned, &running, &host));

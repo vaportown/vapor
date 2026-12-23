@@ -5,8 +5,8 @@ use super::*;
 use crate::rex_link::tests::{FakeRex, groups, until, willing};
 use std::fs;
 use std::path::PathBuf;
-use vapor_proto::home::Rex;
 use vapor_proto::PoolEvent;
+use vapor_proto::home::Rex;
 use vapor_providers::claude::conversation_path;
 
 /// A daemon with this Rex, and a login of two clients.

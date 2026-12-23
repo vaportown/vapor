@@ -1370,8 +1370,8 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_a_turn_preserves_the_browser_request_on_the_open_session() {
-        let state = DaemonState::new(Default::default(), None, None)
-            .with_rex_client(Arc::new(OneKey));
+        let state =
+            DaemonState::new(Default::default(), None, None).with_rex_client(Arc::new(OneKey));
         state.browser_fixture(true).await;
         let id = "session-wrapper";
         let mut task = state.get_task(id).unwrap();
