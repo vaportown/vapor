@@ -2721,6 +2721,23 @@ fn default_branch(branch: &str) -> bool {
     DEFAULT_BRANCHES.contains(&branch.as_str()) || branch.starts_with("release/")
 }
 
+/// A short ref does not say whether it names a branch or a tag. Treat a
+/// version like v1 or 2026.12-rc.1 as a tag, but leave explicit heads alone.
+fn short_version_tag(destination: &str) -> bool {
+    if destination.contains('/') {
+        return false;
+    }
+    let version = destination.split(['-', '+']).next().unwrap_or_default();
+    let digits = match version.strip_prefix(['v', 'V']) {
+        Some(number) => number,
+        None if version.contains('.') => version,
+        None => return false,
+    };
+    digits
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Only a direct query for the current branch tells us what the shell
 /// substitutes. A wildcard already means an unknown destination to the floor.
 fn push_with_substitutions(line: &str) -> String {
@@ -2829,6 +2846,7 @@ fn force_pushes_default(words: &[String], branch: Option<&str>) -> bool {
         let short = destination.strip_prefix("refs/").unwrap_or(destination);
         let branch = short.strip_prefix("heads/").unwrap_or(short);
         short.starts_with("tags/")
+            || short_version_tag(destination)
             || default_branch(branch)
             || destination.contains('*')
             || spec == ":"

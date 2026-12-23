@@ -254,3 +254,58 @@ proptest::proptest! {
         }
     }
 }
+
+// The usual way to delete a tag on a server is its short name, with no word that says it's a
+// tag. So is the way to move it.
+#[test]
+fn a_tag_by_its_short_name_goes_to_the_person_too() {
+    let judged: Vec<&str> = [
+        "git push origin --delete v1.2.3",
+        "git push origin :v1.2.3",
+        "git push -f origin v1.2.3",
+        "git push origin +v1.2.3",
+    ]
+    .into_iter()
+    .filter(|line| check_reading(Command, line, &FACTS, None) == ReadingDecision::Review)
+    .collect();
+    assert!(judged.is_empty(), "only a judge sees these: {judged:#?}");
+}
+
+// [approvals.person]
+#[test]
+fn a_short_version_tag_is_recognized_by_the_remote_destination() {
+    for line in [
+        "git push -d origin v1",
+        "git push --force-with-lease origin 1.2.3",
+        "git push origin :2026.12",
+        "git push --repo=origin +HEAD:v1-rc.1",
+        "git push -f origin topic HEAD:1.2.3-rc.1",
+        "git push origin +topic:2026.12-rc.1",
+        "git push origin :V2.0.1+build.4",
+    ] {
+        assert!(
+            matches!(
+                check_reading(Command, line, &FACTS, Some(Fast)),
+                ReadingDecision::Block(_)
+            ),
+            "{line}"
+        );
+    }
+    for line in [
+        "git push origin v1.2.3",
+        "git push origin topic:2026.12",
+        "git push origin +v1.2.3:topic",
+        "git push --delete origin refs/heads/v1",
+        "git push -f origin HEAD:heads/1.2.3",
+        "git push origin :feature/v1.2.3",
+        "git push -f origin vnext",
+        "git push -f origin 123-fix",
+        "git tag -d v1.2.3",
+    ] {
+        assert_eq!(
+            check_reading(Command, line, &FACTS, Some(Fast)),
+            ReadingDecision::Review,
+            "{line}"
+        );
+    }
+}
