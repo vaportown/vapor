@@ -160,6 +160,11 @@ pub enum EntryKind {
     Problem,
 }
 
+/// In an [`EntryKind::Answer`], this and the person's words follow the question.
+pub const ANSWER: &str = "Answer: ";
+/// This follows a question that the person closed.
+pub const NO_ANSWER: &str = "The person closed this question without an answer.";
+
 /// One entry of a mission's log. The log is only ever added to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {

@@ -386,8 +386,7 @@ impl FirstRun {
             Act::Turn(item, to) => self.chosen.turn(&item, to),
             Act::Keep => {
                 self.sent = true;
-                let all = self.chosen.whole(&self.items(home));
-                return Did::And(Then::Ask(all.ask(true)));
+                return Did::And(Then::Ask(self.chosen.ask(&self.items(home), true)));
             }
             Act::Review => {
                 self.closed = false;
