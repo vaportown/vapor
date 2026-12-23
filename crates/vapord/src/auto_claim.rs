@@ -688,7 +688,7 @@ esac
     fn five_full_hours_alone_use_no_reset_up() {
         let fixture = Fixture::new();
         let now = 1_000;
-        let window = |used, hours| vapor_proto::QuotaWindow {
+        let window = |used, hours: u64| vapor_proto::QuotaWindow {
             used: vapor_proto::BasisPoints(used),
             resets_at_secs: Some(now + 4 * 3_600),
             window_secs: hours * 3_600,
