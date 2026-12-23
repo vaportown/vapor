@@ -15,10 +15,10 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    contains_ci, display_width, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter,
-    hint_eq_clauses, is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option,
-    norm_char, split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame,
-    strip_prefix_ci, strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm,
+    contains_ci, ends_with_ci, eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses,
+    is_blank, is_decorative, is_dialog_hint, is_hint_separator, menu_option, norm_char,
+    split_once_hint_sep, split_once_norm, starts_with_ci, strip_box_frame, strip_prefix_ci,
+    strip_prefix_norm, strip_prefix_norm_words, strip_suffix_norm, text_width,
 };
 
 const HEADING: &str = "Folder access";
@@ -1310,11 +1310,7 @@ pub(crate) fn pane_has_dialog(lines: &[String]) -> bool {
         || crate::read_approval_request_lines(
             crate::ProviderKind::Codex,
             lines,
-            lines
-                .iter()
-                .map(|line| line.chars().map(display_width).sum::<usize>())
-                .max()
-                .unwrap_or(0),
+            lines.iter().map(|line| text_width(line)).max().unwrap_or(0),
         )
         .is_some()
 }
@@ -1507,28 +1503,20 @@ fn limit_advice(lines: &[String]) -> Option<Reading> {
     })
 }
 
-/// Splits `line` at an interior `│` divider located at character column `col` or display
-/// width `col`, tolerating rows drawn either sequentially or via `CSI row;col H` across wide
-/// glyphs.
+/// Each `│` of `line`, with its place in the text and its column.
+fn dividers(line: &str) -> impl Iterator<Item = (usize, usize)> {
+    line.match_indices('│')
+        .map(move |(at, _)| (at, text_width(&line[..at])))
+}
+
+/// Splits `line` at the `│` in column `col`, which is not its first one.
 fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
     if line.starts_with('│') {
         return None;
     }
-    let mut chars = 0usize;
-    let mut width = 0usize;
-    for (byte_idx, ch) in line.char_indices() {
-        if ch == '│' && (chars == col || width == col) {
-            let left = line[..byte_idx].trim_end();
-            let right = line[byte_idx + ch.len_utf8()..].trim_end();
-            return Some((left, right));
-        }
-        chars += 1;
-        width += display_width(ch);
-        if chars > col && width > col {
-            break;
-        }
-    }
-    None
+    let (at, _) = dividers(line).find(|(_, column)| *column == col)?;
+    let right = &line[at + '│'.len_utf8()..];
+    Some((line[..at].trim_end(), right.trim_end()))
 }
 
 /// Shell output can remain above the tab bar with --no-alt-screen.
@@ -1554,10 +1542,9 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     let side = &mut lines[top..=last];
     // A question can contain │ in its title. Require a divider on every
     // row, even when neither pane's wrapped status fits the editor parser.
-    if let Some(col) = divider_columns(&side[0])
-        .into_iter()
-        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()))
-    {
+    let divider = divider_columns(&side[0])
+        .find(|&col| side.iter().all(|row| split_at_divider(row, col).is_some()));
+    if let Some(col) = divider {
         for row in side.iter_mut() {
             *row = split_at_divider(row, col)?.1.to_owned();
         }
@@ -1576,21 +1563,10 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     Some(body[start..end].to_vec())
 }
 
-fn divider_columns(row: &str) -> Vec<usize> {
-    let mut candidates = Vec::new();
-    let mut width = 0usize;
-    for (chars, ch) in row.chars().enumerate() {
-        if ch == '│' {
-            if chars >= 8 && !candidates.contains(&chars) {
-                candidates.push(chars);
-            }
-            if width >= 8 && !candidates.contains(&width) {
-                candidates.push(width);
-            }
-        }
-        width += display_width(ch);
-    }
-    candidates
+fn divider_columns(row: &str) -> impl Iterator<Item = usize> {
+    dividers(row)
+        .map(|(_, column)| column)
+        .filter(|column| *column >= 8)
 }
 
 /// Projects Codex's side-by-side agent split (`⌃/ for side`) into its left (Main) and right

@@ -1695,6 +1695,7 @@ name = "vapor-vt"
 version = "0.8.0"
 dependencies = [
  "proptest",
+ "unicode-width",
 ]
 
 [[package]]
