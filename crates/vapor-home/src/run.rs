@@ -279,6 +279,8 @@ fn drive_by(
         screen.settle(ms);
         let mut started = false;
         loop {
+            // What is on screen can call for something, too.
+            screen.frame();
             let effects = screen.effects();
             if effects.is_empty() {
                 break;
@@ -601,7 +603,9 @@ mod tests {
 
         let look = |options: &Options| {
             let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
-            assert_eq!(kept.home, Some(sample::busy()));
+            let mut home = sample::busy();
+            home.recent.clear();
+            assert_eq!(kept.home, Some(home));
             let look = kept.look.unwrap();
             let colors = Some(Colors {
                 ink: Rgb([0x11, 0x22, 0x33]),
@@ -737,7 +741,7 @@ mod tests {
         assert_eq!((start.wakes, hour.wakes), (0, 60));
     }
 
-    // [screen.pointer]
+    // [screen.fast]
     #[test]
     fn a_pointer_that_moves_over_one_column_writes_nothing() {
         let moves = (0..100).map(|n| {
