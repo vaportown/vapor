@@ -218,21 +218,20 @@ fn edit(text: &str) -> io::Result<String> {
         .into_iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
         .ok_or_else(|| io::Error::other("Set VISUAL or EDITOR to edit the prompt."))?;
-    // Some editors save copies beside the file, so each edit has a private folder that goes
-    // away with everything in it.
+    // Some editors save copies beside the file, so each edit has a private folder.
     let folder = tempfile::Builder::new()
         .prefix("vapor-edit-")
         .permissions(private_file::directory_permissions()?)
         .tempdir()?;
-    edit_in(folder.path(), &editor, text)
+    edit_in(folder, &editor, text)
 }
 
-fn edit_in(folder: &Path, editor: &str, text: &str) -> io::Result<String> {
+fn edit_in(folder: tempfile::TempDir, editor: &str, text: &str) -> io::Result<String> {
     let words = shell_words::split(editor).map_err(io::Error::other)?;
     let Some((program, args)) = words.split_first() else {
         return Err(io::Error::other("The editor's command is empty."));
     };
-    let path = folder.join("prompt.md");
+    let path = folder.path().join("prompt.md");
     private_file::open(&path, private_file::Create::New)?.write_all(text.as_bytes())?;
     let status = Command::new(program)
         .args(args)
@@ -244,20 +243,42 @@ fn edit_in(folder: &Path, editor: &str, text: &str) -> io::Result<String> {
             "The editor reported an error, so the prompt is as it was.",
         ));
     }
-    let mut edited = String::new();
-    std::fs::File::open(&path)?
-        .take(LONGEST)
-        .read_to_string(&mut edited)?;
-    // Editors end a file with a new line that nobody typed.
-    if edited.ends_with('\n') && !text.ends_with('\n') {
-        edited.pop();
+    read_edit(&path).map_err(|error| {
+        if !path.is_file() {
+            return error;
+        }
+        let _ = folder.keep();
+        io::Error::new(error.kind(), format!("{error} Open\n{}", path.display()))
+    })
+}
+
+fn read_edit(path: &Path) -> io::Result<String> {
+    // Check bytes first. The limit can fall in the middle of a letter.
+    let mut bytes = Vec::new();
+    private_file::open_regular(path)?
+        .take(LONGEST + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LONGEST {
+        return Err(io::Error::other("The prompt exceeds 1 MiB."));
     }
-    Ok(edited)
+    let text = String::from_utf8(bytes).map_err(|_| io::Error::other("The edit isn't UTF-8."))?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err(io::Error::other(
+            "The prompt can't show a control character.",
+        ));
+    }
+    // The prompt removes the editor's final newline.
+    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::{self, Screen};
+    use crate::view::Which;
 
     #[cfg(unix)]
     #[test]
@@ -334,18 +355,76 @@ mod tests {
         assert_eq!(ENTER.contains("\x1b[>1u"), LEAVE.contains("\x1b[<u"));
     }
 
+    fn rejected_edit(root: &Path, saved: &[u8]) -> (std::path::PathBuf, String) {
+        let folder = tempfile::tempdir_in(root).unwrap();
+        let path = folder.path().join("prompt.md");
+        std::fs::write(folder.path().join("prompt.md.new"), saved).unwrap();
+        let editor = r#"sh -c 'mv "$1.new" "$1"' editor"#;
+        let error = edit_in(folder, editor, "draft").unwrap_err().to_string();
+        assert!(error.contains(path.to_str().unwrap()));
+        assert!(std::fs::read(&path).unwrap() == saved);
+        (path, error)
+    }
+
+    #[test]
+    fn an_oversized_edit_keeps_the_draft_and_shows_where_to_find_every_byte() {
+        use crate::keys::Input;
+        use crate::paint::Canvas;
+        use crate::theme::Theme;
+
+        let root = tempfile::tempdir().unwrap();
+        let (path, error) = rejected_edit(root.path(), &vec![b'x'; (1 << 20) + 1]);
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.input(Input::Paste("draft".into()), 0);
+        screen.edited(Which::Prompt, Err(error));
+        assert_eq!(screen.save(None).parts["prompt"]["field"]["text"], "draft");
+        for cols in [40, 60, 80] {
+            screen.resize(cols, 24);
+            let canvas = Canvas::new(screen.frame(), 24, &Theme::default());
+            let shown: String = canvas.grid.text().lines().map(str::trim).collect();
+            assert!(shown.contains("1 MiB"));
+            assert!(shown.contains(path.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn the_editor_limit_counts_bytes_before_decoding_text() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir_in(root.path()).unwrap();
+        let path = folder.path().to_owned();
+        let mut text = "x".repeat(1 << 20);
+        assert!(edit_in(folder, "true", &text).unwrap() == text);
+        assert!(!path.exists());
+
+        text.pop();
+        text.push('鍵');
+        let (_, error) = rejected_edit(root.path(), text.as_bytes());
+        assert!(error.contains("1 MiB"));
+    }
+
+    #[test]
+    fn unreadable_edits_stay_in_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        for saved in [b"x\xffy", b"x\0y"] {
+            rejected_edit(root.path(), saved);
+        }
+    }
+
     #[test]
     fn an_editor_may_replace_the_file() {
         let folder = tempfile::tempdir().unwrap();
         let editor = r#"sh -c '
             set -eu
             test "$(cat "$1")" = original
-            printf "edited\n" > "$1.new"
+            printf "edited\n\n" > "$1.new"
             mv "$1.new" "$1"
         ' editor"#;
+        let edited = edit_in(folder, editor, "original").unwrap();
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.edited(Which::Prompt, Ok(edited));
         assert_eq!(
-            edit_in(folder.path(), editor, "original").unwrap(),
-            "edited"
+            screen.save(None).parts["prompt"]["field"]["text"],
+            "edited\n"
         );
     }
 
@@ -357,8 +436,10 @@ mod tests {
             ("'open quote", ""),
         ] {
             let folder = tempfile::tempdir().unwrap();
-            let error = edit_in(folder.path(), editor, "original").unwrap_err();
+            let path = folder.path().to_owned();
+            let error = edit_in(folder, editor, "original").unwrap_err();
             assert!(error.to_string().contains(words), "{error}");
+            assert!(!path.exists());
         }
     }
 }
