@@ -153,9 +153,8 @@ impl Desk {
         });
         for managed in all {
             let id = &managed.mission.id;
-            let mut rounds = 0..ROUNDS;
-            let settled = || rounds.any(|_| !self.changes(id, clock, View::look));
-            if !std::iter::once_with(settled).all(|settled| settled) {
+            let rests = |_| !self.changes(id, clock, |view| view.look());
+            if !(0..ROUNDS).any(rests) {
                 eprintln!("vapord: mission {id} doesn't come to rest");
             }
         }
