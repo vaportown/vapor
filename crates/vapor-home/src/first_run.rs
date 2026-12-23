@@ -1,19 +1,22 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What is left to set up, one thing at a time: Rex, a first login, the service, whether Vapor
-//! may write summaries, and a key in Rex. It confirms the key until the highlight leaves.
+//! What is left to set up, one thing at a time: Rex, a first login, the service, what Vapor does
+//! by itself, and a key in Rex. It confirms the key until the highlight leaves.
 //!
 //! Most of it has to work before the daemon ever ran. So this part asks the computer itself,
 //! through [`Computer`], and never on the thread that draws.
 
-use crate::view::{Code, Cx, Did, From, Key, Line, Part, Piece, Tap, Then, Tone, wrap};
+use crate::layout::is_blank;
+use crate::settings::{self, Chosen, Item, Value};
+use crate::view::{
+    CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Tap, Then, Tone, wrap,
+};
 use serde_json::json;
 use std::fmt::{self, Debug};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use vapor_proto::home::{
-    Client, Home, HomeReply, HomeRequest, LoginState, Outlook, Rex, SUMMARY_FUEL, Summaries,
-};
+use vapor_proto::home::{Client, Home, HomeReply, Outlook, Rex};
+use vapor_proto::settings::Setting;
 
 /// What this computer has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +105,12 @@ enum Act {
     SignIn(Client),
     Install(Program),
     Service,
-    Summaries(bool),
+    /// Gives this item of the list its other value.
+    Turn(Item),
+    /// Keeps the list as it stands there.
+    Keep,
+    /// Opens the list again.
+    Review,
     Key(bool),
 }
 
@@ -124,7 +132,7 @@ impl Act {
                 )),
             }),
             Self::Key(true) => computer.add_key().map(|()| None),
-            Self::Key(false) | Self::Summaries(_) => Ok(None),
+            Self::Key(false) | Self::Turn(_) | Self::Keep | Self::Review => Ok(None),
         }
     }
 
@@ -138,13 +146,16 @@ impl Act {
             Self::SignIn(_) | Self::Install(_) => "Opening…".into(),
             Self::Service => "Installing the service…".into(),
             Self::Key(_) => "Adding the key…".into(),
-            Self::Summaries(_) => words.into(),
+            Self::Turn(_) | Self::Keep | Self::Review => words.into(),
         }
     }
 
     /// Names it from one frame to the next, and in a tap.
     fn key(&self) -> String {
-        format!("{self:?}")
+        match self {
+            Self::Turn(item) => item.value.name().into(),
+            act => format!("{act:?}"),
+        }
     }
 }
 
@@ -237,6 +248,46 @@ impl Debug for Setup {
     }
 }
 
+/// What the daemon said at the last change. A screen that opens shows an earlier state until
+/// then, and nobody is asked because of that one.
+#[derive(Debug, Clone, Copy)]
+struct Facts {
+    rex: Rex,
+    /// Some login is set up.
+    set_up: bool,
+    /// Nobody kept or changed the list of what Vapor does by itself.
+    asks: bool,
+}
+
+impl Facts {
+    fn of(home: &Home) -> Self {
+        Self {
+            rex: home.rex,
+            set_up: home.usage.outlook != Outlook::NotSetUp,
+            asks: !home.settings.confirmed && !home.settings.rows.is_empty(),
+        }
+    }
+}
+
+impl Default for Facts {
+    fn default() -> Self {
+        Self::of(&Home::empty())
+    }
+}
+
+/// The one thing that is next.
+enum Next<'a> {
+    Rex(Rex),
+    Login(&'a Here),
+    Service,
+    /// What Vapor does by itself.
+    List,
+    Key,
+    /// The key is there.
+    Added,
+    Nothing,
+}
+
 #[derive(Debug, Default)]
 pub struct FirstRun {
     /// Absent in samples, which show a computer and never touch one.
@@ -244,12 +295,17 @@ pub struct FirstRun {
     local: Arc<Mutex<Local>>,
     /// The highlighted button or row.
     at: usize,
-    /// The client in that row. The highlight stays with it when other rows come or go.
-    on: Option<Client>,
-    /// Some login was set up at the last change.
-    set_up: bool,
-    /// The person said yes or no to summaries. The daemon learns it in a moment.
-    answered: bool,
+    /// The name of that row. The highlight stays with it when other rows come or go.
+    on: Option<String>,
+    facts: Facts,
+    /// What the person changed in the list. It is this screen's alone until they keep it.
+    chosen: Chosen,
+    /// The person went on without an answer. The list waits as a single row.
+    closed: bool,
+    /// The daemon has the list, and hasn't answered so far.
+    sent: bool,
+    /// It has saved the list. Its state says so in a moment.
+    kept: bool,
     /// The person doesn't want the key in Rex.
     no_key: bool,
     /// Leaving setup dismisses the reminder even if another look reports the same daemon.
@@ -320,11 +376,19 @@ impl FirstRun {
         });
     }
 
-    fn act(&mut self, act: Act) -> Did {
+    fn act(&mut self, act: Act, home: &Home) -> Did {
         match act {
-            Act::Summaries(on) => {
-                self.answered = true;
-                return Did::And(Then::Ask(HomeRequest::Summaries { on }));
+            // The daemon has the list as it stands there.
+            Act::Turn(_) | Act::Keep if self.sent => {}
+            Act::Turn(item) => self.chosen.turn(&item),
+            Act::Keep => {
+                self.sent = true;
+                let all: Chosen = self.items(home).iter().collect();
+                return Did::And(Then::Ask(all.ask(true)));
+            }
+            Act::Review => {
+                self.closed = false;
+                self.on = None;
             }
             Act::Key(false) => {
                 self.no_key = true;
@@ -335,59 +399,80 @@ impl FirstRun {
         Did::Done
     }
 
+    fn items(&self, home: &Home) -> Vec<Item> {
+        settings::items(&Setting::FIRST_RUN, &home.settings, &self.chosen)
+    }
+
+    fn next<'a>(&self, local: &'a Local, facts: Facts) -> Next<'a> {
+        let here = local.here.as_ref();
+        let rex = match (facts.rex, here) {
+            (Rex::Connecting, Some(here)) => here.rex,
+            (rex, _) => rex,
+        };
+        // These make the service run, and look at the computer again when they are done.
+        let starts = matches!(local.running, Some(Act::Add(_) | Act::SignIn(_)));
+        match here {
+            _ if rex_trouble(rex).is_some() => Next::Rex(rex),
+            // Before the daemon answers, its empty state says that no login is set up.
+            Some(here) if !facts.set_up && !here.login => Next::Login(here),
+            Some(here) if here.startup == Startup::Install && !starts => Next::Service,
+            _ if !facts.set_up => Next::Nothing,
+            _ if facts.asks && !self.kept => Next::List,
+            _ if local.lacks_key && !self.no_key => Next::Key,
+            _ if local.added_key => Next::Added,
+            _ => Next::Nothing,
+        }
+    }
+
     /// Runs `with` on the rows of the one thing that is next.
     fn page<T>(&self, home: &Home, cx: &Cx, with: impl FnOnce(Page<'_>) -> T) -> T {
         let local = lock(&self.local);
-        let here = local.here.as_ref();
         let mut page = Page {
             cx,
             running: local.running.as_ref(),
             lines: Vec::new(),
             stops: Vec::new(),
         };
-        let rex = match (home.rex, here) {
-            (Rex::Connecting, Some(here)) => here.rex,
-            (rex, _) => rex,
+        let facts = Facts {
+            asks: self.facts.asks,
+            ..Facts::of(home)
         };
-        // Before the daemon answers, its empty state says that no login is set up.
-        let new = !is_set_up(home) && here.is_some_and(|here| !here.login);
-        if let Some((says, then)) = rex_trouble(rex) {
-            page.words(Tone::Text, says);
-            page.words(Tone::Dim, then);
-            if rex == Rex::NotInstalled {
+        let next = self.next(&local, facts);
+        match next {
+            Next::Rex(rex) => page.rex(rex),
+            Next::Login(here) => page.first_login(here),
+            Next::Service => {
+                page.words(
+                    Tone::Text,
+                    "Vapor needs a small service that runs while you are logged in to this \
+                     computer.",
+                );
                 page.gap();
-                page.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
+                page.buttons(&[(Act::Service, "Install the service")]);
             }
-        } else if let Some(here) = here.filter(|_| new) {
-            page.first_login(here);
-        } else if here.is_some_and(|here| here.startup == Startup::Install) {
-            page.words(
-                Tone::Text,
-                "Vapor needs a small service that runs while you are logged in to this computer.",
-            );
-            page.gap();
-            page.buttons(&[(Act::Service, "Install the service")]);
-        } else if home.summaries == Summaries::NotAsked && !self.answered {
-            page.summaries(home);
-        } else if is_set_up(home) && local.lacks_key && !self.no_key {
-            page.words(
-                Tone::Text,
-                "Should Cmd+J bring you to Vapor from anywhere in Rex?",
-            );
-            page.words(
-                Tone::Dim,
-                "Vapor adds this key to your Rex settings. Option+Cmd+[ takes you back, and Rex \
-                 has that key already.",
-            );
-            page.gap();
-            page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
-        } else if is_set_up(home) && local.added_key && cx.focused {
-            page.words(Tone::Text, "Cmd+J opens Vapor.");
+            Next::List if self.closed => page.buttons(&[(Act::Review, "Review Vapor defaults…")]),
+            Next::List => page.list(self.items(home), self.sent),
+            Next::Key => {
+                page.words(
+                    Tone::Text,
+                    "Should Cmd+J bring you to Vapor from anywhere in Rex?",
+                );
+                page.words(
+                    Tone::Dim,
+                    "Vapor adds this key to your Rex settings. Option+Cmd+[ takes you back, and \
+                     Rex has that key already.",
+                );
+                page.gap();
+                page.buttons(&[(Act::Key(true), "Add the key"), (Act::Key(false), "No")]);
+            }
+            Next::Added if cx.focused => page.words(Tone::Text, "Cmd+J opens Vapor."),
+            Next::Added | Next::Nothing => {}
         }
+        let manual = |here: &Here| here.startup == Startup::Manual;
         if !self.saw_manual
-            && here.is_some_and(|here| here.startup == Startup::Manual)
-            && rex_trouble(rex).is_none()
-            && (new || cx.focused)
+            && local.here.as_ref().is_some_and(manual)
+            && !matches!(next, Next::Rex(_))
+            && (matches!(next, Next::Login(_)) || cx.focused)
         {
             page.gap();
             page.words(
@@ -413,23 +498,29 @@ impl FirstRun {
     }
 
     fn stand(&self, stops: &[Stop]) -> usize {
-        let on = |stop: &Stop| stop.client.is_some() && stop.client == self.on;
+        let on = |stop: &Stop| stop.row.is_some() && stop.row == self.on;
         let last = stops.len().saturating_sub(1);
-        stops.iter().position(on).unwrap_or(self.at.min(last))
+        // One key keeps the list, also when an item goes away.
+        let at = if is_list(stops) { last } else { self.at.min(last) };
+        stops.iter().position(on).unwrap_or(at)
     }
 }
 
-fn is_set_up(home: &Home) -> bool {
-    home.usage.outlook != Outlook::NotSetUp
-}
-
-/// Something to press: its row, and its piece when it is a button or else its client.
+/// Something to press: its line, and its piece when it is a button or else the name of its row.
 struct Stop {
     act: Act,
     line: usize,
     button: Option<usize>,
-    client: Option<Client>,
+    row: Option<String>,
 }
+
+fn is_list(stops: &[Stop]) -> bool {
+    stops.last().is_some_and(|stop| stop.act == Act::Keep)
+}
+
+/// The button under the list, which is done when somebody presses it.
+const KEEP: &str = "Keep these";
+const LATER: &str = "Change them later in Settings.";
 
 struct Page<'a> {
     cx: &'a Cx,
@@ -474,8 +565,20 @@ impl Page<'_> {
                 act: act.clone(),
                 line,
                 button: Some(self.lines[line].left.len() - 1),
-                client: None,
+                row: None,
             });
+        }
+    }
+
+    fn rex(&mut self, rex: Rex) {
+        let Some((says, then)) = rex_trouble(rex) else {
+            return;
+        };
+        self.words(Tone::Text, says);
+        self.words(Tone::Dim, then);
+        if rex == Rex::NotInstalled {
+            self.gap();
+            self.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
         }
     }
 
@@ -502,7 +605,7 @@ impl Page<'_> {
                 act,
                 line: self.lines.len(),
                 button: None,
-                client: Some(client),
+                row: Some(name(client).into()),
             });
         }
         self.lines.push(line);
@@ -542,42 +645,70 @@ impl Page<'_> {
         }
     }
 
-    fn summaries(&mut self, home: &Home) {
-        let first = self.lines.len();
-        self.words(
-            Tone::Text,
-            "Should Vapor write a short summary of each part of a session?",
-        );
-        let mut payers = home.usage.logins.iter().filter(|login| {
-            let away = matches!(
-                login.state,
-                LoginState::SignedOut | LoginState::OnHold { .. }
-            );
-            login.client == Client::Claude && !away
-        });
-        let pays = match (payers.next(), payers.next()) {
-            (Some(login), None) => format!("your Claude login {} pays", login.name),
-            _ => "your Claude logins pay".into(),
+    /// What Vapor does by itself, and the button that keeps it.
+    fn list(&mut self, items: Vec<Item>, sent: bool) {
+        let rows = settings::lines(&items, self.cx.width);
+        let (first, between) = match items.first().map(|item| item.value) {
+            Some(Value::Quality(_)) => (1, items.len().saturating_sub(2)),
+            _ => (0, items.len().saturating_sub(1)),
         };
-        self.words(
-            Tone::Dim,
-            &format!(
-                "You can read and search them in the list of sessions. Vapor sends text from the \
-                 sessions of every client to Claude Sonnet, and {pays}: at most {SUMMARY_FUEL} \
-                 cents a day at API prices."
-            ),
-        );
-        self.gap();
-        self.buttons(&[
-            (Act::Summaries(true), "Write summaries"),
-            (Act::Summaries(false), "No"),
-        ]);
-        // The two taps differ, but both answer the same question at the same price.
-        for line in &mut self.lines[first..] {
-            if !line.key.is_empty() {
-                line.key = "summaries".into();
-                line.asks = true;
+        // The words above the switches, the button, and the space over it are always there. A
+        // pane that can't show the whole list scrolls, and shows it as it is in a larger one.
+        let used = rows.iter().map(Vec::len).sum::<usize>() + 3;
+        let mut left = usize::from(self.cx.rows).checked_sub(used);
+        let scrolls = self.cx.narrow() || left.is_none();
+        let mut fits = |rows: usize| {
+            let rest = left.and_then(|left| left.checked_sub(rows));
+            left = rest.or(left);
+            rest.is_some()
+        };
+        let apart = fits(first) || scrolls;
+        let title = fits(2) || scrolls;
+        let airy = fits(between) || self.cx.narrow();
+
+        if title {
+            self.words(Tone::Title, "Vapor defaults");
+            self.gap();
+        }
+        let mut price = None;
+        for (n, (item, rows)) in items.into_iter().zip(rows).enumerate() {
+            if n == first {
+                if apart {
+                    self.gap();
+                }
+                self.words(Tone::Text, "Vapor does these by itself.");
+            } else if airy {
+                self.gap();
             }
+            if matches!(item.value, Value::Switch(Setting::SummarizeSessions, _)) {
+                price = Some(self.lines.len());
+            }
+            self.stops.push(Stop {
+                line: self.lines.len(),
+                button: None,
+                row: Some(item.value.name().into()),
+                act: Act::Turn(item),
+            });
+            self.lines.extend(rows);
+        }
+        self.gap();
+        let button = self.lines.len();
+        let label = if sent { "Saving…" } else { KEEP };
+        self.buttons(&[(Act::Keep, label)]);
+        // The button is a yes to the price above it. As one item, both are in view when it
+        // counts.
+        for (n, line) in self.lines.iter_mut().enumerate().skip(price.unwrap_or(button)) {
+            line.key = "keep".into();
+            line.asks = n < button && !is_blank(line);
+        }
+        // They stay where they are while the button says something else.
+        let space = 2 + KEEP.width() - label.width();
+        let later = format!("{:space$}{LATER}", "");
+        if usize::from(self.cx.width) > KEEP.width() + 2 + LATER.width() {
+            self.lines[button].left.push(Piece::new(Tone::Dim, later));
+        } else {
+            self.gap();
+            self.words(Tone::Dim, LATER);
         }
     }
 
@@ -609,18 +740,32 @@ impl Part for FirstRun {
         let Some(last) = stops.len().checked_sub(1) else {
             return Did::Pass;
         };
+        let list = is_list(&stops);
         self.at = match key.code {
             _ if key.ctrl || key.alt => return Did::Pass,
-            Code::Enter => return self.act(stops.swap_remove(at).act),
+            Code::Enter => return self.act(stops.swap_remove(at).act, home),
+            // Space changes an item and never keeps the list. So do the arrows, for one that
+            // has them beside its value.
+            Code::Char(' ') | Code::Left | Code::Right if list => {
+                let turns = |item: &Item| {
+                    key.code == Code::Char(' ') || matches!(item.value, Value::Quality(_))
+                };
+                return match stops.swap_remove(at).act {
+                    Act::Turn(item) if turns(&item) => self.act(Act::Turn(item), home),
+                    _ => Did::Done,
+                };
+            }
             // Tab goes around. A single button leaves it to the prompt.
             Code::Tab if last > 0 && key.shift => at.checked_sub(1).unwrap_or(last),
             Code::Tab if last > 0 => (at + 1) % (last + 1),
             Code::Up | Code::Left if at > 0 => at - 1,
             Code::Down | Code::Right if at < last => at + 1,
+            // An arrow too many doesn't leave the list, because that closes it.
+            Code::Up | Code::Down if list => at,
             Code::Left | Code::Right => at,
             _ => return Did::Pass,
         };
-        self.on = stops[self.at].client;
+        self.on = stops.swap_remove(self.at).row;
         Did::Done
     }
 
@@ -629,8 +774,8 @@ impl Part for FirstRun {
         match stops.iter().position(|stop| stop.act.key() == tap.0) {
             Some(at) => {
                 let stop = stops.swap_remove(at);
-                (self.at, self.on) = (at, stop.client);
-                self.act(stop.act)
+                (self.at, self.on) = (at, stop.row);
+                self.act(stop.act, home)
             }
             None => Did::Done,
         }
@@ -649,7 +794,13 @@ impl Part for FirstRun {
         }
     }
 
+    /// The list covers what is below it, until somebody goes on without it.
+    fn open(&self) -> bool {
+        !self.closed && matches!(self.next(&lock(&self.local), self.facts), Next::List)
+    }
+
     fn leave(&mut self) {
+        self.closed |= self.open();
         let mut local = lock(&self.local);
         local.added_key = false;
         local.said = None;
@@ -663,23 +814,30 @@ impl Part for FirstRun {
     }
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {
-        if std::mem::replace(&mut self.set_up, is_set_up(home)) != self.set_up {
+        let before = std::mem::replace(&mut self.facts, Facts::of(home));
+        if before.set_up != self.facts.set_up {
             // The last words were about the first login.
             lock(&self.local).said = None;
-            if !self.set_up {
+            if !self.facts.set_up {
                 // What the computer said about the login that is gone is out of date.
                 self.start(None);
             }
         }
+        if !self.facts.asks {
+            // Kept here, or on another screen.
+            (self.closed, self.kept) = (false, false);
+            self.chosen = Chosen::default();
+        }
     }
 
     fn reply(&mut self, reply: HomeReply, _home: &Home, _cx: &Cx) -> Did {
+        self.sent = false;
         match reply {
-            HomeReply::Refused { say, .. } => {
-                self.answered = false;
-                Did::And(Then::Say(say))
+            HomeReply::Refused { say, .. } => Did::And(Then::Say(say)),
+            _ => {
+                self.kept = self.facts.asks;
+                Did::Done
             }
-            _ => Did::Done,
         }
     }
 

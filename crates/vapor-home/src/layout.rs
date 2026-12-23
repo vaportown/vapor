@@ -628,17 +628,7 @@ impl Stack {
         let low = self.parts.len().saturating_sub(self.low);
         let mut low_from = None;
         for (nth, (which, lines)) in self.parts.into_iter().enumerate() {
-            let mut lines = trim(lines);
-            // Space for a thumb between two rows of a question belongs to the same
-            // item. Otherwise the edge can hide the price without hiding a button.
-            if which == Which::Setup {
-                for i in 1..lines.len().saturating_sub(1) {
-                    let before = &lines[i - 1];
-                    if before.asks && before.key == lines[i + 1].key && is_blank(&lines[i]) {
-                        lines[i].key = before.key.clone();
-                    }
-                }
-            }
+            let lines = trim(lines);
             if !lines.is_empty() {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));

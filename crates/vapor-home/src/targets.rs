@@ -236,9 +236,9 @@ impl Targets {
 }
 
 /// Titles and ages can change without changing the action. Button labels count
-/// everywhere, even when dim, as do the words of the offer to write summaries.
+/// everywhere, even when dim, as does what a button of setup says yes to.
 fn words(row: &Row) -> String {
-    let offer = matches!(row.which, Which::Sessions | Which::Setup) && row.asks;
+    let offer = row.which == Which::Setup && row.asks;
     row.spots
         .iter()
         .filter_map(|s| match &s.what {

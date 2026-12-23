@@ -6,10 +6,13 @@
 //! A login has one row: what is left, when that resets, and how fast it goes, or why nothing
 //! can use it. In a pane with rows to spare it also has its five hours and a curve of its week.
 //! Enter shows what can be done with it. What gets the login going again comes first.
+//!
+//! The last row adds a login and opens the settings, which take the place of the logins.
 
 use crate::curve;
 use crate::forecast::{self, about, until, when};
 use crate::layout::is_blank;
+use crate::settings::{self, Chosen, Item, Value};
 use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
@@ -20,6 +23,7 @@ use vapor_proto::home::{
     Changed, Client, FIVE_HOURS, Home, HomeReply, HomeRequest, Login, LoginAct, LoginState,
     Outlook, Refusal, Secs, Session, SessionState, Window,
 };
+use vapor_proto::settings::Settings;
 
 /// A curve needs this many cells to say more than a bar, and a bar needs this many.
 const CURVE: usize = 14;
@@ -53,6 +57,11 @@ pub struct Usage {
     whole: bool,
     /// The highlighted pill of that row. Without one it is the first.
     on: Option<Act>,
+    /// The highlighted item of the settings. Without one it is the first.
+    item: &'static str,
+    /// What the daemon saved since it sent these settings. Its next state comes a moment later,
+    /// because the screen stands still while somebody presses keys.
+    saved: Option<(Settings, Chosen)>,
     /// What the daemon hasn't answered yet.
     waits: Vec<HomeRequest>,
 }
@@ -61,7 +70,7 @@ pub struct Usage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Row {
     Login(String),
-    /// Adds a login, and says what sessions do at a limit.
+    /// Adds a login, and opens the settings.
     #[default]
     Last,
 }
@@ -76,6 +85,8 @@ enum Step {
     Remove(Option<String>),
     /// The clients that a login can be added for.
     Add,
+    /// What Vapor does by itself.
+    Settings,
 }
 
 /// What a pill does.
@@ -85,8 +96,6 @@ enum Act {
     Do(LoginAct),
     Hold(Until),
     Add(Client),
-    /// Sessions wait for a login of their own client at a limit, or go on with another client.
-    SameClient(bool),
     /// Leaves a question, with these words.
     Leave(&'static str),
 }
@@ -291,7 +300,7 @@ fn summary(login: &Login, cx: &Cx) -> String {
 /// The words that a step asks with.
 fn question(step: &Step, login: &Login, name: &str) -> String {
     match step {
-        Step::Menu | Step::Add => String::new(),
+        Step::Menu | Step::Add | Step::Settings => String::new(),
         Step::Hold => "A hold keeps new sessions off this login.".into(),
         Step::Claim => {
             let lost = week(login).map(|week| week.left).filter(|left| *left > 0);
@@ -712,11 +721,10 @@ impl Usage {
                 .map(Act::Add)
                 .into();
         }
-        let mut logins = home.usage.logins.iter();
-        let first = logins.next().map(|login| login.client);
-        let several = logins.any(|login| Some(login.client) != first);
-        let limit = several.then_some(Act::SameClient(!home.usage.same_client));
-        [Act::Show(Step::Add)].into_iter().chain(limit).collect()
+        // An earlier daemon doesn't know these settings.
+        let known = !home.settings.rows.is_empty();
+        let settings = known.then_some(Act::Show(Step::Settings));
+        [Act::Show(Step::Add)].into_iter().chain(settings).collect()
     }
 
     /// The pills of the highlighted row.
@@ -725,7 +733,7 @@ impl Usage {
             return self.last(home);
         };
         match &self.step {
-            None | Some(Step::Add) => Vec::new(),
+            None | Some(Step::Add | Step::Settings) => Vec::new(),
             Some(Step::Menu) => menu(login, cx.now),
             Some(Step::Hold) => [Until::AnHour, Until::Morning, Until::Resumed]
                 .map(Act::Hold)
@@ -740,11 +748,7 @@ impl Usage {
 
     /// The highlighted one of these pills. One that went away leaves the highlight to the first.
     fn on(&self, pills: &[Act]) -> usize {
-        let on = |act: &Act| match (act, &self.on) {
-            // Enter changes what this one says, and the highlight stays.
-            (Act::SameClient(_), Some(Act::SameClient(_))) => true,
-            (act, on) => Some(act) == on.as_ref(),
-        };
+        let on = |act: &Act| Some(act) == self.on.as_ref();
         pills.iter().position(on).unwrap_or(0)
     }
 
@@ -768,6 +772,7 @@ impl Usage {
             Act::Show(Step::Claim) => "Claim a reset…",
             Act::Show(Step::Remove(_)) => "Remove…",
             Act::Show(Step::Add) => "Add a login…",
+            Act::Show(Step::Settings) => "Settings",
             Act::Do(LoginAct::Resume) => "Resume",
             Act::Do(LoginAct::ReadAgain) => "Read again",
             Act::Do(LoginAct::ClaimReset) => "Claim it",
@@ -783,9 +788,6 @@ impl Usage {
                 return format!(" Until {} ", when(nine, cx.now, cx.utc_offset));
             }
             Act::Add(client) => client.name(),
-            // It says what holds, and Enter changes that.
-            Act::SameClient(true) => "At a limit: switch client",
-            Act::SameClient(false) => "At a limit: wait for reset",
             Act::Leave(words) => *words,
         };
         format!(" {words} ")
@@ -881,17 +883,10 @@ impl Usage {
         lines
     }
 
-    /// The row that adds a login. On a phone, what sessions do at a limit stands under it.
+    /// The row that adds a login and opens the settings.
     fn last_rows(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let acts = self.last(home);
-        let mut pills = self.buttons(&acts, None, Tone::Dim, cx);
-        let width = usize::from(cx.width);
-        let used: usize = pills.iter().map(Piece::width).sum();
-        let limit = matches!(acts.last(), Some(Act::SameClient(_)));
-        let mut lines = match pills.pop_if(|_| limit && used < width) {
-            Some(limit) => vec![Line::new("", pills).right(vec![limit])],
-            None => in_rows(pills, width, cx),
-        };
+        let pills = self.buttons(&self.last(home), None, Tone::Dim, cx);
+        let mut lines = in_rows(pills, cx.width.into(), cx);
         for line in &mut lines {
             line.key = "last".into();
         }
@@ -899,6 +894,86 @@ impl Usage {
             line.marked = cx.focused && self.at == Row::Last;
         }
         lines
+    }
+
+    /// The settings with what the daemon has saved since.
+    fn items(&self, home: &Home) -> Vec<Item> {
+        let none = Chosen::default();
+        let saved = self.saved.as_ref().map_or(&none, |(_, saved)| saved);
+        settings::items(&settings::ALL, &home.settings, saved)
+    }
+
+    /// The highlighted item. One that went away leaves the highlight to the first.
+    fn item(&self, items: &[Item]) -> usize {
+        let on = |item: &Item| item.value.name() == self.item;
+        items.iter().position(on).unwrap_or(0)
+    }
+
+    /// The settings, with space for a thumb or where there are rows to spare.
+    fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let mut top = Line::new("settings", vec![Piece::new(Tone::Title, "Settings")]);
+        top.stick = Stick::Top;
+        top.tap = Some(Tap("close".into()));
+        let mut lines = vec![top.right(vec![Piece::tap(Tone::Dim, " Close ", "close")])];
+
+        let items = self.items(home);
+        let rows = settings::lines(&items, cx.width);
+        let used = 1 + rows.len() + rows.iter().map(Vec::len).sum::<usize>();
+        let airy = cx.narrow() || cx.room.is_some_and(|room| used <= room.into());
+        for (n, mut rows) in rows.into_iter().enumerate() {
+            let after = n.checked_sub(1).map(|n| items[n].value);
+            if airy || matches!(after, None | Some(Value::Quality(_))) {
+                lines.push(Line::blank());
+            }
+            rows[0].marked = cx.focused && n == self.item(&items);
+            lines.extend(rows);
+        }
+        lines
+    }
+
+    /// Asks for the other value of this item. The row shows it when the daemon has it.
+    fn turn(&mut self, item: &Item) -> Did {
+        let mut one = Chosen::default();
+        one.turn(item);
+        if one == Chosen::default() {
+            return Did::Done;
+        }
+        self.ask(one.ask(false))
+    }
+
+    /// Like the list of the first run, but nothing waits for a button here.
+    fn key_in_settings(&mut self, code: Code, home: &Home) -> Did {
+        let items = self.items(home);
+        let at = self.item(&items);
+        let to = match (code, items.get(at)) {
+            (Code::Esc, _) => {
+                self.leave_settings();
+                return Did::Done;
+            }
+            (Code::Enter | Code::Char(' '), Some(item)) => return self.turn(item),
+            (Code::Left | Code::Right, Some(item)) => {
+                return match item.value {
+                    Value::Quality(_) => self.turn(item),
+                    Value::Switch(..) => Did::Done,
+                };
+            }
+            // An arrow too many doesn't leave the list, because that closes it.
+            (Code::Up, _) => at.saturating_sub(1),
+            (Code::Down, _) => at + 1,
+            (Code::Home | Code::PageUp, _) => 0,
+            (Code::End | Code::PageDown, _) => items.len(),
+            _ => return Did::Pass,
+        };
+        if let Some(item) = items.get(to).or(items.last()) {
+            self.item = item.value.name();
+        }
+        Did::Done
+    }
+
+    /// Back to the pill that opened them.
+    fn leave_settings(&mut self) {
+        self.show(None);
+        self.on = Some(Act::Show(Step::Settings));
     }
 
     fn ask(&mut self, request: HomeRequest) -> Did {
@@ -913,6 +988,7 @@ impl Usage {
         let act = match act {
             Act::Show(step) => {
                 self.show(Some(step));
+                self.item = "";
                 return Did::Done;
             }
             Act::Leave(_) => {
@@ -920,7 +996,6 @@ impl Usage {
                 return Did::Done;
             }
             Act::Add(client) => return self.ask(HomeRequest::AddLogin { client }),
-            Act::SameClient(on) => return self.ask(HomeRequest::SameClient { on }),
             Act::Do(act) => act,
             Act::Hold(until) => LoginAct::Hold {
                 until: match until {
@@ -937,6 +1012,9 @@ impl Usage {
 
 impl Part for Usage {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if self.step == Some(Step::Settings) {
+            return self.settings(home, cx);
+        }
         let usage = &home.usage;
         let Some(says) = forecast::for_logins(usage, cx.now, cx.utc_offset) else {
             return Vec::new();
@@ -995,6 +1073,9 @@ impl Part for Usage {
         if key.ctrl || key.alt {
             return Did::Pass;
         }
+        if self.step == Some(Step::Settings) {
+            return self.key_in_settings(key.code, home);
+        }
         self.find(home);
         let last = Self::rows(home).len() - 1;
         let pills = self.pills(home, cx);
@@ -1041,6 +1122,7 @@ impl Part for Usage {
                     from: None,
                 }));
             }
+            "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
             "login" => {
                 let again = self.at == Row::Login(of.into()) && self.step.is_some();
@@ -1068,6 +1150,13 @@ impl Part for Usage {
                 self.on.clone_from(&act);
                 return act.map_or(Did::Done, |act| self.carry_out(act, home, cx));
             }
+            name if self.step == Some(Step::Settings) => {
+                let items = self.items(home);
+                if let Some(item) = items.iter().find(|item| item.value.name() == name) {
+                    self.item = item.value.name();
+                    return self.turn(item);
+                }
+            }
             _ => {}
         }
         Did::Done
@@ -1085,11 +1174,17 @@ impl Part for Usage {
     }
 
     fn open(&self) -> bool {
-        self.whole
+        self.whole || self.step == Some(Step::Settings)
     }
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {
         self.find(home);
+        self.saved.take_if(|(was, _)| *was != home.settings);
+        // The last login went away, or an earlier daemon answers.
+        let gone = home.usage.outlook == Outlook::NotSetUp || home.settings.rows.is_empty();
+        if gone && self.step == Some(Step::Settings) {
+            self.close();
+        }
     }
 
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -1146,13 +1241,27 @@ impl Part for Usage {
         lines
     }
 
-    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, _home: &Home, _cx: &Cx) -> Did {
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
         self.waits.retain(|request| request != to);
-        let row = match to {
-            HomeRequest::Login { id, .. } => Row::Login(id.clone()),
-            _ => Row::Last,
+        if let HomeRequest::Set { to, quality, .. } = to {
+            if let HomeReply::Refused { say, .. } = reply {
+                return Did::And(Then::Say(say));
+            }
+            let (_, saved) = self
+                .saved
+                .get_or_insert_with(|| (home.settings.clone(), Chosen::default()));
+            saved.join(Chosen {
+                quality: *quality,
+                to: to.clone(),
+            });
+            return Did::Done;
+        }
+        let (row, here) = match to {
+            HomeRequest::Login { id, .. } => (Row::Login(id.clone()), self.step.is_some()),
+            // The settings can be open when an earlier answer comes.
+            _ => (Row::Last, self.step == Some(Step::Add)),
         };
-        let here = self.at == row && self.step.is_some();
+        let here = here && self.at == row;
         // The person waits for the numbers, and they are on this row.
         let stays = matches!(
             to,
