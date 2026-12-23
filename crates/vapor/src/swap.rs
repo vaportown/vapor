@@ -1561,7 +1561,8 @@ impl LivePty {
             }
         });
 
-        let native_id = explicit_id.clone().or(named);
+        // A client that was taken over may have left the conversation it was started with.
+        let native_id = named.or(explicit_id);
         let trail_source = if collect {
             child
                 .process_id()
@@ -1573,7 +1574,7 @@ impl LivePty {
                         kind: provider,
                         profile: PathBuf::from(profile),
                         cwd: spec.cwd.clone(),
-                        explicit_id,
+                        explicit_id: native_id.clone(),
                         pid,
                     })
                 })
@@ -9089,12 +9090,11 @@ impl HeartbeatState {
             let entry = Some((active, pid, id.to_owned()));
             self.conversation = entry.clone();
             self.delivered = entry;
-            if let Some(source) = self
-                .conversation_source
-                .as_mut()
-                .filter(|s| s.pid == pid && s.kind == ProviderKind::Claude)
-            {
-                source.explicit_id = Some(id.to_owned());
+            let sources = [&mut self.source, &mut self.conversation_source];
+            for source in sources.into_iter().flatten() {
+                if source.pid == pid && source.kind == ProviderKind::Claude {
+                    source.explicit_id = Some(id.to_owned());
+                }
             }
             self.sync_seq = self.sync_seq.wrapping_add(1);
         }
@@ -10523,6 +10523,47 @@ mod tests {
         state.token = Some(LeaseToken(2));
         assert!(state.conversation_for(LeaseToken(1), 23).is_none());
         assert!(state.conversation_for(LeaseToken(2), 23).is_none());
+    }
+
+    #[test]
+    fn usage_and_chapters_come_from_the_conversation_that_is_open() {
+        let started = || {
+            Some(crate::trail::NativeSource {
+                pid: 23,
+                profile: "/profile".into(),
+                bin: "claude".into(),
+                cwd: "/work".into(),
+                profile_key: String::new(),
+                kind: ProviderKind::Claude,
+                explicit_id: Some("first".into()),
+            })
+        };
+        let mut state = HeartbeatState {
+            source: started(),
+            conversation_source: started(),
+            token: Some(LeaseToken(1)),
+            ..Default::default()
+        };
+        state.sync_conversation(LeaseToken(1), 23, "second");
+        for source in [state.source, state.conversation_source] {
+            assert_eq!(source.unwrap().explicit_id.as_deref(), Some("second"));
+        }
+    }
+
+    /// The new release registers the session with this ID before it reads anything.
+    #[test]
+    fn a_client_that_is_taken_over_stays_in_the_conversation_it_has_open() {
+        let (mut old, _tx, _, _) = idle_handoff_client();
+        old.launch.explicit_id = old.native_id.replace("second".into());
+        let size = TermSize {
+            rows: 24,
+            cols: 100,
+        };
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let child = Box::new(FakeChild::default());
+        let account = old.account.clone();
+        let new = LivePty::adopt(&old.client_carry(), account, size, pair.master, child).unwrap();
+        assert_eq!(new.native_id.as_deref(), Some("second"));
     }
 
     #[test]
