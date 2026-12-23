@@ -93,10 +93,11 @@ fn file_matches(item: &Checkpoint, root: &Path) -> bool {
         return false;
     }
     match item.provider {
+        // `/cd` and a worktree move it to the project of another folder.
         ProviderKind::Claude => {
-            rel == &Path::new("projects")
-                .join(vapor_providers::claude::slug_for_cwd(&item.cwd))
-                .join(format!("{id}.jsonl"))
+            rel.starts_with("projects")
+                && rel.components().count() == 3
+                && rel.ends_with(format!("{id}.jsonl"))
         }
         ProviderKind::Codex => {
             rel.starts_with("sessions")
