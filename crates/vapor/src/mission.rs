@@ -437,14 +437,13 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
     if !shown.workers.is_empty() {
         lines.extend([String::new(), "Workers".into()]);
         for worker in &shown.workers {
-            let doing = match worker.state {
-                Some(SessionState::Working) => "working",
-                Some(SessionState::NeedsYou) => "needs you",
-                Some(SessionState::WaitingForUsage { .. }) => "no usage",
-                Some(SessionState::Done) => "done",
-                Some(SessionState::Closed) => "closed",
-                None if worker.session.is_none() => "waiting for a place",
-                None => "gone",
+            let doing = match (&worker.waits, worker.state) {
+                (Some(waits), _) => waits,
+                (_, Some(SessionState::Working)) => "working",
+                (_, Some(SessionState::NeedsYou)) => "needs you",
+                (_, Some(SessionState::WaitingForUsage { .. })) => "no usage",
+                (_, Some(SessionState::Done)) => "done",
+                (_, Some(SessionState::Closed) | None) => "closed",
             };
             let model = [Some(worker.model.name()), worker.effort.map(|e| e.name())];
             let model = model.into_iter().flatten().collect::<Vec<_>>().join(" ");

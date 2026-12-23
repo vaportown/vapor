@@ -41,7 +41,7 @@ In a spawned subagent or outside a wrapped session, run `vapor land --no-merge -
 A mission is a piece of work that goes on until it is done. It has a brief, a log, a chat with the person, and workers. Vapor starts the workers and checks on the mission until its brief is met.
 
 - `vapor mission list` and `vapor mission show [<mission>]` read missions. In a mission's own session, leave the mission out.
-- In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file and name the file in the entry. `vapor mission log "<text>"` adds a note.
+- In a mission, write results to the log with `vapor mission log --result "<text>"`, and what went wrong with `--problem`. Put a long report in a file, name the file in the entry, and say there what matters in it, because not every manager can open files. `vapor mission log "<text>"` adds a note.
 - Ask the person with `vapor ask --no-wait "<question>"` and carry on with other work. The answer goes into the mission's log.
 - Workers only write to the log. A mission's chat changes the mission when the person asks: `vapor mission edit`, `worker start|tell|stop`, and `pause|resume|archive|reopen`. `vapor mission --help` gives the forms. To start a mission, the person runs `vapor` and chooses Mission beside the prompt.
 
@@ -72,7 +72,7 @@ Vapor also answers the client's question about trusting the launch folder. With 
 ## This session
 
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
-- `vapor doctor` checks the daemon, Rex, the logins, the last update of Antigravity, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
+- `vapor doctor` checks the daemon, Rex, the logins, the last updates of Antigravity and Codex, and the settings for permission requests, and names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - `vapor sessions resume` lists sessions lost to a crash or reboot, and `vapor sessions resume <id>` reopens one. Run it only when the person asks.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge.
 

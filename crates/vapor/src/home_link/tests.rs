@@ -264,13 +264,53 @@ fn a_daemon_that_stays_away_needs_the_person() {
 }
 
 #[test]
-fn another_format_restarts_the_screen_but_not_forever() {
+fn only_an_older_daemon_that_cannot_serve_this_screen_makes_way() {
+    let this = env!("CARGO_PKG_VERSION");
+    for (version, feed, makes_way) in [
+        ("0.7.85", 404, true),
+        ("0.7.85", 426, true),
+        // A later release may change nothing for this screen, or the daemon is only busy.
+        ("0.7.85", 200, false),
+        ("0.7.85", 503, false),
+        // The program has to change here, or nothing does.
+        ("99.0.0", 426, false),
+        ("99.0.0", 404, false),
+        (this, 404, false),
+    ] {
+        let (listener, at) = listener();
+        std::thread::spawn(move || {
+            loop {
+                let (mut socket, head, _) = accept(&listener);
+                is_from_this_screen(&head);
+                if head.starts_with("GET /v1/health ") {
+                    let health = format!(r#"{{"status":"ok","version":"{version}"}}"#);
+                    answer(&mut socket, 200, &health);
+                } else {
+                    assert!(head.starts_with("GET /v1/home/feed?"), "{head}");
+                    answer(&mut socket, feed, "");
+                }
+            }
+        });
+        let older = runtime().unwrap().block_on(link(at).older());
+        let old = Version::parse(version).filter(|_| makes_way);
+        assert_eq!(older, old, "{version} answers {feed}");
+    }
+    // Nothing runs there.
+    let (gone, at) = listener();
+    drop(gone);
+    assert_eq!(runtime().unwrap().block_on(link(at).older()), None);
+}
+
+#[test]
+fn a_daemon_without_a_feed_for_it_restarts_the_screen_but_not_forever() {
     let (listener, at) = listener();
-    let (into, from) = channel();
-    link(at).listen(into);
-    let (mut socket, ..) = accept(&listener);
-    answer(&mut socket, 426, "");
-    assert_eq!(next(&from), FromDaemon::Restart);
+    for status in [404, 426] {
+        let (into, from) = channel();
+        link(at).listen(into);
+        let (mut socket, ..) = accept(&listener);
+        answer(&mut socket, status, "");
+        assert_eq!(next(&from), FromDaemon::Restart, "{status}");
+    }
 
     // The copy that restarted meets the same daemon.
     let (into, from) = channel();

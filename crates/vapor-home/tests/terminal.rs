@@ -430,9 +430,9 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
             window.until_shown(SAID);
             // The preview follows the highlight, and then the pointer.
             steps.extend([b"\x1b[B", b"\x1b[B", b"\x1b[B", b"\x1b[A", b"\x1b[A"].map(Vec::from));
-            let [compare, limits, name] = ["Compare the two", "Add rate limits", "Name the new"]
+            let [login, mission, request] = ["Claude B", "Keep the test", "Rotate the signing"]
                 .map(|words| window.pointer_at(words));
-            steps.extend([compare.clone(), limits.clone(), name, compare, limits]);
+            steps.extend([login.clone(), mission.clone(), request, login, mission]);
             // Back to the text, which goes, and through the sessions, each with its preview.
             steps.extend(["\x1b[27u", "\x15"].map(Vec::from));
             steps.extend("CCDBBBAA".chars().map(|c| format!("\x1b[{c}").into_bytes()));
