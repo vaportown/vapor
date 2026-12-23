@@ -464,6 +464,40 @@ fn an_unknown_log_entry_stops_only_its_mission_until_it_can_be_read() {
 }
 
 #[test]
+fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
+    let db = store();
+    let owner = start(&db, "owner");
+    let neighbor = start(&db, "neighbor");
+    let mut working = step(&owner);
+    working.busy = true;
+    working.manager = r#"{"workers":[{"session":"m-w1"}]}"#.into();
+    assert!(db.step_mission(HOST, &working, NOW).unwrap());
+    db.set_mission(HOST, &owner.id, MissionAct::Pause, NOW)
+        .unwrap();
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE mission_log SET kind='unknown' WHERE mission_id=?1 AND seq=2",
+            &[owner.id.as_str().into()],
+        )
+    })
+    .unwrap();
+
+    assert!(db.managed_mission(&owner.id).is_err());
+    assert_eq!(
+        db.other_mission_managers(&neighbor).unwrap(),
+        [working.manager]
+    );
+    let elsewhere = Edit {
+        folder: Some("/src/elsewhere".into()),
+        ..Edit::default()
+    };
+    let moved = db
+        .edit_mission(&neighbor.id, &elsewhere, Author::Person, None, NOW)
+        .unwrap();
+    assert!(db.other_mission_managers(&moved).unwrap().is_empty());
+}
+
+#[test]
 fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
     let db = store();
     let bad = start(&db, "a");
@@ -487,6 +521,7 @@ fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
     let managed = db.managed_missions().unwrap();
     assert_eq!(managed.len(), 1);
     assert_eq!(managed[0].mission, good);
+    assert_eq!(db.other_mission_managers(&good).unwrap().len(), 2);
     let list = db.list_missions(None, 12).unwrap();
     assert_eq!(list.len(), 3);
     let stuck = list.iter().find(|m| m.mission.id == bad.id).unwrap();

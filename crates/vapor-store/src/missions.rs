@@ -877,6 +877,19 @@ impl VaporStore {
         Ok(self.managed(Some(id))?.pop())
     }
 
+    /// Managers whose workers may be using the same folder. A mission can still
+    /// have a worker there even when we can't read its schedule or log.
+    pub fn other_mission_managers(&self, mission: &MissionRecord) -> Result<Vec<String>, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                "SELECT manager FROM missions WHERE folder=?1 AND id<>?2
+                 AND (status='active' OR busy=1)",
+                &[mission.folder.as_str().into(), mission.id.as_str().into()],
+            )?;
+            Ok(rows.iter().map(|row| row.get_string(0)).collect())
+        })
+    }
+
     fn managed(&self, id: Option<&str>) -> Result<Vec<Managed>, String> {
         self.read_missions(|conn| {
             let which = if id.is_some() {
