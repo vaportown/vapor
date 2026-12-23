@@ -40,6 +40,7 @@ pub mod history;
 pub mod names;
 pub mod picker;
 pub mod prompt;
+pub mod voice;
 
 pub mod queue;
 
