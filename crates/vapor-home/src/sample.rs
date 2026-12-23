@@ -5,8 +5,8 @@
 
 use vapor_core::codes::codes;
 use vapor_proto::home::{
-    Answer, Change, Changed, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family, Group,
-    Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
+    Answer, Change, Changed, Chapter, Choice, Client, ClientUse, Curve, Effort, FIVE_HOURS, Family,
+    Group, Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
     NeedKind, Outlook, Place, Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target,
     Window,
 };
@@ -183,6 +183,7 @@ pub fn quiet() -> Home {
     home.version = 1;
     home.rex = Rex::Connected;
     home.usage.logins = logins();
+    home.usage.clients = clients(&home.usage.logins);
     home.usage.curve = Some(all_of(&home.usage.logins));
     home.usage.outlook = Outlook::Depleted {
         at: on(2, 22),
@@ -758,6 +759,38 @@ fn logins() -> Vec<Login> {
         }
     });
     with_codes(logins.collect())
+}
+
+/// What each client's logins have together, summed as the daemon does it.
+fn clients(logins: &[Login]) -> Vec<ClientUse> {
+    let runs_out = |at, resets| Outlook::Depleted {
+        at,
+        resets: Some(resets),
+        to_claim: 0,
+    };
+    let together = |logins: &[Login]| {
+        let usable = logins.iter().filter(|l| l.state != LoginState::SignedOut);
+        let left: Vec<_> = usable.map(|l| u32::from(l.windows[0].left)).collect();
+        let takes_over = logins
+            .iter()
+            .find(|l| l.sessions == 0 || l.speed < Some(20));
+        ClientUse {
+            client: logins[0].client,
+            outlook: match logins[0].client {
+                Client::Claude => runs_out(on(2, 22), on(4, 13)),
+                Client::Codex => runs_out(on(2, 11), on(3, 5)),
+                _ => Outlook::Spare {
+                    percent: 87,
+                    expires: on(6, 9),
+                    several: false,
+                },
+            },
+            left: Some((left.iter().sum::<u32>() / left.len() as u32) as u8),
+            next: takes_over.map(|login| login.id.clone()),
+        }
+    };
+    let groups = logins.chunk_by(|a, b| a.client == b.client);
+    groups.map(together).collect()
 }
 
 /// Gives each login the code that the daemon would give it.
