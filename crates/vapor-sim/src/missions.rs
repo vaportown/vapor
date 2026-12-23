@@ -1210,6 +1210,9 @@ impl Week {
 
     /// Holds after three days without trouble.
     fn recovered(&self) -> Result<(), String> {
+        // Where Git gives no copies, the others wait for the worker that works.
+        let works = |(i, m): (usize, &Mission)| !m.own && m.manager.works(&self.seen(i).sessions);
+        let taken = self.missions.iter().enumerate().any(works);
         for (i, m) in self.missions.iter().enumerate() {
             let (id, mine) = (&m.record.id, format!("m-{i}-"));
             match m.record.status {
@@ -1220,10 +1223,10 @@ impl Week {
                     if let Some(old) = old.filter(|_| !m.record.done) {
                         return Err(format!("nobody read this in {id}: {old:?}"));
                     }
-                    let limited = m.at_limit(self.now);
+                    let may_wait = m.at_limit(self.now) || (taken && !m.own);
                     let waits = |stage: &Stage| match stage {
                         Stage::Opening { since, .. } => since + 15 * MINUTE < self.now,
-                        stage => *stage == Stage::Queued && !limited,
+                        stage => *stage == Stage::Queued && !may_wait,
                     };
                     if let Some(w) = m.manager.workers.iter().find(|w| waits(&w.stage)) {
                         return Err(format!("{id} never opened {w:?}"));
