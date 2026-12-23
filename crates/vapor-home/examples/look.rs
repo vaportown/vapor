@@ -38,7 +38,7 @@ use vapor_proto::home::{
 };
 
 /// To the question in the queue, to its last answer, and the key that speaks.
-const SPEAK: &str = "down down right right f2";
+const SPEAK: &str = "down down right right right f2";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
      [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]

@@ -1076,8 +1076,9 @@ impl Screen {
         };
         let (all, mut spare) = free(tall || narrow);
         if tall && !narrow {
-            // The first few sessions matter more than the empty rows between the lists.
-            spare = spare.max(free(false).1.min(SOME));
+            // The first few sessions, and two rows of the others, matter more than the empty
+            // rows between the lists.
+            spare = spare.max(free(false).1.min(SOME + 2));
         }
         let queue = parts[0].1.len();
         let keeps = if self.has_tiles() { 0 } else { SOME };
@@ -1359,7 +1360,13 @@ impl Screen {
         let InView { sessions, rows } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
         let seen = |id: &String| sessions.contains(id) || rows.contains(id);
-        self.home.live.retain(|now| seen(&now.id));
+        let shown = &self.frame.rows;
+        self.home.live.retain(|now| {
+            let stays = seen(&now.id);
+            // Nobody asks about a closed session, and its row may be in view.
+            self.stale |= !stays && shown.iter().any(|row| row.key == now.id);
+            stays
+        });
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look { sessions, rows };

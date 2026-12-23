@@ -15,7 +15,11 @@ use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
+<<<<<<< HEAD
 use vapor_proto::home::{Client, Given, Login, Refusal, Rex};
+=======
+use vapor_proto::home::{Client, Login, Refusal, Rex, SessionState};
+>>>>>>> rex/needs-card-next
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -665,6 +669,36 @@ fn the_shade_in_the_list_is_behind_one_item() {
     }
 }
 
+// [settings.now]
+#[test]
+fn the_last_row_is_about_a_dim_switch_and_not_its_mark() {
+    for (cols, key) in [(40, "↵ off"), (54, "↵ off"), (80, "Enter turn off")] {
+        let mut screen = opened(sample::careful(), true, cols, 90);
+        let shown = text(&mut screen);
+        let pills = shown.lines().enumerate().filter_map(|(row, words)| {
+            let before = words.split_once("Settings")?.0;
+            Some((before.chars().count(), row))
+        });
+        let (col, row) = pills.last().unwrap();
+        let (col, row) = (col as u16, row as u16);
+        screen.input(Input::Tap { col, row }, 1_000);
+        let mut last = |downs: u64, ms| {
+            for down in 0..downs {
+                press(&mut screen, Code::Down, ms + down);
+            }
+            let shown = text(&mut screen);
+            let row = shown.lines().nth(89).unwrap().split_whitespace();
+            row.collect::<Vec<_>>().join(" ")
+        };
+        // The service holds this one, and the other waits for the switch above it.
+        assert_eq!(last(2, 2_000), "You can't change this here.");
+        assert_eq!(
+            last(4, 3_000),
+            format!("Also switch to another client {key}")
+        );
+    }
+}
+
 // [settings.first-run] [screen.guard]
 #[test]
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
@@ -991,6 +1025,23 @@ fn a_few_sessions_stay_in_view_in_every_low_pane() {
     }
 }
 
+// [screen.rows] [missions.list]
+#[test]
+fn a_mission_has_a_row_where_headings_just_got_tall() {
+    for (cols, logins) in [(60, 3), (104, 3), (80, 8)] {
+        for rows in 38..=50 {
+            let mut home = sample::busy();
+            home.needs.truncate(2);
+            home.sessions.truncate(5);
+            home.missions.truncate(1);
+            home.usage.logins.truncate(logins);
+            let mut screen = opened(home, true, cols, rows);
+            let shown = filled(screen.frame()).any(|row| row.key == "m0");
+            assert!(shown, "{cols}x{rows}\n{}", text(&mut screen));
+        }
+    }
+}
+
 // [screen.wide]
 #[test]
 fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
@@ -1009,6 +1060,48 @@ fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     };
     assert_eq!(asks(156, 82), ([false; 2], [true; 2]));
     assert_eq!(asks(360, 93), ([true; 2], [false; 2]));
+}
+
+// [screen.fast]
+#[test]
+fn a_row_shows_nothing_that_the_screen_stopped_asking_about() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 80, 40);
+    screen.frame();
+    screen.settle(1_000);
+    // The sessions have closed by the time the feed starts again, and a search finds them.
+    let mut sessions = std::mem::take(&mut home.sessions);
+    for session in &mut sessions {
+        session.state = SessionState::Closed;
+    }
+    home.version += 1;
+    screen.daemon(all(home), 2_000);
+    screen.frame();
+    screen.effects();
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 3_000);
+    screen.frame();
+    let asked = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::FindClosed { .. }) => Some(number),
+            _ => None,
+        });
+    let found = HomeReply::Found {
+        sessions,
+        chapters: Vec::new(),
+    };
+    screen.daemon(FromDaemon::Reply(asked.unwrap(), found), 3_000);
+    let words = "PR #402 merged";
+    let before = text(&mut screen);
+    assert!(before.contains(words), "{before}");
+    screen.settle(4_000);
+    let after = text(&mut screen);
+    assert!(!after.contains(words), "{after}");
 }
 
 #[test]

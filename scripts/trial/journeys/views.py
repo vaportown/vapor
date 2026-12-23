@@ -59,6 +59,8 @@ def all_sizes(home):
         rest, at = still(me, size[0]), f"at {size[0]}x{size[1]}"
         me.picture("rest")
         home.check("NEEDS YOU · 2" in me.text(), f"no heading counts the request {at}")
+        missions = me.text(54 if size[0] >= 104 else size[0]).partition("MISSIONS")[2].partition("USAGE")[0]
+        home.check("Keep the test" in missions, f"the mission has no row {at}")
         for name, (open_it, words, more) in VIEWS.items():
             open_it(me)
             if not comes(lambda: all(w in me.text() for w in words), 5):
