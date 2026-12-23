@@ -74,8 +74,9 @@ def at_its_limit(home):
     me.tap("Mission")
     me.key("enter")
     me.sees("1 active", "Keep the suite green")
-    home.client("I read it first.", 200)
+    # The manager looks at a new mission after two minutes, but at once when the person changes it.
     home.vapor("mission", "edit", "Keep the suite green", "--limit", "2")
+    home.client("I read it first.", 200)
     me.sees("of its 2 fuel", "Raise the limit, wait, or pause?", within=60)
     me.picture("asks-at-its-limit")
     finish("Fix the screen test")
