@@ -3408,9 +3408,13 @@ impl DaemonState {
         }
         if let Some(active) = active
             && self.has_unmatched_login()
+            && !active.id.0.contains('@')
         {
-            // Trouble::note logs its messages. Keep the address private.
-            pass.trouble.insert(active.id.clone(), "Antigravity is signed in to another account. Add it, or sign in to this login again.".into());
+            // Trouble::note logs both the ID and the message.
+            pass.trouble.insert(
+                active.id.clone(),
+                crate::slot_switch::UNMATCHED_LOGIN.into(),
+            );
         }
         self.usage_trouble().note(pass.trouble, rotation);
         crate::home::touch(self);

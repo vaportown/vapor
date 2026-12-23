@@ -32,6 +32,7 @@ use crate::state::DaemonState;
 
 /// Key prefix for exclusive-slot sign-in notifications.
 pub(crate) const KEY_PREFIX: &str = "agy-slot-switch:";
+pub(crate) const UNMATCHED_LOGIN: &str = "another Google account is signed in";
 /// Cooldown before retrying an automatic slot switch for a harness that failed.
 const AUTO_SWITCH_RETRY_SECS: u64 = 15 * 60;
 
@@ -212,6 +213,38 @@ impl DaemonState {
 
     pub(crate) fn has_unmatched_login(&self) -> bool {
         lock(&self.slot_switches().unmatched).is_some()
+    }
+
+    /// Only the screen's copy of the local login details may name the account.
+    pub(crate) fn login_trouble(&self, rows: &[AccountRecord]) -> BTreeMap<AccountId, String> {
+        let mut trouble = self.usage_trouble().all();
+        // A switch can settle the mismatch before the next usage pass.
+        trouble.retain(|_, why| why.as_str() != UNMATCHED_LOGIN);
+        let Some(address) = lock(&self.slot_switches().unmatched).clone() else {
+            return trouble;
+        };
+        let matches = |email: String| email.eq_ignore_ascii_case(&address);
+        if !self.switching_antigravity()
+            && let Some(active) = crate::probe::antigravity_meter_owner(rows.iter())
+            && let Some(email) = crate::agy_login::registered(active)
+            && !matches(email)
+        {
+            let known = rows
+                .iter()
+                .filter(|row| row.provider == ProviderKind::Antigravity)
+                .filter_map(crate::agy_login::registered)
+                .any(matches);
+            let action = if known {
+                "Choose which login to use."
+            } else {
+                "Add it, or sign in to this login again."
+            };
+            trouble.insert(
+                active.id.clone(),
+                format!("Antigravity is signed in to {address}. {action}"),
+            );
+        }
+        trouble
     }
 
     pub(crate) fn switching_antigravity(&self) -> bool {
@@ -1369,9 +1402,59 @@ exec "${0%/*}/agy" "$@"
     }
 
     #[tokio::test]
+    async fn two_parked_matches_ask_the_person_to_choose() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, first, _) = switch_fixture(dir.path()).await;
+        let mut rows = state.snapshot().await.accounts;
+        rows.push(make_agy(
+            "antigravity:three",
+            "TWO@example.com",
+            state.host_id(),
+            ExclusiveSlotState::Parked,
+            0,
+        ));
+        state.note_unmatched_login(Some("two@example.com"));
+        assert_eq!(
+            state.login_trouble(&rows),
+            BTreeMap::from([(
+                first,
+                "Antigravity is signed in to two@example.com. Choose which login to use."
+                    .to_owned()
+            )])
+        );
+        let _guard = begin_switch(&state, ProviderKind::Antigravity).unwrap();
+        assert!(state.login_trouble(&rows).is_empty());
+    }
+
+    #[tokio::test]
     async fn an_unknown_account_gives_its_usage_to_nobody() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
+        // Capture Trouble::note's actual stderr without redirecting other tests.
+        const CHILD: &str = "VAPOR_UNKNOWN_LOGIN_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "slot_switch::tests::an_unknown_account_gives_its_usage_to_nobody",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", "/usr/bin:/bin")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            let line = log
+                .lines()
+                .find(|line| line.contains("no new usage reading for antigravity:one:"))
+                .unwrap();
+            assert!(line.contains("another Google account is signed in"));
+            assert!(!line.contains('@'));
+            return;
+        }
         let (state, first, second) = switch_fixture(home).await;
         let state = state.with_home_dir(home.to_owned());
         let parked = state.account(&second).await.unwrap();
@@ -1385,9 +1468,17 @@ exec "${0%/*}/agy" "$@"
             .unwrap();
         assert_eq!(state.account(&first).await.unwrap(), expected);
         assert_eq!(state.account(&second).await.unwrap(), parked);
-        let trouble = state.usage_trouble().all();
-        assert!(trouble[&first].contains("Add it"));
-        assert!(!trouble.contains_key(&second));
+        let warnings = || {
+            crate::home::usage::read(&state)
+                .logins
+                .into_iter()
+                .filter_map(|login| Some((login.id, login.trouble?)))
+                .collect::<Vec<_>>()
+        };
+        let warning =
+            "Antigravity is signed in to sam@example.com. Add it, or sign in to this login again.";
+        assert_eq!(warnings(), [(first.0.clone(), warning.to_owned())]);
+        assert!(!state.usage_trouble().all()[&first].contains('@'));
         let saved = std::fs::read_to_string(home.join("pool.json")).unwrap();
         assert!(!saved.contains("sam@example.com"));
         while let Ok(event) = events.try_recv() {
@@ -1418,6 +1509,7 @@ exec "${0%/*}/agy" "$@"
             .unwrap();
         assert!(!state.has_unmatched_login());
         assert!(!state.usage_trouble().all().contains_key(&first));
+        assert!(warnings().is_empty());
         assert!(state.account(&first).await.unwrap().usage.is_some());
         assert!(sign_ins(&state).is_empty());
     }
