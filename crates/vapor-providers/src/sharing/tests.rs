@@ -377,16 +377,18 @@ fn settings_that_name_an_account_stay_with_their_login() {
 /// Codex records conversations, goals, and more in the login's folder or where its settings say.
 #[test]
 fn codex_keeps_its_record_where_the_login_had_it() {
+    fn settings(text: &str) -> [(&str, &str); 1] {
+        [("config.toml", text)]
+    }
     let shared = "model_reasoning_effort = \"high\"\n";
     let home = std::env::var("HOME").unwrap();
-    let (first, own) = (|text| [("config.toml", text)], "[mcp_servers.own]\n");
     for (named, place) in [
         ("/work/codex", "/work/codex".to_owned()),
         ("~/codex", format!("{home}/codex")),
         ("record", "<own>/record".to_owned()),
     ] {
-        let own = format!("sqlite_home = \"{named}\"\n{own}");
-        let two = Two::codex(&first(shared), &first(&own));
+        let own = format!("sqlite_home = \"{named}\"\n[mcp_servers.own]\n");
+        let two = Two::codex(&settings(shared), &settings(&own));
         for differs in [two.own(), lacks(two.client, &two.second, &two.first)] {
             assert_eq!(differs.names, ["config.toml"]);
         }
@@ -406,16 +408,16 @@ fn codex_keeps_its_record_where_the_login_had_it() {
         assert_eq!(two.start(&["hello"]).argv, ["hello"]);
     }
     // Settings that the login has again, because the first one's name a service, come first.
-    let two = Two::codex(&first(shared), &first("sqlite_home = \"/before\"\n"));
+    let before = settings("sqlite_home = \"/before\"\n");
+    let two = Two::codex(&settings(shared), &before);
     two.share().unwrap();
     let service = "openai_base_url = \"https://example.test\"\n";
-    write(&two.first, &first(service));
+    write(&two.first, &settings(service));
     two.refresh();
-    write(&two.second, &first("sqlite_home = \"/since\"\n"));
+    write(&two.second, &settings("sqlite_home = \"/since\"\n"));
     assert_eq!(two.start(&["hello"]).argv, ["hello"]);
     // With the first login's record, a copied conversation would go on in the original.
-    let theirs = "sqlite_home = \"/work/codex\"\n";
-    let two = Two::codex(&first(theirs), &[]);
+    let two = Two::codex(&before, &[]);
     two.share().unwrap();
     assert!(!is_there(&two.second.join("config.toml")));
     assert_eq!(two.start(&["hello"]).argv, ["hello"]);
