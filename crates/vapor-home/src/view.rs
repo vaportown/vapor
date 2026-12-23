@@ -460,7 +460,7 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
-    /// Speaks into the prompt. No other function key does anything.
+    /// Speaks where somebody can type. No other function key does anything.
     F2,
 }
 
