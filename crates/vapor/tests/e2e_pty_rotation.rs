@@ -13056,6 +13056,10 @@ exit 8
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
+        real_pty_a_newer_release_learns_that_a_question_could_be_declined,
+        real_pty_a_move_leaves_a_folder_declined_on_another_codex_login,
+        real_pty_leaves_a_folder_declined_on_another_codex_login_and_reports_it_needs_you,
+        real_pty_answers_codexs_launch_question_for_its_own_folder,
     ];
 
     /// Tests the timed run leaves out, as libtest leaves out an ignored test. The first
@@ -13100,7 +13104,6 @@ exit 8
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
         real_pty_a_session_moves_with_only_what_it_was_handed,
-        real_pty_a_newer_release_learns_that_a_question_could_be_declined,
         real_pty_a_moved_session_looks_for_its_login_again,
         real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
@@ -13113,9 +13116,6 @@ exit 8
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_leaves_a_repository_nobody_trusts_and_reports_it_needs_you,
-        real_pty_a_move_leaves_a_folder_declined_on_another_codex_login,
-        real_pty_leaves_a_folder_declined_on_another_codex_login_and_reports_it_needs_you,
-        real_pty_answers_codexs_launch_question_for_its_own_folder,
         real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
