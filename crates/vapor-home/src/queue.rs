@@ -706,15 +706,17 @@ impl Queue {
         self.spoken.as_ref().is_some_and(|spoken| is(need, spoken))
     }
 
-    /// Whether this is "Send" for an answer whose last words haven't come yet, or whose failure
-    /// nobody has seen. It waits for them, as Enter does. It says nothing about a download.
-    fn sends_spoken(&self, tap: &Tap, home: &Home, cx: &Cx) -> bool {
+    /// The place of the item when this is "Send" for an answer whose last words haven't come
+    /// yet, or whose failure nobody has seen. It waits for them, as Enter does. It says nothing
+    /// about a download.
+    fn sends_spoken(&self, tap: &Tap, home: &Home, cx: &Cx) -> Option<usize> {
         let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
         let asks = self
             .voice
             .now()
             .is_some_and(|now| now.state == State::Asking);
-        !asks && self.items(home, &under(cx)).iter().any(send)
+        let items = self.items(home, &under(cx));
+        items.iter().position(send).filter(|_| !asks)
     }
 
     /// Ends the recording, because the person goes on in another way. The words stay.
@@ -1579,9 +1581,19 @@ impl Part for Queue {
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
+            // A key in the same moment can have moved the highlight to an item that nobody read.
+            let items = self.items(home, &under(cx));
+            let here = items.get(self.current(&items));
+            if *code == Code::Enter && !here.is_some_and(|need| self.hears(need)) {
+                return Did::Done;
+            }
             return self.key(Key::plain(*code), home, cx);
         }
-        if self.sends_spoken(tap, home, cx) {
+        if let Some(index) = self.sends_spoken(tap, home, cx) {
+            let cx = &under(cx);
+            if !self.is_at(self.items(home, cx)[index]) {
+                self.stand(index, home, cx);
+            }
             return self.key(Key::plain(Code::Enter), home, cx);
         }
         self.stop();
@@ -1634,7 +1646,8 @@ impl Part for Queue {
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         // These do what a key does, and the recording may go on.
-        if KEYS.iter().any(|(name, _)| tap.0 == *name) || self.sends_spoken(tap, home, cx) {
+        if KEYS.iter().any(|(name, _)| tap.0 == *name) || self.sends_spoken(tap, home, cx).is_some()
+        {
             return self.tap(tap, home, cx);
         }
         self.stop();
