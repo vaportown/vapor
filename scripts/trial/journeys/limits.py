@@ -158,8 +158,8 @@ def four_panes(home):
 
 @journey("limit.switch", "limit.safe", "sessions.reopen", limit=200, new=True)
 def copied_twice(home):
-    """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing, and the closed session comes back
-    with the newest copy."""
+    """Claude goes on in a copy with a new ID on every other login. After two moves nothing is missing. The closed session comes back
+    with the newest copy, from the list and by the ID that the conversation began with."""
     claudes(home, "ben", "cem", week_resets=60)
     home.plan(**{"Fix the upload": [["work", 1], ["say", "Step 1 is done."], ["work", 1], ["limit", "week", 60 * 3600]],
                  "ontinu": [["work", 4], ["say", "Step 2 is done."], ["work", 1], ["limit", "week", 90 * 3600]]})
@@ -196,6 +196,12 @@ def copied_twice(home):
     again = until(lambda: next((c for c in home.clients() if c["pid"] != last["pid"]), None), "it doesn't come back")
     home.check((again["id"], again["login"]) == (last["id"], last["login"]), f"it comes back with {again['id']} on {again['login']}, and {last['id']} is the newest")
     home.front("Step 3 is done.", picture="again")
+    home.app.type("/exit")
+    home.app.key("enter")
+    until(lambda: not home.clients(), "the session doesn't end")
+    home.app.open("by-id", ["vapor", "sessions", "resume", first["id"]], home.root / "work")
+    by_id = until(lambda: next(iter(home.clients()), None), lambda: f"the first ID opens nothing: {home.app.text()[-300:]}", 30)
+    home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
 
 
 @journey("limit.switch", limit=200, new=True)
