@@ -39,10 +39,10 @@
       "unit": "MB/s"
     },
     "static_perf_budgets_ms": {
-      "max": 6000,
+      "max": 2500,
       "unit": "ms",
       "runner": "linux-static",
-      "note": "Wall time of the x86-64 musl performance test, excluding compilation. The better of two attempts counts since 2026-12-23. The same code took 2978 ms on one runner and 7189 ms on another, with the same 95th percentile for each write."
+      "note": "Wall time of the x86-64 musl performance test with its files in memory, excluding compilation. Provisional: 21 readings on three runners took 1055 to 1420 ms on 2026-12-23. The limit was 6000 ms while the files were on the disk, where the same code took 2198 to 7189 ms, because some runners have a slow one."
     },
     "static_perf_mmap_calls": {
       "max": 75000,
