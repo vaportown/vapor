@@ -3702,7 +3702,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
         let asks = self.config.auto_approve_folder && !adopted;
-        let mut answerer = self.folder_answerer(asks, &active, active.started);
+        let mut answerer = self.folder_answerer(asks, &active, active.started, false);
         let first_start = active.started;
         // Codex draws an idle editor before it has configured the session.
         // Enter on that screen queues even a /btw command as a follow-up.
@@ -6618,24 +6618,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// What answers the folder question of `client`, which started at `started`, if `asks`.
-    fn folder_answerer(&self, asks: bool, client: &LivePty, started: Instant) -> FolderAnswerer {
+    /// `moves` when the session already worked there in the client before it.
+    fn folder_answerer(
+        &self,
+        asks: bool,
+        client: &LivePty,
+        started: Instant,
+        moves: bool,
+    ) -> FolderAnswerer {
         let own = session_folders(&self.config.cwd, &client.cwd);
-        let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own));
+        let trusted = asks.then(|| self.trusted_elsewhere(client.provider, &own, moves));
         FolderAnswerer::new(asks, own.folders, started, self.config.pace)
             .for_repositories(own.roots)
             .for_trusted(trusted.flatten())
     }
 
-    /// Which of the repositories around the session's folder the person trusts on a login, as
-    /// its client keeps it. A yes to one client counts for the others, because they all ask
-    /// about the same files. Nothing comes if the person told this client no, about one of them
-    /// or about the folder, or if nobody can tell. Nothing comes either if the session moved to
-    /// a folder that they trust nowhere. The logins and their records are read on a thread of
-    /// their own. `None` when there is nothing to look up.
+    /// Which of the repositories around the session's folder the person trusts on a login of
+    /// this client, as the client itself keeps it. When a session `moves`, their yes to another
+    /// client counts too, because it asked about the same files. Nothing comes if they said no
+    /// to this client, about one of them or about the folder, or if nobody can tell. Nothing
+    /// comes either if the session went to a folder that they trust nowhere. The logins and
+    /// their records are read on a thread of their own. `None` when there is nothing to look up.
     fn trusted_elsewhere(
         &self,
         provider: ProviderKind,
         own: &SessionFolders,
+        moves: bool,
     ) -> Option<mpsc::Receiver<Vec<String>>> {
         let looks = match provider {
             // It keeps no no, so its own folder needs no look.
@@ -6677,7 +6685,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return;
             };
             for other in [ProviderKind::Claude, ProviderKind::Codex] {
-                if other != provider {
+                if moves && other != provider {
                     trusted.extend(on_logins_of(other).into_iter().flatten());
                 }
             }
@@ -6694,7 +6702,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         mut wanted: impl FnMut() -> bool,
     ) -> AdmissionResult {
         let asks = self.config.auto_approve_folder && !self.declinable.get();
-        let answerer = self.folder_answerer(asks, rep, Instant::now());
+        let answerer = self.folder_answerer(asks, rep, Instant::now(), true);
         wait_for_replacement_admission(
             rep,
             self.config.admission_timeout,
@@ -9021,8 +9029,9 @@ struct SessionFolders {
     folders: Vec<String>,
     /// The folder once more, for a client that calls it a repository.
     roots: Vec<String>,
-    /// Repositories around it. An answer needs a login that trusts the root. Work in the folder
-    /// is no reason: a client also works after a person's no.
+    /// Repositories around it. An answer needs a login that trusts the root, see
+    /// `trusted_elsewhere`. Work in the folder is no reason: a client also works after a
+    /// person's no.
     other_roots: Vec<String>,
     /// `/cd`, a worktree, or a conversation from elsewhere took the session here. An answer
     /// needs a login that trusts the folder too, unless the first one is the repository around
@@ -12895,9 +12904,10 @@ mod tests {
     }
 
     /// Whether Vapor answers when `client` asks in `works_in` about it, or about `root` around
-    /// it. The person started the session in `first`, and told a client before what `said` has:
-    /// about which folder, and whether they trust it.
+    /// it, at a launch or when the session `moves`. The person started the session in `first`,
+    /// and told a client before what `said` has: about which folder, and whether they trust it.
     fn answers_for(
+        moves: bool,
         client: ProviderKind,
         [first, works_in]: [&Path; 2],
         root: Option<&Path>,
@@ -12948,7 +12958,7 @@ mod tests {
             choice_count: 2,
         };
         let (now, quiet) = (Instant::now(), Duration::from_secs(1));
-        let mut answerer = runner.folder_answerer(true, &next, now);
+        let mut answerer = runner.folder_answerer(true, &next, now, moves);
         let mut look = |at| {
             answerer.observe(at, Some(&question), quiet, false, &TermModes::default());
             (answerer.answered(), answerer.left_to_person())
@@ -12992,19 +13002,22 @@ mod tests {
                 .into_iter()
                 .collect();
             let root = root.map(PathBuf::as_path);
-            let found = answers_for(provider, [&start, works_in], root, &said);
-            if found.0 != answers {
-                wrong.push((provider, works_in, trusted, found));
+            for moves in [false, true] {
+                let found = answers_for(moves, provider, [&start, works_in], root, &said);
+                if found.0 != answers {
+                    wrong.push((moves, provider, works_in, trusted, found));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
         let _ = fs::remove_dir_all(&top);
     }
 
-    /// A session that goes on in another client comes to a folder about which nobody told that
-    /// one anything. Both ask about the same files, so a yes to either of them counts for it.
+    /// A session that moves can come to a client that nobody told anything about the folder.
+    /// The one before it asked about the same files, so a yes to that one counts. At a launch it
+    /// doesn't.
     #[test]
-    fn a_yes_to_one_client_answers_for_the_same_folder_in_the_other() {
+    fn a_yes_to_one_client_counts_when_the_session_moves_to_another() {
         use ProviderKind::{Antigravity, Claude, Codex};
         let (top, [repo, tree, below, other]) = places("other-client");
         let [yes, no] = [true, false];
@@ -13040,9 +13053,12 @@ mod tests {
             ),
         ] {
             let around = [tree, below].contains(&works_in).then_some(repo);
-            let found = answers_for(client, [first, works_in], around, &said);
-            if found.0 != answers {
-                wrong.push((client, first, works_in, said, found));
+            // At a launch, another client's yes doesn't count.
+            for (moves, answers) in [(true, answers), (false, answers && said.is_empty())] {
+                let found = answers_for(moves, client, [first, works_in], around, &said);
+                if found.0 != answers {
+                    wrong.push((moves, client, first, works_in, said.clone(), found));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
