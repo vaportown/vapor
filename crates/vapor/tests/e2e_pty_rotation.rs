@@ -13512,9 +13512,14 @@ sleep 15
     fn real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last() {
         const OLD: &str = "01a29d9f-6a00-7222-8333-444455556666";
         const NEW: &str = "01a29d9f-9b00-7222-8333-444455557777";
-        for base in [
-            "",
-            r#","forked_from_id":"01a29d9f-6a00-7222-8333-444455556666""#,
+        for (base, late) in [
+            ("", false),
+            (
+                r#","forked_from_id":"01a29d9f-6a00-7222-8333-444455556666""#,
+                false,
+            ),
+            // The other conversation gets a request while the next client starts.
+            ("", true),
         ] {
             let dir = unique_temp_dir("codex-two-conversations");
             let cwd = dir.to_string_lossy().into_owned();
@@ -13527,6 +13532,9 @@ sleep 15
                 account.usage = Some(claude_reading(age_secs, 50, 50));
                 store.upsert_account(account).unwrap();
             }
+            if !late {
+                fs::write(dir.join("asked"), "").unwrap();
+            }
             let client = dir.join("client");
             write_executable_script(
                 &client,
@@ -13536,6 +13544,7 @@ sleep 15
 stty -echo
 echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
 if [ "$(wc -l < '{cwd}/starts')" -gt 1 ]; then
+    while [ ! -e '{cwd}/asked' ]; do sleep 0.05; done
     cat '{idle}'
     IFS= read -r line || exit 3
     printf '%s' "$line" > '{cwd}/received'
@@ -13544,21 +13553,34 @@ fi
 day=$CODEX_HOME/sessions/2026/12/22
 exec 3>>"$day/rollout-2026-12-22T12-00-00-{OLD}.jsonl" 4>>"$day/rollout-2026-12-22T13-00-00-{NEW}.jsonl"
 row() {{ printf '{{"timestamp":"%s","type":"%s","payload":{{%s}}}}\n' "$({STAMP})" "$2" "$3" >&$1; }}
-turn() {{
+began() {{
     row $1 session_meta '"id":"'$2'","cwd":"{cwd}","source":"cli","thread_source":"user","model_provider":"openai"'"$3"
+}}
+turn() {{
     row $1 event_msg '"type":"task_started","turn_id":"'$2'"'
     row $1 turn_context '"turn_id":"'$2'","cwd":"{cwd}","model":"gpt-6.3-astra","effort":"high"'
-    row $1 response_item '"type":"message","role":"user","content":[{{"type":"input_text","text":"'"$4"'"}}]'
-    row $1 event_msg '"type":"item_completed","turn_id":"'$2'","item":{{"type":"UserMessage","content":[{{"type":"text","text":"'"$4"'"}}]}}'
+    row $1 response_item '"type":"message","role":"user","content":[{{"type":"input_text","text":"'"$3"'"}}]'
+    row $1 event_msg '"type":"item_completed","turn_id":"'$2'","item":{{"type":"UserMessage","content":[{{"type":"text","text":"'"$3"'"}}]}}'
 }}
-turn 3 {OLD} '' 'Finish the export.'
+limited() {{
+    row $1 event_msg '"type":"task_complete","turn_id":"'$2'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+}}
+began 3 {OLD} ''
+turn 3 {OLD} 'Finish the export.'
 row 3 response_item '"type":"message","role":"assistant","content":[{{"type":"output_text","text":"The export is finished."}}]'
 row 3 event_msg '"type":"task_complete","turn_id":"{OLD}","last_agent_message":"The export is finished."'
-turn 4 {NEW} '{base}' 'Write the import.'
+began 4 {NEW} '{base}'
+turn 4 {NEW} 'Write the import.'
 cat '{working}'
 sleep 0.3
-row 4 event_msg '"type":"task_complete","turn_id":"{NEW}","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+limited 4 {NEW}
 cat '{limit}'
+if [ ! -e '{cwd}/asked' ]; then
+    while [ "$(wc -l < '{cwd}/starts')" -lt 2 ]; do sleep 0.05; done
+    turn 3 later 'Write the report.'
+    limited 3 later
+    : > '{cwd}/asked'
+fi
 sleep 15
 "#,
                     idle = frame_file(&dir, "idle", samples::CODEX_IDLE),
@@ -13590,11 +13612,17 @@ sleep 15
                 "{starts:?}\ntyped: {received}\nnotes: {notes}\n{}",
                 screen.as_string()
             );
-            assert_eq!(starts.len(), 2, "{seen}");
-            assert!(!starts[1].contains(&format!("resume {OLD}")), "{seen}");
+            let (count, on_screen, other, asked) = if late {
+                (3, OLD, NEW, "Write the report.")
+            } else {
+                (2, NEW, OLD, "Write the import.")
+            };
+            assert_eq!(starts.len(), count, "{seen}");
+            let last = starts[count - 1];
+            assert!(!last.contains(&format!("resume {other}")), "{seen}");
             assert!(
-                starts[1].ends_with(&format!("resume {NEW}"))
-                    || format!("{} {received} {notes}", starts[1]).contains("Write the import."),
+                last.ends_with(&format!("resume {on_screen}"))
+                    || format!("{last} {received} {notes}").contains(asked),
                 "the next login knows nothing of the work: {seen}"
             );
         }

@@ -5600,7 +5600,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // `/resume` can open one that stopped at a limit, a minute ago in another
                     // pane. Nobody has asked this login for anything there.
                     if active.native_id.replace(session.id).is_some() {
-                        failures.opened_at = SystemTime::now();
+                        failures.opened_at = Some(SystemTime::now());
                         let written = active.enters_written.get();
                         active.opening_history = Some((router.enters(), written));
                         view = ScreenView::read(&active);
@@ -9643,8 +9643,8 @@ struct FailureReader {
     wake_tx: mpsc::Sender<PtyEvent>,
     cwd: String,
     started_at: SystemTime,
-    /// When this client opened the conversation that it has open now.
-    opened_at: SystemTime,
+    /// When this client opened the conversation that it has open now, if that isn't its first.
+    opened_at: Option<SystemTime>,
     probed_output: Option<Instant>,
     probe: Option<ConversationProbe>,
     probe_finished: Option<Instant>,
@@ -9679,7 +9679,7 @@ impl FailureReader {
             wake_tx: pty.wake_tx.clone(),
             cwd: cwd.to_string(),
             started_at: pty.started_at,
-            opened_at: pty.started_at,
+            opened_at: None,
             probed_output: None,
             probe: None,
             probe_finished: None,
@@ -10090,7 +10090,8 @@ impl FailureReader {
         }
         // File modification time can change when a conversation is copied.
         // Require the failure itself to be stamped after this client started.
-        if len == 0 || failure.at_ms <= unix_ms(self.started_at.max(self.opened_at)) {
+        let since = self.opened_at.unwrap_or(self.started_at);
+        if len == 0 || failure.at_ms <= unix_ms(since) {
             return None;
         }
         match self.provider {
