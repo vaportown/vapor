@@ -29,6 +29,7 @@ use delivery::{RolloutValidation, TranscriptWatch};
 mod keeper;
 mod mode;
 mod own_login;
+mod paid;
 mod program_status;
 mod prompt;
 mod recap;
@@ -768,6 +769,7 @@ struct LivePty {
     /// When a client shrunk by [`LivePty::force_redraw`] gets its size back.
     redraw_restore: Option<Instant>,
     doubts: doubt::Doubts,
+    paid: paid::Paid,
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
     choice_audit: crate::launch_choice::Tracker,
@@ -1220,6 +1222,7 @@ impl LivePty {
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
+            paid: Default::default(),
             resumed: None,
             forks: false,
             copy_asked_at: None,
@@ -2023,7 +2026,7 @@ impl LivePty {
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
         if !self.only_opened() {
-            return state;
+            return self.paid.at_limit(state, &self.screen);
         }
         match state {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
@@ -3708,8 +3711,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut warned_reset = None;
         let mut seen_conversation_enters = router.enters();
         let mut look_at = active.started;
-        let mut check_conversation_at: Option<Instant> = None;
-        let mut check_conversation_retry_at: Option<Instant> = None;
+        // A client from Home has its prompt from the start, so nobody presses Enter there.
+        let mut check_conversation_at = Some(active.started + Duration::from_secs(2));
+        let mut check_conversation_retry_at = Some(active.started + Duration::from_secs(6));
         let mut reset_from_native_id: Option<String> = None;
         let mut pending_output = None;
         let mut last_resize_check = Instant::now();
@@ -3837,6 +3841,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if draws_again {
                 approver.withdraw_offer();
             }
+            self.stop_paid_turn(&mut active, &view, &router, &mut failures);
             if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
                 last_resize_check = Instant::now();
                 if let Some(size) = self.size_source.as_ref().and_then(|source| source())
@@ -4063,7 +4068,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // spinning on non-grace blocks.
                     let epochs = (active.screen.screen_epoch(), active.report_epoch);
                     if is_limit_state(view.classification).is_none()
-                        && active.limit_grace_elapsed()
+                        && (active.limit_grace_elapsed() || active.paid.waits())
                         && grace_reread_at != Some(epochs)
                     {
                         grace_reread_at = Some(epochs);
@@ -4404,7 +4409,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !warning
                 && park.is_none()
                 && rotation.phase() == RotationPhase::Running
-                && (!untouched || parked_transcript_failure.is_some())
+                && (!untouched
+                    || parked_transcript_failure.is_some()
+                    || active.paid.waits() && router.has_draft())
                 && active.screen.frame_complete()
                 && active.screen.drawn_since_resize()
                 && active.output_current()
@@ -4421,7 +4428,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     router.forget_draft_at(input_at_detection);
                     parked_transcript_failure = None;
                     suppressed_limit_epoch = None;
-                } else if (screen_limit.is_some() || !free && limit.reported)
+                } else if (screen_limit.is_some()
+                    || !free && (limit.reported || active.paid.waits()))
                     && quiet >= self.config.pace.idle_settle
                     && !limit.walked
                     && !limit.redeemed
@@ -4574,6 +4582,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     suppressed_limit_epoch = Some(screen_epoch);
                     continue;
                 }
+                // The seal belongs to what the window has read. From an earlier look, a message
+                // that came between the two would wait twice.
+                let source_revision = (window.as_ref())
+                    .map(|w| w.revision().clone())
+                    .or(source_revision);
+                let source_watermark = source_revision.as_ref().map(|r| r.watermark.clone());
                 let turn = window.as_ref().and_then(|w| w.for_automation());
                 let unknown_start = active.provider != ProviderKind::Antigravity
                     && active_conversation.is_some()
@@ -4653,6 +4667,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // and the agents that the answer waits for end with their client.
                 let finished = (completed.is_some() || (was_answered && launch_request.is_none()))
                     && !window.as_ref().is_some_and(|w| w.waits_for_agents());
+                if finished && active.paid.waits() {
+                    active.paid.forget_stop();
+                    view = ScreenView::read(&active);
+                    continue;
+                }
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit
@@ -4893,12 +4912,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         _ => now_secs(),
                     };
                     if self.config.auto_continue && action == stage::HandoffAction::Resume {
+                        // Credits hide the refusal, and an older one can stand there.
                         let mut wait = own_login::OwnWait::new(
                             &active.account,
                             refused_at,
                             screen_limit
+                                .filter(|_| !active.paid.waits())
                                 .and_then(|_| own_login::reset_time(&active.screen, refused_at)),
-                            attempts.refusals,
+                            attempts.refusals.max(active.paid.again()),
                         );
                         if login_blocked {
                             wait.require_recovery();
@@ -5242,7 +5263,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             };
                             self.switch_missed(&active, &mut limit, why);
                         }
-                        let notice = rotation_wait_notice(wait, &misses, own_ready, retry);
+                        let mut notice = rotation_wait_notice(wait, &misses, own_ready, retry);
+                        if active.paid.waits() && !notice.is_empty() {
+                            notice.truncate(notice.trim_end().len());
+                            notice.push_str(" Your next message uses paid credits.\r\n");
+                        }
                         // The line stays among the client's rows. One for each try would push
                         // its menu out of the pane.
                         if limit.said != notice {
@@ -7690,6 +7715,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
         let mut checked: Vec<AccountId> = Vec::new();
+        let lists = self.lists();
         loop {
             if !current() {
                 return Ok(None);
@@ -7699,9 +7725,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let mut request = req.clone();
-            // A worker starts on such a login by its name, and opens again on its own.
+            // A worker starts on a login billed per token by its name, and opens again on its
+            // own.
             let not_for_it = before.accounts.iter().filter(|login| {
-                own_login.as_ref() != Some(&login.id) && before.person_only(&self.config, login)
+                own_login.as_ref() != Some(&login.id)
+                    && (before.person_only(&self.config, login) || self.runs_less_on(login, &lists))
             });
             let not_for_it = not_for_it.map(|login| login.id.clone());
             request.exclude_accounts.extend(not_for_it);
@@ -8987,7 +9015,8 @@ impl ScreenView {
         let classification = if pty.opening_history.is_some() {
             pty.editor_state()
         } else {
-            classify_lines(provider, &lines, Some(cols), cursor)
+            let state = classify_lines(provider, &lines, Some(cols), cursor);
+            pty.paid.at_limit(state, &pty.screen)
         };
         pty.note_limit_menu(classification);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
@@ -12177,8 +12206,11 @@ mod tests {
         assert_eq!(submits(&[b"\x1b[200~one\rtwo\n", b"\x1b[201~"], false), 0);
         assert_eq!(submits(&[b"\x1b[200~one\rtwo\n\x1b[201~", b"\r"], false), 1);
         // On a limit screen or picker, an Enter answers it.
-        assert_eq!(submits(&[b"go\r"], true), 0);
-        assert_eq!(submits(&[b"\x1b[B\r"], true), 0);
+        for (keys, menu) in [("go\r", false), ("\x1b[B\r", true), ("3", true)] {
+            assert_eq!(submits(&[keys.as_bytes()], true), 0);
+            let read = TurnKeys::default().read(keys.as_bytes(), true, menu);
+            assert_eq!(read.enters, 1);
+        }
         // One Enter submits once; the next needs a new draft.
         assert_eq!(submits(&[b"go\r\r\r"], false), 1);
     }
@@ -12941,6 +12973,7 @@ mod tests {
         let _ = fs::remove_dir_all(&top);
     }
 
+    // [approvals.judge]
     /// `/cd`, a worktree, and a conversation from elsewhere take a session to a folder where
     /// nobody started it. That one needs a yes on a login of the same client, as a repository
     /// around the first folder does.
@@ -13617,6 +13650,7 @@ mod tests {
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
+            paid: Default::default(),
             resumed: None,
             forks: false,
             copy_asked_at: None,

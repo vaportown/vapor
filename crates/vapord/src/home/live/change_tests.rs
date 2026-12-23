@@ -211,4 +211,8 @@ fn a_change_stands_for_a_second_and_ends_with_the_next_work() {
     ] {
         assert_eq!(moves.live(doing.as_ref(), clock), expected, "at {clock}");
     }
+    let compacts = change(Changing::Compacting, 1_000);
+    let says = Some(Live::Changing(Changing::Compacting));
+    assert_eq!(compacts.live(None, 1_600), says);
+    assert_eq!(compacts.live(Some(&does(1_605)), 1_610), None);
 }

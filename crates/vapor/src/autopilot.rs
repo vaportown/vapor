@@ -1122,6 +1122,13 @@ fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivit
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
     use vapor_proto::ProviderKind;
     let mut above_queue = false;
+    // A short conversation leaves the rows below it empty.
+    let filled = |row: &Vec<char>| row.iter().any(|c| !c.is_whitespace());
+    let end = grid.iter().rposition(filled).map_or(0, |last| last + 1);
+    let grid = match provider {
+        ProviderKind::Codex => &grid[..end],
+        _ => above_prompt(&grid[..end]),
+    };
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
         let open_circle = provider == ProviderKind::Codex && label.starts_with('◦');
@@ -1198,6 +1205,18 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
         return LiveActivity::Working;
     }
     LiveActivity::Working
+}
+
+/// The rows above the two rules around the prompt. Claude Code lists its agents under them, and
+/// each has a mark in front, too.
+fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
+    let mut rules = (0..grid.len())
+        .rev()
+        .filter(|at| grid[*at].first() == Some(&'─'));
+    match (rules.next(), rules.next()) {
+        (Some(_), Some(top)) => &grid[..top],
+        _ => grid,
+    }
 }
 
 /// A menu read off the screen. An answer is never an authorization.
@@ -2954,6 +2973,7 @@ mod tests {
         assert!(!a.engaged());
     }
 
+    // [approvals.judge]
     #[test]
     fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
         let start = Instant::now();
@@ -3150,6 +3170,11 @@ mod tests {
                 "• Running old\n• Working (1m · esc to interrupt)\n› Thinking…",
                 "Working",
             ),
+            (
+                Claude,
+                "✻ Compacting conversation… (12s)\n\n───\n❯\n───\n  auto mode on\n\n  ⏺ main\n  ◯ general-purpose  Sort the menu",
+                "Compacting the conversation",
+            ),
         ] {
             let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
             let status = Status::working().with_working_frame(provider, &grid);
@@ -3160,6 +3185,10 @@ mod tests {
             );
             tracker.set_base(status);
             assert!(tracker.poll(start, 100, false).is_none());
+            let mut tall = grid.clone();
+            tall.resize(grid.len() + 30, vec![' '; 40]);
+            let same = Status::working().with_working_frame(provider, &tall);
+            assert_eq!(same.detail.map(|label| label.label()), Some(expected));
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()
