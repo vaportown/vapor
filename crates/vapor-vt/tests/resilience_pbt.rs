@@ -279,10 +279,8 @@ proptest! {
         let fq = read_folder_question_lines(ProviderKind::ClaudeCode, &folder_lines, 120);
         prop_assert!(fq.is_some(), "missed drifted Claude folder question: {folder_lines:#?}");
         let fq = fq.unwrap();
-        prop_assert_eq!(
-            fq.folders.as_slice(),
-            &["/tmp/vapor-fixture/project".to_string()]
-        );
+        prop_assert_eq!(fq.folder.as_deref(), Some("/tmp/vapor-fixture/project"));
+        prop_assert!(fq.repository.is_none());
         prop_assert_eq!(fq.next_step(), FolderStep::MoveDown);
         prop_assert_eq!(
             classify_claude_code_lines(&folder_lines),
