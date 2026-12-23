@@ -335,6 +335,7 @@ fn drive_loop<'a>(
 
     let mut parser = Parser::default();
     let mut parser_due = None;
+    let mut waiting_for_paste = false;
     let mut arrived = 0;
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
@@ -356,13 +357,10 @@ fn drive_loop<'a>(
                     read_at = at;
                     arrived = clock.arrived(at);
                     first = Some(parser.feed_at(&bytes, &mut inputs, arrived));
-                    parser_due = parser.waiting().then(|| {
-                        ms + if parser.wait_for_paste(&bytes) {
-                            PASTE
-                        } else {
-                            ESC
-                        }
-                    });
+                    waiting_for_paste = parser.wait_for_paste(&bytes);
+                    parser_due = parser
+                        .waiting()
+                        .then_some(ms + if waiting_for_paste { PASTE } else { ESC });
                 }
                 Event::Resized => {
                     rows = resize(host, &mut screen, &mut painter)?;
@@ -421,6 +419,12 @@ fn drive_loop<'a>(
             let before = keeper.as_ref().map(|_| screen.saved_parts());
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
+                // A separate Escape has already cancelled the paste. After silence
+                // alone, its next line could still arrive as a key.
+                let input = match input {
+                    Input::Paste(text) if waiting_for_paste => Input::PasteStopped(text),
+                    other => other,
+                };
                 screen.input_at(input, ms, arrived);
             }
             if let Some(before) = before {
@@ -1277,12 +1281,7 @@ mod tests {
     fn no_pause_in_a_paste_marker_can_press_enter() {
         let paste = b"\x1b[200~hello\rworld\x1b[201~";
         for cut in 1..paste.len() {
-            // Silence ends the body, but a split marker may still finish afterwards.
-            let marker = cut < b"\x1b[200~".len() || cut > paste.len() - b"\x1b[201~".len();
-            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE]
-                .into_iter()
-                .chain(marker.then_some(PASTE + 1))
-            {
+            for pause in [0, ESC - 1, ESC, ESC + 1, 50, PASTE - 1, PASTE, PASTE + 1] {
                 let home = HomeEvent::All(Box::new(sample::quiet()));
                 let at = 500 + pause;
                 let events = vec![
@@ -1300,6 +1299,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    // [screen.letters] [prompt.start]
+    #[test]
+    fn after_ten_seconds_of_silence_a_line_break_cannot_start_the_paste() {
+        let run = |more: &[(u64, &str)], blocked: &[u64]| {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::bytes(b"\x1b[200~one")),
+                (11_500, Event::bytes(b"\rtwo")),
+            ];
+            events.extend(more.iter().map(|&(ms, text)| (ms, Event::bytes(text))));
+            play_blocked(&Options::default(), events, 14_000, blocked)
+        };
+        let warning = "The paste stopped halfway. Enter again starts it.";
+        let first = run(&[], &[]);
+        assert!(first.requests.is_empty());
+        assert!(first.shown.contains(warning), "{}", first.shown);
+        // A slow write cannot turn a burst of line breaks into a confirmation.
+        let quick = run(&[(11_799, "\r")], &[11_500]);
+        assert!(quick.requests.is_empty());
+        for end in ["\x1b[201~", "\x1b", "\x1b[27u"] {
+            let played = run(&[(11_550, end), (11_650, "\r")], &[]);
+            assert!(!played.shown.contains(warning));
+            assert!(
+                matches!(played.requests.as_slice(),
+                    [HomeRequest::Start { prompt, .. }] if prompt == "one\ntwo"
+                ),
+                "{end:?}: {:?}",
+                played.requests
+            );
+        }
+        let again = run(&[(11_800, "\r")], &[]);
+        assert!(matches!(again.requests.as_slice(),
+            [HomeRequest::Start { prompt, .. }] if prompt == "one\ntwo"
+        ));
+    }
+
+    // [screen.letters] [queue.person-answers]
+    #[test]
+    fn an_interrupted_paste_stays_in_the_folder_search_or_answer_field() {
+        use vapor_proto::home::{Given, Reply};
+
+        let run = |open: &str, first: &str, rest: &str, end| {
+            let mut home = sample::busy();
+            home.needs.retain(|need| need.reply == Reply::Text);
+            let all = HomeEvent::All(Box::new(home));
+            play(
+                vec![
+                    (100, Event::Daemon(1, FromDaemon::Event(all))),
+                    (1_000, Event::bytes(open)),
+                    (2_000, Event::bytes(format!("\x1b[200~{first}"))),
+                    (13_000, Event::bytes(rest)),
+                    (14_000, Event::bytes(b"\r")),
+                ],
+                end,
+            )
+        };
+        // A pasted line break is a space in a single-line field.
+        for (open, first, rest, expected) in [
+            ("@folder\r", "/src", "\rsite", "/src site"),
+            ("\x06", "flaky", "\rtest", "flaky test"),
+        ] {
+            let played = run(open, first, rest, 13_500);
+            assert!(played.shown.contains(expected), "{}", played.shown);
+            assert!(
+                !played
+                    .requests
+                    .iter()
+                    .any(|r| matches!(r, HomeRequest::Open { .. } | HomeRequest::Start { .. }))
+            );
+        }
+        let answer = run("\x1b[B", "first", "\rsecond", 14_500);
+        let answers = answer
+            .requests
+            .iter()
+            .filter_map(|request| match request {
+                HomeRequest::Answer { given, .. } => Some(given),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answers, [&Given::Text("first\nsecond".into())]);
     }
 
     // [screen.letters]
