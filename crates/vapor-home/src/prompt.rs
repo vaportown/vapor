@@ -14,8 +14,7 @@ use crate::history::History;
 use crate::names::{self, Word};
 use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut,
-    wrap,
+    Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1209,7 +1208,7 @@ mod tests {
     use crate::layout::{Margins, Scroll, Stack, What};
     use crate::picker::tests::sample;
     use crate::sample::{NOW, first_run};
-    use crate::view::CellWidth;
+    use crate::view::{CHOICE, CellWidth};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, Refusal, Room};
@@ -1465,6 +1464,7 @@ mod tests {
     /// Astra in the list, with Antigravity away.
     fn drawing() -> Try {
         let mut t = Try::new();
+        crate::sample::name_models(&mut t.home);
         for model in &mut t.home.models[2].models {
             // It is 3:20pm.
             model.room = Room::UsedUp {
@@ -2295,12 +2295,12 @@ Claude A   1 session                    resets Mon 7pm   71%
         let started = "✓ Started Opus max with Ultra  ↵ open";
         assert_eq!((rows(&t), &*t.foot()), (1, started));
         t.press("x");
-        assert_eq!((rows(&t), &*t.foot()[..9]), (1, "~/src/api"));
+        assert_eq!((rows(&t), &t.foot()[..9]), (1, "~/src/api"));
         // Words that need more room, and words for somebody in another part, stand under the
         // text.
         t.press("enter");
         t.refuse("Rex isn't running. Open Rex, and press Enter again to start this session.");
-        assert_eq!((rows(&t), &*t.foot()[..9]), (3, "~/src/api"));
+        assert_eq!((rows(&t), &t.foot()[..9]), (3, "~/src/api"));
         t.press("enter");
         t.refuse("Rex isn't running.");
         assert_eq!((rows(&t), &*t.foot()), (1, "Rex isn't running."));

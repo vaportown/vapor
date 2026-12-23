@@ -5,8 +5,8 @@
 
 use vapor_core::codes::codes;
 use vapor_proto::home::{
-    Answer, Change, Changed, Chapter, Choice, Client, Curve, Effort, FIVE_HOURS, Family, Group,
-    Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
+    Answer, Change, Changed, Chapter, Choice, Client, Cost, Curve, Effort, FIVE_HOURS, Family,
+    Group, Home, LogKind, LogLine, Login, LoginState, Mission, MissionState, Model, ModelRow, Need,
     NeedKind, Outlook, Place, Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target,
     Window,
 };
@@ -880,6 +880,29 @@ fn all_of(logins: &[Login]) -> Curve {
         step: HOUR,
         ahead: ahead.collect(),
         past,
+    }
+}
+
+/// OpenCode with the names that it has for its models, and one that runs on this computer.
+pub fn name_models(home: &mut Home) {
+    let row = home
+        .models
+        .iter_mut()
+        .find(|r| r.client == Client::OpenCode);
+    let Some(ModelRow { models, .. }) = row else {
+        return;
+    };
+    let mut local = models[0].clone();
+    (local.family, local.cost) = (Family::Local, Some(Cost::Local));
+    models.push(local);
+    for model in models {
+        let name = match model.family {
+            Family::Kimi => "Kimi K2.5",
+            Family::DeepSeek => "DeepSeek V3.2",
+            Family::Mistral => "Mistral Large 3",
+            _ => "Qwen3 Coder",
+        };
+        model.name = Some(name.into());
     }
 }
 

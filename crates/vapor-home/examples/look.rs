@@ -436,6 +436,7 @@ fn people() -> Home {
         };
         (login.name, login.code) = (name.into(), code.into());
     }
+    sample::name_models(&mut home);
     if let Some(first) = home.sessions.iter_mut().find(|s| s.id == "s0") {
         first.login = Some("claude-b".into());
         first.launch = Some(Launched {
