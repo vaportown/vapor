@@ -47,10 +47,14 @@ class Session:
 
 class Person:
     def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False, **used):
-        """`used` is what these logins have used, as `home.login` takes it. With `moves`, the journey waits until sessions run the new program. Only a build without debug assertions does that. Whoever
-        makes one (`CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`) sets VAPOR_TRIAL_ASSERTIONS to `off`."""
-        if moves and os.environ.get("VAPOR_TRIAL_ASSERTIONS") != "off":
-            raise Skip("these programs were built with debug assertions, and then no session moves into an update")
+        """`used` is what these logins have used, as `home.login` takes it. With `moves`, the journey waits until sessions run
+        the new program. Whoever builds the programs as a release holds them, without debug assertions and staged by
+        `scripts/stage-runtime.sh`, sets VAPOR_TRIAL_ASSERTIONS to `off`."""
+        if os.environ.get("VAPOR_TRIAL_ASSERTIONS") != "off":
+            if not old.one_program(home.bin):
+                raise Skip("an update needs one program under the names vapor and vapord, as a release holds it, and these are two")
+            if moves:
+                raise Skip("these programs were built with debug assertions, and then no session moves into an update")
         self.home, self.old, self.target, self.system, self.screens = home, old.VERSION, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
         # The programs under test become a release. Until the update, only Rex is there.

@@ -40,11 +40,16 @@ def fetch(web, cache):
         shutil.copy2(kept, to / name)
 
 
+def one_program(folder):
+    """A release holds one program under the names `vapor` and `vapord`. The builds of the tests are two."""
+    return filecmp.cmp(folder / "vapor", folder / "vapord", shallow=False)
+
+
 def pack(web, programs):
     """Packs the programs under test as a release, and returns their version."""
     said = subprocess.run([programs / "vapor", "--version"], capture_output=True, text=True, check=True, env={"HOME": "/nowhere"}).stdout
     version = said.split()[1]
-    if not filecmp.cmp(programs / "vapor", programs / "vapord", shallow=False):
+    if not one_program(programs):
         raise SystemExit("A release holds one program under the names vapor and vapord. See scripts/stage-runtime.sh")
     name = f"vapor-v{version}-{TARGET}"
     to = web / PAGE / f"v{version}"
