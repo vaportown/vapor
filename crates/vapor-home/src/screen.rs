@@ -1046,9 +1046,11 @@ impl Screen {
             return false;
         };
         let row = &self.frame.rows[at];
-        // The search field can stay in view when the result or part of the
-        // explanation of paid summaries has scrolled away.
-        if self.focus == Which::Sessions && (row.cursor.is_some() || row.cut.missing) {
+        // The search field can stay in view without its result. Either offer of
+        // paid summaries can show a button without the price.
+        if self.focus == Which::Sessions && row.cursor.is_some()
+            || matches!(self.focus, Which::Sessions | Which::Setup) && row.cut.missing
+        {
             return false;
         }
         if self.focus == Which::Sessions && self.has_tiles() {
@@ -1134,7 +1136,7 @@ impl Screen {
             scroll.offset = offset;
             return;
         }
-        if hit.which == Which::Sessions && cut.missing {
+        if matches!(hit.which, Which::Sessions | Which::Setup) && cut.missing {
             return;
         }
         scroll.tapped = tapped;
