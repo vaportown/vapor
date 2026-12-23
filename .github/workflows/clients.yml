@@ -1,0 +1,58 @@
+# Once a day: did Claude Code, Codex, or Antigravity change under Vapor? See scripts/check-clients.py.
+name: Clients
+
+on:
+  schedule:
+    - cron: "41 10 * * *"
+  workflow_dispatch:
+  # Until this is on main, which is where a schedule runs: a push that names it.
+  push:
+    branches: [rex/ci-speed]
+
+permissions: {}
+
+concurrency:
+  group: clients-${{ github.ref }}
+
+jobs:
+  look:
+    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[clients]')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: python3 -IB scripts/check-clients.py look "$RUNNER_TEMP/clients"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clients-${{ matrix.os }}
+          path: ${{ runner.temp }}/clients/findings.json
+          retention-days: 7
+
+  tell:
+    needs: look
+    if: ${{ !cancelled() && needs.look.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/clients
+      - run: python3 -IB scripts/check-clients.py tell "$RUNNER_TEMP"/clients/*/findings.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Only main writes the issue. Elsewhere it's printed.
+          TELL: ${{ github.ref == 'refs/heads/main' && 'yes' || '' }}
