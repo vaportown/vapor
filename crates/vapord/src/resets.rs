@@ -28,7 +28,7 @@ use vapor_providers::claude_usage::ClaudeUsageReport;
 use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache::client;
 use vapor_providers::onboarding::duplicate_readiness;
-use vapor_providers::reset_eligibility::{MeterChange, reset_evidence};
+use vapor_providers::reset_eligibility::{MeterChange, ResetScope, reset_evidence};
 
 use crate::auto_claim::unattended_allowed;
 use crate::claude_login::{BrowserFactory, default_browser, local_profile, settle, tell};
@@ -579,6 +579,11 @@ impl DaemonState {
     /// Claude Code can still show the old week for a while after a successful press.
     async fn confirm(&self, row: &AccountRecord, attempt: &Attempt, bin: &str) {
         let result = key(RESULT, &row.id);
+        let scope = if attempt.confirmed_at.is_some() {
+            ResetScope::Both
+        } else {
+            ResetScope::Weekly
+        };
         let mut evidence = None;
         let mut reading = None;
         for wait in READ_AFTER {
@@ -604,7 +609,7 @@ impl DaemonState {
             let Some(change) = attempt
                 .before
                 .as_ref()
-                .and_then(|before| reset_evidence(before, &after, Self::now_secs()))
+                .and_then(|before| reset_evidence(before, &after, Self::now_secs(), scope))
             else {
                 continue;
             };

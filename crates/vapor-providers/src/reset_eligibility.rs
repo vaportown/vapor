@@ -67,30 +67,43 @@ pub fn meter_change(before: &QuotaWindow, after: &QuotaWindow) -> MeterChange {
     }
 }
 
-/// Compare the same meter on both sides of the claim. The five-hour meter
-/// can be the one that ran out while there was still plenty of week left.
+/// What Vapor knows about the reset before comparing the readings.
+#[derive(Clone, Copy)]
+pub enum ResetScope {
+    /// Vapor pressed “Weekly reset”.
+    Weekly,
+    /// Claude answered “Limits reset”. Either meter can show the change.
+    Both,
+    /// A session stopped and the person may have claimed a reset elsewhere.
+    Unknown,
+}
+
 pub fn reset_evidence(
     before: &UsageSnapshot,
     after: &UsageSnapshot,
     now: u64,
+    scope: ResetScope,
 ) -> Option<MeterChange> {
-    let (old, new) = [
-        (before.five_hour.as_ref(), after.five_hour.as_ref()),
-        (before.weekly.as_ref(), after.weekly.as_ref()),
-    ]
-    .into_iter()
-    .filter_map(|(old, new)| Some((old?, new)))
-    // A natural rollover of the other meter says nothing about this pause.
-    .filter(|(old, _)| old.resets_at_secs.is_none_or(|at| at > now))
-    .max_by_key(|(old, _)| old.used)?;
-    let new = new?;
-    if old.used == BasisPoints::ZERO
-        || old.window_secs != new.window_secs
-        || new.resets_at_secs.is_some_and(|at| at <= now)
-    {
-        return None;
+    // A meter that rolled over on its own cannot prove a claim.
+    let active = |w: &&QuotaWindow| w.resets_at_secs.is_none_or(|at| at > now);
+    let week = before.weekly.as_ref().filter(active);
+    let five = before.five_hour.as_ref().filter(active);
+    let compare = |old: Option<&QuotaWindow>, new: Option<&QuotaWindow>| {
+        let (old, new) = (old?, new.filter(active)?);
+        if old.used == BasisPoints::ZERO || old.window_secs != new.window_secs {
+            return None;
+        }
+        Some(meter_change(old, new))
+    };
+    let weekly = || compare(week, after.weekly.as_ref());
+    let five_hour = || compare(five, after.five_hour.as_ref());
+    match scope {
+        ResetScope::Both if five_hour() == Some(MeterChange::Reset) => Some(MeterChange::Reset),
+        // Pick the higher meter before reading the new values. A missing
+        // reading cannot be replaced by a fall in the other meter.
+        ResetScope::Unknown if five.map(|w| w.used) > week.map(|w| w.used) => five_hour(),
+        ResetScope::Weekly | ResetScope::Both | ResetScope::Unknown => weekly(),
     }
-    Some(meter_change(old, new))
 }
 
 fn all_usage_windows(usage: &UsageSnapshot) -> impl Iterator<Item = &QuotaWindow> {
@@ -122,7 +135,8 @@ pub fn session_renewed(
     if !room {
         return false;
     }
-    let mut changed = reset_evidence(previous, fresh, now_secs) == Some(MeterChange::Reset);
+    let mut changed =
+        reset_evidence(previous, fresh, now_secs, ResetScope::Unknown) == Some(MeterChange::Reset);
     let shared = [
         (previous.five_hour.as_ref(), fresh.five_hour.as_ref()),
         (previous.weekly.as_ref(), fresh.weekly.as_ref()),
