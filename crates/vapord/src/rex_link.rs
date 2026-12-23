@@ -48,8 +48,7 @@ pub(crate) struct Pane {
     pub(crate) block: String,
     /// The Rex session it belongs to, which is a [`Group::id`].
     pub(crate) group: String,
-    /// Absent when it runs outside every tab.
-    pub(crate) tab: Option<String>,
+    pub(crate) tab: String,
     /// Sorts the panes of a group: by tab, then top to bottom and left to right.
     pub(crate) order: u32,
     /// The label that a person gave the pane or its tab. Absent when Vapor or Rex wrote it.
@@ -382,7 +381,7 @@ fn missing(why: &str) -> bool {
 
 /// Whether nobody chose this label for its pane or tab. Rex gives most of these. Vapor's screen
 /// calls its own pane `Vapor`, and Vapor marks what it brings back after a crash of Rex.
-pub(crate) fn is_default(label: &str) -> bool {
+fn is_default(label: &str) -> bool {
     let id = label.strip_prefix("Window ");
     let id = id.or_else(|| label.strip_prefix("Block "));
     let numbered = id.is_some_and(|id| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -794,7 +793,7 @@ fn arrange(
                 layout.panes.push(Pane {
                     block: pane.block.clone(),
                     group: group.id.clone(),
-                    tab: Some(tab.id.clone()),
+                    tab: tab.id.clone(),
                     order,
                     named: named(&pane.block),
                 });

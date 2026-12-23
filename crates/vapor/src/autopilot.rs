@@ -999,25 +999,47 @@ fn codex_activity_row(row: &[char], require_timer: bool) -> bool {
     parts.next().is_none()
 }
 
-pub(crate) fn tool_activity(kind: vapor_core::activity::ToolKind) -> LiveActivity {
-    use vapor_core::activity::ToolKind;
-    match kind {
-        ToolKind::Read => LiveActivity::ReadingFiles,
-        ToolKind::Edit | ToolKind::Move | ToolKind::Delete => LiveActivity::EditingFiles,
-        ToolKind::Execute => LiveActivity::RunningCommands,
-        ToolKind::Search | ToolKind::Fetch => LiveActivity::Searching,
-        _ => LiveActivity::CallingTools,
+/// What a call of one of a client's own tools is, by the name that the client shows.
+fn tool_activity(provider: vapor_proto::ProviderKind, name: &str) -> LiveActivity {
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+    match (provider, name) {
+        (Claude, "Read") | (Codex, "read_file" | "view_image") | (Antigravity, "read_file") => {
+            LiveActivity::ReadingFiles
+        }
+        (Claude, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+        | (Codex, "apply_patch")
+        | (Antigravity, "edit_file" | "write_file") => LiveActivity::EditingFiles,
+        (Claude, "Bash" | "Monitor")
+        | (Codex, "exec" | "exec_command" | "shell" | "local_shell")
+        | (Antigravity, "run_command") => LiveActivity::RunningCommands,
+        (Claude, "Glob" | "Grep" | "LS" | "WebSearch" | "ToolSearch" | "WebFetch")
+        | (Codex, "list_dir" | "grep_files" | "web_search")
+        | (Antigravity, "search_web") => LiveActivity::Searching,
+        (
+            Claude,
+            "Agent" | "Task" | "Workflow" | "SendMessage" | "AskUserQuestion" | "TodoWrite"
+            | "ExitPlanMode" | "ScheduleWakeup" | "CronCreate",
+        )
+        | (
+            Codex,
+            "update_plan"
+            | "collaboration.spawn_agent"
+            | "collaboration.send_message"
+            | "collaboration.followup_task"
+            | "send_message_to_user_async"
+            | "request_user_input_async",
+        )
+        | (
+            Antigravity,
+            "update_steps" | "send_message" | "invoke_subagent" | "schedule" | "ask_question",
+        ) => LiveActivity::CallingTools,
+        (_, name) if name.starts_with("mcp__") => LiveActivity::CallingTools,
+        _ => LiveActivity::Working,
     }
 }
 
 fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> LiveActivity {
-    use vapor_core::activity::{Client, kind_of};
     use vapor_proto::ProviderKind;
-    let client = match provider {
-        ProviderKind::Claude => Client::ClaudeCode,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    };
     let mut above_queue = false;
     for row in grid.iter().rev().take(12) {
         let label: String = row.iter().take(96).collect();
@@ -1082,11 +1104,7 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
             return LiveActivity::CallingTools;
         }
         if let Some((name, _)) = label.split_once('(') {
-            return match kind_of(client, name.trim_end()) {
-                Some(kind) => tool_activity(kind),
-                None if name.starts_with("mcp__") => LiveActivity::CallingTools,
-                None => LiveActivity::Working,
-            };
+            return tool_activity(provider, name.trim_end());
         }
         // A newer unrecognized activity overrides old tool labels above it.
         return LiveActivity::Working;

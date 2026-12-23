@@ -57,12 +57,12 @@ fn it_shows_only_the_next_thing() {
         ..here(SignedIn, SignedIn, NotInstalled)
     };
     let list = [
-        "Add a harness to start your first session.",
+        "Add a login to start your first session.",
         "> Add Claude Code and Codex",
         "Claude Code  signed in  Add",
         "Codex        signed in  Add",
         "Antigravity  not installed  Install",
-        "Adding a harness starts a small Vapor service that runs while you are logged in to this \
+        "Adding a login starts a small Vapor service that runs while you are logged in to this \
          computer.",
     ];
     assert_eq!(shown(&new, found.clone()), list);
@@ -401,7 +401,7 @@ fn the_list_follows_what_the_person_does_elsewhere() {
     stage.finds(here(NotInstalled, SignedOut, NotInstalled));
     stage.later();
     let list = [
-        "Add a harness to start your first session.",
+        "Add a login to start your first session.",
         "Sign in to Codex",
         "Claude Code  not installed  Install",
         "> Codex        not signed in  Sign in",
@@ -447,8 +447,17 @@ fn rex_gets_a_key_after_a_yes_and_a_no_is_kept() {
     let failed = "Rex refused: the file has an error.";
     assert_eq!(stage.does(Err(failed)), "add the key");
     assert_eq!(stage.last(), failed);
-    stage.does(Ok(()));
+    stage.enter();
+    assert_eq!(stage.last(), "> Adding the key…    No");
+    stage.answers.send(Ok(())).unwrap();
+    stage.wait();
+    assert_eq!(stage.calls.recv_timeout(PATIENCE).unwrap(), "add the key");
+    assert_eq!(rows(&stage.part, &stage.home), ["> Cmd+J opens Vapor."]);
+    assert_eq!(stage.part.save(), serde_json::Value::Null);
+    stage.part.leave();
     assert!(rows(&stage.part, &stage.home).is_empty());
+    let already_set = Stage::in_rex(sample::quiet(), ready.clone(), false);
+    assert!(rows(&already_set.part, &already_set.home).is_empty());
 
     let home = sample::quiet();
     let mut part = FirstRun::without_key(ready.clone());

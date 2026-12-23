@@ -29,6 +29,8 @@ mod stand_in;
 use stand_in::{Asked, Home, serve};
 
 const PROMPT: &str = "Fix the flaky upload test";
+// The usage list also has an “Add a login…” button.
+const FIRST_RUN: &str = "Add a login to start";
 
 /// A terminal that runs the program.
 struct Window {
@@ -324,7 +326,7 @@ impl Daemon {
 
     /// Types the first prompt. This is the last step, however the login got here.
     fn first_session(&self, screen: &mut Window) {
-        screen.until(|text| !text.contains("Add a harness"));
+        screen.until(|text| !text.contains(FIRST_RUN));
         screen.press(PROMPT);
         screen.until(|text| text.contains(PROMPT));
         screen.enter_until("Started");
@@ -414,8 +416,10 @@ fn someone_in_rex_who_uses_claude_code_already_starts_a_session_in_two_steps() {
     screen.until(|text| text.contains("Add the key"));
     assert!(!settings.exists());
     screen.click("Add the key");
-    screen.until(|text| !text.contains("Cmd+J"));
+    screen.until(|text| text.contains("Cmd+J opens Vapor."));
     assert!(fs::read_to_string(settings).unwrap().contains("cmd+j"));
+    screen.press("\x1b");
+    screen.until(|text| !text.contains("Cmd+J"));
     // The key goes to the group that this prints.
     let mut key = daemon.open(&["rex", "open"]);
     assert!(key.child.wait().unwrap().success());
@@ -489,7 +493,7 @@ fn after_an_update_vapor_replaces_the_old_daemon_and_opens_in_its_group() {
     assert!(shell.child.wait().unwrap().success(), "{}", shell.text());
     shell.until(|text| text.contains(STARTS));
     let mut screen = daemon.pane.lock().unwrap().take().unwrap();
-    screen.until(|text| text.contains("Add a harness"));
+    screen.until(|text| text.contains(FIRST_RUN));
     assert_eq!(daemon.restarts(), 1);
 }
 
@@ -506,7 +510,7 @@ fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
         fs::write(&slow, "").unwrap();
         let mut hold = daemon.old_feed.lock().unwrap();
         let mut first = daemon.vapor();
-        first.until(|text| text.contains("Add a harness"));
+        first.until(|text| text.contains(FIRST_RUN));
         // The screen loses one feed reply, then sees a 404 and starts again.
         // Lose the new process's health reply in one round and its feed reply in the other.
         *hold = [None, Some(404)].into();
@@ -527,7 +531,7 @@ fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
         // VtScreen keeps the first screen's rows when Vapor leaves the alternate screen.
         // Wait for the service call and a new frame that clears the question.
         let reopened = |text: &str| {
-            !text.contains(QUESTION) && text.contains("Add a harness") && daemon.restarts() > 0
+            !text.contains(QUESTION) && text.contains(FIRST_RUN) && daemon.restarts() > 0
         };
         if enter {
             first.press("\r");

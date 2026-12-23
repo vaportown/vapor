@@ -19,6 +19,12 @@ python3 -IB scripts/test-release-manifest.py
 python3 -IB scripts/test-release-package.py
 sh scripts/test-pull-image.sh
 python3 -IB crates/vapord/src/test_agy_login.py
+# The scripts that run inside Rex. The lint jobs install Lua for them.
+if lua=$(command -v lua5.4 || command -v lua) || [[ -n "${CI:-}" ]]; then
+  for test in scripts/test-rex-*.lua; do "${lua:-lua5.4}" "$test"; done
+else
+  echo "Install Lua 5.4 to test the scripts that run inside Rex." >&2
+fi
 
 python3 -IB - <<'PY'
 import json

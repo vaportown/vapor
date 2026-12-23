@@ -357,11 +357,13 @@ impl Frame {
             .or_else(|| self.rows.iter().position(|r| r.marked))
     }
 
-    /// The row that Enter is about. A search field and what it found can both have the
-    /// highlight, and Enter then means what it found.
+    /// Enter acts on a search result. The cursor stays in the search field even
+    /// when the selected tile is out of view and Enter has no target.
     pub fn target(&self) -> Option<usize> {
-        let on = |r: &Row| r.marked || r.cursor.is_some();
-        self.rows.iter().rposition(on)
+        self.rows.iter().rposition(|row| match row.region {
+            Region::Tiles => row.y >= HEAD && row.marked,
+            _ => row.marked || row.cursor.is_some(),
+        })
     }
 }
 
@@ -460,9 +462,12 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
     let start = usize::from(margins.left) + indent - usize::from(padded(left.first()));
     // The first words of the left side matter more than the last ones of the right.
     let least = width(&left).min(8);
+    let end = edge + usize::from(padded(right.last()));
+    let mut remaining = width(&right);
+    let mut skip = 0;
     let right_at = loop {
-        let end = edge + usize::from(padded(right.last().or(left.last())));
-        let Some(first) = right.first() else {
+        let Some(first) = right.get(skip) else {
+            let end = edge + usize::from(padded(left.last()));
             shorten(&mut left, end.saturating_sub(start));
             break end;
         };
@@ -472,13 +477,15 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
             2 - usize::from(padded(Some(first)))
         };
         let blank = matches!(&first.what, What::Words(t, _) if t.as_str().trim().is_empty());
-        let at = end.saturating_sub(width(&right));
+        let at = end.saturating_sub(remaining);
         if at >= start + least + gap && !(blank && first.tap.is_none()) {
             shorten(&mut left, at - gap - start);
             break at;
         }
-        right.remove(0);
+        remaining -= usize::from(first.width);
+        skip += 1;
     };
+    right.drain(..skip);
     for (side, at) in [(&mut left, start), (&mut right, right_at)] {
         let mut x = at;
         for spot in side {
@@ -848,6 +855,16 @@ mod tests {
             "|  ● Rotate the…  4m |"
         );
         assert_eq!(drawn(line("Rotate"), 20), "|  ● Rotate       4m |");
+    }
+
+    #[test]
+    fn a_long_right_side_keeps_the_last_pieces_in_place() {
+        let line = |count| {
+            let mut right = vec![words("x"); count];
+            right.extend([words("  "), words("4m")]);
+            Line::new("", vec![words("Task")]).right(right)
+        };
+        assert_eq!(drawn(line(4096), 40), drawn(line(27), 40));
     }
 
     #[test]

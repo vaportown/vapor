@@ -1276,8 +1276,8 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Trail(args) => crate::trail::run(args).await,
         Command::Event(args) => crate::event_cli::run(&args).await,
         Command::Notification(args) => crate::notification_cli::run(&args).await,
-        Command::Presence(args) => crate::presence_cli::run(&args).await,
-        Command::Attention(args) => crate::attention_cli::run(&args).await,
+        Command::Presence(args) => Ok(crate::presence_cli::run("presence", &args)),
+        Command::Attention(args) => Ok(crate::presence_cli::run("attention", &args)),
         Command::Ask(args) => crate::notification_cli::run_ask(&args).await,
         Command::Land(args) => crate::land_cli::run(&args).await,
         Command::Msg(args) => crate::msg_cli::run(&args).await,
@@ -2013,6 +2013,7 @@ async fn run_provider(
     // A bare client command selects the first provider.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
+    let mut kept = restore.as_ref().map(|item| item.options.clone());
     let mut recoverable = task_id.is_none();
     if let Some(tid) = task_id {
         use vapor_providers::mission_receipts;
@@ -2035,6 +2036,7 @@ async fn run_provider(
         if let Some(started) = picked_for(&task) {
             config.started = Some((home, started));
         }
+        kept = crate::rex::recovery::kept_options(&task)?;
         if reopens && !task.resumes_native_conversation() {
             return Err("This task does not name a native Claude resume.".into());
         }
@@ -2120,8 +2122,10 @@ async fn run_provider(
         approvals.mode,
     );
     config.approvals = approvals;
+    if let Some(options) = &kept {
+        crate::rex::recovery::apply(&mut config, options)?;
+    }
     let resume_work = if let Some(item) = &restore {
-        crate::rex::recovery::apply(&mut config, item)?;
         crate::rex::recovery::claim(&client, &mut config, item).await?
     } else {
         false
