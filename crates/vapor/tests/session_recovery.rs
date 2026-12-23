@@ -97,10 +97,14 @@ async fn a_legacy_resume_registers_its_original_conversation_before_leasing() {
     });
     let record: vapor_proto::TaskRecord = serde_json::from_value(task.clone()).unwrap();
     assert!(!record.resumes_native_conversation());
-    for (args, claim) in [
-        (&["claude", "--task", id][..], true),
-        (&["native-resume-wrapper", id], false),
-        (&["codex", "--task", id], false),
+    // It must not run with fewer limits than its client had.
+    let mut unreadable = task.clone();
+    unreadable["facets"]["vapor.resume"]["options"] = serde_json::json!({"limits": "newer"});
+    for (args, task, claim) in [
+        (&["claude", "--task", id][..], &task, true),
+        (&["claude", "--task", id], &unreadable, false),
+        (&["native-resume-wrapper", id], &task, false),
+        (&["codex", "--task", id], &task, false),
     ] {
         // The daemon does this before it asks Rex for a pane. One opening starts once.
         assert!(allow(home.path(), id, "again").unwrap());

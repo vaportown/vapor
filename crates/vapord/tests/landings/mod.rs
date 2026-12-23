@@ -29,7 +29,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, LandRequest, LandingPhase,
     PoolEvent, ProviderKind, SessionId,
 };
-use vapor_store::landings::{InboxRow, LandingSave};
+use vapor_store::landings::{InboxRow, LandingSave, NewLanding};
 use vapord::landing::{Forge, ForgeFuture, LandError, MergeFailure, MergeFuture};
 use vapord::state::DaemonState;
 
@@ -1887,6 +1887,102 @@ async fn a_web_page_and_a_request_without_the_token_reach_no_landing_route() {
     // The person's own request, with a loopback Host, is taken.
     let own = vec![json, token, ("host", "localhost")];
     assert_eq!(send("POST", "/v1/landings".into(), own).await, 200);
+}
+
+#[tokio::test]
+async fn an_unsupported_watch_ends_on_restart_and_reports_a_queued_merge_once() {
+    for queued in [false, true] {
+        let world = World::on_disk("unsupported-watch").await;
+        let record = world.session("w1").await;
+        let muted = world.session("w2").await;
+        let db = world.state.vapor_store().unwrap();
+        // These rows predate the GitHub-only registration check.
+        let url = "https://gitlab.com/vaportown/vapor/-/merge_requests/84";
+        let state = LandingState::new(REPO, PR, url, queued, world.now);
+        let json = serde_json::to_string(&state).unwrap();
+        let mut old = NewLanding {
+            id: "old-watch",
+            host: &world.state.host_id().0,
+            repo: REPO,
+            pr: PR,
+            url,
+            merge: queued,
+            merge_method: "squash",
+            upgrade_merge: false,
+            preserve_merge: false,
+            phase: "checking",
+            state_json: &json,
+            session: Some((&record, Some("w1"))),
+        };
+        db.landing_register(&old, world.now).unwrap();
+        old.session = Some((&muted, Some("w2")));
+        db.landing_register(&old, world.now).unwrap();
+        db.inbox_reset("w2", Some(&muted), world.now).unwrap();
+        let save = LandingSave {
+            id: old.id,
+            phase: old.phase,
+            head_sha: None,
+            merge_sha: queued.then_some(SHA_A),
+            state_json: &json,
+            next_poll: Some(world.now + 600),
+        };
+        db.landing_save(&save, world.now).unwrap();
+        if queued {
+            db.landing_cancel(old.id, world.now).unwrap();
+        }
+        // An Enterprise watch waiting for a retry keeps its schedule.
+        let enterprise_url = "https://git.example/vaportown/vapor/pull/85";
+        let enterprise = LandingState::new(REPO, 85, enterprise_url, false, world.now);
+        let enterprise_json = serde_json::to_string(&enterprise).unwrap();
+        let supported = NewLanding {
+            id: "enterprise",
+            pr: 85,
+            url: enterprise_url,
+            merge: false,
+            state_json: &enterprise_json,
+            session: None,
+            ..old
+        };
+        db.landing_register(&supported, world.now).unwrap();
+        db.landing_save(
+            &LandingSave {
+                id: supported.id,
+                merge_sha: None,
+                state_json: &enterprise_json,
+                ..save
+            },
+            world.now,
+        )
+        .unwrap();
+        drop(db);
+        let mut world = world.restart().await;
+        world.tick().await;
+        let row = world
+            .state
+            .vapor_store()
+            .unwrap()
+            .landing("old-watch")
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.next_poll, None);
+        assert_eq!(row.phase, "abandoned");
+        assert_eq!(row.merge_sha.as_deref(), queued.then_some(SHA_A));
+        let (phase, detail) = world.phase(&record);
+        assert_eq!(phase, LandingPhase::Abandoned);
+        let mut world = world.restart().await;
+        world.tick().await;
+        assert_eq!(world.forge.reads(), 0);
+        assert!(world.forge.merges().is_empty() && world.forge.recalls().is_empty());
+        assert!(world.inbox(&muted).is_empty());
+        let (key, line) = world.claim("w1").await.unwrap();
+        assert_eq!(line, detail);
+        assert!(line.contains("vaportown/vapor#84") && line.contains("GitHub"));
+        assert_eq!(line.contains("merge may still go through"), queued);
+        assert_eq!(line.matches('.').count(), 1);
+        world.settle("w1", &key, "sent").await;
+        assert!(world.claim("w1").await.is_none());
+        assert_eq!(world.inbox(&record).len(), 1);
+    }
 }
 
 #[tokio::test]

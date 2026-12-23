@@ -189,7 +189,61 @@ fn drive_by(
 
 struct Save {
     screen: Saved,
+    active: bool,
     start: Option<(u64, HomeRequest)>,
+}
+
+/// Compare one read of the terminal at a time. A quit key, a moving cursor,
+/// or a daemon update must not make an older draft the newest one.
+struct Edits {
+    at: u64,
+    active: bool,
+}
+
+impl Edits {
+    fn note(
+        &mut self,
+        before: serde_json::Map<String, serde_json::Value>,
+        screen: &Screen,
+        at: Instant,
+    ) {
+        let after = screen.saved_parts();
+        if before == after {
+            return;
+        }
+        self.active = true;
+        let (Some(old), Some(new)) = (before.get("prompt"), after.get("prompt")) else {
+            return;
+        };
+        if old["field"]["text"] != new["field"]["text"]
+            || old["pick"] != new["pick"]
+            || old["pending"] != new["pending"]
+        {
+            // The two processes have different start times. Count from the read,
+            // even when the drawing thread was still waiting for the terminal.
+            let time = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let nanos = time.saturating_sub(at.elapsed()).as_nanos();
+            self.at = self
+                .at
+                .saturating_add(1)
+                .max(u64::try_from(nanos).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn save(&self, mut screen: Saved, start: Option<(u64, HomeRequest)>) -> Save {
+        screen.edited = self.at;
+        if !self.active {
+            // The first picture can be useful even before anyone types.
+            screen.parts.clear();
+        }
+        Save {
+            screen,
+            active: self.active,
+            start,
+        }
+    }
 }
 
 /// One writer orders regular saves, starts, and the last save on exit. A newer draft
@@ -201,7 +255,7 @@ fn keep(path: PathBuf, saves: Receiver<Save>, link: &dyn Link, replies: Sender<F
         {
             save = newer;
         }
-        let written = save.screen.write(&path);
+        let written = save.screen.store(&path, save.active);
         if let Some((number, request)) = save.start {
             if written.is_ok() {
                 link.ask(number, request, replies.clone());
@@ -229,6 +283,10 @@ fn drive_loop<'a>(
         screen.clock(now, utc_offset);
     };
     let saved = options.saved.as_deref().and_then(Saved::read);
+    let mut edits = Edits {
+        at: saved.as_ref().map_or(0, |s| s.edited),
+        active: false,
+    };
     let look = saved.as_ref().and_then(|s| s.look.clone());
     let look = look.filter(|l| l.terminal == options.terminal);
     let mut own = Own {
@@ -278,6 +336,7 @@ fn drive_loop<'a>(
     let mut parser = Parser::default();
     let mut parser_due = None;
     let mut arrived = 0;
+    let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
     let ended = 'ended: loop {
         let changes = clock.ms() + screen.changes_in() * 1_000;
@@ -294,6 +353,7 @@ fn drive_loop<'a>(
             let mut first = None;
             match heard {
                 Event::Bytes(at, bytes) => {
+                    read_at = at;
                     arrived = clock.arrived(at);
                     first = Some(parser.feed_at(&bytes, &mut inputs, arrived));
                     parser_due = parser.waiting().then(|| {
@@ -323,6 +383,7 @@ fn drive_loop<'a>(
                     break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
                 }
             }
+            let mut before = None;
             for input in inputs.drain(..) {
                 let arrived = first.take().unwrap_or(arrived);
                 match input {
@@ -334,10 +395,16 @@ fn drive_loop<'a>(
                         // Where the pointer or the person is doesn't matter for the next start.
                         if !matches!(input, Input::Point { .. } | Input::Focus(_)) {
                             keep_due = keep_due.or(Some(ms + KEEP));
+                            if keeper.is_some() && !matches!(input, Input::Wheel { .. }) {
+                                before.get_or_insert_with(|| screen.saved_parts());
+                            }
                         }
                         screen.input_at(input, ms, arrived);
                     }
                 }
+            }
+            if let Some(before) = before {
+                edits.note(before, &screen, read_at);
             }
             painter.theme = own.theme(options);
             event = if ms < drawn_by {
@@ -351,9 +418,13 @@ fn drive_loop<'a>(
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
             parser.settle(&mut inputs);
+            let before = keeper.as_ref().map(|_| screen.saved_parts());
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
                 screen.input_at(input, ms, arrived);
+            }
+            if let Some(before) = before {
+                edits.note(before, &screen, read_at);
             }
         }
         screen.settle(ms);
@@ -373,10 +444,10 @@ fn drive_loop<'a>(
                         {
                             starting = Some(number);
                             keep_due = None;
-                            let _ = into.send(Save {
-                                screen: screen.save(own.look(options)),
-                                start: Some((number, request)),
-                            });
+                            edits.active = true;
+                            let _ = into.send(
+                                edits.save(screen.save(own.look(options)), Some((number, request))),
+                            );
                         } else {
                             link.ask(number, request, replies.clone());
                         }
@@ -386,7 +457,11 @@ fn drive_loop<'a>(
                         let text = host.edit(&text);
                         tell_time(&mut screen);
                         rows = resize(host, &mut screen, &mut painter)?;
+                        let before = keeper.as_ref().map(|_| screen.saved_parts());
                         screen.edited(part, text);
+                        if let Some(before) = before {
+                            edits.note(before, &screen, Instant::now());
+                        }
                     }
                     Effect::Started => started = true,
                     Effect::End(exit) => break 'ended Ended::Exit(exit),
@@ -396,10 +471,7 @@ fn drive_loop<'a>(
         if keep_due.is_some_and(|due| ms >= due) {
             keep_due = None;
             if let Some(into) = &keeper {
-                let _ = into.send(Save {
-                    screen: screen.save(own.look(options)),
-                    start: None,
-                });
+                let _ = into.send(edits.save(screen.save(own.look(options)), None));
             }
         }
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
@@ -422,10 +494,7 @@ fn drive_loop<'a>(
     }
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
-        let _ = into.send(Save {
-            screen: screen.save(own.look(options)),
-            start: None,
-        });
+        let _ = into.send(edits.save(screen.save(own.look(options)), None));
     }
     Ok(ended)
 }
@@ -942,6 +1011,69 @@ mod tests {
         assert_eq!(kept.version, 8);
     }
 
+    // [screen.restart]
+    #[test]
+    fn the_last_edit_wins_even_when_an_older_screen_closes_last() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("screen.json");
+        let options = Options {
+            saved: Some(path.clone()),
+            ..Options::default()
+        };
+        let open = || show(options.clone());
+        let idle = open();
+        let older = open();
+        let newer = open();
+        let last = open();
+        // Give the reads distinct times even if the threads process them in reverse.
+        let now = Instant::now();
+        let type_at = |screen: &Show, ago, text: &str| {
+            let at = now - Duration::from_secs(ago);
+            screen
+                .input
+                .send(Event::Bytes(at, text.as_bytes().to_vec()))
+                .unwrap();
+        };
+        type_at(&older, 2, "first");
+        type_at(&newer, 1, "second");
+        newer.end(Event::End(None));
+        let kept = std::fs::read(&path).unwrap();
+        assert_eq!(
+            Saved::read(&path).unwrap().parts["prompt"]["field"]["text"],
+            "second"
+        );
+        type_at(&older, 0, "\x1b[D");
+        older.end(Event::End(Some(15)));
+        assert_eq!(std::fs::read(&path).unwrap(), kept);
+        idle.input
+            .send(Event::Daemon(
+                1,
+                FromDaemon::Event(HomeEvent::All(Box::new(sample::busy()))),
+            ))
+            .unwrap();
+        idle.end(Event::End(None));
+        assert_eq!(std::fs::read(&path).unwrap(), kept);
+
+        // A screen opened before those edits can still take over by typing.
+        type_at(&last, 0, "last");
+        last.end(Event::End(None));
+        assert_eq!(
+            Saved::read(&path).unwrap().parts["prompt"]["field"]["text"],
+            "last"
+        );
+    }
+
+    #[test]
+    fn an_untouched_screen_has_nothing_to_write() {
+        let folder = tempfile::tempdir().unwrap();
+        let options = Options {
+            saved: Some(folder.path().join("screen.json")),
+            ..Options::default()
+        };
+        show(options).end(Event::End(None));
+        assert_eq!(folder.path().read_dir().unwrap().count(), 0);
+    }
+
     #[test]
     fn it_starts_from_what_it_kept_and_learns_the_terminal_once() {
         let folder = tempfile::tempdir().unwrap();
@@ -961,6 +1093,7 @@ mod tests {
 
         let look = |options: &Options| {
             let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
+            assert!(kept.parts.is_empty(), "only the first picture was needed");
             // Some words never go to disk. Other tests are about those.
             assert_eq!(kept.home.unwrap().sessions, sample::busy().sessions);
             let look = kept.look.unwrap();
@@ -1126,6 +1259,7 @@ mod tests {
         };
         into.send(Save {
             screen: screen.save(None),
+            active: true,
             start: Some((number, request)),
         })
         .unwrap();

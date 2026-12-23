@@ -929,6 +929,52 @@ fn only_a_delayed_first_echo_can_retry_enter() {
 }
 
 #[test]
+fn a_handoff_echo_queued_at_the_deadline_still_needs_a_matching_editor() {
+    let line = "Resume the guide check";
+    let idle = vapor_vt::samples::CODEX_IDLE;
+    let echo = idle.replace("Ask Codex to do anything", line);
+    let partial = idle.replace("Ask Codex to do anything", "Resume the");
+    let question = vapor_vt::samples::CODEX_FOLDER_QUESTION;
+    for (frames, enters) in [
+        (echo.as_str(), 1),
+        (partial.as_str(), 0),
+        ("\x1b[?2026h", 0),
+        (
+            &format!("{echo}\x1b]7501;state=blocked:kind=question\x07"),
+            0,
+        ),
+        (&format!("{question}{echo}"), 0),
+        (&format!("{echo}{question}"), 0),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.draw(idle.as_bytes());
+        let queued = Cell::new(false);
+        // The wrapper resumes after the draw window with the client's read
+        // already queued. No sleep or scheduling race is needed.
+        let outcome = pty
+            .deliver_prompt_with_timing(
+                line,
+                &mut Vec::new(),
+                pace.enter_delay,
+                Duration::ZERO,
+                false,
+                || {
+                    if !written.text().is_empty() && !queued.replace(true) {
+                        tx.send(PtyEvent::Output(frames.as_bytes().to_vec()))
+                            .unwrap();
+                    }
+                    false
+                },
+            )
+            .unwrap();
+        assert_eq!(pty.enters_written.get(), enters, "{outcome:?} {frames:?}");
+        let end = if enters == 1 { "\r" } else { "" };
+        assert_eq!(written.text(), format!("{line}{end}"));
+    }
+}
+
+#[test]
 fn native_status_without_a_redraw_cannot_repeat_a_handoff_enter() {
     struct Reports {
         tx: ScriptedReader,

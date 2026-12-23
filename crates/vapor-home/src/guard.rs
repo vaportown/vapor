@@ -3,6 +3,7 @@
 
 //! Takes the terminal for the screen, and puts it back as it was, also after a crash.
 
+use crate::paint::END_FRAME;
 use crate::pictures;
 use crate::run::{Event, Host};
 use std::io::{self, Read, Write};
@@ -63,9 +64,9 @@ impl Shared {
         if self.up.swap(false, SeqCst) {
             let _ = self.terminal.restore();
             if self.pictures.load(SeqCst) {
-                let _ = self.terminal.write_now(pictures::CLEAR.as_bytes());
+                let _ = self.terminal.write_cleanup(pictures::CLEAR.as_bytes());
             }
-            let _ = self.terminal.write_now(LEAVE.as_bytes());
+            let _ = self.terminal.write_cleanup(LEAVE.as_bytes());
         }
     }
 
@@ -168,7 +169,13 @@ impl Host for Tty {
         if bytes.windows(3).any(|w| w == b"\x1b_G") {
             self.shared.pictures.store(true, SeqCst);
         }
-        self.shared.terminal.write(bytes)
+        let terminal = &self.shared.terminal;
+        let result = terminal.write(bytes);
+        if result.is_err() && bytes.ends_with(END_FRAME.as_bytes()) {
+            // Release synchronized output before any other cleanup reaches the terminal.
+            let _ = terminal.write_cleanup(END_FRAME.as_bytes());
+        }
+        result
     }
 
     fn edit(&mut self, text: &str) -> Result<String, String> {
@@ -283,6 +290,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_signal_halfway_through_a_frame_ends_it_before_clearing_pictures() {
+        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        const CHILD: &str = "VAPOR_TEST_HALF_FRAME";
+        const HALF: &str = "\x1b[?2026hhalf";
+        if std::env::var_os(CHILD).is_some() {
+            let mut tty = Tty::open().unwrap();
+            let (into, events) = channel();
+            tty.listen(into);
+            tty.write(pictures::ASK.as_bytes()).unwrap();
+            tty.write(HALF.as_bytes()).unwrap();
+            // Wait for the signal between writes so the cut is always in the same place.
+            let signal = Command::new("kill")
+                .args(["-TERM", &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(signal.success());
+            while !matches!(
+                events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Event::End(Some(_))
+            ) {}
+            assert!(tty.write(b"missing\x1b[?2026l").is_err());
+            return;
+        }
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut command = CommandBuilder::new(std::env::current_exe().unwrap());
+        command.args(["--exact", thread::current().name().unwrap(), "--nocapture"]);
+        command.env(CHILD, "1");
+        let mut child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let mut seen = Vec::new();
+        let mut buffer = [0; 1024];
+        while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            seen.extend_from_slice(&buffer[..n]);
+        }
+        assert!(child.wait().unwrap().success());
+        let seen = String::from_utf8_lossy(&seen);
+        let (_, after) = seen.split_once(HALF).unwrap();
+        assert!(
+            after.starts_with(&format!("\x1b[?2026l{}{LEAVE}", pictures::CLEAR)),
+            "{after:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_signal_restores_the_terminal_even_when_nobody_reads_the_frame() {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
         use std::sync::mpsc::channel;
@@ -296,7 +353,8 @@ mod tests {
             let (into, _events) = channel();
             tty.listen(into);
             writeln!(progress, "writing the frame").unwrap();
-            let cancelled = tty.write(&vec![b'#'; 1024 * 1024]).is_err() && tty.signal().is_some();
+            let frame = format!("\x1b[?2026h{}{END_FRAME}", "#".repeat(1024 * 1024));
+            let cancelled = tty.write(frame.as_bytes()).is_err() && tty.signal().is_some();
             writeln!(progress, "dropping the terminal").unwrap();
             drop(tty);
             // The test harness would itself print into the full terminal.
