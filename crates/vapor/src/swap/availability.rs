@@ -32,6 +32,20 @@ impl Refusal {
         }
     }
 
+    /// The reading at the refusal is up to a few minutes old and can show room. A later one
+    /// that shows a full limit says which limit it was and when it ends.
+    fn learn(&mut self, account: &AccountRecord, now: u64) {
+        let Some(fresh) = &account.usage else { return };
+        let read = fresh.observed_at_secs;
+        if read <= self.at || read > now {
+            return;
+        }
+        if let Some(end) = ranking::limit_lifts_at(account, read) {
+            self.until = end;
+            self.usage = Some(fresh.clone());
+        }
+    }
+
     /// Whether the login is open again. The daemon asks the same function about its limits.
     fn renewed(&self, account: &AccountRecord, now: u64) -> bool {
         let Some(fresh) = &account.usage else {
@@ -153,11 +167,11 @@ impl Snapshot {
     fn still_limited<T: PoolTransport>(&self, runner: &PtySessionRunner<T>) -> Vec<AccountId> {
         let mut limited = runner.limited.borrow_mut();
         limited.retain(|id, refusal| {
-            refusal.until > self.at
-                && !self
-                    .accounts
-                    .iter()
-                    .any(|row| &row.id == id && refusal.renewed(row, self.at))
+            let row = self.accounts.iter().find(|row| &row.id == id);
+            if let Some(row) = row {
+                refusal.learn(row, self.at);
+            }
+            refusal.until > self.at && !row.is_some_and(|row| refusal.renewed(row, self.at))
         });
         limited.keys().cloned().collect()
     }
@@ -797,6 +811,49 @@ mod tests {
         tx.send(pool(0, now + 604_800)).unwrap();
         watch.pending = Some(rx);
         assert!(watch.changed(Instant::now(), &runner, &current));
+    }
+
+    // [limit.wait] Vapor reads a login every few minutes, so at a refusal its reading often
+    // still shows room.
+    #[test]
+    fn a_login_whose_reading_lagged_at_the_refusal_is_back_after_its_reset() {
+        let now = 1_800_000_000;
+        let (refused, reset) = (now - 900, now - 120);
+        let window = |used, resets_at_secs, window_secs| {
+            Some(QuotaWindow {
+                used: BasisPoints(used),
+                resets_at_secs: Some(resets_at_secs),
+                window_secs,
+            })
+        };
+        let reading = |at, used, reset| UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: window(used, reset, 18_000),
+            weekly: window(4_100, now + 300_000, 604_800),
+            ..Default::default()
+        };
+        let runner = runner();
+        let mut login = account("claude:b");
+        login.provider = ProviderKind::Claude;
+        login.usage = Some(reading(refused - 170, 9_300, reset));
+        runner.note_limited(&login, refused);
+        let limited = |login: &AccountRecord, at| {
+            let pool = Snapshot {
+                accounts: vec![login.clone()],
+                at,
+                ..Default::default()
+            };
+            !pool.still_limited(&runner).is_empty()
+        };
+        // The next reading agrees with the client and names the end.
+        login.usage = Some(reading(refused + 10, 10_000, reset));
+        assert!(limited(&login, refused + 11));
+        // The five hours after that end are new, and Vapor has read them.
+        login.usage = Some(reading(reset + 60, 0, reset + 18_000));
+        assert!(
+            !limited(&login, now),
+            "a login with room stays off the list"
+        );
     }
 
     // [limit.wait] The shared limit ends long before the full week of one Claude model. The other
