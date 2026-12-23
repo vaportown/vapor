@@ -445,6 +445,48 @@ fn answer(db: &VaporStore, row: &NotificationRow, action: &str, said: Option<&st
 }
 
 #[test]
+fn only_a_choice_on_this_missions_question_carries_a_control_key() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let mut ask = question("manager");
+    ask.choices = vec!["Try again now".into(), "Pause the mission".into()];
+    let own = question_key(id, &ask.key);
+    let other = question_key("other", &ask.key);
+    let cases = [
+        (own.as_str(), "reply"),
+        (other.as_str(), "choose"),
+        ("session/w1/ask/manager", "choose"),
+        (own.as_str(), "choose"),
+    ];
+    for (i, (key, action)) in cases.into_iter().enumerate() {
+        db.open_notification(
+            by_vapor(HOST, NOW),
+            &format!("ntf_{i}"),
+            key,
+            ask.content(id),
+        )
+        .unwrap()
+        .unwrap();
+        let row = db.unresolved_notification(key).unwrap().unwrap();
+        answer(&db, &row, action, Some("Pause the mission"));
+    }
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    let answers = &seen.unread[1..];
+    assert_eq!(answers.len(), 4);
+    assert!(answers.iter().all(|e| e.text == answers[0].text));
+    assert!(answers[..3].iter().all(|e| e.key.is_none()));
+    assert_eq!(
+        answers[3].key.as_deref(),
+        Some(r#"["manager","Pause the mission"]"#)
+    );
+    assert_eq!(
+        db.mission_log(id, 1).unwrap()[0].key.as_deref(),
+        Some("ntf_3")
+    );
+}
+
+#[test]
 fn an_answer_reaches_the_log_with_the_question_that_it_closes() {
     let db = store();
     let mission = start(&db, "a");

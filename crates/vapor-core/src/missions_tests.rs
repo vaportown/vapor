@@ -171,6 +171,12 @@ impl Bed {
         self.write_about(author, kind, text, None);
     }
 
+    fn choose(&mut self, key: &str, choice: &str) {
+        let text = format!("Go on?\n\nAnswer: {choice}");
+        self.write(Author::Person, EntryKind::Answer, &text);
+        self.log.last_mut().unwrap().key = Some(serde_json::json!([key, choice]).to_string());
+    }
+
     fn write_about(&mut self, by: Author, kind: EntryKind, text: &str, session: Option<String>) {
         let seq = self.log.len() as u64 + 1;
         self.log.push(Entry {
@@ -610,8 +616,16 @@ fn the_person_can_answer_with_a_pause() {
     bed.write(
         Author::Person,
         EntryKind::Answer,
-        "It failed.\n\nAnswer: Pause the mission",
+        "Do not Pause the mission",
     );
+    bed.log.last_mut().unwrap().key = Some("ntf_1".into());
+    bed.choose("release", PAUSE);
+    bed.choose(FAILING, "Do not Pause the mission");
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Active);
+    assert_eq!(bed.manager.heard, 0);
+    bed.choose(FAILING, PAUSE);
+    bed.log.last_mut().unwrap().text = "The person chose the second option.".into();
     bed.look();
     assert_eq!(
         (bed.mission.status, bed.mission.check_at),
@@ -620,6 +634,20 @@ fn the_person_can_answer_with_a_pause() {
     assert_eq!(bed.manager.turn, None);
     bed.set(Status::Active);
     assert_eq!(bed.mission.status, Status::Active);
+}
+
+#[test]
+fn the_manager_cannot_replace_a_control_question() {
+    let mut bed = Bed::checked();
+    for key in [GROUP, FAILING] {
+        let ask = Act::Ask {
+            key: key.into(),
+            question: "Which label?".into(),
+            choices: vec![RESUME_ALL.into(), PAUSE.into()],
+        };
+        assert!(bed.act(Author::Manager, ask).is_err());
+    }
+    assert!(bed.asks.is_empty());
 }
 
 #[test]
@@ -1441,10 +1469,18 @@ fn closing_the_group_pauses_every_mission_and_asks_once() {
             assert_eq!(beds.iter().map(|b| b.asks.len()).sum::<usize>(), round);
 
             let asker = beds.iter_mut().find(|b| b.asks.len() == round).unwrap();
-            let text = format!("Go on?\n\nAnswer: {answer}");
-            asker.write(Author::Person, EntryKind::Answer, &text);
+            asker.write(Author::Person, EntryKind::Answer, "Resume all");
+            asker.choose("release", RESUME_ALL);
+            asker.choose(GROUP, "Do not Resume all");
+            asker.choose("release", LEAVE_THEM);
+            together(&mut beds);
+            assert!(beds.iter().all(|b| b.mission.status == Status::Paused));
+            assert!(beds.iter().all(|b| b.manager.group == Some(Group::Asked)));
+            let asker = beds.iter_mut().find(|b| b.asks.len() == round).unwrap();
+            asker.choose(GROUP, answer);
             together(&mut beds);
             assert!(beds.iter().all(|b| b.mission.status == status));
+            assert!(beds.iter().all(|b| b.manager.group.is_none()));
             if status == Status::Paused {
                 break;
             }

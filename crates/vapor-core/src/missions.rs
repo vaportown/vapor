@@ -634,6 +634,21 @@ pub fn shown(
 }
 
 impl<'a> View<'a> {
+    /// For a selected option the store gives us `[question key, choice]`. The log text
+    /// can contain the same words in the question or a typed reply.
+    fn answered(&self, key: &str, choice: &str) -> Option<u64> {
+        self.unread.iter().rev().find_map(|entry| {
+            if entry.seq <= self.manager.heard
+                || entry.kind != EntryKind::Answer
+                || entry.author != Author::Person
+            {
+                return None;
+            }
+            let selected: [&str; 2] = serde_json::from_str(entry.key.as_deref()?).ok()?;
+            (selected == [key, choice]).then_some(entry.seq)
+        })
+    }
+
     /// Time passed, or something happened. Nothing means that nothing changes.
     pub fn look(self) -> Option<Step> {
         let mut work = Work::new(self);
@@ -815,7 +830,7 @@ pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
     let heard = |words| {
         let asked = |v: &&View<'_>| v.manager.group == Some(Group::Asked);
         let mut asked = missions.iter().filter(asked);
-        asked.any(|v| Work::new(*v).answered(words).is_some())
+        asked.any(|v| v.answered(GROUP, words).is_some())
     };
     let (closed, before) = (any(Group::Closed), any(Group::Asked));
     let (go, stay) = (heard(RESUME_ALL), heard(LEAVE_THEM));
@@ -838,10 +853,12 @@ pub fn group(missions: &[View<'_>]) -> Vec<(String, Step)> {
     let mut asked = before;
     for view in missions {
         let mut work = Work::new(*view);
-        let answer = work.answered(RESUME_ALL).max(work.answered(LEAVE_THEM));
         match view.manager.group {
             None => continue,
             Some(_) if go || stay => {
+                let answer = view
+                    .answered(GROUP, RESUME_ALL)
+                    .max(view.answered(GROUP, LEAVE_THEM));
                 work.step.manager.heard = answer.unwrap_or(view.manager.heard);
                 if go && view.mission.status == Status::Paused {
                     // The next look takes the flag away and brings the chat back.
@@ -1265,18 +1282,8 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// The newest answer of the person that ends with these words, if it is new.
-    fn answered(&self, words: &str) -> Option<u64> {
-        let heard = self.view.manager.heard;
-        let is = |e: &&Entry| {
-            e.kind == EntryKind::Answer && e.author == Author::Person && e.text.ends_with(words)
-        };
-        let newest = self.view.unread.iter().filter(is).map(|e| e.seq).max();
-        newest.filter(|seq| *seq > heard)
-    }
-
     fn answer(&mut self) {
-        if let Some(seq) = self.answered(PAUSE) {
+        if let Some(seq) = self.view.answered(FAILING, PAUSE) {
             self.step.manager.heard = seq;
             if self.active() {
                 self.step.status = Status::Paused;
@@ -1749,8 +1756,8 @@ impl<'a> Work<'a> {
                 question,
                 choices,
             } => {
-                if key == FAILING {
-                    return Err(format!("Use another key than {FAILING}."));
+                if key == FAILING || key == GROUP {
+                    return Err(format!("Use another key than {key}."));
                 }
                 self.step.asks.push(Question {
                     key: key.clone(),

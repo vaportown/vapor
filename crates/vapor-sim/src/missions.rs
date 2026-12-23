@@ -513,7 +513,8 @@ impl Week {
                 let choice = choices.get(pick % choices.len().max(1));
                 let words = choice.map_or("Yes.", String::as_str);
                 let text = format!("{key}? {words}");
-                mission.write(now, Author::Person, EntryKind::Answer, text);
+                let entry = mission.write(now, Author::Person, EntryKind::Answer, text);
+                entry.key = choice.map(|value| serde_json::json!([key, value]).to_string());
             }
         }
     }

@@ -224,8 +224,20 @@ fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<
 }
 
 fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, String> {
+    // The log keeps the notification ID for deduplication. Only the rules get the
+    // question key and selected option in its place. Typed replies have no choice.
     conn.query_cached(
-        "SELECT seq,at,author,kind,text,session_id,request_id FROM mission_log
+        "SELECT seq,at,author,kind,text,session_id,
+           CASE WHEN kind='answer' THEN (
+             SELECT json_array(substr(n.key,length(?5)+1),json_extract(n.resolution,'$.value'))
+             FROM notifications n
+             WHERE n.id=l.request_id AND n.mission=l.mission_id AND n.session IS NULL
+               AND n.signal='manager' AND substr(n.key,1,length(?5))=?5
+               AND n.state='resolved' AND json_valid(n.resolution)
+               AND json_extract(n.resolution,'$.reason')='answered'
+               AND json_extract(n.resolution,'$.action')='choose'
+           ) ELSE request_id END
+         FROM mission_log l
          WHERE mission_id=?1 AND seq>?2 AND seq<=?3
            AND (seq<=?2+?4 OR author IN ('person','chat') OR kind='answer')
          ORDER BY seq",
@@ -234,6 +246,7 @@ fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, Stri
             mission.read_to.into(),
             mission.last_line.into(),
             UNREAD.into(),
+            question_key(&mission.id, "").into(),
         ],
     )?
     .iter()
