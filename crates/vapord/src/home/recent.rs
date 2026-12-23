@@ -4,7 +4,8 @@
 //! What the sessions in view did last.
 //!
 //! A screen says which sessions it shows. While it is open, their clients' own records are
-//! read for it. The words stay in memory and go to that screen, so never log or store one.
+//! read for it. The words stay in memory and go to that screen, so never log or store one. The
+//! start of a first request is the only exception: it names a session that a person started.
 
 use crate::http::Peer;
 use crate::state::DaemonState;
@@ -348,6 +349,11 @@ impl Place {
         let login = login.filter(|login| login.provider == self.client)?;
         Record::find(&login, &state.effective_home_dir(), &self.folder, &self.id)
     }
+}
+
+/// What the person asked first in the conversation that this session has.
+pub(super) fn first_request(state: &DaemonState, session: &str) -> Option<String> {
+    Place::at(state, session)?.find(state)?.first_request()
 }
 
 /// What was read of one session.

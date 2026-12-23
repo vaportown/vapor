@@ -711,6 +711,12 @@ impl VaporStore {
         unresolved(&guard.conn, key)
     }
 
+    /// The newest record with `key`, resolved or not.
+    pub fn newest_notification(&self, key: &str) -> Result<Option<NotificationRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        by(&guard.conn, "key = ?1 ORDER BY opened DESC LIMIT 1", key)
+    }
+
     /// One record.
     pub fn notification(&self, id: &str) -> Result<Option<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

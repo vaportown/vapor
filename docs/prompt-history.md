@@ -7,9 +7,13 @@ vapor search "installer rollback"
 vapor sessions
 ```
 
-Use `vapor search "installer rollback" --project demo` to narrow the JSON results to one project. On the Vapor screen, press Ctrl+F to search. Tab cycles through all, working, done, and closed sessions, skipping empty lists. With an empty search, press Shift+Tab to switch between Rex order and the latest updates first.
+Use `vapor search "installer rollback" --project demo` to narrow the JSON results to one project.
+
+Run `vapor` in Rex to open the screen, then press Ctrl+F to search. Tab cycles through all, working, done, and closed sessions, skipping empty lists. With an empty search, press Shift+Tab to switch between Rex order and the latest updates first.
 
 Press Enter on a session to open its pane. Check the client and folder before reopening a closed session. If it has no saved conversation, Vapor starts again with its original prompt.
+
+A session that you start by hand takes its title from the first line of your first request, with keys and passwords removed. Its client’s own title or its first chapter replaces it. A name that you give the session stays.
 
 ## Read a local record
 
