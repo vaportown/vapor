@@ -10570,21 +10570,33 @@ cat handoffs/* >> received 2>/dev/null || :
     }
 
     /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
-    /// to that folder's project. The limit that stops the turn there leaves work to go on with.
+    /// to that folder's project. The limit that stops the turn there leaves work to go on with,
+    /// and the next login gets it: in the handoff file, or as the same conversation.
     fn real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request() {
-        let takes = "stty -echo\ncat idle\n\
-             IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n";
-        let typed = claude_typed_after(
+        const REQUEST: &str = "Move the export to the new interface.";
+        let takes = r#"stty -echo
+cat idle
+IFS= read -r line || exit 3
+{
+  printf '%s\n' "$line"
+  cat handoffs/*.json
+  last=
+  for option; do
+    [ "$last" != --resume ] || cat "$CLAUDE_CONFIG_DIR"/projects/*/"$option.jsonl"
+    last=$option
+  done
+} > received 2>/dev/null || :
+"#;
+        let given = claude_typed_after(
             "claude-other-folder",
-            &claude_turn("Move the export to the new interface.", 1),
+            &claude_turn(REQUEST, 1),
             Some(".claude/worktrees/export"),
             samples::CLAUDE_LIMIT_WAIT,
             takes,
         );
-        assert!(
-            typed.contains("Resume only the interrupted request"),
-            "{typed}"
-        );
+        let start: String = given.chars().take(3000).collect();
+        assert!(given.contains(REQUEST), "{start}");
+        assert!(!given.contains("Stop after the recap"), "{start}");
     }
 
     /// Codex keeps for each login which hooks the person trusts, so the next login asks about
