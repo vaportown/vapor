@@ -322,6 +322,21 @@ pub(crate) enum Sent {
     UseV1,
 }
 
+impl super::VaporClient {
+    /// The daemon binds its socket or replaces its local file on each start.
+    /// Only the directory entry is needed, even if reports use v1.
+    pub(crate) fn daemon_marker(&self) -> Option<&Path> {
+        match self.endpoint()? {
+            #[cfg(unix)]
+            DaemonEndpoint::Unix { path } => Some(path),
+            DaemonEndpoint::Tcp { .. } if !self.reports.in_session => {
+                self.reports.token_file.as_deref()
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Reports {
     /// Reports for this process: the local token under `HOME`, and no local token at
     /// all when a session credential variable is set.
@@ -1163,6 +1178,7 @@ mod tests {
             bearer_token: Some("cloud-token".into()),
             reports: Arc::new(Reports::new(Some(cloud.path()), false, None, vec![])),
         };
+        assert_eq!(client.daemon_marker(), Some(cloud.as_ref()));
         let before = seen.lock().unwrap().len();
         client.emit_event(&started("s3")).await.unwrap();
         assert_eq!(

@@ -6,7 +6,7 @@
 //! after an account switch arrives after the switch.
 
 use std::sync::{Arc, Mutex, mpsc::SyncSender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
@@ -135,6 +135,28 @@ impl Approvals {
     }
 }
 
+/// An idle OpenCode or legacy session has no enrolled approval watch to
+/// notice a restart. Check one local entry without opening it or sending
+/// traffic. A fast restart can replace it between two checks.
+#[derive(PartialEq)]
+struct DaemonStart {
+    modified: SystemTime,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn daemon_start(client: &VaporClient) -> Option<DaemonStart> {
+    let entry = std::fs::symlink_metadata(client.daemon_marker()?).ok()?;
+    if entry.is_symlink() {
+        return None;
+    }
+    Some(DaemonStart {
+        modified: entry.modified().ok()?,
+        #[cfg(unix)]
+        inode: std::os::unix::fs::MetadataExt::ino(&entry),
+    })
+}
+
 pub(super) async fn tell(
     client: VaporClient,
     session: String,
@@ -145,6 +167,9 @@ pub(super) async fn tell(
     let mut activity: Option<Report> = None;
     let mut title: Option<Report> = None;
     let mut approvals = Approvals::default();
+    let mut start = daemon_start(&client);
+    let mut check = tokio::time::interval_at(Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let due = [activity.as_mut(), title.as_mut(), approvals.next()]
             .into_iter()
@@ -154,11 +179,25 @@ pub(super) async fn tell(
         let registering = binding.as_ref().and_then(|b| b.retry);
         let next = registering.or_else(|| due.as_ref().map(|r| r.0));
         let receive = async {
-            tokio::select! {
-                biased;
-                // Apply queued changes, including a move or exit, before restoring state.
-                message = messages.recv() => message,
-                _ = client.daemon_restarted().notified() => Some(ToDaemon::Restart),
+            loop {
+                tokio::select! {
+                    biased;
+                    // Apply queued changes, including a move or exit, before restoring state.
+                    message = messages.recv() => break message,
+                    _ = client.daemon_restarted().notified() => {
+                        start = daemon_start(&client);
+                        break Some(ToDaemon::Restart);
+                    },
+                    _ = check.tick(), if client.daemon_marker().is_some() => {
+                        // An absent entry alone doesn't mean a new daemon is ready.
+                        if let Some(now) = daemon_start(&client)
+                            && start.as_ref() != Some(&now)
+                        {
+                            start = Some(now);
+                            break Some(ToDaemon::Restart);
+                        }
+                    }
+                }
             }
         };
         let message = match next {
@@ -256,7 +295,15 @@ mod tests {
 
     async fn answer(listener: &TcpListener, path: &str, status: u16) -> serde_json::Value {
         let asked = timeout(Duration::from_secs(10), listener.accept()).await;
-        let mut stream = BufReader::new(asked.unwrap().unwrap().0);
+        reply(asked.unwrap().unwrap().0, path, status).await
+    }
+
+    async fn reply(
+        socket: impl crate::http1::Stream,
+        path: &str,
+        status: u16,
+    ) -> serde_json::Value {
+        let mut stream = BufReader::new(socket);
         let (mut line, mut length) = (String::new(), 0);
         stream.read_line(&mut line).await.unwrap();
         assert!(line.starts_with(path), "{line}");
@@ -440,6 +487,38 @@ mod tests {
         advance_retry().await;
         assert_eq!(reported(&listener, 204).await, answered);
         assert_eq!(reported(&listener, 204).await, waiting);
+        drop(says);
+        telling.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_wrapper_without_an_approval_watch_notices_a_replaced_socket() {
+        use tokio::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon");
+        let first = UnixListener::bind(&path).unwrap();
+        let client = VaporClient::new(&format!("unix://{}", path.display()), None).unwrap();
+        let (says, messages) = tokio::sync::mpsc::unbounded_channel();
+        let telling = tokio::spawn(tell(client, "s".into(), messages, Arc::default()));
+        let idle = activity(SessionActivity::Idle);
+        let status = async |listener: &UnixListener| {
+            let socket = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+            reply(socket, "POST /v1/events/emit ", 204).await
+        };
+        let (_, original) = tokio::join!(offer(&says, idle), async {
+            reply(first.accept().await.unwrap().0, "GET /v2/meta ", 404).await;
+            status(&first).await
+        });
+        // Both starts can fall within one timer tick. No report or watch fails.
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        let second = UnixListener::bind(&path).unwrap();
+        advance_retry().await;
+        assert_eq!(status(&second).await, original);
         drop(says);
         telling.await.unwrap();
     }
