@@ -651,3 +651,18 @@ eats
 ❯ 
 ────────────────────────────────────────────────────────────────────────────────
   ⏵⏵ auto mode on (shift+tab to cycle)
+=== folder
+
+────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ │ /home/tester/recipes-in/s/the-kitchens/north-team/long/rec/run/classic-folde
+ │ r-long-80x40-152434/work
+
+ Files here can run code without asking.
+ Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
