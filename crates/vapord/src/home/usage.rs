@@ -207,6 +207,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             changed: changes(state),
             uses: lock(&notes.uses).clone(),
             claims: state.claims_resets(),
+            switches: crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins),
             reserve: crate::missions::any_active(state),
         }
     });
@@ -221,6 +222,11 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let mut usage = facts.read(&history.unwrap_or_default(), now);
             let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);
+            for new in &mut usage.clients {
+                let mut before = last.iter().flat_map(|last| &last.usage.clients);
+                let said = before.find(|old| old.client == new.client);
+                new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
+            }
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -244,6 +250,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             return Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             };
         }
