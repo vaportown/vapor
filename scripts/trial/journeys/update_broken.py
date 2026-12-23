@@ -5,7 +5,7 @@
 database, the disk is full, or an old mission can't be read. Nothing is lost, and the next try works."""
 import contextlib, json, os, shutil, signal, sqlite3, subprocess, sys, time
 
-from home import MAC, Miss, comes, until
+from home import MAC, Miss, comes, signal_group, until
 from journeys import journey
 from journeys.update import came_over, now_missions, old_missions
 from update import INSTALLER, Person
@@ -75,7 +75,7 @@ def installer_killed(home):
         home.start("installer", "sh", INSTALLER, VAPOR_VERSION=f"v{me.new}", VAPOR_TARGET=me.target)
         time.sleep(takes * (moment + 0.5) / 10)
         installer = home.running.pop("installer")
-        os.killpg(installer.pid, signal.SIGKILL)
+        signal_group(installer.pid, signal.SIGKILL)
         installer.wait()
         found = home.vapor("--version").split()[1]
         home.say(f"killed after {takes * (moment + 0.5) / 10:.2f} of {takes:.2f} s: `vapor` is {found}")

@@ -7,7 +7,7 @@ import json, os, time
 import gh
 from home import until
 from journeys import journey
-from update import Person
+from update import Person, Session
 
 
 def prompts(home, session):
@@ -72,11 +72,13 @@ def other_sessions(home):
         "Clean up": [["run", "rm -rf build", "Remove the old build"], ["say", "Cleaned."], ["wait"]],
         "Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 7200]],
         "Serve the page": [["shell", "nohup sleep 900 >/dev/null 2>&1 & echo $!"], ["say", "It runs."], ["wait"]],
-        "Say hello": [["say", "Hello."], ["wait"]]})
+        "Say goodbye": [["say", "Goodbye."], ["wait"]]})
     me = Person(home, clients=("claude", "codex"))
     mine = me.session("mine", "Clean up", "claude", "--approvals", "off")
     server = me.session("server", "Serve the page")
-    over = me.session("over", "Say hello")
+    # One that ends in the person's own terminal leaves the list, in both versions. One that Vapor started stays there as closed.
+    me.act_old("/v1/dispatch", prompt="Say goodbye", cwd=str(home.root / "work"), provider="claude")
+    over = Session("over", None, home.client("Say goodbye", 40))
     full = me.session("full", "Fix the upload", "codex")
     talk = me.client(over)["id"]
     server_pid = int(until(lambda: ended(home, server), "the program in the background doesn't start")[0][1])
@@ -100,9 +102,10 @@ def other_sessions(home):
     until(lambda: any(c["session"] == full.id and c["pid"] != full.pid for c in home.clients()), lambda: f"the session at its limit doesn't go on: {full.tab.text()[-300:]}", 60)
     full.tab.picture("goes-on")
     screen.key("ctrl+f")
-    screen.sees("Closed")
+    screen.tap("Closed")
+    screen.sees("Say goodbye")
     screen.picture("closed")
-    screen.tap("Say hello")
+    screen.tap("Say goodbye")
     until(lambda: any(c["id"] == talk for c in home.clients()), "the closed session doesn't come back", 30)
     me.has(mine, server)
     me.all_well()
@@ -120,7 +123,9 @@ def real_service(home):
         me.has(*every)
         screen.picture("updated")
         screen.end()
-        home.picture("doctor", home.run("vapor", "doctor").stdout)
+        said = home.run("vapor", "doctor").stdout
+        home.picture("doctor", said)
+        home.check(f"Vapor {me.new} is running" in said, f"`vapor doctor` says {said}")
         me.go_back()
         me.has(*every)
         me.update()
@@ -264,20 +269,20 @@ def settings(home):
     def kept():
         """What the new screen says about the person's choices."""
         feed = me.feed()
-        return {"summaries": feed["summaries"], "same client": feed["usage"].get("same_client", False), "default": feed["choices"]["default"],
+        return {"default": feed["choices"]["default"], **{row["setting"]: row["on"] for row in feed["settings"]["rows"]},
                 **{login["id"]: login["state"] for login in feed["usage"]["logins"]}}
     until(lambda: all(kept()[login]["is"] != "unknown" for login in kept() if ":" in login), lambda: f"a login was never read: {kept()}", 60)
     first = kept()
     home.say("after the update:", first)
     home.check(first["claude:bea"]["is"] == "on_hold" and first["claude:bea"]["reason"] == "Kept for the talk", f"Bea's hold is {first['claude:bea']}")
-    home.check(len([login for login in first if ":" in login]) == 4, f"the logins are {list(first)[3:]}")
-    home.check(first["summaries"] == "on", f"summaries were on and are {first['summaries']}")
+    home.check(len([login for login in first if ":" in login]) == 4, f"the logins are {list(first)}")
+    home.check(first["summarize-sessions"] and not first["approve-permissions"], "summaries were on and approvals off")
     home.check((config.read_bytes(), approvals.read_bytes()) == files, "the update changed a file with settings")
     screen.picture("settings")
 
     codex, later = next(login for login in first if login.startswith("codex:")), int(time.time()) + 5 * 3600
-    home.act(do="same_client", on=True)
-    home.act(do="summaries", on=False)
+    for setting in ("claim-resets", "summarize-sessions", "other-clients"):
+        home.vapor("settings", setting, "off")
     home.act(do="login", id="claude:bea", act="resume")
     # What was read during a hold no longer counts. The next round comes within three minutes, and the row offers “Read again”.
     home.act(do="login", id="claude:bea", act="read_again")
@@ -292,7 +297,8 @@ def settings(home):
     home.picture("logins-in-the-old-version", json.dumps(was, indent=1))
     home.say("config.toml after the way back:", [line for line in config.read_text().splitlines() if line not in CONFIG.splitlines()])
     me.update()
-    until(lambda: kept() == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
+    until(lambda: {**kept(), "other-clients": False} == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)
+    home.check(not kept()["other-clients"], "a session may go on with another client again, although the person had turned that off", finding="37 of the rehearsal")
     home.check((config.read_bytes(), approvals.read_bytes()) == files, f"a file with settings isn't what it was: {config.read_text()}")
     me.all_well()
 
@@ -326,7 +332,7 @@ def now_missions(me):
 
 
 def came_over(me, cake):
-    """Each old mission is there once. One with a date goes on, and every other one waits for the person."""
+    """Each old mission is there once. One with a date goes on, and every other one waits for the person, who hears why."""
     home, now, found = me.home, time.time(), now_missions(me)
     home.picture("missions-after-the-update", json.dumps([list(found.values()), me.feed()["needs"]], indent=1))
     for name, words in (("paint", "It had no next date"), ("bell", "It had no next date"), ("news", "names Vapor Forum"), ("photos", "no longer checks for spare capacity"), ("plants", "")):
@@ -336,6 +342,8 @@ def came_over(me, cake):
     home.check(state == "resting" and now < links["next_check"] <= now + DAY, f"“links” is {links}")
     home.check(found["cake"][0] == "resting" and found["cake"][2]["next_check"] == cake, f"“cake” is {found['cake']}, and should go on at {cake}")
     home.check("tax" not in found or found["tax"][0] == "archived", f"“tax” had ended and is {found.get('tax')}")
+    needs = json.dumps(me.feed()["needs"])
+    home.check("3 missions wait for you to resume them" in needs and "A mission lost its usage limits" in needs, f"the queue doesn't name the missions that wait: {needs}")
     for name, (_, _, mission) in found.items():
         lines = [json.dumps(line, sort_keys=True) for line in mission.get("log") or []]
         home.check(len(lines) == len(set(lines)), f"the log of “{name}” has a line twice: {lines}")
@@ -376,21 +384,27 @@ def missions(home):
     me.all_well()
 
 
-# What an agent runs at the end of its pass, when it needs the person's answer to go on.
-ASKS = """vapor ask --no-wait 'Which colour?' --choice crimson --choice azure | python3 -I -c '
-import json, os, sys
-wake = json.load(sys.stdin)["notification"]["mission_next_wake"]
-print(json.dumps({"run_id": os.environ["VAPOR_TASK_ID"], "result": "The gate is sanded.", "goals": [], "next_wake": wake}))' |
-vapor mission checkpoint --json-stdin"""
+def checkpoint(result, wake='{"kind": "manual"}'):
+    """The command that ends a mission's pass in 0.7.85."""
+    return """python3 -I -c 'import json, os, sys
+print(json.dumps({"run_id": os.environ["VAPOR_TASK_ID"], "result": "%s", "goals": [], "next_wake": %s}))' | vapor mission checkpoint --json-stdin""" % (result, wake)
+
+
+def asks(question, *choices, result):
+    """The same for a pass that needs the person's answer to go on."""
+    return " ".join([f"vapor ask --no-wait '{question}'", *(f"--choice {choice}" for choice in choices), "|", checkpoint(result, 'json.load(sys.stdin)["mission_next_wake"]')])
 
 
 @journey("missions.list", "queue.answer-once", limit=290)
 def missions_at_work(home):
-    """During the update, one mission's session works, and another mission waits for an answer. Its result and the answer arrive once."""
+    """During the update, two missions have a session at work, and two wait for an answer. Each result and each answer arrives once,
+    whichever version it comes to."""
     home.approvals("off")
     home.plan(**{
+        "Paint the gate": [["shell", asks("Which colour?", "crimson", "azure", result="The gate is sanded.")], ["say", "Asked for the colour."], ["wait"]],
+        "Build the fence": [["shell", asks("Which wood?", "birch", "cedar", result="The posts stand.")], ["say", "Asked for the wood."], ["wait"]],
         "Write the page": [["work", 280, "Writing"]],
-        "Paint the gate": [["shell", ASKS], ["say", "Asked for the colour."], ["wait"]]})
+        "Mend the roof": [["work", 280, "Mending"]]})
     home.set("manager", [{"when": "crimson", "status": "The gate gets its colour.", "next_check": 3600, "done": False, "actions": []}])
     me = Person(home)
     door = home.root / "src/door"
@@ -398,41 +412,64 @@ def missions_at_work(home):
     home.run("git", "init", "-q", door)
 
     def its_pass(name, brief):
+        """Starts the mission's first session. Returns the client in it."""
         home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", "--every", str(DAY))
         home.vapor("mission", "wake", name)
         return until(lambda: next((call["pid"] for call in home.calls("prompt") if f"Mission: {brief}" in call["prompt"]), None),
-                     lambda: f"no session starts for “{name}”: {home.vapor('mission', 'passes', name)}", 90)
+                     lambda: f"no session starts for “{name}”: {home.vapor('mission', 'passes', name)}", 60)
 
     def ran(pid):
         return [(call["code"], call["text"]) for call in home.calls("program ended") if call["pid"] == pid]
-    gate = its_pass("gate", "Paint the gate")
-    code, words = until(lambda: ran(gate), "the question isn't asked", 30)[0]
-    home.check(code == 0, f"the pass of “gate” couldn't end: {words}")
-    page = its_pass("page", "Write the page")
+
+    def goes_on(pid, *steps):
+        home.tell(next(c["session"] for c in home.clients() if c["pid"] == pid), "steps", steps=[*steps, ["say", "Done with it."], ["wait"]])
+
+    def lines(name, words):
+        return [line for line in now_missions(me)[name][2]["log"] if words in json.dumps(line)]
+    for name, brief in (("gate", "Paint the gate"), ("fence", "Build the fence")):
+        asker = its_pass(name, brief)
+        code, words = until(lambda: ran(asker), f"“{name}” asks nothing", 30)[0]
+        home.check(code == 0, f"the pass of “{name}” couldn't end: {words}")
+    page, roof = its_pass("page", "Write the page"), its_pass("roof", "Mend the roof")
 
     screen = me.update()
     found = now_missions(me)
     home.picture("missions-after-the-update", json.dumps([list(found.values()), me.feed()["needs"]], indent=1))
-    home.check(found["page"][2]["workers"] and "goes on as w1" in json.dumps(found["page"][2]), f"the session at work isn't the mission's worker: {found['page']}")
-    screen.sees("Which colour?", "crimson")
+    for name in ("page", "roof"):
+        home.check(found[name][2]["workers"] and "goes on as w1" in json.dumps(found[name][2]), f"the session at work isn't the mission's worker: {found[name]}")
+    screen.sees("Which colour?", "crimson", "Which wood?")
     screen.picture("missions-at-work")
     screen.tap("crimson")
     screen.misses("Which colour?")
-
-    def lines(name, words):
-        return [line for line in now_missions(me)[name][2]["log"] if words in json.dumps(line)]
     until(lambda: lines("gate", "crimson"), lambda: f"the answer isn't in the mission's log: {now_missions(me)['gate']}")
     until(lambda: any("crimson" in call["prompt"] for call in home.calls("manager turn")), "no manager hears of the answer", 60)
-    home.tell(next(c["session"] for c in home.clients() if c["pid"] == page), "steps", steps=[
-        ["shell", "echo '{}' | vapor mission checkpoint --json-stdin"], ["shell", "vapor mission log --result 'The page is written.'"], ["say", "The page is done."], ["wait"]])
+    goes_on(page, ["shell", "echo '{}' | vapor mission checkpoint --json-stdin"], ["shell", "vapor mission log --result 'The page is written.'"])
     _, words = until(lambda: ran(page), "the session at work doesn't go on", 30)[0]
     home.check("vapor mission log --result" in words, f"the old command doesn't name the new one: {words}")
     until(lambda: ran(page)[1:], "the result isn't written")
     until(lambda: lines("page", "The page is written."), lambda: f"the result isn't in the log: {now_missions(me)['page']}")
+    screen.end()
+
+    me.go_back()
+    asked = json.loads(home.vapor("notification", "ls"))["notifications"]
+    home.say("after the way back the queue has:", [n["title"] for n in asked])
+    wood = [n["id"] for n in asked if n["title"] == "Which wood?"]
+    home.check(len(wood) == 1 and "Which colour?" not in json.dumps(asked), f"after the way back the queue has {[n['title'] for n in asked]}")
+    home.vapor("notification", "answer", wood[0], "--choose", "birch")
+    goes_on(roof, ["shell", checkpoint("The roof is tight.")])
+    code, words = until(lambda: ran(roof), "the session at work doesn't go on in the old version", 30)[0]
+    home.check(code == 0, f"the pass of “roof” couldn't end in the old version: {words}")
+
+    screen = me.update()
+    until(lambda: lines("fence", "birch") and lines("roof", "The roof is tight."),
+          lambda: f"the logs miss the answer or the result from the old version: {now_missions(me)['fence']} {now_missions(me)['roof']}")
     time.sleep(5)
-    home.picture("missions-in-the-end", json.dumps(list(now_missions(me).values()), indent=1))
-    home.check(len(lines("gate", "Answer: crimson")) == 1, f"the answer stands in the log {len(lines('gate', 'Answer: crimson'))} times")
-    home.check(len(lines("page", "The page is written.")) == 1, f"the result stands in the log {len(lines('page', 'The page is written.'))} times")
+    home.picture("missions-in-the-end", json.dumps([list(now_missions(me).values()), me.feed()["needs"]], indent=1))
+    for name, words in (("gate", "The gate is sanded."), ("gate", "Answer: crimson"), ("fence", "The posts stand."), ("fence", "Answer: birch"),
+                        ("page", "The page is written."), ("roof", "The roof is tight.")):
+        home.check(len(lines(name, words)) == 1, f"“{words}” stands in the log of “{name}” {len(lines(name, words))} times")
+    passes = [call["prompt"][:40] for call in home.calls("prompt") if "Mission: " in call["prompt"]]
+    home.check(len(passes) == 4, f"four missions had one session each, and these started: {passes}")
     screen.picture("missions-in-the-end")
     me.all_well()
 
