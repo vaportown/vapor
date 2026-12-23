@@ -14,7 +14,7 @@ use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, for_new_work, leaves_reserve, lifts_at,
     operator_hold, rank_key, reserve_holders,
 };
-use vapor_core::usage_outlook::{Forecast, Meter, RECENT, USUAL, curves, forecast, left, speed};
+use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
 use vapor_proto::home::{
     Change, Client, ClientUse, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window,
 };
@@ -116,6 +116,7 @@ impl Facts {
                 size: 1.0,
                 slides: codex,
                 parked: state == LoginState::Parked,
+                stays: row.is_separate(),
                 limited_until,
                 claim_after,
                 claim_cooldown: if codex { AUTO_CLAIM_COOLDOWN_SECS } else { 0 },
@@ -180,7 +181,7 @@ impl Facts {
         };
         let mut grouped = logins.clone();
         grouped.sort_by_key(place);
-        let forecast = self.forecast(&meters, now);
+        let forecast = forecast(&meters, now, self.reserve, self.crosses);
         let groups = grouped.chunk_by(|a, b| a.client == b.client);
         let clients = groups.map(|logins| {
             let mine = logins[0].client;
@@ -198,21 +199,6 @@ impl Facts {
             logins: grouped,
             curve: forecast.curve,
         }
-    }
-
-    /// The work of a client that has only separate logins stays there, and none comes to it.
-    fn forecast(&self, meters: &[Meter], now: Secs) -> Forecast {
-        let mut all = forecast(meters, now, self.reserve, self.crosses);
-        let moving = self.rows.iter().filter(|row| !row.is_separate());
-        let moving: BTreeSet<Client> = moving.map(|row| client(row.provider)).collect();
-        let meters = meters.iter().cloned();
-        let (mixed, alone): (Vec<_>, Vec<_>) = meters.partition(|m| moving.contains(&m.client));
-        if self.crosses && !alone.is_empty() {
-            all.clients = forecast(&mixed, now, self.reserve, true).clients;
-            let alone = forecast(&alone, now, self.reserve, false).clients;
-            all.clients.extend(alone);
-        }
-        all
     }
 
     /// When each reset that this login can claim expires, and whether Vapor claims it by
@@ -1256,8 +1242,8 @@ mod tests {
         assert_eq!(ends(true, false), [Some(8), Some(27), Some(56), Some(56)]);
         // Without these moves, each client has its own work only.
         assert_eq!(ends(false, false), [Some(8), Some(93), None, None]);
-        // Nothing comes to a separate login of Codex.
-        assert_eq!(ends(true, true)[..2], [Some(8), Some(93)]);
+        // A separate login of Codex does its own work only, and all the others go on.
+        assert_eq!(ends(true, true), [Some(8), Some(93), Some(45), Some(93)]);
     }
 
     #[test]

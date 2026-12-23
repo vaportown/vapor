@@ -40,6 +40,7 @@ fn meter(id: &str, readings: Vec<UsageReading>) -> Meter {
         size: 1.0,
         slides: id.starts_with("Codex"),
         parked: false,
+        stays: false,
         limited_until: 0,
         claim_after: 0,
         claim_cooldown: 0,
@@ -975,7 +976,12 @@ proptest! {
             other => panic!("{other:?}"),
         };
         let [moves, stays] = [true, false].map(|crosses| forecast(&meters, NOW, false, crosses));
-        for said in [&moves, &stays] {
+        let mut some = meters.clone();
+        for meter in &mut some {
+            meter.stays = meter.client == Client::ALL[0];
+        }
+        let some = forecast(&some, NOW, false, true);
+        for said in [&moves, &stays, &some] {
             let all = end(&said.all);
             for (client, own) in &said.clients {
                 let known = meters.iter().filter(|m| m.client == *client);
