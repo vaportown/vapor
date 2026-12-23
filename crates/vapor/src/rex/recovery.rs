@@ -262,10 +262,55 @@ async fn restore_with_earlier_host(
     Ok(settings.continue_work && task.state == TaskState::Working && task.attention.is_none())
 }
 
+/// The same allowlist as a checkpoint, even if Rex recovery is off. A board choice
+/// is resolved only once the lease is known. The spawn report supplies that result.
+pub(crate) fn for_registration(config: &RunnerConfig) -> Options {
+    let mut own = config.clone();
+    own.started = None;
+    let login = vapor_proto::AccountId(String::new());
+    if let Some(options) = options::capture(&own, own.provider, &login, None) {
+        return options;
+    }
+    // An unknown client flag must never discard the person's limits on automatic help.
+    own.extra_args.clear();
+    own.model = None;
+    options::capture(&own, own.provider, &login, None).expect("no client arguments")
+}
+
+/// Options belonging to one program are not arguments to another after a switch.
+pub(crate) fn launched_options(
+    saved: &Options,
+    original: ProviderKind,
+    provider: ProviderKind,
+    launch: Option<&vapor_proto::dispatch::Launched>,
+) -> Options {
+    let mut next = saved.clone();
+    if original != provider {
+        next.model = None;
+        next.effort = None;
+        next.approval = None;
+        next.sandbox = None;
+        next.mode = None;
+    }
+    if let Some(launch) = launch {
+        next.model = (!launch.model.is_empty()).then(|| launch.model.clone());
+        next.effort = launch.effort.map(|level| level.name().to_owned());
+        if options::arguments(provider, &next).is_none() {
+            next.model = None;
+            next.effort = None;
+        }
+    }
+    next
+}
+
 /// The options that a lost session's client ran with. Vapor opens it again with them, so that
 /// answers that were off stay off.
 pub(crate) fn kept_options(task: &TaskRecord) -> Result<Option<Options>, String> {
-    let kept = task.facets.get(RESUME_FACET).and_then(|r| r.get("options"));
+    let kept = task
+        .facets
+        .get(RESUME_FACET)
+        .and_then(|r| r.get("options"))
+        .or_else(|| task.facets.get(vapor_providers::session_options::FACET));
     kept.map(|kept| serde_json::from_value(kept.clone()))
         .transpose()
         .map_err(|_| "Vapor cannot read the saved client options.".into())
@@ -299,6 +344,73 @@ pub(crate) fn apply(config: &mut RunnerConfig, opts: &Options) -> Result<(), Str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // [sessions.options] [approvals.off]
+    #[test]
+    fn registration_keeps_limits_even_with_an_option_that_cannot_be_replayed() {
+        for unknown in [false, true] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+            config.approvals.mode = ApprovalMode::Off;
+            config.native_auto_review = false;
+            config.auto_approve_folder = false;
+            config.auto_continue = false;
+            config.auto_followup = false;
+            config.primer = false;
+            config.extra_args = vec![
+                "--model".into(),
+                "opus".into(),
+                "--effort".into(),
+                "xhigh".into(),
+            ];
+            if unknown {
+                config
+                    .extra_args
+                    .extend(["--unknown".into(), "private".into()]);
+            }
+            let saved = for_registration(&config);
+            assert!(!json!(saved).to_string().contains("private"));
+            let mut next = RunnerConfig::new(ProviderKind::Claude, "/work");
+            next.approvals.mode = ApprovalMode::Auto;
+            next.native_auto_review = true;
+            next.auto_approve_folder = true;
+            next.auto_continue = true;
+            next.auto_followup = true;
+            next.primer = true;
+            apply(&mut next, &saved).unwrap();
+            assert_eq!(next.approvals.mode, ApprovalMode::Off);
+            assert!(!next.native_auto_review && !next.auto_approve_folder && !next.auto_continue);
+            assert!(!next.auto_followup && !next.primer);
+            if !unknown {
+                assert_eq!(next.extra_args, config.extra_args);
+            }
+        }
+    }
+
+    // [sessions.options]
+    #[test]
+    fn a_board_launch_supplies_the_model_and_level_for_the_next_opening() {
+        use vapor_proto::home::{Client, Effort};
+        let kind = ProviderKind::Claude;
+        let mut config = RunnerConfig::new(kind, "/work");
+        config.approvals.mode = ApprovalMode::Off;
+        let flags = for_registration(&config);
+        let ran = vapor_proto::dispatch::Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Xhigh),
+            changed: false,
+        };
+        let saved = launched_options(&flags, kind, kind, Some(&ran));
+        let mut next = RunnerConfig::new(kind, "/work");
+        apply(&mut next, &saved).unwrap();
+        assert_eq!(
+            next.extra_args,
+            ["--model", "claude-opus-5-6", "--effort", "xhigh"]
+        );
+        let switched = launched_options(&saved, kind, ProviderKind::Codex, None);
+        assert!(switched.model.is_none() && switched.effort.is_none());
+        assert_eq!(switched.permissions, "off");
+    }
 
     #[test]
     fn a_session_opens_again_with_the_limits_that_it_had() {
