@@ -198,7 +198,8 @@ async fn a_running_session_keeps_its_record() {
     // One that this daemon opened keeps it also when nothing runs in it.
     let (chat, _) = session(&state, "chat", Some(("m-1", Role::Chat))).await;
     let mut task = state.get_task(&chat).unwrap();
-    task.facets.insert("vapor.initial_provider".into(), true.into());
+    task.facets
+        .insert("vapor.initial_provider".into(), true.into());
     state.hold_tasks().upsert(task);
     assert!(!attach(&chat, "three", own).await);
     assert!(vapor_providers::mission_receipts::claim(
