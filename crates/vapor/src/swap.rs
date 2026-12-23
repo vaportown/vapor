@@ -2586,6 +2586,22 @@ impl Drop for InboxAtExit<'_> {
     }
 }
 
+/// The project in which `profile` keeps Claude conversation `id` of a session that started in
+/// `cwd`. `/cd` and a worktree move the conversation to another one. A project has the name that
+/// its folder's path becomes in a profile, so that name can stand for the path.
+fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    let usual = claude::slug_for_cwd(cwd);
+    if claude::conversation_path(profile, &usual, id).is_file() {
+        return usual;
+    }
+    let found = claude::find_conversation_anywhere(&[profile.to_owned()], id);
+    let folder = found.as_ref().and_then(|found| found.path.parent());
+    let name = folder
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    name.map_or(usual, str::to_owned)
+}
+
 /// Supplemental files that belong to a conversation once its launch is accepted.
 struct ConversationCarry {
     source: PathBuf,
@@ -2599,7 +2615,7 @@ impl ConversationCarry {
         claude::stage_conversation_files(
             &self.source,
             &self.target,
-            cwd,
+            &project_of(&self.source, &self.source_id, cwd),
             &self.source_id,
             &self.target_id,
         )
@@ -7772,7 +7788,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A login removed from the pool since leaves its copy, if any, where it was.
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
-        let project = self.project_of(&source, id);
+        let project = project_of(&source, id, &self.config.cwd);
         let placement = if client == ProviderKind::Codex {
             vapor_providers::codex::place_conversation(&source, &target, id, now)?
         } else {
@@ -7792,24 +7808,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         self.pending_carries
             .borrow_mut()
-            .extend(carry.stage(&project));
+            .extend(carry.stage(&self.config.cwd));
         Ok(())
-    }
-
-    /// The project in which `profile` keeps Claude conversation `id`. `/cd` and a worktree move
-    /// it away from the folder that the session started in. A project's name is what its
-    /// folder's path becomes in a profile, so it can stand for that path.
-    fn project_of(&self, profile: &Path, id: &str) -> String {
-        let usual = claude::slug_for_cwd(&self.config.cwd);
-        if claude::conversation_path(profile, &usual, id).is_file() {
-            return usual;
-        }
-        let found = claude::find_conversation_anywhere(&[profile.to_owned()], id);
-        let folder = found.as_ref().and_then(|found| found.path.parent());
-        let name = folder
-            .and_then(Path::file_name)
-            .and_then(|name| name.to_str());
-        name.map_or(usual, str::to_owned)
     }
 
     fn keep_conversation_files(&self) {

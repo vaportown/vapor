@@ -664,7 +664,7 @@ async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() 
             },
         }
     );
-    let no = reopen_inner(&state, "one", "later", None, true)
+    let no = reopen_inner(&state, "one", "later", None, true, None)
         .await
         .unwrap_err();
     assert!(no.1.contains("session changed"));

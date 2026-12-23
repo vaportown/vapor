@@ -226,6 +226,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             &rex_link::random(),
             None,
             mission_of(&task).is_none(),
+            None,
         )
         .await?;
         let Some(block) = state.get_task(&id).and_then(|task| task.rex_block) else {
