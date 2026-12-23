@@ -399,6 +399,61 @@ pub struct Recent {
     pub more: bool,
 }
 
+/// What goes on at this moment. The daemon sends it for what a screen shows, also for what has
+/// only a row there, and keeps it only in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Now {
+    /// The ID that the rest of the feed uses for the same row.
+    pub id: String,
+    /// The most important thing first. A row shows as many as fit. Empty when nothing is known,
+    /// and when it only waits.
+    pub live: Vec<Live>,
+}
+
+/// One thing that goes on. Its words come from a client's own record or screen, so they go to a
+/// screen that shows its row and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Live {
+    /// The session itself changes. This one stands alone.
+    Changing(Changing),
+    /// A named piece of work with a count: a workflow, a list of steps, or a test run.
+    Steps { name: String, done: u32, of: u32 },
+    /// A pull request that `vapor land` watches.
+    Pull {
+        number: u64,
+        state: PullState,
+        passed: u32,
+        checks: u32,
+    },
+    /// What the client does now, such as `Editing usage.rs`.
+    Doing(String),
+    /// Agents, commands, and tasks that run beside the turn.
+    Beside(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Changing {
+    /// It moves to the login with this [`Login::id`].
+    Login(String),
+    /// The client shortens its conversation.
+    Compacting,
+    /// Vapor brings its pane and its conversation back.
+    Reopening,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullState {
+    Checking,
+    /// Its checks passed, and the merge or a review is still to come.
+    Ready,
+    Failed,
+    Merged,
+    ClosedUnmerged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Moment {
     pub at: Secs,
@@ -791,9 +846,13 @@ pub struct Home {
     /// [`HomeRequest::Look`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<Recent>,
+    /// What goes on in the rows in view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<Now>,
 }
 
-/// Short lists travel whole. Sessions, chapters, and what a session did last travel one by one.
+/// Short lists travel whole. Sessions, chapters, what a session did last, and what goes on now
+/// travel one by one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HomeChange {
@@ -831,6 +890,9 @@ pub struct HomeChange {
     /// New words of the sessions in view. An earlier screen passes over them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<Recent>,
+    /// The rows in view where something else goes on since. An earlier screen passes over them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<Now>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -880,6 +942,7 @@ impl Home {
                 typed: None,
             },
             recent: Vec::new(),
+            live: Vec::new(),
         }
     }
 
@@ -899,6 +962,7 @@ impl Home {
             self.sessions.retain(|s| !change.gone.contains(&s.id));
             self.chapters.retain(|c| !change.gone.contains(&c.session));
             self.recent.retain(|r| !change.gone.contains(&r.session));
+            self.live.retain(|n| !change.gone.contains(&n.id));
         }
         for chapter in change.chapters {
             let same =
@@ -912,6 +976,12 @@ impl Home {
             match self.recent.iter_mut().find(|r| r.session == recent.session) {
                 Some(old) => *old = recent,
                 None => self.recent.push(recent),
+            }
+        }
+        for now in change.live {
+            self.live.retain(|n| n.id != now.id);
+            if !now.live.is_empty() {
+                self.live.push(now);
             }
         }
         fn put<T>(old: &mut T, new: Option<T>) {
@@ -983,6 +1053,12 @@ impl Home {
                 .filter(|r| self.recent(&r.session).map(|old| old.seq) != Some(r.seq))
                 .cloned()
                 .collect(),
+            live: next
+                .live
+                .iter()
+                .filter(|n| self.live(&n.id) != n.live)
+                .cloned()
+                .collect(),
         };
         let nothing = HomeChange {
             version: change.version,
@@ -998,6 +1074,12 @@ impl Home {
     /// What this session did last, once a screen looked at it.
     pub fn recent(&self, session: &str) -> Option<&Recent> {
         self.recent.iter().find(|r| r.session == session)
+    }
+
+    /// What goes on in the row with this ID, while a screen shows it. Empty when nothing is known.
+    pub fn live(&self, id: &str) -> &[Live] {
+        let now = self.live.iter().find(|n| n.id == id);
+        now.map_or(&[], |now| &now.live)
     }
 }
 
@@ -1096,13 +1178,18 @@ pub enum HomeRequest {
         #[serde(default, skip_serializing_if = "is_false")]
         confirm: bool,
     },
-    /// The sessions whose tile or preview is in view, open or closed. It replaces the last one,
-    /// and an empty one stops the reading. The feed then has a [`Recent`] for each of them.
+    /// The sessions that are in view, open or closed. It replaces the last one, and an empty one
+    /// stops the reading.
     ///
     /// The daemon forgets it with the feed, so a screen sends it again after each
     /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
     Look {
+        /// Their tile or preview is in view. The feed has a [`Recent`] and a [`Now`] for each.
         sessions: Vec<String>,
+        /// Only their row is in view. The feed has a [`Now`] for each. An earlier daemon passes
+        /// over them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rows: Vec<String>,
     },
     /// Makes sure that Vapor's own screen is open in Rex.
     Show {
@@ -1303,7 +1390,8 @@ mod tests {
             serde_json::from_str(include_str!("../fixtures/home-recent-v1.json")).unwrap();
         let look: HomeRequest = serde_json::from_value(wire["look"].clone()).unwrap();
         let sessions = vec!["s0".into(), "s13".into()];
-        assert_eq!(look, HomeRequest::Look { sessions });
+        let rows = vec!["s5".into()];
+        assert_eq!(look, HomeRequest::Look { sessions, rows });
         assert_eq!(serde_json::to_value(&look).unwrap(), wire["look"]);
         let event: HomeEvent = serde_json::from_value(wire["event"].clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), wire["event"]);
@@ -1348,6 +1436,58 @@ mod tests {
         next.recent.remove(0);
         home.apply(home.change_to(&next).unwrap()).unwrap();
         assert!(home.recent("s0").is_none() && home.recent("s13").is_some());
+    }
+
+    #[test]
+    fn what_a_session_is_doing_travels_apart_from_what_it_did() {
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/home-recent-v1.json")).unwrap();
+        let event: HomeEvent = serde_json::from_value(wire["live"].clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire["live"]);
+        let HomeEvent::Change(change) = event else {
+            panic!()
+        };
+        let mut home = Home::empty();
+        home.sessions = vec![session("s0", "Fix the flaky upload test")];
+        home.apply(*change).unwrap();
+        let pull = |state, passed| Live::Pull {
+            number: 596,
+            state,
+            passed,
+            checks: 7,
+        };
+        let lines = [
+            Live::Steps {
+                name: "review-sdk-plan".into(),
+                done: 4,
+                of: 8,
+            },
+            pull(PullState::Checking, 2),
+            Live::Doing("Editing usage.rs".into()),
+            Live::Beside(12),
+        ];
+        assert_eq!(home.live("s0"), lines);
+        let moves = [Live::Changing(Changing::Login("claude:tal".into()))];
+        assert_eq!(home.live("s5"), moves);
+        assert_eq!(home.live("s6"), [Live::Changing(Changing::Compacting)]);
+        assert_eq!(home.live("s7"), [Live::Changing(Changing::Reopening)]);
+        assert_eq!(home.live("s8"), []);
+
+        // A line replaces the last one whole, and an empty one takes it away.
+        let mut next = home.clone();
+        next.live[0].live = vec![pull(PullState::Merged, 7)];
+        next.live[1].live.clear();
+        let change = home.change_to(&next).unwrap();
+        assert_eq!(change.live, next.live[..2]);
+        home.apply(change).unwrap();
+        assert_eq!(home.live("s0"), [pull(PullState::Merged, 7)]);
+        assert_eq!((home.live("s5"), home.live.len()), (&[][..], 3));
+
+        // It leaves with its session.
+        next = home.clone();
+        next.sessions.clear();
+        home.apply(home.change_to(&next).unwrap()).unwrap();
+        assert_eq!(home.live("s0"), []);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::view::{Group, Head, Tap};
 use proptest::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
-use vapor_proto::home::{HomeChange, Login, LoginState, NeedKind, Recent, Reply};
+use vapor_proto::home::{HomeChange, Live, Login, LoginState, NeedKind, Now, Recent, Reply};
 
 /// A part that shows one row for each item and writes down what reaches it.
 #[derive(Default)]
@@ -1497,7 +1497,7 @@ fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
         .effects()
         .into_iter()
         .map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions }) => sessions,
+            Effect::Ask(_, HomeRequest::Look { sessions, .. }) => sessions,
             other => panic!("{other:?}"),
         });
     let first = asked.next();
@@ -1544,23 +1544,46 @@ fn the_daemon_reads_only_the_sessions_in_view() {
     assert_eq!(looks(&mut stage, 6_100), Some(Vec::new()));
 }
 
+#[test]
+fn a_row_that_comes_back_into_view_shows_no_old_line() {
+    let mut stage = Stage::full();
+    looks(&mut stage, 1_000).unwrap();
+    let live = vec![Live::Doing("Editing usage.rs".into())];
+    let id = "s1".to_owned();
+    stage.screen.home.live.push(Now { id, live });
+    // The tiles stay in view, and then they don't.
+    assert_eq!(looks(&mut stage, 2_000), None);
+    assert_eq!(stage.screen.home.live("s1").len(), 1);
+    stage.screen.resize(80, 24);
+    looks(&mut stage, 3_000);
+    assert_eq!(looks(&mut stage, 3_100), Some(Vec::new()));
+    assert_eq!(stage.screen.home.live("s1"), []);
+}
+
 // [screen.fast]
 #[test]
 fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
     let mut stage = Stage::full();
     let say = |stage: &mut Stage, ms| {
         stage.version += 1;
-        let recent = Recent {
-            session: "s1".into(),
-            seq: stage.version,
-            moments: Vec::new(),
-            more: false,
-        };
-        let change = HomeChange {
+        let mut change = HomeChange {
             version: stage.version,
-            recent: vec![recent],
             ..HomeChange::default()
         };
+        // What a session did and what it is doing often travel apart.
+        if stage.version.is_multiple_of(2) {
+            change.recent.push(Recent {
+                session: "s1".into(),
+                seq: stage.version,
+                moments: Vec::new(),
+                more: false,
+            });
+        } else {
+            change.live.push(Now {
+                id: "s1".into(),
+                live: vec![Live::Beside(2)],
+            });
+        }
         stage.event(HomeEvent::Change(Box::new(change)), ms);
         (stage.screen.stale, stage.screen.wake_at())
     };
@@ -1573,9 +1596,10 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
     assert!(stage.screen.stale);
     stage.screen.frame();
     assert_eq!(stage.screen.wake_at(), None);
-    assert_eq!(stage.screen.home.recent.len(), 1);
-    assert_eq!(stage.screen.save(None).home.unwrap().recent, []);
-    assert_eq!(stage.screen.home.recent.len(), 1);
+    let saved = stage.screen.save(None).home.unwrap();
+    assert_eq!((saved.recent, saved.live), (Vec::new(), Vec::new()));
+    let kept = &stage.screen.home;
+    assert_eq!((kept.recent.len(), kept.live.len()), (1, 1));
     // The person works in another window for a while, and comes back.
     stage.screen.input(Input::Focus(false), 6_000);
     assert_eq!(say(&mut stage, 6_010), (false, Some(7_250)));

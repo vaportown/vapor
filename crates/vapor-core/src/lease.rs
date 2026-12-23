@@ -557,6 +557,18 @@ impl PoolLedger {
         Some(row.clone())
     }
 
+    /// Saves what the person decided about a login's files and sessions. It stays the same login,
+    /// so a reading that is under way still counts for it.
+    pub fn set_account_sharing(
+        &mut self,
+        id: &AccountId,
+        sharing: vapor_proto::Sharing<'_>,
+    ) -> Option<AccountRecord> {
+        let (_, account) = self.accounts.get_mut(id)?;
+        account.set_sharing(sharing);
+        Some(account.clone())
+    }
+
     /// Removes an account from the ledger.
     ///
     /// - Returns `Err(RemoveAccountError::NotFound)` if `id` does not exist.
@@ -977,6 +989,23 @@ mod tests {
             has_queued_images: false,
             ttl_secs: 60,
         }
+    }
+
+    #[test]
+    fn a_choice_about_sharing_leaves_the_login_and_its_readings_alone() {
+        use vapor_proto::Sharing;
+        let mut ledger = PoolLedger::new();
+        let row = make_account("claude:b", ProviderKind::Claude);
+        let id = row.id.clone();
+        ledger.upsert_account(row.clone());
+        let before = ledger.account_revisions();
+        let mut saved = ledger.set_account_sharing(&id, Sharing::Separate).unwrap();
+        assert_eq!(saved.sharing(), Sharing::Separate);
+        assert_eq!(ledger.account_revisions(), before);
+        saved.set_sharing(Sharing::Undecided);
+        assert_eq!(saved, row);
+        let gone = AccountId("claude:gone".into());
+        assert_eq!(ledger.set_account_sharing(&gone, Sharing::Kept), None);
     }
 
     #[test]
