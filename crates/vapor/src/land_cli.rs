@@ -508,6 +508,15 @@ fn github_dot_com(row: &Value) -> bool {
 
 /// Report the follow-up read. A separate merge queue can outlive auto-merge.
 fn cancelled(left: &Value, merging: bool) -> String {
+    if left["session_only"] == true {
+        let mut text = String::from(
+            "This session stopped watching. Other callers still follow the pull request.",
+        );
+        if merging || left["merge_queued"] == true {
+            text.push_str(" A queued merge can still go through.");
+        }
+        return text;
+    }
     let by_hand = if github_dot_com(left) {
         let repo = terminal_safe(left["repo"].as_str().unwrap_or(""));
         let pr = left["pr"].as_u64().unwrap_or(0);
@@ -1197,6 +1206,15 @@ mod tests {
         let text = cancelled(&github, true);
         assert!(text.contains("merge queue"), "{text}");
         assert!(!text.contains("does not merge on its own"));
+    }
+
+    #[test]
+    fn leaving_a_shared_watch_does_not_suggest_disabling_another_callers_merge() {
+        let left = json!({"phase":"abandoned", "session_only":true, "merge_queued":true,
+            "url":"https://github.com/a/b/pull/1","repo":"a/b","pr":1});
+        let text = cancelled(&left, true);
+        assert!(text.contains("Other callers"), "{text}");
+        assert!(!text.contains("--disable-auto"), "{text}");
     }
 
     #[test]
