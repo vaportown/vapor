@@ -1086,6 +1086,43 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     Ok(week.kinds)
 }
 
+#[test]
+fn a_jumping_clock_cannot_refill_the_mission_budget() -> Result<(), String> {
+    for (level, limit, window) in [(Level::Free, 6, HOUR), (Level::Low, 1, 6 * HOUR)] {
+        let mut week = Week::new(0, true);
+        for (_, room) in &mut week.logins {
+            *room = level;
+        }
+        let start = T0 + 120;
+        week.missions[0].write(
+            start,
+            Author::Vapor,
+            EntryKind::Problem,
+            "A check failed.".into(),
+        );
+        // Only the manager sees the clock jump. The simulation measures elapsed time.
+        for minute in 0..16 {
+            week.now = start + minute * MINUTE;
+            let wall = if minute % 2 == 0 {
+                week.now
+            } else {
+                week.now - 8 * HOUR
+            };
+            week.look(0, |view| View { now: wall, ..view }.look())?;
+            if let Some((id, _)) = week.missions[0].run {
+                week.look(0, |view| {
+                    View { now: wall, ..view }.ended(id, Outcome::Limit)
+                })?;
+            }
+        }
+        assert_eq!(week.missions[0].manager.turns, limit);
+        week.now = start + window;
+        week.look(0, |view| view.look())?;
+        assert_eq!(week.missions[0].manager.turns, limit + 1);
+    }
+    Ok(())
+}
+
 // [missions.next-check] [missions.start-once]
 #[test]
 fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {

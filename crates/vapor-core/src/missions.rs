@@ -92,7 +92,7 @@ pub struct Manager {
     pub turn: Option<Turn>,
     /// How many turns there were.
     pub turns: u64,
-    /// When the turns of the last hour began.
+    /// When the last hour's turns counted against the limit, oldest first.
     pub began: Vec<Secs>,
     /// When a turn last used the reserve.
     pub reserve_at: Option<Secs>,
@@ -572,8 +572,9 @@ impl Manager {
 
     /// Until when this mission may not use the reserve again.
     fn reserve_free(&self, now: Secs) -> Option<Secs> {
-        let last = self.reserve_at.filter(|at| *at <= now);
-        last.map(|at| at + RESERVE).filter(|at| *at > now)
+        self.reserve_at
+            .map(|at| at.saturating_add(RESERVE))
+            .filter(|at| *at > now)
     }
 
     /// Whether a worker of this mission is busy in the mission's folder.
@@ -1552,7 +1553,6 @@ impl<'a> Work<'a> {
                     self.wait = Some(at);
                     return;
                 }
-                manager.reserve_at = Some(now);
                 (login, true)
             }
             Room::Empty { until } => {
@@ -1574,9 +1574,14 @@ impl<'a> Work<'a> {
             self.wait = Some(now + HOUR / 2);
             return;
         };
+        // A clock correction must neither erase a turn nor backdate a new one.
+        let charged = now.max(manager.began.last().copied().unwrap_or_default());
+        manager.began.retain(|at| now.saturating_sub(*at) < HOUR);
+        manager.began.push(charged);
+        if reserve {
+            manager.reserve_at = Some(charged);
+        }
         manager.turns += 1;
-        manager.began.retain(|at| within_hour(now, *at));
-        manager.began.push(now);
         let mut why = reasons(due, &waking);
         let omitted = mission
             .last_line
@@ -1609,14 +1614,11 @@ impl<'a> Work<'a> {
         // What the person writes after a failure is a reason to try again.
         let news = unread.iter().filter(person).any(|e| e.seq > trouble.read);
         let retry = trouble.retry_at.filter(|at| !news && *at <= now + 6 * HOUR);
-        let lately: Vec<Secs> = manager
+        let hour = manager
             .began
             .iter()
-            .copied()
-            .filter(|at| within_hour(now, *at))
-            .collect();
-        let hour =
-            (lately.len() >= TURNS_AN_HOUR).then(|| lately[lately.len() - TURNS_AN_HOUR] + HOUR);
+            .nth_back(TURNS_AN_HOUR - 1)
+            .map(|at| at.saturating_add(HOUR));
         let writing = unread
             .iter()
             .filter(person)
@@ -1956,10 +1958,6 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
 /// Whether this long has gone by since then. If the clock went back, it has.
 fn passed(now: Secs, then: Secs, long: Secs) -> bool {
     now < then || now - then >= long
-}
-
-fn within_hour(now: Secs, at: Secs) -> bool {
-    !passed(now, at, HOUR)
 }
 
 /// Whether text can be typed into a client as one line. Clients open a file picker at `@`.

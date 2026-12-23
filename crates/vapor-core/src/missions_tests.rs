@@ -678,6 +678,43 @@ fn a_mission_gets_six_turns_an_hour() {
 }
 
 #[test]
+fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    let first = bed.now;
+    for _ in 1..6 {
+        bed.ends(Outcome::Limit);
+    }
+    // The daemon stopped during the sixth turn. A problem calls for another.
+    bed.seen.turn = None;
+    bed.now -= 2 * HOUR;
+    bed.write(Author::Vapor, EntryKind::Problem, "A check failed.");
+    bed.look();
+    assert_eq!(bed.manager.turn, None);
+    assert_eq!(bed.mission.check_at, Some(first + HOUR));
+    bed.wait(first + HOUR - bed.now);
+    assert_eq!(bed.turn().id, 7);
+}
+
+#[test]
+fn a_reserve_turn_still_counts_when_the_clock_is_restored() {
+    let mut bed = Bed::checked();
+    let first = bed.now;
+    bed.now -= 8 * HOUR;
+    bed.seen.room = Room::Reserve(login("a"));
+    bed.write(Author::Vapor, EntryKind::Problem, "A check failed.");
+    bed.look();
+    assert!(bed.turn().reserve);
+    bed.ends(Outcome::Limit);
+    assert!(!bed.manager.may_use_reserve(bed.now - HOUR));
+    bed.wait(8 * HOUR);
+    assert_eq!(bed.manager.turn, None);
+    assert_eq!(bed.mission.check_at, Some(first + 6 * HOUR));
+    bed.wait(6 * HOUR);
+    assert!(bed.turn().reserve);
+}
+
+#[test]
 fn a_mission_uses_the_reserve_once_in_six_hours() {
     let mut bed = Bed::new();
     bed.seen.room = Room::Reserve(login("a"));
