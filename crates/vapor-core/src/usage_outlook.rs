@@ -9,7 +9,7 @@
 //! the time come in as arguments, so the same history always gives the same line.
 
 use crate::ranking::RESERVE_ENDS_SECS;
-use vapor_proto::home::{Client, Login, LoginState, Outlook, Secs};
+use vapor_proto::home::{Client, Outlook, Secs};
 use vapor_proto::{BasisPoints, QuotaWindow, UsageReading};
 
 pub mod curves;
@@ -267,22 +267,6 @@ pub fn login_name<'a>(
     } else {
         format!("{client} {show}")
     }
-}
-
-/// Percent left over all of a client's logins that are signed in and not on hold, each
-/// counted by the tightest limit that every model shares.
-pub fn client_left(logins: &[Login], client: Client) -> Option<u8> {
-    let left: Vec<u32> = logins
-        .iter()
-        .filter(|l| l.client == client)
-        .filter(|l| !matches!(l.state, LoginState::SignedOut | LoginState::OnHold { .. }))
-        .filter_map(|l| {
-            let shared = l.windows.iter().filter(|w| w.only.is_none());
-            shared.map(|w| u32::from(w.left)).min()
-        })
-        .collect();
-    let count = u32::try_from(left.len()).ok().filter(|n| *n > 0)?;
-    u8::try_from(left.iter().sum::<u32>() / count).ok()
 }
 
 fn percent(used: BasisPoints) -> f64 {
@@ -826,9 +810,15 @@ pub fn clock(at: Secs, now: Secs, utc_offset: i32) -> String {
 pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
     match at.saturating_sub(now) {
         0 => "now".into(),
-        HOUR..DAY | WEEK.. => clock(at, now, utc_offset),
-        _ => about(at, now, utc_offset),
+        DAY..WEEK => about(at, now, utc_offset),
+        _ => countdown(at, now).unwrap_or_else(|| clock(at, now, utc_offset)),
     }
+}
+
+/// `in 44m`. Nothing from the moment when the minutes round up to an hour.
+fn countdown(at: Secs, now: Secs) -> Option<String> {
+    let minutes = (at.saturating_sub(now) + 30) / 60;
+    (minutes < 60).then(|| format!("in {}m", minutes.max(1)))
 }
 
 /// The same where a row has only a few cells for it: `2:10p` today, `Thu 9a` or `Sat 6:42p`
@@ -866,11 +856,8 @@ pub fn back(at: Secs, now: Secs, utc_offset: i32) -> String {
 
 /// A time that is estimated: `in 44m`, `7pm`, or `Sat 10pm`.
 pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
-    let minutes = (at.saturating_sub(now) + 30) / 60;
-    if minutes < 60 {
-        return format!("in {}m", minutes.max(1));
-    }
-    Wall::new(at, utc_offset, HOUR as i64).words(now, utc_offset)
+    let hour = || Wall::new(at, utc_offset, HOUR as i64).words(now, utc_offset);
+    countdown(at, now).unwrap_or_else(hour)
 }
 
 /// The same time with its day, also today: `Fri 3:59am`.

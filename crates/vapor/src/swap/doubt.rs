@@ -26,7 +26,7 @@ pub(super) struct Doubts {
     /// The last redraw, until it is known whether it helped.
     open: Option<Doubt>,
     /// [`VtScreen::unread_moves`] when a state of the client was last read from the picture.
-    moves: Option<u64>,
+    moves: u64,
     /// When the record is read next, and the limit that it told of last.
     record: Option<(Instant, Option<u64>)>,
 }
@@ -86,7 +86,7 @@ impl LivePty {
         let works = at_work(view.classification);
         let moves = self.screen.unread_moves();
         if asks || works || view.at_empty_prompt {
-            self.doubts.moves = Some(moves);
+            self.doubts.moves = moves;
         }
         let says = self.reported.as_ref().and_then(ReportedStatuses::activity);
         let state = self.reported.as_ref().map_or(0, |reports| reports.changes);
@@ -106,49 +106,60 @@ impl LivePty {
                 limit
             }
         };
-        let control = || {
-            let read = self.doubts.moves.filter(|read| *read != moves)?;
-            Some((ScreenDoubt::Control, read))
-        };
-        limit.map(|at| (ScreenDoubt::Limit, at)).or_else(control)
+        let control =
+            (self.doubts.moves != moves).then_some((ScreenDoubt::Control, self.doubts.moves));
+        limit.map(|at| (ScreenDoubt::Limit, at)).or(control)
+    }
+
+    /// Gives a client that draws its screen again its whole `size` back, once it is time.
+    pub(super) fn regains(&mut self, size: TermSize) -> bool {
+        let due = self.redraw_restore.is_some_and(|at| Instant::now() >= at);
+        if due {
+            self.redraw_restore = None;
+            self.resize(size);
+        }
+        due
     }
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// Has the client draw its whole screen again when it contradicts Vapor's picture of it.
-    /// Nobody's keys and no half frame may stand in between. Returns whether it does.
+    /// No half frame may stand in between, and no keys of the person, who doesn't see the next
+    /// client before it takes over. Returns whether it does.
     pub(super) fn look_again(
         &self,
-        active: &mut LivePty,
+        client: &mut LivePty,
         view: &ScreenView,
-        router: &InputRouter,
+        person: Option<&InputRouter>,
         limit: impl FnOnce(&LivePty) -> Option<u64>,
     ) -> bool {
-        if !active.screen.frame_complete()
-            || !active.screen.drawn_since_resize()
-            || !active.output_current()
-            || active.redraw_restore.is_some()
+        if !client.screen.frame_complete()
+            || !client.screen.drawn_since_resize()
+            || !client.output_current()
+            || client.redraw_restore.is_some()
         {
             return false;
         }
         let now = Instant::now();
-        let doubt = active.doubt(view, limit, now);
-        if let Some((why, helped)) = active.doubts.note(doubt, now) {
+        let doubt = client.doubt(view, limit, now);
+        if let Some((why, helped)) = client.doubts.note(doubt, now) {
             self.emit_event(PoolEvent::ScreenRedrawn(vapor_proto::ScreenRedrawn {
                 session_id: self.config.session_id.clone(),
-                account_id: active.account.id.clone(),
-                provider: active.provider,
+                account_id: client.account.id.clone(),
+                provider: client.provider,
                 why,
                 helped,
                 at_secs: now_secs(),
             }));
         }
         let quiet = Duration::from_millis(INBOX_PERSON_QUIET_MS);
-        let typing = router.has_draft() || router.since_last_typed().is_some_and(|ago| ago < quiet);
-        if typing || !active.doubts.due(self.config.pace.idle_settle, now) {
+        let typing = person.is_some_and(|router| {
+            router.has_draft() || router.since_last_typed().is_some_and(|ago| ago < quiet)
+        });
+        if typing || !client.doubts.due(self.config.pace.idle_settle, now) {
             return false;
         }
-        active.force_redraw(self.size.get());
+        client.force_redraw(self.size.get());
         true
     }
 }
