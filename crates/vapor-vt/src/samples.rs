@@ -112,7 +112,7 @@ pub const ANTIGRAVITY_WORKING: &str = "\x1b[2J\x1b[H⣷  Generating...\r\n──
 pub const ANTIGRAVITY_FOLDER_QUESTION: &str = "\x1b[2J\x1b[HAccessing workspace:\r\n\r\n/tmp/vapor-fixture/project\r\n\r\nDo you trust the contents of this project?\r\n\r\n> Yes, I trust this folder\r\n  No, exit\r\n\r\n  ↑/↓ Navigate · enter Confirm";
 
 /// Antigravity asking to run a command: `AntigravityState::CommandApprovalPrompt`.
-pub const ANTIGRAVITY_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[HRequesting permission for:\r\n   ls\r\n\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow in this conversation\r\n  3. Yes, and always allow for commands like 'ls'\r\n  4. No, cancel\r\n\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
+pub const ANTIGRAVITY_COMMAND_APPROVAL: &str = "\x1b[2J\x1b[HCommand\r\n────────────────────────────────────────\r\nRequesting permission for:\r\n   ls\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. Yes, and always allow in this conversation\r\n  3. Yes, and always allow for commands like 'ls'\r\n  4. No, cancel\r\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\r\nesc to cancel         auto · Gemini 4 Carbon · medium";
 
 /// Claude Code asking to run [`APPROVAL_COMMAND`], pointer on "Yes": read by
 /// [`crate::read_approval_request`]. Allowing it once takes Enter.

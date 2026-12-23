@@ -238,7 +238,8 @@ impl ApprovalRequest {
 
     /// Whether only the last rows of the menu were read, and none of what is above them is
     /// certain.
-    fn only_its_end(&self) -> bool {
+    #[must_use]
+    pub fn only_its_end(&self) -> bool {
         matches!(self.unclear, Some(OFF_SCREEN | UNREADABLE))
     }
 }
@@ -503,10 +504,10 @@ const MAX_CHOICES: usize = 6;
 const MAX_WRAPPED_ROWS: usize = 16;
 
 /// One choice of a menu.
-struct Choice<'a> {
+pub(crate) struct Choice<'a> {
     label: &'a str,
-    pointed: bool,
-    row: usize,
+    pub(crate) pointed: bool,
+    pub(crate) row: usize,
 }
 
 /// The choices of a menu that waits for an answer to a request.
@@ -531,7 +532,7 @@ fn unpointed(row: &str, pointer: char) -> (bool, &str) {
 
 /// The choices above `end`, numbered from one: `<pointer?><n>. <label>`. Any other row
 /// belongs to the choice above it.
-fn numbered<'a>(rows: &[&'a str], end: usize, pointer: char) -> Option<Vec<Choice<'a>>> {
+pub(crate) fn numbered<'a>(rows: &[&'a str], end: usize, pointer: char) -> Option<Vec<Choice<'a>>> {
     let mut found: Vec<Choice<'a>> = Vec::new();
     let mut next = None;
     let mut wrapped = 0;
@@ -1919,7 +1920,7 @@ fn field_label(text: &str) -> Option<(&str, &str)> {
 
 /// Whether `above` ends near enough to the edge that `below` may be the rest of it,
 /// wrapped: its first word would not have fit after `above`.
-fn may_wrap_into(above: &str, below: &str, cols: usize) -> bool {
+pub(crate) fn may_wrap_into(above: &str, below: &str, cols: usize) -> bool {
     let next = reach(below.split_whitespace().next().unwrap_or_default());
     reach(above.trim_end()) + 1 + next + WRAP_SLACK > cols
 }

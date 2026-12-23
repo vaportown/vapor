@@ -622,14 +622,12 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
 }
 
 #[test]
-fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
+fn approval_notice_for_an_unknown_menu_ends_with_the_menu() {
     use vapor_vt::samples::ANTIGRAVITY_COMMAND_APPROVAL as MENU;
     let (mut pty, _reader, written, _) = idle_handoff_client();
     pty.provider = ProviderKind::Antigravity;
-    let incomplete = MENU.replace(
-        "Requesting permission for:",
-        "────────────────────────────────────────\r\nRequesting permission for:",
-    );
+    // Only its end says that the client waits. No approval has this first choice.
+    let unknown = MENU.replace("Yes, run command", "Run it");
     for replace in [false, true] {
         let start = Instant::now();
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
@@ -659,8 +657,9 @@ fn approval_notice_for_a_clipped_menu_ends_with_the_menu() {
                     _ => panic!("expected session status"),
                 })
         };
-        pty.draw(incomplete.as_bytes());
-        assert!(ScreenView::read(&pty).approval.is_none());
+        pty.draw(unknown.as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(view.approval.is_none() && view.menu);
         assert_eq!(poll(&mut pty, 0, &mut output), None);
         assert_eq!(
             poll(&mut pty, 1, &mut output),

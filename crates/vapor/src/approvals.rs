@@ -160,6 +160,7 @@ const MAX_MOVES: u32 = 4;
 const MOVE_FAILED: &str = "Vapor could not reach the approving choice.";
 const SESSION_DISABLED: &str = "Vapor Approve was switched off for this session.";
 const MENU_INPUT: &str = "You used this menu. Choose an answer in the terminal.";
+const PART_OFF_SCREEN: &str = "Part of the request is off the screen. Review it in the session.";
 
 /// Let a split redraw finish without applying the folder-trust menu's pacing to
 /// a permission request that has already been read and judged.
@@ -203,6 +204,13 @@ enum Phase {
     /// A person used the menu at this instant. Wait briefly for the
     /// client to move on before asking them to finish the choice.
     PersonTook(Instant),
+}
+
+impl Phase {
+    /// Vapor is still deciding, and has written no answer.
+    const fn reviewing(self) -> bool {
+        matches!(self, Self::Checking | Self::Judging | Self::Approving)
+    }
 }
 
 /// Only a different readable action or the client resuming its work
@@ -284,11 +292,17 @@ struct Pending {
     checking: Option<readings::Flight>,
     deferred: Option<DeferredPrompt>,
     confirmation: Confirmation,
+    /// What the person read about a request before more of it could be seen.
+    said: Option<&'static str>,
 }
 
 /// A clipped frame or a different set of choices cannot prove that the
-/// client moved on. Only a readable, distinct action can replace the menu.
+/// client moved on. Only a distinct action can replace the menu: a readable
+/// one, or one with rows that the other request doesn't have.
 fn shows_new_action(prior: &ApprovalRequest, shown: &ApprovalRequest) -> bool {
+    if prior.part.is_some() || shown.part.is_some() {
+        return !prior.could_be(shown);
+    }
     if shown.unclear.is_some() {
         return false;
     }
@@ -315,6 +329,11 @@ fn shows_new_action(prior: &ApprovalRequest, shown: &ApprovalRequest) -> bool {
                 .readings
                 .iter()
                 .all(|text| shown.readings.binary_search(text).is_err()))
+}
+
+/// Whether the client's next write can show more of this request.
+fn can_show_more(request: &ApprovalRequest) -> bool {
+    request.part.is_some() || request.display_limit().is_some()
 }
 
 /// What the terminal proves about the permission request on this pass.
@@ -708,10 +727,7 @@ impl Approver {
         now_secs: u64,
     ) -> Option<ApprovalRecord> {
         let pending = self.current.as_mut()?;
-        if !matches!(
-            pending.phase,
-            Phase::Checking | Phase::Judging | Phase::Approving | Phase::Replacing(_)
-        ) {
+        if !pending.phase.reviewing() && !matches!(pending.phase, Phase::Replacing(_)) {
             return None;
         }
         pending.stop_review();
@@ -1177,7 +1193,7 @@ impl Approver {
         // pointer or repainting the clip cannot postpone the handoff.
         let age = now.saturating_duration_since(since);
         let elapsed = match &frame {
-            Some(next) if next.request.display_limit().is_some() && request.unclear.is_some() => {
+            Some(next) if can_show_more(&next.request) && request.unclear.is_some() => {
                 age.max(visible_for)
             }
             _ => visible_for,
@@ -1189,14 +1205,31 @@ impl Approver {
             && age >= self.pace.answer_grace;
         let settling = !wait.is_zero() && !overdue;
         // Keep the input boundary through a clipped intermediate frame.
-        // With no pending request, a lasting clip needs its own handoff.
+        // With no pending request, or with another one, a lasting clip
+        // needs its own handoff.
         if let Some(next) = frame
             && request.unclear.is_some()
-            && (self.current.is_some() || settling)
+            && (settling
+                || self
+                    .current
+                    .as_ref()
+                    .is_some_and(|pending| !shows_new_action(&pending.request, request)))
         {
-            if self.current.is_none() {
+            if settling {
                 next.reread_at = Some(now + wait);
             }
+            step.records.extend(self.incomplete(now, now_secs));
+            return step;
+        }
+        // The end of a menu can be one write of its redraw. It stops the
+        // review only when it stays.
+        if settling
+            && request.part.is_some()
+            && let Some(pending) = self.current.as_mut()
+            && pending.phase.reviewing()
+            && pending.request.could_be(request)
+        {
+            pending.reread_at = Some(now + wait);
             step.records.extend(self.incomplete(now, now_secs));
             return step;
         }
@@ -1208,7 +1241,7 @@ impl Approver {
             // The first frame can show a display limit that the next write
             // removes. Give it the same short window as a replacement. Only
             // the complete request can start a review.
-            let first_clip = request.display_limit().is_some() && self.handles_requests();
+            let first_clip = can_show_more(request) && self.handles_requests();
             // A competing menu can be a single write of a larger redraw.
             // Retire any unsent verdict immediately, but keep evidence of an
             // earlier write until a replacement has stayed on screen.
@@ -1238,10 +1271,7 @@ impl Approver {
                     }
                 }
                 if let Some(pending) = self.current.as_mut()
-                    && matches!(
-                        pending.phase,
-                        Phase::Checking | Phase::Judging | Phase::Approving
-                    )
+                    && pending.phase.reviewing()
                 {
                     pending.stop_review();
                     pending.phase = Phase::Replacing(now);
@@ -1306,12 +1336,10 @@ impl Approver {
             ));
             return step;
         }
-        if matches!(
-            pending.phase,
-            Phase::Checking | Phase::Judging | Phase::Approving
-        ) && (pending.record.provider != provider
-            || &pending.record.account_id != account
-            || pending.record.cwd != facts.cwd)
+        if pending.phase.reviewing()
+            && (pending.record.provider != provider
+                || &pending.record.account_id != account
+                || pending.record.cwd != facts.cwd)
         {
             if let Some(record) = self.leave_to_person(
                 ReviewCause::Unreadable,
@@ -1332,10 +1360,9 @@ impl Approver {
             if pending.request.same_menu(request) {
                 pending.request = request.clone();
                 pending.reading_since = now;
-            } else if matches!(
-                pending.phase,
-                Phase::Checking | Phase::Judging | Phase::Approving
-            ) {
+            } else if pending.request.part.is_some() {
+                pending.show_more(request);
+            } else if pending.phase.reviewing() {
                 if let Some(record) = self.leave_to_person(
                     ReviewCause::Unreadable,
                     "The request or approving choice changed. Choose an answer in the terminal.",
@@ -1507,7 +1534,7 @@ impl Approver {
             provider,
             account_id: account.clone(),
             kind,
-            summary: redact_secrets(&request.summary),
+            summary: recorded(&request),
             client_reason: request.reason.as_deref().map(redact_secrets),
             cwd: facts.cwd.clone(),
             state: ApprovalState::Reviewing,
@@ -1600,6 +1627,7 @@ impl Approver {
             checking: None,
             deferred: None,
             confirmation: Confirmation::NotOffered,
+            said: None,
         };
         let mut judge = None;
         if phase == Phase::Checking && !readings::large(&pending.request) {
@@ -1672,7 +1700,25 @@ impl Approver {
 }
 
 impl Pending {
+    /// The pane shows more of a request that was cut off. The person has one item for it,
+    /// and that keeps its words.
+    fn show_more(&mut self, request: &ApprovalRequest) {
+        let seen =
+            |request: &ApprovalRequest| request.part.as_ref().map_or(usize::MAX, String::len);
+        if seen(request) <= seen(&self.request) {
+            return;
+        }
+        self.said = Some(self.notice());
+        self.request = request.clone();
+        self.record.kind = action_kind(request.kind);
+        self.record.summary = recorded(request);
+        self.record.client_reason = request.reason.as_deref().map(redact_secrets);
+    }
+
     fn notice(&self) -> &'static str {
+        if let Some(said) = self.said {
+            return said;
+        }
         match self.cause {
             Some(ReviewCause::Unreadable) => match self.request.display_limit() {
                 Some(DisplayLimit::WrappedCommand) => {
@@ -1681,9 +1727,7 @@ impl Pending {
                 Some(DisplayLimit::HiddenLines) => {
                     "Codex hid part of the request. Review it in the session."
                 }
-                Some(DisplayLimit::OffScreen) => {
-                    "Part of the request is off the screen. Review it in the session."
-                }
+                Some(DisplayLimit::OffScreen) => PART_OFF_SCREEN,
                 None => "Vapor could not verify the request. Review it in the session.",
             },
             Some(ReviewCause::JudgeTimeout) => "Review timed out. Decide in the session.",
@@ -1697,6 +1741,7 @@ impl Pending {
             }
             Some(ReviewCause::JudgeAsked) => "The reviewer asked you to decide. Check the session.",
             Some(ReviewCause::ReviewOnly) => "Review only. Decide in the session.",
+            _ if self.request.display_limit() == Some(DisplayLimit::OffScreen) => PART_OFF_SCREEN,
             _ if self.request.shortcut.is_some() => "Waiting for you to approve a subagent action",
             _ => match self.request.kind {
                 ApprovalKind::Command => "Waiting for you to approve a command",
@@ -1915,6 +1960,15 @@ fn settled(
         record.decided_at_secs = Some(now_secs);
     }
     record
+}
+
+/// What the records say that the client asked for. The rows that can be seen of a request
+/// without its start stay out of them: they can hold a secret without its name.
+fn recorded(request: &ApprovalRequest) -> String {
+    if request.only_its_end() {
+        return "Part of the request was off the screen.".into();
+    }
+    redact_secrets(&request.summary)
 }
 
 const fn action_kind(kind: ApprovalKind) -> ApprovalActionKind {
