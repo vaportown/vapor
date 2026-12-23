@@ -53,7 +53,7 @@ for package in workspace["packages"]:
             errors.append(f"{name} must keep I/O out of its dependencies. Found {dep['name']}.")
 
 # The daemon's two long_run modules check their lists against libtest. Release
-# builds run all ignored screen tests. These three tests need installed clients.
+# builds run every ignored vapor-home test. These three tests need installed clients.
 manual = {
     "crates/vapor/src/client.rs": {"installed_tls_transport_reaches_public_health_from_async_and_blocking_clients"},
     "crates/vapor/src/command/opencode/broker/tests.rs": {"standalone_openrouter", "standalone_workspace"},
@@ -64,7 +64,7 @@ for path in filter(None, paths):
     # The store configures SQLite before the first connection in each test process.
     if path != "crates/vapor-store/src/sqlite_ffi.rs" and "Connection::open" in source:
         errors.append(f"{path} opens SQLite directly. Use vapor_store::sqlite_ffi::open_raw_for_tests in tests.")
-    if path in {"crates/vapord/tests/daemon_api.rs", "crates/vapor-home/tests/terminal.rs"}:
+    if path == "crates/vapord/tests/daemon_api.rs" or path.startswith("crates/vapor-home/"):
         continue
     if path.startswith("crates/vapord/src/") and not path.startswith(("crates/vapord/src/bin/", "crates/vapord/src/main.rs")):
         continue

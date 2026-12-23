@@ -93,7 +93,7 @@ Use `vapor_test_support::write_executable` for test scripts and `vapor_store::sq
 - For ranking or lease math, run `bash proofs/check.sh` and `python3 -IB proofs/check-routing-coverage.py`.
   The coverage check needs `rustup component add llvm-tools-preview`.
 - For performance, compare release builds on the same target. [budgets.json](budgets.json) holds the limits.
-  The release job measures the screen with `cargo test --release -p vapor-home --test terminal -- --ignored --nocapture`.
+  Run `cargo test --release -p vapor-home -- --ignored --nocapture` to time terminal frames and search over 1,500 chapters.
 
 ## Write for the reader
 

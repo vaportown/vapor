@@ -2,7 +2,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: FSL-1.1-MIT
 
-# Time the screen in a terminal and check SQLite allocation on both musl targets.
+# Time session search and terminal frames, and check SQLite allocation on both musl targets.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -15,7 +15,7 @@ CPU_MODEL="$( { lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' || tr
 echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CPUs)"
 
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
-  -p vapor-home --test terminal -- --ignored --nocapture |
+  -p vapor-home -- --ignored --nocapture |
   python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95
 
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store --test sqlite_alloc --quiet
