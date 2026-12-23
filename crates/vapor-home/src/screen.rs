@@ -1066,8 +1066,9 @@ impl Screen {
         };
         let (all, mut spare) = free(tall || narrow);
         if tall && !narrow {
-            // The first few sessions matter more than the empty rows between the lists.
-            spare = spare.max(free(false).1.min(SOME));
+            // The first few sessions, and two rows of the others, matter more than the empty
+            // rows between the lists.
+            spare = spare.max(free(false).1.min(SOME + 2));
         }
         let queue = parts[0].1.len();
         let keeps = if self.has_tiles() { 0 } else { SOME };
