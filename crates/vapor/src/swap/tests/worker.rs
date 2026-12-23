@@ -174,7 +174,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     let person = |config: &mut RunnerConfig| config.worker = false;
     assert_eq!(starts(&[&paid, &full], &person), paid_id);
 
-    // At a limit, it waits.
+    // At a limit, every session waits. The person can still switch it by hand.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
         let runner = runner(&[&paid, &full], change);
         let request = asks(&runner.config);
@@ -184,7 +184,7 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
         lease.map(|lease| lease.account_id.0)
     };
     assert_eq!(moves(&as_is), None);
-    assert_eq!(moves(&person), paid_id);
+    assert_eq!(moves(&person), None);
 }
 
 // [missions.wait]

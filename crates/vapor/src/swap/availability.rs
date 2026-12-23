@@ -177,8 +177,8 @@ impl Snapshot {
         !self.own_only && (!other_client || (config.allow_cross_provider && !self.same_client))
     }
 
-    /// Whether this login is left to the person. Nobody presses Enter for a mission's worker, so
-    /// it costs money only where no other login could take it, not even a full one.
+    /// Whether this login is left to the person, because it is billed per token. Nothing goes
+    /// there by itself while another login could take it, not even a full one.
     pub(super) fn person_only(&self, config: &RunnerConfig, login: &AccountRecord) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
@@ -186,9 +186,7 @@ impl Snapshot {
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
         };
-        config.worker
-            && ranking::per_token(login)
-            && !self.accounts.iter().filter(could).all(ranking::per_token)
+        ranking::per_token(login) && !self.accounts.iter().filter(could).all(ranking::per_token)
     }
 
     // Use the pool reading that prompted this decision, both while watching

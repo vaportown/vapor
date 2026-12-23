@@ -7621,12 +7621,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // A worker starts on a login billed per token by its name.
+        // A worker starts on a login billed per token by its name. Every other session starts
+        // where the person starts it.
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
             if own_login.as_ref() == Some(&login.id) {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
+            self.config.worker && now.person_only(&self.config, login)
+                || self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
