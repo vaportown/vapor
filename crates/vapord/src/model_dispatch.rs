@@ -12,7 +12,7 @@ use crate::state::{DaemonState, DispatchError};
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, State},
-    http::{HeaderMap, Method, StatusCode},
+    http::StatusCode,
     routing::post,
 };
 use serde_json::{Value, json};
@@ -40,27 +40,7 @@ pub(crate) fn routes(
     let action = Router::new()
         .route("/v2/dispatch", post(dispatch))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
-    if rule == HostRule::Relay {
-        // Only the host's authenticated device channel builds this router. The
-        // allowlist grants precisely this action and no other event-store writes.
-        action.layer(Extension(rule))
-    } else {
-        crate::events_v2::guarded(action, state, rule, auth_token)
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Input {
-    Prompt(RoutedDispatchRequest),
-    WithCapture {
-        capture: crate::files::capture::Capture,
-        prompt: String,
-        project: Option<String>,
-        cwd: Option<String>,
-        host_id: vapor_proto::HostId,
-        route: vapor_proto::dispatch::DispatchRoute,
-    },
+    crate::events_v2::guarded(action, state, rule, auth_token)
 }
 
 async fn dispatch(
@@ -68,60 +48,18 @@ async fn dispatch(
     Extension(rule): Extension<HostRule>,
     writer: Option<Extension<crate::tokens::Writer>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
-    headers: HeaderMap,
-    Json(input): Json<Input>,
+    Json(req): Json<RoutedDispatchRequest>,
 ) -> Result<Json<RoutedDispatchResponse>, (StatusCode, Json<Value>)> {
-    let (req, capture) = match input {
-        Input::Prompt(request) => (request, None),
-        Input::WithCapture {
-            prompt,
-            project,
-            cwd,
-            host_id,
-            route,
-            capture,
-        } => (
-            RoutedDispatchRequest {
-                prompt,
-                project,
-                cwd,
-                host_id: Some(host_id),
-                route,
-                receipt: None,
-                provider: None,
-            },
-            Some(capture),
-        ),
-    };
     let refused = |status, reason: &str| (status, Json(json!({"error": reason})));
-    if rule == HostRule::Relay {
-        crate::events_v2::check_page_headers(rule, &Method::POST, &headers)
-            .map_err(|(s, m)| refused(s, m))?;
-        if req.host_id.as_ref() != Some(state.host_id()) {
-            return Err(refused(
-                StatusCode::CONFLICT,
-                "Select the host that will run this session.",
-            ));
-        }
-    } else if !matches!(writer, Some(Extension(crate::tokens::Writer::Person))) {
+    let person = matches!(writer, Some(Extension(crate::tokens::Writer::Person)));
+    let peer = peer.map(|Extension(ConnectInfo(peer))| peer);
+    let caller = state.clone();
+    let outside = move || crate::connections::not_from_a_session(&caller, peer);
+    if !person || !matches!(crate::blocking::run(outside).await, Ok(Ok(()))) {
         return Err(refused(
             StatusCode::FORBIDDEN,
             "Starting this session requires the person.",
         ));
-    }
-    if rule != HostRule::Relay {
-        let peer = peer.map(|Extension(ConnectInfo(peer))| peer);
-        let caller = state.clone();
-        if !matches!(
-            crate::blocking::run(move || crate::connections::not_from_a_session(&caller, peer))
-                .await,
-            Ok(Ok(()))
-        ) {
-            return Err(refused(
-                StatusCode::FORBIDDEN,
-                "Starting this session requires the person.",
-            ));
-        }
     }
     // A launch receipt belongs to the person on one local host. Run the same caller
     // checks on a receipt read and on a start, including after the session attaches.
@@ -142,9 +80,6 @@ async fn dispatch(
             StatusCode::UNPROCESSABLE_ENTITY,
             "This host has no qualified Ultra launch mode. Turn off Ultra or select another host.",
         ));
-    }
-    if let Some(capture) = capture {
-        capture.leave_out();
     }
     let receipt = req.receipt.clone();
     let started = state.dispatch_routed(req).await;
