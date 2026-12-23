@@ -17,7 +17,7 @@ VIEWS = {
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc",)),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "Nothing found"), ("esc",)),
     "login": (lambda me: me.tap("Claude ana"), ("5 hours",), ("esc",)),
-    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Close"), ("esc",)),
+    "settings": (lambda me: me.tap("Settings", row=-1, cols=52), ("Model quality", "Renew sign-ins", "Esc close"), ("esc",)),
 }
 DAY = {
     "Fix the flaky upload test": [["did", "read", "crates/queue/src/upload.rs"], ["say", "The retry starts before the lock is released."], ["work", 900]],

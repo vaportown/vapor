@@ -15,7 +15,6 @@ use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
 use vapor_proto::home::{Client, Login, Refusal, Rex};
-use vapor_proto::settings::Quality;
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -263,9 +262,6 @@ fn finger(frame: &Frame) -> Option<(u16, u16)> {
     let item = rows.filter(|(_, row)| (row.which, &row.key) == (target.which, &target.key));
     let mut spots = item.flat_map(|(y, row)| row.spots.iter().map(move |spot| (y, spot)));
     let button = spots.find(|(_, spot)| matches!(spot.what, What::Words(_, Tone::On)));
-    // The filled word of the quality is what it has. Enter gives it the other one, as a tap on
-    // its name does.
-    let button = button.filter(|_| target.key != Quality::NAME);
     let words = target.spots.iter().find(|spot| spot.tap.is_none());
     let (y, spot) = button.or(words.map(|spot| (at, spot)))?;
     let cell = (spot.x + spot.width / 2, y as u16);
@@ -642,6 +638,22 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
     }
 }
 
+// [settings.first-run]
+#[test]
+fn the_shade_in_the_list_is_behind_one_item() {
+    let mut screen = opened(sample::defaults(), true, 80, 30);
+    let shaded = |screen: &mut Screen| {
+        let lit = screen.frame().lit().into_iter();
+        lit.filter(|lit| *lit).count()
+    };
+    // The button, the two rows about summaries, and the one about switching.
+    assert_eq!(shaded(&mut screen), 1);
+    for (ms, rows) in [(1_000, 2), (2_000, 1)] {
+        press(&mut screen, Code::Up, ms);
+        assert_eq!(shaded(&mut screen), rows);
+    }
+}
+
 // [settings.first-run] [screen.guard]
 #[test]
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
@@ -686,7 +698,7 @@ fn the_list_opens_with_the_first_login_whoever_sees_it_first() {
 // [settings.first-run]
 #[test]
 fn somebody_who_types_finds_the_list_as_one_row() {
-    for (cols, rows) in [(40, 40), (80, 30), (156, 50)] {
+    for (cols, rows) in [(40, 50), (80, 30), (156, 50)] {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 3_600);
         screen.resize(cols, rows);

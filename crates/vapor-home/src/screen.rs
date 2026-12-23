@@ -598,8 +598,8 @@ impl Screen {
         } else {
             Columns::of(self.cols)
         };
-        // Setup is a page of its own. It says at its button what Enter does.
-        self.foot_rows = if self.starting() {
+        // Before the first login there is one thing to do, and its button says what it is.
+        self.foot_rows = if self.first_run() {
             0
         } else {
             FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum()
