@@ -258,6 +258,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (54, 60, true),
         (84, 40, false),
         (84, 60, false),
+        // The narrowest lists beside a preview, and the widest.
+        (92, 40, false),
+        (200, 60, false),
         (99, 82, false),
         (104, 39, false),
         (156, 82, false),
@@ -338,9 +341,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (99, 82, false),
         (200, 60, false),
     ];
-    // For the README: the list beside a request, narrow enough that people can read it there.
-    let readme = [("readme", "nine", "", "", "")];
-    let page_wide = [(150, 50, false), (150, 50, true)];
+    // For the README: a session with its preview, narrow enough that people can read it there.
+    let readme = [("readme", "nine", "", "down down down down down", "")];
+    let page_wide = [(132, 56, false), (132, 56, true)];
     // The prompt at the widths of a pane in Rex.
     let prompt = [
         ("prompt", "prompt", "", "", ""),
@@ -607,7 +610,9 @@ impl Shot {
             // The words may be below the end of a short pane. A high one has other words.
             let rows = self.rows.max(HIGH - 1);
             screen.resize(self.cols, rows);
-            let (col, row) = find(&mut screen, rows, &tap)?;
+            // The letters of a login are in other rows as well. Its own has the bar after them.
+            let own = find(&mut screen, rows, &format!("{tap}━"));
+            let (col, row) = own.or_else(|_| find(&mut screen, rows, &tap))?;
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
