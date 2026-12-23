@@ -625,4 +625,17 @@ async fn only_the_person_can_look() {
         panic!("expected a change");
     };
     assert_eq!(change.recent[0].moments[0].text, "One");
+
+    // A late request on its own connection cannot bring a closed feed back.
+    drop(lines);
+    let closed = || bed.state.home_signal().looks.0.lock().unwrap().is_empty();
+    assert!(closed());
+    assert_eq!(look("fixture").await.unwrap().status(), StatusCode::OK);
+    assert!(closed());
+    let again = Request::get(format!("{FEED}?format={FORMAT}"));
+    let again = ask(again, "fixture", Body::empty()).await.unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    assert_eq!(looks(), 0);
+    drop(again);
+    assert!(closed());
 }
