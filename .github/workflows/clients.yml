@@ -15,6 +15,24 @@ concurrency:
   group: clients-${{ github.ref }}
 
 jobs:
+  measure:
+    if: contains(github.event.head_commit.message, '[measure]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        what: ["claude 2.1.351", "claude 2.1.352 2.1.353 2.1.354 2.1.355 2.1.356", "claude 2.1.357", "codex", "agy"]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - run: python3 -IB scripts/measure-clients.py /tmp/m $WHAT
+        env:
+          WHAT: ${{ matrix.what }}
+
   look:
     if: github.event_name != 'push' || contains(github.event.head_commit.message, '[clients]')
     strategy:
