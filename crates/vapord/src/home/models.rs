@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
-use vapor_core::ranking::{RESERVE, RESERVE_ENDS_SECS, leaves_reserve, rank_key};
+use vapor_core::ranking::{
+    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
+};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
     Choice, Choices, Client, Effort, Family, Home, HomeReply, Model, ModelRow, Refusal, Role, Room,
@@ -125,6 +127,14 @@ impl Shelf {
         let signed_in = offers.iter().filter(|(room, _)| *room != Room::NoLogin);
         let newest = signed_in.map(|(_, o)| o).max_by_key(|o| version(o));
         let newer = |o: &&Offer| *room == Room::Ready && version(o) > version(first);
+        // Vapor tries a login again before the first reset that a meter names. Then nobody knows
+        // when the first one returns.
+        let sooner = |login: &AccountRecord| {
+            limit_is_a_guess(login, self.now)
+                && offer(login).is_some()
+                && lifts_at(&login.readiness).is_some_and(|at| at < back(*room))
+        };
+        let unsure = logins.clone().any(sooner);
         // Until a login has answered, the name is a guess.
         let known = family.client() == Client::OpenCode || self.lists.newest(family).is_some();
         let effort = Some(choice::usual(&self.choices, family));
@@ -138,7 +148,10 @@ impl Shelf {
             newest: newest.filter(newer).map(|o| o.release.clone()),
             order: order.into_iter().flatten().map(|login| login.0).collect(),
             efforts: Effort::ALL.into_iter().filter(offered).collect(),
-            room: *room,
+            room: match room {
+                Room::UsedUp { .. } if unsure => Room::UsedUp { until: None },
+                room => *room,
+            },
         })
     }
 }
