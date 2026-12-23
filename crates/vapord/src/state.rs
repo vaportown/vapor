@@ -2842,12 +2842,16 @@ impl DaemonState {
         account_id: &AccountId,
         force: bool,
     ) -> Result<u32, RemoveAccountStateError> {
-        let revoked = {
+        let (login, revoked) = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger
-                .remove_account(account_id, force)
-                .map_err(RemoveAccountStateError::Ledger)?
+            let login = ledger.accounts().find(|login| login.id == *account_id);
+            let login = login.filter(|login| login.shared_with().is_some()).cloned();
+            let revoked = ledger.remove_account(account_id, force);
+            (login, revoked.map_err(RemoveAccountStateError::Ledger)?)
         };
+        if let Some(login) = login {
+            self.usage_notes().login_left(login);
+        }
 
         self.forget_resets(account_id);
         self.forget_claude_login(account_id);

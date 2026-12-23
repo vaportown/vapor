@@ -423,7 +423,7 @@ pub fn hard_floor_with(
             }
             request
                 .split_whitespace()
-                .any(|t| runs_later(t, facts.cwd, facts.home))
+                .any(|t| runs_later(t, facts.cwd, facts))
                 .then_some(PERSIST)
         }
         ApprovalActionKind::Tool => {
@@ -611,7 +611,7 @@ fn allow_after_floor(
     let broad_cwd = broad_folder(cwd, facts.home);
     let safe_workspace_path = |target: &str, active_cwd: &str| -> bool {
         let target = target.trim();
-        if target.is_empty() || runs_later(target, active_cwd, facts.home) {
+        if target.is_empty() || runs_later(target, active_cwd, facts) {
             return false;
         }
         let Some(path) = resolve(target, active_cwd, facts.home) else {
@@ -799,7 +799,7 @@ fn fast_allow_command(
         if target == "/dev/null" {
             return true;
         }
-        if target.is_empty() || runs_later(target, active_cwd, facts.home) {
+        if target.is_empty() || runs_later(target, active_cwd, facts) {
             return false;
         }
         let Some(path) = resolve(target, active_cwd, facts.home) else {
@@ -814,7 +814,7 @@ fn fast_allow_command(
         cwds.iter().all(|active| safe_path_from(target, active))
     };
     let safe_workspace_dir_from = |target: &str, active_cwd: &str| -> Option<String> {
-        if broad_cwd || target.is_empty() || runs_later(target, active_cwd, facts.home) {
+        if broad_cwd || target.is_empty() || runs_later(target, active_cwd, facts) {
             return None;
         }
         let path = resolve(target, active_cwd, facts.home)?;
@@ -1682,11 +1682,12 @@ pub(crate) fn command_floor(
         if types_into_a_pane(&words, line) {
             found = found.or(Some(TYPES));
         }
+        let later = |target: &str| places.iter().any(|from| runs_later(target, from, facts));
         // Inline code that names a file that runs later, such as `open('~/.zshrc', 'a')`.
         if inline_code(&words)
             .iter()
             .flat_map(|code| literals(code))
-            .any(|literal| runs_later(&literal, &cwd, home))
+            .any(|literal| later(&literal))
         {
             found = found.or(Some(PERSIST));
         }
@@ -1694,14 +1695,14 @@ pub(crate) fn command_floor(
             if secret_path(&target.to_ascii_lowercase(), false) {
                 return Some(SECRETS);
             }
-            if !input && runs_later(target, &cwd, home) {
+            if !input && later(target) {
                 found = found.or(Some(PERSIST));
             }
         }
         if let Some(reason) = inline_code_floor(&words) {
             return Some(reason);
         }
-        if settled(&mut found, writes_or_erases(&words, &cwd, home)) {
+        if settled(&mut found, writes_or_erases(&words, later)) {
             return found;
         }
         if let Some(reason) = reads_secrets(&words) {
@@ -2404,11 +2405,20 @@ fn usual_folder(path: String) -> String {
 
 /// Whether writing `target`, or into it when it is a folder, changes what runs later:
 /// shell startup files, SSH and Git settings, Git hooks, launch agents and daemons, Vapor
-/// itself, or a coding agent's settings, hooks and instructions.
-fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
-    let Some(path) = resolve(target, cwd, home) else {
+/// itself, or a coding agent's settings, hooks and instructions. A link to such a file counts
+/// too: a login that shares the files of another one has links in its own folder.
+fn runs_later(target: &str, cwd: &str, facts: &FloorFacts<'_>) -> bool {
+    let Some(path) = resolve(target, cwd, facts.home) else {
         return false;
     };
+    is_run_later(&path, facts.home)
+        || facts.links.is_some_and(|links| {
+            let real = |path: &str| links.follow(path).unwrap_or_else(|| path.into());
+            is_run_later(&real(&path), facts.home.map(real).as_deref())
+        })
+}
+
+fn is_run_later(path: &str, home: Option<&str>) -> bool {
     let path = usual_folder(path.to_ascii_lowercase());
     let name = path.rsplit('/').next().unwrap_or_default();
     if [
@@ -2483,8 +2493,8 @@ fn runs_later(target: &str, cwd: &str, home: Option<&str>) -> bool {
 }
 
 /// Why `words` writes a file that runs later, erases a disk, or deletes a repository or
-/// a Git ref, if it does.
-fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&'static str> {
+/// a Git ref, if it does. `later` says whether a target runs later.
+fn writes_or_erases(words: &[String], later: impl Fn(&str) -> bool) -> Option<&'static str> {
     for (at, word) in words.iter().enumerate() {
         let rest = &words[at + 1..];
         let operands = || rest.iter().filter(|w| !w.starts_with('-'));
@@ -2501,7 +2511,7 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                 return Some(DISK);
             }
             name if name.starts_with("mkfs") => return Some(DISK),
-            "tee" if operands().any(|t| runs_later(t, cwd, home)) => return Some(PERSIST),
+            "tee" if operands().any(|t| later(t)) => return Some(PERSIST),
             "truncate"
                 if rest
                     .iter()
@@ -2509,7 +2519,7 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                     .filter(|(i, w)| {
                         !w.starts_with('-') && (*i == 0 || !matches!(rest[i - 1].as_str(), "-s"))
                     })
-                    .any(|(_, t)| runs_later(t, cwd, home)) =>
+                    .any(|(_, t)| later(t)) =>
             {
                 return Some(PERSIST);
             }
@@ -2526,7 +2536,7 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                     .map(String::as_str)
                     .or(named)
                     .or_else(|| operands().next_back().map(String::as_str));
-                if destination.is_some_and(|t| runs_later(t, cwd, home)) {
+                if destination.is_some_and(&later) {
                     return Some(PERSIST);
                 }
             }
@@ -2535,7 +2545,7 @@ fn writes_or_erases(words: &[String], cwd: &str, home: Option<&str>) -> Option<&
                 if rest.iter().any(|w| {
                     w.starts_with("--in-place")
                         || w.starts_with('-') && !w.starts_with("--") && w.contains('i')
-                }) && operands().any(|t| runs_later(t, cwd, home)) =>
+                }) && operands().any(|t| later(t)) =>
             {
                 return Some(PERSIST);
             }
@@ -4043,6 +4053,26 @@ mod tests {
         }
         let notes = "cp x ~/.config/vapor/profiles/claude/1/projects/site/notes.md";
         assert_eq!(floor(notes), None);
+    }
+
+    #[test]
+    fn a_file_that_runs_later_is_known_from_every_folder_that_the_shell_may_be_in() {
+        for command in [
+            "cd ~/.claude && echo x > settings.json",
+            "cd ~ && cp x .zshrc",
+            "cd ~ && cd .claude && echo x | tee settings.json",
+            "cd ~/.codex; sed -i s/a/b/ config.toml",
+            "cd ~/.claude && python3 -c \"open('settings.json', 'w')\"",
+        ] {
+            assert_eq!(floor(command), Some(PERSIST), "{command}");
+        }
+        for command in [
+            "cd ~/.claude && cat settings.json",
+            "cd ~/.claude && echo x > notes.md",
+            "cd ~/.claude && cp settings.json /tmp/copy",
+        ] {
+            assert_eq!(floor(command), None, "{command}");
+        }
     }
 
     #[test]

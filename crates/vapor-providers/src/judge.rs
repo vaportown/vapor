@@ -329,23 +329,19 @@ const MAX_STANDBY_AGE: Duration = Duration::from_secs(300);
 /// Credentials and switches in Vapor's own environment that would make a client sign in
 /// as someone other than the chosen harness, or bill an API account instead of its
 /// subscription. A judge never inherits them; only the harness's own settings apply.
-pub const API_KEY_VARS: [&str; 15] = [
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
-    "CLAUDE_CONFIG_DIR",
-    "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_GENAI_API_KEY",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-];
+pub(crate) fn account_variables() -> impl Iterator<Item = &'static str> {
+    let others = [
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_API_KEY",
+    ];
+    crate::claude_payer::account_variables().chain(others)
+}
 
 type Preparation<W> = Box<dyn FnOnce() -> Option<W> + Send>;
 type OnReady<W> = Box<dyn Fn(&W) + Send>;
@@ -1576,7 +1572,7 @@ fn spawn_standby_with(
     let new = || {
         let mut command = Command::new(program.as_deref().unwrap_or(Path::new(&spec.program)));
         command.current_dir(work);
-        for key in API_KEY_VARS {
+        for key in account_variables() {
             command.env_remove(key);
         }
         for (key, value) in &spec.env {
@@ -2501,7 +2497,7 @@ fn isolated_command(
         command.args(args);
     }
     command.current_dir(&work);
-    for key in API_KEY_VARS {
+    for key in account_variables() {
         command.env_remove(key);
     }
     // The harness's own settings, such as its `CLAUDE_CONFIG_DIR`, apply on top.
@@ -5079,10 +5075,13 @@ mod tests {
             "ANTHROPIC_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_PROFILE",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_MANTLE",
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
         ] {
-            assert!(API_KEY_VARS.contains(&key), "{key}");
+            assert!(account_variables().any(|name| name == key), "{key}");
         }
     }
 

@@ -7,8 +7,8 @@ use crate::home::usage::{act, tests::login};
 use std::fs;
 use std::time::Duration;
 use tempfile::TempDir;
-use vapor_proto::HostId;
 use vapor_proto::home::{Given, LoginAct, Reply};
+use vapor_proto::{HostId, TaskState};
 
 type Texts<'a> = &'a [(&'a str, &'a str)];
 
@@ -87,6 +87,16 @@ impl Bed {
         let lease = lease.unwrap();
         assert_eq!(lease.account_id.0, id);
         lease.token
+    }
+
+    /// A session on this login whose process is there.
+    fn task(&self, id: &str, now: TaskState) {
+        let mut task = crate::missions::bench::task("t-1");
+        task.account_id = Some(AccountId(id.into()));
+        task.pid = Some(std::process::id());
+        task.host_id = Some(self.state.host_id().clone());
+        task.state = now;
+        self.state.hold_tasks().upsert(task);
     }
 
     /// Presses a button on the login's page.
@@ -447,7 +457,6 @@ async fn a_change_that_was_interrupted_starts_again() {
     look(&bed.state).await;
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
     assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
-    assert!(!work.join(".vapor-sharing").exists());
     assert!(!bed.page("claude:work").unwrap().waits);
 }
 
@@ -478,42 +487,61 @@ async fn a_failure_changes_nothing_and_says_why() {
 /// The older version saves the login without the person's choice, as in
 /// `a_login_with_links_shares_although_the_answer_is_gone`.
 #[tokio::test(start_paused = true)]
-async fn look_b_a_separate_login_stays_apart_after_an_older_version_saved_it() {
+async fn a_separate_login_stays_apart_after_an_older_version_saved_it() {
+    for place in [".config/vapor/profiles/claude/1", "work"] {
+        let bed = Bed::new(RULES).await;
+        bed.add("claude:work", Some(place), &[]).await;
+        look(&bed.state).await;
+        bed.act("claude:work", LoginAct::KeepSeparate).await;
+        assert_eq!(bed.uses("claude:work").await, "separate");
+        let id = AccountId("claude:work".into());
+        let forgets = bed.state.set_sharing(&id, Sharing::Undecided);
+        forgets.await.unwrap();
+        look(&bed.state).await;
+        assert_eq!(bed.uses("claude:work").await, "separate", "{place}");
+        assert!(bed.asked().is_empty());
+        // What the person says later counts.
+        bed.act("claude:work", LoginAct::Share).await;
+        assert_eq!(bed.uses("claude:work").await, ".claude");
+        look(&bed.state).await;
+        assert_eq!(bed.uses("claude:work").await, ".claude");
+    }
+}
+
+/// The folder of the person's own login gets no file from Vapor.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_written_down_in_the_clients_own_folder() {
     let bed = Bed::new(RULES).await;
-    let place = ".config/vapor/profiles/claude/1";
-    bed.add("claude:work", Some(place), &[]).await;
+    bed.add("claude:again", Some(".claude"), &[]).await;
+    bed.add("claude:work", Some("work"), &[]).await;
+    bed.act("claude:again", LoginAct::KeepSeparate).await;
     look(&bed.state).await;
-    bed.act("claude:work", LoginAct::KeepSeparate).await;
-    assert_eq!(bed.uses("claude:work").await, "separate");
-    let id = AccountId("claude:work".into());
-    bed.state
-        .set_sharing(&id, Sharing::Undecided)
-        .await
-        .unwrap();
-    look(&bed.state).await;
-    let (uses, asked) = (bed.uses("claude:work").await, bed.asked());
-    assert_ne!(uses, ".claude", "nobody asked: {asked:?}");
+    assert!(!bed.home.path().join(".claude/.vapor-sharing").exists());
 }
 
 #[tokio::test(start_paused = true)]
-async fn look_b_a_login_that_leaves_vapor_has_its_own_files() {
+async fn a_login_that_leaves_vapor_has_its_own_files() {
     let bed = Bed::new(RULES).await;
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
         .await;
     look(&bed.state).await;
     bed.press("Use them").await;
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");
+    // Its session goes on after “Remove anyway”.
+    bed.task("claude:work", TaskState::Working);
     bed.act("claude:work", LoginAct::Remove { anyway: true })
         .await;
-    look(&bed.state).await;
-    bed.settle().await;
-    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
+    for (now, text) in [(TaskState::Working, "First."), (TaskState::Exited, "Work.")] {
+        bed.task("claude:work", now);
+        look(&bed.state).await;
+        assert_eq!(bed.read("work/CLAUDE.md"), text);
+    }
 }
 
 /// The first login is kept separate while a session runs on one that uses its files. Before the
 /// session ends, the person shares that login with another one.
 #[tokio::test(start_paused = true)]
-async fn look_b_a_login_has_the_files_of_the_login_that_its_page_names() {
+async fn a_login_has_the_files_of_the_login_that_its_page_names() {
     let bed = Bed::new(RULES).await;
     for (id, folder) in [("claude:b", "b"), ("claude:c", "c")] {
         bed.add(id, Some(folder), &[("CLAUDE.md", folder)]).await;
@@ -537,7 +565,7 @@ async fn look_b_a_login_has_the_files_of_the_login_that_its_page_names() {
 
 /// One folder can be in Vapor twice, once by its path.
 #[tokio::test(start_paused = true)]
-async fn look_b_the_second_row_of_the_first_folder_takes_nothing_from_the_others() {
+async fn the_second_row_of_the_first_folder_takes_nothing_from_the_others() {
     let bed = Bed::new(RULES).await;
     bed.add("claude:first-again", Some(".claude"), &[]).await;
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
@@ -545,16 +573,18 @@ async fn look_b_the_second_row_of_the_first_folder_takes_nothing_from_the_others
     look(&bed.state).await;
     bed.press("Use them").await;
     bed.act("claude:first-again", LoginAct::KeepSeparate).await;
-    let page = bed.page("claude:work").unwrap();
-    assert_eq!(
-        (page.files, &*bed.read("work/CLAUDE.md")),
-        (Files::Shared, "First."),
-        "the question for the second row says nothing about this login"
-    );
+    let work = || (bed.page("claude:work").unwrap(), bed.read("work/CLAUDE.md"));
+    let (page, rules) = work();
+    // The page names the first of the two rows, and so does the question.
+    assert_eq!(page.first.as_deref(), Some("claude:first"));
+    assert_eq!((page.files, &*rules), (Files::Shared, "First."));
+    bed.act("claude:first", LoginAct::KeepSeparate).await;
+    let (page, rules) = work();
+    assert_eq!((page.files, &*rules), (Files::Own, "Work."));
 }
 
 #[tokio::test(start_paused = true)]
-async fn look_b_an_answer_counts_only_for_the_logins_in_the_question() {
+async fn an_answer_counts_only_for_the_logins_in_the_question() {
     let bed = Bed::new(RULES).await;
     bed.add("claude:a", Some("a"), &[("CLAUDE.md", "A.")]).await;
     look(&bed.state).await;
@@ -565,22 +595,19 @@ async fn look_b_an_answer_counts_only_for_the_logins_in_the_question() {
     bed.press("Use them").await;
     assert_eq!(bed.read("a/CLAUDE.md"), "First.");
     assert_eq!(bed.read("b/CLAUDE.md"), "B.", "nobody asked about it");
+    let asked = bed.asked().remove(0);
+    assert!(asked.starts_with("Claude b has its own instructions."));
 }
 
 /// After a sleep of five minutes each lease is over, and a session takes a new one within
 /// seconds. Its process lives all the time.
 #[tokio::test(start_paused = true)]
-async fn look_b_files_stay_as_they_are_while_a_sessions_process_lives() {
+async fn files_stay_as_they_are_while_a_sessions_process_lives() {
     let bed = Bed::new(RULES).await;
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
         .await;
     let session = bed.session("claude:work", &["claude:first"]).await;
-    let mut task = crate::missions::bench::task("t-1");
-    task.account_id = Some(AccountId("claude:work".into()));
-    task.session_id = Some(vapor_proto::SessionId("claude:work".into()));
-    task.pid = Some(std::process::id());
-    task.host_id = Some(bed.state.host_id().clone());
-    bed.state.hold_tasks().upsert(task);
+    bed.task("claude:work", TaskState::Working);
     look(&bed.state).await;
     bed.press("Use them").await;
     assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
@@ -589,11 +616,14 @@ async fn look_b_files_stay_as_they_are_while_a_sessions_process_lives() {
     look(&bed.state).await;
     bed.settle().await;
     assert_eq!(bed.read("work/CLAUDE.md"), "Work.", "the session runs");
+    bed.task("claude:work", TaskState::Exited);
+    look(&bed.state).await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
 }
 
 /// The person gives up the first account, and deletes its folder.
 #[tokio::test(start_paused = true)]
-async fn look_b_a_login_isnt_left_without_rules_when_the_first_ones_folder_is_gone() {
+async fn a_login_isnt_left_without_rules_when_the_first_ones_folder_is_gone() {
     let bed = Bed::new(RULES).await;
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
         .await;
@@ -604,10 +634,33 @@ async fn look_b_a_login_isnt_left_without_rules_when_the_first_ones_folder_is_go
         .await;
     fs::remove_dir_all(bed.home.path().join(".claude")).unwrap();
     look(&bed.state).await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
+    assert_eq!(bed.uses("claude:work").await, "undecided");
+    assert!(bed.asked().is_empty());
+    // With another login, the person is asked about the two that are left.
+    bed.add("claude:b", Some("b"), &[("CLAUDE.md", "B.")]).await;
+    look(&bed.state).await;
+    let question = "Claude work has its own instructions. Use those of Claude b?";
+    assert!(bed.asked()[0].starts_with(question), "{:?}", bed.asked());
+}
+
+/// As above, with the lease that every session has.
+#[tokio::test(start_paused = true)]
+async fn look_b_a_login_removed_while_a_session_runs_gets_its_own_files_later() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    look(&bed.state).await;
+    bed.press("Use them").await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.");
+    bed.session("claude:work", &["claude:first"]).await;
+    bed.task("claude:work", TaskState::Working);
+    bed.act("claude:work", LoginAct::Remove { anyway: true })
+        .await;
+    look(&bed.state).await;
+    assert_eq!(bed.read("work/CLAUDE.md"), "First.", "the session runs");
+    bed.task("claude:work", TaskState::Exited);
+    look(&bed.state).await;
     bed.settle().await;
-    let (rules, asked) = (bed.read("work/CLAUDE.md"), bed.asked());
-    assert!(
-        rules == "Work." || !asked.is_empty(),
-        "nobody says a word: {rules}"
-    );
+    assert_eq!(bed.read("work/CLAUDE.md"), "Work.", "the session is over");
 }

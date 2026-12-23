@@ -81,7 +81,7 @@ fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec
             "logins",
             format!(
                 "{id} doesn't share {files} with {first}, because one of the two has a setting \
-                 for one login only, such as a key or a service."
+                 for one login only, such as a key, a service, or how long conversations stay."
             ),
             "Write the permission rules, hooks, and tools that both need into both.",
         ));
@@ -298,7 +298,8 @@ mod tests {
         )];
         let mut bed = Bed::new(ProviderKind::Codex, &first, &work);
         let says = "codex:b doesn't share config.toml with ~/.codex, because one of the two has a \
-                    setting for one login only, such as a key or a service.";
+                    setting for one login only, such as a key, a service, or how long \
+                    conversations stay.";
         assert!(bed.says().contains(says), "{}", bed.says());
         bed.share();
         assert!(bed.says().contains(says), "{}", bed.says());
