@@ -143,8 +143,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Known {
     managed: Managed,
     manager: Manager,
-    /// Vapor couldn't read what it had stored, and says so.
-    lost: Option<Line>,
     seen: Seen,
 }
 
@@ -187,7 +185,7 @@ impl Desk {
         let mut all = usage::managed(&self.state, &db)?;
         // Whoever waits longest for usage goes first when some comes back.
         all.sort_by_cached_key(|m| {
-            let empty = Manager::read(&m.manager, 0).0.empty;
+            let empty = Manager::decode(&m.manager).ok().and_then(|m| m.empty);
             empty.map_or(u64::MAX, |empty| empty.since)
         });
         for managed in all {
@@ -201,7 +199,9 @@ impl Desk {
         let mut tasks = Vec::new();
         let mut sessions = Vec::new();
         for managed in db.managed_missions()? {
-            let known = self.know(managed, clock);
+            let Some(known) = self.know(managed, clock) else {
+                continue;
+            };
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
             let todo = known.view(clock).todo();
@@ -261,7 +261,9 @@ impl Desk {
     fn group(&self, db: &VaporStore, clock: Clock) -> Result<(), String> {
         for _ in 0..ROUNDS {
             let all = db.managed_missions()?.into_iter();
-            let known: Vec<_> = all.map(|managed| self.know(managed, clock)).collect();
+            let known: Vec<_> = all
+                .filter_map(|managed| self.know(managed, clock))
+                .collect();
             let views: Vec<_> = known.iter().map(|known| known.view(clock)).collect();
             let steps = group(&views);
             if steps.is_empty() {
@@ -285,7 +287,9 @@ impl Desk {
                 let Some(managed) = managed else {
                     return Ok(None);
                 };
-                let known = self.know(managed, clock);
+                let Some(known) = self.know(managed, clock) else {
+                    return Ok(None);
+                };
                 let Some(step) = rule(known.view(clock)) else {
                     return Ok(None);
                 };
@@ -304,9 +308,8 @@ impl Desk {
         false
     }
 
-    fn store(&self, known: &Known, mut step: Step, clock: Clock) -> Result<bool, String> {
+    fn store(&self, known: &Known, step: Step, clock: Clock) -> Result<bool, String> {
         let mission = &known.managed.mission;
-        step.lines.splice(0..0, known.lost.clone());
         let turn = step.manager.turn.as_ref().map(|turn| turn.id);
         let archives = step.manager.archived && !known.manager.archived;
         let host = &self.state.host_id().0;
@@ -352,14 +355,12 @@ impl Desk {
     }
 
     /// Reads a mission's manager, and sees what is around it.
-    fn know(&self, managed: Managed, clock: Clock) -> Known {
+    fn know(&self, managed: Managed, clock: Clock) -> Option<Known> {
         let mission = &managed.mission;
-        let (mut manager, mut lost) = Manager::read(&managed.manager, 0);
-        if lost.is_some() {
-            let sessions = self.db().and_then(|db| db.mission_sessions(&mission.id));
-            let sessions = sessions.map_or(100, |s| u32::try_from(s.len()).unwrap_or(100));
-            (manager, lost) = Manager::read(&managed.manager, sessions);
-        }
+        let Ok(mut manager) = super::keep::manager(&self.state, &managed, clock.now) else {
+            self.follow(&mission.id, None);
+            return None;
+        };
         let active = mission.status == Status::Active;
         let seen = Seen {
             sessions: self.sessions(mission.chat.as_deref(), &manager, clock),
@@ -394,12 +395,11 @@ impl Desk {
                 }
             }
         }
-        Known {
+        Some(Known {
             managed,
             manager,
-            lost,
             seen,
-        }
+        })
     }
 
     fn sessions(
@@ -441,7 +441,10 @@ impl Desk {
             return Folder::Shared { taken: true };
         };
         let taken = others.iter().any(|json| {
-            let manager = Manager::read(json, 0).0;
+            // We can't prove that a worker has left the shared folder.
+            let Ok(manager) = Manager::decode(json) else {
+                return true;
+            };
             manager.works(&self.sessions(None, &manager, clock))
         });
         Folder::Shared { taken }
@@ -477,15 +480,18 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
-        // The person can pause, archive, or replace an instruction between
-        // planning it and running this task. Settlement and closing still run.
-        if matches!(what, Do::Type { .. } | Do::OpenChat { .. }) {
+        // Even a close must still belong to a readable manager. Worker
+        // openings have their own check below, repeated after checkout.
+        if !matches!(what, Do::Open { .. }) {
             let managed = match self.db().and_then(|db| db.managed_mission(mission)) {
-                Ok(Some(managed)) if managed.mission.status == Status::Active => managed,
-                Ok(_) => return News::Nothing,
+                Ok(Some(managed)) => managed,
+                Ok(None) => return News::Nothing,
                 Err(_) => return News::Again,
             };
-            if !self.know(managed, clock).view(clock).todo().contains(what) {
+            let Some(known) = self.know(managed, clock) else {
+                return News::Nothing;
+            };
+            if !known.view(clock).todo().contains(what) {
                 return News::Nothing;
             }
         }
@@ -525,7 +531,12 @@ impl Desk {
                         // An opening can survive a daemon restart. Wait for a fresh
                         // decision if the folder couldn't be read or is in use.
                         Folder::Shared { taken: true } => return News::Again,
-                        Folder::Shared { taken: false } => None,
+                        Folder::Shared { taken: false } => {
+                            if self.folder(&mission, clock) != folder.1 {
+                                return News::Again;
+                            }
+                            None
+                        }
                         Folder::Own => {
                             let state = folder_of(&self.state);
                             let _copying = lock(&self.copying);
@@ -608,7 +619,7 @@ impl Desk {
         if managed.mission.status != Status::Active {
             return Ok(None);
         }
-        let workers = Manager::read(&managed.manager, 0).0.workers;
+        let workers = Manager::decode(&managed.manager)?.workers;
         let worker = workers.into_iter().find(|worker| {
             worker.name == name && matches!(worker.stage, Stage::Opening { asked: false, .. })
         });
@@ -663,7 +674,7 @@ impl Desk {
         if managed.mission.status != Status::Active || stopped() {
             return None;
         }
-        let known = self.know(managed, clock);
+        let known = self.know(managed, clock)?;
         let turn = known.manager.turn.clone().filter(|t| t.id == turn)?;
         let dir = folder_of(&self.state).join("turns");
         let dir = dir.join(format!("{mission}-{}", turn.id));
@@ -778,7 +789,7 @@ impl Desk {
         let manager = managed
             .ok()
             .flatten()
-            .map(|m| Manager::read(&m.manager, 0).0);
+            .and_then(|m| Manager::decode(&m.manager).ok());
         let its = manager.and_then(|manager| manager.turn);
         if let Some(turn) = its.filter(|its| its.id == turn) {
             self.hands.empty(&turn.login);
@@ -800,14 +811,16 @@ impl Desk {
             let _copying = lock(&self.copying);
             let managed = db.managed_mission(&kept.mission);
             let Ok(Some(managed)) = managed else { continue };
-            let (manager, lost) = Manager::read(&managed.manager, 0);
+            let Ok(manager) = Manager::decode(&managed.manager) else {
+                continue;
+            };
             let worker = manager.workers.iter().find(|w| w.name == kept.worker);
             let needed = |w: &Worker| !matches!(w.stage, Stage::Ended { closing: false, .. });
             let inside = |task: &TaskRecord| {
                 let over = matches!(task.state, TaskState::Exited | TaskState::Failed);
                 !over && Path::new(&task.cwd).starts_with(&kept.at)
             };
-            if lost.is_some() || worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
+            if worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
                 continue;
             }
             let session = worker.and_then(|worker| worker.session.as_deref());
