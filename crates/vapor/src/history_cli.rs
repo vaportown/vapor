@@ -70,7 +70,7 @@ pub(crate) async fn read(
             None,
             None,
             None,
-            || crate::shared::write_token(true, None, None, Some(home)),
+            || crate::shared::write_token(None, None, Some(home)),
         )
         .await?;
     if original.is_none() && media.is_none() {
@@ -194,7 +194,7 @@ pub(crate) async fn automatic(
     home: &std::path::Path,
     options: &[&str],
 ) -> Result<serde_json::Value, String> {
-    let person = || crate::shared::write_token(true, None, None, Some(home));
+    let person = || crate::shared::write_token(None, None, Some(home));
     let (path, body) = match options {
         ["status"] => (SUMMARIES, None),
         ["models"] => ("/v1/history/auto-summaries/models", None),
@@ -253,7 +253,7 @@ pub(crate) async fn run(args: &[String]) -> Result<i32, String> {
     }
     let home = crate::client::local_history_home("Prompt history")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
-    let person = || crate::shared::write_token(true, None, None, Some(&home));
+    let person = || crate::shared::write_token(None, None, Some(&home));
     let answer = match args.as_slice() {
         ["auto-summaries", options @ ..] => automatic(&client, &home, options).await?,
         ["session-summaries", "--query-stdin"] => {

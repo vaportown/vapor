@@ -132,11 +132,19 @@ enum Act {
     Key(Key),
     Tap(u16, u16),
     Point(u16, u16),
-    Wheel(i16),
+    Wheel(i16, u16),
     Paste(usize),
     Day(Day),
     Resize(u16, u16),
     Wait(u64),
+}
+
+/// A cell, or a size. The largest windows take the longest to draw, so there are fewer.
+fn cell() -> impl Strategy<Value = (u16, u16)> {
+    prop_oneof![
+        5 => (0_u16..180, 0_u16..50),
+        1 => (180_u16..380, 50_u16..100),
+    ]
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -165,12 +173,12 @@ fn act() -> impl Strategy<Value = Act> {
     ];
     prop_oneof![
         12 => key.prop_map(Act::Key),
-        4 => (0_u16..100, 0_u16..40).prop_map(|(col, row)| Act::Tap(col, row)),
-        2 => (0_u16..180, 0_u16..50).prop_map(|(col, row)| Act::Point(col, row)),
-        1 => (-9_i16..10).prop_map(Act::Wheel),
+        4 => cell().prop_map(|(col, row)| Act::Tap(col, row)),
+        2 => cell().prop_map(|(col, row)| Act::Point(col, row)),
+        1 => (-9_i16..10, cell()).prop_map(|(by, (col, _))| Act::Wheel(by, col)),
         1 => (0..WORDS.len()).prop_map(Act::Paste),
         2 => day().prop_map(Act::Day),
-        2 => (0_u16..180, 0_u16..50).prop_map(|(cols, rows)| Act::Resize(cols, rows)),
+        2 => cell().prop_map(|(cols, rows)| Act::Resize(cols, rows)),
         5 => (0_u64..900).prop_map(Act::Wait),
     ]
 }
@@ -319,17 +327,33 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
     }
 }
 
-proptest! {
-    // Each of these draws up to thirty whole screens.
-    #![proptest_config(ProptestConfig::with_cases(48))]
+#[test]
+fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
+    walk(48);
+}
 
-    #[test]
-    fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that(
+/// Now and then the few days above miss something, and somebody else finds it.
+#[test]
+#[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+fn a_terminal_shows_the_frame_on_thousands_of_days() {
+    walk(1_500);
+}
+
+/// Draws a day after up to thirty things that happen, this many times.
+fn walk(cases: u32) {
+    let config = ProptestConfig {
+        cases,
+        // Few steps say more about what went wrong than many.
+        max_shrink_iters: 2_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(
         here in here(),
         first in day(),
         acts in proptest::collection::vec(act(), 0..30),
         pictures in any::<bool>(),
-    ) {
+    )| {
         let theme = Theme {
             colors: Some(Colors { ink: Rgb([20; 3]), paper: Rgb([250; 3]) }),
             pictures,
@@ -350,7 +374,7 @@ proptest! {
                 Act::Key(key) => screen.input(Input::Key(key), ms),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
                 Act::Point(col, row) => screen.input(Input::Point { col, row }, ms),
-                Act::Wheel(by) => screen.input(Input::Wheel { by, col: 0 }, ms),
+                Act::Wheel(by, col) => screen.input(Input::Wheel { by, col }, ms),
                 Act::Paste(which) => screen.input(Input::Paste(WORDS[which].into()), ms),
                 Act::Day(day) => {
                     version += 1;
@@ -375,7 +399,8 @@ proptest! {
                     Effect::Reopen | Effect::Started | Effect::End(_) => {}
                 }
             }
-            let (cols, rows, wheel) = (screen.cols, screen.rows, screen.scroll.free);
+            let wheel = screen.scroll.free || screen.tiles.scroll.free;
+            let (cols, rows) = (screen.cols, screen.rows);
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
@@ -400,6 +425,63 @@ proptest! {
                 }
             }
         }
+    });
+}
+
+/// A list that is open must not hide the line that has the highlight.
+#[test]
+fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
+    let key = |code| Act::Key(Key::plain(code));
+    let find = Act::Key(Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    });
+    let day = |home| {
+        let (words, counts) = (Vec::new(), [9; 4]);
+        Act::Day(Day {
+            home,
+            words,
+            counts,
+        })
+    };
+    // The search is open on a day without a login, or the last login goes away behind it.
+    let paths = [
+        vec![day(2), find.clone(), Act::Tap(0, 1), key(Code::Enter)],
+        vec![day(0), find, day(2), key(Code::Up), key(Code::Enter)],
+    ];
+    let here = Here {
+        rex: Rex::Connected,
+        service: true,
+        login: false,
+        clients: vec![(Client::Claude, Found::SignedOut)],
+    };
+    for path in paths {
+        let mut parts = parts();
+        parts[Which::Setup as usize] = Box::new(FirstRun::showing(here.clone()));
+        let mut screen = Screen::new(parts, None, None);
+        screen.clock(sample::NOW, 3_600);
+        for (ms, act) in (1..).map(|n| n * 1_000).zip(&path) {
+            screen.settle(ms);
+            match act {
+                Act::Key(key) => screen.input(Input::Key(*key), ms),
+                Act::Tap(col, row) => screen.input(
+                    Input::Tap {
+                        col: *col,
+                        row: *row,
+                    },
+                    ms,
+                ),
+                Act::Day(day) => {
+                    let home = HomeEvent::All(Box::new(day.home(ms)));
+                    screen.daemon(FromDaemon::Event(home), ms);
+                }
+                other => panic!("{other:?} isn't part of this"),
+            }
+            screen.frame();
+        }
+        let frame = screen.frame();
+        let main = frame.main().map(|at| frame.rows[at].which);
+        assert_eq!(main, Some(Which::Setup), "{path:?}");
     }
 }
 

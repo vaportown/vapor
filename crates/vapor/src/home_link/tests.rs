@@ -339,6 +339,32 @@ fn a_request_travels_once_and_brings_its_reply() {
 }
 
 #[test]
+fn a_daemon_restart_after_accepting_a_start_gets_the_same_key_and_words() {
+    let (listener, at) = listener();
+    let (into, from) = channel();
+    let start = HomeRequest::Start {
+        key: "first".into(),
+        prompt: "finish this".into(),
+        choice: Home::empty().choices.default,
+    };
+    link(at).ask(7, start.clone(), into);
+    let (socket, _, first) = accept(&listener);
+    assert_eq!(
+        serde_json::from_slice::<HomeRequest>(&first).unwrap(),
+        start
+    );
+    drop(socket);
+    let restarted = std::thread::spawn(move || {
+        let (mut socket, _, again) = accept(&listener);
+        assert_eq!(again, first);
+        answer(&mut socket, 200, r#"{"result":"started","id":"first"}"#);
+    });
+    let started = HomeReply::Started { id: "first".into() };
+    assert_eq!(next(&from), FromDaemon::Reply(7, started));
+    restarted.join().unwrap();
+}
+
+#[test]
 fn a_reply_that_never_comes_becomes_a_refusal_and_nothing_is_sent_again() {
     let (listener, at) = listener();
     let (into, from) = channel();

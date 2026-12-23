@@ -9,8 +9,8 @@
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
-use crate::home::No;
 use crate::home::actions::{NewSession, Settled, ended, session_id};
+use crate::home::{No, usage};
 use crate::state::DaemonState;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use vapor_core::missions::{
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Act, MissionRecord, Status};
-use vapor_proto::{LandingPhase, TaskRecord, TaskState};
+use vapor_proto::{AccountId, LandingPhase, TaskRecord, TaskState};
 use vapor_providers::manager_turn::{Call, Facts, Job};
 use vapor_providers::{mission_receipts, model_cache};
 use vapor_store::VaporStore;
@@ -174,7 +174,7 @@ impl Desk {
     /// Looks at every mission until nothing changes, and returns what there is to do.
     pub(super) fn look(&self, clock: Clock) -> Result<Vec<Task>, String> {
         let db = self.db()?;
-        let mut all = db.managed_missions()?;
+        let mut all = usage::managed(&self.state, &db)?;
         // Whoever waits longest for usage goes first when some comes back.
         all.sort_by_cached_key(|m| {
             let empty = Manager::read(&m.manager, 0).0.empty;
@@ -189,9 +189,8 @@ impl Desk {
         }
         self.group(&db, clock)?;
         let mut tasks = Vec::new();
-        let (mut active, mut sessions) = (false, Vec::new());
+        let mut sessions = Vec::new();
         for managed in db.managed_missions()? {
-            active |= managed.mission.status == Status::Active;
             let known = self.know(managed, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
@@ -222,7 +221,7 @@ impl Desk {
                 stop: running.stop.clone(),
             });
         }
-        self.state.mission_memory().note(active, thinkers);
+        usage::note_turns(&self.state, thinkers);
         drop(turns);
         let mut tidied = lock(&self.tidied);
         if tidied.is_none_or(|at| clock.awake >= at + TIDY) {
@@ -285,7 +284,14 @@ impl Desk {
         let turn = step.manager.turn.as_ref().map(|turn| turn.id);
         let host = &self.state.host_id().0;
         let step = stored(mission, step);
-        if !self.db()?.step_mission(host, &step, clock.now)? {
+        let db = self.db()?;
+        let write = || db.step_mission(host, &step, clock.now);
+        let saved = if step.status == mission.status {
+            write()?
+        } else {
+            usage::change_activity(&self.state, &db, step.status == Status::Active, write)?
+        };
+        if !saved {
             return Ok(false);
         }
         self.follow(&mission.id, turn);
@@ -371,9 +377,11 @@ impl Desk {
         clock: Clock,
     ) -> BTreeMap<String, SeenSession> {
         let home = self.state.effective_home_dir();
-        let login = |task: &TaskRecord| {
-            let id = task.conversation_account()?;
-            self.hands.logins().into_iter().find(|login| login.id == id)
+        let login = |id: &AccountId| {
+            self.hands
+                .logins()
+                .into_iter()
+                .find(|login| &login.id == id)
         };
         let workers = manager.workers.iter().filter_map(|w| w.session.as_ref());
         let mut eyes = lock(&self.eyes);
