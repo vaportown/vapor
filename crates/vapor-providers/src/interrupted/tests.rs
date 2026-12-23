@@ -3349,9 +3349,7 @@ fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
 fn a_tool_call_answers_but_a_late_result_of_the_cut_turn_does_not() {
     use vapor_proto::ProviderKind::*;
     let (late, called) = (stamp(NOW_MS), stamp(NOW_MS + 1));
-    let item = |at: &str, kind: &str| {
-        json!({"type":"response_item", "timestamp":at, "payload":{"type":kind, "call_id":"c1"}})
-    };
+    let item = |at: &str, kind: &str| json!({"type":"response_item", "timestamp":at, "payload":{"type":kind, "call_id":"c1"}});
     for (provider, result, call) in [
         (
             Claude,

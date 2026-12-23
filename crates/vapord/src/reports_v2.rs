@@ -286,6 +286,20 @@ pub(crate) async fn expire_limits(state: &DaemonState) {
     }
 }
 
+/// For sessions whose program is gone. They can't report their end any more.
+pub(crate) async fn end_limits(state: &DaemonState, sessions: Vec<String>, now: u64) {
+    let check = state.clone();
+    let ended = crate::blocking::run(move || {
+        let db = check.vapor_store().ok()?;
+        let ended = (sessions.iter()).map(|session| db.end_session_limits(session, now));
+        ended.sum::<Result<usize, String>>().ok()
+    })
+    .await;
+    if matches!(ended, Ok(Some(1..))) {
+        crate::home::touch(state);
+    }
+}
+
 fn retained_answer(state: &DaemonState, report: &Report) -> Result<bool, String> {
     let PoolEvent::ApprovalUpdated(receipt) = &report.event else {
         return Ok(false);
@@ -1258,6 +1272,53 @@ mod tests {
         let settled = limits();
         assert_eq!((settled.total, settled.went_on_without_you), (1, 1));
         assert!(settled.exceptions.is_empty());
+    }
+
+    /// A closed pane takes the wrapper away before it can report its end.
+    #[tokio::test]
+    async fn a_limit_ends_with_a_session_whose_program_is_gone() {
+        use vapor_proto::pool_governor::LimitOutcome;
+        let (_dir, state) = file_state("limit-of-a-closed-pane");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        for (session, pid) in [("s1", gone.id()), ("s2", std::process::id())] {
+            let request = AdoptSessionRequest {
+                native_session_id: None,
+                pid,
+                host_id: None,
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/w".into(),
+                rex_session: None,
+                rex_block: None,
+            };
+            state.adopt_session(request).await.unwrap();
+            let event = PoolEvent::LimitHit {
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                reason: "limit".into(),
+                resolved_by_reset: false,
+            };
+            let id = format!("limit-{session}");
+            let wire = body(&id, "harness.limit.reached", &event);
+            accepted(&state, &Writer::Person, &wire);
+        }
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        let limits = state
+            .quota_history(None, 0)
+            .unwrap()
+            .session_limits
+            .unwrap();
+        let mut ends: Vec<_> = (limits.exceptions.iter())
+            .map(|limit| (limit.session_id.as_str(), limit.outcome))
+            .collect();
+        ends.sort_by_key(|(session, _)| *session);
+        assert_eq!(
+            ends,
+            [("s1", LimitOutcome::Closed), ("s2", LimitOutcome::Pending)]
+        );
     }
 
     // Each of the seven kinds: when the store does not take the log append, the report

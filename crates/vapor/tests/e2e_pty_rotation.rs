@@ -6702,6 +6702,21 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Vec<PoolEvent>,
         Vec<(String, Option<String>)>,
     ) {
+        run_claude_pool_and_report(config, harnesses, |_| {})
+    }
+
+    /// The same, with what the session reports about its limits.
+    #[allow(clippy::type_complexity)]
+    fn run_claude_pool_and_report(
+        config: RunnerConfig,
+        harnesses: &[(&str, &Path, &Path)],
+        report: impl Fn(vapor_proto::LimitProgress) + Send + Sync + 'static,
+    ) -> (
+        Result<vapor::SessionOutcome, String>,
+        String,
+        Vec<PoolEvent>,
+        Vec<(String, Option<String>)>,
+    ) {
         let store = LocalPoolStore::in_memory();
         let mut scripts = Vec::new();
         for (id, cfg, script) in harnesses {
@@ -6723,7 +6738,12 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                     .unwrap();
                 spec
             })
-            .with_event_callback(sink)
+            .with_report_callback(move |event, progress| {
+                if let Some(progress) = progress {
+                    report(progress);
+                }
+                sink(event);
+            })
             .with_spawn_callback(move |_, _, account, native| {
                 seen.lock()
                     .unwrap()
@@ -11079,6 +11099,8 @@ perl -0777 -e '
         refused: bool,
         /// What the next client does. It writes what it reads to the file `received`.
         takes: &'a str,
+        /// The move itself ends the limit. None of these clients writes an answer.
+        ends: bool,
     }
 
     impl<'a> AtLimit<'a> {
@@ -11091,6 +11113,7 @@ perl -0777 -e '
                 refused: false,
                 takes: "stty -echo\ncat idle\nIFS= read -r line || exit 3\n\
                         printf '%s' \"$line\" > received\n",
+                ends: false,
             }
         }
 
@@ -11164,17 +11187,23 @@ exit 8
             } else {
                 (&last, 1)
             };
-            let (result, output, events, _) = run_claude_pool(
+            let ended = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&ended);
+            let (result, output, events, _) = run_claude_pool_and_report(
                 config,
                 &[
                     ("claude:a", &a, &first),
                     ("claude:b", &b, next),
                     ("claude:c", &c, &last),
                 ],
+                move |facts| {
+                    seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
+                },
             );
             let outcome = result.unwrap();
             assert_eq!(outcome.swap_epoch, SwapEpoch(moves), "{output}");
             assert_eq!(outcome.exit_code, 0, "{output}");
+            assert_eq!(ended.load(Ordering::SeqCst), self.ends, "{output}");
             let limits = events
                 .into_iter()
                 .filter_map(|event| match event {
@@ -11307,7 +11336,7 @@ cat handoffs/* >> received 2>/dev/null || :
 
     /// A session that was opened again on a finished conversation has nothing to go on with,
     /// however old the answer is. The next login opens the same conversation, so nothing is
-    /// typed into it. The refusal at its end is an old one.
+    /// typed into it, and the limit ends there. The refusal at its end is an old one.
     fn real_pty_claude_limit_after_an_old_answer_starts_no_work() {
         let mut history = claude_turn("Publish the notes.", 1);
         history.push(serde_json::json!({"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","message":{
@@ -11320,6 +11349,7 @@ cat handoffs/* >> received 2>/dev/null || :
             // It draws the conversation twice, as a client does after its window changed.
             takes: "stty raw -echo min 0 time 15\ncat history-end\nsleep 0.3\ncat history-end\n\
                     dd count=1 of=received 2>/dev/null\n",
+            ends: true,
             ..AtLimit::after(&history)
         };
         let (typed, limits) = session.run("claude-old-answer");

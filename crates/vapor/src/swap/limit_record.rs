@@ -115,7 +115,8 @@ impl Current {
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
-    pub(crate) fn with_report_callback(
+    /// Like [`Self::with_event_callback`], with what is known about the session's limit.
+    pub fn with_report_callback(
         mut self,
         f: impl Fn(PoolEvent, Option<LimitProgress>) + Send + Sync + 'static,
     ) -> Self {
@@ -159,7 +160,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let current = watch.as_mut()?;
         match event {
             // From here on the daemon can add the limit itself, should this report not reach it.
-            PoolEvent::LimitHit { provider, .. } => current.facts.provider = Some(*provider),
+            // The next login can be held or signed out. That is no limit, nor a part of this one.
+            PoolEvent::LimitHit {
+                account_id,
+                provider,
+                ..
+            } if current.facts.from_account.as_ref() == Some(account_id) => {
+                current.facts.provider = Some(*provider);
+            }
             PoolEvent::HandoffCommitted(receipt) => {
                 current.deadline =
                     Some(Instant::now() + Duration::from_secs(LimitProgress::ANSWER_WAIT_SECS));
@@ -177,6 +185,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         current.note_input();
         Some(current.facts.clone())
+    }
+
+    /// The next login opened a conversation whose last turn had finished. Nothing was cut off
+    /// and nobody will answer, so the limit ends with the move.
+    pub(super) fn nothing_was_cut_off(&self) {
+        if let Some(current) = self.limit_record.borrow_mut().as_mut() {
+            current.facts.first_answer_at_secs = Some(now_secs());
+        }
     }
 
     /// The person's words can also come from another window, without a key in this one.

@@ -589,6 +589,119 @@ mod tests {
         assert_eq!(store.session_limits(None, NOW, NOW + 1).unwrap().total, 2);
     }
 
+    /// The next login can be full as well, and the session moves again. One answer within ten
+    /// minutes of both moves ends both limits well, and a key before it counts for both.
+    #[test]
+    fn one_answer_ends_each_limit_that_the_session_moved_on_from() {
+        let second = AccountId("claude:second".into());
+        for (typed, answer, unassisted, first_ends) in [
+            (false, NOW + 60, 2, None),
+            (true, NOW + 60, 0, Some(LimitOutcome::PersonSteppedIn)),
+            (false, NOW + 610, 1, Some(LimitOutcome::Stood)),
+        ] {
+            let store = VaporStore::open_in_memory("test").unwrap();
+            let session = SessionId::new(1, NOW - 10);
+            moved(&store, &session);
+            let mut again = limit(&session, NOW + 40);
+            again.account = second.clone();
+            again.provider = ProviderKind::Claude;
+            store.record_session_limit_at(&again, NOW + 40).unwrap();
+            let mut facts = LimitProgress {
+                seen_at_secs: NOW + 40,
+                from_account: Some(second.clone()),
+                ..Default::default()
+            };
+            let receipt = vapor_proto::HandoffReceipt {
+                session_id: session.clone(),
+                swap_epoch: vapor_proto::SwapEpoch(2),
+                from_account: second.clone(),
+                to_account: AccountId("claude:third".into()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: NOW + 50,
+                reason: None,
+            };
+            let event = PoolEvent::HandoffCommitted(receipt);
+            store
+                .observe_session_limit(&event, Some(&facts), NOW + 50)
+                .unwrap();
+
+            facts.person_typed = typed;
+            facts.first_answer_at_secs = Some(answer);
+            store.expire_session_limits(answer).unwrap();
+            store
+                .observe_session_limit(&report(&session), Some(&facts), answer)
+                .unwrap();
+            let all = store.session_limits(None, NOW, NOW + 900).unwrap();
+            assert_eq!((all.total, all.went_on_without_you), (2, unassisted));
+            assert_eq!(all.exceptions.last().map(|e| e.outcome), first_ends);
+        }
+    }
+
+    /// The daemon was away, or busy, when the session answered. What counts is when it did.
+    #[test]
+    fn an_answer_that_arrives_after_the_ten_minutes_counts_by_its_own_time() {
+        for (answer, outcome) in [(NOW + 100, "went_on"), (NOW + 610, "stood")] {
+            let store = VaporStore::open_in_memory("test").unwrap();
+            let session = SessionId::new(1, NOW - 10);
+            let mut facts = moved(&store, &session);
+            assert_eq!(store.expire_session_limits(NOW + 700).unwrap(), 1);
+            // A status without an answer leaves the row alone.
+            facts.waited = true;
+            for at in [None, Some(answer)] {
+                facts.first_answer_at_secs = at;
+                store
+                    .observe_session_limit(&report(&session), Some(&facts), NOW + 700)
+                    .unwrap();
+                let end = if at.is_some() { outcome } else { "stood" };
+                assert_eq!(rows(&store)[0].text(14), end);
+            }
+        }
+    }
+
+    /// The report of the limit goes out once. When the daemon misses it, each later report
+    /// still names the limit, and all of them together make one row.
+    #[test]
+    fn a_limit_that_the_daemon_missed_is_added_once_by_a_later_report() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let mut facts = LimitProgress {
+            seen_at_secs: NOW,
+            from_account: Some(AccountId("codex:first".into())),
+            model: Some("claude-opus-5-6".into()),
+            ..Default::default()
+        };
+        let tell = |facts: &LimitProgress, at| {
+            store
+                .observe_session_limit(&report(&session), Some(facts), at)
+                .unwrap();
+        };
+        // An earlier wrapper doesn't name the client, and this one names it with the limit.
+        tell(&facts, NOW + 1);
+        assert!(rows(&store).is_empty());
+
+        facts.provider = Some(ProviderKind::Codex);
+        tell(&facts, NOW + 30);
+        tell(&facts, NOW + 31);
+        let open = rows(&store);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].get_u64(1), NOW);
+        assert_eq!(open[0].text(3), "codex");
+        assert_eq!(
+            open[0].0[5],
+            SqlVal::Null,
+            "the model can be the next one's"
+        );
+        assert_eq!(open[0].0[14], SqlVal::Null);
+
+        facts.first_answer_at_secs = Some(NOW + 40);
+        tell(&facts, NOW + 41);
+        tell(&facts, NOW + 42);
+        let ended = rows(&store);
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].text(14), "went_on");
+        assert_eq!(store.end_session_limits(&session.0, NOW + 50).unwrap(), 0);
+    }
+
     fn rows(store: &VaporStore) -> Vec<SqlRow> {
         store
             .lock()

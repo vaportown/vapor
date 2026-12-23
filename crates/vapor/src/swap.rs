@@ -7048,6 +7048,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     active.opening_history = active.opening_history.map(|_| router.enters());
 
                     let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
+                    // Only a finished turn leaves nothing to type, unless the person wants that.
+                    let had_finished = prompts.peek().is_none() && self.config.auto_continue;
                     // The client's own report came while it was hidden, so it won't repeat it.
                     let status = match prompts.peek() {
                         Some(_) => ProgramStatus::Working,
@@ -7160,6 +7162,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reason: self.switch_reason.borrow().clone(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
+                    if had_finished {
+                        self.nothing_was_cut_off();
+                    }
                     // After the handoff, never before: the daemon hears of the switch, and
                     // then which conversation the next client runs.
                     if let Some(cb) = &self.on_spawn {
@@ -10684,6 +10689,7 @@ mod tests {
     mod approval_input;
     mod continuity;
     mod inbox;
+    mod limit_record;
     mod reopen;
     mod replies;
     mod second_look;
