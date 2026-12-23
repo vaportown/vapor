@@ -158,6 +158,80 @@ fn a_session_opens_again_although_no_login_has_room() {
     }
 }
 
+/// The person keeps one login apart, such as the one for work. A session from there opens
+/// nowhere else, although another login has room, and no other session opens there.
+#[test]
+fn a_session_opens_on_its_own_side_of_a_separate_login() {
+    let dir = unique_temp_dir("reopened-beside-a-separate-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    for client in [ProviderKind::Codex, ProviderKind::Claude] {
+        for (separate, by) in [("full", "Vapor"), ("full", "Rex"), ("free", "Vapor")] {
+            let mut logins = full_and_free(client, &dir);
+            let one = logins.iter_mut().find(|login| login.id.0 == separate);
+            one.unwrap().set_sharing(vapor_proto::Sharing::Separate);
+            let (config, restore) = reopened(by, &logins[0], &cwd, Path::new(""));
+            let request = asks(&config);
+            let runner = PtySessionRunner::new(config, pool(&logins))
+                .with_claude_auth_check(|_| Some(true))
+                .with_rex_recovery(true, restore, None);
+            let lease = runner.acquire(request, None).unwrap();
+            let login = lease.map(|lease| lease.account_id.0);
+            let case = format!("{client:?}, {separate} is separate, opened by {by}");
+            assert_eq!(login.as_deref(), Some("full"), "{case}");
+        }
+    }
+}
+
+/// The same for a conversation that the person names, as in `claude --resume <id>`.
+#[test]
+fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
+    let dir = unique_temp_dir("named-beside-a-separate-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    let file = vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION);
+    let named = ["--resume", CONVERSATION].map(str::to_owned).to_vec();
+    let copied = [&named[..], &["--fork-session".to_owned()]].concat();
+    // The pool takes equal logins in the order of their names.
+    for (holder, args, held, expected) in [
+        ("", &named, false, Some("home")),
+        ("home", &named, false, Some("home")),
+        ("a-work", &named, false, Some("a-work")),
+        ("a-work", &copied, false, Some("a-work")),
+        ("a-work", &named, true, None),
+    ] {
+        let logins = ["a-work", "home"].map(|name| {
+            let there = dir.join(name).join(&file);
+            let _ = fs::remove_file(&there);
+            if name == holder {
+                fs::create_dir_all(there.parent().unwrap()).unwrap();
+                fs::write(there, "{}\n").unwrap();
+            }
+            let mut login = codex_account(name, name, &dir.join(name), false);
+            login.provider = ProviderKind::Claude;
+            if name == "a-work" {
+                login.set_sharing(vapor_proto::Sharing::Separate);
+                if held {
+                    let reason = "test".into();
+                    login.readiness = AccountReadiness::Held { reason };
+                }
+            }
+            login
+        });
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.extra_args.clone_from(args);
+        let request = asks(&config);
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_claude_auth_check(|_| Some(true));
+        let lease = runner.acquire(request, None).unwrap();
+        let login = lease.map(|lease| lease.account_id.0);
+        assert_eq!(login.as_deref(), expected, "in {holder:?}: {args:?}");
+        if held {
+            let why = "No eligible harness for `claude` (1 held, 1 separate).";
+            let says = runner.no_login_to_start();
+            assert!(says.starts_with(why), "{says}");
+        }
+    }
+}
+
 // [sessions.reopen] [move.same-client]
 /// The conversation goes along. The daemon hears at once where it goes on, so the next
 /// reopening takes it from there. One that can't be copied opens where it is, although that

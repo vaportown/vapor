@@ -111,6 +111,26 @@ pub(super) struct Snapshot {
     own_only: bool,
     models: model_cache::Lists,
     pub(super) limited_models: Vec<String>,
+    /// The login that a move leaves.
+    pub(super) leaves: Option<AccountRecord>,
+}
+
+/// The logins that the person keeps apart from this session. `own` is the login where it runs or
+/// its conversation is, `None` for a new session.
+pub(super) fn apart<'a>(
+    logins: &'a [AccountRecord],
+    own: Option<&'a AccountRecord>,
+    config: &RunnerConfig,
+) -> impl Iterator<Item = &'a AccountId> {
+    // The person can separate a login while a session runs there.
+    let latest = |own: &'a AccountRecord| {
+        let same = logins.iter().find(|login| login.id == own.id);
+        same.unwrap_or(own)
+    };
+    let own = own.map(latest);
+    let is_apart = ranking::kept_apart(logins, own, config.provider, &config.host_id, &[]);
+    let apart = logins.iter().filter(move |login| is_apart(login));
+    apart.map(|login| &login.id)
 }
 
 pub(super) fn reserved(login: &AccountRecord) -> bool {
@@ -144,6 +164,7 @@ impl Snapshot {
             at,
             same_client,
             own_only: false,
+            leaves: None,
         })
     }
 
@@ -187,7 +208,8 @@ impl Snapshot {
             return false;
         }
         req.allow_cross_provider &= self.allows_switch(&runner.config, true);
-        for id in self.still_limited(runner) {
+        let apart = apart(&self.accounts, self.leaves.as_ref(), &runner.config).cloned();
+        for id in self.still_limited(runner).into_iter().chain(apart) {
             if !req.exclude_accounts.contains(&id) {
                 req.exclude_accounts.push(id);
             }
@@ -247,7 +269,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 before.same_client,
                 home,
             ) {
-                Ok(sample) => *before = sample,
+                Ok(sample) => {
+                    let leaves = before.leaves.take();
+                    *before = Snapshot { leaves, ..sample };
+                }
                 Err(err) if needs_list => return Err(err),
                 Err(_) => {} // Only the availability check needed this list.
             }
@@ -281,8 +306,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 consider(refusal.until);
             }
         }
+        let apart: Vec<_> = apart(&before.accounts, Some(active), &self.config).collect();
         for account in before.accounts.iter().filter(|a| &a.id != current) {
-            if !before.allows_switch(&self.config, active.provider != account.provider) {
+            if apart.contains(&&account.id)
+                || !before.allows_switch(&self.config, active.provider != account.provider)
+            {
                 continue;
             }
             match &account.readiness {
@@ -435,6 +463,7 @@ fn eligible<T: PoolTransport + 'static>(
     limited_models: &[String],
 ) -> (Ready, bool) {
     let mut excluded = sample.still_limited(runner);
+    excluded.extend(apart(&sample.accounts, Some(current), &runner.config).cloned());
     if !limited_models.is_empty() {
         excluded.extend(vapor_providers::claude_usage::model_capped(
             &sample.accounts,
@@ -1019,6 +1048,57 @@ mod tests {
                 assert_eq!(watch.reserve, !own_only);
                 assert!(runner.own_ready(Instant::now()), "{provider:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_session_beside_a_separate_login_waits_for_its_own() {
+        let runner = runner();
+        let now = now_secs();
+        let [mut work, home, other] = ["a", "b", "c"].map(account);
+        // The session began on this login before the person separated it.
+        let began = work.clone();
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let mut pool = Snapshot {
+            accounts: vec![work, home.clone(), other],
+            at: now,
+            ..Default::default()
+        };
+        for (current, reaches, soon) in [(&began, &[][..], false), (&home, &["c"][..], true)] {
+            let watch = Watch::new(&runner, current, false, &pool);
+            let ready = watch.ready.keys().map(|id| id.0.as_str());
+            assert!(ready.eq(reaches.iter().copied()), "{:?}", watch.ready);
+
+            let mut req = AcquireLeaseRequest {
+                session_id: runner.config.session_id.clone(),
+                host_id: runner.config.host_id.clone(),
+                provider: ProviderKind::Codex,
+                tier: ModelTier::Standard,
+                exclude_accounts: vec![current.id.clone()],
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 60,
+            };
+            pool.leaves = Some(current.clone());
+            assert!(pool.restrict_replacement(&runner, &mut req));
+            let left = pool.accounts.iter().map(|login| &login.id);
+            let left = left.filter(|id| !req.exclude_accounts.contains(id));
+            assert!(left.map(|id| id.0.as_str()).eq(reaches.iter().copied()));
+
+            // The end of a limit wakes only a session that can go there.
+            let mut full = pool.accounts.clone();
+            full[2].readiness = AccountReadiness::Limited {
+                resets_at_secs: Some(now + 90),
+                reason: "weekly".into(),
+            };
+            let full = Snapshot {
+                accounts: full,
+                at: now,
+                ..Default::default()
+            };
+            let (_, wait) = runner.park_at_limit(current, false, 1, &full);
+            assert_eq!(wait < runner.config.pace.rewalk_unknown, soon, "{wait:?}");
         }
     }
 

@@ -291,6 +291,25 @@ pub(crate) fn admits(
         && (account.supports_images || !has_queued_images)
 }
 
+/// Whether the person keeps a login apart from a session. `own` is the login where the session
+/// runs or its conversation is, `None` for a new session. That one goes to a separate login when
+/// it can't go to any other of its client.
+pub fn kept_apart<'a, L: IntoIterator<Item = &'a AccountRecord>>(
+    logins: L,
+    own: Option<&'a AccountRecord>,
+    client: ProviderKind,
+    host_id: &HostId,
+    exclude: &[AccountId],
+) -> impl Fn(&AccountRecord) -> bool + use<'a, L> {
+    let is_choice = |login: &AccountRecord| {
+        login.provider == client
+            && login.takes_session_from(None)
+            && admits(login, host_id, exclude, false)
+    };
+    let is_alone = own.is_none() && !logins.into_iter().any(is_choice);
+    move |login| !(login.takes_session_from(own) || is_alone && login.provider == client)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -683,6 +702,30 @@ mod tests {
         let ranked = rank_accounts(&accounts, now);
         assert_eq!(ranked[0].id, AccountId("claude:fresh".into()));
         assert_eq!(ranked[1].id, AccountId("claude:stale".into()));
+    }
+
+    #[test]
+    fn a_new_session_goes_to_a_separate_login_only_when_nothing_else_is_there() {
+        let host = HostId("host-1".into());
+        let mut work = make_account("a", ProviderKind::Claude);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let home = make_account("b", ProviderKind::Claude);
+        let mut elsewhere = make_account("c", ProviderKind::Claude);
+        elsewhere.pinned_host = Some(HostId("host-2".into()));
+        let codex = make_account("d", ProviderKind::Codex);
+        let logins = [work, home, elsewhere, codex];
+        let apart = |own: Option<usize>, exclude: &[usize]| {
+            let exclude: Vec<_> = exclude.iter().map(|at| logins[*at].id.clone()).collect();
+            let own = own.map(|at| &logins[at]);
+            let is_apart = kept_apart(&logins, own, ProviderKind::Claude, &host, &exclude);
+            let apart = logins.iter().filter(|login| is_apart(login));
+            apart.map(|login| login.label.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(apart(None, &[]), ["a"]);
+        assert!(apart(None, &[1]).is_empty());
+        assert_eq!(apart(Some(0), &[]), ["b", "c", "d"]);
+        assert_eq!(apart(Some(1), &[1]), ["a"]);
+        assert_eq!(apart(Some(3), &[1]), ["a"]);
     }
 
     #[test]
