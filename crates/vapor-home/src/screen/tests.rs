@@ -1319,11 +1319,10 @@ fn the_last_row_always_has_words() {
     stage.press(Code::Down, 3_000);
     assert_eq!(last(&mut stage), "s1 ↵ open");
     // The words of the part itself come first, with the sign of the key where rows are tight.
-    let foot = |words: &str| Foot {
+    stage.parts[SESSIONS].0.borrow_mut().foot = Foot {
         left: Vec::new(),
-        right: vec![Token::new(Tone::Dim, words)],
+        right: vec![Token::new(Tone::Dim, "Enter unfold")],
     };
-    stage.parts[SESSIONS].0.borrow_mut().foot = foot("Enter unfold");
     stage.screen.stale = true;
     assert_eq!(last(&mut stage), "s1 ↵ unfold");
     stage.screen.resize(80, 24);
