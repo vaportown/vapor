@@ -41,6 +41,25 @@ impl Place {
         self.1.upsert_account(login).await.unwrap();
     }
 
+    /// Adds a Claude login whose week is used up until then.
+    async fn used_up(&self, id: &str, until: Secs) {
+        self.login(id, ProviderKind::Claude, AccountReadiness::Ready)
+            .await;
+        let now = DaemonState::now_secs();
+        let mut logins = logins(&self.1, now).into_iter();
+        let mut login = logins.find(|l| l.id.0 == id).unwrap();
+        login.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(until),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        });
+        self.1.upsert_account(login).await.unwrap();
+    }
+
     /// Writes what each login answered: its ID, a family, and the release.
     fn answers(&self, answers: &[(&str, &str, &str)]) {
         let mut lists = json!({});
@@ -75,13 +94,6 @@ impl Place {
             format!("{}: {}", r.client.name(), models.join(", "))
         };
         rows.iter().map(row).collect()
-    }
-}
-
-fn limited(until: Secs) -> AccountReadiness {
-    AccountReadiness::Limited {
-        resets_at_secs: Some(until),
-        reason: vapor_core::ranking::METER_LIMIT.into(),
     }
 }
 
@@ -134,15 +146,12 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
     let place = Place::new();
     let now = DaemonState::now_secs();
     let (soon, late) = (now + 3_600, now + 90_000);
-    place
-        .login("claude:a", ProviderKind::Claude, limited(late))
-        .await;
-    place
-        .login("claude:b", ProviderKind::Claude, limited(soon))
-        .await;
+    place.used_up("claude:a", late).await;
+    place.used_up("claude:b", soon).await;
     place.answers(&[
         ("claude:a", "opus", "claude-opus-5-6"),
         ("claude:b", "opus", "claude-opus-5-6"),
+        ("claude:c", "opus", "claude-opus-5-6"),
     ]);
     let board = format!("Claude: Opus claude-opus-5-6 UsedUp {{ until: Some({soon}) }}");
     assert_eq!(place.board(), [board]);
@@ -151,7 +160,7 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
 
     // One login with room is enough.
     place
-        .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
+        .login("claude:c", ProviderKind::Claude, AccountReadiness::Ready)
         .await;
     assert_eq!(place.board(), ["Claude: Opus claude-opus-5-6 Ready"]);
     assert_eq!(launch(&place.1, Family::Opus).unwrap().len(), 1);
@@ -230,6 +239,7 @@ async fn a_start_is_the_first_recent_choice_and_folder_after_a_restart() {
     let place = Place::new();
     let mut old = task("old");
     old.cwd = "/src/old".into();
+    old.host_id = Some(place.1.host_id().clone());
     place.1.add_session(old).await.unwrap();
     assert_eq!(last_folder(&place.1), "/src/old");
 
@@ -257,27 +267,4 @@ async fn a_damaged_file_costs_the_choices_and_nothing_else() {
     assert!(choices(&place.1).recent.is_empty());
     started(&place.1, &choice(Family::Opus, Effort::High, "/src/api"));
     assert_eq!(choices(&place.1).recent.len(), 1);
-}
-
-#[tokio::test]
-async fn a_full_meter_dims_a_model_before_the_login_is_marked() {
-    let place = Place::new();
-    let now = DaemonState::now_secs();
-    place
-        .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
-        .await;
-    let mut login = logins(&place.1, now).remove(0);
-    login.usage = Some(UsageSnapshot {
-        observed_at_secs: now,
-        five_hour: Some(QuotaWindow {
-            used: BasisPoints::FULL,
-            resets_at_secs: Some(now + 600),
-            window_secs: 18_000,
-        }),
-        ..Default::default()
-    });
-    place.1.upsert_account(login).await.unwrap();
-    let until = Some(now + 600);
-    let rooms = read(&place.1).remove(0).models;
-    assert!(rooms.iter().all(|m| m.room == Room::UsedUp { until }));
 }
