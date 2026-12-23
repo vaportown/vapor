@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 use vapor_proto::home::Recent;
-use vapor_proto::{AccountId, NATIVE_SESSION_FACET, ProviderKind};
+use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 
 /// A session's record is read no more often than this.
@@ -343,18 +343,37 @@ impl Place {
     }
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
+        self.find_with(state, &self.account(state)?)
+    }
+
+    fn account(&self, state: &DaemonState) -> Option<AccountRecord> {
         let ledger = state.ledger().blocking_read();
         let login = ledger.get_account(&self.login).cloned();
-        // Looking for a file takes longer than others should wait for the logins.
-        drop(ledger);
-        let login = login.filter(|login| login.provider == self.client)?;
-        Record::find(&login, &state.effective_home_dir(), &self.folder, &self.id)
+        login.filter(|login| login.provider == self.client)
+    }
+
+    /// Looking for a file takes longer than others should wait for the logins.
+    fn find_with(&self, state: &DaemonState, login: &AccountRecord) -> Option<Record> {
+        Record::find(login, &state.effective_home_dir(), &self.folder, &self.id)
     }
 }
 
 /// What the person asked first in the conversation that this session has.
 pub(super) fn first_request(state: &DaemonState, session: &str) -> Option<String> {
     Place::at(state, session)?.find(state)?.first_request()
+}
+
+/// Whether nobody asked for anything in the conversation that this session has. Claude Code
+/// keeps no record of such a one. Without its login nobody can tell.
+pub(super) fn is_unused(state: &DaemonState, session: &str) -> bool {
+    let Some(place) = Place::at(state, session) else {
+        return false;
+    };
+    let Some(login) = place.account(state) else {
+        return false;
+    };
+    let record = place.find_with(state, &login);
+    record.is_none_or(|record| !record.is_used())
 }
 
 /// What was read of one session.
