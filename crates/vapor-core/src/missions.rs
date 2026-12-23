@@ -167,7 +167,7 @@ pub struct Worker {
     /// Its newest turn that is in the log.
     #[serde(default)]
     pub reported: Option<String>,
-    /// The log says that it is silent.
+    /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
     /// The newest failed check or merge that is in the log.
@@ -395,6 +395,8 @@ pub enum Pane {
     Started(String),
     /// Nothing started and nothing will, and why.
     Never(String),
+    /// No login has room for its model at the moment. Ask again later, under the same key.
+    Later(String),
 }
 
 /// How a turn of the manager ended.
@@ -611,6 +613,8 @@ pub fn shown(
         SessionState::WaitingForUsage { until } => Some(*until),
         _ => None,
     });
+    let later = |w: &Worker| w.silent && matches!(w.stage, Stage::Opening { asked: false, .. });
+    let waits = waits.or_else(|| manager.workers.iter().any(later).then_some(None));
     if asked || states.contains(&SessionState::NeedsYou) {
         MissionState::NeedsYou
     } else if manager.turn.is_some()
@@ -657,6 +661,7 @@ impl<'a> View<'a> {
                     (chat.closed, chat.dealt) = (None, false);
                 }
                 Pane::Started(_) => chat.opening = None,
+                Pane::Later(_) => {}
                 Pane::Never(_) => {
                     chat.opening = None;
                     chat.tries += 1;
@@ -680,6 +685,13 @@ impl<'a> View<'a> {
                 worker.session = Some(session);
             }
             (Pane::Never(why), Stage::Opening { .. }) => work.failed(i, &why),
+            // The manager hears of it once, and may choose another model.
+            (Pane::Later(why), Stage::Opening { .. }) if !worker.silent => {
+                worker.silent = true;
+                let (name, why) = (&worker.name, why.trim_end_matches('.'));
+                let text = format!("{name} can't start yet: {why}. Vapor keeps trying.");
+                work.vapor(EntryKind::Problem, i, text);
+            }
             // It was stopped while its pane opened. That pane has to close.
             (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
                 worker.session = Some(session);
@@ -1133,10 +1145,12 @@ impl<'a> Work<'a> {
 
     fn landing(&mut self, i: usize, session: &SeenSession) {
         let worker = &mut self.step.manager.workers[i];
-        if let Some((key, text)) = &session.landing
-            && worker.landing.as_ref() != Some(key)
+        let key = session.landing.as_ref().map(|(key, _)| key.clone());
+        // When it is fixed and then fails in the same way, that is news again.
+        let before = std::mem::replace(&mut worker.landing, key);
+        if let Some((_, text)) = &session.landing
+            && worker.landing != before
         {
-            worker.landing = Some(key.clone());
             let text = format!("{}: {text}", worker.name);
             self.vapor(EntryKind::Problem, i, text);
         }
@@ -1219,7 +1233,7 @@ impl<'a> Work<'a> {
         let worker = &mut self.step.manager.workers[i];
         worker.failed += 1;
         worker.keep_words();
-        let name = worker.name.clone();
+        let (name, why) = (worker.name.clone(), why.trim_end_matches('.'));
         if worker.failed == 1 {
             worker.stage = Stage::Queued;
             let text = format!("{name} failed: {why}. Vapor opens it again.");

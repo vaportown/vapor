@@ -10,7 +10,7 @@ use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
 use crate::home::No;
-use crate::home::actions::{NewSession, Settled};
+use crate::home::actions::{NewSession, Settled, ended};
 use crate::state::DaemonState;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,8 @@ const LOG: usize = 40;
 const THINKERS: usize = 3;
 /// How often Vapor looks for worktrees that nobody needs.
 const TIDY: Duration = Duration::from_secs(600);
+/// A program that still runs this long after its client ended won't end by itself.
+const ENDING: Secs = 120;
 /// How long the file stays that let a session's client start only once.
 const STARTS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A look goes on while something changes. More rounds than this mean a mistake in the rules.
@@ -75,6 +77,14 @@ pub(super) enum News {
     Nothing,
     /// It didn't work now, and has to be tried again after a while.
     Again,
+}
+
+impl News {
+    /// Asking again at once would give the same answer.
+    pub(super) fn is_later(&self) -> bool {
+        let waits = |pane: &Pane| matches!(pane, Pane::Later(_));
+        matches!(self, Self::Again) || matches!(self, Self::Pane { pane, .. } if waits(pane))
+    }
 }
 
 impl Task {
@@ -377,7 +387,7 @@ impl Desk {
                 self.tidy();
                 News::Nothing
             }
-            Task::Do { mission, what } => self.act(mission, what),
+            Task::Do { mission, what } => self.act(mission, what, clock),
             Task::Think {
                 mission,
                 turn,
@@ -390,7 +400,12 @@ impl Desk {
         }
     }
 
-    fn act(&self, mission: &str, what: &Do) -> News {
+    fn act(&self, mission: &str, what: &Do, clock: Clock) -> News {
+        if let Do::Open { session, .. } | Do::OpenChat { session, .. } = what
+            && session.as_ref().is_some_and(|id| self.ends(id, clock))
+        {
+            return News::Again;
+        }
         let news = |key: &str, pane| News::Pane {
             mission: mission.into(),
             key: key.into(),
@@ -400,6 +415,7 @@ impl Desk {
             Ok(session) => news(key, Pane::Asked(session)),
             // Nothing is wrong with this pane. Rex went away, and may come back.
             Err(No(Refusal::Rex, _)) if !self.hands.rex() => News::Again,
+            Err(No(Refusal::UsedUp | Refusal::SignedOut, why)) => news(key, Pane::Later(why)),
             Err(No(_, why)) => news(key, Pane::Never(why)),
         };
         match what {
@@ -443,6 +459,14 @@ impl Desk {
                 }
             },
         }
+    }
+
+    /// The client of this session has ended, and the program around it hasn't. It needs a few
+    /// seconds, or a minute when the person closed its pane.
+    fn ends(&self, session: &str, clock: Clock) -> bool {
+        let ended = self.state.get_task(session).filter(|t| ended(t).is_some());
+        ended.is_some_and(|task| clock.now < task.updated_at_secs + ENDING)
+            && mission_receipts::runs(&self.state.effective_home_dir(), session)
     }
 
     fn worker(&self, mission: &str, name: &str) -> Result<Option<(MissionRecord, Worker)>, String> {
@@ -744,3 +768,7 @@ fn local_time(at: Secs) -> String {
     let time = time.trim_end_matches('Z');
     format!("{time}{sign}{:02}:{:02}", off / 60, off % 60)
 }
+
+#[cfg(test)]
+#[path = "desk_tests.rs"]
+mod tests;

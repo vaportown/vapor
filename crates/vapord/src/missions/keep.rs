@@ -23,11 +23,6 @@ const LOOK: Duration = Duration::from_secs(30);
 /// Sessions report in bursts.
 const SOON: Duration = Duration::from_secs(1);
 const AGAIN: Duration = Duration::from_secs(15);
-/// How many managers think at the same time.
-const THINKERS: usize = 3;
-
-/// How long the files that open a session stay after its client started.
-const STARTS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// What other parts of the daemon ask about missions.
 #[derive(Debug, Default)]
@@ -176,7 +171,7 @@ fn carry_out(
     crate::spawn_background(async move {
         let news = crate::blocking::run(move || desk.carry_out(&task, Clock::read())).await;
         let news = news.unwrap_or(News::Again);
-        if matches!(news, News::Again) {
+        if news.is_later() {
             tokio::time::sleep(AGAIN).await;
         }
         let _ = tell.send((key, news));

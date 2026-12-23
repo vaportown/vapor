@@ -1,0 +1,836 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Whole missions, with stand-ins for Rex, the logins, and the clients. The database, the
+//! daemon's records, and the programs that the clients are, are real. The clock moves by hand.
+
+use super::*;
+use crate::missions::bench::task;
+use serde_json::{Value, json};
+use std::collections::{HashSet, VecDeque};
+use std::process::Command;
+use std::sync::mpsc;
+use tokio::runtime::Runtime;
+use vapor_core::missions::Login;
+use vapor_proto::home::{Client, Family};
+use vapor_proto::missions::{Author, EntryKind, FACET, facet};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
+use vapor_store::missions::NewMission;
+use vapor_telemetry::time::rfc3339;
+
+const T0: Secs = 1_800_000_000;
+const DAY: Secs = 24 * 60 * 60;
+
+/// What the stand-ins have done, and what they do next.
+#[derive(Default)]
+struct World {
+    /// The key of every pane that Rex opened, the oldest first.
+    panes: Vec<String>,
+    /// The sessions whose client runs.
+    running: HashSet<String>,
+    /// What each session was given, in order.
+    said: Vec<(String, String)>,
+    /// Rex takes the next request, and its pane never opens.
+    stuck: bool,
+    /// No login has room for a new session.
+    used_up: bool,
+    /// The logins, and when an empty one resets.
+    logins: Vec<(&'static str, Option<Secs>)>,
+    /// The login of every turn that ran.
+    turns: Vec<String>,
+    /// What the client of each coming turn does, as a shell script. After the last one, every
+    /// client says that all is well.
+    clients: VecDeque<String>,
+}
+
+struct Stand {
+    state: DaemonState,
+    tokio: Arc<Runtime>,
+    world: Arc<Mutex<World>>,
+    /// Hears of every client of a turn that starts.
+    begins: mpsc::Sender<()>,
+    now: Arc<Mutex<Secs>>,
+}
+
+impl Stand {
+    fn world(&self) -> MutexGuard<'_, World> {
+        lock(&self.world)
+    }
+
+    fn change(&self, session: &str, change: impl FnOnce(&mut TaskRecord)) {
+        let now = *lock(&self.now);
+        self.tokio.block_on(self.state.change_session(session, |t| {
+            t.updated_at_secs = now;
+            change(t);
+        }));
+    }
+
+    /// A pane opens under `key`, and the client in it starts to work.
+    fn pane(&self, key: &str, session: &str) {
+        let mut world = self.world();
+        if std::mem::take(&mut world.stuck) {
+            return;
+        }
+        assert!(
+            !world.panes.iter().any(|k| k == key),
+            "{key} opened two panes"
+        );
+        assert!(
+            world.running.insert(session.into()),
+            "two clients run in {session}"
+        );
+        world.panes.push(key.into());
+        drop(world);
+        self.change(session, |task| task.state = TaskState::Working);
+    }
+}
+
+fn login(id: &str) -> Login {
+    Login {
+        id: AccountId(id.into()),
+        client: Client::Claude,
+    }
+}
+
+impl Hands for Stand {
+    fn rex(&self) -> bool {
+        true
+    }
+
+    fn logins(&self) -> Vec<AccountRecord> {
+        let record = |(id, _): &(&str, _)| AccountRecord {
+            facets: Default::default(),
+            id: AccountId((*id).into()),
+            label: (*id).into(),
+            provider: ProviderKind::Claude,
+            host_id: None,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        self.world().logins.iter().map(record).collect()
+    }
+
+    fn room(&self, manager: &Manager, now: Secs) -> Room {
+        let mut world = self.world();
+        for (_, until) in &mut world.logins {
+            *until = until.filter(|at| *at > now);
+        }
+        let avoid = manager.avoid();
+        let free = |fresh: bool| {
+            let fits = |id: &str| avoid.iter().any(|a| a.0 == id) != fresh;
+            let mut logins = world.logins.iter();
+            let free = logins.find(|(id, until)| until.is_none() && fits(id));
+            free.map(|(id, _)| Room::Free(login(id)))
+        };
+        let until = world.logins.iter().filter_map(|(_, until)| *until).min();
+        free(true)
+            .or_else(|| free(false))
+            .unwrap_or(Room::Empty { until })
+    }
+
+    fn empty(&self, login: &AccountId) {
+        let until = *lock(&self.now) + 5 * 60 * 60;
+        let mut world = self.world();
+        let mut logins = world.logins.iter_mut();
+        logins.find(|(id, _)| *id == login.0).unwrap().1 = Some(until);
+    }
+
+    fn usual(&self) -> Family {
+        Family::Opus
+    }
+
+    fn begin(&self, new: NewSession) -> Result<String, No> {
+        let id = new.key;
+        if self.world().used_up {
+            return Err(No::new(Refusal::UsedUp, "No login has room for Opus."));
+        }
+        if self.state.get_task(&id).is_none() {
+            let (mission, role) = new.mission.unwrap();
+            let mut task = task(&id);
+            task.host_id = Some(self.state.host_id().clone());
+            task.cwd = new.folder;
+            task.state = TaskState::Launching;
+            task.facets.insert(FACET.into(), facet(&mission, role));
+            // Its conversation, with the login that has it.
+            let conversation = format!("00000000-0000-4000-8000-{:012x}", self.world().said.len());
+            let conversation = json!({"id": conversation, "account_id": "claude:a"});
+            task.facets
+                .insert(NATIVE_SESSION_FACET.into(), conversation);
+            self.tokio.block_on(self.state.add_session(task)).unwrap();
+            self.world().said.push((id.clone(), new.prompt));
+            self.pane(&id, &id);
+        }
+        Ok(id)
+    }
+
+    fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No> {
+        self.begin(chat(mission, key))
+    }
+
+    fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No> {
+        let task = self.state.get_task(session).unwrap();
+        if ended(&task).is_some() {
+            if mission_receipts::runs(&self.state.effective_home_dir(), session) {
+                return Err(No::new(Refusal::Failed, "This session is still closing."));
+            }
+            self.change(session, |task| {
+                task.facets.remove("vapor.ended");
+                task.state = TaskState::Launching;
+            });
+            let said = prompt.unwrap_or_default();
+            self.world().said.push((session.into(), said));
+            self.pane(key, session);
+        }
+        Ok(session.into())
+    }
+
+    fn settle(&self, key: &str) -> Settled {
+        if self.world().panes.iter().any(|k| k == key) {
+            return Settled::Started(key.into());
+        }
+        self.change(key, |task| task.state = TaskState::Failed);
+        Settled::Never
+    }
+
+    fn close(&self, session: &str) -> Result<(), No> {
+        self.world().running.remove(session);
+        self.change(session, closed);
+        Ok(())
+    }
+
+    fn say(&self, session: &str, _: &str, text: &str) -> Result<(), String> {
+        self.world().said.push((session.into(), text.into()));
+        Ok(())
+    }
+
+    fn client(&self, job: &Job<'_>) -> Result<Call, String> {
+        assert!(job.dir.join("brief.md").is_file(), "it has nothing to read");
+        let mut world = self.world();
+        world.turns.push(job.login.id.0.clone());
+        let next = world.clients.pop_front();
+        let next = next.unwrap_or_else(|| {
+            let day = *lock(&self.now) + DAY;
+            says("All is well.", day, json!([]))
+        });
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &next]).current_dir(job.dir);
+        let _ = self.begins.send(());
+        Ok(Call {
+            command,
+            input: job.prompt.into(),
+            provider: ProviderKind::Claude,
+            brain: None,
+        })
+    }
+}
+
+fn closed(task: &mut TaskRecord) {
+    task.state = TaskState::Exited;
+    task.facets.insert("vapor.ended".into(), json!("closed"));
+}
+
+fn chat(mission: &str, key: &str) -> NewSession {
+    NewSession {
+        key: key.into(),
+        prompt: "Hello.".into(),
+        title: None,
+        family: Family::Opus,
+        effort: None,
+        folder: "/".into(),
+        mission: Some((mission.into(), Role::Chat)),
+    }
+}
+
+/// A client that ends its turn with these words.
+fn ends_with(answer: &Value) -> String {
+    let frame = json!({"type": "result", "subtype": "success", "result": answer});
+    format!("cat <<'END'\n{frame}\nEND")
+}
+
+/// A client whose answer fits.
+fn says(status: &str, next: Secs, actions: Value) -> String {
+    let answer = json!({"status": status, "next_check": rfc3339(next), "actions": actions});
+    ends_with(&answer.to_string().into())
+}
+
+fn hire() -> Value {
+    let brief = "Fix the upload test.";
+    json!([{"do": "start", "client": "claude", "model": "opus", "brief": brief}])
+}
+
+struct Bed {
+    home: tempfile::TempDir,
+    desk: Desk,
+    stand: Arc<Stand>,
+    begun: mpsc::Receiver<()>,
+}
+
+impl Bed {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), None, None);
+        let state = state.with_home_dir(home.path().to_path_buf());
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (begins, begun) = mpsc::channel();
+        let world = World {
+            logins: vec![("claude:a", None), ("claude:b", None)],
+            ..World::default()
+        };
+        let stand = Arc::new(Stand {
+            state: state.clone(),
+            tokio: Arc::new(tokio),
+            world: Arc::new(Mutex::new(world)),
+            begins,
+            now: Arc::new(Mutex::new(T0)),
+        });
+        Self {
+            desk: Desk::new(state, stand.clone()),
+            stand,
+            begun,
+            home,
+        }
+    }
+
+    /// The daemon stops, and another one opens the same database.
+    fn restart(&mut self) {
+        let old = self.desk.state.clone();
+        self.desk.stop();
+        let state = old.restarted().with_home_dir(self.home.path().into());
+        state.reload_tasks();
+        let (begins, begun) = mpsc::channel();
+        let stand = Arc::new(Stand {
+            state: state.clone(),
+            tokio: self.stand.tokio.clone(),
+            world: self.stand.world.clone(),
+            begins,
+            now: self.stand.now.clone(),
+        });
+        self.desk = Desk::new(state, stand.clone());
+        (self.stand, self.begun) = (stand, begun);
+    }
+
+    fn db(&self) -> VaporStore {
+        self.desk.db().unwrap()
+    }
+
+    fn now(&self) -> Secs {
+        *lock(&self.stand.now)
+    }
+
+    fn clock(&self) -> Clock {
+        Clock {
+            now: self.now(),
+            awake: Duration::from_secs(self.now() - T0),
+        }
+    }
+
+    /// The person starts a mission, and its chat has nothing to add to the brief.
+    fn start(&self, title: &str) -> String {
+        let folder = self.home.path().join("work");
+        std::fs::create_dir_all(&folder).unwrap();
+        let new = NewMission {
+            key: title.into(),
+            title: title.into(),
+            brief: format!("{title}: keep it right."),
+            folder: folder.to_string_lossy().into(),
+            by: Author::Person,
+        };
+        let id = self.db().create_mission(&new, self.now()).unwrap().0.id;
+        let chat = chat(&id, &format!("{id}-chat"));
+        let chat = self.stand.begin(chat).unwrap();
+        self.stand
+            .change(&chat, |task| task.state = TaskState::Idle);
+        id
+    }
+
+    fn mission(&self, id: &str) -> (MissionRecord, Manager) {
+        let managed = self.db().managed_mission(id).unwrap().unwrap();
+        (managed.mission, Manager::read(&managed.manager, 0).0)
+    }
+
+    fn worker(&self, id: &str) -> Worker {
+        self.mission(id).1.workers.pop().expect("a worker")
+    }
+
+    fn log(&self, id: &str, kind: EntryKind) -> Vec<String> {
+        let log = self.db().mission_log(id, 1000).unwrap().into_iter();
+        log.filter(|e| e.kind == kind).map(|e| e.text).collect()
+    }
+
+    /// The next clients do this, in this order.
+    fn clients(&self, next: impl IntoIterator<Item = String>) {
+        self.stand.world().clients.extend(next);
+    }
+
+    fn turns(&self) -> Vec<String> {
+        self.stand.world().turns.clone()
+    }
+
+    /// Every pane that opened for work.
+    fn panes(&self) -> Vec<String> {
+        let world = self.stand.world();
+        let work = world.panes.iter().filter(|key| !key.contains("-chat"));
+        work.cloned().collect()
+    }
+
+    /// Does everything that there is to do at this moment, as the daemon does.
+    fn run(&self) {
+        let mut done = HashSet::new();
+        loop {
+            let mut tasks = self.desk.look(self.clock()).unwrap();
+            tasks.retain(|task| done.insert(task.key()));
+            if tasks.is_empty() {
+                break;
+            }
+            for task in tasks {
+                let news = self.desk.carry_out(&task, self.clock());
+                self.desk.hear(news, self.clock());
+            }
+        }
+        for managed in self.db().managed_missions().unwrap() {
+            let next = managed.mission.check_at.is_some_and(|at| at > self.now());
+            let active = managed.mission.status == Status::Active;
+            assert!(next || !active, "{} stands still", managed.mission.title);
+        }
+    }
+
+    fn wait(&self, secs: Secs) {
+        *lock(&self.stand.now) += secs;
+        self.run();
+    }
+
+    /// A mission whose manager started a worker, which is at work.
+    fn works(&self, title: &str) -> String {
+        let id = self.start(title);
+        self.clients([says("w1 has it.", self.now() + DAY, hire())]);
+        self.wait(120);
+        self.wait(30);
+        let worker = self.worker(&id);
+        assert_eq!((worker.name.as_str(), &worker.stage), ("w1", &Stage::Open));
+        id
+    }
+
+    /// The client of a session stops in the middle of its turn.
+    fn crash(&self, session: &str) {
+        assert!(self.stand.world().running.remove(session));
+        self.stand.change(session, |task| {
+            task.state = TaskState::Failed;
+            task.headline = "The client stopped with signal 9.".into();
+        });
+    }
+
+    /// A session ends its turn with an answer.
+    fn finish(&self, session: &str, answer: &str) {
+        self.writes(session, &[], answer);
+        self.stand
+            .change(session, |task| task.state = TaskState::Idle);
+        self.run();
+    }
+
+    /// The conversation of a session that ended its turn, as Claude Code keeps it.
+    fn writes(&self, session: &str, before: &[Value], answer: &str) {
+        let task = self.stand.state.get_task(session).unwrap();
+        let conversation = &task.facets[NATIVE_SESSION_FACET]["id"];
+        let folder = vapor_providers::claude::slug_for_cwd(&task.cwd);
+        let folder = self.home.path().join(".claude/projects").join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let at = folder.join(format!("{}.jsonl", conversation.as_str().unwrap()));
+        let last = json!({
+            "type": "assistant",
+            "timestamp": rfc3339(self.now()),
+            "message": {
+                "id": format!("msg_{}", self.now()),
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": answer}],
+            },
+        });
+        let rows = before.iter().chain([&last]);
+        std::fs::write(at, rows.map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+    }
+
+    /// The person closes a pane.
+    fn close(&self, session: &str) {
+        self.stand.world().running.remove(session);
+        self.stand.change(session, closed);
+    }
+}
+
+// ---- The five failures ----
+
+#[test]
+fn a_worker_that_crashes_goes_on_with_its_conversation() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.crash(&worker);
+    bed.run();
+    let first = format!("{id}-w1");
+    assert_eq!(bed.panes(), [first.clone(), format!("{first}-2")]);
+    let (said_to, said) = bed.stand.world().said.last().unwrap().clone();
+    assert_eq!(said_to, worker);
+    assert!(said.contains("then carry on"), "{said}");
+    assert_eq!(bed.turns().len(), 1, "that needs no manager");
+
+    bed.finish(&worker, "The test passes.");
+    bed.clients([says(
+        "The upload test is fixed.",
+        bed.now() + DAY,
+        json!([]),
+    )]);
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["The test passes."]);
+    assert_eq!(bed.mission(&id).0.status_line, "The upload test is fixed.");
+}
+
+#[test]
+fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let limit = json!("You've hit your limit · resets 5pm");
+    bed.clients([
+        ends_with(&limit),
+        says("Looked at it.", T0 + DAY, json!([])),
+    ]);
+    bed.wait(120);
+    assert_eq!(bed.turns(), ["claude:a", "claude:b"]);
+    let (mission, manager) = bed.mission(&id);
+    assert_eq!(mission.status_line, "Looked at it.");
+    assert_eq!((manager.trouble.failed, manager.turn), (0, None));
+}
+
+#[test]
+fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    *lock(&bed.stand.now) += 120;
+    bed.clients(["exec sleep 60".into()]);
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    let think = tasks.iter().find(|t| matches!(t, Task::Think { .. }));
+    let (think, desk, clock) = (think.expect("a turn"), &bed.desk, bed.clock());
+    let stopped = std::thread::scope(|threads| {
+        let runs = threads.spawn(|| desk.carry_out(think, clock));
+        bed.begun.recv().unwrap();
+        // The daemon tells every turn to stop. Nobody hears what came of it.
+        bed.desk.stop();
+        runs.join().unwrap()
+    });
+    assert!(matches!(stopped, News::Thought { outcome: None, .. }));
+    let before = bed.mission(&id);
+    assert!(before.1.turn.is_some());
+
+    bed.restart();
+    let left = folder_of(&bed.desk.state).join("turns");
+    assert!(!left.exists());
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(1);
+    assert_eq!(bed.turns().len(), 2);
+    assert_eq!(bed.panes(), [format!("{id}-w1")]);
+    assert_eq!(bed.mission(&id).0.status_line, "w1 has it.");
+}
+
+#[test]
+fn a_start_that_nobody_heard_of_happens_once() {
+    let mut bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    *lock(&bed.stand.now) += 120;
+    let opens = |task: &Task| {
+        let open = |what: &Do| matches!(what, Do::Open { .. });
+        matches!(task, Task::Do { what, .. } if open(what))
+    };
+    let mut left = None;
+    while left.is_none() {
+        for task in bed.desk.look(bed.clock()).unwrap() {
+            if opens(&task) {
+                left = Some(task);
+                break;
+            }
+            let news = bed.desk.carry_out(&task, bed.clock());
+            bed.desk.hear(news, bed.clock());
+        }
+    }
+    // The first daemon stops before it asks Rex, the second one before it hears the answer.
+    bed.restart();
+    let again = bed.desk.look(bed.clock()).unwrap();
+    let again = again.iter().find(|task| opens(task)).expect("the start");
+    assert_eq!(again.key(), left.unwrap().key());
+    let _unheard = bed.desk.carry_out(again, bed.clock());
+    bed.restart();
+    bed.wait(30);
+    assert_eq!(bed.panes(), [format!("{id}-w1")]);
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+    assert_eq!(bed.turns().len(), 1);
+}
+
+#[test]
+fn a_pane_that_never_opens_is_given_up_before_another_opens() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.stand.world().stuck = true;
+    bed.clients([says("w1 has it.", T0 + DAY, hire())]);
+    bed.wait(120);
+    assert_eq!(bed.panes(), [""; 0]);
+    bed.wait(60);
+    assert_eq!(bed.panes(), [""; 0], "it may still open");
+    bed.wait(60);
+    assert_eq!(bed.panes(), [format!("{id}-w1-2")]);
+    bed.wait(30);
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+}
+
+#[test]
+fn nothing_runs_while_every_login_is_empty_and_whoever_waits_longest_goes_first() {
+    let bed = Bed::new();
+    let until = T0 + 3 * 60 * 60;
+    for (_, empty) in &mut bed.stand.world().logins {
+        *empty = Some(until);
+    }
+    let first = bed.start("First");
+    bed.wait(600);
+    let second = bed.start("Second");
+    for _ in 0..20 {
+        bed.wait(300);
+    }
+    assert_eq!(bed.turns(), [""; 0]);
+    for id in [&first, &second] {
+        let (mission, manager) = bed.mission(id);
+        assert_eq!(mission.check_at, Some(until));
+        assert_eq!(manager.empty.unwrap().until, Some(until));
+    }
+    // Both ask at the reset. The one that began to wait first is the first to think.
+    *lock(&bed.stand.now) = until;
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    let thinks = tasks.iter().filter_map(|task| match task {
+        Task::Think { mission, .. } => Some(mission),
+        _ => None,
+    });
+    assert_eq!(thinks.collect::<Vec<_>>(), [&first, &second]);
+}
+
+#[test]
+fn broken_answers_change_nothing_and_the_person_gets_one_item() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let stop = json!([{"do": "stop", "session": "w7"}]);
+    let two = json!([hire()[0], {"do": "stop", "session": "w7"}]);
+    bed.clients([
+        ends_with(&json!("Sure, I'll do that.")),
+        "echo '{\"type\":\"result\",\"sub'; exit 3".into(),
+        // It names a worker that doesn't exist, so the one it starts doesn't start either.
+        says("Stopped w7.", T0 + DAY, two),
+        says("Stopped w7.", T0 + DAY, stop),
+    ]);
+    for _ in 0..30 {
+        bed.wait(60);
+    }
+    assert_eq!(bed.turns(), ["claude:a", "claude:b", "claude:a"]);
+    assert_eq!(bed.panes(), [""; 0]);
+    let asked = bed.db().mission_questions(&id).unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].choices.contains(&"Try again now".into()));
+    let (mission, manager) = bed.mission(&id);
+    assert!(!mission.status_line.contains("Stopped"));
+    assert_eq!(manager.trouble.failed, 3);
+
+    // It tries again by itself, and one answer that fits ends the trouble.
+    bed.wait(60 * 60);
+    assert_eq!(bed.mission(&id).1.trouble.failed, 4);
+    bed.wait(3 * 60 * 60);
+    assert_eq!(bed.mission(&id).0.status_line, "All is well.");
+    assert!(bed.db().mission_questions(&id).unwrap().is_empty());
+}
+
+/// The proof that the design asks for.
+#[test]
+fn a_mission_goes_on_through_all_of_it_and_ends_once_with_its_chat() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.crash(&worker);
+    bed.restart();
+    bed.wait(30);
+    assert_eq!(bed.panes().len(), 2);
+
+    // Its result comes while no login has room.
+    let until = bed.now() + 60 * 60;
+    for (_, empty) in &mut bed.stand.world().logins {
+        *empty = Some(until);
+    }
+    bed.finish(&worker, "Half of it is done.");
+    bed.wait(60);
+    assert_eq!(bed.turns().len(), 1);
+    bed.clients([says("w2 has the rest.", until + DAY, hire())]);
+    bed.wait(60 * 60);
+    assert_eq!(bed.turns().len(), 2);
+    let second = format!("{id}-w2");
+    assert_eq!(bed.panes().last(), Some(&second));
+
+    let chat = bed.mission(&id).0.chat.unwrap();
+    bed.close(&chat);
+    bed.wait(30);
+    assert_eq!(
+        bed.mission(&id).0.status,
+        Status::Active,
+        "it may come back"
+    );
+    bed.wait(60);
+    bed.restart();
+    bed.wait(60);
+    assert_eq!(bed.mission(&id).0.status, Status::Archived);
+    assert_eq!(bed.stand.world().running, HashSet::new());
+    let notes = bed.log(&id, EntryKind::Note);
+    let archived = notes.iter().filter(|n| n.contains("rchived"));
+    assert_eq!(archived.count(), 1, "{notes:?}");
+    assert!(bed.db().managed_missions().unwrap().is_empty());
+}
+
+// ---- The rest ----
+
+#[test]
+fn a_session_opens_again_once_the_program_in_its_old_pane_is_gone() {
+    for hangs in [false, true] {
+        let bed = Bed::new();
+        let id = bed.works("Uploads");
+        let worker = bed.worker(&id).session.unwrap();
+        assert!(mission_receipts::claim(bed.home.path(), &worker, 1));
+        bed.crash(&worker);
+        bed.run();
+        bed.wait(60);
+        assert_eq!((bed.panes().len(), bed.worker(&id).failed), (1, 1));
+        if !hangs {
+            let gate = folder_of(&bed.desk.state).join("starts").join(&worker);
+            std::fs::remove_file(gate).unwrap();
+        }
+        bed.wait(60);
+        let problems = bed.log(&id, EntryKind::Problem).len();
+        assert_eq!(
+            (bed.panes().len(), problems),
+            if hangs { (1, 1) } else { (2, 0) }
+        );
+    }
+}
+
+#[test]
+fn a_worker_waits_for_a_login_and_starts_by_itself() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.stand.world().used_up = true;
+    let waits = says("w1 waits for Opus.", T0 + DAY, json!([]));
+    bed.clients([says("w1 has it.", T0 + DAY, hire()), waits]);
+    for _ in 0..20 {
+        bed.wait(120);
+    }
+    let problem = "w1 can't start yet: No login has room for Opus. Vapor keeps trying.";
+    assert_eq!(bed.log(&id, EntryKind::Problem), [problem]);
+    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 0));
+    bed.stand.world().used_up = false;
+    bed.wait(30);
+    assert_eq!((bed.turns().len(), bed.panes().len()), (2, 1));
+}
+
+#[test]
+fn the_end_of_a_turn_counts_although_no_daemon_heard_of_it() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.writes(&worker, &[], "The test passes.");
+    bed.run();
+    bed.wait(119);
+    assert_eq!(bed.log(&id, EntryKind::Result), [""; 0], "it may go on");
+    bed.wait(1);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["The test passes."]);
+}
+
+#[test]
+fn a_turn_isnt_over_while_its_agents_work_in_the_background() {
+    let bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let call = json!({"type": "tool_use", "id": "call_1", "name": "Agent", "input": {}});
+    let launched = json!({"type": "tool_result", "tool_use_id": "call_1", "content": "Launched."});
+    let launch = [
+        json!({"type": "assistant",
+            "message": {"id": "msg_1", "role": "assistant", "content": [call]}}),
+        json!({"type": "user", "message": {"role": "user", "content": [launched]},
+            "toolUseResult": {"status": "async_launched", "agentId": "agent-42"}}),
+    ];
+    bed.writes(&worker, &launch, "A reviewer looks at it.");
+    bed.stand
+        .change(&worker, |task| task.state = TaskState::Idle);
+    bed.run();
+    bed.wait(14 * 60);
+    assert_eq!(bed.log(&id, EntryKind::Result), [""; 0]);
+    // What still runs after so much silence is a server.
+    bed.wait(60);
+    assert_eq!(bed.log(&id, EntryKind::Result), ["A reviewer looks at it."]);
+}
+
+#[test]
+fn three_managers_think_at_a_time_and_none_begins_while_an_update_waits() {
+    let bed = Bed::new();
+    let ids: Vec<_> = ["A", "B", "C", "D"].map(|title| bed.start(title)).into();
+    *lock(&bed.stand.now) += 120;
+    let begin = || {
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let thinks = |task: &Task| matches!(task, Task::Think { .. });
+        tasks.into_iter().filter(thinks).collect::<Vec<_>>()
+    };
+    let first = begin();
+    assert_eq!(first.len(), 3);
+    assert_eq!(crate::missions::turns(&bed.desk.state), 3);
+    crate::missions::hold(&bed.desk.state, true);
+    for task in first {
+        let news = bed.desk.carry_out(&task, bed.clock());
+        bed.desk.hear(news, bed.clock());
+    }
+    assert_eq!(begin().len(), 0);
+    assert_eq!(crate::missions::turns(&bed.desk.state), 0);
+    crate::missions::hold(&bed.desk.state, false);
+    assert_eq!(begin().len(), 1);
+    let left = |id: &String| bed.mission(id).1.turn.is_some();
+    assert_eq!(ids.iter().filter(|id| left(id)).count(), 1);
+}
+
+#[test]
+fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
+    let bed = Bed::new();
+    let app = bed.home.path().join("work");
+    std::fs::create_dir_all(&app).unwrap();
+    let git = |at: &Path, args: &[&str]| {
+        let own = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let mut git = Command::new("git");
+        let done = git.arg("-C").arg(at).args(own).args(args).output();
+        assert!(done.unwrap().status.success(), "git {args:?}");
+    };
+    git(&app, &["init", "-q", "-b", "main"]);
+    git(&app, &["commit", "-qm", "Start", "--allow-empty"]);
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&worker).unwrap();
+    let copy = PathBuf::from(&task.cwd);
+    assert!(copy != app && copy.join(".git").exists());
+    let said = bed.stand.world().said.last().unwrap().1.clone();
+    assert!(said.contains(&format!("vapor/{id}/w1")), "{said}");
+
+    std::fs::write(copy.join("a.txt"), "new\n").unwrap();
+    git(&copy, &["add", "-A"]);
+    git(&copy, &["commit", "-qm", "Add a"]);
+    bed.finish(&worker, "Done.");
+    let end = json!([{"do": "stop", "session": "w1"}]);
+    bed.clients([says("w1 is done.", bed.now() + DAY, end)]);
+    bed.wait(60);
+    bed.wait(600);
+    assert!(copy.exists(), "its work isn't merged");
+    git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
+    bed.wait(600);
+    assert!(!copy.exists());
+}

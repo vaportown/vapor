@@ -643,6 +643,40 @@ fn a_worker_opens_under_one_key_until_it_is_settled() {
 }
 
 #[test]
+fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    let idle = SessionState::Done;
+    assert_eq!(bed.shown(false, idle), MissionState::Resting);
+    let later = || Pane::Later("No login has room for Opus.".into());
+    bed.opened(W1, later());
+    let text = "w1 can't start yet: No login has room for Opus. Vapor keeps trying.";
+    assert_eq!(
+        (bed.last().kind, bed.last().text.as_str()),
+        (EntryKind::Problem, text)
+    );
+    assert_eq!(bed.turn().why, "Something went wrong.");
+    bed.answer(bed.now + DAY, false, Vec::new());
+    let waiting = MissionState::WaitingForUsage { until: None };
+    assert_eq!(bed.shown(false, idle), waiting);
+    for _ in 0..20 {
+        bed.wait(HOUR);
+        assert_eq!(bed.todo(), [open(W1, "w1", None)]);
+        bed.opened(W1, later());
+    }
+    assert_eq!(
+        (bed.count(EntryKind::Problem), &bed.manager.turn),
+        (1, &None)
+    );
+    bed.open("w1");
+    bed.wait(60);
+    assert_eq!(
+        (bed.worker("w1").failed, bed.worker("w1").silent),
+        (0, false)
+    );
+}
+
+#[test]
 fn a_late_worker_that_runs_after_all_is_left_alone() {
     let mut bed = Bed::checked();
     bed.act(Author::Chat, start("Fix it.")).unwrap();
@@ -766,8 +800,11 @@ fn a_worker_that_never_began_is_silent_too() {
 fn a_failed_check_is_reported_once() {
     let mut bed = Bed::checked();
     bed.hire();
-    for (key, problems) in [("7/1", 1), ("7/1", 1), ("7/2", 2)] {
-        bed.session(W1).landing = Some((key.into(), "The build failed.".into()));
+    let (first, second) = (Some("7/1"), Some("7/2"));
+    // The last one fails like the one before, and there was a fix in between.
+    let cases = [(first, 1), (first, 1), (second, 2), (None, 2), (second, 3)];
+    for (key, problems) in cases {
+        bed.session(W1).landing = key.map(|key| (key.into(), "The build failed.".into()));
         bed.wait(60);
         assert_eq!(bed.count(EntryKind::Problem), problems);
     }
