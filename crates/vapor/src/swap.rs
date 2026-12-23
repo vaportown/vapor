@@ -17589,9 +17589,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 assert_eq!(&spec.argv[..2], [mode, "auto"]);
             }
             control.offer_hook(0, true);
-            let (_, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
+            let (spec, installed, _) = runner.build_spawn_spec_with_hook(account, false).unwrap();
             control.offer_hook(0, false);
-            assert_eq!(installed, ReviewRoute::Native);
+            let hooked = spec.argv.iter().any(|arg| {
+                arg.contains("approve-hook") || arg.contains("/.local/state/vapor/hooks/agy/")
+            });
+            let native = account.provider == ProviderKind::Claude;
+            assert_eq!(installed == ReviewRoute::Native, native);
+            assert_eq!(hooked, native, "{:?}", spec.argv);
             assert_eq!(
                 runner.build_spawn_spec_with_hook(account, false).unwrap().1,
                 ReviewRoute::Terminal
@@ -17676,15 +17681,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             ApprovalMode::Auto,
             true,
         );
-        assert_eq!(agy_auto[0], "--add-dir");
-        assert!(
-            agy_auto[1].contains("/.local/state/vapor/hooks/agy/"),
-            "{agy_auto:?}"
-        );
-        assert_eq!(
-            &agy_auto[2..],
-            ["--mode", "auto", "--model", "gemini-4-neon"]
-        );
+        // Its menu comes whatever a hook says, so it gets none.
+        assert_eq!(agy_auto, ["--mode", "auto", "--model", "gemini-4-neon"]);
         for explicit in [
             &["--mode", "plan"][..],
             &["--mode=accept-edits"][..],
