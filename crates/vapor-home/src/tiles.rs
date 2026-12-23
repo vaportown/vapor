@@ -33,7 +33,7 @@ const VERB: usize = 8;
 /// The times of chapters do the same in a preview with this many columns.
 const TIME: usize = 9;
 const WIDE: u16 = 60;
-/// Cells for the age of a session or the day it was closed, with a space before it.
+/// Cells for the age of a session, or for the time or the day it was closed, with a space before.
 const AGE: usize = 8;
 /// Rows of a command, or of what the person asked. The session itself has the rest.
 const LONG: usize = 6;
@@ -190,20 +190,26 @@ pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Li
     let mut parts: Vec<Vec<Line>> = Vec::new();
     let mut first = moments.len();
     while let Some(at) = first.checked_sub(1) {
-        let mut part = told(&moments[at], width);
+        let (mut part, mut rest) = told(&moments[at], width);
         // Words have a blank row around them. Steps stand together.
         let next = moments.get(first);
-        if next.is_some_and(|next| is_words(next) || is_words(&moments[at])) {
-            part.push(Line::blank());
-        }
-        if part.len() > free {
+        let apart = next.is_some_and(|next| is_words(next) || is_words(&moments[at]));
+        if part.len() + usize::from(rest > 0) + usize::from(apart) > free {
             if !parts.is_empty() || free < 2 {
                 break;
             }
             // Even the last one is too long. An agent says first what matters most.
-            let more = part.len() - (free - 1);
+            rest += part.len() - (free - 1);
             part.truncate(free - 1);
-            part.push(words(Tone::Dim, format!("{more} more lines")));
+        }
+        if rest > 0 {
+            part.push(match moments[at].kind {
+                MomentKind::Said => words(Tone::Dim, missing(rest)),
+                _ => step("", Tone::Dim, missing(rest)),
+            });
+        }
+        if apart {
+            part.push(Line::blank());
         }
         free -= part.len();
         parts.push(part);
@@ -287,7 +293,7 @@ fn open(session: &Session) -> Tap {
 
 fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
     let updated = match session.state {
-        SessionState::Closed => day(session.updated, cx.utc_offset),
+        SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
     let mut left = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
@@ -371,8 +377,9 @@ pub(crate) fn start(text: &str, width: usize, most: usize) -> Vec<String> {
 fn begin(text: &str, width: usize, most: usize, hang: usize) -> Vec<String> {
     let mut rows: Vec<String> = Vec::new();
     for paragraph in text.lines().filter(|line| !line.trim().is_empty()) {
-        // An agent can write a page without a break, and nobody sees more of it than this.
-        let near: String = paragraph.chars().take(width * (most + 1)).collect();
+        // An agent can write a page without a break, and nobody sees more of it than this. A
+        // letter with marks takes one cell and has up to four characters.
+        let near: String = paragraph.chars().take(4 * width * (most + 1)).collect();
         for row in wrap(&near, width, hang) {
             if rows.len() == most {
                 if let Some(last) = rows.last_mut() {
@@ -535,11 +542,11 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     rows
 }
 
-/// A moment with everything that came back.
-fn told(moment: &Moment, width: usize) -> Vec<Line> {
+/// A moment with everything that came back, and how many lines of an edit didn't come.
+fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
     if moment.kind == MomentKind::Said {
         let rows = wrap(&plain(&moment.text), width, 0).into_iter();
-        return rows.map(|row| words(Tone::Text, row)).collect();
+        return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
     }
     let hang = if moment.kind == MomentKind::Ran { 4 } else { 0 };
     let text = wrap(&moment.text, width.saturating_sub(VERB), hang);
@@ -551,7 +558,7 @@ fn told(moment: &Moment, width: usize) -> Vec<Line> {
     }
     rows[0].right = changed(moment);
     if more > 0 {
-        rows.push(step("", Tone::Dim, format!("{more} more lines")));
+        rows.push(step("", Tone::Dim, missing(more)));
     }
     let edit = moment.kind == MomentKind::Edited;
     let lines = moment.lines.iter();
@@ -575,7 +582,21 @@ fn told(moment: &Moment, width: usize) -> Vec<Line> {
         let text = text.get(deep..).unwrap_or_default();
         rows.push(step("", tone, format!("{sign}{text}")));
     }
-    rows
+    if !edit {
+        return (rows, 0);
+    }
+    // The daemon sends the first lines of a long edit, and the counts of all of them.
+    let all = moment.added.unwrap_or(0) as usize + moment.removed.unwrap_or(0) as usize;
+    let came = lines.iter().filter(|(kind, _)| *kind != LineKind::Plain);
+    (rows, all.saturating_sub(came.count()))
+}
+
+/// What stands under the first rows of something long.
+fn missing(rows: usize) -> String {
+    match rows {
+        1 => "1 more line".into(),
+        _ => format!("{rows} more lines"),
+    }
 }
 
 /// Somebody wrote it. Everything else is a step.
