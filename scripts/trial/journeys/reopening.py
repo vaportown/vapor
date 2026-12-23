@@ -66,7 +66,7 @@ def rex_ended(home):
     home.start_session("Clean the build", "astra")
     me.sees("rm -rf build", "1 done")
     me.picture("before")
-    time.sleep(12)
+    time.sleep(20)  # Vapor looks which conversation Codex has at the start, and again after 15 s.
     was = home.clients()
     home.picture("sessions", home.vapor("sessions"))
     home.stop("rex")

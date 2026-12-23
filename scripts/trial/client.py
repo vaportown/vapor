@@ -145,9 +145,14 @@ def claude_quiet():
 
 def read_schema(text):
     try:
-        return json.loads(text) if text and text.lstrip().startswith("{") else read(text, {})
-    except ValueError:
+        return json.loads(text) if text.lstrip().startswith("{") else read(text, {})
+    except (AttributeError, ValueError):
         return {}
+
+
+def release(name):
+    """What one of Claude's names for a model stands for."""
+    return MODELS["claude"].get(name, name).replace("[1m]", "")
 
 
 def codex_server():
@@ -256,23 +261,6 @@ def sign_in():
     return 0
 
 
-def fill(schema, words, name=""):
-    """Something that fits the schema."""
-    kind = schema.get("type")
-    if "enum" in schema:
-        return schema["enum"][0]
-    if kind == "object":
-        return {k: fill(v, words, k) for k, v in schema.get("properties", {}).items() if k in schema.get("required", [])}
-    if kind == "array":
-        return [fill(schema.get("items", {}), words, name)] * schema.get("minItems", 0)
-    if kind in ("integer", "number"):
-        return schema.get("minimum", 1)
-    if kind == "boolean":
-        return False
-    text = f"Work on {words}" if name == "title" else f"The agent worked on {words} and finished."
-    return text[:schema.get("maxLength", 200)]
-
-
 def manager(prompt, schema):
     """One turn that Vapor asks for on the side: a review, a follow-up, or a mission's manager.
     `manager.json` says what a manager answers, one entry per turn, and `judge.json` what a judge allows."""
@@ -289,10 +277,11 @@ def manager(prompt, schema):
         answer = hit["answer"] if hit else {"decision": "done", "rationale": "The work is complete.", "prompt": ""}
         time.sleep(2)
         note("follow-up answers", answer=answer)
-    elif {"title", "summary"} & set((schema or {}).get("properties", {})):
-        # A chapter's title and summary, out of the words that the session holds.
-        words = [w for w in re.findall(r"[A-Za-z][a-z-]{3,}", prompt[-1500:]) if w not in ("Done", "text", "user", "assistant", "role", "content")]
-        answer = fill(schema, " ".join(dict.fromkeys(words[-12:])) or "a small change")
+    elif '"current_chapter":' in (last := prompt.strip().rsplit("\n", 1)[-1]):
+        # One turn's summary, and the chapter that it belongs to. See crates/vapor-providers/src/digest.rs.
+        turn = json.loads(last)
+        answer = {"turn_summary": f"Finished {turn['request']}", "chapter_title": f"Work on {turn['request']}", "chapter_summary": turn["response"],
+                  "starts_chapter": turn["turn"] == 1, "finalized_chapter": None, "outcome": "done", "asks": []}
         time.sleep(1)
         note("summary", answer=answer)
     else:
@@ -309,7 +298,8 @@ def manager(prompt, schema):
     text = json.dumps(answer)
     if NAME == "claude":
         out({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": text, "structured_output": answer,
-             "total_cost_usd": 0, "usage": {"input_tokens": 1200, "output_tokens": 90}, "modelUsage": {}})
+             "total_cost_usd": 0.01, "usage": {"input_tokens": 1200, "output_tokens": 90, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+             "modelUsage": {release(opt("--model", default="default")): {"inputTokens": 1200, "outputTokens": 90, "costUSD": 0.01}}})
     elif NAME == "codex":
         out({"type": "thread.started", "thread_id": str(uuid.uuid4())})
         out({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": text}})
@@ -398,7 +388,7 @@ class Client:
             row = {"parentUuid": None, "isSidechain": False, "userType": "external", "cwd": CWD, "sessionId": self.id,
                    "version": "2.1.206", "gitBranch": "", "type": who, "uuid": str(uuid.uuid4()), "timestamp": stamp()}
             row["message"] = {"role": "user", "content": text} if who == "user" else {
-                "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
+                "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
                 "content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1200, "output_tokens": 180, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}
             rows = [row]
@@ -495,7 +485,7 @@ class Client:
             }[what]()
             first = str(uuid.uuid4())
             rows = [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
+                        "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
                         "content": [{"type": "tool_use", "id": call, "name": name, "input": given}], "stop_reason": "tool_use",
                         "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}},
                     {**both, "parentUuid": first, "type": "user", "uuid": str(uuid.uuid4()), "timestamp": stamp(), "toolUseResult": full,
@@ -532,7 +522,7 @@ class Client:
         self.called = {**both, "parentUuid": first}
         given = {"command": asked["command"], **({"description": asked["why"]} if asked["why"] else {})}
         self.keep(self.record(), [{**both, "parentUuid": None, "type": "assistant", "uuid": first, "timestamp": stamp(), "message": {
-            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": MODELS["claude"].get(self.model, self.model).replace("[1m]", ""),
+            "id": "msg_" + uuid.uuid4().hex[:20], "type": "message", "role": "assistant", "model": release(self.model),
             "content": [{"type": "tool_use", "id": self.call, "name": "Bash", "input": given}], "stop_reason": "tool_use",
             "usage": {"input_tokens": 1200, "output_tokens": 80, "cache_read_input_tokens": 9000, "cache_creation_input_tokens": 0}}}])
 
