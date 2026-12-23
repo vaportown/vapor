@@ -13,6 +13,11 @@ pub(super) struct Reply<R> {
 }
 
 impl<R> Reply<R> {
+    /// Whether the session still waits at its limit for this answer.
+    pub(super) fn wanted(&self) -> bool {
+        self.waiting.strong_count() != 0
+    }
+
     pub(super) fn send(self, result: R) {
         if self.send.send(result).is_ok() {
             let _ = self.wake.send(PtyEvent::Wake);
@@ -156,9 +161,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             let (accept, accepted) = mpsc::channel();
             let result = worker
-                .acquire_while(req, Some((&mut before, use_reserve)), || {
-                    reply.waiting.strong_count() != 0
-                })
+                .acquire_while(req, Some((&mut before, use_reserve)), || reply.wanted())
                 .and_then(|lease| {
                     let Some(lease) = lease else { return Ok(None) };
                     let account = match worker.find_account(&lease.account_id) {
