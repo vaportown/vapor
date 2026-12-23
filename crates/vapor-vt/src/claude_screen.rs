@@ -563,6 +563,7 @@ fn matches_inline_limit_words(first: &str, cont: &[String]) -> bool {
         "Your organization is out of usage credits. Contact your admin to add more.",
         "Your organization is out of usage credits for Claude Code · Ask your billing team to add credits",
         "Your organization is out of usage credits for Claude Code · Add credits",
+        "The organization you're using is out of usage credits for Claude Code · Whoever manages its billing can add credits",
     ].iter().any(|text| eq_norm_words_iter(words.clone(), text)) {
         return true;
     }
@@ -590,11 +591,12 @@ fn is_composer_top_banner(line: &str) -> bool {
 
 /// Claude uses the same gutter for a tool's output and its own refusal. Follow
 /// wrapped rows back to the start of the answer or tool call. An earlier gutter
-/// already holds that tool's result, so the next one can be a new refusal.
+/// already holds that tool's result, so the next one can be a new refusal. The
+/// person's own shell command starts with "!" and prints into that gutter too.
 fn follows_answer_or_tool_call(before: &[String]) -> bool {
     for row in before.iter().rev().filter(|row| !is_blank(row)) {
         let body = row.trim_start();
-        if body.starts_with(['⏺', '●', '•']) {
+        if body.starts_with(['⏺', '●', '•']) || row.starts_with("! ") {
             return true;
         }
         if body.starts_with(['⎿', '❯', '›', '>']) || indent(row) == 0 {
@@ -2446,6 +2448,7 @@ mod tests {
             "You've hit your org's monthly spend limit · contact your admin to increase it",
             "You've hit your channel's monthly spend limit.",
             "You're out of usage credits. /model to switch models.",
+            "The organization you're using is out of usage credits for Claude Code · Whoever manages its billing can add credits",
         ] {
             let refusal = format!("  ⎿  {words}");
             let rows = screen(&[
