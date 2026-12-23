@@ -14338,7 +14338,13 @@ exit 8
             ("a background report", &refusal, idle, claude_report()),
             ("its own refusal", &None, refused, claude_refusal()),
         ] {
-            let (starts, _) = claude_move_with_a_row(before.as_ref(), screen, &row, TAKES_A_LINE);
+            let (starts, _) = claude_move_with_rows(
+                before.as_ref(),
+                screen,
+                WHILE_IT_MOVES,
+                &[row],
+                TAKES_A_LINE,
+            );
             if starts != 1 {
                 wrong.push(format!(
                     "after {what} the next client started {starts} times"
@@ -14346,6 +14352,34 @@ exit 8
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Claude Code can draw a refusal before it saves the request, too. The file ends with the
+    /// answer before it then. The next client starts once, and goes on with that request.
+    fn real_pty_claude_saves_a_request_after_its_refusal_is_drawn() {
+        let answer = serde_json::json!({
+            "type": "assistant", "timestamp": "NOW", "sessionId": "SESSION",
+            "message": {
+                "id": "msg_done", "role": "assistant", "model": "claude-opus-5-6",
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": "Moved."}],
+            },
+        });
+        let request = serde_json::json!({
+            "type": "user", "timestamp": "NOW", "sessionId": "SESSION",
+            "message": {"role": "user", "content": "Now move the import."},
+        });
+        let (starts, received) = claude_move_with_rows(
+            Some(&answer),
+            samples::CLAUDE_LIMIT_HISTORY,
+            "sleep 0.1",
+            &[request, claude_refusal()],
+            TAKES_A_LINE,
+        );
+        assert_eq!(starts, 1, "{received:?}");
+        assert!(
+            received.starts_with("Continue the interrupted turn"),
+            "{received:?}"
+        );
     }
 
     /// What a login at its limit answers, as the client writes it into the conversation.
@@ -14390,13 +14424,17 @@ perl -0777 -e '
 ' idle working
 "#;
 
-    /// Moves a Claude session that adds `row` to its file while the next client starts. Returns
-    /// how often the next client was started and what it took. The row `before` is there from
-    /// the start.
-    fn claude_move_with_a_row(
+    /// The client saves its rows when the next one has started.
+    const WHILE_IT_MOVES: &str = "while [ ! -e starts ]; do sleep 0.02; done";
+
+    /// Moves a Claude session that adds `rows` to its file `when` its refusal is on the screen.
+    /// Returns how often the next client was started and what it took. The row `before` is there
+    /// from the start.
+    fn claude_move_with_rows(
         before: Option<&serde_json::Value>,
         screen: &str,
-        row: &serde_json::Value,
+        when: &str,
+        rows: &[serde_json::Value],
         takes: &str,
     ) -> (usize, String) {
         let dir = unique_temp_dir("row-without-turn");
@@ -14413,7 +14451,8 @@ perl -0777 -e '
         fs::write(dir.join("history"), history).unwrap();
         let before = before.map_or(String::new(), |row| format!("{row}\n"));
         fs::write(dir.join("before"), before).unwrap();
-        fs::write(dir.join("row"), format!("{row}\n")).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(dir.join("rows"), rows).unwrap();
         let limited = frame_file(&dir, "limited", screen);
         fs::write(dir.join("idle"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("working"), samples::CLAUDE_WORKING).unwrap();
@@ -14432,8 +14471,8 @@ cat history > "$log"
 save before
 echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{cwd}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
 cat '{limited}'
-while [ ! -e starts ]; do sleep 0.02; done
-save row
+{when}
+save rows
 : > added
 IFS= read -r unexpected || :
 exit 8
@@ -14565,8 +14604,13 @@ exit 8
             (claude_report(), "(exit code 0)"),
         ] {
             let refusal = claude_refusal();
-            let (starts, received) =
-                claude_move_with_a_row(Some(&refusal), samples::CLAUDE_IDLE, &row, TAKES_ALL);
+            let (starts, received) = claude_move_with_rows(
+                Some(&refusal),
+                samples::CLAUDE_IDLE,
+                WHILE_IT_MOVES,
+                &[row],
+                TAKES_ALL,
+            );
             assert_eq!(starts, 1);
             assert_eq!(received.matches(words).count(), 1, "{received:?}");
         }
@@ -15432,6 +15476,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_person_at_the_pane_waits_for_no_other_session,
         real_pty_looking_at_the_pane_during_a_move_changes_nothing,
         real_pty_claude_row_without_a_turn_leaves_the_move_alone,
+        real_pty_claude_saves_a_request_after_its_refusal_is_drawn,
         real_pty_a_message_that_arrives_during_a_move_reaches_the_next_client,
         real_pty_a_long_conversation_moves_while_its_client_keeps_writing,
         real_pty_a_long_conversation_moves_from_a_refusal_above_the_prompt,
