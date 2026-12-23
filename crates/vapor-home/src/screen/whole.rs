@@ -1559,6 +1559,30 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
     }
 }
 
+// [screen.tap]
+#[test]
+fn a_tap_counts_although_a_new_second_moves_its_row_away() {
+    let mut home = sample::busy();
+    home.needs.truncate(1);
+    let mut screen = on_a_day(home, 54, 40);
+    press(&mut screen, Code::Down, 1_000);
+    press(&mut screen, Code::Enter, 2_000);
+    let session = |screen: &mut Screen| {
+        let rows = screen.frame().rows.iter();
+        let mut rows = rows.filter(|row| row.which == Which::Sessions && row.key == "s3");
+        rows.next().map(|row| (row.margins.left + 4, row.y))
+    };
+    assert!(text(&mut screen).contains("✓ All clear"));
+    let (col, row) = session(&mut screen).unwrap();
+    screen.clock(sample::NOW + 2, 0);
+    screen.input(Input::Tap { col, row }, 4_000);
+    let opened = screen.effects().into_iter().any(|effect| {
+        matches!(effect, Effect::Ask(_, HomeRequest::Open { session, .. }) if session == "s3")
+    });
+    assert!(opened);
+    assert!(session(&mut screen).unwrap().1 < row, "it has moved by now");
+}
+
 // [screen.tap] [screen.letters]
 #[test]
 fn tapping_either_line_of_the_stopped_paste_notice_restores_enter() {
