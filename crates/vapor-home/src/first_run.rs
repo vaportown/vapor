@@ -156,7 +156,8 @@ impl Act {
     fn foot(&self, cx: &Cx) -> Foot {
         let (words, short) = match self {
             Self::Turn(item) => return item.foot(false, cx),
-            Self::Add(_) | Self::SignIn(_) => return Foot::default(),
+            Self::Add(_) => ("add", "add"),
+            Self::SignIn(_) => ("sign in", "sign in"),
             Self::Install(_) => ("open its page", "open"),
             Self::Service => ("install", "install"),
             Self::Keep => ("keep these", "keep"),

@@ -1547,6 +1547,7 @@ fn usage_pane(width: u16, now: Secs) -> Cx {
         focused: true,
         now,
         utc_offset: 0,
+        pictures: false,
         room: Some(3),
         tall: false,
         tiles: false,
