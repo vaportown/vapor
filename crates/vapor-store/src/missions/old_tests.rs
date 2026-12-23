@@ -335,8 +335,10 @@ fn a_mission_that_waits_for_an_item_goes_on_with_it() {
 fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
     let dir = TestDir::new("vapor-old-missions");
     let db = VaporStore::open_in_memory(HOST).unwrap();
-    mission(&db, "news", "active", "Write the news.", daily());
-    pass(&db, "news", 1, Some("Posted to t-1-a."));
+    // An ID never leads out of the folder.
+    let id = "../news";
+    mission(&db, id, "active", "Write the news.", daily());
+    pass(&db, id, 1, Some("Posted to t-1-a."));
     for (id, title) in [("t-1-a", "News of\nthe day"), ("t-2-b", "Other")] {
         sql(
             &db,
@@ -370,7 +372,7 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
          \n---\n\n**Claude**, 1970-01-01T00:00:01.000Z\n\nPage 1\n\
          \n---\n\n**Claude**, 1970-01-01T00:00:02.000Z\n\nPage 2\n"
     );
-    let first = &get(&db, "news").log[0];
+    let first = &get(&db, id).log[0];
     assert_eq!(
         first.text,
         format!(
@@ -448,36 +450,30 @@ fn one_that_cannot_be_read_stays_behind_alone() {
     );
 }
 
-/// The rows above are made by hand. This proves that 0.7 reads and writes the same ones.
+// SQLite refuses to work with a trigger whose table is gone, and Forum's tables go next.
 #[test]
-fn the_made_up_rows_are_what_the_old_version_wrote() {
-    use vapor_proto::missions::{Mission, MissionCheckpoint};
-    let db = VaporStore::open_in_memory(HOST).unwrap();
-    for (n, wake) in [
-        daily(),
-        manual(),
-        json!({"kind": "at", "at_secs": MORNING}),
-        json!({"kind": "question", "question_id": "q-1"}),
-        json!({"kind": "event", "key": format!("{NEEDS_YOU}ntf_1.18")}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for status in ["active", "paused", "ended"] {
-            mission(&db, &format!("{status}{n}"), status, "Write.", wake.clone());
-        }
+fn nothing_in_the_database_ties_missions_to_forum_any_more() {
+    let dir = TestDir::new("vapor-old-triggers");
+    let path = dir.join("vapor.db");
+    let db = VaporStore::open(&path, HOST).unwrap();
+    for (name, table) in [
+        ("mission_forum_insert", "plugin_forum__questions"),
+        ("mission_forum_answer", "plugin_forum__questions"),
+        ("vapor_mission_mailbox_changed", "notifications"),
+    ] {
+        let body = "BEGIN UPDATE mission_records SET due=NULL; END";
+        let made = format!("CREATE TRIGGER {name} AFTER UPDATE ON {table} {body}");
+        sql(&db, &made, &[]);
     }
-    pass(&db, "active0", 1, Some("Done."));
-    let rows = |text| db.read_missions(|conn| conn.query(text, &[])).unwrap();
-    for row in rows("SELECT data FROM mission_records") {
-        let made: Value = row.json(0).unwrap();
-        let old: crate::missions::Ledger = row.json(0).unwrap();
-        assert_eq!(serde_json::to_value(&old).unwrap(), made);
-        let _: Mission = serde_json::from_value(made["mission"].clone()).unwrap();
-    }
-    for row in rows("SELECT checkpoint FROM mission_runs") {
-        let made: Value = row.json(0).unwrap();
-        let old: MissionCheckpoint = row.json(0).unwrap();
-        assert_eq!(serde_json::to_value(&old).unwrap(), made);
-    }
+    drop(db);
+
+    let db = VaporStore::open(&path, HOST).unwrap();
+    let left = "SELECT name FROM sqlite_schema WHERE type='trigger' AND sql GLOB '*mission_*'
+                AND (tbl_name='notifications' OR tbl_name GLOB 'plugin_forum__*')";
+    let left = db.read_missions(|conn| conn.query(left, &[])).unwrap();
+    let left: Vec<_> = left.iter().map(|row| row.text(0)).collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    sql(&db, "DROP TABLE plugin_forum__questions", &[]);
+    moved(&db);
 }

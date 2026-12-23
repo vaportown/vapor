@@ -19,6 +19,8 @@ struct Fake {
     next: Option<Did>,
     /// Shows the queue of the daemon in place of its own items.
     needs: bool,
+    /// Rows of words under each item that its answer is about.
+    asks: usize,
 }
 
 #[derive(Clone, Default)]
@@ -71,11 +73,26 @@ impl Part for FakePart {
             .keys(home)
             .into_iter()
             .enumerate()
-            .map(|(i, key)| Line {
-                marked: cx.focused && i == fake.at,
-                cursor: (prompt && cx.focused && i == fake.at).then_some(0),
-                tap: Some(Tap(key.clone())),
-                ..Line::new(key.clone(), vec![Piece::new(Tone::Title, key)])
+            .flat_map(|(i, key)| {
+                let mut item = vec![Line {
+                    marked: cx.focused && i == fake.at,
+                    cursor: (prompt && cx.focused && i == fake.at).then_some(0),
+                    tap: Some(Tap(key.clone())),
+                    ..Line::new(key.clone(), vec![Piece::new(Tone::Title, &*key)])
+                }];
+                item.extend((0..fake.asks).map(|n| Line {
+                    asks: true,
+                    ..Line::new(
+                        &*key,
+                        vec![Piece::new(Tone::Text, format!("{key} asks {n}"))],
+                    )
+                }));
+                if fake.asks > 0 {
+                    let allow =
+                        Piece::tap(Tone::Text, format!(" Allow {key} "), format!("allow {key}"));
+                    item.push(Line::new(&*key, vec![allow]));
+                }
+                item
             })
             .collect();
         if prompt {
@@ -288,6 +305,21 @@ impl Stage {
     }
 }
 
+// [screen.rows]
+#[test]
+fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
+    let mut stage = Stage::new();
+    let words = |stage: &mut Stage| {
+        let rows = stage.text().into_iter().map(|row| row.trim().to_owned());
+        rows.filter(|row| !row.is_empty()).collect::<Vec<_>>()
+    };
+    let rows = ["▎ text", "Claude  Opus", "count", "missions", "one", "two"];
+    assert_eq!(words(&mut stage), rows);
+    stage.needs(2, vec![need("a", "ls")], 1_000);
+    assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
+}
+
+// [screen.letters]
 #[test]
 fn letters_and_pasted_text_reach_the_prompt_from_anywhere() {
     let mut stage = Stage::new();
@@ -350,6 +382,7 @@ fn enter_twice_is_enter_once() {
     assert_eq!(enters(&stage), 1);
 }
 
+// [screen.guard]
 #[test]
 fn enter_cannot_answer_a_question_that_just_came() {
     let mut stage = Stage::new();
@@ -375,6 +408,71 @@ fn enter_cannot_answer_a_question_that_just_came() {
     assert_eq!(stage.parts[QUEUE].heard(), [""; 0], "still too soon");
     stage.press(Code::Enter, 6_800);
     assert_eq!(stage.parts[QUEUE].heard(), ["Enter"]);
+}
+
+// [screen.guard]
+#[test]
+fn a_question_that_comes_in_before_the_next_one_takes_no_enter() {
+    let mut stage = Stage::new();
+    stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
+    stage.press(Code::Down, 2_000);
+    stage.needs(
+        3,
+        vec![need("a", "ls"), need("new", "dd"), need("b", "rm")],
+        3_000,
+    );
+    // The person means the one that stood there before.
+    stage.press(Code::Down, 3_050);
+    stage.parts[QUEUE].heard();
+    stage.press(Code::Enter, 3_100);
+    assert_eq!(stage.parts[QUEUE].heard(), [""; 0]);
+    stage.press(Code::Enter, 3_500);
+    assert_eq!(stage.parts[QUEUE].heard(), ["Enter"]);
+}
+
+// [queue.show-all]
+#[test]
+fn a_question_behind_an_edge_comes_into_view_before_it_takes_an_answer() {
+    let mut stage = Stage::new();
+    stage.parts[QUEUE].0.borrow_mut().asks = 4;
+    stage.screen.resize(80, 12);
+    stage.needs(
+        2,
+        vec![need("a", "ls"), need("b", "rm"), need("c", "dd")],
+        1_000,
+    );
+    stage.press(Code::Down, 2_000);
+    stage.parts[QUEUE].heard();
+    let shows = |stage: &mut Stage, words: &str| stage.text().concat().contains(words);
+
+    // The wheel leaves the answer in view, without the words above it.
+    stage.screen.input(Input::Wheel(3), 3_000);
+    assert!(!shows(&mut stage, "a asks 0"));
+    stage.tap("Allow a", 4_000);
+    assert_eq!(stage.parts[QUEUE].heard(), [""; 0]);
+    assert!(shows(&mut stage, "a asks 0"));
+    stage.tap("Allow a", 4_100);
+    assert_eq!(stage.parts[QUEUE].heard(), [""; 0], "it has just moved");
+    stage.tap("Allow a", 4_500);
+    assert_eq!(stage.parts[QUEUE].heard(), ["tap allow a"]);
+
+    // The title is in view, but not all of the words under it.
+    stage.press(Code::Down, 5_000);
+    stage.screen.input(Input::Wheel(-3), 5_500);
+    assert!(shows(&mut stage, "b asks 0") && !shows(&mut stage, "Allow b"));
+    stage.press(Code::Enter, 6_000);
+    assert_eq!(stage.parts[QUEUE].heard(), [""; 0]);
+    assert!(shows(&mut stage, "Allow b"));
+    stage.press(Code::Enter, 6_400);
+    assert_eq!(stage.parts[QUEUE].heard(), ["Enter"]);
+
+    // On another width the words have other rows, so the wheel's place means nothing.
+    stage.screen.input(Input::Wheel(9), 7_000);
+    assert!(!shows(&mut stage, "b asks 0"));
+    stage.screen.resize(80, 11);
+    assert!(!shows(&mut stage, "b asks 0"));
+    stage.screen.resize(60, 11);
+    assert!(shows(&mut stage, "b asks 0"));
 }
 
 #[test]

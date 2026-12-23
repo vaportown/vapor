@@ -88,9 +88,15 @@ pub(crate) async fn until(state: &DaemonState, rex: Rex) {
     now.wait_for(|now| *now == rex).await.unwrap();
 }
 
+/// Waits for a report after which `there` is true.
+pub(crate) async fn reported(state: &DaemonState, there: impl Fn() -> bool) {
+    let mut now = state.rex_link().rex.subscribe();
+    now.wait_for(|_| there()).await.unwrap();
+}
+
 /// A tab with one pane.
 pub(crate) fn tab(id: &str, block: &str) -> Value {
-    json!({"id": id, "name": "Window 1", "panes": [
+    json!({"id": id, "name": "main", "panes": [
         {"block": block, "label": "shell", "layer": 1, "x": 0, "y": 0}
     ]})
 }
@@ -468,13 +474,15 @@ fn a_name_from_a_person_stands_out_from_vapors_own() {
         let seen = seen(json!([{"id": "s", "name": "", "tabs": [
             {"id": "w", "name": tab, "panes": [pane]},
         ]}]));
-        let layout = arrange(&seen, |_| false, &state.pane_labels());
-        layout.panes[0].named.clone()
+        let shown = labels(&seen);
+        let given = state.pane_labels(&shown);
+        shown["b-1"].named(&given["b-1"]).cloned()
     };
     for (pane, tab, named) in [
         ("shell", "Window 01a2b3c4", None),
         ("Fix the build", "Fix the build", None),
         ("Older title", "main", None),
+        ("Block 01a2b3c4", "Recovered · Fix the build", None),
         ("My pane", "Fix the build", Some("My pane")),
         ("Older title", "My tab", Some("My tab")),
         ("shell", "Window 1", Some("Window 1")),

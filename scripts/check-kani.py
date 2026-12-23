@@ -5,9 +5,12 @@
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import subprocess
 import sys
+import tempfile
 
 VERSION = "0.68.0"
 REPLY_HARNESS = "terminal_replies::short_replies_cannot_hide_submit_or_cancel"
@@ -65,20 +68,20 @@ def check_totals(name, body):
         raise ValueError(f"{name} expected one summary with {expected}")
 
 
-def check(report, status):
+def check(report, status, selected=tuple(EXPECTED)):
     if status != 0:
         raise ValueError(f"cargo kani exited {status}")
     report = re.sub(r"\x1b\[[0-9;]*m", "", report)
     if re.findall(r"^Kani Rust Verifier (.+)$", report, re.M) != [f"{VERSION} (cargo plugin)"]:
         raise ValueError(f"expected Kani {VERSION}")
-    count = len(EXPECTED)
+    count = len(selected)
     summary = f"Complete - {count} successfully verified harnesses, 0 failures, {count} total."
     if not report.rstrip().endswith(summary) or report.count("Complete - ") != 1:
         raise ValueError("missing or conflicting Kani summary")
 
     blocks = re.split(r"^Checking harness (.+?)\.\.\.$", report, flags=re.M)
     names = blocks[1::2]
-    if Counter(names) != Counter(EXPECTED.keys()):
+    if Counter(names) != Counter(selected):
         raise ValueError(f"expected each protected harness exactly once, got {names}")
     for name, body in zip(names, blocks[2::2]):
         if re.findall(r"^VERIFICATION:- (.+)$", body, re.M) != ["SUCCESSFUL"]:
@@ -118,21 +121,29 @@ def check(report, status):
             raise ValueError(f"{name}: incomplete or unreachable witnesses: {covers}")
 
 
+def verify(name):
+    # Kani writes intermediate files alongside the crate. Give each proof its own build.
+    with tempfile.TemporaryDirectory(prefix="vapor-kani-") as target:
+        return subprocess.run(
+            ["cargo", "kani", "-p", "vapor-vt", "--output-format", "regular", "--harness", name, "--exact"],
+            env={**os.environ, "CARGO_TARGET_DIR": target},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1100,
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="store_true", help="print the required Kani version")
     if parser.parse_args().version:
         print(VERSION)
         return
-    result = subprocess.run(
-        ["cargo", "kani", "-p", "vapor-vt", "--output-format", "regular"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1100,
-    )
-    print(result.stdout, end="")
-    try:
-        check(result.stdout, result.returncode)
-    except ValueError as error:
-        sys.exit(str(error))
+    with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, len(EXPECTED))) as pool:
+        for name, result in zip(EXPECTED, pool.map(verify, EXPECTED)):
+            print(result.stdout, end="")
+            try:
+                check(result.stdout, result.returncode, [name])
+            except ValueError as error:
+                sys.exit(f"{name} failed. {error}")
     print(f"Verified {len(EXPECTED)} harnesses and {sum(map(len, EXPECTED.values()))} witnesses.")
 
 

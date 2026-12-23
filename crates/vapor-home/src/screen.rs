@@ -7,7 +7,7 @@
 //! out its [`Effect`]s, and draws its [`Frame`]s.
 
 use crate::keys::Input;
-use crate::layout::{self, Frame, Margins, Row, Scroll, Stack};
+use crate::layout::{self, Cut, Frame, Margins, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
@@ -180,9 +180,12 @@ impl Screen {
     pub fn clock(&mut self, now: Secs, utc_offset: i32) {
         self.now = now;
         self.utc_offset = utc_offset;
+        (self.by_daemon, self.stale) = (true, true);
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        // Text has other rows on another width, so the place where the person read is gone.
+        self.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.stale = true;
     }
@@ -346,8 +349,8 @@ impl Screen {
         self.pressed = enter.then_some(self.ms);
         self.still_until = self.ms + HOLD;
         self.touched = true;
-        let out_of_view = std::mem::take(&mut self.scroll.free) && self.marked().count() == 0;
-        if enter && (again || out_of_view || !self.steady()) {
+        let free = std::mem::take(&mut self.scroll.free);
+        if enter && (again || !self.can_enter(free)) {
             return;
         }
         self.hush();
@@ -394,20 +397,13 @@ impl Screen {
         }
     }
 
-    /// The rows on screen that have the highlight.
-    fn marked(&self) -> impl Iterator<Item = &Row> {
-        self.frame
-            .rows
-            .iter()
-            .filter(|r| r.which == self.focus && (r.marked || r.cursor.is_some()))
-    }
-
-    /// The item under the highlight hasn't come or changed by itself a moment ago.
-    fn steady(&self) -> bool {
+    /// The item with the highlight is in view and hasn't come or changed by itself a moment
+    /// ago. The wheel may have left a part of it behind an edge.
+    fn can_enter(&self, scrolled: bool) -> bool {
+        let target = self.frame.target().map(|i| self.frame.rows[i].cut);
         self.focus == Which::Prompt
-            || self
-                .marked()
-                .all(|r| self.targets.steady(r.which, &r.key, self.ms))
+            || target.is_some_and(|cut| !scrolled || cut == Cut::default())
+                && self.targets.steady(self.ms)
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
@@ -457,6 +453,12 @@ impl Screen {
         }
         // The rows stay where the finger found them.
         self.scroll.free = true;
+        let above = self.frame.rows[hit.row].cut.above;
+        if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
+            // The tap may be about words that are out of view. They come into view first.
+            self.scroll.offset = offset;
+            return;
+        }
         self.hush();
         self.move_to(hit.which);
         let cx = self.cx(hit.which);
