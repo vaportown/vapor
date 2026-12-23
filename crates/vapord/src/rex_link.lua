@@ -173,7 +173,7 @@ function run.focus(ask)
 end
 
 local function process(group, block)
-  return rex.call("block.method", { session_id = group, block_id = block, method = "process" }) or {}
+  return rex.call("block.method", { session_id = group, block_id = block, method = "process" })
 end
 
 -- The text that a pane shows.
@@ -187,7 +187,8 @@ end
 -- What runs in a pane that Vapor opened: Vapor, the shell that Rex put there after a restart, or
 -- another program.
 function run.look(ask)
-  local was = process(ask.group, ask.block)
+  local was, why = process(ask.group, ask.block)
+  if not was then return nil, why end
   local child, front = was.child or {}, was.foreground or {}
   if child.name == "vapor" then return { vapor = true } end
   if was.last_exit and not was.child then return { ended = true } end
@@ -206,8 +207,8 @@ end
 -- Presses Control+D in a shell, if it still shows the same. A shell ends then only while nothing
 -- stands at its prompt.
 function run.leave(ask)
-  local front = process(ask.group, ask.block).foreground or {}
-  if front.pid == ask.shell and shown(ask.group, ask.block) == ask.text then
+  local front = (process(ask.group, ask.block) or {}).foreground
+  if front and front.pid == ask.shell and shown(ask.group, ask.block) == ask.text then
     rex.call("block.method", {
       session_id = ask.group, block_id = ask.block, method = "write", args = { data = "\4" },
     })
@@ -240,7 +241,7 @@ function run.open(ask)
   if old then
     -- A pane makes room when its program has ended.
     local was = process(old.group, old.block)
-    local made = was.last_exit and not was.child and rex.call("session.new_split", {
+    local made = was and was.last_exit and not was.child and rex.call("session.new_split", {
       session_id = old.group, anchor_id = old.block, direction = "horizontal", side = "after",
       layout = layout, focus = false, idempotency_key = ask.key,
     })
@@ -261,9 +262,10 @@ end
 local ours = { vapor = true, env = true }
 
 function run.close(ask)
-  local child = process(ask.group, ask.block).child
+  local was, unknown = process(ask.group, ask.block)
+  if not was then return nil, unknown end
   -- After a restart, Rex has a shell in the pane, and the person may use it.
-  if child and not ours[child.name] then return { stays = true } end
+  if was.child and not ours[was.child.name] then return { stays = true } end
   local closed, why = rex.call("block.close", { session_id = ask.group, block_id = ask.block })
   if closed and ask.tidy then
     local view = rex.call("session.view", { session_id = ask.group })
@@ -277,7 +279,7 @@ end
 -- A program that was started in a pane can register from somewhere else, such as tmux. So the
 -- pane gets the title only while the session's own process is in front.
 function run.label(ask)
-  local front = process(ask.group, ask.block).foreground
+  local front = (process(ask.group, ask.block) or {}).foreground
   if not front or front.pid ~= ask.pid then return {} end
   local written, why = rex.call("session.set_block_label", {
     session_id = ask.group, block_id = ask.block, label = ask.label,
