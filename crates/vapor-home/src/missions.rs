@@ -329,7 +329,8 @@ fn table(missions: &[&Mission], most: Option<u32>, cx: &Cx) -> Vec<Line> {
     let least = (width / 3).max(width.saturating_sub(32)).min(32);
     let least = least.min(longest.unwrap_or(0));
     let row = |mission: &&Mission| {
-        let week = week(mission);
+        // These days say little about an archived mission. The foot has what it used in all.
+        let week = week(mission).filter(|_| mission.state != MissionState::Archived);
         let bar = most.zip(week).filter(|_| active(mission));
         let bar = bar.map(|(most, week)| {
             let part = u64::from(week) * 100 / u64::from(most.max(1));

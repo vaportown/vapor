@@ -520,6 +520,8 @@ fn the_row_below_the_last_mission_opens_the_whole_list() {
 #[test]
 fn the_heading_counts_them_and_leads_to_the_archived_ones() {
     let mut home = home();
+    // Its row says nothing about these days.
+    home.missions[0].fuel = fuel(0, 610);
     assert_eq!(
         heading(&home, 60),
         "❖ Missions · 2 active · 1 paused  1 archived"
