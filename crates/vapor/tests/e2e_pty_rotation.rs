@@ -6202,18 +6202,34 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
-        check_continuation(true, false);
+        check_continuation(true, false, false);
     }
 
     fn real_pty_does_not_submit_a_replaced_continuation() {
-        check_continuation(false, false);
+        check_continuation(false, false, false);
     }
 
     fn real_pty_new_work_in_the_log_cancels_a_continuation_enter() {
-        check_continuation(true, true);
+        check_continuation(true, true, false);
     }
 
-    fn check_continuation(matching: bool, resumed: bool) {
+    fn real_pty_a_retry_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter() {
+        check_continuation(true, false, true);
+    }
+
+    /// Whether the session said that text of Vapor waits in the editor, and took it back.
+    fn asked_for_enter(events: &[PoolEvent]) -> bool {
+        let mut statuses = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => Some(attention.as_ref()),
+            _ => None,
+        });
+        let waits = "Text that Vapor typed waits in the editor. Press Enter to send it.";
+        let asked = statuses.any(|why| why.is_some_and(|why| why.message == waits));
+        assert!(!asked || statuses.next() == Some(None), "{events:?}");
+        asked
+    }
+
+    fn check_continuation(matching: bool, resumed: bool, ignored: bool) {
         let dir = unique_temp_dir("auto-continue");
         let cfg = dir.join("cfg");
         let cwd = dir.to_string_lossy().into_owned();
@@ -6243,7 +6259,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
                  line=$(dd bs=1 count={size} 2>/dev/null)\n\
                  if {resumed}; then printf '{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"Wait here.\"}}}}\\n' >> \"{project}/$2.jsonl\"; fi\n\
                  cat '{draft}'\n\
-                 stty raw -echo min 0 time 9\n\
+                 {ignore}\n\
                  {read}\n\
                  cat '{working}'\n\
                  sleep 0.08\n\
@@ -6254,6 +6270,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
                  exit 0\n",
                 size = CONTINUE_PROMPT.len(),
                 draft = frame_file(&dir, "echo", &draft),
+                ignore = ignore_enter(ignored),
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
@@ -6274,10 +6291,15 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         // Read the conversation again several times while the mock waits at its second
         // prompt: every one of those readings finds the failure already continued.
         config.pace.idle_recheck = Duration::from_millis(50);
+        if ignored {
+            config.pace.text_waits = Duration::from_millis(200);
+        }
 
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -6287,6 +6309,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert_eq!(asked_for_enter(&events.lock().unwrap()), ignored);
         assert!(
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
@@ -6394,6 +6417,15 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     const READ_TEXT: &str = "text=$(dd bs=65536 count=1 2>/dev/null)";
     fn read_key(var: &str) -> String {
         format!("{var}=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')")
+    }
+
+    /// Shell for the wait before [`read_key`]. With `ignored` it leaves out the first key.
+    fn ignore_enter(ignored: bool) -> String {
+        if ignored {
+            format!("stty raw -echo min 0 time 90\n{}", read_key("ignored"))
+        } else {
+            "stty raw -echo min 0 time 9".into()
+        }
     }
 
     /// Runs a session over the mock client `script` with one message waiting in its
@@ -12153,11 +12185,7 @@ perl -0777 -e '
                  exit 0\n",
                 size = expected_line.len(),
                 draft = frame_file(&dir, "echo", &draft),
-                ignore = if ignored {
-                    format!("stty raw -echo min 0 time 90\n{}", read_key("ignored"))
-                } else {
-                    "stty raw -echo min 0 time 9".into()
-                },
+                ignore = ignore_enter(ignored),
                 read = read_key("key"),
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
@@ -12231,17 +12259,7 @@ perl -0777 -e '
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(saw_launch.load(Ordering::SeqCst), !reset);
-        let events = events.lock().unwrap();
-        let mut statuses = events.iter().filter_map(|event| match event {
-            PoolEvent::SessionStatus { attention, .. } => Some(attention.as_ref()),
-            _ => None,
-        });
-        let waits = "Text that Vapor typed waits in the editor. Press Enter to send it.";
-        let asked = statuses.any(|why| why.is_some_and(|why| why.message == waits));
-        assert_eq!(asked, ignored, "{events:?}");
-        if asked {
-            assert_eq!(statuses.next(), Some(None), "it was taken back: {events:?}");
-        }
+        assert_eq!(asked_for_enter(&events.lock().unwrap()), ignored);
         assert!(
             saw_remaining.load(Ordering::SeqCst),
             "judge prompt should carry the completed assistant response"
@@ -15311,6 +15329,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_follows_up_after_completed_turn_and_only_once,
         real_pty_a_split_clear_while_working_retires_the_launch_goal,
         real_pty_a_followup_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter,
+        real_pty_a_retry_that_stays_in_the_editor_asks_for_the_person_and_gets_another_enter,
         real_pty_skips_followup_when_judge_prompt_hits_safety_floor,
         real_pty_antigravity_quota_hands_the_visible_work_to_codex,
         real_pty_antigravity_pro_quota_continues_once_on_codex,
