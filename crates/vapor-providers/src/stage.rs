@@ -653,6 +653,28 @@ pub struct HandoffSource<'a> {
     pub previous: Option<&'a HandoffBundle>,
 }
 
+pub const UNREAD: &str = "Vapor could not read the earlier conversation. Only the last lines of its screen are in redacted_screen_tail.";
+
+impl HandoffSource<'_> {
+    /// The conversation can't be read. The client that wrote it knows it and goes on. Any other
+    /// one could only guess at the work, so it says what it sees and leaves the rest to the
+    /// person. Returns what the next agent is told about it.
+    pub(crate) fn unread(&mut self, same_client: bool) -> String {
+        if !same_client {
+            self.action = HandoffAction::Recap;
+        }
+        UNREAD.to_owned()
+    }
+}
+
+/// Whether the work that was cut off waits for the person, because nobody could read what it
+/// was. See [`HandoffSource::unread`].
+#[must_use]
+pub fn left_unread(bundle: &HandoffBundle) -> bool {
+    is_recap_prompt(&bundle.continuation_prompt)
+        && (bundle.background_note.as_deref()).is_some_and(|note| note.starts_with(UNREAD))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffAction {
     /// The client refused or interrupted a request.

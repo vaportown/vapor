@@ -1,13 +1,15 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The free resets of Claude logins: when Vapor looks for them, claims one, and asks the person.
+//! Claude's free resets and the questions about free resets on both clients.
 //!
-//! Claude shows them only on claude.ai, so this needs Vapor Browser. After each pass over the
+//! Claude shows them only on claude.ai, so Claude needs Vapor Browser. After each pass over the
 //! logins, Vapor looks after one login at a time. It claims a reset just before the login
 //! reaches its limit, or before the offer ends, and reads the login again to see what came of
 //! it. What Vapor can't or may not claim becomes one item in the person's queue, with the
 //! address. A temporary block gets another look in 15 minutes or at the last call.
+
+mod codex;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -75,6 +77,7 @@ pub(crate) struct Notes {
 /// What Vapor remembers about one login.
 #[derive(Debug, Clone, Copy, Default)]
 struct Seen {
+    codex: Option<codex::CodexReset>,
     /// When to look for offers again.
     look: u64,
     /// When a claim that something stopped may be tried again.
@@ -355,7 +358,7 @@ impl DaemonState {
         (!vapor_os::secrets::TEST_BUILD).then(default_browser)
     }
 
-    /// Looks after the resets of every login. Each pass over the logins ends with this.
+    /// Checks Claude offers after the native pass has handled Codex credits.
     pub(crate) fn look_after_resets(&self, bin: &str) {
         if self.reset_browser().is_none() {
             return;
@@ -453,7 +456,7 @@ impl DaemonState {
             let matters = due(week, row.active_sessions, None, now, utc_offset);
             match seen.unread.filter(|_| matters) {
                 None => settle(self, &key(ASK, id)),
-                Some(problem) => self.ask_once(id, None, unsure(&row, problem)),
+                Some(problem) => self.ask_once(&key(ASK, id), None, unsure(&row, problem)),
             }
             return;
         };
@@ -497,18 +500,17 @@ impl DaemonState {
                 }
             }
         };
-        self.ask_once(id, ends, ask(&row, ends, why, now));
+        self.ask_once(&key(ASK, id), ends, ask(&row, ends, why, now));
     }
 
-    /// The queue remembers the answer across restarts. Claude identifies an offer by its end.
-    fn ask_once(&self, id: &AccountId, ends: Option<u64>, mut content: Content) {
-        let key = key(ASK, id);
+    /// The queue remembers the answer for this offer across restarts.
+    fn ask_once(&self, key: &str, ends: Option<u64>, mut content: Content) {
         let expires = ends.map(Timestamp::from_secs);
         if let Some(request) = &mut content.request {
             request.expires = expires;
         }
         if let Ok(db) = self.vapor_store()
-            && let Ok(Some(last)) = db.newest_notification(&key)
+            && let Ok(Some(last)) = db.newest_notification(key)
             && last
                 .life
                 .resolution
@@ -527,7 +529,7 @@ impl DaemonState {
                 return;
             }
         }
-        tell(self, &key, content);
+        tell(self, key, content);
     }
 
     /// A disabled reset may never have appeared among the offers Vapor can claim.
@@ -542,7 +544,7 @@ impl DaemonState {
             return settle(self, &key);
         }
         let why = Stop::Page(Problem::Blocked(Some(end)));
-        self.ask_once(id, Some(end), ask(row, Some(end), why, now));
+        self.ask_once(&key, Some(end), ask(row, Some(end), why, now));
     }
 
     /// The offers on claude.ai for the account of this login.
@@ -904,6 +906,8 @@ impl DaemonState {
 
     pub(crate) fn forget_resets(&self, id: &AccountId) {
         self.forget_offers(id);
+        settle(self, &key(codex::ASK, id));
+        settle(self, &key(codex::RESULT, id));
         settle(self, &key(ASK, id));
         settle(self, &key(RESULT, id));
     }
@@ -911,12 +915,15 @@ impl DaemonState {
 
 /// An explicit approval lets Vapor claim the reset for the person.
 pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
-    let Some(id) = key.strip_prefix(ASK) else {
-        return;
-    };
     if action != YES {
         return;
     }
+    if let Some(id) = key.strip_prefix(codex::ASK) {
+        return codex::approve(state, AccountId(id.into()));
+    }
+    let Some(id) = key.strip_prefix(ASK) else {
+        return;
+    };
     let id = AccountId(id.into());
     let state = state.clone();
     crate::spawn_background(async move {
