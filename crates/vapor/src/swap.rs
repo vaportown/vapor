@@ -15393,6 +15393,50 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    /// A picked model and effort stand before Vapor's own options. A Claude session without its
+    /// conversation ID could not be opened again.
+    #[test]
+    fn a_session_started_with_a_picked_model_gets_its_conversation_id() {
+        use crate::trail::launch_options_without_vapor_flags;
+        use vapor_proto::dispatch::Started;
+        use vapor_proto::home::{Client, Effort, Family};
+
+        let home = tempfile::tempdir().unwrap();
+        let codex = codex_account("codex:local", "Local", home.path(), false);
+        let claude = claude_account("claude:local", home.path(), AccountReadiness::Ready);
+        for family in Family::ALL {
+            let account = match family.client() {
+                Client::Claude => &claude,
+                Client::Codex => &codex,
+                _ => continue,
+            };
+            for effort in std::iter::once(None).chain(Effort::ALL.map(Some)) {
+                let options = |review| {
+                    let mut config = RunnerConfig::new(account.provider, "/fixture/project");
+                    config.approvals.mode = crate::approvals::ApprovalMode::Auto;
+                    config.native_auto_review = review;
+                    config.started = Some((home.path().into(), Started { family, effort }));
+                    config.initial_prompt = Some("Write the report".into());
+                    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                    let argv = runner.build_spawn_spec(account, true).unwrap().argv;
+                    launch_options_without_vapor_flags(account.provider, &argv)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
+                let (reviewed, plain) = (options(true), options(false));
+                if account.provider == ProviderKind::Claude {
+                    for options in [reviewed, plain] {
+                        let id = vapor_providers::trail::new_claude_id(&options);
+                        assert!(id.is_some(), "{options:?}");
+                    }
+                } else {
+                    assert_eq!(reviewed, plain);
+                }
+            }
+        }
+    }
+
     #[test]
     fn explicitly_selected_provider_does_not_start_on_another_provider() {
         let store = LocalPoolStore::in_memory();
