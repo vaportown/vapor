@@ -5,9 +5,9 @@
 //! name. The options of `git`, `rg`, `jq`, `sort`, and `uniq` in these tables were tried on a
 //! Mac; `--compress-program` and those of the other programs come from their manuals.
 
-use vapor_core::approval::ApprovalActionKind::Command;
 use vapor_core::approval::OversightLevel::{self, Elevated, Fast};
 use vapor_core::approval::{FloorFacts, ReadingDecision, check_reading};
+use vapor_proto::ApprovalActionKind::Command;
 
 const FACTS: FloorFacts<'static> = FloorFacts {
     cwd: "/Users/me/src/app",
