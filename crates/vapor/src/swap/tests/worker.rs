@@ -125,3 +125,79 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(moves(&as_is), None);
     assert_eq!(moves(&person), paid_id);
 }
+
+/// A pool in which a login joins between the list and the lease.
+struct Joins(LocalPoolStore, Mutex<Option<AccountRecord>>);
+
+impl PoolTransport for Joins {
+    fn acquire_lease(
+        &self,
+        req: AcquireLeaseRequest,
+    ) -> Result<Option<vapor_proto::Lease>, String> {
+        if let Some(login) = self.1.lock().unwrap().take() {
+            self.0.upsert_account(login)?;
+        }
+        self.0.acquire_lease(req)
+    }
+    fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        self.0.renew_lease(token, ttl_secs)
+    }
+    fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+        self.0.release_lease(token)
+    }
+    fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        self.0.list_accounts()
+    }
+}
+
+// [missions.wait] [limit.other-client]
+#[test]
+fn a_login_that_joins_before_the_lease_is_looked_at_too() {
+    use vapor_proto::home::{Effort, Family};
+    let dir = tempfile::tempdir().unwrap();
+    let all = &["low", "high", "max"][..];
+    offers(
+        dir.path(),
+        &[
+            ("codex:small", "sol", "gpt-6.2-sol", all),
+            ("codex:free", "astra", "gpt-6.3-astra", all),
+            ("codex:paid", "astra", "gpt-6.3-astra", all),
+            ("claude:full", "opus", "claude-opus-5-6", all),
+        ],
+    );
+    let mut full = login("claude:full", Some(10_000));
+    full.provider = ProviderKind::Claude;
+    let gets = |joins: AccountRecord, worker: bool, starts: bool| {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+        config.worker = worker;
+        let opus = vapor_proto::dispatch::Started::new(Family::Opus, Some(Effort::Max));
+        config.started = Some((dir.path().to_owned(), opus));
+        let pool = Joins(LocalPoolStore::in_memory(), Mutex::new(Some(joins)));
+        pool.0.upsert_account(full.clone()).unwrap();
+        let runner = PtySessionRunner::new(config, pool);
+        let mut request = asks(&runner.config);
+        let before = &mut Default::default();
+        let lease = if starts {
+            runner.acquire(request, None).unwrap()
+        } else {
+            request.exclude_accounts.push(full.id.clone());
+            runner.acquire(request, Some((before, false))).unwrap()
+        };
+        let held = runner.transport.0.snapshot().unwrap().leases.len();
+        assert_eq!(held, usize::from(lease.is_some()));
+        lease.map(|lease| lease.account_id.0)
+    };
+    let (paid, free) = (login("codex:paid", None), login("codex:free", Some(0)));
+    let small = login("codex:small", Some(0));
+    for starts in [false, true] {
+        assert_eq!(gets(paid.clone(), true, starts), None);
+        let found = Some("codex:free".to_owned());
+        assert_eq!(gets(free.clone(), true, starts), found);
+    }
+    for worker in [false, true] {
+        assert_eq!(gets(small.clone(), worker, false), None);
+    }
+    // The person may use it.
+    let found = Some("codex:paid".to_owned());
+    assert_eq!(gets(paid, false, false), found);
+}

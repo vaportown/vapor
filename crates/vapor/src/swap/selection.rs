@@ -137,7 +137,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let access = self.local_access.clone();
         let recovery = self.rex_recovery;
         // The person can have picked another model in the client since the start.
-        let kept = self.kept.clone();
+        let (kept, home) = (self.kept.clone(), self.home.clone());
         let limited = self.limited.clone();
         let own_wait = self.own_wait.clone();
         let chosen = self.chosen.clone();
@@ -155,6 +155,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             worker.local_access = access;
             worker.rex_recovery = recovery;
             worker.kept = kept;
+            worker.home = home;
             worker.limited = limited;
             worker.own_wait = own_wait;
             worker.chosen = chosen;

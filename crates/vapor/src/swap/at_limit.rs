@@ -142,7 +142,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let session = Session {
             login: own.clone(),
             client,
-            home: self.config.provider,
+            home: self.home(),
             opus: false,
             switch_logins: pool.allows_switch(&self.config, false),
             other_clients: pool.allows_switch(&self.config, true),
@@ -183,7 +183,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return Vec::new();
         };
         let lists = &pool.models;
-        if kind != self.config.provider {
+        if kind != self.home() {
             return self.offered_away(kind, rows, lists);
         }
         let Some(wanted) = self.model_in(kind) else {
@@ -211,7 +211,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// release that runs, or a newer one.
     fn lists_it(&self, login: &AccountId, wanted: &Started, lists: &Lists) -> bool {
         let kept = self.kept.borrow();
-        let kept = kept.get(&self.config.provider);
+        let kept = kept.get(&self.home());
         if let Some(kept) = kept.filter(|kept| kept.model().and_then(release).is_some()) {
             return kept.fits(login, lists, wanted);
         }

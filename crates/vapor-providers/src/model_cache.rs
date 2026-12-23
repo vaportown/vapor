@@ -14,7 +14,7 @@ use crate::stage::stage_atomic_with;
 use crate::{antigravity, claude_usage, codex_rpc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -390,8 +390,7 @@ impl Lists {
         if !belongs(login, family.client()) {
             return None;
         }
-        let answered = self.0.get(login).filter(|a| a.read > 0);
-        if let Some(answer) = answered {
+        if let Some(answer) = self.answer(login) {
             return answer.offers.iter().find(|o| o.family == family).cloned();
         }
         let guess = || {
@@ -456,14 +455,41 @@ impl Lists {
         groups.into_values().collect()
     }
 
+    /// The options for this start on a login. An exact release stays, unless the login said
+    /// that it has only older ones.
+    pub fn args(&self, login: &AccountId, start: &Started) -> Option<Vec<String>> {
+        let mut offer = self.offer(login, start.family)?;
+        if let Some(exact) = start.release.as_ref().filter(|own| !self.lacks(login, own)) {
+            offer.release.clone_from(exact);
+        }
+        Some(offer.args(start))
+    }
+
     /// Whether this login said that it has only older releases than this exact model.
     pub fn lacks(&self, login: &AccountId, model: &str) -> bool {
-        let Some((family, wanted)) = release(model) else {
-            return false;
-        };
-        let answer = self.0.get(login).filter(|a| a.read > 0);
-        let own = answer.and_then(|a| a.offers.iter().find(|o| o.family == family));
-        own.is_some_and(|own| version(&own.release) < Some(wanted))
+        self.newest_there(login, model) == Some(Ordering::Less)
+    }
+
+    /// Whether this login said that it has a newer release than this exact model.
+    pub fn newer(&self, login: &AccountId, model: &str) -> bool {
+        self.newest_there(login, model) == Some(Ordering::Greater)
+    }
+
+    /// How the newest release that this login said it has compares to an exact model.
+    fn newest_there(&self, login: &AccountId, model: &str) -> Option<Ordering> {
+        let (family, wanted) = release(model)?;
+        let mut offers = self.answer(login)?.offers.iter();
+        let own = offers.find(|o| o.family == family)?;
+        Some(version(&own.release).cmp(&Some(wanted)))
+    }
+
+    /// Whether this login ever said what it offers. Until then its offers are a guess.
+    pub fn answered(&self, login: &AccountId) -> bool {
+        self.answer(login).is_some()
+    }
+
+    fn answer(&self, login: &AccountId) -> Option<&Answer> {
+        self.0.get(login).filter(|a| a.read > 0)
     }
 }
 
@@ -1031,6 +1057,25 @@ mod tests {
             (old, "opus"),
         ] {
             assert!(!lists.lacks(login, model), "{login:?} {model}");
+        }
+        let newer = |at: usize| lists.newer(&logins[at].id, "claude-opus-5-5");
+        // The last one hasn't answered.
+        assert_eq!([0, 2, 4].map(newer), [false, true, false]);
+        // A session that was started with an exact release has it wherever that is offered.
+        let mut start = Started::new(Family::Opus, Some(High));
+        let mut model = |at: usize, release: Option<&str>| {
+            start.release = release.map(str::to_owned);
+            lists.args(&logins[at].id, &start).unwrap()[1].clone()
+        };
+        for (release, runs) in [
+            (None, ["claude-opus-5-5", "claude-opus-5-6"]),
+            (Some("claude-opus-5-5"), ["claude-opus-5-5"; 2]),
+            (
+                Some("claude-opus-5-6"),
+                ["claude-opus-5-5", "claude-opus-5-6"],
+            ),
+        ] {
+            assert_eq!([0, 2].map(|at| model(at, release)), runs, "{release:?}");
         }
     }
 
