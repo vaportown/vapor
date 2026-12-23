@@ -305,7 +305,7 @@ fn claude_says_above_the_editor_that_it_pays() {
             "You're now using usage credits · Your weekly limit rese…",
             true,
         ),
-        (24, "You're now using usag…", true),
+        (28, "You're now using usage c…", true),
         (60, "◐ medium · /effort", false),
         (
             60,
@@ -352,7 +352,7 @@ fn claude_says_above_the_editor_that_it_pays() {
         assert_eq!(pays(&rests), says, "{cols} {notice}");
         assert_eq!(rests.claude_rests_on_credits(), says, "{cols} {notice}");
         // The same words elsewhere in that row are the conversation's.
-        for elsewhere in [ending(3), format!("  {notice} So.")] {
+        for elsewhere in [ending(4), format!("{} So.", ending(8))] {
             assert!(!pays(&screen(&elsewhere, true)), "{cols} {elsewhere}");
         }
     }
