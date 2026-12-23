@@ -8267,6 +8267,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_rollout_limit(RolloutLimit::UnknownScreen);
     }
 
+    fn real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset() {
+        check_rollout_limit(RolloutLimit::SignInExpired);
+    }
+
     fn real_pty_codex_question_holds_a_logged_limit_until_the_person_answers() {
         check_rollout_limit(RolloutLimit::Question);
     }
@@ -8424,6 +8428,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Replaced,
         Append,
         UnknownScreen,
+        SignInExpired,
         Question,
         QueuedQuestion,
         RedrawDuringAdmission,
@@ -8577,7 +8582,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             || stale
             || appended
             || rewritten
-            || matches!(case, RolloutLimit::UnknownScreen | RolloutLimit::Resumed);
+            || matches!(
+                case,
+                RolloutLimit::UnknownScreen | RolloutLimit::SignInExpired | RolloutLimit::Resumed
+            );
         let publish = format!(
             "exec 3>&-\nmv '{}' '{}'",
             pending.display(),
@@ -8725,10 +8733,13 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT),
                 root_rollout.display()
             ),
+            RolloutLimit::SignInExpired => format!("cat '{}'", frame_file(&dir, "expired", samples::CODEX_IDLE)),
             RolloutLimit::UnknownScreen | RolloutLimit::Resumed => "printf 'Unrecognized future split UI :: quota exhausted\\r\\n[pane-left] :: [pane-right]\\r\\n'".into(),
         };
         let child_client = dir.join("mock_codex_child.sh");
-        let result = if warning {
+        let result = if case == RolloutLimit::SignInExpired {
+            r#""last_agent_message":null,"error":{"message":"Your access token could not be refreshed. Please log out and sign in again.","codex_error_info":"unauthorized"}"#
+        } else if warning {
             r#""last_agent_message":"Ready to publish.""#
         } else if matches!(
             case,
@@ -9028,7 +9039,16 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             .count();
         let refused = attempted && !warning;
         assert_eq!(hits, usize::from(refused), "one limit per refusal");
-        assert_eq!(claims.load(Ordering::SeqCst), u64::from(refused));
+        if case == RolloutLimit::SignInExpired {
+            assert!(events.lock().unwrap().iter().any(|event| matches!(event,
+                PoolEvent::LimitHit { reason, resolved_by_reset: false, .. }
+                if reason == vapor_providers::interrupted::CODEX_SIGN_IN_EXPIRED
+            )));
+        }
+        assert_eq!(
+            claims.load(Ordering::SeqCst),
+            u64::from(refused && case != RolloutLimit::SignInExpired)
+        );
         if resumed
             || typing_at_launch
             || new_turn
@@ -10835,6 +10855,7 @@ exit 8
         real_pty_new_work_in_the_log_cancels_a_continuation_enter,
         real_pty_does_not_submit_a_replaced_continuation,
         real_pty_rotates_from_rollout_usage_limit_when_screen_layout_is_unrecognized,
+        real_pty_codex_moves_after_losing_its_sign_in_without_claiming_a_reset,
         real_pty_first_refusal_keeps_the_answer_and_request_when_the_writer_reopens,
         real_pty_original_progress_during_admission_cancels_the_rotation,
         real_pty_input_during_admission_stays_with_the_original,

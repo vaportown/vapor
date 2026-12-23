@@ -72,6 +72,7 @@ pub enum FailureKind {
 
 /// The wrapper and daemon use this reason to keep sign-ins out of quota history.
 pub const CLAUDE_SIGN_IN_EXPIRED: &str = "Claude sign-in expired";
+pub const CODEX_SIGN_IN_EXPIRED: &str = "Codex sign-in expired";
 
 /// The failure a conversation's latest turn ended on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +392,20 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
     latest
 }
 
+/// Only one of Codex's connection errors can supply a response status.
+fn codex_http_status(info: &Value) -> Option<&Value> {
+    let kinds = info.as_object().filter(|kinds| kinds.len() == 1)?;
+    let (kind, detail) = kinds.iter().next()?;
+    matches!(
+        kind.as_str(),
+        "http_connection_failed"
+            | "response_stream_connection_failed"
+            | "response_stream_disconnected"
+            | "response_too_many_failed_attempts"
+    )
+    .then(|| &detail["http_status_code"])
+}
+
 /// Whether a Codex turn's error names a failure that asking again can get past: the
 /// connection or its stream was lost, the server failed or was overloaded, or Codex used up
 /// its own retries on such a failure.
@@ -404,16 +419,7 @@ fn codex_transient(error: &Value) -> bool {
             }),
             _ => false,
         },
-        Value::Object(kinds) if kinds.len() == 1 => kinds.iter().any(|(kind, detail)| {
-            matches!(
-                kind.as_str(),
-                "http_connection_failed"
-                    | "response_stream_connection_failed"
-                    | "response_stream_disconnected"
-                    | "response_too_many_failed_attempts"
-            ) && server_status(&detail["http_status_code"])
-        }),
-        _ => false,
+        info => codex_http_status(info).is_some_and(server_status),
     }
 }
 
@@ -427,34 +433,64 @@ fn codex_usage_limit(error: &Value) -> bool {
         })
 }
 
-fn codex_summary(error: &Value) -> String {
+/// A failed refresh can arrive as "other". Only the client's complete
+/// instruction to sign back in counts, and only on a terminal error.
+fn codex_refusal(error: &Value) -> Option<FailureKind> {
+    if codex_usage_limit(error) {
+        return Some(FailureKind::UsageLimit);
+    }
+    let info = &error["codex_error_info"];
+    if info == "unauthorized" || codex_http_status(info).is_some_and(|status| status == 401) {
+        return Some(FailureKind::SignInExpired);
+    }
+    if !info.is_null() && info != "other" {
+        return None;
+    }
+    let rest = error["message"]
+        .as_str()?
+        .strip_prefix("Your access token could not be refreshed")?;
+    if rest
+        == " because you have since logged out or signed in to another account. Please sign in again."
+    {
+        return Some(FailureKind::SignInExpired);
+    }
+    let why = rest.strip_suffix(". Please log out and sign in again.")?;
+    matches!(
+        why,
+        "" | " because your refresh token has expired"
+            | " because your refresh token was already used"
+            | " because your refresh token was revoked"
+    )
+    .then_some(FailureKind::SignInExpired)
+}
+
+fn codex_summary(error: &Value, kind: FailureKind) -> String {
+    match kind {
+        FailureKind::UsageLimit => return "Codex usage limit reached".to_owned(),
+        FailureKind::SignInExpired => return CODEX_SIGN_IN_EXPIRED.to_owned(),
+        FailureKind::Transient => {}
+    }
     match &error["codex_error_info"] {
         Value::String(kind) => match kind.as_str() {
-            "usage_limit_exceeded" => "Codex usage limit reached",
             "server_overloaded" => "Codex server overloaded",
             "internal_server_error" => "Codex internal server error",
             _ => "Codex stream disconnected before completion",
         }
         .to_owned(),
-        Value::Object(kinds) => {
-            if codex_usage_limit(error) {
-                return "Codex usage limit reached".to_owned();
+        Value::Object(kinds) => match kinds.iter().next() {
+            Some((kind, detail)) => {
+                let cause = match kind.as_str() {
+                    "http_connection_failed" => "Codex connection failed",
+                    "response_stream_connection_failed" => {
+                        "Codex response stream failed to connect"
+                    }
+                    "response_stream_disconnected" => "Codex response stream disconnected",
+                    _ => "Codex gave up after repeated failed attempts",
+                };
+                with_status(cause, &detail["http_status_code"])
             }
-            match kinds.iter().next() {
-                Some((kind, detail)) => {
-                    let cause = match kind.as_str() {
-                        "http_connection_failed" => "Codex connection failed",
-                        "response_stream_connection_failed" => {
-                            "Codex response stream failed to connect"
-                        }
-                        "response_stream_disconnected" => "Codex response stream disconnected",
-                        _ => "Codex gave up after repeated failed attempts",
-                    };
-                    with_status(cause, &detail["http_status_code"])
-                }
-                None => "Codex turn failed".to_owned(),
-            }
-        }
+            None => "Codex turn failed".to_owned(),
+        },
         _ => "Codex turn failed".to_owned(),
     }
 }
@@ -536,9 +572,9 @@ pub(crate) fn codex_turn_activity(row: &Value) -> bool {
 /// activity, or completion that replied answers it. A `stream_error` is
 /// Codex reconnecting, not a failed turn.
 ///
-/// A usage limit (`usage_limit_exceeded`) is reported as [`FailureKind::UsageLimit`], also
-/// when its bare `error` event is the last word so far. `rollout_tail` may begin mid-file;
-/// a last line that is still being written means nothing is reported.
+/// A usage limit or expired sign-in also counts when its bare `error` event
+/// is the last word so far. The tail may begin mid-file. An incomplete
+/// last line postpones the decision.
 pub fn codex_turn_failure(rollout_tail: &str) -> Option<TurnFailure> {
     let raw = scan_codex_failure(rollout_tail, false);
     if raw.is_none()
@@ -599,7 +635,7 @@ fn before_late_codex_exits(tail: &str) -> Option<&str> {
                 && latest_start < at
                 && at < earliest_completed
                 && event.get("last_agent_message") == Some(&Value::Null)
-                && codex_usage_limit(&event["error"]))
+                && codex_refusal(&event["error"]).is_some())
             .then_some(prefix);
         }
         let item = &event["item"];
@@ -678,7 +714,9 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
                 &event["error"]
             }
             Some("error") if bare_completion => event,
-            Some("error") if latest.is_none() && !loose_error && codex_usage_limit(event) => event,
+            Some("error") if latest.is_none() && !loose_error && codex_refusal(event).is_some() => {
+                event
+            }
             Some("error") => {
                 loose_error = true;
                 continue;
@@ -690,19 +728,24 @@ fn scan_codex_failure(rollout_tail: &str, look_past_echoes: bool) -> Option<Turn
         let Some(latest) = &mut latest else {
             let kind = if codex_transient(error) {
                 FailureKind::Transient
-            } else if codex_usage_limit(error) && !loose_error {
-                FailureKind::UsageLimit
-            } else {
+            } else if loose_error {
                 return None;
+            } else {
+                codex_refusal(error)?
+            };
+            let cause: &[u8] = if kind == FailureKind::SignInExpired {
+                b"auth"
+            } else {
+                &[]
             };
             let failure = TurnFailure {
-                id: failure_id("codex", &row["timestamp"], &[], line),
+                id: failure_id("codex", &row["timestamp"], cause, line),
                 kind,
                 at_ms: at_ms.unwrap_or(0),
-                summary: codex_summary(error),
+                summary: codex_summary(error, kind),
                 recent: 1,
             };
-            if kind == FailureKind::UsageLimit {
+            if kind != FailureKind::Transient {
                 return Some(failure);
             }
             latest = Some(failure);
@@ -860,7 +903,7 @@ pub fn antigravity_limit_still_current(tail: &str, seen_ms: u64) -> bool {
 pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> bool {
     if !crate::stage::is_recap_prompt(prompt)
         || !codex_turn_failure(tail)
-            .is_some_and(|f| f.kind == FailureKind::UsageLimit && f.at_ms > started_ms)
+            .is_some_and(|f| f.kind != FailureKind::Transient && f.at_ms > started_ms)
         || crate::codex::turn_status(tail).waiting()
     {
         return false;
@@ -888,7 +931,7 @@ pub fn codex_interrupted_recap(tail: &str, prompt: &str, started_ms: u64) -> boo
         let item = &row["payload"];
         match (row["type"].as_str(), item["type"].as_str()) {
             (Some("event_msg"), Some("token_count")) => {}
-            (Some("event_msg"), Some("error")) if !commentary && codex_usage_limit(item) => {}
+            (Some("event_msg"), Some("error")) if !commentary && codex_refusal(item).is_some() => {}
             (Some("event_msg"), Some("task_complete" | "turn_complete"))
                 if !commentary && !ended && item["last_agent_message"].is_null() =>
             {
