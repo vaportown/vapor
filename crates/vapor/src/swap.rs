@@ -14945,9 +14945,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             Path::new("/fixture/claude"),
             AccountReadiness::Ready,
         );
-        for (account, effort) in [
-            (&codex, ["-c", r#"model_reasoning_effort="persistent""#]),
-            (&claude, ["--effort", "high"]),
+        let codex_effort = ["-c", r#"model_reasoning_effort="persistent""#];
+        for (account, model, effort) in [
+            (&codex, "gpt-6.3-astra", codex_effort),
+            (&claude, "claude-fable-20-1", ["--effort", "high"]),
         ] {
             let provider = account.provider;
             for (primer, initial) in [(false, true), (false, false), (true, true)] {
@@ -14957,6 +14958,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     config.native_auto_review = review;
                     config.primer = primer;
                     config.initial_prompt = Some("Write the report".into());
+                    config.model = Some(model.into());
                     config.extra_args = effort.map(str::to_owned).to_vec();
                     let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
                     runner.build_spawn_spec(account, initial).unwrap()
