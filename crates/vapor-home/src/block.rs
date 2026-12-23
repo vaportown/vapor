@@ -544,7 +544,8 @@ mod tests {
     fn quitting_closes_the_block() {
         let folder = tempfile::tempdir().unwrap();
         let mut rex = Rex::start(folder.path());
-        rex.shows("block.create", BLOCK).types("\x03\x03");
+        let mut pane = rex.shows("block.create", BLOCK);
+        pane.types("\x03\x03");
         let action = json!({
             "type": "block.action", "block_id": BLOCK, "seq": 1, "action": { "type": "close" },
         });
