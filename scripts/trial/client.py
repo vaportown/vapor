@@ -429,7 +429,7 @@ class Client:
         self.helpers, self.shell, self.held_back, self.whose, self.reports, self.reported = [], None, False, None, False, ""
         self.code, self.size = None, None
         self.hook, self.slow = None, 0
-        self.whole, self.marked, self.above, self.last, self.at, self.top = None, None, "", None, 0, 0
+        self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         if NAME == "claude" and not self.old:
             self.title = read(f"{X}/title.json", "")  # As if the person had typed /rename.
         self.keys, self.decode = "", codecs.getincrementaldecoder("utf-8")("replace")
@@ -821,8 +821,8 @@ class Client:
 
     def report(self):
         """What it says about the conversation itself. While helpers work, a refusal and its menu aren't in there."""
-        if self.whole is None:
-            return  # It asks about trust before it asks the terminal anything.
+        if not self.reports:
+            return
         if self.question or self.menu:
             now = f"blocked:msg={coded('dialog open')}"
         elif self.helpers or self.state not in ("idle", "limit"):
@@ -979,17 +979,23 @@ class Client:
 
     def fill(self, lines, panel, w, h):
         """The screen that takes the whole terminal: the conversation at the top, the panel at the bottom, and an empty row below it.
-        A frame is one unit, with the rows that differ. A new size erases row by row first."""
+        A frame is one unit, with the letters that differ. When a panel gets smaller, its rule moves down with the rows below it. A new size
+        erases row by row first."""
         room = max(0, h - 1 - len(panel))
         lines = ["", *lines][-room:] if room else []
         lines = (lines + [""] * (room - len(lines)) + panel + [""])[-h:]
-        size, old = self.last or ((w, h), [])
-        body = ""
+        size, old = self.last or ((w, h), [""] * h)
+        body, split, self.split = "", self.split, room
         if size != (w, h):
-            body, old = "\x1b[H" + "\x1b[2K\x1b[1B" * h, []
-        for i, line in enumerate(lines):
-            if line != (old[i] if i < len(old) else ""):
-                body += f"\x1b[{i + 1}H{line}" + "\x1b[K" * (len(line) < w)
+            body, old = "\x1b[H" + "\x1b[2K\x1b[1B" * h, [""] * h
+        elif 0 < split < room and old[split][:9] == "▔" * 9 == lines[room][:9]:
+            n = room - split
+            body = f"\x1b[{split + 2}H\x1b[{n}M\x1b[A\x1b[{n}L"
+            old = old[:split] + [""] * n + [old[split]] + old[split + 1 + n:]
+        for i, (line, was) in enumerate(zip(lines, old)):
+            if line != was:
+                same = len(os.path.commonprefix([line, was]))
+                body += f"\x1b[{i + 1};{same + 1}H{line[same:]}" + "\x1b[K" * (len(line) < len(was))
         if body:
             self.last = (w, h), lines
             row, column = self.cursor(lines, w)
@@ -1015,6 +1021,15 @@ class Client:
         self.top = max(self.top, len(lines) - h)
         self.at = max(row, self.top)
         self.put(f"{data}\x1b[{column}G{self.up(len(lines) - 1 - self.at)}")
+
+    def ask_terminal(self):
+        """After its first frame Claude asks for the terminal's name and whether it takes reports. Then it writes some signs into the row of
+        the cursor to learn how wide they are, and draws that row again."""
+        self.put("\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c")
+        (w, _), lines = self.last
+        row, column = self.cursor(lines, w)
+        signs = "".join(f"\x1b[16G {sign}\x1b[6n" for sign in "─ é ❤️ 1️⃣ 🇯🇵 👩🏽‍❤️‍💋‍👨🏿 🥱 🫠 🩷 🫩 🫪".split())
+        self.put(f"\r\x1b[2K{signs}\x1b[16G ─\x1b[2b\x1b[6n\x1b[16G \x1b[6n\x1b[c\r\x1b[2K{lines[row]}\x1b[{column}G")
 
     @staticmethod
     def up(rows):
@@ -1309,15 +1324,16 @@ class Client:
                 self.tell()
                 self.draw()
                 if self.whole is not None and not asked:
-                    asked = os.write(1, b"\x1b[>0q\x1b[?u\x1b]7501;?\x07\x1b[c")
+                    asked = True
+                    self.ask_terminal()
                 self.report()
                 wait = 1 - time.time() % 1
                 # Claude Code goes on by itself a little more than a minute after the reset.
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
                 if self.marked and time.time() >= self.marked:
                     self.unmark(good=True)
-                for at in [self.marked] * bool(self.marked) + [self.helpers[0][0]] * bool(self.helpers):
-                    until = min(until or at, at)
+                for at in (self.marked, *(ends for ends, _, _ in self.helpers[:1])):
+                    until = min(until or at, at) if at else until
                 if until:
                     wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
