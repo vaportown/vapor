@@ -74,12 +74,12 @@ class Person:
         for client in clients:
             home.login(client)
         home.vapor("harness", "import")
-        home.vapor("history", "auto-summaries", "off")
+        self.act_old("/v1/history/auto-summaries", action="off")  # Its command wants port 7845.
 
     # What the daemon says
 
-    def ask(self, method, path, body=None):
-        """One request to the daemon, as a program of this person's. Returns the status and the answer."""
+    def ask(self, method, path, body=None, read=lambda answer: json.loads(answer.read() or "null")):
+        """One request to the daemon, as a program of this person's. Returns what it says, or fails with it."""
         line = http.client.HTTPConnection("localhost", timeout=20)  # 0.7.85 answers no other name.
         line.sock = socket.socket(socket.AF_UNIX)
         line.sock.settimeout(20)
@@ -88,15 +88,22 @@ class Person:
             token = (self.home.root / ".local/share/vapor/local-token").read_text().strip()
             line.request(method, path, body and json.dumps(body), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
             answer = line.getresponse()
-            return answer.status, json.loads(answer.read() or "null")
+            if answer.status != 200:
+                raise Miss(f"{path} says {answer.status}: {answer.read(300).decode(errors='replace')}")
+            return read(answer)
         finally:
             line.close()
 
     def get(self, path):
-        status, answer = self.ask("GET", path)
-        if status != 200:
-            raise Miss(f"{path} says {status}: {str(answer)[:200]}")
-        return answer
+        return self.ask("GET", path)
+
+    def act_old(self, path, **what):
+        """A change that 0.7.85 offers only on its own screen, or only on port 7845."""
+        return self.ask("POST", path, what)
+
+    def feed(self):
+        """Everything that the new screen knows: the first line of its feed."""
+        return self.ask("GET", "/v1/home/feed?format=1", read=lambda answer: json.loads(answer.readline()))["all"]
 
     def version(self):
         try:
