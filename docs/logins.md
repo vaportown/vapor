@@ -15,7 +15,7 @@ Vapor asks under **Needs you** before it changes such a login. With **Keep**, th
 
 After **Use them** or **Share**, Vapor waits until no session runs on that login. Then it takes three steps:
 
-1. It adds what Claude Code learned there about your projects to the first login. When a note has the same name and other text, Vapor keeps both.
+1. It adds what Claude Code learned there about your projects to the first login. When a note has the same name and other text, Vapor keeps both. Claude Code reads only the first part of a long list of notes, and it asks the agent to shorten the list.
 2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing.
 3. It links to the files of the first login. A permission rule that you add on one login counts on all of them.
 

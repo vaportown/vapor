@@ -184,52 +184,72 @@ fn a_session_opens_on_its_own_side_of_a_separate_login() {
     }
 }
 
-/// The same for a conversation that the person names, as in `claude --resume <id>`.
+/// The same for a conversation that the person names, as in `claude --resume <id>`. If they also
+/// name the separate login, the conversation comes there.
 #[test]
 fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
+    use ProviderKind::{Claude, Codex};
     let dir = unique_temp_dir("named-beside-a-separate-login");
     let cwd = dir.to_string_lossy().into_owned();
-    let file = vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION);
-    let named = ["--resume", CONVERSATION].map(str::to_owned).to_vec();
-    let copied = [&named[..], &["--fork-session".to_owned()]].concat();
+    let file = |client| match client {
+        Claude => vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION),
+        _ => format!("sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl").into(),
+    };
+    let open = &["--resume", CONVERSATION][..];
+    let copy = &["--resume", CONVERSATION, "--fork-session"][..];
+    let codex_open = &["resume", CONVERSATION][..];
+    let codex_copy = &["fork", CONVERSATION][..];
     // The pool takes equal logins in the order of their names.
-    for (holder, args, held, expected) in [
-        ("", &named, false, Some("home")),
-        ("home", &named, false, Some("home")),
-        ("a-work", &named, false, Some("a-work")),
-        ("a-work", &copied, false, Some("a-work")),
-        ("a-work", &named, true, None),
+    for (client, holder, args, case, expected) in [
+        (Claude, "", open, "", Some("home")),
+        (Claude, "home", open, "", Some("home")),
+        (Claude, "home", open, "chosen", Some("a-work")),
+        (Claude, "a-work", open, "", Some("a-work")),
+        (Claude, "a-work", open, "held", None),
+        (Claude, "a-work", copy, "", Some("a-work")),
+        (Codex, "home", codex_open, "", Some("home")),
+        (Codex, "home", codex_open, "chosen", Some("a-work")),
+        (Codex, "a-work", codex_open, "", Some("a-work")),
+        (Codex, "a-work", codex_open, "held", None),
+        (Codex, "a-work", codex_copy, "", Some("a-work")),
     ] {
         let logins = ["a-work", "home"].map(|name| {
-            let there = dir.join(name).join(&file);
+            let there = dir.join(name).join(file(client));
             let _ = fs::remove_file(&there);
             if name == holder {
                 fs::create_dir_all(there.parent().unwrap()).unwrap();
                 fs::write(there, "{}\n").unwrap();
             }
             let mut login = codex_account(name, name, &dir.join(name), false);
-            login.provider = ProviderKind::Claude;
+            login.provider = client;
             if name == "a-work" {
                 login.set_sharing(vapor_proto::Sharing::Separate);
-                if held {
+                if case == "held" {
                     let reason = "test".into();
                     login.readiness = AccountReadiness::Held { reason };
                 }
             }
             login
         });
-        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
-        config.extra_args.clone_from(args);
+        let mut config = RunnerConfig::new(client, &cwd);
+        config.extra_args = args.iter().map(|&word| word.to_owned()).collect();
+        config.first_login = (case == "chosen").then(|| logins[0].id.clone());
         let request = asks(&config);
         let runner =
             PtySessionRunner::new(config, pool(&logins)).with_claude_auth_check(|_| Some(true));
+        runner.remember_what_it_resumes();
         let lease = runner.acquire(request, None).unwrap();
         let login = lease.map(|lease| lease.account_id.0);
-        assert_eq!(login.as_deref(), expected, "in {holder:?}: {args:?}");
-        if held {
-            let why = "No eligible harness for `claude` (1 held, 1 separate).";
+        assert_eq!(
+            login.as_deref(),
+            expected,
+            "in {holder:?}, {case}: {args:?}"
+        );
+        if case == "held" {
+            let client = client.as_str();
+            let why = format!("No eligible harness for `{client}` (1 held, 1 separate).");
             let says = runner.no_login_to_start();
-            assert!(says.starts_with(why), "{says}");
+            assert!(says.starts_with(&why), "{says}");
         }
     }
 }

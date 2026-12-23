@@ -3339,15 +3339,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         first.filter(|_| self.opens().is_none())
     }
 
-    /// The login that this session starts from: the one with the conversation it opens, or the
-    /// one that the person chose.
+    /// The login that this session starts from: the one that the person chose, or the one with
+    /// the conversation that it opens or copies.
     fn comes_from(&self) -> Option<AccountId> {
-        let opens = self.opens().map(|resume| resume.account);
-        opens.or_else(|| self.only_login()).or_else(|| {
-            let args = &self.config.extra_args;
-            let named = claude::resumed_conversation(args);
-            let (_, id) = named.or_else(|| claude::forked_conversation(args))?;
-            self.holder_of(&id).map(|holder| holder.account)
+        let copies = || {
+            let (_, id) = claude::forked_conversation(&self.config.extra_args)?;
+            self.holder_of(ProviderKind::Claude, &id)
+        };
+        self.only_login().or_else(|| {
+            let from = self.starts_from().or_else(copies)?;
+            Some(from.account)
         })
     }
 
@@ -7587,11 +7588,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The person chose the login for this start, so it starts there or not at all.
         let only = self.only_login().filter(|_| initial);
         req.allow_cross_provider &= opens.is_none() && only.is_none();
-        let own_login = opens
-            .as_ref()
-            .map(|resume| resume.account.clone())
-            .filter(|_| self.config.provider != ProviderKind::Antigravity)
-            .or_else(|| only.clone());
+        let own_login = only.clone().or_else(|| {
+            let opens = opens.as_ref().map(|resume| resume.account.clone());
+            opens.filter(|_| self.config.provider != ProviderKind::Antigravity)
+        });
         let comes_from = if initial { self.comes_from() } else { None };
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
