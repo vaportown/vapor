@@ -14,7 +14,6 @@ mod history;
 pub mod landings;
 pub mod local_apps;
 pub mod local_health;
-pub mod mission_effects;
 pub mod missions;
 pub mod notifications;
 pub mod portable_app;
@@ -26,6 +25,7 @@ pub mod shepherd;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;
 pub mod sqlite_ffi;
+pub mod summaries;
 #[cfg(any(test, feature = "test-template"))]
 mod template;
 pub mod usage_readings;

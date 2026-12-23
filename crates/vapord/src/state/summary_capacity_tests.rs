@@ -449,7 +449,7 @@ async fn a_login_change_during_prompt_confirmation_prevents_the_call() {
 
 async fn check_prompt_change(forget: bool) {
     use vapor_search::{SearchIndex, history::DigestSource};
-    use vapor_store::mission_effects::digest::Reserved;
+    use vapor_store::summaries::digest::Reserved;
 
     let dir = tempfile::tempdir().unwrap();
     let (state, account, lease) = fixture(dir.path(), false).await;

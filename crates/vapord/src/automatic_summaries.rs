@@ -18,7 +18,7 @@ use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
     VaporStore,
-    mission_effects::{
+    summaries::{
         automatic::{Approval, Choice, Fallback, Policy, Progress, Settings, Work},
         digest,
     },
@@ -702,7 +702,7 @@ async fn advance(
         .get(n + 1)
         .filter(|r| r.turn == row.turn + 1)
         .map(|r| r.exchange_id.as_str());
-    let (progress, result) = match crate::mission_shadow::generate(
+    let (progress, result) = match crate::summary_writer::generate(
         state, db, approval, grant, selected, successor,
     )
     .await
