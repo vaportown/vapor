@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
-    ADVISORY_SECS, Bucket, Check, Effect, LandingNow, LandingState, Line, LineFate, MAX_AGE_SECS,
-    NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step, verify_step,
+    ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
+    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, judge_lines, next_poll_secs, step,
+    verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -244,22 +245,24 @@ impl Forge {
             .filter(|name| checks.iter().any(|c| c.name == **name))
             .cloned()
             .collect();
-        Observation::Poll {
-            pr: PrView {
-                state: self.state,
-                draft: self.draft,
-                head_sha: self.sha(),
-                labels: if self.hold {
-                    vec!["hold".into()]
-                } else {
-                    Vec::new()
-                },
-                auto_merge: self.auto_merge,
-                conflicting: false,
+        let pr = PrView {
+            state: self.state,
+            draft: self.draft,
+            head_sha: self.sha(),
+            labels: if self.hold {
+                vec!["hold".into()]
+            } else {
+                Vec::new()
             },
+            auto_merge: self.auto_merge,
+            conflicting: false,
+        };
+        CommitChecks {
+            sha: self.sha(),
             checks,
             required,
         }
+        .into_poll(pr)
     }
 }
 
@@ -340,7 +343,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
     let mut last_complete: Option<(String, BTreeSet<String>)> = None;
     let mut stopped = false;
     // The answer to a recall, handed to the reducer on the next step.
-    let mut recall: Option<MergeRecall> = None;
+    let mut recall: Option<Observation> = None;
     // The store keeps an accepted cancel and the merge the forge took, so a
     // daemon that crashed has both.
     let mut cancel_stored = false;
@@ -354,7 +357,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         );
         forge.advance(now);
         let seen = if let Some(outcome) = recall.take() {
-            Observation::Recall(outcome)
+            outcome
         } else if let Some(sha) = refused.take() {
             Observation::MergeFailed { sha }
         } else if cancel_stored || forge.hit(faults.cancel) {
@@ -435,14 +438,16 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                     // The daemon reads the pull request after it asked.
                     recall = Some(if forge.state == PrState::Merged {
                         report.recalls_merged += 1;
-                        MergeRecall::Merged
+                        Observation::RecallMerged {
+                            head_sha: forge.sha(),
+                        }
                     } else if forge.hit(faults.refuse_recall) {
                         report.recalls_refused += 1;
-                        MergeRecall::Failed
+                        Observation::Recall(MergeRecall::Failed)
                     } else {
                         report.merges_recalled += 1;
                         forge.auto_merge = false;
-                        MergeRecall::Recalled
+                        Observation::Recall(MergeRecall::Recalled)
                     });
                 }
                 Effect::Notify { key, kind } => {
@@ -508,6 +513,16 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         .count();
     match state.phase {
         LandingPhase::Merged => {
+            assert_eq!(
+                state.head_sha,
+                forge.sha(),
+                "seed {seed}: stale merged head"
+            );
+            assert_eq!(
+                state.merged_head.as_ref(),
+                Some(&state.head_sha),
+                "seed {seed}"
+            );
             assert_eq!(
                 forge.state,
                 PrState::Merged,
@@ -633,4 +648,45 @@ fn ask_for_line(
         "seed {seed}: {picked:?} typed at once"
     );
     queued.retain(|key| !done.contains(key));
+}
+
+// [land.commit] Run the race twice so that even a repository with no
+// required checks would accept the borrowed results without the ID check.
+#[test]
+fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
+    let mut state = LandingState::new("o/r", 84, "https://github.com/o/r/pull/84", true, 0);
+    let mut head = PrView {
+        state: PrState::Open,
+        draft: false,
+        head_sha: "a".repeat(40),
+        labels: vec![],
+        auto_merge: false,
+        conflicting: false,
+    };
+    let passing = |pr: &PrView| CommitChecks {
+        sha: pr.head_sha.clone(),
+        checks: vec![Check {
+            name: "build".into(),
+            workflow: "CI".into(),
+            bucket: Bucket::Pass,
+            link: String::new(),
+        }],
+        required: vec![],
+    };
+
+    for now in [20, 40] {
+        let first = head.clone();
+        head.head_sha = "b".repeat(40);
+        let reply = passing(&head);
+        head = first;
+        let seen = reply.into_poll(head.clone());
+        assert!(step(&mut state, seen, now).is_empty());
+        assert!(!state.required_ready);
+    }
+    let poll = passing(&head).into_poll(head.clone());
+    assert!(step(&mut state, poll.clone(), 60).is_empty());
+    assert_eq!(
+        step(&mut state, poll, 80),
+        [Effect::QueueMerge { sha: head.head_sha }]
+    );
 }

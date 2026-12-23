@@ -8,7 +8,7 @@
 
 use crate::columns::{Columns, HIGH, Height, Wall};
 use crate::keys::Input;
-use crate::layout::{self, Cut, Frame, Region, Scroll, Stack};
+use crate::layout::{self, Frame, Region, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
@@ -501,10 +501,18 @@ impl Screen {
         self.frame.cols = self.cols;
         self.wall();
         self.beside();
+        self.tell_in_view();
         self.targets.note(&self.frame, self.ms, self.by_daemon);
         self.by_daemon = false;
         self.want();
         &self.frame
+    }
+
+    /// Tells the parts which words that ask for an answer someone can have read.
+    fn tell_in_view(&mut self) {
+        for (which, key, nth) in self.targets.in_view(self.ms) {
+            self.parts[which as usize].was_in_view(key, nth);
+        }
     }
 
     /// Gives the closed parts of a large pane the rows that their short forms leave free, and
@@ -764,6 +772,7 @@ impl Screen {
         self.ms = ms;
         // Keys that arrive together each act on what the one before them did.
         self.frame();
+        self.tell_in_view();
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
@@ -934,8 +943,7 @@ impl Screen {
     fn can_enter(&self, scrolled: bool) -> bool {
         let target = self.frame.target().map(|i| self.frame.rows[i].cut);
         self.focus == Which::Prompt
-            || target.is_some_and(|cut| !scrolled || cut == Cut::default())
-                && self.targets.steady(self.ms)
+            || target.is_some_and(|cut| !(scrolled && cut.hides())) && self.targets.steady(self.ms)
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {

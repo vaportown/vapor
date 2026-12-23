@@ -95,9 +95,7 @@ pub(crate) struct Recorder {
 
 impl Recorder {
     pub(crate) fn start(config: &RunnerConfig, restored: Option<&Checkpoint>) -> Option<Self> {
-        if config.mission_run_id.is_some()
-            || config.private_mailbox
-            || !std::io::stdout().is_terminal()
+        if !std::io::stdout().is_terminal()
             || !std::io::stdin().is_terminal()
             || std::env::var_os("OSC7577_TOKEN").is_none_or(|v| v.is_empty())
             || std::env::var_os("VAPOR_SESSION_ID").is_some()
@@ -306,7 +304,6 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
             cwd: owner.cwd.clone(),
             profile_key: profile_key.clone(),
             kind: client.provider,
-            mission_run_id: None,
             explicit_id: client.claude.clone(),
         };
         source.receipt_source()?

@@ -406,10 +406,11 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
     window.until_shown("missions active");
     window.signal("-TERM");
     window.end();
+    let kept = std::fs::read(&kept).unwrap();
     let (mut program, mut first, mut keys) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..40 {
         // Without what the last one typed.
-        std::fs::copy(&kept, &saved).unwrap();
+        std::fs::write(&saved, &kept).unwrap();
         let start = Instant::now();
         let mut window = Window::open(role, cols, rows, Some(&saved));
         window.until("the program", |w| w.count("running 1 test") == 1);

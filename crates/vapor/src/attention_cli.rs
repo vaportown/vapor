@@ -135,8 +135,8 @@ fn is_id(id: &str) -> bool {
 }
 
 /// Whether the daemon has no attention routes: an older daemon (404 for an unknown
-/// route), or one reached through the relay or another host (a refusal with no
-/// message of the attention routes' own).
+/// route), or one at another address than its own (a refusal with no message of the
+/// attention routes' own).
 fn missing(status: u16, body: &[u8]) -> bool {
     let error = serde_json::from_slice::<serde_json::Value>(body)
         .ok()
