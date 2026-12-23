@@ -6,7 +6,7 @@
 use super::{No, Reply, models};
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
-use crate::state::{DaemonState, local_hostname, runs_conversation};
+use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
 use crate::untracked;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use vapor_core::dispatch::check_direct_prompt;
-use vapor_core::naming::{tidy_title, title_from_intent};
+use vapor_core::naming::tidy_title;
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
@@ -69,6 +69,10 @@ pub(crate) const ENDED: &str = "vapor.ended";
 /// The facet with the key of a session's newest opening in Rex. Absent: the session's ID.
 const OPENING: &str = "vapor.opening";
 
+/// Set on each session that Vapor starts. Its model or its conversation belongs to one
+/// client, so the wrapper stays with that client.
+const ONE_CLIENT: &str = "vapor.initial_provider";
+
 /// Absent while the session's pane is open.
 pub(crate) fn ended(task: &TaskRecord) -> Option<Ended> {
     let noted = task.facets.get(ENDED);
@@ -85,6 +89,13 @@ pub(crate) fn ended(task: &TaskRecord) -> Option<Ended> {
     } else {
         Ended::Exited
     })
+}
+
+/// Whether this daemon opened the session's pane. The wrapper in it runs on this machine then.
+pub(crate) fn opened_here(task: &TaskRecord) -> bool {
+    [ONE_CLIENT, OPENING]
+        .iter()
+        .any(|facet| task.facets.contains_key(*facet))
 }
 
 /// Starts a session in the background. The same `key` never starts two.
@@ -267,19 +278,11 @@ fn blank(
     }
     let project = path.file_name().unwrap_or(path.as_os_str());
     let project = project.to_string_lossy().into_owned();
-    // Rex shows the title, and a prompt may begin with a key or a password.
-    let words = scrub(title.as_ref().unwrap_or(&prompt));
-    let title = match title {
-        Some(_) => tidy_title(&words),
-        None => title_from_intent(&words),
-    }
-    .unwrap_or_else(|| project.clone());
-    // The model or the conversation belongs to one client, so the wrapper stays with it.
-    facets.insert("vapor.initial_provider".into(), true.into());
+    facets.insert(ONE_CLIENT.into(), true.into());
     let now = DaemonState::now_secs();
     let mut task = TaskRecord {
         id,
-        title,
+        title: String::new(),
         prompt,
         provider,
         cwd: folder,
@@ -301,6 +304,8 @@ fn blank(
         origin: TaskOrigin::Dispatch,
         facets,
     };
+    let title = title.and_then(|title| tidy_title(&scrub(&title)));
+    task.title = title.unwrap_or_else(|| base_title(&task));
     task.facets.insert(LABEL.into(), json!(given_labels(&task)));
     Ok(task)
 }
@@ -563,4 +568,4 @@ pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> 
 
 #[cfg(test)]
 #[path = "actions_tests.rs"]
-mod tests;
+pub(crate) mod tests;

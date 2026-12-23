@@ -38,8 +38,9 @@ use vapor_core::{
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
-    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
-    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskOrigin, TaskRecord, TaskState,
+    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, FocusTaskResponse, HandoffReceipt,
+    HostId, ImportAccountsResponse, Lease, LeaseToken, PoolEvent, PoolSnapshot, ProjectInfo,
+    ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
 use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
@@ -1506,7 +1507,6 @@ impl DaemonState {
         let state = self.clone();
         let id = id.to_owned();
         let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
-            let db = state.vapor_store()?;
             let mut store = state
                 .inner
                 .tasks
@@ -1516,9 +1516,9 @@ impl DaemonState {
                 && req.pid != 0
                 && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
             if !local_wrapper
-                && db
-                    .requires_local_attachment(&id)
-                    .map_err(io::Error::other)?
+                && store
+                    .by_id(&id)
+                    .is_some_and(crate::home::actions::opened_here)
             {
                 return Ok(None);
             }
