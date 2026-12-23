@@ -7,6 +7,7 @@
 //! login by its ID instead of its address.
 
 pub(crate) mod codex;
+mod files;
 
 use crate::client::VaporClient;
 use crate::onboarding::logins;
@@ -323,6 +324,7 @@ fn login_checks(pool: &PoolSnapshot, home: &Path) -> Vec<Check> {
                 None => set_up += 1,
             }
         }
+        checks.extend(files::checks(&rows, home));
         let codex = client == ProviderKind::Codex && !rows.is_empty();
         if codex && client_update::program(client, home).is_none() {
             checks.push(Check::fine(

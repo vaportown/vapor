@@ -156,6 +156,7 @@ fn read(folder: &Path, place: &str) -> String {
     fs::read_to_string(folder.join(place)).unwrap_or_else(|e| format!("{place}: {e}"))
 }
 
+// [usage.same-files]
 #[test]
 fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
     let two = Two::claude(
@@ -189,7 +190,8 @@ fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
             (MEMORY, "second"),
         ],
     );
-    let (first, second) = (files(&two.first), files(&two.second));
+    let (mut first, second) = (files(&two.first), files(&two.second));
+    first.insert(MEMORY.into(), "first\nsecond\n".into());
 
     two.share().unwrap();
     let links = [
@@ -214,11 +216,7 @@ fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
         };
         assert_eq!(read(&two.second, &kept), *text, "{kept}");
     }
-    assert_eq!(
-        files(&two.first),
-        first,
-        "nothing changes in the first login"
-    );
+    assert_eq!(files(&two.first), first, "it only got a note");
     assert!(two.own().names.is_empty(), "{:?}", two.own());
 
     // A second time changes nothing.
@@ -342,7 +340,6 @@ fn settings_that_name_an_account_stay_with_their_login() {
         "openai_base_url = \"https://example.test\"",
         "profile = \"work\"\n[profiles.work]\nmodel_provider = \"other\"",
         "model_instructions_file = \"../base.md\"",
-        "sqlite_home = \"/work/codex\"",
     ];
     let cases = (claude
         .map(|text| (ProviderKind::Claude, "settings.json", text))
@@ -378,6 +375,65 @@ fn settings_that_name_an_account_stay_with_their_login() {
     }
 }
 
+fn settings(text: &str) -> [(&str, &str); 1] {
+    [("config.toml", text)]
+}
+
+const A_SERVER: &str = "[mcp_servers.notes]\ncommand = \"notes\"\n";
+
+/// Codex records conversations, goals, and more in the login's folder or where its settings say.
+#[test]
+fn codex_keeps_its_record_where_the_login_had_it() {
+    let home = std::env::var("HOME").unwrap();
+    for (named, place) in [
+        ("/work/codex", "/work/codex".to_owned()),
+        ("~/codex", format!("{home}/codex")),
+        ("record", "<own>/record".to_owned()),
+    ] {
+        let own = format!("sqlite_home = \"{named}\"\n[mcp_servers.own]\n");
+        let two = Two::codex(&settings(A_SERVER), &settings(&own));
+        for differs in [two.own(), lacks(two.client, &two.second, &two.first)] {
+            assert_eq!(differs.names, ["config.toml"]);
+        }
+        assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+        two.share().unwrap();
+        assert_eq!(read(&two.second, "config.toml"), A_SERVER);
+        let place = place.replace("<own>", two.second.to_str().unwrap());
+        let spec = two.start(&["hello"]);
+        let record = format!("sqlite_home=\"{place}\"");
+        assert_eq!(spec.argv, ["-c", &record, "hello"]);
+        // The subscription pays, as without the setting.
+        let paid = crate::primer::launch_options(ProviderKind::Codex, &spec.argv);
+        assert_eq!(paid, ["hello"]);
+
+        two.undo();
+        assert_eq!(read(&two.second, "config.toml"), own);
+        assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+    }
+}
+
+/// A login has its own settings again when the first one's name a service.
+#[test]
+fn the_record_that_codex_settings_name_now_comes_before_the_one_aside() {
+    let before = settings("sqlite_home = \"/before\"\n");
+    let two = Two::codex(&settings(A_SERVER), &before);
+    two.share().unwrap();
+    let service = "openai_base_url = \"https://example.test\"\n";
+    write(&two.first, &settings(service));
+    two.refresh();
+    write(&two.second, &settings("sqlite_home = \"/since\"\n"));
+    assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+}
+
+/// With the first login's record, a copied conversation would go on in the original.
+#[test]
+fn codex_settings_that_name_a_record_are_for_one_login() {
+    let two = Two::codex(&settings("sqlite_home = \"/first\"\n"), &[]);
+    two.share().unwrap();
+    assert!(!is_there(&two.second.join("config.toml")));
+    assert_eq!(two.start(&["hello"]).argv, ["hello"]);
+}
+
 #[test]
 fn settings_that_nobody_can_read_change_nothing() {
     let first = [
@@ -405,6 +461,140 @@ fn settings_that_nobody_can_read_change_nothing() {
     fs::write(two.first.join("settings.json"), first[1].1).unwrap();
     two.refresh();
     assert!(two.links().contains(&"settings.json".into()));
+}
+
+#[test]
+fn what_claude_code_learned_in_a_login_goes_along() {
+    let two = Two::claude(
+        &[
+            (
+                "projects/-work/memory/MEMORY.md",
+                "# Notes\n- [Plan](plan.md): ship it\n- [House](house.md): old",
+            ),
+            ("projects/-work/memory/plan.md", "Ship on Monday."),
+            ("projects/-work/memory/house.md", "It has two floors."),
+        ],
+        &[
+            (
+                "projects/-work/memory/MEMORY.md",
+                "# Notes\n\n- [Plan](plan.md): ship it\n- [House](house.md): two floors\n\
+                 - [Garden](garden.md): roses\n  and a tree\nNever ask twice.\n",
+            ),
+            ("projects/-work/memory/plan.md", "Ship on Friday."),
+            ("projects/-work/memory/house.md", "It has two floors."),
+            ("projects/-work/memory/garden.md", "Roses."),
+            ("projects/-work/memory/more/tree.md", "An oak."),
+            ("projects/-work/memory/.consolidate-lock", "1"),
+            ("projects/-other/memory/MEMORY.md", "Other.\n"),
+        ],
+    );
+    let garden = "projects/-work/memory/garden.md";
+    let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let note = File::options().write(true).open(two.second.join(garden));
+    note.unwrap().set_modified(long_ago).unwrap();
+    let before = files(&two.second);
+    assert!(two.own().memory);
+
+    // The second time the login has its own notes again, and all of them are there.
+    for _ in 0..2 {
+        two.share().unwrap();
+        let there = files(&two.first);
+        let there: Vec<_> = there.iter().map(|(at, text)| (&**at, &**text)).collect();
+        let expected = [
+            ("projects/-other/memory/MEMORY.md", "Other.\n"),
+            (
+                "projects/-work/memory/MEMORY.md",
+                "# Notes\n- [Plan](plan.md): ship it\n- [House](house.md): old\n\
+                 - [Plan](plan-2.md): ship it\n- [Garden](garden.md): roses\n  and a tree\n\
+                 Never ask twice.\n",
+            ),
+            ("projects/-work/memory/garden.md", "Roses."),
+            ("projects/-work/memory/house.md", "It has two floors."),
+            ("projects/-work/memory/more/tree.md", "An oak."),
+            ("projects/-work/memory/plan-2.md", "Ship on Friday."),
+            ("projects/-work/memory/plan.md", "Ship on Monday."),
+        ];
+        assert_eq!(there, expected);
+        let written = two.first.join(garden).metadata().unwrap().modified();
+        assert_eq!(written.unwrap(), long_ago);
+        two.undo();
+        assert_eq!(files(&two.second), before);
+    }
+}
+
+#[test]
+fn a_login_keeps_its_own_things_when_its_notes_cannot_go_along() {
+    // A file is where the folder with the notes would be.
+    let first = [("CLAUDE.md", "Never push."), ("projects/-work/memory", "x")];
+    let two = Two::claude(
+        &first,
+        &[("CLAUDE.md", "Push often."), (MEMORY, "Learned.")],
+    );
+    let before = files(&two.second);
+    two.share().unwrap_err();
+    assert_eq!(files(&two.second), before);
+}
+
+/// The daemon can end in the middle, and the computer can go off.
+#[test]
+fn a_change_that_was_interrupted_starts_again() {
+    let new = || {
+        let first: Files = &[
+            ("CLAUDE.md", "Ours"),
+            ("rules/a.md", "A"),
+            ("skills/review/SKILL.md", "Review"),
+        ];
+        let second: Files = &[
+            ("CLAUDE.md", "Mine"),
+            ("rules/b.md", "B"),
+            ("skills/mail/SKILL.md", "Mail"),
+        ];
+        Two::claude(first, second)
+    };
+    let whole = new();
+    let own = files(&whole.second);
+    whole.share().unwrap();
+    let kept = files(&whole.second.join(BEFORE));
+    assert_eq!(kept, own);
+
+    let steps = Login::new(whole.client, &whole.second, &whole.first).places();
+    for done in 0..=steps.len() {
+        for (undoes, shares) in [(false, true), (false, false), (true, true), (true, false)] {
+            let two = new();
+            if undoes {
+                two.share().unwrap();
+            }
+            let login = Login::new(two.client, &two.second, &two.first);
+            let ends = std::panic::AssertUnwindSafe(|| {
+                login.change(|| {
+                    make_folder(&two.second.join(BEFORE))?;
+                    for place in steps.iter().take(done) {
+                        match undoes {
+                            true => login.unlink(place)?,
+                            false => login.link(place, true)?,
+                        }
+                    }
+                    panic!("the daemon ends here")
+                })
+            });
+            std::panic::catch_unwind(ends).unwrap_err();
+            assert!(!is_done(&two.second, true) && !is_done(&two.second, false));
+            let left = files(&two.second);
+            two.refresh();
+            assert_eq!(files(&two.second), left, "a start leaves it alone");
+
+            if shares {
+                two.share().unwrap();
+                assert_eq!(two.links(), whole.links());
+                assert_eq!(files(&two.second.join(BEFORE)), kept);
+            } else {
+                two.undo();
+                assert_eq!(files(&two.second), own);
+            }
+            assert!(is_done(&two.second, shares));
+            assert!(!two.second.join(UNDER_WAY).exists());
+        }
+    }
 }
 
 #[test]
@@ -608,6 +798,58 @@ fn only_what_the_first_login_lacks_is_the_logins_own() {
 }
 
 #[test]
+fn files_of_one_kind_count_together() {
+    let short = |names: &[&str]| {
+        let names = names.iter().map(|name| name.to_string()).collect();
+        let own = Own {
+            names,
+            ..Own::default()
+        };
+        own.in_short()
+    };
+    assert_eq!(short(&["AGENTS.md"]), "AGENTS.md");
+    assert_eq!(short(&["skills/a", "rules"]), "skills/a and rules");
+    let many = [
+        "CLAUDE.md",
+        "settings.json",
+        "skills/a",
+        "skills/b",
+        "skills/c",
+    ];
+    assert_eq!(short(&many), "CLAUDE.md, settings.json, and 3 skills");
+}
+
+#[test]
+fn settings_that_stay_with_their_login_are_named_when_they_differ() {
+    let rules = r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#;
+    let key = r#"{"apiKeyHelper": "key"}"#;
+    for (first, second, apart) in [
+        (rules, key, true),
+        (key, rules, true),
+        ("{}", key, true),
+        (key, "{}", true),
+        (key, key, false),
+        (rules, "{}", false),
+    ] {
+        let two = Two::claude(&[("settings.json", first)], &[("settings.json", second)]);
+        let own = two.own();
+        assert_eq!(!own.apart.is_empty(), apart, "{first} and {second}");
+        assert!(own.is_empty(), "{own:?}");
+    }
+}
+
+#[test]
+fn a_server_that_only_one_login_has_is_known_by_its_name() {
+    let first =
+        r#"{"mcpServers": {"notes": {}}, "projects": {"/a": {"mcpServers": {"site": {}}}}}"#;
+    let second = r#"{"mcpServers": {"notes": {}, "mail": {"env": {"KEY": "secret"}}},
+                     "projects": {"/b": {"mcpServers": {"site": {}, "tickets": {}}}}}"#;
+    let two = Two::claude(&[(".claude.json", first)], &[(".claude.json", second)]);
+    assert_eq!(own_servers(&two.second, &two.first), ["mail", "tickets"]);
+    assert!(own_servers(&two.first, &two.second).is_empty());
+}
+
+#[test]
 fn codex_gets_every_file_that_its_settings_name() {
     let settings = "model_instructions_file = \"./notes/base.md\"\n\
         model_catalog_json = \"/work/models.json\"\n\
@@ -666,6 +908,9 @@ fn a_session_that_missed_the_separation_changes_nothing() {
     assert_eq!(files(&two.second), alone);
     assert_eq!(alone["settings.json"], r#"{"model": "opus"}"#);
     assert_eq!((spec.argv.len(), spec.env.len()), (2, 0));
+    // The person can separate them while the session starts.
+    two.refresh();
+    assert_eq!(files(&two.second), alone);
 }
 
 #[test]
@@ -707,17 +952,26 @@ fn seen(login: &Path, project: &Path, spec: &SpawnSpec) -> [String; 5] {
         let project = claude::slug_for_cwd(project.to_str().unwrap());
         login.join("projects").join(project).join("memory")
     });
-    let more = (spec.argv.iter()).filter_map(|word| word.strip_prefix("--mcp-config="));
-    let servers: BTreeMap<String, String> = std::iter::once(login.join(".claude.json"))
-        .chain(more.map(PathBuf::from))
-        .flat_map(|file| {
-            let file: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-            let servers = file["mcpServers"].as_object().cloned().unwrap_or_default();
-            servers
-                .into_iter()
-                .map(|(name, server)| (name, server.to_string()))
-        })
-        .collect();
+    let json = |file: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    };
+    let servers_of = |place: &serde_json::Value| {
+        let servers = place["mcpServers"].as_object().cloned();
+        servers.unwrap_or_default()
+    };
+    // Its own ones, those that the person added only for this project, and those of the options.
+    let own = json(&login.join(".claude.json"));
+    let here = &own["projects"][project.to_str().unwrap()];
+    let mut servers = servers_of(&own);
+    servers.extend(servers_of(here));
+    let off = here["disabledMcpServers"].as_array().cloned();
+    for name in off.unwrap_or_default() {
+        servers.remove(name.as_str().unwrap());
+    }
+    let options = (spec.argv.iter()).filter_map(|word| word.strip_prefix("--mcp-config="));
+    for file in options {
+        servers.extend(servers_of(&json(Path::new(file))));
+    }
     [
         read(login, "CLAUDE.md"),
         read(login, "settings.json"),
@@ -727,6 +981,7 @@ fn seen(login: &Path, project: &Path, spec: &SpawnSpec) -> [String; 5] {
     ]
 }
 
+// [usage.same-files]
 /// A session that moved to a login with a folder of its own went on with that folder's older
 /// instructions and without its memory.
 #[test]
@@ -736,6 +991,19 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
         (".credentials.json", "second"),
         ("history.jsonl", "second"),
     ];
+    let folder = tempfile::tempdir().unwrap();
+    let project = folder.path().canonicalize().unwrap().join("work");
+    let servers = serde_json::json!({
+        "oauthAccount": "first",
+        "mcpServers": {"notes": {"env": {"KEY": "secret"}}, "mail": {}, "tickets": {}},
+        "projects": {
+            (project.to_str().unwrap()): {
+                "mcpServers": {"tickets": {"env": {"KEY": "secret"}}, "site": {}},
+                "disabledMcpServers": ["mail"],
+            },
+            "/another": {"mcpServers": {"another": {}}},
+        },
+    });
     let two = Two::claude(
         &[
             ("CLAUDE.md", "New."),
@@ -744,10 +1012,7 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
                 r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#,
             ),
             ("skills/review/SKILL.md", "New."),
-            (
-                ".claude.json",
-                r#"{"oauthAccount": "first", "mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#,
-            ),
+            (".claude.json", &servers.to_string()),
             (".credentials.json", "first"),
             ("history.jsonl", "first"),
         ],
@@ -758,7 +1023,6 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
         ],
     );
     write(&two.second, &own);
-    let project = two.folder.path().canonicalize().unwrap().join("work");
     let memory = claude::slug_for_cwd(project.to_str().unwrap());
     let memory = format!("projects/{memory}/memory/MEMORY.md");
     write(&project, &[(".git/HEAD", "")]);
@@ -766,12 +1030,15 @@ fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
     write(&two.second, &[(&memory, "Old.")]);
 
     let words = ["--resume", "11111111-2222-3333-4444-555555555555"];
-    let first = two.start_as(Sharing::Undecided, "claude", "work", &words);
-    let before = seen(&two.first, &project, &first);
-    assert_ne!(seen(&two.second, &project, &first), before);
+    let work = project.to_str().unwrap();
+    let first = two.start_as(Sharing::Undecided, "claude", work, &words);
+    let before = |folder| seen(folder, &project, &first);
+    assert_ne!(before(&two.second), before(&two.first));
     two.share().unwrap();
-    let moved = two.start_in("work", &words);
-    assert_eq!(seen(&two.second, &project, &moved), before);
+    let moved = two.start_in(work, &words);
+    let there = seen(&two.second, &project, &moved);
+    assert_eq!(there, before(&two.first));
+    assert!(there[4].contains("site") && !there[4].contains("mail"));
     // Who the person is there, and what they did there, stays apart.
     for (place, text) in own {
         assert_eq!(read(&two.second, place), text);
@@ -868,6 +1135,40 @@ fn a_memory_folder_that_the_person_chose_stays() {
     assert!(!added(&[], &["--settings", chosen]));
 }
 
+/// Claude Code deletes conversations after 30 days, or after as many as its settings say.
+#[test]
+fn a_login_keeps_its_conversations_as_long_as_before() {
+    let settings = |days: Option<u64>| {
+        let days = days.map(|days| ("cleanupPeriodDays", days));
+        serde_json::to_string(&BTreeMap::from_iter(days)).unwrap()
+    };
+    let added = |own: u64, first: Option<u64>, project: Option<u64>| {
+        let two = Two::claude(
+            &[("settings.json", &settings(first))],
+            &[("settings.json", &settings(Some(own)))],
+        );
+        let project = settings(project);
+        let app = [
+            ("app/.git/HEAD", ""),
+            ("app/.claude/settings.json", &project),
+        ];
+        write(two.folder.path(), &app);
+        two.share().unwrap();
+        let start = two.start_in("app", &["--continue"]).argv;
+        let settings = start.last().unwrap();
+        // The subscription pays, as without the setting.
+        assert!(crate::approval_hook::is_vapor_claude_settings(settings));
+        let settings: serde_json::Value = serde_json::from_str(settings).unwrap();
+        settings["cleanupPeriodDays"].as_u64()
+    };
+    assert_eq!(added(3_650, None, None), Some(3_650));
+    assert_eq!(added(20, Some(7), None), Some(20));
+    // They stay at least as long without a word from Vapor.
+    assert_eq!(added(20, None, None), None);
+    assert_eq!(added(90, Some(90), None), None);
+    assert_eq!(added(90, Some(7), Some(100)), None);
+}
+
 #[test]
 fn a_start_leaves_out_servers_that_would_end_it() {
     let good = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
@@ -886,6 +1187,108 @@ fn a_start_leaves_out_servers_that_would_end_it() {
     }
 }
 
+/// The first login's `.claude.json`, with what the person did in the project `app`.
+fn with_project(two: &Two, project: &str) {
+    let app = two.folder.path().canonicalize().unwrap().join("app");
+    let project: serde_json::Value = serde_json::from_str(project).unwrap();
+    let settings = serde_json::json!({
+        "mcpServers": {"notes": {"command": "notes"}},
+        "projects": {(app.to_str().unwrap()): project},
+    });
+    write(&two.first, &[(".claude.json", &settings.to_string())]);
+}
+
+#[test]
+fn the_servers_of_one_project_go_along_in_a_private_file() {
+    let two = Two::claude(&[], &[]);
+    write(
+        two.folder.path(),
+        &[("app/.git/HEAD", ""), ("app/deep/file", ""), ("b/file", "")],
+    );
+    two.share().unwrap();
+    let started = |project: &str| {
+        let spec = two.start_in(project, &["--continue"]);
+        let paid = crate::primer::launch_options(ProviderKind::Claude, &spec.argv);
+        assert_eq!(paid[0], "--continue");
+        let file = spec.argv[0].strip_prefix("--mcp-config=");
+        file.map(PathBuf::from)
+    };
+    let (first, copies) = (
+        two.first.join(".claude.json"),
+        two.second.join("project-servers"),
+    );
+    with_project(
+        &two,
+        r#"{"mcpServers": {"site": {"env": {"KEY": "secret"}}}}"#,
+    );
+    let copy = started("app/deep").unwrap();
+    assert!(copy.starts_with(&copies));
+    assert!(private_file::owned_private_regular(&File::open(&copy).unwrap()).unwrap());
+    let settings =
+        r#"{"mcpServers":{"notes":{"command":"notes"},"site":{"env":{"KEY":"secret"}}}}"#;
+    assert_eq!(fs::read_to_string(&copy).unwrap(), settings);
+    // Everywhere else the first login's own file says the same, so there is no copy of a key.
+    assert_eq!(started("b").as_ref(), Some(&first));
+    assert_eq!(files(&copies).len(), 1);
+
+    with_project(&two, r#"{"disabledMcpServers": ["notes"]}"#);
+    assert_eq!(started("app"), None);
+    with_project(
+        &two,
+        r#"{"disabledMcpServers": ["notes"], "mcpServers": {"site": {}}}"#,
+    );
+    assert_eq!(started("app"), Some(copy.clone()));
+    // A key that the person took out of Claude Code doesn't stay in the copy, wherever the
+    // next session starts.
+    with_project(
+        &two,
+        r#"{"disabledMcpServers": ["other"], "mcpServers": {}}"#,
+    );
+    assert_eq!(started("b").as_ref(), Some(&first));
+    assert!(!copies.exists());
+
+    with_project(&two, r#"{"mcpServers": {"site": {}}}"#);
+    assert_eq!(started("app"), Some(copy));
+    two.undo();
+    assert!(!copies.exists());
+}
+
+#[test]
+fn a_project_is_known_however_the_mac_writes_its_accents() {
+    let two = Two::claude(&[], &[]);
+    let root = two.folder.path().canonicalize().unwrap();
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    let settings = serde_json::json!({"projects": {
+        (at("\u{dc}bung/a.b")): {"mcpServers": {"one": {}}},
+        (at("\u{dc}bung/a-b")): {"mcpServers": {"two": {}}},
+    }});
+    write(&two.first, &[(".claude.json", &settings.to_string())]);
+    two.share().unwrap();
+    for (project, server) in [
+        ("U\u{308}bung/a.b", "one"),
+        ("U\u{308}bung/a-b", "two"),
+        ("\u{dc}bung/a-b", "two"),
+    ] {
+        write(&root.join(project), &[(".git/HEAD", "")]);
+        let start = two.start_in(project, &[]).argv;
+        let file = start[0].strip_prefix("--mcp-config=").unwrap();
+        let text = fs::read_to_string(file).unwrap();
+        assert!(text.contains(server), "{project:?} has {text}");
+    }
+}
+
+#[test]
+fn only_the_folder_that_vapor_made_loses_files() {
+    let two = Two::claude(&[(".claude.json", "{}")], &[]);
+    let home = two.folder.path().join("home");
+    write(&home, &[("work/.claude.json", "account")]);
+    link(&home, &two.second.join("project-servers")).unwrap();
+    two.share().unwrap();
+    two.start(&[]);
+    two.undo();
+    assert_eq!(read(&home, "work/.claude.json"), "account");
+}
+
 #[test]
 fn a_company_can_turn_the_servers_off() {
     let ends = |folder: &str, place: &str, text: &str| {
@@ -897,7 +1300,7 @@ fn a_company_can_turn_the_servers_off() {
         );
         write(&two.first.join(folder), &[(place, text)]);
         let login = Login::new(two.client, &two.second, &two.first);
-        launch::may_end(&login, &[company.as_path()])
+        servers::may_end(&login, &[company.as_path()])
     };
     let off = r#"{"disableSideloadFlags": true}"#;
     assert!(ends("../second", "remote-settings.json", off));
@@ -1085,6 +1488,30 @@ proptest! {
     }
 }
 
+/// People with two accounts often link such folders themselves.
+#[test]
+fn look_b_links_that_the_person_made_are_there_after_the_way_back() {
+    for client in [ProviderKind::Claude, ProviderKind::Codex] {
+        let two = Two::new(
+            client,
+            &[
+                ("CLAUDE.md", "First."),
+                ("AGENTS.md", "First."),
+                ("projects/-work/a.jsonl", "{}"),
+                ("history.jsonl", "{}"),
+            ],
+            &[("rules/own.md", "Own.")],
+        );
+        for name in ["CLAUDE.md", "AGENTS.md", "projects", "history.jsonl"] {
+            link(&two.first.join(name), &two.second.join(name)).unwrap();
+        }
+        let before = files(&two.second);
+        two.share().unwrap();
+        two.undo();
+        assert_eq!(files(&two.second), before, "{client:?}");
+    }
+}
+
 /// `share` says that the login has its own things back after a failure.
 #[test]
 fn look_b_a_change_that_fails_leaves_the_persons_links() {
@@ -1104,6 +1531,7 @@ fn look_b_a_change_that_fails_leaves_the_persons_links() {
     assert_eq!(files(&two.second), before);
 }
 
+/// The manual says: if either login has such a setting, each keeps its own file.
 #[test]
 fn look_b_a_login_has_its_own_settings_when_the_first_ones_get_a_key() {
     let cases = [
@@ -1129,16 +1557,97 @@ fn look_b_a_login_has_its_own_settings_when_the_first_ones_get_a_key() {
     }
 }
 
-/// Claude Code deletes conversations older than this number of days, or than 30.
+/// The person keeps the list of notes with their dotfiles.
 #[test]
-fn look_b_a_login_keeps_its_conversations_as_long_as_before() {
+fn look_b_a_list_that_is_a_link_gets_the_notes_too() {
+    let two = Two::claude(
+        &[("projects/-work/memory/a.md", "A.")],
+        &[
+            (MEMORY, "- [B](b.md)\n"),
+            ("projects/-work/memory/b.md", "B."),
+        ],
+    );
+    let dotfiles = two.first.with_file_name("dotfiles");
+    write(&dotfiles, &[("MEMORY.md", "- [A](a.md)\n")]);
+    link(&dotfiles.join("MEMORY.md"), &two.first.join(MEMORY)).unwrap();
+    two.share().unwrap();
+    assert_eq!(read(&two.first, MEMORY), "- [A](a.md)\n- [B](b.md)\n");
+}
+
+/// Claude Code reads the first 25 KB of the list, and each login's own one was shorter.
+#[test]
+fn look_b_a_login_still_reads_the_list_of_its_own_notes() {
+    let list = |who: &str| -> String {
+        (0..150)
+            .map(|n| format!("- [Note {n} of {who}]({who}-{n}.md): {}\n", "x".repeat(60)))
+            .collect()
+    };
+    let (first, second) = (list("first"), list("second"));
+    assert!(first.len() < 25_000 && second.len() < 25_000);
+    let two = Two::claude(&[(MEMORY, &first)], &[(MEMORY, &second)]);
+    two.share().unwrap();
+    let whole = read(&two.first, MEMORY);
+    let lines: Vec<_> = whole.lines().take(200).collect();
+    let mut reads = lines.join("\n");
+    reads.truncate(25_000);
+    let its = reads.matches("of second").count();
+    let left = second.lines().count() - its;
+    assert_eq!(left, 0, "it no longer sees {left} of its 150 notes");
+}
+
+/// Claude Code deletes conversations by the number in the settings, or after 30 days. This login
+/// named none, and the first one names fewer.
+#[test]
+fn look_b_a_login_without_a_number_keeps_its_conversations_for_30_days() {
+    let first = [("settings.json", r#"{"cleanupPeriodDays":7}"#)];
+    let two = Two::claude(&first, &[("settings.json", r#"{"model":"opus"}"#)]);
+    two.share().unwrap();
+    let start = two.start_in("app", &["--continue"]).argv;
+    assert!(
+        start.iter().any(|word| word.contains("cleanupPeriodDays")),
+        "it keeps them for 7 days now: {start:?}"
+    );
+}
+
+/// The person also starts this login without Vapor, with the folder's name in a variable.
+#[test]
+fn look_b_a_start_without_vapor_keeps_conversations_as_long_as_before() {
     let own = r#"{"cleanupPeriodDays":3650}"#;
     let two = Two::claude(&[("settings.json", "{}")], &[("settings.json", own)]);
     two.share().unwrap();
-    let start = two.start_in("app", &["--continue"]).argv;
     let counts = read(&two.second, "settings.json");
     assert!(
-        counts.contains("3650") || start.iter().any(|word| word.contains("3650")),
-        "{counts} {start:?}"
+        counts.contains("3650"),
+        "it says {counts}, which is 30 days"
+    );
+}
+
+/// A tool for dotfiles such as GNU stow makes only relative links. In the folder below, where
+/// they wait while the login shares, they lead nowhere.
+#[test]
+fn look_b_settings_behind_a_relative_link_count_while_the_login_shares() {
+    let at_start = |client, place: &str, own: &str, part: &str| {
+        ["../dotfiles", "<full>/dotfiles"].map(|dotfiles| {
+            let two = Two::new(client, &[(place, "")], &[]);
+            write(two.folder.path(), &[(&format!("dotfiles/{place}"), own)]);
+            let dotfiles = dotfiles.replace("<full>", two.folder.path().to_str().unwrap());
+            let there = PathBuf::from(dotfiles).join(place);
+            link(&there, &two.second.join(place)).unwrap();
+            assert_eq!(read(&two.second, place), own);
+            two.share().unwrap();
+            let start = two.start(&["hello"]).argv;
+            two.undo();
+            assert_eq!(read(&two.second, place), own);
+            start.iter().any(|word| word.contains(part))
+        })
+    };
+    let period = r#"{"cleanupPeriodDays":3650}"#;
+    let record = "sqlite_home = \"/its/own\"\n";
+    let claude = at_start(ProviderKind::Claude, "settings.json", period, "3650");
+    let codex = at_start(ProviderKind::Codex, "config.toml", record, "/its/own");
+    assert_eq!(
+        (claude, codex),
+        ([true; 2], [true; 2]),
+        "for a relative link and a full one: how long conversations stay, and Codex's record"
     );
 }

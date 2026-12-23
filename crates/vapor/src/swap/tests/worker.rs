@@ -142,6 +142,10 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     assert_eq!(starts(&[&paid], &as_is), paid_id);
     let one_client = |config: &mut RunnerConfig| config.allow_cross_provider = false;
     assert_eq!(starts(&[&paid, &elsewhere], &one_client), paid_id);
+    // No worker runs on a separate login.
+    let mut separate = free.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
+    assert_eq!(starts(&[&paid, &separate], &as_is), paid_id);
     // The mission named it.
     let named = |config: &mut RunnerConfig| config.first_login = Some(paid.id.clone());
     assert_eq!(starts(&[&paid, &full], &named), paid_id);
@@ -219,9 +223,11 @@ fn a_worker_opens_again_on_a_subscription_that_came_later() {
     assert_eq!(opens(&plan, &["codex:plan"], true), "codex:paid");
     let mut out = plan.clone();
     out.readiness = AccountReadiness::SignedOut;
+    let mut separate = plan.clone();
+    separate.set_sharing(vapor_proto::Sharing::Separate);
     let mut elsewhere = login("claude:plan", Some(0));
     elsewhere.provider = ProviderKind::Claude;
-    for other in [out, elsewhere, login("codex:small", Some(0))] {
+    for other in [out, separate, elsewhere, login("codex:small", Some(0))] {
         assert_eq!(opens(&other, &[], true), "codex:paid");
     }
 }

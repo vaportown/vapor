@@ -113,15 +113,19 @@ impl AccountRecord {
             return Sharing::Undecided;
         };
         match saved["mode"].as_str() {
-            Some("shared") => saved["from"]
-                .as_str()
-                .filter(|folder| !folder.is_empty())
-                .map_or(Sharing::Undecided, Sharing::With),
+            Some("shared") => self.shared_with().map_or(Sharing::Undecided, Sharing::With),
             Some("kept") => Sharing::Kept,
             // A later version can have a word that this one doesn't know. A session that stays
             // where it is does no harm, and one that crosses can.
             _ => Sharing::Separate,
         }
+    }
+
+    /// The folder whose files it uses, or used last. The links there stay until no session runs
+    /// on the login.
+    pub fn shared_with(&self) -> Option<&str> {
+        let folder = self.facets.get(SHARING)?.get("from")?.as_str()?;
+        (!folder.is_empty()).then_some(folder)
     }
 
     /// Changes only what this version knows, so that a later one finds the rest again.
@@ -140,7 +144,6 @@ impl AccountRecord {
             _ => Default::default(),
         };
         saved.insert("mode".into(), mode.into());
-        saved.remove("from");
         if let Some(folder) = from {
             saved.insert("from".into(), folder.into());
         }
@@ -156,13 +159,16 @@ impl AccountRecord {
         }
     }
 
+    pub fn is_separate(&self) -> bool {
+        self.sharing() == Sharing::Separate
+    }
+
     /// Whether a session may come here by itself. `own` is the login it runs on or ran on last,
     /// `None` for a new session. The person can always choose a separate login.
     pub fn takes_session_from(&self, own: Option<&AccountRecord>) -> bool {
-        let separate = |login: &AccountRecord| login.sharing() == Sharing::Separate;
         match own {
             Some(own) if own.id == self.id => true,
-            own => !separate(self) && !own.is_some_and(separate),
+            own => !self.is_separate() && !own.is_some_and(AccountRecord::is_separate),
         }
     }
 }
@@ -232,8 +238,10 @@ mod tests {
         later.set_sharing(Sharing::Separate);
         let text = serde_json::to_string(&later).unwrap();
         let again: AccountRecord = serde_json::from_str(&text).unwrap();
-        let saved = json!({"mode": "separate", "team": {"name": "work"}});
+        let from = "/Users/dev/.claude";
+        let saved = json!({"mode": "separate", "from": from, "team": {"name": "work"}});
         assert_eq!(again.facets[SHARING], saved);
+        assert_eq!(again.shared_with(), Some(from));
         // Without its folder, "shared" decides nothing.
         let broken = login("claude:c", Some(json!({"mode": "shared"})));
         assert_eq!(broken.sharing(), Sharing::Undecided);
