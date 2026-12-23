@@ -17150,6 +17150,74 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // [limit.wait] The person switched from Sonnet to Opus before reaching the limit.
+    #[test]
+    fn a_waiting_session_uses_the_running_models_week_and_the_shared_meters() {
+        use vapor_proto::home::Family;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+        config.started = Some((
+            dir.path().to_owned(),
+            vapor_proto::dispatch::Started {
+                family: Family::Sonnet,
+                effort: None,
+            },
+        ));
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let switched = ["--model", "claude-opus-5-6"].map(String::from);
+        runner.kept.borrow_mut().insert(
+            ProviderKind::Claude,
+            running::Kept::of(ProviderKind::Claude, &switched),
+        );
+        let full = || Some(window(10_000, Some(u64::MAX)));
+        let group = |name: &str| vapor_proto::QuotaGroup {
+            name: name.into(),
+            models: vec![name.into()],
+            five_hour: None,
+            weekly: full(),
+        };
+        let mut usage = UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: None,
+            weekly: None,
+            groups: vec![group("sonnet")],
+            earned_reset_available: false,
+        };
+        let login = |usage| metered("claude:a", dir.path(), usage);
+        let current = login(usage.clone());
+        let mut park = runner
+            .park_at_limit(&current, false, 0, &Default::default())
+            .0;
+        let waiting = runner.wait_for_own_login(
+            &current,
+            0,
+            &mut park,
+            WalkOutcome::Exhausted,
+            Instant::now(),
+        );
+        assert!(waiting.is_none());
+        let returned = |usage: &UsageSnapshot, now| {
+            runner.own_login_returned(&current, &[login(usage.clone())], now)
+        };
+        // Sonnet alone cannot establish that this session ran out, even on a later poll.
+        assert!(!returned(&usage, 100));
+        usage.groups.clear();
+        assert!(!returned(&usage, 101));
+        usage.groups = vec![group("sonnet"), group("opus")];
+        usage.groups[1].weekly = Some(window(10_000, Some(200)));
+        assert!(!returned(&usage, 102));
+        usage.five_hour = full();
+        assert!(!returned(&usage, 103));
+        usage.five_hour = None;
+        assert!(!returned(&usage, 199));
+        usage.five_hour = full();
+        assert!(!returned(&usage, 200));
+        usage.weekly = usage.five_hour.take();
+        assert!(!returned(&usage, 201));
+        usage.weekly = None;
+        assert!(returned(&usage, 202));
+    }
+
     // [limit.wait] A failed lookup after the only reset must not cost the only retry.
     #[test]
     fn own_login_retries_a_lost_lookup_then_waits_for_new_meter_readings() {
