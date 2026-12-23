@@ -586,6 +586,27 @@ impl Approver {
         self.mode
     }
 
+    pub(crate) fn needs_mode(&self, request: &ApprovalRequest) -> bool {
+        self.current.as_ref().is_none_or(|p| {
+            shows_new_action(&p.request, request)
+                || p.phase == Phase::Checking
+                || p.deferred.is_some()
+        })
+    }
+
+    /// A change cannot turn a pending judgment into permission under a new
+    /// mode. Keep the existing session switch, review route, and any sent Enter.
+    pub(crate) fn set_mode(&mut self, mode: ApprovalMode, now_secs: u64) -> Option<ApprovalRecord> {
+        if self.mode == mode {
+            return None;
+        }
+        self.mode = mode;
+        if self.menu.frame.is_some() {
+            self.menu.interrupted = true;
+        }
+        self.leave_to_person(ReviewCause::Disabled, SESSION_DISABLED, now_secs)
+    }
+
     const fn effective_mode(&self) -> ApprovalMode {
         if self.session_enabled {
             self.mode
@@ -2933,6 +2954,58 @@ mod tests {
                 _ => approve(&mut rig, &id),
             }
             assert!(!pending(), "{change}");
+        }
+    }
+
+    // [settings.now]
+    #[test]
+    fn live_permissions_change_only_the_next_request_and_retire_unsent_answers() {
+        for verdict_ready in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Off);
+            let first = request("echo first", 0);
+            assert!(rig.at(0, Some(&first), None).judge.is_none());
+            rig.approver.set_mode(ApprovalMode::Auto, 1000);
+            assert!(rig.at(100, Some(&first), None).judge.is_none());
+
+            let second = request("echo second", 0);
+            let id = rig.at(200, Some(&second), None).judge.unwrap().0;
+            let (_, pending) = rig.approver.watch_judgment(&id).unwrap();
+            if verdict_ready {
+                approve(&mut rig, &id);
+            }
+            let record = rig.approver.set_mode(ApprovalMode::Off, 1001).unwrap();
+            assert_eq!(record.state, ApprovalState::Escalated);
+            assert!(!pending());
+            rig.approver.set_mode(ApprovalMode::Auto, 1002);
+            if !verdict_ready {
+                approve(&mut rig, &id);
+            }
+            let step = rig.at(3000, Some(&second), None);
+            assert!(step.keys.is_none() && step.judge.is_none());
+            assert!(
+                rig.at(3100, Some(&request("echo third", 0)), None)
+                    .judge
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn enabling_permissions_cannot_override_the_session_or_retry_a_hook_handoff() {
+        for route in [
+            ReviewRoute::Terminal,
+            ReviewRoute::Native,
+            ReviewRoute::Person,
+        ] {
+            let mut rig = Rig::new(ApprovalMode::Off);
+            rig.approver.set_review_route(route);
+            rig.approver
+                .apply_session_policy(route != ReviewRoute::Terminal, false, 1000);
+            rig.approver.set_mode(ApprovalMode::Auto, 1000);
+            assert!(!rig.approver.handles_requests());
+            let step = rig.at(0, Some(&request("echo first", 0)), None);
+            assert!(step.judge.is_none() && step.keys.is_none());
+            assert!(rig.approver.waiting_on_person().is_some());
         }
     }
 
