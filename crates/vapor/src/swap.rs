@@ -13517,6 +13517,10 @@ mod tests {
         }
     }
 
+    /// What Claude writes beside its limit menu when a helper ends, up to the next frame.
+    const HELPER_ENDED: &str = "\x1b]7501;state=clear:id=a1\x07\
+        \x1b]7501;state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=\x07\x1b[?2026h";
+
     #[test]
     fn what_a_client_draws_while_its_settings_are_read_is_not_the_persons_no() {
         let home = tempfile::tempdir().unwrap();
@@ -13527,12 +13531,14 @@ mod tests {
         let reader = settings::Reader::start(&config, permissions, false, folder, |_| None);
         pty.settings = Some(reader.unwrap());
         for row in 1..20 {
-            let line = format!("\x1b[{row};1HA helper ended\x1b[K");
-            output.send(PtyEvent::Output(line.into_bytes())).unwrap();
-            // The answer can come before the line is read.
+            // Claude reports the end of a helper and draws its screen again, all in one read.
+            let ended = format!("{HELPER_ENDED}\x1b[{row};1HA helper ended\x1b[?2026l\x1b[0m");
+            let ended = || PtyEvent::Output(ended.clone().into_bytes());
+            output.send(ended()).unwrap();
+            // The answer can come before the frame is read.
             let handoff = pty.handoff_allowed(&mut io::sink(), false).unwrap();
             assert_ne!(handoff, Some(false), "{row}");
-            output.send(PtyEvent::Output(b"\x1b[J".to_vec())).unwrap();
+            output.send(ended()).unwrap();
             assert!(pty.switching_allowed(&mut io::sink()).unwrap(), "{row}");
         }
         pty.skip_handoff = true;
@@ -15085,6 +15091,7 @@ mod tests {
             "native cycle",
             "title during the look",
             "half a frame",
+            "helper ended",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (mut active, original, written, pace) = idle_handoff_client();
@@ -15119,6 +15126,7 @@ mod tests {
                     | "native cycle"
                     | "title during the look"
                     | "half a frame"
+                    | "helper ended"
             );
             let failures = FailureReader::new(&active, dir.path().to_str().unwrap());
             let source_path = agy.then(|| failures.active_path()).flatten();
@@ -15182,6 +15190,9 @@ mod tests {
                     redraw
                         .send(PtyEvent::Output(b"\x1b[?2026h".to_vec()))
                         .unwrap();
+                } else if progress == "helper ended" {
+                    let ended = format!("{HELPER_ENDED}\x1b[?2026l");
+                    redraw.send(PtyEvent::Output(ended.into_bytes())).unwrap();
                 } else if progress == "native working" {
                     redraw
                         .send(PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()))
