@@ -2100,6 +2100,38 @@ fn a_claude_limit_or_a_coded_failure_is_never_transient() {
             worded(hold(), "You've hit your limit \u{b7} resets 6pm"),
             limit,
         ),
+        (
+            "a monthly limit without a reset time",
+            worded(
+                hold(),
+                "You've hit your org's monthly spend limit \u{b7} contact your admin to increase it",
+            ),
+            limit,
+        ),
+        (
+            "used-up credits",
+            worded(
+                hold(),
+                "You\u{2019}re out of usage credits \u{b7} /usage-credits to buy more",
+            ),
+            limit,
+        ),
+        (
+            "an organization's used-up credits",
+            worded(
+                api_error(5_000, "billing_error", Value::Null, json!(403)),
+                "Your organization is out of usage credits. Contact your admin to add more.",
+            ),
+            limit,
+        ),
+        (
+            "an API key's balance",
+            worded(
+                api_error(5_000, "billing_error", Value::Null, json!(400)),
+                "Credit balance is too low",
+            ),
+            None,
+        ),
         ("the usage limit as recorded", usage_limit(), limit),
         (
             "the usage limit's kind alone",
@@ -2536,6 +2568,11 @@ fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
         "Antigravity usage limit",
         "Your quota has been exhausted",
         "Your quota will reset in 2 hours",
+        "Third-party quota reached. Please switch to Gemini models or upgrade your subscription.",
+        "You've reached your Google AI Plus quota limit.",
+        "Your AI credits balance is too low to continue.",
+        "Your organization's prepaid balance is insufficient.",
+        "your organization's AI spending limit was reached; ask your admin to raise it",
     ] {
         assert_eq!(
             kind(reported(&[agy_failed(1, T + 50, words)])),
