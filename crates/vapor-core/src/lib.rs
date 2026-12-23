@@ -32,7 +32,5 @@ pub use lease::{PoolLedger, RemoveAccountError};
 pub use naming::{
     NameSignals, builtin_session_name, clean_terminal_title, strip_status_glyph, tidy_title,
 };
-pub use ranking::{
-    LimitContext, RankKey, decide_on_limit, is_five_hour_demoted, rank_accounts, rank_key,
-};
+pub use ranking::{RankKey, is_five_hour_demoted, rank_accounts, rank_key};
 pub use rotation::InPlaceRotation;
