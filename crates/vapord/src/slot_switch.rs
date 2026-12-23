@@ -885,6 +885,88 @@ mod tests {
         Box::pin(async { Some("two@example.com".into()) })
     }
 
+    #[tokio::test]
+    async fn a_sign_in_outside_vapor_moves_the_active_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, first, second) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let folder = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut original = state.account(&first).await.unwrap();
+        original.config_dir = Some(folder.to_string_lossy().into_owned());
+        state.ledger().write().await.upsert_account(original);
+
+        // Only the status line names the login. The meter reports an empty week.
+        let agy = home.join("agy");
+        vapor_test_support::write_executable(
+            &agy,
+            r#"#!/usr/bin/env python3
+import json, shlex, subprocess, sys
+if sys.argv[1:] == ["usage", "--json"]:
+    print('{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.0}]}')
+else:
+    assert sys.argv[1] == "--settings"
+    command = json.loads(sys.argv[2])["statusLine"]["command"]
+    frame = dict(email="TWO@example.com", plan_tier="Pro", quota={"week": {}})
+    subprocess.run(shlex.split(command), input=json.dumps(frame), text=True, check=True)
+"#,
+            0o700,
+        );
+        let mut events = state.subscribe();
+        let pool = state
+            .probe_local_usage_with_home_and_bins(home, agy.to_str().unwrap(), "missing", "missing")
+            .await
+            .unwrap();
+        let shown = state.local_snapshot().await;
+        let signed_in = shown.accounts.iter().find(|row| {
+            row.facets
+                .get(vapor_proto::NATIVE_LOGIN)
+                .and_then(|login| login["email"].as_str())
+                .is_some_and(|email| email.eq_ignore_ascii_case("two@example.com"))
+        });
+        assert_eq!(
+            signed_in.expect("the client reported its address").id,
+            second
+        );
+        let saved = crate::state::load_snapshot(&home.join("pool.json")).unwrap();
+        for snapshot in [&pool, &saved] {
+            let row = |id: &AccountId| snapshot.accounts.iter().find(|a| &a.id == id).unwrap();
+            let parked = row(&first);
+            let active = row(&second);
+            assert_eq!(slot_meta(active).state, ExclusiveSlotState::Active);
+            assert_eq!(slot_meta(parked).state, ExclusiveSlotState::Parked);
+            assert_eq!(active.config_dir.as_deref(), folder.to_str());
+            assert!(parked.config_dir.is_none());
+            assert!(parked.usage.is_none());
+            let usage = active.usage.as_ref().unwrap();
+            assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints::FULL);
+        }
+        let mut changed = BTreeSet::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                PoolEvent::AccountUpdated(row) => {
+                    changed.insert(row.id);
+                }
+                PoolEvent::UsageObserved { account_id, .. } => assert_eq!(account_id, second),
+                _ => {}
+            }
+        }
+        assert_eq!(changed, BTreeSet::from([first.clone(), second.clone()]));
+        let plan = plan_slot_switch(
+            &pool.accounts,
+            &pool.leases,
+            ProviderKind::Antigravity,
+            state.host_id(),
+            pool.generated_at_secs,
+            &[],
+        );
+        assert!(
+            matches!(plan, SlotSwitchPlan::SwitchTo { from: Some(from), to, .. }
+            if from == second && to == first)
+        );
+    }
+
     async fn use_local_pin(state: &DaemonState, id: &AccountId) {
         let mut row = state.ledger().read().await.get_account(id).unwrap().clone();
         row.pinned_host = Some(HostId("local".into()));
