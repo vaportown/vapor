@@ -28,6 +28,7 @@ use delivery::{
 mod program_status;
 mod prompt;
 mod recap;
+mod renewal;
 use program_status::ReportedStatuses;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -3126,6 +3127,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
     #[cfg(test)]
     claude_auth_check: Option<ClaudeAuthCheck>,
+    #[cfg(test)]
+    heartbeat_ticks: Option<mpsc::Receiver<u64>>,
     inbox: Option<InboxLink>,
     on_spawn: Option<ActiveSpawnCallback>,
     session_token: Option<SessionTokenSource>,
@@ -3180,6 +3183,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_claude_signed_out: None,
             #[cfg(test)]
             claude_auth_check: None,
+            #[cfg(test)]
+            heartbeat_ticks: None,
             inbox: None,
             on_spawn: None,
             session_token: None,
@@ -3690,15 +3695,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A lease expires unless renewed; a session can outlive its first lease by days.
         let heartbeat = LeaseHeartbeat::start(
             Arc::clone(&self.transport),
-            Duration::from_secs((self.config.lease_ttl_secs / 3).max(1)),
             self.config.lease_ttl_secs,
-            initial_lease.token,
-            self.config.session_id.clone(),
+            &initial_lease,
+            &active.account,
             (
                 active.trail_source.clone(),
                 active.conversation_source.clone(),
             ),
             self.health.native(initial_lease.token),
+            #[cfg(test)]
+            self.heartbeat_ticks.take(),
         );
 
         let mut rotation = match &handover {
@@ -4754,6 +4760,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     !adopted && self.restore.is_none() && rotation.swap_epoch() == SwapEpoch(0);
                 let (outcome, delivery, before_lease) = self.drive_rotation_effects(
                     effects,
+                    &heartbeat,
                     &mut rotation,
                     &mut active,
                     &mut pending_pty,
@@ -4788,7 +4795,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 )?;
 
                 heartbeat.follow(
-                    rotation.active_lease().map(|lease| lease.token),
+                    rotation.active_lease(),
+                    &active.account,
                     active.trail_source.clone(),
                     active.conversation_source.clone(),
                 );
@@ -5011,7 +5019,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             {
                 handover_at = now + handover_timing.check_every;
                 if let (Some(lease), Some(master_fd), Some(child_pid)) = (
-                    rotation.active_lease().cloned(),
+                    heartbeat.current(),
                     vapor_os::pty_handover::master_fd(active.master.as_ref()),
                     active.child.process_id(),
                 ) && let Some(program) = handover::target(env!("CARGO_PKG_VERSION"))
@@ -6258,6 +6266,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             });
         }
         drop(inbox);
+        let retiring = rotation
+            .active_lease()
+            .map(|lease| heartbeat.retire(lease.token));
         drop(heartbeat);
 
         if let Some(mut rep) = pending_pty.take() {
@@ -6265,8 +6276,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.take_back_passed_over(&mut rep);
         }
 
-        if let Some(active_lease) = rotation.active_lease() {
-            let _ = self.transport.release_lease(active_lease.token);
+        if let Some(token) = retiring {
+            let _ = self.transport.release_lease(token);
         }
 
         let final_status = if exit_code == 0 {
@@ -6313,6 +6324,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     fn drive_rotation_effects<W: Write>(
         &self,
         initial_effects: Vec<RotationEffect>,
+        heartbeat: &LeaseHeartbeat,
         rotation: &mut InPlaceRotation,
         active: &mut LivePty,
         pending_pty: &mut Option<LivePty>,
@@ -6389,7 +6401,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::ReleaseLease { lease_token } => {
-                    let _ = self.transport.release_lease(lease_token);
+                    let _ = self.transport.release_lease(heartbeat.retire(lease_token));
                 }
 
                 RotationEffect::RequestReplacementLease { mut exclude } => {
@@ -9064,13 +9076,14 @@ impl FailureReader {
     }
 }
 
-/// Renews the session's lease in the background, so a slow or absent daemon never stalls
-/// terminal output.
+/// Renews the session's lease off the terminal thread while its last grant holds.
+#[derive(Default)]
 struct LeaseHeartbeat {
     shared: Arc<(Mutex<HeartbeatState>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[derive(Default)]
 struct HeartbeatState {
     source: Option<crate::trail::NativeSource>,
     conversation_source: Option<crate::trail::NativeSource>,
@@ -9080,6 +9093,7 @@ struct HeartbeatState {
     turn_completed: bool,
     check_conversation: bool,
     token: Option<LeaseToken>,
+    renewal: Option<renewal::Renewal>,
     stop: bool,
 }
 
@@ -9149,27 +9163,24 @@ fn discover_mission_source(
 impl LeaseHeartbeat {
     fn start<T: PoolTransport + 'static>(
         transport: Arc<T>,
-        every: Duration,
         ttl_secs: u64,
-        token: LeaseToken,
-        session: SessionId,
+        lease: &vapor_proto::Lease,
+        account: &AccountRecord,
         (source, conversation_source): (
             Option<crate::trail::NativeSource>,
             Option<crate::trail::NativeSource>,
         ),
         health: Option<crate::health::NativeTiming>,
+        #[cfg(test)] ticks: Option<mpsc::Receiver<u64>>,
     ) -> Self {
+        let session = lease.session_id.clone();
         let shared = Arc::new((
             Mutex::new(HeartbeatState {
-                token: Some(token),
+                token: Some(lease.token),
+                renewal: Some(renewal::Renewal::new(lease, account)),
                 source,
                 conversation_source,
-                conversation: None,
-                delivered: None,
-                sync_seq: 0,
-                turn_completed: false,
-                check_conversation: false,
-                stop: false,
+                ..Default::default()
             }),
             Condvar::new(),
         ));
@@ -9207,6 +9218,7 @@ impl LeaseHeartbeat {
                     state.turn_completed = false;
                     state.check_conversation = false;
                     let token = state.token;
+                    let lease_token = state.renewal.as_ref().map(|r| r.lease.token);
                     let sync_seq = state.sync_seq;
                     let source = state.source.clone();
                     let conv_source = state.conversation_source.clone();
@@ -9238,7 +9250,7 @@ impl LeaseHeartbeat {
                             return None;
                         }
                         let tracker = tracker.as_mut()?;
-                        tracker.sample(trail_client.as_ref(), token, &session, &source);
+                        tracker.sample(trail_client.as_ref(), lease_token?, &session, &source);
                         Some((token, source.pid, tracker.take_native_conversation()?))
                     });
                     let conversation = direct_conv.or(trail_conv);
@@ -9310,25 +9322,14 @@ impl LeaseHeartbeat {
         }
         let worker = Arc::clone(&shared);
         let thread = std::thread::spawn(move || {
-            let (lock, wake) = &*worker;
-            let Ok(mut state) = lock.lock() else { return };
-            loop {
-                let Ok((next, timeout)) = wake.wait_timeout_while(state, every, |s| !s.stop) else {
-                    return;
-                };
-                state = next;
-                if state.stop {
-                    return;
+            #[cfg(test)]
+            if let Some(ticks) = ticks {
+                for now in ticks {
+                    renewal::tick(&worker, transport.as_ref(), ttl_secs, now);
                 }
-                if timeout.timed_out()
-                    && let Some(token) = state.token
-                {
-                    drop(state);
-                    let _ = transport.renew_lease(token, ttl_secs);
-                    let Ok(relocked) = lock.lock() else { return };
-                    state = relocked;
-                }
+                return;
             }
+            renewal::run(&worker, transport.as_ref(), ttl_secs);
         });
         Self {
             shared,
@@ -9376,15 +9377,20 @@ impl LeaseHeartbeat {
         }
     }
 
-    /// Renew `token` from now on (the lease changes on every account switch).
+    /// A withdrawn switch keeps the latest renewal of the original lease.
     fn follow(
         &self,
-        token: Option<LeaseToken>,
+        lease: Option<&vapor_proto::Lease>,
+        account: &AccountRecord,
         source: Option<crate::trail::NativeSource>,
         conversation_source: Option<crate::trail::NativeSource>,
     ) {
         if let Ok(mut state) = self.shared.0.lock() {
-            state.token = token;
+            let token = lease.map(|lease| lease.token);
+            if state.token != token {
+                state.token = token;
+                state.renewal = lease.map(|lease| renewal::Renewal::new(lease, account));
+            }
             state.source = source;
             state.conversation_source = conversation_source;
             state.conversation = None;
@@ -10373,11 +10379,211 @@ mod tests {
     }
 
     #[test]
+    fn sleep_past_expiry_recounts_the_same_login_and_keeps_the_queue() {
+        use vapor_proto::QueuedPrompt;
+
+        let store = LocalPoolStore::in_memory();
+        let home = tempfile::tempdir().unwrap();
+        let login = codex_account("codex:b", "B", home.path(), false);
+        store.upsert_account(login.clone()).unwrap();
+        let mut old = store
+            .acquire_lease(AcquireLeaseRequest {
+                session_id: SessionId("session".into()),
+                host_id: HostId("local".into()),
+                provider: login.provider,
+                tier: ModelTier::Frontier,
+                exclude_accounts: vec![],
+                allow_model_fallback: false,
+                allow_cross_provider: false,
+                has_queued_images: false,
+                ttl_secs: 0,
+            })
+            .unwrap()
+            .unwrap();
+        // The store has already expired the lease. Start the wrapper's clock
+        // before sleep, when its copy still has the full five minutes left.
+        old.expires_at_secs = old.acquired_at_secs + 300;
+        let mut rotation = InPlaceRotation::resumed(old.clone(), SwapEpoch(3));
+        let prompt = QueuedPrompt {
+            id: "next".into(),
+            text: "Next".into(),
+            has_images: true,
+            queued_at_secs: 1,
+        };
+        let _ = rotation.step(RotationInput::UserQueuedPrompt {
+            prompt: prompt.clone(),
+        });
+        let _ = rotation.step(RotationInput::LimitDetected {
+            now_secs: old.expires_at_secs,
+            watermark: None,
+            reason: "limit".into(),
+        });
+        let heartbeat = LeaseHeartbeat::default();
+        heartbeat.follow(Some(&old), &login, None, None);
+
+        // Wake after a long sleep. The other login must never pay for this client.
+        store
+            .upsert_account(codex_account("codex:a", "A", home.path(), false))
+            .unwrap();
+        let wake = old.expires_at_secs + 1200;
+        let tick = |at| renewal::tick(&heartbeat.shared, &store, 300, at);
+        tick(old.acquired_at_secs);
+        assert_eq!(heartbeat.current().unwrap(), old);
+        tick(wake);
+        let new = heartbeat.current().unwrap();
+        assert_eq!(rotation.phase(), RotationPhase::LookingForAccount);
+        assert_ne!(new.token, old.token);
+        assert_eq!(new.account_id, login.id);
+        assert_eq!(new.tier, old.tier);
+        assert_eq!(rotation.swap_epoch(), SwapEpoch(3));
+        assert_eq!(rotation.queued_prompts(), &[prompt]);
+        assert_eq!(store.snapshot().unwrap().leases, std::slice::from_ref(&new));
+        let active = store
+            .list_accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == login.id)
+            .unwrap();
+        assert_eq!(
+            (active.active_sessions, active.active_frontier_sessions),
+            (1, 1)
+        );
+        // A withdrawn switch must keep the new token. While the login is held
+        // a second expiry leaves the client alone. Retry once the hold is gone.
+        heartbeat.follow(rotation.active_lease(), &login, None, None);
+        assert_eq!(heartbeat.current().unwrap().token, new.token);
+        store.release_lease(new.token).unwrap();
+        let mut held = login.clone();
+        held.readiness = AccountReadiness::Held {
+            reason: "later".into(),
+        };
+        store.upsert_account(held).unwrap();
+        tick(wake + 600);
+        assert!(store.snapshot().unwrap().leases.is_empty());
+        store.upsert_account(login).unwrap();
+        tick(wake + 601);
+        assert!(store.snapshot().unwrap().leases.is_empty());
+        tick(wake + 603);
+        let latest = heartbeat.current().unwrap();
+        assert_ne!(latest.token, new.token);
+        assert_eq!(latest.account_id, old.account_id);
+        assert_eq!(heartbeat.retire(old.token), latest.token);
+        store.release_lease(latest.token).unwrap();
+        tick(wake + 1200);
+        assert!(store.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn a_twenty_minute_daemon_outage_keeps_the_pty_reading_and_printing() {
+        // Every three simulated seconds the worker tries again. At minute
+        // twenty the daemon returns, but the person has held this login.
+        struct Offline {
+            store: LocalPoolStore,
+            attempts: AtomicU64,
+            replies: mpsc::Sender<std::thread::ThreadId>,
+        }
+
+        impl PoolTransport for Offline {
+            fn acquire_lease(
+                &self,
+                req: AcquireLeaseRequest,
+            ) -> Result<Option<vapor_proto::Lease>, String> {
+                let result = self.store.acquire_lease(req)?;
+                if self.attempts.load(Ordering::SeqCst) != 0 {
+                    assert!(result.is_none());
+                    self.replies.send(std::thread::current().id()).unwrap();
+                }
+                Ok(result)
+            }
+            fn renew_lease(&self, _: LeaseToken, _: u64) -> Result<bool, String> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 400 {
+                    return Ok(false);
+                }
+                self.replies.send(std::thread::current().id()).unwrap();
+                Err("daemon offline".into())
+            }
+            fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+                self.store.release_lease(token)
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                self.store.list_accounts()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:b", "B", dir.path(), false))
+            .unwrap();
+        let (replies, renewal) = mpsc::channel();
+        let (clock, ticks) = mpsc::channel();
+        let pool = Offline {
+            store,
+            replies,
+            attempts: AtomicU64::new(0),
+        };
+        let config = RunnerConfig::new(ProviderKind::Codex, dir.path().to_string_lossy());
+        let mut runner =
+            PtySessionRunner::new(config, pool).with_spawn_customizer(|_, mut spec| {
+                spec.program = "/bin/sh".into();
+                spec.argv = vec![
+                    "-c".into(),
+                    r#"i=0; printf '@'; while [ "$i" -lt 21 ]; do
+                    read -r key && [ "$key" = x ] || exit 1
+                    i=$((i+1)); printf '@'
+                done"#
+                        .into(),
+                ];
+                spec
+            });
+        runner.heartbeat_ticks = Some(ticks);
+        let (lease, active) = runner.lease_and_spawn().unwrap();
+        let pool = Arc::clone(&runner.transport);
+        pool.store.release_lease(lease.token).unwrap();
+        let mut held = active.account.clone();
+        held.readiness = AccountReadiness::Held {
+            reason: "later".into(),
+        };
+        pool.store.upsert_account(held).unwrap();
+        let (keys, receiver) = mpsc::channel();
+        let input = HostInputQueue {
+            progress: Arc::default(),
+            receiver,
+        };
+        let progress = Arc::clone(&input.progress);
+        let mut now = lease.expires_at_secs;
+        let mut prompts = 0;
+        let host = FailingHost(|bytes| {
+            if bytes.contains(&b'@') {
+                if prompts < 21 {
+                    for _ in 0..20 {
+                        clock.send(now).unwrap();
+                        now += 3;
+                        let worker = renewal.recv_timeout(Duration::from_secs(5)).unwrap();
+                        assert_ne!(worker, std::thread::current().id());
+                    }
+                    keys.send(progress.observe(b"x\r".as_slice())).unwrap();
+                }
+                prompts += 1;
+            }
+            false
+        });
+        let result = runner
+            .run_active(host, Some(input), None, lease, active)
+            .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(prompts, 22);
+        assert_eq!(pool.attempts.load(Ordering::SeqCst), 401);
+        assert!(pool.store.snapshot().unwrap().leases.is_empty());
+    }
+
+    #[test]
     fn chapter_observation_belongs_to_the_current_lease_and_child() {
         let mut state = HeartbeatState {
             source: None,
             conversation_source: None,
             token: Some(LeaseToken(1)),
+            renewal: None,
             conversation: Some((LeaseToken(1), 23, "verified".into())),
             delivered: None,
             sync_seq: 0,
@@ -13307,6 +13513,7 @@ mod tests {
             let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
+                    &LeaseHeartbeat::default(),
                     &mut rotation,
                     &mut active,
                     &mut Some(rep),
@@ -13540,6 +13747,7 @@ mod tests {
             let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
+                    &LeaseHeartbeat::default(),
                     &mut rotation,
                     &mut active,
                     &mut Some(rep),
@@ -13930,6 +14138,7 @@ mod tests {
             let (outcome, ..) = runner
                 .drive_rotation_effects(
                     effects,
+                    &LeaseHeartbeat::default(),
                     &mut rotation,
                     &mut active,
                     &mut Some(rep),
