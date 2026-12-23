@@ -5917,7 +5917,26 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     /// the next switch resumes the copy rather than the original. The conversation's
     /// background agents and kept tool outputs follow it to each harness and to the copy.
     fn real_pty_rotation_copies_a_conversation_another_account_started() {
-        let dir = unique_temp_dir("account-copy");
+        copies_a_conversation("account-copy", samples::CLAUDE_LIMIT_HISTORY, 200);
+    }
+
+    /// Claude Code puts the first hundred letters of the first message and " (Branch)"
+    /// in the rule above the prompt. The copy must still accept the next request.
+    fn real_pty_rotation_goes_on_in_a_copy_with_a_long_title() {
+        let frame = format!(
+            "\x1b[2J\x1b[H❯ The upload test fails now and then on the slow machine. Find out why, fix the cause, and say which other tests could\r\n\
+             \x20 have the same problem.\r\n\
+             \x20 ⎿  You've hit your weekly limit · resets Dec 14 at 1am\r\n\r\n\
+             ∷ Copied to user@example.com. The original stays with the account that started it.\r\n\r\n\
+             ──────── The upload test fails now and then on the slow machine. Find out why, fix the cause, and say which o (Branch) ─\r\n\
+             ❯ \r\n{}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)",
+            "─".repeat(120)
+        );
+        copies_a_conversation("titled-copy", &frame, 120);
+    }
+
+    fn copies_a_conversation(name: &str, idle: &str, cols: u16) {
+        let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
             fs::create_dir_all(cfg).unwrap();
@@ -5943,7 +5962,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let agent = "subagents/agent-a1.jsonl";
 
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", samples::CLAUDE_LIMIT_HISTORY);
+        let idle = frame_file(&dir, "idle", idle);
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
         let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
             .iter()
@@ -6043,7 +6062,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.session_id = SessionId("e2e-account-copy".to_string());
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
-        config.cols = 200;
+        config.cols = cols;
         config.pace = fast_pace();
         config.extra_args = vec!["--resume".into(), original.into()];
 
@@ -10443,6 +10462,7 @@ perl -0777 -e '
         real_pty_codex_refusal_after_a_long_tool_result_continues_the_unfinished_request,
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
+        real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
         real_pty_rotation_keeps_to_its_fork_when_a_fork_launch_copies,

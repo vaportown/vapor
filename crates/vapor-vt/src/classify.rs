@@ -783,7 +783,7 @@ mod tests {
     fn a_named_claude_composer_keeps_the_inline_limit_after_a_redraw() {
         let frame = format!(
             "❯ Finish the build\r\n  ⎿  You've hit your Fable limit · resets Dec 21 at\r\n     11pm (America/New_York)\r\n\r\n \
-             Build and verify the last changes in a narrow t… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
+             Build and verify the last changes in a narrow terminal w… ─\r\n❯ \r\n{RULE}\r\n  ▶▶ auto mode on (shift+tab to cycle)"
         );
         let state = |rows: &str| {
             let mut screen = VtScreen::new(14, 60, 0);
@@ -793,7 +793,9 @@ mod tests {
         assert_eq!(state(&frame), ClaudeCodeState::ClientResetWait);
         for other in [
             frame.replace("❯ \r", "❯ draft\r"),
-            frame.replace("… ─", "…"),
+            frame.replace("❯ \r", "> \r"),
+            frame.replace("terminal w…", "t…"),
+            frame.replace("… ─", "… x"),
             frame.replace("You've hit", "A tool printed: You've hit"),
             frame.replace("▶▶ auto mode on", "esc to interrupt"),
             frame.replace("11pm (America/New_York)", "11pm\r\n⏺ Done."),
