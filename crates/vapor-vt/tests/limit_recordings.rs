@@ -224,6 +224,10 @@ fn a_conversation_on_another_login_asks_twice_and_then_waits_for_the_next_prompt
     let drawn = |text: &str| {
         let mut screen = VtScreen::new(45, 120, 0);
         screen.feed(text.trim_end().replace('\n', "\r\n").as_bytes());
+        // A copied text has no cursor. The client leaves it behind its pointer.
+        if let Some(row) = text.lines().position(|line| line.trim_end() == "\u{276f}") {
+            screen.feed(format!("\x1b[{};3H", row + 1).as_bytes());
+        }
         screen
     };
     for (text, stage, step) in [
