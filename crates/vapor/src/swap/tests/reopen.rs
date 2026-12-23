@@ -328,6 +328,67 @@ fn a_restored_session_leaves_the_copy_of_another_session_alone() {
     }
 }
 
+// [sessions.reopen]
+/// Vapor ended in the middle of a turn, and Rex opens the session again. The daemon confirms
+/// that the turn may go on, and after a restart it can need longer than the client. Vapor types
+/// then what the client would have got at its start, unless the person has typed.
+#[test]
+fn an_interrupted_turn_goes_on_when_the_daemon_answers_late() {
+    for (typed, client_reads) in [
+        (None, r#"local $/ = "\r"; print scalar <STDIN>"#),
+        // It waits a moment for more than the person typed.
+        (
+            Some("x"),
+            "sysread(STDIN, $_, 9); print; system(q(stty min 0 time 5)); print <STDIN>",
+        ),
+    ] {
+        let dir = unique_temp_dir("reopened-before-the-daemon");
+        let cwd = dir.to_string_lossy().into_owned();
+        let logins = full_and_free(ProviderKind::Claude, &dir);
+        let file = vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION);
+        let conversation = dir.join("free").join(&file);
+        fs::create_dir_all(conversation.parent().unwrap()).unwrap();
+        fs::write(conversation, "{}\n").unwrap();
+        let program = dir.join("client");
+        fs::write(dir.join("frame"), vapor_vt::samples::CLAUDE_IDLE).unwrap();
+        write_script(
+            &program,
+            &format!(
+                "#!/bin/sh\nstty raw -echo\nprintf '%s' \"$*\" > '{cwd}/opened'\ncat '{cwd}/frame'\n\
+                 perl -e 'alarm 20; {client_reads}' > '{cwd}/received'\n"
+            ),
+        );
+        let (mut config, restore) = reopened("Rex", &logins[1], &cwd, &file);
+        config.auto_continue = true;
+        config.pace = Pace::default().faster(5);
+        config.pace.launch_word = Duration::ZERO;
+        let (daemon, word) = mpsc::sync_channel(1);
+        let (keys, person) = mpsc::channel();
+        if let Some(typed) = typed {
+            keys.send(typed.as_bytes().to_vec()).unwrap();
+        }
+        let runner = PtySessionRunner::new(config, pool(&logins))
+            .with_claude_auth_check(|_| Some(true))
+            .with_rex_recovery(true, restore, Some(word));
+        let policy = runner.approval_control.current();
+        runner
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, _| daemon.try_send(policy).unwrap())
+            .run_with_writer(BufWriter::default(), Some(person))
+            .unwrap();
+        let [opened, received] =
+            ["opened", "received"].map(|name| fs::read_to_string(dir.join(name)).unwrap());
+        assert!(opened.contains(CONVERSATION) && !opened.contains(CONTINUE_PROMPT));
+        match typed {
+            Some(typed) => assert_eq!(received, typed),
+            None => assert!(received.contains(CONTINUE_PROMPT), "{received:?}"),
+        }
+    }
+}
+
 /// `/cd` and a worktree move a conversation of Claude Code to another folder, and only there it
 /// opens. Rex brings its pane back in the folder where the session started.
 #[test]
