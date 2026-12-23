@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
-use vapor_proto::{AdoptSessionRequest, PoolEvent, dispatch::Attachment};
+use vapor_proto::{AdoptSessionRequest, LimitProgress, PoolEvent, dispatch::Attachment};
 use vapor_providers::mission_receipts;
 use vapor_providers::session_options::WithOptions;
 
@@ -22,7 +22,11 @@ const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
 const REPORT_AGAIN: Duration = Duration::from_secs(3);
 
 pub(super) enum ToDaemon {
-    Event(Box<PoolEvent>, Option<SyncSender<()>>),
+    Event(
+        Box<PoolEvent>,
+        Option<SyncSender<()>>,
+        Option<LimitProgress>,
+    ),
     End(Exit),
     /// Which session this process runs.
     Register(Registration),
@@ -34,13 +38,18 @@ pub(super) enum ToDaemon {
 
 impl ToDaemon {
     pub(super) fn event(event: PoolEvent) -> Self {
+        Self::report(event, None)
+    }
+
+    pub(super) fn report(event: PoolEvent, progress: Option<LimitProgress>) -> Self {
         if matches!(event, PoolEvent::SessionEnded { .. }) {
             Self::End(Exit {
                 event: Box::new(event),
+                progress,
                 home: vapor_os::paths::local_client_home(),
             })
         } else {
-            Self::Event(Box::new(event), None)
+            Self::Event(Box::new(event), None, progress)
         }
     }
 }
@@ -48,6 +57,7 @@ impl ToDaemon {
 /// Keep the fallback with the queued message. Shutdown can cancel the
 /// sender before it even reaches this report, or while it awaits a reply.
 pub(super) struct Exit {
+    progress: Option<LimitProgress>,
     event: Box<PoolEvent>,
     home: Option<std::path::PathBuf>,
 }
@@ -149,6 +159,7 @@ async fn register(
 /// The newest value of one part of the session. Only an unanswered report
 /// has a deadline. A change supersedes it even while the daemon is away.
 struct Report {
+    progress: Option<LimitProgress>,
     event: Box<PoolEvent>,
     id: Option<String>,
     retry: Option<Instant>,
@@ -156,7 +167,10 @@ struct Report {
 
 impl Report {
     async fn send(&mut self, client: &VaporClient) {
-        self.retry = match client.report_event(&self.event, &mut self.id).await {
+        self.retry = match client
+            .report_progress(&self.event, &mut self.id, self.progress.as_ref())
+            .await
+        {
             Ok(Sent::Accepted | Sent::Unsupported) => None,
             _ => Some(Instant::now() + REPORT_AGAIN),
         };
@@ -167,10 +181,18 @@ impl Report {
         event: Box<PoolEvent>,
         client: &VaporClient,
         defer: bool,
+        progress: Option<LimitProgress>,
     ) {
         // During an outage keep the deadline and replace just the value.
         let retry = slot.as_ref().and_then(|last| last.retry);
+        // An answer is still owed if activity changes during a daemon restart.
+        let progress = progress.or_else(|| {
+            slot.as_mut()
+                .filter(|r| r.retry.is_some())
+                .and_then(|r| r.progress.take())
+        });
         let report = slot.insert(Self {
+            progress,
             event,
             id: None,
             retry,
@@ -309,28 +331,43 @@ pub(super) async fn tell(
                 }
             }
             Some(ToDaemon::End(mut end)) => {
+                if end.progress.is_none()
+                    && let Some(last) = &mut activity
+                {
+                    end.progress = last.progress.take();
+                }
                 activity = None;
                 title = None;
                 binding = None;
                 approvals = Approvals::default();
                 if matches!(
-                    client.report_event(&end.event, &mut None).await,
+                    client
+                        .report_progress(&end.event, &mut None, end.progress.as_ref())
+                        .await,
                     Ok(Sent::Accepted)
                 ) {
                     end.home = None;
                 }
             }
-            Some(ToDaemon::Event(event, settled)) => {
+            Some(ToDaemon::Event(event, settled, progress)) => {
                 match *event {
                     PoolEvent::SessionStatus { .. } => {
-                        Report::update(&mut activity, event, &client, registering.is_some()).await;
+                        Report::update(
+                            &mut activity,
+                            event,
+                            &client,
+                            registering.is_some(),
+                            progress,
+                        )
+                        .await;
                     }
                     PoolEvent::SessionTitle { .. } => {
-                        Report::update(&mut title, event, &client, registering.is_some()).await;
+                        Report::update(&mut title, event, &client, registering.is_some(), None)
+                            .await;
                     }
                     PoolEvent::ApprovalUpdated(_) => {
                         let defer = registering.is_some() || approvals.closing.is_some();
-                        Report::update(&mut approvals.current, event, &client, defer).await;
+                        Report::update(&mut approvals.current, event, &client, defer, None).await;
                     }
                     _ => {
                         // A move retires pending state of the previous client.
@@ -340,7 +377,7 @@ pub(super) async fn tell(
                             binding = None;
                             approvals.current = None;
                         }
-                        let _ = client.emit_event(&event).await;
+                        let _ = client.emit_progress(&event, progress.as_ref()).await;
                     }
                 }
                 if let Some(settled) = settled {
@@ -466,7 +503,7 @@ mod tests {
     async fn offer(says: &UnboundedSender<ToDaemon>, event: PoolEvent) {
         let (sent, received) = std::sync::mpsc::sync_channel(1);
         assert!(
-            says.send(ToDaemon::Event(Box::new(event), Some(sent)))
+            says.send(ToDaemon::Event(Box::new(event), Some(sent), None))
                 .is_ok()
         );
         tokio::task::spawn_blocking(move || received.recv_timeout(Duration::from_secs(10)))
