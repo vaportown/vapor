@@ -226,7 +226,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // a low pane, the fourth row says how many more there are.
     let nine = [
         ("nine", "nine", "", "", ""),
-        ("nine-row", "nine", "@claude-alex", "esc", ""),
+        ("nine-row", "nine", "@codex-ana", "esc", ""),
         (
             "nine-fourth",
             "nine",
@@ -315,7 +315,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 15, false),
     ];
     // For the README: the narrowest window with all columns, so that people can read it there.
-    let readme = [("readme", "busy", "", "", "")];
+    let readme = [("readme", "nine", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     // The prompt at the widths of a pane in Rex.
     let prompt = [
