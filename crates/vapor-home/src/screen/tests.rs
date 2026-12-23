@@ -297,6 +297,7 @@ impl Stage {
         stage.parts[QUEUE].0.borrow_mut().asks = 1;
         stage.screen.side.from = Some(60);
         stage.screen.resize(120, 24);
+        stage.screen.frame();
         stage
     }
 
@@ -367,6 +368,7 @@ impl Stage {
 
     fn act(&mut self, act: Act, ms: u64) {
         const ITEMS: [&str; 4] = ["a", "b", "c", "d"];
+        self.screen.ms = ms;
         match act {
             Act::Input(input) => self.screen.input(input, ms),
             Act::Needs(n) => {
