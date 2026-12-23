@@ -49,5 +49,5 @@ pub mod update_cli;
 
 pub use client::{DaemonEndpoint, LocalPoolStore, VaporClient};
 pub use doctor::{DoctorReport, collect_doctor_report, format_doctor_report};
-pub use rex::{RexEnv, find_rex_binary, is_inside_rex, open_url_via_rex, rex_status_summary};
+pub use rex::{RexEnv, find_rex_binary, is_inside_rex, rex_status_summary};
 pub use swap::{PtySessionRunner, RunnerConfig, SessionOutcome};
