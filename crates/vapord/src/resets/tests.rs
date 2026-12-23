@@ -830,6 +830,25 @@ async fn five_hours_that_ended_by_themselves_prove_no_claim() {
     assert_eq!(scene.used().await, 9_700);
 }
 
+// [usage.login] Claude itself said that the limits are reset. A meter that still shows the old
+// week after three minutes is late, so nobody may read that the reset did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_late_meter_never_takes_back_what_claude_confirmed() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| {
+        account.confirms = true;
+        account.ignores = true;
+    });
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 1);
+    let items = scene.items();
+    assert!(
+        !items.iter().any(|(words, _)| words.contains("did nothing")),
+        "{items:?}"
+    );
+}
+
 /// What the daemon notes when a session of the login stops at a limit.
 fn a_session_stops(state: &DaemonState, id: &AccountId) {
     let now = DaemonState::now_secs();
