@@ -44,6 +44,7 @@ use vapor_proto::{
 
 use crate::rex_client::{CliRexClient, RexClient, block_missing_error};
 use crate::tasks::TaskStore;
+use vapor_providers::session_options::Choices;
 use vapor_store::VaporStore;
 use vapor_store::landings::{LandingReaders, LandingRow};
 
@@ -1571,7 +1572,7 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
-        self.attach_launch(id, req, None, None).await
+        self.attach_launch(id, req, None, Choices::default()).await
     }
 
     pub(crate) async fn attach_launch(
@@ -1579,7 +1580,7 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
         launch: Option<vapor_proto::dispatch::Launched>,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: Choices,
     ) -> io::Result<Option<TaskRecord>> {
         let now = Self::now_secs();
         let route = self
@@ -1628,7 +1629,7 @@ impl DaemonState {
                     now,
                     launch.as_ref(),
                 )
-                .map(|task| store.keep_options(task, options));
+                .map(|task| store.keep_options(task, choices));
             let invalidated = attached.as_ref().is_some_and(|task| {
                 state
                     .inner
@@ -1656,13 +1657,13 @@ impl DaemonState {
 
     /// Registers a session a person started in their own terminal as a tracked task.
     pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
-        self.adopt_with_options(req, None).await
+        self.adopt_with_options(req, Choices::default()).await
     }
 
     pub(crate) async fn adopt_with_options(
         &self,
         req: AdoptSessionRequest,
-        options: Option<Box<vapor_providers::rex_recovery::Options>>,
+        choices: Choices,
     ) -> io::Result<TaskRecord> {
         self.register_wrapper(&req.session_id, req.host_id.as_ref(), req.pid)
             .await?;
@@ -1692,7 +1693,7 @@ impl DaemonState {
                 now,
                 title,
             );
-            let task = store.keep_options(task, options);
+            let task = store.keep_options(task, choices);
             let invalidated = self
                 .inner
                 .runtime

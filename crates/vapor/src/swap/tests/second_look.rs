@@ -553,6 +553,7 @@ fn a_picture_that_contradicts_the_client_is_doubted() {
     const DIALOG: &str = "blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=";
     const LOST: &str = "\x1b[2J\x1b[H  half a question";
     let moved = format!("{}\x1b[?K{LOST}", samples::CLAUDE_IDLE);
+    let first = format!("\x1b[?K{LOST}");
     for (says, frame, limit, doubt) in [
         (DIALOG, LOST, None, Some(Dialog)),
         (DIALOG, samples::CLAUDE_IDLE, None, Some(Dialog)),
@@ -571,6 +572,8 @@ fn a_picture_that_contradicts_the_client_is_doubted() {
         // The person's own words in the editor are no contradiction.
         ("idle:app=claude-code", LOST, None, None),
         ("idle:app=claude-code", moved.as_str(), None, Some(Control)),
+        // A new client can begin with such a control.
+        ("idle:app=claude-code", first.as_str(), None, Some(Control)),
         ("working:app=claude-code", moved.as_str(), Some(7), None),
         (
             "working:app=claude-code",

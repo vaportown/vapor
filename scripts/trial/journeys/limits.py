@@ -179,18 +179,20 @@ def copied_twice(home):
     second = home.client(second["pid"])  # Its new ID comes with the copy.
     home.plan(ontinu=[["work", 2], ["say", "Step 3 is done."]])
     last = moved(home, second, "claude")
-    me.sees("1 done", within=40)
+    until(lambda: home.calls("prompt")[2:], "nobody tells the third one to go on")
     last = home.client(last["pid"])
-    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
-    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
-    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
-    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
-    drawn_as_recorded(home)
 
     def words():
         """What the newest copy has of the work, in its order."""
         text = next(home.root.glob(f".claude*/projects/*/{last['id']}.jsonl")).read_text()
         return re.findall(r'"text": "(Step \d is done\.)"', text)
+    until(lambda: words()[2:], lambda: f"the newest copy has {words()}", 40)  # The list says "1 done" for a moment in every switch.
+    me.sees("1 done")
+    home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
+    home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
+    home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
+    home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
+    drawn_as_recorded(home)
     home.check(words() == [f"Step {n} is done." for n in (1, 2, 3)], f"the newest copy has {words()}")
     until(lambda: recorded(home) == {last["id"]}, "Vapor has an older conversation on record", 20)
     home.check("(Branch)" not in me.text(), "the list shows Claude's name for the copy")
@@ -211,6 +213,60 @@ def copied_twice(home):
     home.app.open("by-id", ["vapor", "sessions", "resume", first["id"]], home.root / "work")
     by_id = until(lambda: next(iter(home.clients()), None), lambda: f"the first ID opens nothing: {home.app.text()[-300:]}", 30)
     home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
+
+
+def redrawn(home):
+    """Why Vapor had clients draw their screens again, and whether it could read them after that."""
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        rows = db.execute("SELECT data FROM events WHERE type = 'session.screen.redrawn' ORDER BY seq").fetchall()
+    return [(row["why"], row["helped"]) for row in (json.loads(data) for data, in rows)]
+
+
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=240, new=True)
+def lost_question(home):
+    """Claude draws its second question about the copy with a control that Vapor's model of the screen doesn't know. From then on Vapor's
+    picture is wrong, while Claude says that a dialog is open. Vapor has it draw its screen again, once, and reads the question. That
+    happens out of sight at a limit, and in the pane of a person, who sees the same screen before and after."""
+    claudes(home, "ben", "cem", week_resets=60)
+    home.set("up", "k")
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "Step 1 is done."], ["work", 1], ["limit", "week", 60 * 3600]],
+                 "ontinu": [["work", 2], ["say", "Step 2 is done."]]})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus")
+    second = moved(home, home.client("Fix the upload"), "claude")
+    until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
+    until(lambda: redrawn(home) == [("dialog", True)], lambda: f"redraws at the limit: {redrawn(home)}")
+    me.sees("1 done", within=40)
+
+    # The person closes it, and its login is used up when they open it again. So it opens with another one, and the person answers.
+    home.approvals("off")
+    me.tap("Fix the upload")
+    home.front("Step 2 is done.")
+    home.app.type("/exit")
+    home.app.key("enter")
+    me.sees("1 closed")
+    home.meter(f".claude-{second['login'].split('@')[0]}", week=100, week_resets=90)
+    home.act(do="login", id=second["account"], act="read_again")
+    me.tap("1 closed")
+    me.sees("closed · all", "Fix the upload")
+    me.tap("Fix the upload")
+    home.front("This session belongs to another account")
+    last = until(lambda: next(iter(home.clients()), None), "no client opens the session again")
+    home.check(last["login"] != second["login"], "it opens with the login that is used up")
+    home.say("it opens with", last["login"])
+    for key in ("down", "down", "enter"):
+        home.app.key(key)
+    home.front("Copy this session to", "Continue", "Go Back", picture="before")
+    before = home.app.text()
+    until(lambda: redrawn(home) == [("dialog", True)] * 2, lambda: f"redraws in the pane: {redrawn(home)}")
+    home.picture("after", home.app.text())
+    home.check(home.app.text() == before, "the person sees another screen after the redraw")
+    home.check([r["up"] for r in home.calls("moves rows")] == ["k", "k"], "a second question was drawn without the unknown control")
+    home.app.key("up")
+    home.app.key("enter")
+    home.front("Step 2 is done.", f"Copied to {last['login']}", picture="copied")
+    keys = [r["key"] for r in home.calls("key") if r["pid"] == last["pid"]]
+    home.check(keys == ["down", "down", "enter", "up", "enter"], f"the client got {keys}")
 
 
 @journey("limit.switch", limit=200, new=True, classic=True)
@@ -337,6 +393,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.meter(client, **claimed)
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
+        me.size(90, 60)  # Beside a preview, the row of a request that waits its turn has no room for all of this.
         me.sees("Antigravity (local) has room again. Take it off hold?")
         me.picture("room-again")
         me.tap("Take it off hold?")  # The item opens, with its first answer highlighted.

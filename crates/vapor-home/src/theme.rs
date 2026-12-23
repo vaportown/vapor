@@ -196,6 +196,11 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Whether the sign of something that works moves. Without colors it stands still, too.
+    pub fn moves(&self) -> bool {
+        self.motion && self.depth != Depth::None
+    }
+
     /// The colors, when shades of them can be shown.
     pub fn shades(&self) -> Option<Colors> {
         self.colors.filter(|_| self.depth == Depth::Full)
@@ -367,6 +372,13 @@ impl Paper {
                     swap: true,
                     ..plain
                 },
+            },
+            (Tone::Live, _) => match self.accent() {
+                Some((orange, _)) => Look {
+                    ink: Some(orange),
+                    ..plain
+                },
+                None => plain,
             },
             (Tone::Good | Tone::Working | Tone::Added, Some(i)) => self.ink(i.good),
             (Tone::Good | Tone::Working, None) => own(2),

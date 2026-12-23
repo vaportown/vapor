@@ -8,7 +8,7 @@ use crate::antigravity::parse_rfc3339_to_unix_secs;
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::slice::Iter;
 use std::time::SystemTime;
 use vapor_os::private_file::{file_identity, open_regular};
@@ -89,6 +89,7 @@ impl Tail {
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
             shelf.calls = Calls::default();
+            (shelf.list, shelf.tasks) = Default::default();
             // One byte more shows whether a line begins there.
             self.at = len.saturating_sub(back + 1);
             self.inside = self.at > 0;
@@ -137,9 +138,37 @@ impl Tail {
     }
 }
 
-fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
+/// Goes through the last part of a file, once, for the rows that have one of these words.
+pub(super) fn rows_with(
+    path: &Path,
+    words: &[&str],
+    mut each: impl FnMut(&Value),
+) -> io::Result<()> {
+    let mut file = open_regular(path)?;
+    let from = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(from))?;
+    let mut input = BufReader::with_capacity(1 << 16, file.take(LIMIT));
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? > 0 {
+        let text = String::from_utf8_lossy(&line);
+        if words.iter().any(|word| text.contains(word))
+            && !heavy(&line)
+            && let Ok(row) = serde_json::from_slice(&line)
+        {
+            each(&row);
+        }
+        line.clear();
+    }
+    Ok(())
+}
+
+fn heavy(line: &[u8]) -> bool {
     let head = String::from_utf8_lossy(&line[..line.len().min(100)]);
-    if HEAVY.iter().any(|kind| head.contains(kind)) {
+    HEAVY.iter().any(|kind| head.contains(kind))
+}
+
+fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
+    if heavy(line) {
         return;
     }
     let Ok(row) = serde_json::from_slice::<Value>(line) else {
