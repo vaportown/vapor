@@ -260,7 +260,7 @@ impl Second {
         let (row, col) = (self.row, self.col);
         self.halve(row, col);
         self.halve(row, col + width);
-        self.rows()[row][col] = Some((text.to_owned(), self.dim && text != " "));
+        self.rows()[row][col] = Some((text.to_owned(), self.dim));
         if width == 2 {
             self.rows()[row][col + 1] = None;
         }
@@ -527,9 +527,10 @@ proptest! {
                     continue;
                 }
                 prop_assert_eq!(&lines[row], &second.line(row), "{:?}", control);
-                // The screen may not know of dim ink, but never calls other ink dim.
+                // The screen may not know of dim ink, but never takes a letter in other ink for a dim
+                // one. A blank is no letter, also with a mark on it.
                 let mut dim = second.screens[second.shown][row][state.dim()].iter().flatten();
-                prop_assert!(dim.all(|(text, dim)| text == " " || *dim), "{:?}", control);
+                prop_assert!(dim.all(|(text, dim)| text.starts_with(' ') || *dim), "{:?}", control);
                 let goes_on = |col: usize| second.screens[second.shown][row][col].is_none();
                 for (col, cell) in cells.iter().enumerate() {
                     prop_assert_eq!(*cell == WIDE_END, goes_on(col), "{:?}", control);
