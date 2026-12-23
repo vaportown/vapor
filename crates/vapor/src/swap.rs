@@ -3895,6 +3895,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             keys: last_work_input,
                             selection: limit_turns
                                 .first(before_typing, approver.menu_input_start()),
+                            drafted: router.has_draft(),
                         });
                     }
                     // A complete quota screen replaces any permission request, even
@@ -4010,6 +4011,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 keys: last_work_input,
                                 selection: limit_turns
                                     .first(before_typing, approver.menu_input_start()),
+                                drafted: router.has_draft(),
                             });
                             if active.screen.frame_complete()
                                 && active.screen.drawn_since_resize()
@@ -4337,7 +4339,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && active.screen.drawn_since_resize()
                 && active.output_current()
             {
-                let free = limit::nothing_typed(&active, &view, &router);
+                let free = limit::nothing_typed(&active, &view, &router, limit_input);
                 if free && quiet >= self.config.pace.person_left {
                     limit::set_aside_keys(
                         input_at_detection,
@@ -5807,7 +5809,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     _ => {}
                 }
             }
-            let verifying_handoff = active.keeper.is_some();
+            let verifying_handoff = active
+                .keeper
+                .as_ref()
+                .is_some_and(|keep| !keep.unsent() || !router.has_draft());
             if std::mem::take(&mut active.screen_reset) {
                 tracker.forget_base();
             }
@@ -7332,16 +7337,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 submission,
                             };
                         }
-                        if (stopped || limited)
-                            && let Some(mut blocked) = delivery.blocked(&active.account.label, paid)
-                        {
-                            if stopped {
-                                blocked.note_skipped_prompts(keep.rest.make_contiguous(), 2);
+                        if stopped {
+                            if keep.stopped(delivery, active, Instant::now())
+                                == keeper::Update::Notice
+                            {
+                                active.reported = None;
                             }
-                            active.reported = None;
-                            active.blocked_handoff = Some(blocked);
-                        }
-                        if !stopped {
+                        } else {
+                            if limited
+                                && let Some(blocked) = delivery.blocked(&active.account.label, paid)
+                            {
+                                active.reported = None;
+                                active.blocked_handoff = Some(blocked);
+                            }
                             active.keeper = Some(Box::new(keep));
                         }
                         if stopped && let Some(bundle) = &staged {
@@ -10313,6 +10321,8 @@ fn is_limit_state(cls: ScreenClassification) -> Option<&'static str> {
 struct LimitInput {
     keys: u64,
     selection: u64,
+    /// Whether text of the person stood in the editor before the limit covered it.
+    drafted: bool,
 }
 
 /// A session that found no harness to take over at its limit, waiting to walk the pool
@@ -11822,6 +11832,25 @@ mod tests {
             .stop_switch(CHANGED_REQUEST, 0, false, &mut tracker, &mut io::sink())
             .unwrap();
         assert_eq!(tracker.hold_kind(), Some(AttentionKind::Error));
+    }
+
+    /// The menu takes every key, so a letter there leaves no text behind.
+    #[test]
+    fn a_letter_at_the_limit_menu_is_no_draft() {
+        let (mut pty, _tx, _, _) = idle_handoff_client();
+        pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
+        let view = ScreenView::read(&pty);
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        router.forward(b"x");
+        for drafted in [false, true] {
+            let first = LimitInput {
+                keys: 0,
+                selection: 0,
+                drafted,
+            };
+            let nothing = limit::nothing_typed(&pty, &view, &router, Some(first));
+            assert_eq!(nothing, !drafted);
+        }
     }
 
     #[test]
