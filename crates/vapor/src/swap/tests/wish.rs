@@ -1266,16 +1266,12 @@ fn a_client_asks_before_it_pays_or_goes_on() {
     let saved = dir.path().join(vapor_proto::settings::Saved::FILE);
     fs::create_dir_all(saved.parent().unwrap()).unwrap();
     fs::write(&saved, r#"{"continue-turns":false}"#).unwrap();
-    let (fast, goes_on) = (
-        r#"{"fastMode":true}"#,
-        r#"{"autoContinueAtUsageLimit":true}"#,
-    );
+    let typed = r#"{"autoContinueAtUsageLimit":true}"#;
     for (kind, mission, typed, asks) in [
-        (Claude, true, &["--settings", fast][..], [None, None]),
+        (Claude, false, &["--settings", typed][..], [Some(true); 2]),
+        (Claude, false, &[], [Some(true), Some(false)]),
         // A mission goes on whatever the person set for their own sessions.
         (Claude, true, &[], [Some(true), None]),
-        (Claude, false, &[], [Some(true), Some(false)]),
-        (Claude, false, &["--settings", goes_on], [Some(true); 2]),
         (Codex, false, &[], [None, None]),
     ] {
         let mut config = RunnerConfig::new(kind, dir.path().to_string_lossy());

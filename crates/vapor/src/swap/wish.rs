@@ -69,15 +69,14 @@ pub(crate) struct Runs {
 }
 
 /// Fast mode always costs credits, and a login that saved it can start on another model than the
-/// session's. So the person turns it on in each session, or types it for this one. After a limit
-/// Claude Code goes on by itself, unless the person switched that off.
+/// session's. So the person turns it on in each session. Seen in 2.1.357: what they typed for
+/// this start holds all the same. After a limit Claude Code goes on by itself, unless the person
+/// switched that off.
 pub(super) fn asks_first(spec: &mut SpawnSpec, provider: ProviderKind, goes_on: bool) {
     if provider != ProviderKind::Claude {
         return;
     }
-    if !claude_settings::has(&spec.argv, "fastMode") {
-        claude_settings::put(&mut spec.argv, "fastModePerSessionOptIn", true.into());
-    }
+    claude_settings::put(&mut spec.argv, "fastModePerSessionOptIn", true.into());
     if !goes_on {
         claude_settings::put(&mut spec.argv, "autoContinueAtUsageLimit", false.into());
     }
