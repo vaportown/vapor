@@ -7544,6 +7544,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let mut request = req.clone();
+            // A worker starts on such a login by its name, and opens again on its own.
+            let not_for_it = before.accounts.iter().filter(|login| {
+                own_login.as_ref() != Some(&login.id) && before.person_only(&self.config, login)
+            });
+            let not_for_it = not_for_it.map(|login| login.id.clone());
+            request.exclude_accounts.extend(not_for_it);
             if let Some(own) = &own {
                 let others = before.accounts.iter().map(|login| &login.id);
                 let others = others.filter(|id| *id != own).cloned();

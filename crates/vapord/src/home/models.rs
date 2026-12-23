@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::choice::{self, FOLDERS};
 use vapor_core::ranking::{
-    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, rank_key,
+    RESERVE, RESERVE_ENDS_SECS, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
 };
 use vapor_core::strength;
 use vapor_proto::dispatch::Started;
@@ -45,8 +45,17 @@ pub(crate) fn read(state: &DaemonState) -> Vec<ModelRow> {
 }
 
 /// The same for a worker of a mission that may use these models, or any when it names none.
-pub(crate) fn for_worker(state: &DaemonState, _allowed: &[Family]) -> Vec<ModelRow> {
-    read(state)
+/// Nobody presses Enter for a worker. So it costs money only where the person has no other login
+/// that could run the mission, not even one that is full or signed out.
+pub(crate) fn for_worker(state: &DaemonState, allowed: &[Family]) -> Vec<ModelRow> {
+    let mut shelf = Shelf::read(state);
+    let may = |family: &Family| allowed.is_empty() || allowed.contains(family);
+    let could = |login: &&AccountRecord| {
+        let mut families = Family::ALL.into_iter().filter(may);
+        families.any(|family| shelf.lists.offer(&login.id, family).is_some())
+    };
+    shelf.included_only = !shelf.logins.iter().filter(could).all(per_token);
+    shelf.rows()
 }
 
 pub(super) struct Reset {
@@ -125,6 +134,8 @@ struct Shelf {
     opencode: Vec<Offer>,
     /// The logins that hold the managers' reserve, while a mission is active.
     reserve: Option<Vec<AccountId>>,
+    /// Only the person may use a login that is billed per token.
+    included_only: bool,
     now: Secs,
 }
 
@@ -139,6 +150,7 @@ impl Shelf {
             lists,
             choices: current(state).choices,
             reserve: usage::reserve(state, logins.iter(), now),
+            included_only: false,
             logins,
             now,
         }
@@ -170,6 +182,9 @@ impl Shelf {
     /// Whether this login can start the family. What a mission's manager needs to go on is
     /// no room for anything else, as in a lease.
     fn room(&self, login: &AccountRecord, family: Family) -> Room {
+        if self.included_only && per_token(login) {
+            return Room::UsedUp { until: None };
+        }
         let room = model_cache::room(login, family, self.now);
         let kept = |holders: &Vec<_>| !leaves_reserve(login, holders, self.now);
         if room == Room::Ready && self.reserve.as_ref().is_some_and(kept) {
