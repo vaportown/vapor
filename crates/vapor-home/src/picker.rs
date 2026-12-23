@@ -502,16 +502,17 @@ pub(crate) fn board(pick: &Pick, home: &Home, cx: &Cx, text: bool, me: Option<&s
     }
 
     let mission = Word::Target(Target::Mission);
-    let about = if cx.narrow() {
-        "a manager picks models"
-    } else if cx.width < WIDE {
-        "A manager picks the models"
-    } else {
-        "A manager picks the models and keeps the work going"
-    };
+    let room = grid.width.saturating_sub(grid.columns[0]);
+    let about = [
+        "A manager picks the models and keeps the work going",
+        "A manager picks the models",
+        "a manager picks models",
+        "a manager picks",
+    ];
+    let about = about.into_iter().find(|words| words.len() <= room);
     let mut left = vec![word(tone(Target::Mission), "Mission", mission.clone())];
     left.extend(space(grid.columns[0] - "Mission ".len()));
-    left.push(Piece::new(Tone::Dim, about));
+    left.push(Piece::new(Tone::Dim, about.unwrap_or_default()));
     lines.push(Line {
         tap: Some(Tap(Hit::Pick(mission).tap())),
         ..Line::new("Mission", left)

@@ -50,6 +50,7 @@ pub fn fence(home: &Path, session: &str) -> bool {
         if mark.is_empty() {
             write_mark(&mut file, VOID)?;
         }
+        release(&file)?;
         io::Result::Ok(mark.is_empty() || mark == VOID)
     };
     stop().unwrap_or(false)
@@ -62,9 +63,14 @@ pub fn allow(home: &Path, session: &str) -> io::Result<bool> {
         return Ok(false);
     };
     write_mark(&mut file, "")?;
-    // A program that the daemon starts at this moment has a copy of the open file.
-    file.unlock()?;
+    release(&file)?;
     Ok(true)
+}
+
+/// Closing the file would release it too, but not at once: a program that the daemon starts
+/// at this moment has a copy of it.
+fn release(file: &File) -> io::Result<()> {
+    file.unlock()
 }
 
 /// Removes what sessions left here that nobody has started for `age`.
@@ -74,10 +80,10 @@ pub fn sweep(home: &Path, age: Duration) -> io::Result<()> {
         let old = entry.metadata()?.modified()?.elapsed().unwrap_or_default() >= age;
         if old
             && let Some(session) = entry.file_name().to_str()
-            && let Some(lock) = locked(home, session)?
+            && let Some((file, _)) = locked(home, session)?
         {
             fs::remove_file(entry.path())?;
-            drop(lock);
+            release(&file)?;
         }
     }
     Ok(())

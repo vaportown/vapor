@@ -28,7 +28,6 @@ const MODELS_UNVERIFIED: &str =
     "Vapor couldn't verify available models on this host. Check Harnesses and retry.";
 const NO_MATCHING_MODEL: &str =
     "Vapor found no matching model on this host. Choose another model or check Harnesses.";
-const FRONTIER_LIMIT: &str = "Frontier limits block this selection. Check usage in Harnesses or pick a model under Standard.";
 const NO_CODEX: &str = "No Codex harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 const NO_CLAUDE: &str = "No Claude Code harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
 const NO_ANTIGRAVITY: &str = "No Antigravity harness is ready on this host. Check Harnesses for limits or sign-in, or choose Auto to let Vapor pick a model.";
@@ -166,7 +165,7 @@ async fn dispatch(
         DispatchError::BadRequest(detail) => {
             let message = match detail.as_str() {
                 PREFERENCES_UNREADABLE | PROVIDER_CONFLICT | NO_READY_HARNESS
-                | MODELS_UNVERIFIED | NO_MATCHING_MODEL | FRONTIER_LIMIT
+                | MODELS_UNVERIFIED | NO_MATCHING_MODEL
                 | NO_CODEX | NO_CLAUDE | NO_ANTIGRAVITY => detail.as_str(),
                 crate::state::DISPATCH_KEY_CONFLICT => crate::state::DISPATCH_KEY_CONFLICT,
                 crate::state::REX_PREFLIGHT_FAILED => crate::state::REX_PREFLIGHT_FAILED,
@@ -197,7 +196,6 @@ pub(crate) async fn admit(
     let home = state.effective_home_dir();
     let prefs = scoped.map(|s| s.preferences.clone());
     let accounts = state.ready_catalog_accounts().await;
-    let policy = state.policy().clone();
     let refuse = |reason: &str| DispatchError::BadRequest(reason.into());
     crate::blocking::run(move || {
         let prefs = match prefs {
@@ -232,19 +230,7 @@ pub(crate) async fn admit(
             &home, &cwd, class, &accounts, &fixed,
         )
         .map_err(|_| refuse(MODELS_UNVERIFIED))?;
-        // Only confirmed offers reach the Frontier check.
-        if routes.is_empty() {
-            return Err(refuse(NO_MATCHING_MODEL));
-        }
-        let route = routes
-            .iter()
-            .find(|r| {
-                r.family.tier() != vapor_proto::ModelTier::Frontier
-                    || accounts.iter().any(|a| {
-                        a.id == r.account_id && vapor_core::ranking::can_use_frontier(a, &policy)
-                    })
-            })
-            .ok_or_else(|| refuse(FRONTIER_LIMIT))?;
+        let route = routes.first().ok_or_else(|| refuse(NO_MATCHING_MODEL))?;
         Ok((order, route.provider))
     })
     .await

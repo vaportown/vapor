@@ -103,7 +103,11 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("quiet", "quiet", "", ""),
         ("first-run", "first-run", "", ""),
         ("queue", "queue", "", ""),
+        ("queue-open", "busy", "more need you", ""),
         ("board", "busy", "", "tab"),
+        ("used-up", "busy", "", "tab down down enter"),
+        ("names", "busy", "", "space @ s"),
+        ("folders", "busy", "", "space @ f o l d e r enter"),
         ("sessions", "busy", "", "ctrl+f"),
         ("search", "busy", "", "ctrl+f l o c k"),
         ("missions", "busy", "missions active", "down right"),
@@ -340,8 +344,10 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             };
             let _ = writeln!(
                 out,
-                "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" fill=\"{fill}\"/>",
-                f32::from(run.width) * CELL.0,
+                "<rect x=\"{:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" fill=\"{fill}\"/>",
+                // Half a pixel more on both sides, or a hairline shows before a pill's round ends.
+                x - 0.5,
+                f32::from(run.width) * CELL.0 + 1.0,
                 CELL.1
             );
         }

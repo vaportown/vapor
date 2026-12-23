@@ -13,7 +13,7 @@ use vapor_proto::home::{Choice, Choices, Client, Effort, Family, Target};
 pub const USUAL: Effort = Effort::High;
 /// More than the board shows, because some of them may be the default or gone by then.
 const RECENT: usize = 8;
-const FOLDERS: usize = 40;
+pub const FOLDERS: usize = 40;
 
 /// The level that a model runs at when the person wants `want`: that one, or the next lower
 /// one that it offers. A model that offers no levels sets its own.

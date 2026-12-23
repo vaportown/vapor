@@ -5,11 +5,11 @@
 
 use super::*;
 use vapor_core::lease::provider_readiness;
-use vapor_core::ranking::{account_limit, can_use_frontier, lifts_at, operator_hold};
+use vapor_core::ranking::{account_limit, lifts_at, operator_hold};
 use vapor_providers::onboarding::{is_retired_managed_codex, rechecking_seat};
 
-// Leave two seconds in the wrapper's five-second request for the selection
-// plugin (at most one second) and persistence, even on the longer path.
+// Leave two seconds of the wrapper's five-second request for saving the pool,
+// even on the longer path.
 const ROTATION_WAIT: Duration = Duration::from_secs(2);
 const SEAT_CHECK_GRACE: Duration = Duration::from_secs(1);
 
@@ -32,20 +32,19 @@ impl DaemonState {
             }
             ledger.clone()
         };
-        // The same provider and tier passes apply regardless of health or
-        // plugin preference. Never reserve a fallback in the live pool.
-        let policy = &self.inner.policy;
+        // Ask a copy. The live pool must not lease the fallback.
         let slot = vapor_providers::antigravity::slot_admission(&preview, req, true, || {
             Some(self.host_id().clone())
         });
+        let reserve = crate::home::usage::reserve(self, preview.accounts(), now);
         if preview
             .acquire_with_selection(
                 req,
                 now,
-                policy,
+                &self.inner.policy,
                 vapor_core::lease::LeaseSelection {
                     slot: &slot,
-                    ..Default::default()
+                    reserve: reserve.as_deref(),
                 },
             )
             .is_none_or(|next| next.provider == req.provider)
@@ -76,9 +75,6 @@ impl DaemonState {
                 candidate.readiness = AccountReadiness::Ready;
                 candidate.usage = None;
                 slot.eligible(&candidate, req, now)
-                    && (req.tier != vapor_proto::ModelTier::Frontier
-                        || (req.allow_model_fallback && policy.allow_model_fallback)
-                        || can_use_frontier(&candidate, policy))
             })
             .filter_map(|row| Some((row.id.clone(), preview.account_revision(&row.id)?)))
             .collect()

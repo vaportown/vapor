@@ -5,7 +5,7 @@
 //! sign-ins for `vapor harness import`.
 //!
 //! Scans standard default CLI locations (never mutating credentials or reading tokens):
-//! 1. **Claude Code:** `$CLAUDE_CONFIG_DIR` (if set) and `<home_dir>/.claude` (or `<home_dir>/.claude.json`).
+//! 1. **Claude Code:** `$CLAUDE_CONFIG_DIR` (if the person's shell sets it) and `<home_dir>/.claude` (or `<home_dir>/.claude.json`).
 //! 2. **Codex:** `$CODEX_HOME` (if set) and `<home_dir>/.codex`.
 //! 3. **Antigravity (`agy`):** `<home_dir>/.gemini/antigravity-cli` (or `VAPOR_AGY_BIN` when set).
 //! 4. **Harness configuration folders Vapor manages:** `<home_dir>/.config/vapor/profiles/<claude|codex>/*`.
@@ -25,11 +25,7 @@ pub fn discover_local_accounts(home_dir: &Path) -> Vec<AccountRecord> {
     if std::env::var_os("HOME").as_deref().map(Path::new) != Some(home_dir) {
         return discover_local_accounts_with_env(home_dir, None, None, false);
     }
-    let claude_env = std::env::var("CLAUDE_CONFIG_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let claude_env = crate::claude_auth::inherited_profile();
     let codex_env = std::env::var("CODEX_HOME")
         .ok()
         .map(|s| s.trim().to_string())
@@ -327,6 +323,7 @@ fn discover_vapor_profiles(
 
 fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
     let candidates = [
+        crate::claude_auth::settings_file(config_dir),
         config_dir.join(".claude.json"),
         home_dir.join(".claude.json"),
     ];

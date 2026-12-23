@@ -660,7 +660,7 @@ fn account_fixture_home(test: &str) -> Option<PathBuf> {
         r#"#!/bin/sh
 case "$*" in
   "auth status --json")
-    [ "$CLAUDE_CONFIG_DIR" = "$HOME/.claude" ] || exit 1
+    [ "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" = "$HOME/.claude" ] || exit 1
     : > "$HOME/fixture-status-read"
     echo '{"loggedIn":true}' ;;
   *"-p /usage")

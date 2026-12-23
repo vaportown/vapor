@@ -221,11 +221,27 @@ pub fn resume_instead(args: &mut [String], id: &str) -> bool {
     true
 }
 
+/// The folder of a Claude login: the saved one, or the one that the person's shell names.
+/// Nothing means the folder that Claude Code finds by itself.
+pub fn login_folder(account: &AccountRecord) -> Option<PathBuf> {
+    match account.config_dir.as_deref().filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => crate::claude_auth::inherited_profile(),
+    }
+}
+
 /// The email address of the account a Claude profile is signed in to, as the client keeps
-/// it: `oauthAccount.emailAddress` in `<profile>/.claude.json` for a profile named by
-/// `CLAUDE_CONFIG_DIR`, or in `~/.claude.json` for the default one (`config_dir` `None`).
-/// `None` when the file, the field or a usable address is missing.
+/// it in the profile's settings, or in `~/.claude.json` without a profile.
 pub fn signed_in_email(config_dir: Option<&Path>, home: Option<&Path>) -> Option<String> {
+    match config_dir {
+        Some(dir) => email_in(&crate::claude_auth::settings_file(dir)),
+        None => email_in(&home?.join(".claude.json")),
+    }
+}
+
+/// `oauthAccount.emailAddress` in a settings file of Claude Code. `None` when the file, the
+/// field or a usable address is missing.
+pub(crate) fn email_in(path: &Path) -> Option<String> {
     use std::io::Read;
     #[derive(serde::Deserialize)]
     struct Profile {
@@ -239,15 +255,11 @@ pub fn signed_in_email(config_dir: Option<&Path>, home: Option<&Path>) -> Option
     }
     /// `.claude.json` keeps every project's history too; more than this is not one.
     const MOST: u64 = 64 * 1024 * 1024;
-    let path = match config_dir {
-        Some(dir) => dir.join(".claude.json"),
-        None => home?.join(".claude.json"),
-    };
-    let meta = fs::metadata(&path).ok()?;
+    let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MOST {
         return None;
     }
-    let file = fs::File::open(&path).ok()?;
+    let file = fs::File::open(path).ok()?;
     let profile: Profile =
         serde_json::from_reader(std::io::BufReader::new(file.take(MOST))).ok()?;
     let email = profile.account?.email?;
@@ -1446,11 +1458,7 @@ fn add_workflow_setting(argv: &mut Vec<String>, account: &AccountRecord, cwd: &s
     let settings = options
         .iter()
         .rposition(|a| a == "--settings" || a.starts_with("--settings="));
-    let profile = account
-        .config_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+    let profile = login_folder(account)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude")));
     let mut sources = Vec::new();
     if let Some(dir) = profile {
@@ -1546,9 +1554,17 @@ impl ProviderAdapter for ClaudeAdapter {
         argv.extend(extra_args.iter().cloned());
         add_workflow_setting(&mut argv, account, cwd);
 
+        // Whoever starts the client removes the variable first, because the shell's own can
+        // name the folder of another login.
         let mut env = Vec::new();
-        if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
-            env.push(("CLAUDE_CONFIG_DIR".to_string(), config_dir.to_string()));
+        if let Some(folder) = login_folder(account)
+            && let Some(name) =
+                crate::claude_auth::folder_to_name(crate::claude_auth::bin(), &folder)
+        {
+            env.push((
+                "CLAUDE_CONFIG_DIR".to_string(),
+                name.to_string_lossy().into_owned(),
+            ));
         }
 
         Ok(SpawnSpec {
