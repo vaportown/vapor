@@ -25,7 +25,9 @@ Pausing stops new starts. Check the log for work already in progress. Archive a 
 
 The manager runs in `vapord`. It wakes a model on one of your logins when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
-The model reads the log, each worker's last answer, and the changes on each worker's branch. With Claude Code, it can also open files in the folders of the mission and its workers. Codex and Antigravity get the information in their prompts. The manager can't run commands, change files, or open web pages, even if a file or a worker asks it to.
+The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
+
+Claude Code can also open files in the mission's folder and its copies in the workers' worktrees. Codex and Antigravity get the information in their prompts. The manager can't run commands, change files, or open web pages, even if a file or a worker asks it to.
 
 After six turns in an hour, the manager waits before starting another automatic turn. The mission shows the hourly limit. You can still answer a question or send a note with `vapor mission log "Check the links first." --to "Tutorial"`. Vapor waits 30 seconds for you to finish writing, then starts one turn for your new messages if a login has room. That turn also counts toward the hourly limit.
 
