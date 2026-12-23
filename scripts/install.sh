@@ -280,8 +280,8 @@ report_daemon() {
         sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || running=""
     [ -n "$running" ] && [ "$running" != "${version#v}" ] || return 0
     log ""
-    log "Vapor's daemon runs ${running}. It restarts into ${version#v} by itself once no session"
-    log "is running. To restart it sooner, run \`vapor daemon restart\`."
+    log "Vapor's daemon runs ${running}. It restarts into ${version#v} by itself once its work"
+    log "is done. To restart it sooner, run \`vapor daemon restart\`."
 }
 
 # Says one thing to do next. With --open, Vapor opens by itself.

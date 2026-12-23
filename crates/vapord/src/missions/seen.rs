@@ -19,6 +19,11 @@ use vapor_providers::manager_turn::transcript;
 
 /// How long to wait before looking again for a conversation that wasn't there.
 const MISSING: Duration = Duration::from_secs(60);
+/// After this much silence, a conversation may say that a turn is over and nobody heard it.
+const UNHEARD: Duration = Duration::from_secs(120);
+/// Agents in the background give a session another turn when they finish. After this much
+/// silence it's more likely a server that never ends.
+const BACKGROUND: Duration = Duration::from_secs(15 * 60);
 
 /// The time, and a clock that stands still while the computer sleeps.
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +52,8 @@ struct Noted {
     since: Secs,
     sign: (Secs, Option<Stamp>),
     alive: Duration,
-    read: Option<Stamp>,
+    /// The conversation when it was read, and whether work in the background still counted.
+    read: Option<(Stamp, bool)>,
     turn: Option<(String, String)>,
 }
 
@@ -91,20 +97,33 @@ impl Eyes {
         if noted.sign != sign {
             (noted.sign, noted.alive) = (sign, clock.awake);
         }
-        let doing = doing(task, noted.since);
-        let over = matches!(doing, Doing::Idle { .. } | Doing::Closed(_));
+        let silent = clock.awake.saturating_sub(noted.alive);
+        let mut doing = doing(task, noted.since);
+        let ended = matches!(doing, Doing::Closed(_));
+        let over = ended || matches!(doing, Doing::Idle { .. });
+        let unheard = doing == Doing::Working && silent >= UNHEARD;
+        let waits = !ended && silent < BACKGROUND;
         if over && opencode(task) {
             // Vapor can't read its conversations, so its rest stands for a finished turn.
             noted.turn = Some((format!("rest/{}", noted.since), String::new()));
-        } else if over && stamp.is_some() && noted.read != stamp {
-            let turn = file.and_then(|file| read_completed_turn(task.provider, &file));
-            noted.turn = turn.map(|turn| (turn.id, turn.assistant_response));
-            noted.read = stamp;
+        } else if (over || unheard)
+            && let (Some(file), Some(stamp)) = (file, stamp)
+        {
+            if noted.read != Some((stamp, waits)) {
+                noted.read = Some((stamp, waits));
+                let turn = read_completed_turn(task.provider, &file);
+                let turn = turn.filter(|turn| !(waits && turn.has_active_background));
+                noted.turn = turn.map(|turn| (turn.id, turn.assistant_response));
+            }
+            // Its wrapper said so while no daemon ran.
+            if unheard && noted.turn.is_some() {
+                doing = Doing::Idle { since: noted.since };
+            }
         }
         SeenSession {
             doing,
             turn: noted.turn.clone(),
-            silent: clock.awake.saturating_sub(noted.alive).as_secs(),
+            silent: silent.as_secs(),
             landing: landing(task),
         }
     }

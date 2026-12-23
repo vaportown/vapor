@@ -6,11 +6,7 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
-[build-dependencies]
-miniz_oxide = "0.9.1"
-
 [dependencies]
-miniz_oxide = "0.9.1"
 vapor-proto = { workspace = true }
 vapor-events = { workspace = true }
 vapor-notify = { workspace = true }
@@ -18,9 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 http = "1"
-base64 = { workspace = true }
 ring = { workspace = true }
-fips204 = { workspace = true }
 vapor-os = { workspace = true, features = ["sqlite"] }
 
 # The static Linux build gives SQLite its own allocator (see src/sqlite_alloc.rs).

@@ -98,7 +98,6 @@ async fn an_agent_asks_the_person_answers_once_and_a_session_token_cannot_answer
     let addr = serve(state.clone()).await;
     let meta: Meta = serde_json::from_value(get(addr, "/v2/meta").await).unwrap();
     assert!(meta.has_feature("notifications"));
-    assert!(meta.has_feature("local-notification-answer-v1"));
     let session = session_token(&state, addr, "s1").await;
 
     let ask = json!({

@@ -301,6 +301,9 @@ The files below are in {dir}. Read one there when it is cut off here.
         let seen = session.and_then(|id| self.seen.sessions.get(id));
         let words = match &worker.stage {
             Stage::Queued => "waits for a place",
+            Stage::Opening { asked: false, .. } if worker.silent => {
+                "can't start before a login has room for its model"
+            }
             Stage::Opening { .. } => "starts",
             Stage::Open => match seen.map(|s| (&s.doing, s.silent)) {
                 Some((Doing::Working, silent)) if silent >= 300 => {

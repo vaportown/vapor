@@ -78,6 +78,10 @@ impl Job<'_> {
                         told.push((original, text));
                     }
                 }
+                // An older conversation can't say more about the same turn.
+                if !told.is_empty() {
+                    break;
+                }
             }
             Ok(told)
         });

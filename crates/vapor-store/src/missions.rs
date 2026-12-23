@@ -908,9 +908,7 @@ pub(crate) fn keeps_questions(conn: &SqliteConn, id: &str) -> Result<bool, Strin
     if let Some(mission) = find(conn, id)? {
         return Ok(mission.status != Status::Archived);
     }
-    // One from before 0.8 that couldn't be moved yet. The next start tries again.
-    let old = "SELECT 1 FROM mission_records WHERE id=?1";
-    Ok(!conn.query_cached(old, &[id.into()])?.is_empty())
+    old::left_behind(conn, id)
 }
 
 /// What the daemon's `state.rs` still calls for the Missions before 0.8. None can run.

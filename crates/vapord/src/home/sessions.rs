@@ -436,9 +436,12 @@ impl Story {
         for lane in &self.0 {
             let told = turns(&all);
             let mut new: Vec<_> = lane.chapters.iter().collect();
-            new.retain(|chapter| !told.contains(&chapter.at()));
-            let went_on = turns(&new);
-            all.retain(|chapter| !went_on.contains(&chapter.at()));
+            // Most sessions have one conversation, with nothing to compare.
+            if !told.is_empty() {
+                new.retain(|chapter| !told.contains(&chapter.at()));
+                let went_on = turns(&new);
+                all.retain(|chapter| !went_on.contains(&chapter.at()));
+            }
             all.extend(new);
         }
         all.sort_by_key(|chapter| chapter.at());

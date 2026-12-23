@@ -894,7 +894,7 @@ async fn meta(
     }
     if matches!(rule, HostRule::Socket | HostRule::Loopback(_)) {
         meta.features.push(vapor_events::Feature {
-            name: vapor_store::notifications::paired::wire::DECISIONS_FEATURE.into(),
+            name: vapor_notify::DECISIONS_FEATURE.into(),
             levels: Vec::new(),
         });
         if enrollment {
@@ -910,7 +910,6 @@ async fn meta(
             vapor_providers::rex_recovery::FEATURE,
             vapor_proto::dispatch::DISPATCH_RECEIPTS_FEATURE,
             vapor_proto::dispatch::PROVIDER_RECEIPTS_FEATURE,
-            vapor_notify::LOCAL_ANSWER_FEATURE,
             vapor_proto::chapters::FEATURE,
             vapor_proto::chapters::TIMELINE_FEATURE,
             vapor_proto::chapters::COMPLETION_FEATURE,

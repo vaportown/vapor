@@ -6,8 +6,6 @@
 //! `notification.*` event in the same transaction, and the request ids that make each
 //! route write idempotent.
 
-pub mod paired;
-
 use serde_json::{Value, json};
 use vapor_events::{Append, Draft, Origin, Subject, Timestamp, Trust};
 use vapor_notify::machine::{self, Command, Effect, Lifecycle, Refusal};
