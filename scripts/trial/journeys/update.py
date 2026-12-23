@@ -382,7 +382,7 @@ mode = "auto"
 """
 
 
-@journey("settings.kept", "usage.login", "usage.actions", limit=290)
+@journey("settings.on", "usage.login", "usage.actions", limit=290)
 def settings(home):
     """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
     home.approvals("review")

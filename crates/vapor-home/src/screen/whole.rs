@@ -11,11 +11,12 @@ use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
 use crate::theme::{Colors, Rgb, Theme};
+use crate::voice::{State, Voice};
 use proptest::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthChar;
-use vapor_proto::home::{Client, Login, Place, Refusal, Rex, SessionState};
+use vapor_proto::home::{Client, Given, Login, Place, Refusal, Rex, SessionState};
 use vapor_vt::VtScreen;
 
 /// What an agent could put into a title, a question, or an answer.
@@ -537,7 +538,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {
@@ -572,7 +573,7 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn the_first_screen_says_its_name_and_what_enter_does() {
     for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
@@ -1060,7 +1061,7 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
     for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
@@ -1312,7 +1313,7 @@ fn a_mission_has_a_row_where_headings_just_got_tall() {
     }
 }
 
-// [screen.wide]
+// [screen.fast]
 #[test]
 fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     let asks = |cols, rows| {
@@ -1468,7 +1469,7 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
-// [screen.wide]
+// [screen.widths]
 #[test]
 fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
     for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
@@ -1597,6 +1598,57 @@ fn the_heading_of_the_preview_stands_beside_that_of_the_prompt() {
         assert_eq!((head, later.0), (Some(heading), under), "it stays");
         assert_ne!(later.1, first.1, "what is under it scrolls");
     }
+}
+
+// [queue.person-answers]
+#[test]
+fn a_spoken_answer_goes_out_by_itself_when_its_last_words_have_come() {
+    let mut home = sample::busy();
+    home.needs[0].reply = Reply::Text;
+    let voice = Voice::pretend();
+    let mut parts = parts();
+    let queue = queue::Queue::default().with_voice(voice.clone(), true);
+    parts[Which::Queue as usize] = Box::new(queue);
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 0);
+    screen.resize(80, 40);
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+    for (n, code) in [Code::Down, Code::F2].into_iter().enumerate() {
+        screen.prepare();
+        screen.input(Input::Key(Key::plain(code)), 1_000 * (n as u64 + 1));
+    }
+    let hear = |screen: &mut Screen, lines: &[&str], ms| {
+        lines.iter().for_each(|line| voice.say(line));
+        screen.learned(ms);
+        screen.frame();
+    };
+    hear(&mut screen, &[r#"{"is":"listening"}"#], 3_000);
+    assert!(screen.restart_at() > 3_000, "a restart would cut them off");
+    // Nobody waits before Enter until their own words have stood there for a moment.
+    hear(&mut screen, &[r#"{"is":"words","text":"Not"}"#], 3_800);
+    let draft = r#"{"is":"draft","text":"before Monday"}"#;
+    hear(&mut screen, &[draft], 3_950);
+    let sent = press(&mut screen, Code::Enter, 4_000);
+    assert!(answered(&sent).is_empty());
+    assert_eq!(voice.now().state, State::Finishing);
+    let last = [
+        r#"{"is":"words","text":"before Monday."}"#,
+        r#"{"is":"over"}"#,
+    ];
+    hear(&mut screen, &last, 4_300);
+    let effects = screen.effects();
+    let given = effects.iter().filter_map(|effect| match effect {
+        Effect::Ask(_, HomeRequest::Answer { given, .. }) => Some(given),
+        _ => None,
+    });
+    let text = Given::Text("Not before Monday.".into());
+    assert_eq!(given.collect::<Vec<_>>(), [&text]);
+    assert_eq!(screen.restart_at(), 0);
+    // The next request has come by itself, so another Enter waits until somebody has seen it.
+    let sent = press(&mut screen, Code::Enter, 4_400);
+    assert!(answered(&sent).is_empty());
+    let sent = press(&mut screen, Code::Enter, 4_900);
+    assert_eq!(answered(&sent).len(), 1);
 }
 
 // [queue.show-all] [queue.unsure]

@@ -46,6 +46,8 @@ pub(crate) enum Hit {
     Folders,
     /// F2.
     Speak,
+    /// Shows the page with every key.
+    Keys,
     MakeDefault,
     Pick(Word),
 }

@@ -452,8 +452,7 @@ mod tests {
         all.map(|m| (m.left, m.width)).collect()
     }
 
-    // [screen.rows]
-    // [screen.wide]
+    // [screen.widths]
     #[test]
     fn a_wider_pane_adds_columns_at_the_right() {
         assert_eq!(cells(91), [(3, 87)]);

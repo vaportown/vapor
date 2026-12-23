@@ -57,6 +57,7 @@ fn instead(starts: &str, of: &str) -> (String, Option<String>) {
     (starts.into(), Some(of.into()))
 }
 
+// [prompt.models]
 #[test]
 fn enter_starts_what_stands_in_for_the_default_and_says_why() {
     let mut t = full(Family::Astra, Effort::Max);

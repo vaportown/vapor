@@ -194,6 +194,7 @@ mod tests {
         dir
     }
 
+    // [sessions.by-hand]
     #[test]
     fn only_a_pane_of_rex_is_inside_rex() {
         let read = |vars: &[(&str, &str)]| {

@@ -120,6 +120,7 @@ fn enter_starts_after_the_last_words() {
     assert!(t.head().starts_with("Claude"), "{}", t.head());
 }
 
+// [prompt.voice]
 #[test]
 fn a_word_that_nobody_said_starts_nothing() {
     let (mut t, voice) = listening("");
@@ -136,6 +137,14 @@ fn a_word_that_nobody_said_starts_nothing() {
     t.words(&voice, "");
     t.hear(&voice, OVER);
     assert_eq!(t.prompts(), ["Fix it."]);
+
+    // Nobody confirms it either way, so it stays, and the person looks at the prompt first.
+    let (mut t, voice) = listening("Fix it.");
+    t.draft(&voice, "no");
+    t.press("enter");
+    t.hear(&voice, OVER);
+    assert_eq!((t.text(), t.sent.len()), ("Fix it. no", 0));
+    assert!(!t.head().starts_with("● Voice"), "{}", t.head());
 }
 
 #[test]
@@ -152,10 +161,6 @@ fn a_problem_or_esc_after_enter_starts_nothing() {
     t.press("enter");
     t.words(&voice, "Run it.");
     t.hear(&voice, r#"{"is":"failed","why":"lost"}"#);
-    if voice.now().state != State::Off {
-        // This build doesn't know the line yet.
-        voice.cancel();
-    }
     assert_eq!((t.text(), t.sent.len()), ("Add a test. Run it.", 0));
 }
 

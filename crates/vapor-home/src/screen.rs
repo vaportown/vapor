@@ -2022,9 +2022,14 @@ impl Screen {
     /// Setup or the folder picker learned something about this computer.
     pub fn learned(&mut self, ms: u64) {
         self.ms = ms;
-        (self.by_daemon, self.stale) = (true, true);
-        let cx = self.cx(Which::Prompt);
-        self.parts[Which::Prompt as usize].changed(&self.home, &cx);
+        // What somebody says is their own doing, like a key, so Enter needn't wait after it.
+        self.by_daemon |= !self.parts.iter().any(|part| part.is_busy());
+        self.stale = true;
+        // What a thread has read or heard is for one of these two.
+        for which in [Which::Prompt, Which::Queue] {
+            let cx = self.cx(which);
+            self.parts[which as usize].changed(&self.home, &cx);
+        }
         self.welcome();
     }
 
@@ -2121,6 +2126,7 @@ impl Screen {
                 }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Keys => self.help = Some(Scroll::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
             }
         }

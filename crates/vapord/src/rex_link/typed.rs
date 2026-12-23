@@ -136,6 +136,7 @@ mod tests {
         file.into()
     }
 
+    // [sessions.by-hand]
     #[tokio::test]
     async fn what_is_typed_elsewhere_opens_in_a_tab_with_the_same_words() {
         let fake = FakeRex::new();

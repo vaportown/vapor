@@ -44,10 +44,11 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
             None => ends_in_keys(lines, cols, '›'),
         },
         ProviderKind::Antigravity => {
-            // Its footer stands under a menu as it does under the editor.
-            let is_footer = |row: &str| {
-                antigravity_screen::model_footer(row)
-                    || antigravity_screen::only_model(row)
+            // Its footer stands under a menu as it does under the editor. Only the last row can
+            // hold a model alone: above it, that is a choice.
+            let is_footer = |up: usize, row: &str| {
+                antigravity_screen::mode_footer(row)
+                    || (up == 0 && antigravity_screen::model_footer(row))
                     || ["esc to cancel", "? for shortcuts"]
                         .iter()
                         .any(|keys| starts_with_ci(row.trim_start(), keys))
@@ -57,8 +58,10 @@ pub fn menu_waits(provider: ProviderKind, lines: &[String], cols: usize) -> bool
                 .filter(|at| !is_blank(&lines[*at]))
                 .take_while(|at| !is_decorative(&lines[*at]))
                 .take(FOOTER_ROWS)
-                .filter(|at| is_footer(&lines[*at]))
-                .last();
+                .enumerate()
+                .filter(|(up, at)| is_footer(*up, &lines[*at]))
+                .last()
+                .map(|(_, at)| at);
             let menu = &lines[..footer.unwrap_or(lines.len())];
             !antigravity_screen::ends_in_editor(menu)
                 && (ends_in_keys(menu, cols, '>') || ends_in_choices(menu, '>', false))
@@ -236,6 +239,8 @@ mod tests {
         "  Field 1/1\n  Which folder?\n\n  › \n\n  enter to submit | esc to cancel";
     const CODEX_ASK: &str = "  Pick one.\n\n  › 1. One\n    2. Two\n\n  tab to add notes | enter to submit answer | esc to interrupt";
     const ANTIGRAVITY_MODELS: &str = "Switch Model\n\n> Gemini 4 Carbon  medium\n  Gemini 4 Neon    high\n\nKeyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back\n                                 Gemini 4 Carbon · medium";
+    /// With a Claude model and without a mode. A choice of this menu starts as its last row does.
+    const ANTIGRAVITY_CLAUDE_MODELS: &str = "Switch Model\n\n> Gemini 4 Carbon\n  Claude Opus 5.5 (High)\n\nKeyboard: ↑/↓ Navigate  enter Select  esc Go Back\n\n                                 Claude Opus 5.5 (High)";
     const ANTIGRAVITY_ASK: &str = "Which part first?\n\n> 1. The lid\n  2. The base\n\n↑/↓ navigate · 1-2 select · enter confirm · esc dismiss\nesc to cancel         auto · Gemini 4 Carbon · medium";
 
     fn menus() -> Vec<(ProviderKind, String)> {
@@ -257,6 +262,7 @@ mod tests {
             (Antigravity, samples::ANTIGRAVITY_FOLDER_QUESTION),
             (Antigravity, samples::ANTIGRAVITY_COMMAND_APPROVAL),
             (Antigravity, ANTIGRAVITY_MODELS),
+            (Antigravity, ANTIGRAVITY_CLAUDE_MODELS),
             (Antigravity, ANTIGRAVITY_ASK),
         ]
         .map(|(provider, menu)| (provider, menu.to_owned()))

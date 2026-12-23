@@ -461,7 +461,7 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
-    /// Speaks into the prompt. No other function key does anything.
+    /// Speaks where somebody can type. No other function key does anything.
     F2,
 }
 
@@ -531,6 +531,8 @@ pub enum Then {
     Say(String),
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].
     Edit(String),
+    /// Show the page with every key.
+    Keys,
     Quit,
 }
 
@@ -653,6 +655,11 @@ pub trait Part {
     /// An open list takes the column under the prompt only when the other parts no longer
     /// fit with it. The board belongs to the prompt and adds rows of its own.
     fn open(&self) -> bool {
+        false
+    }
+
+    /// Whether somebody can speak into this part on this machine.
+    fn hears(&self) -> bool {
         false
     }
 
