@@ -53,7 +53,7 @@ step() { # name, command...
 # The times of the new screen, which say nothing in a debug build.
 speed() {
   [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
-  step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
+  step speed cargo test --release -p vapor-home -- --ignored --nocapture
   grep -oE 'PERF_METRIC .*|The system needed .*' "$RUNNER_TEMP/speed.log" >> "$out"
 }
 
