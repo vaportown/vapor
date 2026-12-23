@@ -564,7 +564,7 @@ impl VtScreen {
             // Broken UTF-8 sequence: emit replacement and fall through to process `byte`.
             self.utf8_len = 0;
             self.utf8_expected = 0;
-            self.put_char('\u{FFFD}');
+            self.put_plain('\u{FFFD}');
         }
 
         if byte < 0x20 {
@@ -585,7 +585,7 @@ impl VtScreen {
             0x09 => self.go_to_tab(self.cursor_col / 8 + 1),
             0x00..=0x1F | 0x7F => {}
             0x20..=0x7E => {
-                self.put_char(char::from(byte));
+                self.put_plain(char::from(byte));
             }
             _ => {
                 if byte & 0xE0 == 0xC0 {
@@ -601,7 +601,7 @@ impl VtScreen {
                     self.utf8_len = 1;
                     self.utf8_expected = 4;
                 } else {
-                    self.put_char('\u{FFFD}');
+                    self.put_plain('\u{FFFD}');
                 }
             }
         }
@@ -806,6 +806,10 @@ impl VtScreen {
                 self.synchronized_since.get_or_insert(self.screen_epoch);
             }
             2026 => self.synchronized_since = None,
+            // The first one sends the cursor home and counts rows from the margin. The others
+            // clear the screen for another width, and give columns margins.
+            6 => self.unread_moves += 1,
+            3 | 69 if on => self.unread_moves += 1,
             _ => {}
         }
     }
@@ -1144,8 +1148,18 @@ impl VtScreen {
         self.bump_epoch();
     }
 
+    /// ASCII, or the sign for bytes that are no text. Everybody gives it one column.
+    fn put_plain(&mut self, ch: char) {
+        self.cluster = Cluster::ascii(Some(ch));
+        self.put(ch, Place::Own(1), 0);
+    }
+
     fn put_char(&mut self, ch: char) {
         let (place, slack) = self.cluster.add(ch);
+        self.put(ch, place, slack);
+    }
+
+    fn put(&mut self, ch: char, place: Place, slack: usize) {
         self.drift += slack;
         let columns = match place {
             Place::Own(columns) | Place::Joins(columns) => columns,
@@ -1173,6 +1187,8 @@ impl VtScreen {
             }
             Place::Nowhere => {}
         }
+        // Some terminals take one of these for the beginning of a control.
+        self.states[self.cursor_row].uneven |= matches!(ch, '\u{80}'..='\u{9f}');
         self.doubt();
     }
 
@@ -1213,7 +1229,7 @@ impl VtScreen {
         let cells = self.cursor_col..self.cursor_col + text.len();
         let halves = self.split(row, cells.start) | self.split(row, cells.end);
         let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
-        self.states[row].mixed |= text.contains(&WIDE_END);
+        self.states[row].mixed |= text.len() > 1;
         for (cell, ch) in self.grid[row][cells.clone()].iter_mut().zip(text) {
             changes += u64::from(*cell != *ch);
             *cell = *ch;
@@ -1352,8 +1368,8 @@ mod kani_proofs {
         };
     }
 
-    // The next two hold together for any two bytes. A parser state that is a constant keeps
-    // the verifier away from the controls that two bytes can't finish.
+    // The next three hold together for any two bytes. A parser state that is a constant keeps
+    // the verifier away from what two bytes can't finish.
     // [terminal.safe]
     #[kani::proof]
     #[kani::unwind(5)]
@@ -1367,8 +1383,8 @@ mod kani_proofs {
         let mut rest = &bytes[..];
         let prev_epoch = screen.screen_epoch;
         screen.feed_next(&mut rest);
-        kani::assume(screen.state == ParserState::Ground);
-        screen.state = ParserState::Ground;
+        kani::assume(screen.state == ParserState::Ground && screen.utf8_len == 0);
+        (screen.state, screen.utf8_len) = (ParserState::Ground, 0);
         screen.feed_next(&mut rest);
         kani::cover!(
             screen.screen_epoch > prev_epoch,
@@ -1398,6 +1414,60 @@ mod kani_proofs {
             "escape moves the rows down"
         );
 
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_character_of_several_bytes_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.utf8_buf[0] = kani::any();
+        screen.utf8_len = 1;
+        screen.utf8_expected = kani::any_where(|bytes| (2..=4).contains(bytes));
+        let prev_epoch = screen.screen_epoch;
+        screen.feed_byte(kani::any());
+        kani::cover!(
+            screen.grid[0][1] == WIDE_END,
+            "two bytes make a wide character"
+        );
+
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    /// Any character with any width, behind another one at the end of the last row.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_character_of_any_width_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.cursor_row = 1;
+        screen.put_plain('X');
+        screen.wraps = kani::any();
+        let prev_epoch = screen.screen_epoch;
+        screen.put_char(kani::any());
+        kani::cover!(
+            screen.grid[0][0] == 'X' && screen.grid[1][1] == WIDE_END,
+            "a wide character begins in the next row"
+        );
+        kani::cover!(
+            !screen.states[1].marks.is_empty(),
+            "a mark joins the character before it"
+        );
+        assert_invariants(&screen, rows, cols, max_scrollback);
+
+        // The row with the mark leaves the screen.
+        screen.scroll_up(2);
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
     }
@@ -1816,6 +1886,7 @@ mod tests {
             // Back by columns and rows, and parts of the screen erased.
             ("\x1b[3j\x1b[2k", 2),
             ("\x1b[?2J\x1b[?K\x1b[1;1;2;2$z", 3),
+            ("\x1b[?6h\x1b[?6l\x1b[?3;69h\x1b[?3;69l", 4),
             // These are known, or belong to the keyboard, colours, and modes.
             (
                 "\x1b[2;3r\x1b7one\x1b8\x1bD\x1bE\x1b[3a\x1b[s\x1b[u\x1b[2L\x1b[2M",

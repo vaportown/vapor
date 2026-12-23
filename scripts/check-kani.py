@@ -26,6 +26,12 @@ EXPECTED = {
     "screen::kani_proofs::proof_escaped_byte_invariants": (
         "escape moves the rows down",
     ),
+    "screen::kani_proofs::proof_character_of_several_bytes_invariants": (
+        "two bytes make a wide character",
+    ),
+    "screen::kani_proofs::proof_character_of_any_width_invariants": (
+        "a wide character begins in the next row", "a mark joins the character before it",
+    ),
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
     ),
