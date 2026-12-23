@@ -3740,9 +3740,27 @@ impl DaemonState {
         {
             self.probe_before_cross_provider(&req).await;
         }
+        let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
+            // A live lease identifies a move even for wrappers predating the
+            // setting. Initial placement can also have exclusions.
+            if !switching
+                && let Some(own) = ledger
+                    .leases()
+                    .find(|lease| lease.session_id == req.session_id && lease.expires_at_secs > now)
+            {
+                if req.provider != own.provider || req.exclude_accounts.contains(&own.account_id) {
+                    return Ok(None);
+                }
+                req.allow_cross_provider = false;
+                req.exclude_accounts = ledger
+                    .accounts()
+                    .filter(|account| account.id != own.account_id)
+                    .map(|account| account.id.clone())
+                    .collect();
+            }
             if self.usage_notes().same_client() {
                 // Older wrappers request another provider directly, with fallback off.
                 if ledger.leases().any(|lease| {
@@ -4594,6 +4612,54 @@ mod tests {
                     .contains_key("mission_reserve")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn switch_logins_off_keeps_old_wrappers_on_their_login_but_allows_new_sessions() {
+        use vapor_proto::settings::Setting::SwitchLogins;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state =
+            DaemonState::new(Default::default(), None, None).with_home_dir(dir.path().to_owned());
+        let now = DaemonState::now_secs();
+        let own = metered_account(&state, "codex:a", now).await;
+        let mut req = AcquireLeaseRequest {
+            session_id: vapor_proto::SessionId("existing".into()),
+            host_id: state.host_id().clone(),
+            provider: ProviderKind::Codex,
+            tier: vapor_proto::ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        state.acquire_lease(req.clone()).await.unwrap().unwrap();
+        let spare = metered_account(&state, "codex:b", now).await;
+        crate::settings::set(&state, [(SwitchLogins, false)].into(), false)
+            .await
+            .unwrap();
+        req.exclude_accounts.push(own.id);
+        assert!(state.acquire_lease(req.clone()).await.unwrap().is_none());
+        assert!(
+            state
+                .acquire_from(req.clone(), true, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut new = req.clone();
+        new.session_id = vapor_proto::SessionId("new".into());
+        let lease = state.acquire_lease(new).await.unwrap().unwrap();
+        assert_eq!(lease.account_id, spare.id);
+        state.release_lease(lease.token).await.unwrap();
+        crate::settings::set(&state, [(SwitchLogins, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.acquire_lease(req).await.unwrap().unwrap().account_id,
+            spare.id
+        );
     }
 
     #[tokio::test]
