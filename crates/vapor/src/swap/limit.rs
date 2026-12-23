@@ -22,7 +22,6 @@ pub(super) struct CodexLimit {
 pub(super) struct LimitLatch {
     /// Only the next walk for this refusal and this input may use the reserve.
     pub(super) reserve_at: Option<(u64, ScreenClassification)>,
-    pub(super) checkpoint: Option<stage::SwitchCheckpoint>,
     pub(super) startup_retry: StartupRetry,
     /// The line about the wait that Vapor wrote last into the pane.
     pub(super) said: String,
@@ -174,23 +173,6 @@ pub(super) enum LimitHold {
 }
 
 impl LimitLatch {
-    // A redraw, failed start or parked pool can all cause another walk
-    // for this same refusal. Keep its original evidence until new work.
-    pub(super) fn check_request(&mut self, revision: Option<&stage::TranscriptRevision>) -> bool {
-        if let Some(before) = &self.checkpoint {
-            let Some(current) = revision else {
-                return false;
-            };
-            match before.compare(current) {
-                stage::TranscriptChange::Unchanged => return true,
-                stage::TranscriptChange::Appended => {}
-                stage::TranscriptChange::Rewritten => return false,
-            }
-        }
-        self.checkpoint = revision.map(stage::TranscriptRevision::for_switch);
-        true
-    }
-
     pub(super) fn stop_switch(
         &mut self,
         notice: &str,

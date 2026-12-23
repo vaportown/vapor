@@ -1783,14 +1783,14 @@ fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
         {"text": "<task-notification>done</task-notification>", "typed": false},
     ]))
     .unwrap();
-    let typed = |waiting: &[claude::Waiting], same| -> Vec<String> {
-        recap::waiting(waiting, same)
+    let typed = |waiting: &[claude::Waiting], in_the_handoff: &[_]| -> Vec<String> {
+        recap::waiting(waiting, in_the_handoff)
             .map(|prompt| prompt.text)
             .collect()
     };
     // The file for another client holds what is not from the person.
-    assert_eq!(typed(&waiting, false), ["Also cover the timeout."]);
-    let both = typed(&waiting, true);
+    assert_eq!(typed(&waiting, &waiting), ["Also cover the timeout."]);
+    let both = typed(&waiting, &[]);
     assert_eq!(both[0], "Also cover the timeout.");
     assert!(both[1].starts_with("Vapor: ") && both[1].contains("The person did not write it."));
     assert!(both[1].ends_with(&waiting.pop().unwrap().text));

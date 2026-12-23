@@ -516,6 +516,8 @@ pub struct RunnerConfig {
     /// Start on this login, and never on another one in its place. Later swaps follow the
     /// usual policy.
     pub first_login: Option<AccountId>,
+    /// A worker of a mission. It leaves a login that is billed per token to the person.
+    pub worker: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -599,6 +601,7 @@ impl RunnerConfig {
             allow_cross_provider: true,
             pin_initial_provider: false,
             first_login: None,
+            worker: false,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -869,8 +872,6 @@ struct Launch {
 }
 
 const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
-const CHANGED_REQUEST: &str =
-    "The conversation changed during the switch. Check the original request before continuing.";
 
 impl LivePty {
     fn spawn(
@@ -3206,8 +3207,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let (initial_lease, active) = match &handover {
             Some(handed) => self.adopt_handed(handed)?,
             None => {
-                self.name_what_continues();
-                self.lease_and_spawn()?
+                let notice = self.name_what_continues()?;
+                let (lease, mut active) = self.lease_and_spawn()?;
+                active.launch_notice = active.launch_notice.or(notice);
+                (lease, active)
             }
         };
         self.run_active(host_out, host_in, handover, initial_lease, active)
@@ -4669,17 +4672,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if !router.input_current(input_at_detection) {
                     continue;
                 }
-                if !limit.check_request(source_revision.as_ref()) {
-                    self.switch_missed(&active, &mut limit, SwitchMissedWhy::Record);
-                    limit.stop_switch(
-                        CHANGED_REQUEST,
-                        router.enters() + active.enters_written.get(),
-                        advisory_only,
-                        &mut tracker,
-                        &mut host_out,
-                    )?;
-                    continue;
-                }
+                // Each walk decides on the conversation as it is now.
+                let checkpoint = source_revision
+                    .as_ref()
+                    .map(stage::TranscriptRevision::for_switch);
                 if unknown_start {
                     completed = None;
                 }
@@ -4972,7 +4968,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     waiting: &window.as_ref().map(|w| w.waiting()).unwrap_or_default(),
                     agy_snapshot: agy_snapshot.as_ref(),
                     forward: prior,
-                    checkpoint: limit.checkpoint.as_ref(),
+                    checkpoint: checkpoint.as_ref(),
                     source: stage::HandoffSource {
                         path: active_conversation.as_deref(),
                         action,
@@ -5214,6 +5210,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if !own_ready && before_lease.allows_switch(&self.config, false) {
                             let why = if matches!(delivery, SwitchDelivery::NoAnswer) {
                                 SwitchMissedWhy::NoAnswer
+                            } else if matches!(delivery, SwitchDelivery::Changed) {
+                                SwitchMissedWhy::Record
                             } else if misses.iter().any(|(_, miss)| *miss != SwitchMiss::Limited) {
                                 SwitchMissedWhy::NotStarted
                             } else {
@@ -6818,6 +6816,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::EmitOsc7501 { .. } | RotationEffect::ShowInlineNotice { .. }
                     if outcome == WalkOutcome::Withdrawn
                         && (active.eof_seen
+                            || matches!(delivered, SwitchDelivery::Changed)
                             || is_limit_state(ScreenView::read(active).classification)
                                 .is_some()) => {}
                 RotationEffect::EmitOsc7501 { status, message } => {
@@ -7252,7 +7251,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     } else {
                         outcome = WalkOutcome::Withdrawn;
                         if rewritten && still_limited {
-                            delivered = SwitchDelivery::Stopped(CHANGED_REQUEST);
+                            self.note_miss(String::new(), SwitchMiss::Changed);
+                            delivered = SwitchDelivery::Changed;
                         } else if (transcript_advanced
                             && active.provider != ProviderKind::Antigravity)
                             || (still_limited && agy_changed)
@@ -7309,7 +7309,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             !word_to_go_on || text.is_some()
                         });
                     }
-                    deliver_prompts.extend(recap::waiting(evidence.waiting, goes_on));
                     // Keep a second refusal from bouncing back to the picker.
                     // This exclusion belongs to this wrapper only, after commit.
                     if evidence.warning {
@@ -7332,6 +7331,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
                     active.opening_history = active.opening_history.map(|_| router.enters());
                     turn = None;
+
+                    // The previous client gets no more messages. What reached it after the copy
+                    // was made is only in its own file.
+                    let copy = provider_config_dir(&active.account, ProviderKind::Claude)
+                        .zip(evidence.source.path)
+                        .and_then(|(profile, own)| {
+                            let project = own.parent()?.file_name()?;
+                            Some(
+                                profile
+                                    .join("projects")
+                                    .join(project)
+                                    .join(own.file_name()?),
+                            )
+                        });
+                    let messages = match evidence.checkpoint {
+                        Some(seal) => seal.waiting(evidence.waiting, copy.as_deref()),
+                        None => evidence.waiting.to_vec(),
+                    };
+                    let in_the_handoff: &[_] = if goes_on { &[] } else { evidence.waiting };
+                    deliver_prompts.extend(recap::waiting(&messages, in_the_handoff));
 
                     let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
                     // Only a finished turn leaves nothing to type, unless the person wants that.
@@ -7485,6 +7504,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             )?;
         }
         before_lease.limited_models = limited_models;
+        // The limit stands, so the session waits for its next try as after any other walk.
+        if matches!(delivered, SwitchDelivery::Changed) {
+            outcome = WalkOutcome::Exhausted;
+        }
         Ok((outcome, delivered, before_lease))
     }
 
@@ -7594,6 +7617,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             let mut request = req.clone();
+            // A worker starts on such a login by its name, and opens again on its own.
+            let not_for_it = before.accounts.iter().filter(|login| {
+                own_login.as_ref() != Some(&login.id) && before.person_only(&self.config, login)
+            });
+            let not_for_it = not_for_it.map(|login| login.id.clone());
+            request.exclude_accounts.extend(not_for_it);
             if let Some(own) = &own {
                 let others = before.accounts.iter().map(|login| &login.id);
                 let others = others.filter(|id| *id != own).cloned();
@@ -9144,6 +9173,8 @@ enum SwitchDelivery {
     },
     /// The original log changed while the replacement was starting.
     RecheckLog,
+    /// It was edited, and the limit still stands.
+    Changed,
     /// No other login can fix this refusal. Leave the original client in charge.
     Stopped(&'static str),
     /// The pool did not say which login has room.
@@ -10541,6 +10572,8 @@ enum SwitchMiss {
     Asks(StartQuestion, String),
     /// The pool did not say which login has room, so this names none.
     NoAnswer,
+    /// The conversation was edited while the client started. It names no login either.
+    Changed,
 }
 
 impl SwitchMiss {
@@ -10592,7 +10625,8 @@ fn rotation_wait_notice(
         sentences.push(reason.to_owned());
     }
     if !own_ready {
-        let at_once = retry == Some(StartupRetry::QUICK);
+        let changed = misses.iter().any(|(_, m)| *m == SwitchMiss::Changed);
+        let at_once = retry == Some(StartupRetry::QUICK) && !changed;
         let failed = misses.iter().any(|(_, m)| *m == SwitchMiss::StartupFailed);
         let asks = misses.iter().find_map(|(login, miss)| match miss {
             SwitchMiss::Asks(question, _) => {
@@ -10600,7 +10634,9 @@ fn rotation_wait_notice(
             }
             _ => None,
         });
-        if at_once && failed {
+        if changed {
+            sentences.push("The conversation changed during the switch.".into());
+        } else if at_once && failed {
             sentences.push("A replacement failed to start.".into());
         } else if let Some(question) = asks {
             sentences.push(question);
@@ -10673,6 +10709,9 @@ fn rotation_failed_headline(
         many => outcomes.push(format!("{} are at their limits too", series(many))),
     }
     outcomes.extend(without_prompt(misses));
+    if misses.iter().any(|(_, miss)| *miss == SwitchMiss::Changed) {
+        outcomes.push("the conversation changed during the switch".into());
+    }
     let mut commands = Vec::new();
     for (login, miss) in misses {
         if let SwitchMiss::Asks(question, command) = miss {
@@ -11154,6 +11193,7 @@ mod tests {
     mod replies;
     mod second_look;
     mod wish;
+    mod worker;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
@@ -11830,7 +11870,6 @@ mod tests {
 
     const SET: LimitLatch = LimitLatch {
         reserve_at: None,
-        checkpoint: None,
         startup_retry: StartupRetry::NONE,
         said: String::new(),
         codex_limit: Some(CodexLimit {
@@ -11968,7 +12007,7 @@ mod tests {
         let id = SessionId("stopped".into());
         let mut tracker = StatusTracker::new(id, Instant::now(), Pace::default());
         LimitLatch::default()
-            .stop_switch(CHANGED_REQUEST, 0, false, &mut tracker, &mut io::sink())
+            .stop_switch(MISSING_FOLDER, 0, false, &mut tracker, &mut io::sink())
             .unwrap();
         assert_eq!(tracker.hold_kind(), Some(AttentionKind::Error));
     }
@@ -20251,6 +20290,20 @@ esac
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &refused),
             "Codex usage limit reached. Vapor could not ask for another login."
+        );
+        // The first retry is soon and the others are late. The line is the same, so it is
+        // written once.
+        let changed = tried(&[("work", SwitchMiss::Limited), ("", SwitchMiss::Changed)]);
+        for retry in [StartupRetry::QUICK, wait] {
+            assert_eq!(
+                rotation_wait_notice(wait, &changed, false, Some(retry)),
+                "\r\n[vapor] The conversation changed during the switch. Vapor keeps trying.\r\n"
+            );
+        }
+        assert_eq!(
+            rotation_failed_headline("Codex usage limit reached", None, &changed),
+            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+             and the conversation changed during the switch."
         );
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed),

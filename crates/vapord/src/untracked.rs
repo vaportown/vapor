@@ -73,11 +73,9 @@ fn profiles(home: &Path, harnesses: &[(&AccountRecord, PathBuf)]) -> Vec<PathBuf
     profiles
 }
 
-/// Follows conversation `id` to the copy with the newest message. Returns the ID, that of the
-/// copy that was made of it, and so on.
-pub(crate) fn goes_on(home: &Path, accounts: &[AccountRecord], id: &str) -> Option<Vec<String>> {
-    let profiles = profiles(home, &harnesses(home, accounts));
-    Some(claude::goes_on(&profiles, id)?.ids)
+/// Follows conversation `id` through its copies to where it goes on.
+pub(crate) fn goes_on(home: &Path, accounts: &[AccountRecord], id: &str) -> Vec<claude::Place> {
+    claude::goes_on(&profiles(home, &harnesses(home, accounts)), id, false)
 }
 
 /// What a session on `login` went on in, when its record still has conversation `id`. The
