@@ -265,7 +265,6 @@ mod tests {
         let paths = Paths {
             consent: dir.join("config/telemetry.json"),
             state_dir: dir.join("state"),
-            cloud: dir.join("config/cloud.json"),
         };
         Recorder::new(context, paths, Vec::new(), false)
     }

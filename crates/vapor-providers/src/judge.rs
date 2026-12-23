@@ -18,7 +18,7 @@ use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, LazyLock, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,8 +37,6 @@ use crate::claude_usage::{CLAUDE_USAGE_FLAGS, PrivateTempDir, read_bounded};
 pub mod agent;
 mod reply;
 pub(crate) use reply::decode as strict_frame;
-mod startup;
-pub use startup::ReviewClock;
 
 /// One client and model that may judge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -347,13 +345,6 @@ pub const API_KEY_VARS: [&str; 15] = [
     "CLAUDE_CODE_USE_VERTEX",
 ];
 
-// Standalone callers share a process slot. A wrapper owns a private slot so
-// policy changes, hand-offs, and teardown cannot affect a different session.
-static STANDBY: LazyLock<JudgeStandby> = LazyLock::new(|| JudgeStandby {
-    current: Some(Arc::new(|| true)),
-    slot: Arc::new(Mutex::new(StandbySlot::empty())),
-});
-
 type Preparation<W> = Box<dyn FnOnce() -> Option<W> + Send>;
 type Current = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -453,7 +444,6 @@ impl Drop for JudgeStandby {
 /// A review keeps the activation it started with, including across account lookup.
 #[derive(Clone)]
 pub struct StandbyTicket {
-    clock: Option<ReviewClock>,
     slot: Weak<Mutex<StandbySlot<StandbyWorker>>>,
     generation: u64,
     current: Option<Current>,
@@ -465,7 +455,6 @@ impl JudgeStandby {
     #[must_use]
     pub fn ticket(&self) -> StandbyTicket {
         StandbyTicket {
-            clock: None,
             slot: Arc::downgrade(&self.slot),
             generation: self.slot.lock().map_or(0, |s| s.generation),
             current: self.current.clone(),
@@ -675,26 +664,13 @@ struct AgyBrainCleanup {
 // cancellation and early pipe errors, go through the same cleanup path.
 struct ReviewProcess {
     child: Child,
-    output_clock: Option<ReviewClock>,
     agy_cleanup: Option<AgyBrainCleanup>,
 }
 
 impl ReviewProcess {
-    #[cfg(test)]
     fn spawn(command: &mut Command) -> io::Result<Self> {
-        Self::start(command, None)
-    }
-
-    fn start(command: &mut Command, clock: Option<&ReviewClock>) -> io::Result<Self> {
-        let command = vapor_os::process::own_group(command);
-        let output_clock = clock.and_then(|c| c.begin(Instant::now()));
-        let child = command.spawn();
-        if let Some(c) = &output_clock {
-            c.returned(Instant::now(), child.is_ok());
-        }
         Ok(Self {
-            child: child?,
-            output_clock,
+            child: vapor_os::process::own_group(command).spawn()?,
             agy_cleanup: None,
         })
     }
@@ -760,12 +736,6 @@ struct StandbyWorker {
     _dir: PrivateTempDir,
 }
 
-/// Retire the standalone standby and its pending replacement. Session owners
-/// retire their own workers on drop.
-pub fn shutdown_standby() {
-    STANDBY.clear();
-}
-
 /// The harness a judge runs on for `provider`: a ready one enrolled on this host, other
 /// than `session` when there is another. `local` says whether a harness is enrolled here.
 fn judge_harnesses<'a>(
@@ -784,20 +754,6 @@ fn judge_harnesses<'a>(
         .clone()
         .filter(move |account| Some(&account.id) != session)
         .chain(eligible.filter(move |account| Some(&account.id) == session))
-}
-
-/// Pre-warms a single-use standby judge worker in the background for the first ready
-/// `stream-json` harness (Claude or Antigravity) so the first approval request skips CLI
-/// cold start.
-pub fn prewarm_judge(
-    config: &JudgeConfig,
-    accounts: &[AccountRecord],
-    session: Option<&AccountId>,
-) {
-    let ticket = STANDBY.ticket();
-    if let Some(choice) = standby_choice(config, accounts, session) {
-        ticket.schedule(move || Some(choice), Some);
-    }
 }
 
 fn standby_choice(
@@ -847,25 +803,6 @@ fn select_standby(
     None
 }
 
-/// Tries each configured judge in order. Eligible judges share one timeout plus
-/// up to 15 seconds for fallback. Each gets at most its configured timeout. A quick failure leaves time
-/// for another harness. Slow attempts can use the share before every harness runs.
-/// The session's own harness comes last for each judge.
-///
-/// # Errors
-/// Every judge failed: had no ready harness, failed, timed out, or did not answer with a
-/// verdict. The error lists each failure.
-pub fn run_judge(
-    config: &JudgeConfig,
-    accounts: &[AccountRecord],
-    session: Option<&AccountId>,
-    prompt: &str,
-) -> Result<(Verdict, ApprovalJudge), String> {
-    STANDBY
-        .ticket()
-        .run_judge(config, accounts, session, prompt)
-}
-
 /// Why no reviewer supplied a usable verdict. Keep the cause separate
 /// from the explanation, which may contain text from the reviewer.
 #[derive(Debug, PartialEq, Eq)]
@@ -913,36 +850,18 @@ type Attempt<T = Verdict> = Result<T, ReviewFailure>;
 /// # Errors
 /// Returns [`ReviewFailure`] if cancelled, timed out, or no eligible judge produced a valid
 /// [`FollowupVerdict`].
-pub fn run_followup_judge_while(
+pub fn run_followup_judge(
     config: &JudgeConfig,
     accounts: &[AccountRecord],
     session: Option<&AccountId>,
     prompt: &str,
     deadline: Option<Instant>,
     current: impl Fn() -> bool,
-) -> FollowupReviewResult {
-    run_followup_judge_observed(config, accounts, session, prompt, deadline, current, || {})
-}
-
-/// Like [`run_followup_judge_while`], with a local observation just before
-/// each eligible judge runs. No account, prompt or result enters the callback.
-///
-/// # Errors
-/// Returns the same failures as [`run_followup_judge_while`].
-pub fn run_followup_judge_observed(
-    config: &JudgeConfig,
-    accounts: &[AccountRecord],
-    session: Option<&AccountId>,
-    prompt: &str,
-    deadline: Option<Instant>,
-    current: impl Fn() -> bool,
-    mut attempt: impl FnMut(),
 ) -> FollowupReviewResult {
     let active = || deadline.is_none_or(|end| Instant::now() < end) && current();
     let review = Review {
         current: &active,
         deadline,
-        clock: None,
     };
     review.check()?;
     let installation = std::env::var_os("HOME")
@@ -969,7 +888,6 @@ pub fn run_followup_judge_observed(
         Vec::new(),
         pool,
         |choice, account, timeout| {
-            attempt();
             run_one_followup(
                 choice,
                 account,
@@ -984,13 +902,6 @@ pub fn run_followup_judge_observed(
 }
 
 impl StandbyTicket {
-    /// Measure this request only. Preparing the next worker is independent.
-    #[must_use]
-    pub fn with_clock(mut self, clock: Option<ReviewClock>) -> Self {
-        self.clock = clock;
-        self
-    }
-
     /// Limit this request to the time left on its caller's clock. The next
     /// ticket gets its own deadline, even if it uses the same warm worker.
     #[must_use]
@@ -999,42 +910,18 @@ impl StandbyTicket {
         self
     }
 
-    /// Run the configured judges in order. A missed or disabled standby uses
-    /// the ordinary isolated review path.
+    /// Run the configured judges in order. A missed or disabled standby uses the ordinary
+    /// isolated review path. Eligible judges share one timeout plus up to 15 seconds for
+    /// fallback. Each gets at most its configured timeout. A quick failure leaves time for
+    /// another harness. Slow attempts can use the share before every harness runs. The
+    /// session's own harness comes last for each judge.
+    ///
+    /// The review stops when the caller releases the request or the session replaces this
+    /// activation. The check never holds a policy lock over I/O.
     ///
     /// # Errors
-    /// Returns the same failures as [`run_judge`] when no judge can answer.
-    pub fn run_judge(
-        &self,
-        config: &JudgeConfig,
-        accounts: &[AccountRecord],
-        session: Option<&AccountId>,
-        prompt: &str,
-    ) -> Result<(Verdict, ApprovalJudge), String> {
-        self.run_judge_while(config, accounts, session, prompt, || true)
-    }
-
-    /// Stop the review when the caller releases the request or the session
-    /// replaces this activation. The check never holds a policy lock over I/O.
-    ///
-    /// # Errors
-    /// Returns an error when the request leaves review or no judge can answer.
-    pub fn run_judge_while(
-        &self,
-        config: &JudgeConfig,
-        accounts: &[AccountRecord],
-        session: Option<&AccountId>,
-        prompt: &str,
-        current: impl Fn() -> bool,
-    ) -> Result<(Verdict, ApprovalJudge), String> {
-        self.review_while(config, accounts, session, prompt, current)
-            .map_err(ReviewFailure::into_message)
-    }
-
-    /// Keep the cause when the caller needs to distinguish a missed deadline.
-    ///
-    /// # Errors
-    /// Returns a failure if the review ends without a timely verdict.
+    /// Every judge failed: had no ready harness, failed, timed out, or did not answer with a
+    /// verdict. The error lists each failure and tells a missed deadline apart.
     pub fn review_while(
         &self,
         config: &JudgeConfig,
@@ -1055,7 +942,6 @@ impl StandbyTicket {
         let review = Review {
             current: &active,
             deadline: self.deadline,
-            clock: self.clock.as_ref(),
         };
         review.check()?;
         let installation = std::env::var_os("HOME")
@@ -1089,7 +975,6 @@ impl StandbyTicket {
 struct Review<'a> {
     current: &'a dyn Fn() -> bool,
     deadline: Option<Instant>,
-    clock: Option<&'a ReviewClock>,
 }
 
 const INPUT_CLOSED: &str = "the reviewer closed its input";
@@ -1107,14 +992,12 @@ impl<'a> Review<'a> {
         Self {
             current,
             deadline: None,
-            clock: None,
         }
     }
 
     const ALWAYS: Review<'static> = Review {
         current: &|| true,
         deadline: None,
-        clock: None,
     };
 
     fn check(self) -> Result<(), String> {
@@ -1459,7 +1342,7 @@ fn run_one_followup(
         }
         ProviderKind::Antigravity => {
             let deadline = Instant::now() + timeout;
-            let mut worker = spawn_standby(choice, account, None)?;
+            let mut worker = spawn_standby(choice, account)?;
             let payload = serde_json::json!({
                 "event": "user",
                 "message": { "content": prompt },
@@ -1514,11 +1397,7 @@ fn run_one(
     Ok(verdict)
 }
 
-fn spawn_standby(
-    choice: &JudgeChoice,
-    account: &AccountRecord,
-    clock: Option<&ReviewClock>,
-) -> Result<StandbyWorker, String> {
+fn spawn_standby(choice: &JudgeChoice, account: &AccountRecord) -> Result<StandbyWorker, String> {
     let dir = PrivateTempDir::create()?;
     let work = dir.path().join("work");
     fs::create_dir(&work).map_err(|e| format!("cannot create the helper's folder: {e}"))?;
@@ -1541,12 +1420,11 @@ fn spawn_standby(
     for (key, value) in &spec.env {
         command.env(key, value);
     }
-    let process = ReviewProcess::start(
+    let process = ReviewProcess::spawn(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
-        clock,
     )
     .map_err(|e| format!("cannot start `{}`: {e}", spec.program))?;
     let (mut process, agy_session_id) = if choice.provider == ProviderKind::Antigravity {
@@ -1587,7 +1465,7 @@ struct PendingFrame {
 }
 
 struct StandbyReader<'a> {
-    stdout: startup::Output<ChildStdout>,
+    stdout: ChildStdout,
     review: Review<'a>,
     deadline: Instant,
     provider: ProviderKind,
@@ -1620,7 +1498,7 @@ impl StandbyReader<'_> {
         loop {
             let left = self.remaining()?;
             let readable = |timeout| {
-                vapor_os::process::wait_readable(&self.stdout.0, timeout)
+                vapor_os::process::wait_readable(&self.stdout, timeout)
                     .map_err(|_| "cannot check the reviewer's output")
             };
             if let Some(frame) = &mut self.pending {
@@ -1851,7 +1729,7 @@ impl StandbyWorker {
         let delivery = review.start_delivery(stdin, line, deadline, Some(gate))?;
         let agy_session = self.agy_session_id.as_deref();
         StandbyReader {
-            stdout: startup::Output(stdout, self.process.output_clock.take()),
+            stdout,
             review,
             deadline,
             provider: self.choice.provider,
@@ -1955,7 +1833,7 @@ impl StandbyTicket {
                 if !current() {
                     return None;
                 }
-                spawn_standby(&choice, &account, None).ok()
+                spawn_standby(&choice, &account).ok()
             })
         });
         let start = slot
@@ -1980,13 +1858,7 @@ impl StandbyTicket {
             }
             state.ready.take()?
         };
-        if !worker.alive() {
-            return None;
-        }
-        if let Some(clock) = &self.clock {
-            clock.standby();
-        }
-        Some(worker)
+        worker.alive().then_some(worker)
     }
 }
 
@@ -2033,7 +1905,7 @@ fn run_agy_warm_or_cold(
         Some(worker) => worker,
         None => {
             review.check()?;
-            spawn_standby(choice, account, review.clock)?
+            spawn_standby(choice, account)?
         }
     };
     let payload = serde_json::json!({
@@ -2731,12 +2603,11 @@ fn run_decoded_with<'a, T, P: PartialEq + Send + 'static>(
 ) -> Attempt<T> {
     review.check()?;
     let deadline = Instant::now() + timeout;
-    let mut process = ReviewProcess::start(
+    let mut process = ReviewProcess::spawn(
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
-        review.clock,
     )
     .map_err(|e| {
         format!(
@@ -2747,10 +2618,7 @@ fn run_decoded_with<'a, T, P: PartialEq + Send + 'static>(
     let child = &mut process.child;
     review.check()?;
     let stdin = child.stdin.take().ok_or("no input pipe")?;
-    let stdout = startup::Output(
-        child.stdout.take().ok_or("no output pipe")?,
-        process.output_clock.take(),
-    );
+    let stdout = child.stdout.take().ok_or("no output pipe")?;
     let mut stderr = child.stderr.take().ok_or("no error pipe")?;
     let (sent_diagnostic, diagnostic) = mpsc::channel();
     thread::spawn(move || {
@@ -3078,29 +2946,6 @@ fn isolated_codex_argv(model: Option<&str>, schema_path: Option<&Path>) -> Vec<S
     }
     argv.push("-".into());
     argv
-}
-
-/// The verdict text inside a client's JSON envelope: its structured output when it has one,
-/// else its result or response text. Output that is not an envelope is returned as is.
-#[must_use]
-pub fn answer_text(output: &str) -> String {
-    match serde_json::from_str::<Value>(output) {
-        Ok(value) if value.is_object() && value.get("decision").is_none() => envelope_text(&value),
-        _ => output.to_string(),
-    }
-}
-
-fn envelope_text(envelope: &Value) -> String {
-    if envelope.get("decision").is_some() {
-        return envelope.to_string();
-    }
-    if let Some(structured @ Value::Object(_)) = envelope.get("structured_output") {
-        return structured.to_string();
-    }
-    ["result", "response"]
-        .iter()
-        .find_map(|key| envelope.get(*key).and_then(Value::as_str))
-        .map_or_else(String::new, str::to_string)
 }
 
 #[cfg(test)]
@@ -4413,6 +4258,14 @@ mod tests {
         assert!(unused.slot.upgrade().is_none());
     }
 
+    /// What a review says that finds no harness to run on.
+    fn refusal(ticket: &StandbyTicket, config: &JudgeConfig) -> String {
+        ticket
+            .review_while(config, &[], None, "fixture", || true)
+            .unwrap_err()
+            .into_message()
+    }
+
     #[test]
     fn an_expired_review_leaves_the_next_ticket_usable() {
         let owner = JudgeStandby::default();
@@ -4423,18 +4276,10 @@ mod tests {
             judges: Vec::new(),
             ..JudgeConfig::default()
         };
-        assert_eq!(
-            expired
-                .run_judge(&config, &[], None, "fixture")
-                .unwrap_err(),
-            "The request left review."
-        );
+        assert_eq!(refusal(&expired, &config), "The request left review.");
         assert_eq!(next.generation, expired.generation);
         assert!(next.deadline.is_none());
-        assert_eq!(
-            next.run_judge(&config, &[], None, "fixture").unwrap_err(),
-            "no judge is configured"
-        );
+        assert_eq!(refusal(&next, &config), "no judge is configured");
     }
 
     #[test]
@@ -4447,10 +4292,7 @@ mod tests {
             judges: vec![],
             ..JudgeConfig::default()
         };
-        assert_eq!(
-            ticket.run_judge(&config, &[], None, "fixture").unwrap_err(),
-            "The request left review."
-        );
+        assert_eq!(refusal(&ticket, &config), "The request left review.");
     }
 
     #[test]
@@ -4464,23 +4306,16 @@ mod tests {
             local_ml: false,
             ..JudgeConfig::default()
         };
-        let error = standby
-            .ticket()
-            .run_judge(&config, &[], None, "fixture")
-            .unwrap_err();
-        assert_eq!(error, "The request left review.");
+        assert_eq!(
+            refusal(&standby.ticket(), &config),
+            "The request left review."
+        );
         standby.current = Some(Arc::new(|| true));
         let ticket = standby.ticket();
         standby.disable();
+        assert_eq!(refusal(&ticket, &config), "The request left review.");
         assert_eq!(
-            ticket.run_judge(&config, &[], None, "fixture").unwrap_err(),
-            "The request left review."
-        );
-        assert_eq!(
-            standby
-                .ticket()
-                .run_judge(&config, &[], None, "fixture")
-                .unwrap_err(),
+            refusal(&standby.ticket(), &config),
             "no judge is configured"
         );
     }
@@ -4799,7 +4634,6 @@ mod tests {
                 Review {
                     current: &current,
                     deadline: Some(deadline),
-                    clock: None,
                 },
                 vec![],
                 |_| std::iter::once((&fixture, false)),
@@ -5015,27 +4849,6 @@ mod tests {
         .unwrap();
         assert_eq!(tried, ["claude:limited", "claude:available"]);
         assert_eq!(judge.account_id, accounts[2].id);
-    }
-
-    #[test]
-    fn envelopes_yield_the_verdict_text() {
-        let structured = r#"{"status":"SUCCESS","response":"{\"decision\":\"approve\",\"rationale\":\"x\"}\n","structured_output":{"decision":"approve","rationale":"x"}}"#;
-        assert_eq!(
-            parse_verdict(&answer_text(structured)),
-            Ok(Verdict::Approve {
-                rationale: "x".into()
-            })
-        );
-        let claude =
-            r#"{"type":"result","result":"{\"decision\":\"escalate\",\"rationale\":\"y\"}"}"#;
-        assert!(matches!(
-            parse_verdict(&answer_text(claude)),
-            Ok(Verdict::Escalate { .. })
-        ));
-        assert_eq!(
-            answer_text(r#"{"decision":"approve","rationale":"z"}"#),
-            r#"{"decision":"approve","rationale":"z"}"#
-        );
     }
 
     // Regression: a judge that outlived its time was killed alone, and the wait for its
@@ -5402,7 +5215,7 @@ mod tests {
         delivery: mpsc::Receiver<()>,
     ) -> StandbyReader<'a> {
         StandbyReader {
-            stdout: startup::Output(worker.process.child.stdout.take().unwrap(), None),
+            stdout: worker.process.child.stdout.take().unwrap(),
             review,
             deadline: Instant::now() + Duration::from_secs(5),
             provider: worker.choice.provider,
@@ -5969,25 +5782,13 @@ mod tests {
     fn a_judge_reads_its_prompt_from_stdin() {
         let mut command = Command::new("cat");
         command.stderr(Stdio::null());
-        let clock = ReviewClock::default();
         let out = run_process(
             command,
             "the prompt",
             Duration::from_secs(5),
-            Review {
-                clock: Some(&clock),
-                ..Review::ALWAYS
-            },
-        )
-        .unwrap();
-        assert_eq!(out, b"the prompt");
-        assert!(matches!(
-            clock.snapshot(),
-            Some(vapor_proto::session_approval::ReviewerStartup::Started {
-                first_output_ms: Some(_),
-                ..
-            })
-        ));
+            Review::ALWAYS,
+        );
+        assert_eq!(out.unwrap(), b"the prompt");
     }
 
     #[test]
@@ -6002,7 +5803,8 @@ mod tests {
             local_ml: false,
             allow_model_fallback: true,
         };
-        let err = run_judge(&config, &[], None, "p").unwrap_err();
+        let owner = JudgeStandby::default();
+        let err = refusal(&owner.ticket(), &config);
         assert_eq!(err, "claude: no ready local harness");
     }
 

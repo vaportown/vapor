@@ -136,6 +136,7 @@ case "$1" in
   pack) pack ;;
   lint)
     : > "$out"; failed=0
+    step repository bash scripts/verify-repo.sh || failed=1
     step fmt cargo fmt --all -- --check || failed=1
     step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code && complete || failed=1
     exit "$failed" ;;
