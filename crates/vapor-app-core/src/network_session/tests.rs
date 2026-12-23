@@ -239,7 +239,7 @@ fn connect_permission_denied_is_distinct_from_invalid_input() {
         super::transport_failure(super::transport::tcp_connect_error(
             ErrorKind::ConnectionRefused
         )),
-        crate::bindings::SurfaceError::Unavailable { .. }
+        super::SurfaceError::Unavailable { .. }
     ));
 
     let denied_unix = super::transport_failure(super::transport::unix_connect_error(
@@ -257,7 +257,7 @@ fn connect_permission_denied_is_distinct_from_invalid_input() {
         super::transport_failure(super::transport::unix_connect_error(
             ErrorKind::ConnectionRefused
         )),
-        crate::bindings::SurfaceError::Unavailable { .. }
+        super::SurfaceError::Unavailable { .. }
     ));
 }
 
