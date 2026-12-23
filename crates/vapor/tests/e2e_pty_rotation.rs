@@ -802,7 +802,7 @@ exec perl -e '
             let status = wrapper.wait().unwrap();
             assert_ne!(status.code(), Some(0), "{}", shown());
             assert_eq!(input_flags(), original, "{:?}", shown());
-            assert!(shown().contains("\x1b[?2004l"), "{:?}", shown());
+            wait_for("\x1b[?2004l", 0);
             assert!(!shown().contains("REDRAW"), "{:?}", shown());
             drop(shell);
             return;
