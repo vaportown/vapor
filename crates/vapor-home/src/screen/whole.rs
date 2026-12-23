@@ -573,7 +573,7 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     }
 }
 
-// [settings.first-run]
+// [settings.first-run] [screen.foot]
 #[test]
 fn the_first_screen_says_its_name_and_what_enter_does() {
     for (cols, rows) in [(30, 24), (36, 24), (54, 30), (80, 12), (104, 39), (156, 82)] {
@@ -1305,7 +1305,8 @@ fn a_slash_among_the_rows_searches_the_sessions() {
 // [screen.rows] [sessions.count]
 #[test]
 fn a_few_sessions_stay_in_view_in_every_low_pane() {
-    let sizes = [(54, 24), (54, 38), (104, 39), (54, 40), (99, 45)];
+    // A pane of 91 columns is the widest without a preview. At 92, the lists have the fewest cells beside one.
+    let sizes = [(54, 24), (54, 38), (92, 38), (104, 39), (54, 40), (91, 45)];
     let asked = [(36, 24)].into_iter().chain(sizes);
     let quiet = [(80, 30)].into_iter().chain(sizes).map(|at| (at, false));
     for ((cols, rows), asked) in asked.map(|at| (at, true)).chain(quiet) {
@@ -1498,10 +1499,10 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
     assert_eq!((screen.board, screen.focus), (false, Which::Queue));
 }
 
-// [screen.widths]
+// [screen.widths] [screen.foot]
 #[test]
 fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
-    for (cols, rows) in [(104, 39), (156, 82), (315, 87)] {
+    for (cols, rows) in [(92, 39), (104, 39), (156, 82), (315, 87)] {
         let ends = |home: Home| {
             let mut screen = opened(home, true, cols, rows);
             let text = text(&mut screen);

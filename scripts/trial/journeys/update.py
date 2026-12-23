@@ -329,7 +329,7 @@ def requests(home):
     screen = me.update()
     screen.sees("Waiting for you to approve a command", "Open")
     screen.picture("three-requests")
-    for left in (2, 1, 0):
+    for _ in sessions:
         screen.tap("Open")
         front = home.front("rm -rf")
         client = next(c for c in ("claude", "codex", "agy") if f"rm -rf {c}-build" in front)
@@ -337,8 +337,8 @@ def requests(home):
         session = sessions[("claude", "codex", "agy").index(client)]
         got = until(lambda: answers(home, session), f"the answer in the pane didn't reach {client}")
         home.check(len(got) == 1 and got[0].startswith("Yes") == (client != "codex"), f"{client} got {got}")
-        # In the first column, the queue and the row of the session say it. The preview beside it says it, too.
-        until(lambda: screen.text(54).count("approve a command") <= 2 * left, lambda: f"answered, and the screen still says {screen.text(54)[:400]}")
+        # While it waits, the queue and the list write this, and no row is too narrow for it.
+        until(lambda: f"! {client}" not in screen.text(54), lambda: f"{client} is answered, and the screen still says {screen.text(54)[:400]}")
 
     me.moved(*sessions)
     before = {s.name: len(answers(home, s)) for s in sessions}
