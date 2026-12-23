@@ -145,6 +145,13 @@ fn short_limit(login: &Login) -> Option<&Window> {
     five_hours(login).filter(|five| five.left == 0 && more && login.state == LoginState::Empty)
 }
 
+/// A session reached a limit that neither the week nor the five hours show. Then nobody knows
+/// when it ends.
+fn unread_limit(login: &Login) -> bool {
+    let more = week(login).is_none_or(|week| week.left > 0);
+    login.state == LoginState::Empty && more && short_limit(login).is_none()
+}
+
 /// Vapor can use the login, or keeps it for missions.
 const fn is_usable(login: &Login) -> bool {
     matches!(login.state, LoginState::Ready | LoginState::Kept)
@@ -175,6 +182,7 @@ fn last_word(login: &Login, now: Secs) -> (String, Tone) {
         LoginState::OnHold { .. } => "on hold",
         LoginState::Parked => "parked",
         LoginState::Empty if short_limit(login).is_some() => "5h limit",
+        LoginState::Empty if unread_limit(login) => "at limit",
         LoginState::Empty => "empty",
         LoginState::Unknown if login.trouble.is_some() => "see why",
         LoginState::Unknown => "not read",
@@ -255,18 +263,21 @@ fn summary(login: &Login, cx: &Cx) -> String {
                         Enter in it";
             [left, Some(last.into())]
         }
-        LoginState::Empty => match short_limit(login) {
-            Some(five) => {
-                let end = five.resets.map(until).unwrap_or_default();
-                let rest = week.map(|week| format!("{}% of the week is left", week.left));
-                [Some(format!("At its 5-hour limit{end}")), rest]
+        LoginState::Empty => {
+            let rest = week.map(|week| format!("{}% of the week is left", week.left));
+            match short_limit(login) {
+                Some(five) => {
+                    let end = five.resets.map(until).unwrap_or_default();
+                    [Some(format!("At its 5-hour limit{end}")), rest]
+                }
+                None if unread_limit(login) => [Some("A session reached a limit".into()), rest],
+                None => {
+                    let end = week.and_then(|week| week.resets).map(until);
+                    let read = late.as_ref().map(|age| format!("Read {age} ago"));
+                    [Some(format!("Empty{}", end.unwrap_or_default())), read]
+                }
             }
-            None => {
-                let end = week.and_then(|week| week.resets).map(until);
-                let read = late.as_ref().map(|age| format!("Read {age} ago"));
-                [Some(format!("Empty{}", end.unwrap_or_default())), read]
-            }
-        },
+        }
         LoginState::SignedOut => [Some("Signed out".into()), expires()],
         LoginState::OnHold { until: end, reason } => {
             let end = end.map_or_else(|| " until you resume it".into(), until);

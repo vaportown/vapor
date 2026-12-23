@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use vapor_core::choice::{self, release};
-use vapor_core::ranking::window_limited;
+use vapor_core::ranking::{limit_is_a_guess, window_limited};
 use vapor_os::private_file;
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, Room, Secs};
@@ -107,6 +107,7 @@ pub fn room(login: &AccountRecord, family: Family, now: Secs) -> Room {
         AccountReadiness::Ready => {}
         AccountReadiness::SignedOut => return Room::NoLogin,
         AccountReadiness::Held { .. } => ends.push(None),
+        AccountReadiness::Limited { .. } if limit_is_a_guess(login, now) => ends.push(None),
         AccountReadiness::Limited { resets_at_secs, .. } => ends.push(*resets_at_secs),
     }
     if ends.is_empty() {
@@ -895,6 +896,16 @@ mod tests {
         login.usage = Some(usage(window(10_000, Some(NOW + 900)), vec![fable]));
         assert_eq!(room(&login, Family::Fable, NOW), until(Some(NOW + 900)));
         assert_eq!(room(&login, Family::Fable, NOW + 901), Room::Ready);
+        // Vapor pauses a login that a session saw at a limit. Until a meter shows that limit,
+        // the end of the pause is only when Vapor tries again.
+        login.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(NOW + 3_300),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        let fable = room(&login, Family::Fable, NOW);
+        assert_eq!(fable, until(Some(NOW + 3_300)));
+        login.usage = Some(usage(window(4_000, Some(NOW + 900)), Vec::new()));
+        assert_eq!(room(&login, Family::Fable, NOW), until(None));
         login.readiness = AccountReadiness::Held {
             reason: "Kept for Friday".into(),
         };
