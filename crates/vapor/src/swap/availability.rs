@@ -773,10 +773,7 @@ mod tests {
         let now = 1_800_000_000;
         let mut runner = runner();
         runner.config.provider = ProviderKind::Claude;
-        let opus = vapor_proto::dispatch::Started {
-            family: vapor_proto::home::Family::Opus,
-            effort: None,
-        };
+        let opus = vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None);
         runner.config.started = Some(("/home".into(), opus));
         let mut current = account("claude:a");
         current.provider = ProviderKind::Claude;
@@ -904,10 +901,7 @@ mod tests {
     fn a_parked_session_waits_for_its_own_model_only() {
         let mut runner = runner();
         runner.config.provider = ProviderKind::Claude;
-        let opus = vapor_proto::dispatch::Started {
-            family: vapor_proto::home::Family::Opus,
-            effort: None,
-        };
+        let opus = vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None);
         runner.config.started = Some(("/home".into(), opus));
         let mut current = account("claude:a");
         current.provider = ProviderKind::Claude;
