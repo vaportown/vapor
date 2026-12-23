@@ -1695,7 +1695,22 @@ esac
         agy_notice_to_codex(turn, keys, samples::ANTIGRAVITY_USAGE_LIMIT);
     }
 
+    /// The samples name a time of day. A session stays where a login is back within ten minutes.
+    fn back_in_three_hours(frame: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+        let local = now.saturating_add_signed(offset.into());
+        let (hour, minute) = ((local / 3_600 + 3) % 24, local / 60 % 60);
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let time = format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1);
+        frame.replace("9:05 PM", &time)
+    }
+
     fn agy_notice_to_codex(turn: AgyTurn, keys: &'static [u8], frame: &str) {
+        let frame = &back_in_three_hours(frame);
         let dir = unique_temp_dir("agy-quota");
         let store = LocalPoolStore::in_memory();
         for (provider, name) in [
