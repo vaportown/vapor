@@ -4405,6 +4405,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && input.current()
             {
                 let now = Instant::now();
+                if let Some(settings) = &latest {
+                    waiting.watch.switching(settings.switch_logins, now);
+                }
                 let reserve = waiting.reserve_enter(&view, &active, input);
                 let changed = waiting.watch.changed(now, &self, &active.account);
                 if !reserve && waiting.generation != input.generation {
@@ -7074,7 +7077,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         self.note_limited(&rep.account, now_secs());
                     }
                     let miss = match admission {
-                        AdmissionResult::Admitted => None,
+                        AdmissionResult::Admitted | AdmissionResult::SwitchingOff => None,
                         AdmissionResult::Limited(_) => Some(SwitchMiss::Limited),
                         AdmissionResult::Exited => Some(SwitchMiss::StartupFailed),
                         AdmissionResult::TimedOut => Some(SwitchMiss::DidNotStart),
@@ -7096,6 +7099,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             reason,
                         },
                         AdmissionResult::Exited
+                        | AdmissionResult::SwitchingOff
                         | AdmissionResult::TimedOut
                         | AdmissionResult::ModelChange => RotationInput::ReplacementTimedOut {
                             now_secs: now_secs(),
@@ -7108,6 +7112,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::CheckOriginalBeforeStop => {
                     let SwapCheck {
                         mut destination,
+                        switching,
                         replacement_ready,
                         replacement_current,
                         still_limited,
@@ -7127,18 +7132,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // harness. Otherwise retire only this unavailable replacement.
                     if still_limited
                         && !transcript_advanced
-                        && !(replacement_ready && replacement_current)
+                        && !(switching && replacement_ready && replacement_current)
                     {
                         drop(destination);
                         // A title update can race the transcript read. Re-run both
                         // checks outside the lock, but never wait out a changed
                         // editor or let a continuously noisy client spin the walk.
-                        if replacement_ready && replacement_rechecks < 3 {
+                        if switching && replacement_ready && replacement_rechecks < 3 {
                             replacement_rechecks += 1;
                             queue.push_front(RotationEffect::CheckOriginalBeforeStop);
                             continue;
                         }
-                        if let Some(rep) = pending_pty.as_ref() {
+                        if switching && let Some(rep) = pending_pty.as_ref() {
                             self.switch_misses
                                 .borrow_mut()
                                 .push((rep.account.label.clone(), SwitchMiss::DidNotStart));
@@ -8847,6 +8852,7 @@ struct BeforeSwap {
 /// Keep the keys locked from the last input check until the caller commits or withdraws.
 struct SwapCheck<'a> {
     destination: std::sync::MutexGuard<'a, SharedPtyWriter>,
+    switching: bool,
     replacement_ready: bool,
     replacement_current: bool,
     still_limited: bool,
@@ -8885,6 +8891,9 @@ impl BeforeSwap {
             Some(rep) => rep.ready_for_swap()?,
             None => false,
         };
+        // The choice can change while the hidden client starts. Read it after
+        // its last exchange, before checking the original and locking input.
+        let switching = active.allowed_during_switch(host_out, false, |s| s.switch_logins)?;
 
         // A rollout can reopen while the replacement starts. A
         // handoff prepared without it has no watermark. Withdraw
@@ -8994,6 +9003,7 @@ impl BeforeSwap {
             && router.input_current(evidence.input_at_detection);
         Ok(SwapCheck {
             destination,
+            switching,
             replacement_ready,
             replacement_current,
             still_limited,
@@ -14232,6 +14242,7 @@ mod tests {
 
         for progress in [
             "none",
+            "switching off",
             "before enqueue",
             "clean exit before EOF",
             "end of output",
@@ -14294,8 +14305,12 @@ mod tests {
             if progress == "host input before detection" {
                 keys.send(input.observe(b"draft".as_slice())).unwrap();
             }
+            let saved = dir.path().join(vapor_proto::settings::Saved::FILE);
             rep.writer = Arc::new(Mutex::new(Box::new(Reply(Some(Box::new(move || {
                 seen.store(true, Ordering::Relaxed);
+                if progress == "switching off" {
+                    fs::write(saved, r#"{"switch-logins":false}"#).unwrap();
+                }
                 if progress == "host input" {
                     keys.send(input.observe(b"draft".as_slice())).unwrap();
                 }
@@ -14342,6 +14357,20 @@ mod tests {
             let mut config = RunnerConfig::new(active.provider, dir.path().to_str().unwrap());
             config.handoff_dir = dir.path().join("handoffs");
             config.pace = pace;
+            if progress == "switching off" {
+                fs::create_dir_all(dir.path().join(".config/vapor")).unwrap();
+                let reader = settings::Reader::start(
+                    &config,
+                    Permissions::default(),
+                    false,
+                    Some(dir.path().to_owned()),
+                    |_| None,
+                )
+                .unwrap();
+                let initial = reader.request().blocking_recv().unwrap().0;
+                active.settings = Some(reader.clone());
+                config.use_settings(reader, initial);
+            }
             let store = LocalPoolStore::in_memory();
             let lease = |account: &AccountRecord, exclude_accounts| {
                 store.upsert_account(account.clone()).unwrap();
@@ -14460,9 +14489,18 @@ mod tests {
                 assert_eq!(leases, [candidate_lease]);
                 continue;
             }
-            assert!(outcome == WalkOutcome::Withdrawn, "{progress}");
             assert_eq!(leases, [original_lease], "{progress}");
             assert_eq!(handoff.exists(), typed, "{progress}");
+            assert_eq!(active.account.id, before);
+            assert!(receipts.is_empty());
+            assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
+            assert!(Arc::ptr_eq(&router.target.lock().unwrap(), &active.writer));
+            if progress == "switching off" {
+                assert!(outcome == WalkOutcome::Exhausted);
+                assert!(runner.switch_misses.borrow().is_empty());
+                continue;
+            }
+            assert!(outcome == WalkOutcome::Withdrawn, "{progress}");
             // The caller reports the exit code. The switch must not first
             // announce a recovery or a working terminal after output ended.
             if progress == "end of output" {
@@ -14508,10 +14546,6 @@ mod tests {
                 active.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
                 assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
             }
-            assert_eq!(active.account.id, before);
-            assert!(receipts.is_empty());
-            assert_eq!(rotation.swap_epoch(), SwapEpoch(0));
-            assert!(Arc::ptr_eq(&router.target.lock().unwrap(), &active.writer));
         }
     }
 
