@@ -29,7 +29,7 @@ The manager runs in `vapord`. It wakes a model on one of your logins when a work
 
 The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
 
-The model can run on another login than the worker it reads about, so Vapor puts `[redacted]` in place of passwords, keys, and tokens in these texts. A session that runs `vapor mission show` gets the log the same way. In your own terminal, the command prints each entry as it was written. What you or the chat write stays whole, because the manager passes it on to workers.
+The model can run on another login than the worker it reads about, so Vapor puts `[redacted]` in place of passwords, keys, and tokens in these texts. A session that runs `vapor mission show` gets the log the same way. In your own terminal, the command prints each entry as it was written, but an answer that Vapor shortened for the log has the marks there too. What you or the chat write stays whole, because the manager passes it on to workers.
 
 Claude Code can also open files in the mission's folder and its copies in the workers' worktrees, and reads them as they are. Codex and Antigravity get the information in their prompts. The manager can't run commands, change files, or open web pages, even if a file or a worker asks it to.
 
