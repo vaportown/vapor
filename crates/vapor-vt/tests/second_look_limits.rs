@@ -6,9 +6,10 @@
 //! terminal of 120 columns and 40 rows, against a stand-in service with made-up names.
 
 use vapor_vt::{
-    AccountCopyStage, FolderStep, LimitedModel, ProviderKind, VtScreen, classify,
-    claude_limited_model, client_dialog_lines, offers_paid_usage, read_account_copy_question,
-    read_approval_request, read_claude_limit_menu, read_folder_question, shows_draft,
+    AccountCopyStage, FolderStep, LimitedModel, PromptEcho, ProviderKind, VtScreen, classify,
+    claude_limited_model, client_dialog_lines, offers_paid_usage, prompt_echo,
+    read_account_copy_question, read_approval_request, read_claude_limit_menu,
+    read_folder_question, shows_draft,
 };
 
 macro_rules! scenes {
@@ -18,7 +19,7 @@ macro_rules! scenes {
 }
 
 const SCENES: &[(&str, &[u8])] = scenes![
-    "agy-quota" "agy-quota-pro" "agy-quota-typed" "agy-quota-ultra"
+    "agy-choices-in-place" "agy-quota" "agy-quota-pro" "agy-quota-typed" "agy-quota-ultra"
     "agy-third-party-five" "agy-third-party-week"
     "claude-helpers-agents" "claude-helpers-workflow" "claude-menu-no-first" "claude-opus-limit"
     "claude-opus-limit-fallback-flag" "claude-resumed-bare" "claude-resumed-vapor"
@@ -311,4 +312,49 @@ fn no_moment_of_a_recording_reads_as_a_question_of_another_kind() {
         strange.len(),
         seen.join("\n")
     );
+}
+
+/// A typed line stands in the editor, byte for byte as the client drew it, and waits for its
+/// Enter. Vapor sends that only when it recognizes the line.
+#[test]
+fn a_typed_line_is_recognized_in_every_client() {
+    const SENTENCE: &str = "Continue where you left off.";
+    let missed: Vec<String> = [
+        ("claude-week-claimed", 7_593, SENTENCE),
+        ("claude-helpers-agents", 17_980, SENTENCE),
+        ("claude-helpers-workflow", 9_329, SENTENCE),
+        ("codex-limit", 24_241, SENTENCE),
+        ("codex-week-limit", 23_754, SENTENCE),
+        ("codex-limit-keep-model", 24_876, SENTENCE),
+        ("codex-limit-no-offer", 21_743, SENTENCE),
+        ("codex-helpers", 25_473, SENTENCE),
+        ("codex-choices-in-place", 27_965, SENTENCE),
+        // Antigravity started without `--mode`: its footer holds only the model then.
+        ("agy-quota-pro", 10_178, SENTENCE),
+        ("agy-quota", 10_157, SENTENCE),
+        ("agy-quota-typed", 10_128, SENTENCE),
+        ("agy-choices-in-place", 9544, "Do the small task."),
+    ]
+    .into_iter()
+    .filter_map(|(scene, at, typed)| {
+        let (_, bytes) = SCENES.iter().find(|(name, _)| *name == scene).unwrap();
+        let mut screen = VtScreen::new(40, 120, 0);
+        screen.feed(&bytes[..at]);
+        let echo = prompt_echo(client(scene), &screen, typed);
+        (echo != Some(PromptEcho::Complete)).then(|| {
+            let rows = screen.visible_lines();
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|row| row.trim())
+                .filter(|row| !row.is_empty())
+                .collect();
+            format!(
+                "{scene} at {at}: {echo:?}, draft {}\n{}",
+                shows_draft(client(scene), &screen),
+                rows[rows.len().saturating_sub(4)..].join("\n")
+            )
+        })
+    })
+    .collect();
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
 }

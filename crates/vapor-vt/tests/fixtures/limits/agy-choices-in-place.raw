@@ -1,0 +1,146 @@
+[?2026$p[?2027$p]7501;?]11;?[>4m[?1049h[?25l[?5W[?2004h[>4;2m[>5u[?u[H[2J
+[6G[38;5;179m▄[38;5;208;48;5;208m▀[38;5;203;48;5;209m▀[49m▄[m
+[5G[38;5;149;48;5;113m▀[38;5;143;48;5;107m▀[38;5;173;48;5;173m▀[38;5;209;48;5;209m▀[38;5;203;48;5;167m▀▀[m
+[4G[38;5;107;48;5;113m▀[38;5;71;48;5;72m▀[38;5;72;48;5;68m▀[38;5;67;49m▀[38;5;103m▀[38;5;98;48;5;68m▀[38;5;97;48;5;62m▀[38;5;132;48;5;97m▀[m
+  [38;5;78m▄[48;5;74m▀[38;5;73m▀[m    [38;5;68;48;5;69m▀▀[49m▄[m
+ [38;5;75m▄[38;5;79;48;5;75m▀[38;5;75;49m▀[m      [38;5;69m▀[48;5;69m▀[49m▄[m
+
+ Welcome to the [38;5;69mAntigravity CLI[m. You are currently not signed in.
+
+ ⣷  Signing in...]11;?[?2026h[H
+ [P
+[P
+[P
+[P
+[38;5;75m▄[m[P
+
+Welcome to [38;5;69mAntigravity CLI[m![K
+
+[1mChoose your color scheme:[m        [90m╭─────────────────────────────────────────────────────────────╮[m[11;34H[90m│[m [34;1m> you: [madd a greeting function[30X[11;96H[90m│[m
+  > terminal[21X[12;34H[90m│[m[61X[12;96H[90m│[m
+[5Glight[24X[13;34H[90m│[m [32;1m  Here's the change:[m[40X[13;96H[90m│[m
+[5Gsolarized light[14X[14;34H[90m│[m[61X[14;96H[90m│[m
+[5Gcolorblind-friendly light    [90m│[m   [90m3 [m    [94;1mimport[m [33m"fmt"[m[40X[15;96H[90m│[m
+[5Gdark[25X[16;34H[90m│[m   [90m4 [m[56X[16;96H[90m│[m
+[5Gsolarized dark[15X[17;34H[90m│[m   [90m5 [39;48;5;131m [31m-  [94;1mfunc[39;22m [34mmain[39m() {[38X[17;95H[m [90m│[m
+[5Gcolorblind-friendly dark     [90m│[m   [90m5 [39;48;5;65m [32m+  [94;1mfunc[39;22m [34mgreet[39m(name [35mstring[39m) {[26X[18;95H[m [90m│[m
+[5Gtokyo night[18X[19;34H[90m│[m   [90m6 [39;48;5;65m [32m+  [39m    fmt.[34mPrintf[39m([33m"Hello, %s!\n"[39m, name)[15X[19;95H[m [90m│[m[20;34H[90m│[m   [90m7 [m    }[51X[20;96H[90m│[m[21;34H[90m│[m[61X[21;96H[90m│[m[22;34H[90m│[m [37m  ▾ Thought Process[m[41X[22;96H[90m│[m[23;34H[90m│[m [37m    I need to add a greeting function. I'll use fmt.Printf.[m [90m│[m[24;34H[90m│[m [33m  ⚙ tool: [mwrite_file main.go[32X[24;96H[90m│[m[25;34H[90m│[m [35m  ◉ task: [mImplementing greeting[29X[25;96H[90m│[m[26;34H[90m│[m [31m  ✗ error: [mcompilation failed[31X[26;96H[90m│[m[27;34H[90m│[m [33m  ⚠ warning: [mdeprecation warning[28X[27;96H[90m│[m[28;34H[90m│[m   → link: [34;4mfile:///path/to/main.go[m[27X[28;96H[90m│[m[29;34H[90m│[m [94;1m  ★ accent: [mhighlighted text[32X[29;96H[90m│[m[30;34H[90m│[m [90m  · dim: press Enter to continue[m[28X[30;96H[90m│[m[31;34H[90m╰─────────────────────────────────────────────────────────────╯[m
+
+[5G[32;1m[Next][m
+
+  [94;1m↑/↓[90;22m Navigate · [94;1menter[90;22m Confirm[m[36;98H[2mGemini 3.8 Flash · high[m[?2026l[?2026h[5A[J[8d[1mTerms of Service & Data Use[m
+
+AI coding agents are known to have certain security risks, including autonomous code execution, data exfiltration,
+prompt injection and supply chain risks. Ensure that you monitor and verify all actions taken by the agent.
+[K
+------------------------------------------------------------------------------------------------------------------------
+[K
+  > [ ] Yes, I agree to help improve Antigravity CLI by allowing[K
+[5G  Google to collect and use my Interactions data,[K
+[5G  subject to the Google Antigravity CLI Terms of Service[K
+[5G  and Google Privacy Policy. I understand I can[K
+[5G  choose to opt out later whenever I want via my[K
+[7Gsettings.[K
+[K
+[7GLinks:[K
+[7G- Terms of Service: https://antigravity.google/terms[K
+[7G- Privacy Policy: https://policies.google.com/privacy[K
+[K
+[5G[34;1m[Previous][m      [32;1m[Done][m[K
+[K
+[K
+  [94;1m↑/↓[90;22m Navigate · [94;1menter[90;22m Toggle[m[K[30;97H[1K [2mGemini 3.8 Flash · high[m[?2026l[?2026h[15;3H  [26;3H> [34;7m Previous [m[29;24H[90mConfirm[m[?2026l[?2026h[26;3H  [34;1m[Previous][m    > [32;7m Done [m[?2026l[?2026h[8d[17M[H[33;1mAccessing workspace:[m
+[K
+[1m/home/alice/projects/menu-planner/kitchen-kitchen-kitchen-kitchen-kitchen-kitchen-kit/menu[m
+[K
+Do you trust the contents of this project?
+[K
+[38;5;69mAntigravity CLI[m requires permission to read, edit, and execute files here.
+
+[94m> Yes, I trust this folder[m
+  [90mNo, exit[m[?2026l[>4m[<1u[?1049l[?2026h[>4;2m[>5u[?u[0 q[J
+[6C[38;5;179m▄[38;5;208;48;5;208m▀[38;5;203;48;5;209m▀[49m▄[m        [94;1mAntigravity CLI 1.6.3[m
+[34D[38;5;149;48;5;113m▀[38;5;143;48;5;107m▀[38;5;173;48;5;173m▀[38;5;209;48;5;209m▀[38;5;203;48;5;167m▀▀[m       [90mrobin@example.test (Google AI Pro)[m
+[48D[38;5;107;48;5;113m▀[38;5;71;48;5;72m▀[38;5;72;48;5;68m▀[38;5;67;49m▀[38;5;103m▀[38;5;98;48;5;68m▀[38;5;97;48;5;62m▀[38;5;132;48;5;97m▀[m      [90mGemini 3.8 Flash (High)[m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[m    [38;5;68;48;5;69m▀▀[49m▄[m     [90m/home/alice/projects/menu-planner/kitchen-kitchen-kitchen-kitchen-kitchen-kitchen-kit/menu[m
+  [38;5;75m▄[38;5;79;48;5;75m▀[38;5;75;49m▀[m      [38;5;69m▀[48;5;69m▀[49m▄[m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[94m>[m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[90m? for shortcuts[m[82X[82C[2mGemini 3.8 Flash · high[m[2A[2C[?25h[?2026l[?2026h/
+
+[94m> /add-dir          [m  [2mAdd a directory to the workspace[m[K
+  /agents             [2mInspect subagents and list custom agents[m
+  /artifact           [2mView and review artifacts[m
+  /btw[16X[16C[2mAsk a side question without interrupting the current task[m
+  /changelog          [2mShow release notes and changes[m
+[2m   ↓ 37 more[m
+
+  [94;1m↑/↓[90;22m Navigate · [94;1menter[90;22m Select · [94;1mtab[90;22m Complete[m
+[90m? for shortcuts[m[82X[82C[2mGemini 3.8 Flash · high[m[10A[3C[?2026l[?2026h
+
+
+
+
+
+[J[6A[2C[94m/model[m
+
+[5D[94mmodel[m  [2mSet a model, or run a single prompt on another model[m
+[K
+  [94;1m↑/↓[90;22m Navigate · [94;1menter[90;22m Select · [94;1mtab[90;22m Complete[m[K
+[90mesc to cancel[m[84X[84C[2mGemini 3.8 Flash · high[m[5A[8C[?2026l[?2026h[?25l[0 q[6D[K
+
+[1mSwitch Model[m[K
+
+  Search: [7m [m[K
+[1K [90m────────────────────[m[K
+
+[94m> Gemini 3.8 Flash      [39;2m (current)[m
+  Claude Opus 5.5 (High)
+
+  Effort  [94m◂[m [31m           ●━━━━━━━━━━━━━━━━━━━━━━◉[39;2m           [m [2m▸[m
+[48D[2m          low          [31;22;1m         high          [m
+[46D[2;3mDeeper reasoning for complex problems — slower but stronger[m
+
+[1mKeyboard: [94;22m↑/↓[m [90mNavigate[m  [94m←/→[m [90mEffort[m  [94menter[m [90mSelect[m  [94mesc[m [90mGo Back[m
+
+[90mesc to cancel[m[84X[84C[2mGemini 3.8 Flash · high[m[?2026l[?2026h[96C[1K [2mG[m[?2026l[?2026h[3A[J[6A  Gemini 3.8 Flash      
+[94m> Claude Opus 5.5 (High)[m
+
+[1mKeyboard: [94;22m↑/↓[m [90mNavigate[m  [94menter[m [90mSelect[m  [94mesc[m [90mGo Back[m[K
+[K
+[96C[1K [2mGemini 3.8 Flash · high[m[?2026l[?2026h[17A		  [90mClaude Opus 5.5 [m[P
+
+
+
+
+
+
+
+
+
+
+
+			[K
+[2m (current)[m
+
+
+
+[63C [2mClaude Opus 5.5 (High)[m[?2026l[?2026h[0 q[6A[J[7A[34;1m> /model[m[K
+[34;1m  ⎿  [37;22mModel set to Claude Opus 5.5 (High)[m
+[K
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[94m>[m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[90m? for shortcuts[m[83X[83C[2mClaude Opus 5.5 (High)[m[2A[2C[?25h[?2026l[?2026hD[?2026l[?2026ho the small task.
+
+[77C[1K [2mC[m[2A[79D[?2026l[?2026h[18D[K[?2026l[?2026hM[58C[K
+[34;1m> Do the small task.[m
+[K
+  All done with the small task.[K
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[94m>[m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+[90m? for shortcuts[m[83X[83C[2mClaude Opus 5.5 (High)[m[2A[2C[?2026l
