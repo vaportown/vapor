@@ -13334,16 +13334,25 @@ sleep 15
             .map(str::to_owned)
             .to_vec();
         config.pace = fast_pace();
+        // Codex can hold the message for longer than Vapor leaves a session to its person.
+        config.pace.person_left = Duration::from_millis(400);
         config.handoff_dir = dir.join("handoffs");
+        let (events, sink) = event_log();
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = client.to_string_lossy().into_owned();
                 spec
             })
+            .with_report_callback(move |event, _| sink(event))
             .run_with_writer(screen.clone(), None)
             .unwrap();
         let screen = screen.as_string();
+        let told = events.lock().unwrap().iter().any(|event| {
+            matches!(event, PoolEvent::SessionStatus { attention: Some(why), .. }
+                if why.message.starts_with("Codex holds a message"))
+        });
+        assert!(told, "nobody hears why the session waits: {screen}");
         let starts = fs::read_to_string(dir.join("starts")).unwrap();
         let starts: Vec<_> = starts.lines().collect();
         assert_eq!(starts.len(), 3, "{starts:?}\n{screen}");
@@ -13468,6 +13477,156 @@ sleep 15
                     || format!("{} {received} {notes}", starts[1]).contains("Write the import."),
                 "the next login knows nothing of the work: {seen}"
             );
+        }
+    }
+
+    // [limit.switch]
+    /// The service can refuse what another login's answers left encrypted in a conversation. The
+    /// next login has opened it by then, and every request there fails, also a message that Codex
+    /// kept and sends by itself. The work goes on in a new conversation there, and nobody takes
+    /// that login for a full one. Where the new conversation is refused too, the person hears it.
+    fn real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same() {
+        const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
+        let answer = serde_json::json!({"error":{"message":"The encrypted content could not be \
+            verified.","type":"invalid_request_error","param":null,
+            "code":"invalid_encrypted_content"}});
+        let answer = serde_json::to_string_pretty(&answer).unwrap();
+        for (kept, again) in [(false, false), (true, false), (false, true)] {
+            let dir = unique_temp_dir("codex-conversation-refused");
+            let cwd = dir.to_string_lossy().into_owned();
+            let file = format!("sessions/2026/12/22/rollout-2026-12-22T12-00-00-{ID}.jsonl");
+            let store = LocalPoolStore::in_memory();
+            for (id, age_secs) in [("codex:a", 0), ("codex:b", 3_600)] {
+                let profile = dir.join(id.replace(':', "-"));
+                fs::create_dir_all(profile.join("sessions/2026/12/22")).unwrap();
+                let mut account = make_claude_account(id, id, &profile);
+                account.provider = ProviderKind::Codex;
+                account.usage = Some(claude_reading(age_secs, 50, 50));
+                store.upsert_account(account).unwrap();
+            }
+            let error = |message: &str, info: &str| {
+                serde_json::json!({"message":message,"codex_error_info":info}).to_string()
+            };
+            let full = error("You hit your usage limit.", "usage_limit_exceeded");
+            fs::write(dir.join("full"), full).unwrap();
+            fs::write(dir.join("unread"), error(&answer, "other")).unwrap();
+            let shown = format!("\x1b[2J\x1b[H■ {}\r\n\r\n› ", answer.replace('\n', "\r\n"));
+            let shown = samples::CODEX_IDLE.replacen("\x1b[2J\x1b[H• Done.\r\n\r\n› ", &shown, 1);
+            let client = dir.join("client");
+            write_executable_script(
+                &client,
+                &format!(
+                    r#"#!/bin/sh
+{WATCHDOG}
+stty -echo
+echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+start=$(grep -c . '{cwd}/starts')
+file=$CODEX_HOME/{file}
+[ $start = 3 ] && file=$CODEX_HOME/sessions/2026/12/22/rollout-2026-12-22T14-00-00-01a29d9f-9b00-7222-8333-444455557777.jsonl
+exec 3>>"$file"
+row() {{ printf '{{"timestamp":"%s","type":"%s","payload":{{%s}}}}\n' "$({STAMP})" "$1" "$2" >&3; }}
+begins() {{ row session_meta '"id":"'$1'","cwd":"{cwd}","source":"cli","thread_source":"user","model_provider":"openai"'; }}
+turn() {{
+    row event_msg '"type":"task_started","turn_id":"'$1'"'
+    row turn_context '"turn_id":"'$1'","cwd":"{cwd}","model":"gpt-6.3-astra","effort":"high"'
+    row event_msg '"type":"user_message","message":"'"$2"'"'
+    cat '{working}'
+    sleep 0.3
+}}
+fails() {{ row event_msg '"type":"task_complete","turn_id":"'$1'","last_agent_message":null,"error":'"$(cat "{cwd}/$2")"; }}
+case $start in
+1)
+    begins {ID}
+    turn 1 'Finish the export.'
+    row event_msg '"type":"agent_message","message":"The first half is written."'
+    fails 1 full
+    cat '{limit}';;
+2)
+    cat '{limit}'
+    IFS= read -r request || exit 3
+    turn 2 "$request"
+    fails 2 unread
+    if [ {kept} = true ]; then
+        turn 3 'Then publish it.'
+        fails 3 unread
+    fi
+    cat '{shown}';;
+3)
+    cat '{idle}'
+    IFS= read -r request || exit 3
+    printf '%s\n' "$request" >> '{cwd}/received'
+    [ {again} = true ] || exit 0
+    begins 01a29d9f-9b00-7222-8333-444455557777
+    turn 4 'The note.'
+    fails 4 unread
+    cat '{shown}'
+    sleep 3
+    exit 0;;
+*) exit 7;;
+esac
+sleep 15
+"#,
+                    idle = frame_file(&dir, "idle", samples::CODEX_IDLE),
+                    limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                    working = frame_file(&dir, "working", samples::CODEX_WORKING),
+                    shown = frame_file(&dir, "shown", &shown),
+                ),
+            );
+            let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
+            config.primer = false;
+            config.pace = fast_pace();
+            config.handoff_dir = dir.join("handoffs");
+            let (events, sink) = event_log();
+            let screen = SharedBuf::default();
+            let outcome = PtySessionRunner::new(config, store)
+                .with_spawn_customizer(move |_, mut spec| {
+                    spec.program = client.to_string_lossy().into_owned();
+                    spec
+                })
+                .with_report_callback(move |event, _| sink(event))
+                .run_with_writer(screen.clone(), None)
+                .unwrap();
+            let screen = screen.as_string();
+            let starts = fs::read_to_string(dir.join("starts")).unwrap();
+            let starts: Vec<_> = starts.lines().collect();
+            let received = fs::read_to_string(dir.join("received")).unwrap_or_default();
+            let notes: String = fs::read_dir(dir.join("handoffs"))
+                .into_iter()
+                .flatten()
+                .filter_map(|file| fs::read_to_string(file.ok()?.path()).ok())
+                .collect();
+            let seen = format!("{starts:?}\ntyped: {received}\nnotes: {notes}\n{screen}");
+            assert_eq!(outcome.exit_code, 0, "{seen}");
+            assert_eq!(starts.len(), 3, "{seen}");
+            assert!(starts[1].ends_with(&format!("resume {ID}")), "{seen}");
+            assert!(!starts[2].contains("resume"), "{seen}");
+            let login = |start: usize| starts[start].split(':').next().unwrap();
+            assert_ne!(login(0), login(1), "{seen}");
+            assert_eq!(login(1), login(2), "{seen}");
+            assert_eq!(received.lines().count(), 1, "{seen}");
+            let told = format!("{} {received} {notes}", starts[2]);
+            assert!(told.contains("Finish the export."), "{seen}");
+            assert_eq!(told.contains("Then publish it."), kept, "{seen}");
+            let line = "Codex refused the conversation of another login.";
+            assert_eq!(screen.matches(line).count(), 1, "{seen}");
+            let full: Vec<_> = (events.lock().unwrap().iter())
+                .filter_map(|event| match event {
+                    PoolEvent::LimitHit { account_id, .. } => Some(account_id.0.replace(':', "-")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(full, [login(0)], "{seen}");
+            let asked = events.lock().unwrap().iter().any(|event| {
+                matches!(event, PoolEvent::SessionStatus { attention: Some(why), .. }
+                    if why.kind == AttentionKind::Error)
+            });
+            assert_eq!(asked, again, "{seen}");
+            let turns = |login: &str| {
+                let said = fs::read_to_string(dir.join(login).join(&file)).unwrap();
+                said.matches("task_started").count()
+            };
+            assert_eq!(turns(login(0)), 1, "{seen}");
+            assert_eq!(turns(login(1)), if kept { 3 } else { 2 }, "{seen}");
         }
     }
 
@@ -15191,6 +15350,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
         real_pty_codex_goes_on_in_the_same_conversation_on_each_login,
         real_pty_codex_goes_on_in_the_conversation_that_the_person_began_last,
+        real_pty_codex_work_goes_on_in_a_new_conversation_where_the_service_refuses_the_same,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
         real_pty_an_idle_session_moves_to_a_newer_release_and_keeps_its_client,
