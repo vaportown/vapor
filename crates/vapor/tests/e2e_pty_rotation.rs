@@ -1016,6 +1016,71 @@ exec perl -e '
         assert!(runs, "the server ended with its session");
     }
 
+    // `CODEX_HOME=~/.codex-work vapor codex` opens the separate login of that folder. The tab in
+    // Rex wouldn't know the folder, so the session stays in the terminal where it was typed.
+    fn real_pty_a_separate_login_opens_where_the_shell_names_its_folder() {
+        use portable_pty::{PtySize, native_pty_system};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let home = unique_temp_dir("named-login");
+        let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        for name in ["first", "work"] {
+            let folder = home.join(name);
+            fs::create_dir(&folder).unwrap();
+            let mut login = make_claude_account(&format!("codex:{name}"), name, &folder);
+            login.provider = ProviderKind::Codex;
+            if name == "work" {
+                login.set_sharing(vapor_proto::Sharing::Separate);
+            }
+            store.upsert_account(login).unwrap();
+        }
+        write_executable_script(
+            &home.join("codex"),
+            "#!/bin/sh\n[ -t 0 ] || exit 0\nbasename \"$CODEX_HOME\" >> \"$HOME/started\"\n",
+        );
+        let vapor = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+            cmd.args(["codex", "--no-primer", "--approvals", "off"]);
+            cmd.current_dir(&*home);
+            cmd.env_clear();
+            cmd.env("HOME", &*home);
+            cmd.env("PATH", format!("{}:/usr/bin:/bin", home.display()));
+            cmd.env(
+                "VAPOR_DAEMON_URL",
+                format!("unix://{}/absent.sock", home.display()),
+            );
+            cmd
+        };
+        // A script names no login.
+        let script = vapor().output().unwrap();
+        assert!(script.status.success(), "{script:?}");
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let terminal = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(pair.master.tty_name().unwrap())
+                .unwrap()
+        };
+        let mut output = pair.master.try_clone_reader().unwrap();
+        std::thread::spawn(move || io::copy(&mut output, &mut io::sink()));
+        let mut typed = vapor();
+        typed
+            .stdin(terminal())
+            .stdout(terminal())
+            .stderr(terminal());
+        // A shell gives each command that somebody types a group of its own.
+        typed.process_group(0);
+        typed.env("CODEX_HOME", home.join("work"));
+        assert!(typed.status().unwrap().success());
+        let started = fs::read_to_string(home.join("started")).unwrap();
+        assert_eq!(started, "first\nwork\n");
+    }
+
     enum TerminalExit {
         FailedClient,
         TerminatedWrapper,
@@ -12983,6 +13048,7 @@ exit 8
         real_pty_answers_the_launch_folder_question_for_its_own_folder,
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
+        real_pty_a_separate_login_opens_where_the_shell_names_its_folder,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
         real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
