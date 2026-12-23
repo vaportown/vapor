@@ -239,6 +239,21 @@ mod tests {
         assert_eq!(broken.sharing(), Sharing::Undecided);
     }
 
+    /// A session that 0.8.1 started goes on with its code until it is idle. At a limit, that
+    /// code would put the first login's settings in place of those that the next one keeps.
+    #[test]
+    fn an_earlier_version_does_not_find_the_folder_and_this_one_finds_what_it_wrote() {
+        let folder = "/Users/dev/.claude";
+        let mut login = login("claude:b", Some(json!({"mode": "shared", "from": folder})));
+        assert_eq!(login.sharing(), Sharing::With(folder));
+        login.set_sharing(Sharing::With(folder));
+        assert_eq!(
+            login.facets[SHARING],
+            json!({"mode": "shared", "uses": folder})
+        );
+        assert_eq!(login.sharing(), Sharing::With(folder));
+    }
+
     #[test]
     fn an_old_view_of_a_login_never_undoes_what_the_person_chose_since() {
         let mut before = login("claude:a", None);
