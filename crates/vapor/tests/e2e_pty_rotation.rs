@@ -10018,15 +10018,30 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
 
     // [limit.other-client]
     fn real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room() {
-        check_cross_provider(true, CodexStartup::Ready, true);
+        check_cross_provider(true, CodexStartup::Ready, Begins::Named);
+    }
+
+    // [limit.other-client] [sessions.reopen]
+    /// Codex can't open a conversation of Claude Code, so it gets a handoff.
+    fn real_pty_a_claude_session_that_opens_again_goes_to_codex() {
+        check_cross_provider(true, CodexStartup::Ready, Begins::Again);
     }
 
     fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
-        check_cross_provider(pin_initial_provider, startup, false);
+        check_cross_provider(pin_initial_provider, startup, Begins::ByHand);
     }
 
-    /// With `named`, the session was started on Opus, as one from the prompt is.
-    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, named: bool) {
+    /// How the session begins that goes to another client.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Begins {
+        ByHand,
+        /// On Opus, as one from the prompt does.
+        Named,
+        /// With a conversation from before a restart, whose turn was cut off.
+        Again,
+    }
+
+    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, begins: Begins) {
         // [limit.other-client] Both clients can use the same address.
         const BANNER: &str = "── Continued in Codex, demo@example.com ──";
         let dir = unique_temp_dir("cross-provider");
@@ -10241,13 +10256,33 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
         // Claude prints only the limit menu. It never echoes or records the request.
         const REQUEST: &str = "Find the failing parser test.\nExplain it before editing.";
-        if named {
+        const OPENED: &str = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        if begins != Begins::ByHand {
             config.initial_prompt = Some(REQUEST.into());
             config.model = None;
             config.started = Some((
                 dir.to_path_buf(),
                 vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
             ));
+        }
+        if begins == Begins::Again {
+            let project = cfg_a.join("projects").join(slug_for_cwd(&config.cwd));
+            fs::create_dir_all(&project).unwrap();
+            let asked = serde_json::json!({
+                "type": "user", "sessionId": OPENED, "cwd": config.cwd,
+                "timestamp": "2026-12-22T12:00:00.000Z",
+                "message": {"role": "user", "content": REQUEST},
+            });
+            fs::write(
+                project.join(format!("{OPENED}.jsonl")),
+                format!("{asked}\n"),
+            )
+            .unwrap();
+            config.initial_prompt = Some(CONTINUE_PROMPT.into());
+            config.resume = Some(vapor::swap::ResumeConversation {
+                id: OPENED.into(),
+                account: AccountId("claude:a".into()),
+            });
         }
         config.primer = false;
         let (a, b) = (
@@ -10304,8 +10339,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             !args.contains("opus") && !args.contains("--permission-mode"),
             "Claude's options reached Codex: {args:?}"
         );
+        assert!(!args.contains(OPENED), "{args:?}");
         let receipt = &outcome.handoff_receipts[0];
-        if named {
+        if begins == Begins::Again {
+            let bundle = committed_bundle(&dir.join("handoffs"), receipt);
+            let told = serde_json::to_string(&bundle).unwrap();
+            assert!(told.contains("Find the failing parser test."), "{told}");
+        }
+        if begins == Begins::Named {
             let bundle = committed_bundle(&dir.join("handoffs"), receipt);
             assert_eq!(bundle.active_prompt.as_deref(), Some(REQUEST));
             assert!(
@@ -15472,6 +15513,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
+        real_pty_a_claude_session_that_opens_again_goes_to_codex,
         real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
