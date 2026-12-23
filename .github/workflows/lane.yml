@@ -13,7 +13,7 @@ permissions:
 
 # A lane's newer push replaces its older run. Pushes to rex-first run side by side.
 concurrency:
-  group: lane-${{ github.sha }}
+  group: lane-${{ github.ref == 'refs/heads/rex-first' && github.sha || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -69,15 +69,15 @@ jobs:
             ${{ runner.temp }}/look/
           retention-days: 3
       - name: Pack this build for the lanes
-        if: always() && github.ref == 'refs/heads/rex/ci-speed'
+        if: always() && github.ref == 'refs/heads/rex-first'
         run: bash scripts/lane.sh pack
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         # GitHub sometimes never answers an upload. The check itself is over by then.
         timeout-minutes: 8
         continue-on-error: true
-        if: always() && github.ref == 'refs/heads/rex/ci-speed'
+        if: always() && github.ref == 'refs/heads/rex-first'
         with:
-          name: try-${{ matrix.part }}
+          name: base-${{ matrix.part }}
           path: ${{ runner.temp }}/base.tar.zst
           compression-level: 0
           retention-days: 3
@@ -114,15 +114,15 @@ jobs:
             ${{ runner.temp }}/logs/
           retention-days: 3
       - name: Pack this build for the lanes
-        if: always() && github.ref == 'refs/heads/rex/ci-speed'
+        if: always() && github.ref == 'refs/heads/rex-first'
         run: bash scripts/lane.sh pack
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         # GitHub sometimes never answers an upload. The check itself is over by then.
         timeout-minutes: 8
         continue-on-error: true
-        if: always() && github.ref == 'refs/heads/rex/ci-speed'
+        if: always() && github.ref == 'refs/heads/rex-first'
         with:
-          name: try-mac
+          name: base-mac
           path: ${{ runner.temp }}/base.tar.zst
           compression-level: 0
           retention-days: 3
@@ -131,9 +131,9 @@ jobs:
         # GitHub sometimes never answers an upload. The check itself is over by then.
         timeout-minutes: 8
         continue-on-error: true
-        if: always() && github.ref == 'refs/heads/rex/ci-speed'
+        if: always() && github.ref == 'refs/heads/rex-first'
         with:
-          name: try-bin-mac
+          name: bin-mac
           path: |
             target/debug/vapor
             target/debug/vapord

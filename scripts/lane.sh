@@ -35,13 +35,13 @@ restore() { # part
   echo "$1: NO RESULT. A step before the check failed, and the job's log says why." > "$out"
   # Only a build of this repository counts. A fork can name its branch rex-first too.
   local found id size digest zip="$RUNNER_TEMP/base.zip"
-  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=try-$1&per_page=20" \
-    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex/ci-speed" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
+  found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=base-$1&per_page=20" \
+    --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "rex-first" and .workflow_run.head_repository_id == .workflow_run.repository_id)][0] // empty | "\(.id) \(.size_in_bytes) \(.digest)"') || true
   [[ -n "$found" ]] || { echo "No saved build yet. This run compiles everything."; return 0; }
   read -r id size digest <<< "$found"
   # Cargo never deletes, so each build that starts from the last one also holds what older ones made.
-  # One without them takes 110 to 290 MB. rex-first starts afresh when it has grown, and the lanes start from that.
-  if [[ "$GITHUB_REF" == refs/heads/rex/ci-speed ]] && ((size > 500000000)); then
+  # One without them takes 80 to 280 MB. rex-first starts afresh when it has grown, and the lanes start from that.
+  if [[ "$GITHUB_REF" == refs/heads/rex-first ]] && ((size > 500000000)); then
     echo "The saved build has grown to $((size / 1000000)) MB. This run compiles everything, so that the next one is small."; return 0
   fi
   if ! download "$id" "$size" "$digest" "$zip" || ! unpack "$zip"; then
