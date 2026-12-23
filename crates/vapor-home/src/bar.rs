@@ -8,20 +8,13 @@ use crate::pictures::Picture;
 use crate::theme::{Colors, Look, Theme};
 use crate::view::Tone;
 
-/// A bar with this little left is drawn as a warning.
-const LITTLE: u8 = 10;
-
 /// The bar as a picture.
 pub fn picture(left: u8, pace: Option<u8>, width: u16, colors: Colors) -> Picture {
     Picture::Bar {
         cells: width,
         left,
         pace,
-        fill: if left <= LITTLE {
-            colors.alarm()
-        } else {
-            colors.shade(0.82)
-        },
+        fill: colors.shade(0.82),
         rest: colors.shade(0.15),
     }
 }
@@ -38,15 +31,10 @@ pub fn cells(left: u8, pace: Option<u8>, width: u16, theme: &Theme) -> Vec<(u16,
         }
     };
     let full = halves(left);
-    let fill = if left <= LITTLE {
-        Tone::Low
-    } else {
-        Tone::Text
-    };
     let pace = pace
         .map(|p| (halves(p) / 2).min(usize::from(width.saturating_sub(1))))
         .filter(|_| width > 0);
-    let (fill, rest) = (theme.look(fill), theme.line());
+    let (fill, rest) = (theme.look(Tone::Text), theme.line());
     let mut out: Vec<(u16, String, Look)> = Vec::new();
     for i in 0..usize::from(width) {
         let half = full.saturating_sub(i * 2);

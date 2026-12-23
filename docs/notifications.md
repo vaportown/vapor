@@ -13,7 +13,7 @@ Check the origin before you reply. A declared question has a place to send the a
 
 On a test host, open a terminal outside a Vapor session. Use that terminal for the whole exercise. A session can ask a question, but only the person can acknowledge, snooze, or answer it.
 
-Note the starting count. This command opens a notification that can reach the host's connected clients.
+Note the starting count. This command also puts the question under **Needs you** on every open Vapor screen of this host.
 
 ```sh
 vapor ask 'Which release should I check?' --choice Stable --choice Preview --no-wait
@@ -37,7 +37,7 @@ On an otherwise empty host the three status calls return these counts.
 | After | `needs_you` | What happened |
 | --- | ---: | --- |
 | Acknowledge | 1 | The host marked the question seen. The asker is waiting. |
-| Snooze | 1 | The host hides the question and pauses reminders for ten minutes. You can answer by ID during that time. |
+| Snooze | 1 | The host puts the question after everything else for ten minutes. You can answer it during that time. |
 | Answer | 0 | The host saved `Stable` and resolved the question. |
 
 If another terminal answers first, the host keeps that answer. Use `vapor notification show "$question"` to see which answer the host accepted. The [event log](events.md) lets you trace the acknowledgement and answer without copying the question into a second log.

@@ -3379,28 +3379,14 @@ impl DaemonState {
         snapshot
             .metadata
             .insert(panel::SNAPSHOT_KEY.into(), "1".into());
-        for account in &mut snapshot.accounts {
-            self.claude_logins().present(account);
-        }
-        if let Some(idx) = crate::agy_login::native_index(&snapshot.accounts, self.host_id())
-            && let Some(cached) = self
-                .inner
-                .runtime
-                .native_login
-                .read()
-                .await
-                .reading
-                .as_ref()
-        {
-            cached.present(&mut snapshot.accounts[idx]);
-        }
-        crate::signins::present(
-            &*self.inner.runtime.local_logins.read().await,
-            &self.inner.runtime.native_codex_displays.read().await,
+        let runtime = &self.inner.runtime;
+        self.present_logins(
             &mut snapshot.accounts,
             &revisions,
-            self.host_id(),
             snapshot.generated_at_secs,
+            &*runtime.native_login.read().await,
+            &*runtime.local_logins.read().await,
+            &runtime.native_codex_displays.read().await,
         );
         let bindings = self.inner.runtime.trail_bindings.read().await;
         for account in &mut snapshot.accounts {
@@ -3420,6 +3406,51 @@ impl DaemonState {
             }
         }
         snapshot
+    }
+
+    /// Adds what this machine's sign-ins say about the logins: name, plan, and expiry.
+    fn present_logins(
+        &self,
+        rows: &mut [AccountRecord],
+        revisions: &BTreeMap<AccountId, u64>,
+        now: u64,
+        antigravity: &crate::agy_login::LoginCache,
+        claude: &crate::signins::Logins,
+        codex: &[vapor_providers::native_codex_display::NativeCodexDisplay],
+    ) {
+        for row in &mut *rows {
+            self.claude_logins().present(row);
+        }
+        if let Some(index) = crate::agy_login::native_index(rows, self.host_id())
+            && let Some(login) = &antigravity.reading
+        {
+            login.present(&mut rows[index]);
+        }
+        crate::signins::present(claude, codex, rows, revisions, self.host_id(), now);
+    }
+
+    /// This machine's logins, with the names their clients gave. Async code reads them too,
+    /// where waiting for a lock would panic, so it tries for a moment.
+    pub(crate) fn logins_now(&self, now: u64) -> Option<Vec<AccountRecord>> {
+        let runtime = &self.inner.runtime;
+        for _ in 0..200 {
+            if let Ok(ledger) = self.inner.ledger.try_read()
+                && let Ok(antigravity) = runtime.native_login.try_read()
+                && let Ok(claude) = runtime.local_logins.try_read()
+                && let Ok(codex) = runtime.native_codex_displays.try_read()
+            {
+                let mine = |row: &AccountRecord| {
+                    crate::trail::local_enrollment(row, self.host_id())
+                        && !vapor_providers::onboarding::is_retired_managed_codex(row)
+                };
+                let mut rows: Vec<_> = ledger.accounts_at(now).filter(mine).collect();
+                let revisions = ledger.account_revisions();
+                self.present_logins(&mut rows, &revisions, now, &antigravity, &claude, &codex);
+                return Some(rows);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
     }
 
     async fn populate_account_facets(&self, account: &mut AccountRecord) {
@@ -3803,11 +3834,13 @@ impl DaemonState {
             (ledger.account_revision(account_id), profile)
         };
         let native = match profile {
-            Some(path) => Some(claude_auth::readiness(
-                crate::trail::claude_status(&claude_auth::bin(), &path)
-                    .await
-                    .as_ref(),
-            )),
+            Some(path) => {
+                let bin = claude_auth::bin();
+                let status = crate::trail::claude_status(&bin, &path);
+                // The person's command waits five seconds for the whole answer.
+                let status = tokio::time::timeout(Duration::from_secs(3), status).await;
+                Some(claude_auth::readiness(status.ok().flatten().as_ref()))
+            }
             None => None,
         };
         let updated = {
@@ -4935,20 +4968,26 @@ impl DaemonState {
         }
         let bin = vapor_providers::claude_auth::bin();
         let payer = |status: serde_json::Value| crate::probe::claude_reset_payer(&status, &profile);
-        let before = crate::trail::claude_status(&bin, &profile)
+        let answers = async {
+            let before = crate::trail::claude_status(&bin, &profile)
+                .await
+                .and_then(payer)?;
+            let reading = crate::probe::probe_claude_usage_native(
+                &bin,
+                account.config_dir.as_deref(),
+                Self::now_secs(),
+            )
             .await
-            .and_then(payer)?;
-        let reading = crate::probe::probe_claude_usage_native(
-            &bin,
-            account.config_dir.as_deref(),
-            Self::now_secs(),
-        )
-        .await
-        .ok()?;
-        let after = crate::trail::claude_status(&bin, &profile)
+            .ok()?;
+            let after = crate::trail::claude_status(&bin, &profile)
+                .await
+                .and_then(payer)?;
+            (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
+        };
+        // The person's command waits a minute for a claim, and the browser may need half of it.
+        tokio::time::timeout(Duration::from_secs(25), answers)
             .await
-            .and_then(payer)?;
-        (before == after && reading.reset_meter_verified).then_some((before, reading.snapshot))
+            .ok()?
     }
 
     /// Claims an earned reset for `account_id`: over Codex's own interface, or on Claude's

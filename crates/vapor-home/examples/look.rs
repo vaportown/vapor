@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use vapor_home::first_run::{FirstRun, Found, Here};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
 use vapor_home::paint::Canvas;
@@ -23,11 +24,11 @@ use vapor_home::sample;
 use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
-use vapor_home::view::{Code, Key};
-use vapor_proto::home::Home;
+use vapor_home::view::{Code, Key, Which};
+use vapor_proto::home::{Client, Home, Outlook, Rex, Summaries};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|quiet|first-run|queue] [--type TEXT] [--tap WORDS]
+     [--state busy|quiet|queue|first-run|sign-in|no-rex|summaries] [--type TEXT] [--tap WORDS]
      [--keys \"tab right ctrl+f\"] [--svg FILE]
 look --all FOLDER";
 
@@ -102,6 +103,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("busy", "busy", "", ""),
         ("quiet", "quiet", "", ""),
         ("first-run", "first-run", "", ""),
+        ("sign-in", "sign-in", "", ""),
+        ("no-rex", "no-rex", "", ""),
+        ("summaries", "summaries", "", ""),
         ("queue", "queue", "", ""),
         ("queue-open", "busy", "more need you", ""),
         ("board", "busy", "", "tab"),
@@ -173,18 +177,49 @@ const PAGE: &str = "<!doctype html>\n<meta charset=\"utf-8\">\n<title>Vapor</tit
     img { margin: 0 16px 16px 0; vertical-align: top; border-radius: 8px }</style>\n";
 
 impl Shot {
+    /// The computer that setup shows.
+    fn here(&self) -> Here {
+        let (rex, found) = match self.state.as_str() {
+            "no-rex" => (Rex::NotInstalled, Found::Asking),
+            "sign-in" => (Rex::Connected, Found::SignedOut),
+            _ => (Rex::Connected, Found::SignedIn),
+        };
+        Here {
+            rex,
+            service: self.state == "summaries",
+            login: false,
+            clients: vec![
+                (Client::Claude, found),
+                (Client::Codex, found),
+                (Client::Antigravity, Found::NotInstalled),
+            ],
+        }
+    }
+
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
-        let (home, text) = match self.state.as_str() {
+        let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" => (sample::busy(), "Fix the flaky upload test"),
             "site" => (site(), "Fix the flaky upload test"),
             "quiet" => (sample::quiet(), ""),
-            "first-run" => (sample::first_run(), ""),
+            "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
+            "summaries" => {
+                let mut home = sample::quiet();
+                home.summaries = Summaries::NotAsked;
+                (home, "")
+            }
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
+        let mut parts = screen::parts();
+        if home.usage.outlook == Outlook::NotSetUp || self.state == "summaries" {
+            let here = self.here();
+            home.rex = here.rex;
+            parts[Which::Setup as usize] = Box::new(FirstRun::showing(here));
+        }
         let saved = Saved::new(Some(home), serde_json::Map::new(), None);
-        let mut screen = Screen::new(screen::parts(), Some(saved), None);
+        let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
+        screen.learned(0);
         // Long enough after each other that no key counts as a repeat.
         let mut ms = 10_000;
         let mut give = |screen: &mut Screen, input| {

@@ -159,7 +159,7 @@ fn named(choice: &Choice) -> String {
 
 /// Names what a start used when it wasn't the default. That matters most on a phone, where
 /// the choice was typed and not seen.
-fn started(choice: &Choice, home: &Home) -> String {
+fn started(choice: &Choice, home: &Home, me: Option<&str>) -> String {
     if *choice == Pick::default().choice(home) {
         return "Started.".into();
     }
@@ -168,7 +168,7 @@ fn started(choice: &Choice, home: &Home) -> String {
         Target::Model(_) => format!("Started with {}", named(choice)),
     };
     match &choice.folder {
-        Some(folder) => format!("{what} in {}.", names::last(folder)),
+        Some(folder) => format!("{what} in {}.", names::last(&picker::short(folder, me))),
         None => format!("{what}."),
     }
 }
@@ -365,7 +365,7 @@ impl Prompt {
             None => Start {
                 key: new_key(),
                 prompt: prompt.into(),
-                words: started(&choice, home),
+                words: started(&choice, home, self.me.as_deref()),
                 choice,
                 field: self.field.save(),
             },
@@ -373,7 +373,7 @@ impl Prompt {
         self.field.take();
         self.pick = Pick::default();
         self.under = Under::Nothing;
-        (self.started, self.kept) = (None, None);
+        (self.said, self.started, self.kept) = (None, None, None);
         self.bring_back(0);
         self.ask(Ask::Start(start))
     }
@@ -431,7 +431,7 @@ impl Prompt {
         }
         match key.code {
             Code::Tab | Code::Enter if plain && !ready(home) => {
-                return Did::And(Then::Focus(Which::Usage));
+                return Did::And(Then::Focus(Which::Setup));
             }
             Code::Enter if plain => return self.start(home, cx),
             Code::Tab if plain => match &mut self.under {
@@ -689,7 +689,8 @@ impl Part for Prompt {
                     self.say(Tone::Low, words, until);
                 }
             }
-            (Some(Ask::Default(choice)), HomeReply::Done) => {
+            // A start that came after it has the newer words.
+            (Some(Ask::Default(choice)), HomeReply::Done) if !self.starting() => {
                 let words = format!("{} is the default.", named(&choice));
                 self.say(Tone::Done, words, until);
             }
@@ -1323,6 +1324,31 @@ mod tests {
         assert_eq!(t.text(), TEXT);
     }
 
+    #[test]
+    fn a_start_takes_the_place_of_older_words() {
+        // The daemon may confirm the default before Enter, or while the start waits.
+        for confirmed_first in [true, false] {
+            let mut t = Try::new();
+            t.home.choices.folders = vec!["/Users/me".into()];
+            t.press("@fable space @max space ctrl+s");
+            if confirmed_first {
+                t.reply(HomeReply::Done);
+                assert_eq!(t.line(), "Claude Fable max is the default.");
+            }
+            t.press("enter");
+            if !confirmed_first {
+                t.reply(HomeReply::Done);
+            }
+            assert_eq!(t.line(), "● Starting");
+            t.reply(HomeReply::Started { id: "s1".into() });
+            // The folder reads as it did in the choice line.
+            assert_eq!(
+                t.line(),
+                "Started with Claude Fable max in ~. Enter opens it."
+            );
+        }
+    }
+
     // ---- Text and names ----
 
     #[test]
@@ -1464,7 +1490,7 @@ mod tests {
         t.home = first_run();
         assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);
         for key in ["enter", "tab"] {
-            assert_eq!(t.press(key), Did::And(Then::Focus(Which::Usage)));
+            assert_eq!(t.press(key), Did::And(Then::Focus(Which::Setup)));
         }
         t.press("@s");
         assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);

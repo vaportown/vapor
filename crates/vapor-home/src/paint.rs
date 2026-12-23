@@ -29,6 +29,10 @@ impl Canvas {
             pictures: Vec::new(),
             cursor: None,
         };
+        for y in frame.thumb.clone() {
+            let (x, line) = (cols.saturating_sub(1), Safe::new("▕"));
+            canvas.grid.put(x, y as u16, &line, theme.line());
+        }
         let main = frame.main();
         for (i, row) in frame.rows.iter().enumerate() {
             let y = i as u16;

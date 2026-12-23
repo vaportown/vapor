@@ -7,6 +7,7 @@
 //! feed, requests, and the disk each have a thread of their own. With nothing to do it sleeps
 //! until the next minute, when the ages on screen change.
 
+use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
 use crate::keys::{Input, Parser};
 use crate::link::{FromDaemon, Link};
@@ -15,6 +16,7 @@ use crate::pictures;
 use crate::saved::{self, Saved, SavedLook};
 use crate::screen::{self, Effect, Screen};
 use crate::theme::{Colors, Depth, Rgb, Theme};
+use crate::view::Which;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,6 +48,8 @@ pub struct Options {
     pub pictures: bool,
     /// Things may move by themselves.
     pub motion: bool,
+    /// Finds out what is left to set up here, and does it.
+    pub setup: Option<Arc<dyn Computer>>,
 }
 
 impl Default for Options {
@@ -57,6 +61,7 @@ impl Default for Options {
             terminal: String::new(),
             pictures: true,
             motion: true,
+            setup: None,
         }
     }
 }
@@ -83,6 +88,7 @@ impl Options {
             pictures: depth == Depth::Full && !deaf && program != "Apple_Terminal",
             motion: var("VAPOR_REDUCE_MOTION").is_empty(),
             terminal: format!("{program} {term}"),
+            setup: None,
         }
     }
 }
@@ -97,6 +103,8 @@ pub enum Event {
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
     Daemon(u64, FromDaemon),
+    /// Setup found out something about this computer.
+    Learned,
 }
 
 /// What shows the screen: a terminal, a Rex block, or a test.
@@ -158,7 +166,14 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
         pictures: options.pictures && look.is_some_and(|l| l.pictures),
     };
     let mut painter = Painter::new(own.theme(options));
-    let mut screen = Screen::new(screen::parts(), saved, options.block.clone());
+    let (into, events) = channel();
+    let mut parts = screen::parts();
+    if let Some(computer) = options.setup.clone() {
+        let into = into.clone();
+        let wake = move || drop(into.send(Event::Learned));
+        parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
+    }
+    let mut screen = Screen::new(parts, saved, options.block.clone());
     let mut rows = resize(host, &mut screen, &mut painter)?;
     let (now, offset) = clock.wall();
     screen.clock(now, offset);
@@ -167,7 +182,6 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
         return gone(e);
     }
 
-    let (into, events) = channel();
     host.write(ASK_COLORS.as_bytes())?;
     if options.pictures {
         host.write(pictures::ASK.as_bytes())?;
@@ -216,6 +230,7 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                     screen.daemon(from, ms);
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
+                Event::Learned => screen.learned(ms),
                 Event::End(signal) => {
                     break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
                 }
