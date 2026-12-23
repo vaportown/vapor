@@ -33,7 +33,7 @@ def each_client(home):
     home.set("reports", True)
     home.begin()
     home.plan(**{
-        # Its first report has to wait until the terminal said that it reads them. A workflow has words of its own, so it isn't in the number.
+        # A workflow has words of its own, so it isn't in the number.
         "Sort the menu": [["work", 1], ["counts", "sort-menu", 1, 4], ["helpers", [["Check the photos", 900]]],
                           ["runs", "cargo test --workspace -- zebra", 900]],
         "Name the page": [["leaves", "npm run serve"], ["runs", "npm run build -- --mode zebra", 900]],
@@ -45,7 +45,8 @@ def each_client(home):
     me.key("ctrl+f")
     says(me, "Sort the menu", "sort-menu 1/4", "cargo test", "1 in the background")
     says(me, "Name the page", "npm run build", "1 in the background")
-    says(me, "Turn the photos", "Steps 2/5", "go vet", "1 in the background")
+    # The first look for the record of a new conversation comes after two seconds, and the regular one after fifteen.
+    says(me, "Turn the photos", "Steps 2/5", "go vet", "1 in the background", within=9)
     me.picture("working")
     told = [under(me, title) for title in ("Sort the menu", "Name the page", "Turn the photos")]
     home.check("zebra" not in " ".join(told), f"a row says what its command was given: {told}")
