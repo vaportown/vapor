@@ -314,17 +314,14 @@ mod tests {
         before.state = TaskState::Exited;
         state.hold_tasks().upsert(before);
 
-        let panes = [
+        let mut now = [
             ["opened", "Old title", "Old title"],
             ["typed", "shell", "Window 01a2b3c4"],
             ["named", "My pane", "main"],
             ["tab", "Old title", "My tab"],
             ["right", "New title", "New title"],
-            ["later", "Earlier work", "Work"],
+            ["later", "Earlier work", "main"],
         ];
-        // The person's own tab has a name too, and its pane has the label of the earlier session.
-        let mut now = panes;
-        now[5][2] = "main";
         let rex = fake.serve(group(&now), move |ask| {
             let pane = now.iter_mut().find(|pane| ask["block"] == pane[0]).unwrap();
             pane[1] = "New title";
@@ -358,8 +355,11 @@ mod tests {
         assert_eq!(known("opened"), json!(["New title", "Old title"]));
         assert_eq!(known("later"), json!(["New title", "Earlier work"]));
 
-        let shows = |block: &str| rex_link::shown(&state)[block].clone();
-        let done = |block: &str| shows(block).relabel("New title".into(), &[]).is_none();
+        let given = ["New title", "Old title", "Earlier work"].map(str::to_owned);
+        let done = |block: &str| {
+            let shown = rex_link::shown(&state);
+            shown[block].relabel("New title".into(), &given).is_none()
+        };
         reported(&state, || {
             ["opened", "typed", "later"].into_iter().all(done)
         })
