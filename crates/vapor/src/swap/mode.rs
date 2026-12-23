@@ -80,8 +80,10 @@ impl Held {
 
     /// Lets the next client work in the folders that the person added in an earlier one. Codex
     /// brings those of a conversation back by itself, and doesn't fork one with this option.
+    /// It ends at once with it unless its sandbox lets it write.
     pub(super) fn open_folders(&self, kind: ProviderKind, args: &mut Vec<String>) {
-        if kind == ProviderKind::Codex && opens(kind, args) {
+        let writes = Mode::of(kind, args).is_some_and(|mode| !mode.only_reads());
+        if kind == ProviderKind::Codex && (opens(kind, args) || !writes) {
             return;
         }
         let new = self.folders.iter().filter(|folder| {

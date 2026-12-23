@@ -1028,15 +1028,17 @@ fn a_folder_that_the_person_adds_stays_open() {
     let opus = "claude-opus-5-6 high without";
     let adds = format!("runs claude-opus-5-6 high; /add-dir {library}; /add-dir /not/there");
     walk.goes(&[("claude:one", opus, &adds)]);
-    for (stop, runs) in [
-        ("claude:two", opus),
-        ("again claude:two", opus),
-        ("codex:one", "gpt-6.3-astra high"),
-        ("claude:one", opus),
+    // Nothing says here that Codex may write.
+    let nothing: &[&String] = &[];
+    for (stop, runs, folders) in [
+        ("claude:two", opus, &[&option][..]),
+        ("again claude:two", opus, &[&option]),
+        ("codex:one", "gpt-6.3-astra high", nothing),
+        ("claude:one", opus, &[&option]),
     ] {
         walk.goes(&[(stop, runs, "")]);
-        let folders = walk.argv.iter().filter(|arg| arg.starts_with("--add-dir"));
-        assert_eq!(folders.collect::<Vec<_>>(), [&option], "{stop}");
+        let given = walk.argv.iter().filter(|arg| arg.starts_with("--add-dir"));
+        assert_eq!(given.collect::<Vec<_>>(), folders, "{stop}");
     }
 
     let mut held = super::mode::Held::default();
@@ -1047,14 +1049,16 @@ fn a_folder_that_the_person_adds_stays_open() {
         args.join(" ")
     };
     for (kind, line) in [
-        (Claude, "--resume x"),
+        (Claude, "--resume x --permission-mode plan"),
         (Antigravity, "--conversation x"),
-        (Codex, "--model x"),
+        (Codex, "-c sandbox_mode=\"workspace-write\""),
     ] {
         assert_eq!(with(kind, line), format!("{option} {line}"));
     }
     // It brings the folders of a conversation back, and refuses to fork one beside the option.
-    for line in ["resume x", "fork x"] {
+    // A new one ends at once if it may only read.
+    let reads = "-c sandbox_mode=\"read-only\"";
+    for line in ["resume x", "fork x", reads, "--model x"] {
         assert_eq!(with(Codex, line), line);
     }
 }
