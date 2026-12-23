@@ -49,8 +49,10 @@ pub enum Tone {
     On,
     /// Text that matched a search.
     Match,
-    /// Something runs. Green, and a piece that is only `●` in this tone breathes.
+    /// Something runs. Green, and a piece that is only `●` in this tone moves.
     Working,
+    /// The microphone is open. This `●` is orange.
+    Live,
     /// Something has stopped, and only the person can get it going again. This is red, and
     /// nothing else is: what goes on by itself, such as at the next reset, is dim.
     NeedsYou,
@@ -458,6 +460,8 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
+    /// Speaks where somebody can type. No other function key does anything.
+    F2,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.
@@ -526,6 +530,8 @@ pub enum Then {
     Say(String),
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].
     Edit(String),
+    /// Show the page with every key.
+    Keys,
     Quit,
 }
 
@@ -651,6 +657,16 @@ pub trait Part {
         false
     }
 
+    /// Whether somebody can speak into this part on this machine.
+    fn hears(&self) -> bool {
+        false
+    }
+
+    /// Vapor can't restart now without cutting the person off, such as while they speak.
+    fn is_busy(&self) -> bool {
+        false
+    }
+
     /// A row with [`Line::asks`] has been in view for a moment: the nth of the rows with this
     /// key, counted from 0. The loop says so before the next key or tap, and more than once.
     /// What the part draws must not depend on it.
@@ -744,8 +760,20 @@ pub fn age(now: Secs, since: Secs) -> String {
 /// The grid places one grapheme at a time. A font may join two of them,
 /// as in Arabic lam and alef, but each still has its own cells.
 pub(crate) fn letters(text: &str) -> impl Iterator<Item = (&str, usize)> {
-    text.graphemes(true)
-        .map(|g| (g, unicode_width::UnicodeWidthStr::width(g)))
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let (letter, cells) = match rest.as_bytes() {
+            // Most of a screen, and quick to tell: only what isn't ASCII can join such a letter.
+            [b' '..=b'~'] => (rest, 1),
+            [b' '..=b'~', next, ..] if next.is_ascii() => (&rest[..1], 1),
+            _ => {
+                let letter = rest.graphemes(true).next()?;
+                (letter, unicode_width::UnicodeWidthStr::width(letter))
+            }
+        };
+        rest = &rest[letter.len()..];
+        Some((letter, cells))
+    })
 }
 
 /// The number of cells that the grid uses for this text.
@@ -909,6 +937,17 @@ mod tests {
             for row in &rows {
                 prop_assert!(row.width() <= width, "{row:?} is wider than {width}");
             }
+        }
+
+        /// Plain letters take a shorter way. It must not change what belongs together, also beside
+        /// marks, joiners, flags, parts of a syllable, and line ends.
+        #[test]
+        fn plain_letters_are_those_of_unicode(
+            text in r"([a-z ~\r\n\t\x00\x7f]|[\x{301}\x{200d}\x{fe0f}\x{600}\x{903}\x{e33}\x{94d}]|[鍵éक가가🇧🇷👩🚀☺]){0,24}",
+        ) {
+            let width = unicode_width::UnicodeWidthStr::width;
+            let whole: Vec<_> = text.graphemes(true).map(|g| (g, width(g))).collect();
+            prop_assert_eq!(letters(&text).collect::<Vec<_>>(), whole);
         }
 
         #[test]

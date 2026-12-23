@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::sample::{NOW, busy, rough};
-use crate::view::{Part, Then};
+use crate::view::{Head, Part, Then};
 use proptest::prelude::*;
 use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
 
@@ -183,9 +183,19 @@ fn the_chapter_that_a_search_found_is_in_view() {
         ..old.clone()
     }));
     let part = searching(&home, "reproduce");
-    let rows = text(&part.preview("s0", &home, &beside()));
-    let at = rows.iter().position(|row| row.ends_with("Reproduce it"));
-    assert_eq!(rows[at.unwrap() - 1], "  56 later");
+    let first = |rows: Vec<Line>| {
+        let rows = text(&rows);
+        let at = rows.iter().position(|row| row == "Chapters · 59");
+        rows[at.unwrap() + 1].clone()
+    };
+    let found = first(part.preview("s0", &home, &beside()));
+    assert_eq!(found, "  3  Reproduce it  1h");
+    // The list has only the title of the chapter with the highlight.
+    let part = Sessions::default();
+    let marked = first(part.preview("s0/2", &home, &beside()));
+    assert_eq!(marked, "  2  Read the queue code  1h");
+    let newest = first(part.preview("s0", &home, &beside()));
+    assert_eq!(newest, "  59  Try again  40m");
 }
 
 #[test]
@@ -381,8 +391,38 @@ fn a_chapter_in_the_list_shows_its_session_and_a_count_shows_nothing() {
     assert_eq!(part.looks_at("s0/3", &home), ["s0"]);
     for key in ["count", "head closed", "find", ""] {
         assert_eq!(part.preview(key, &home, &beside()), []);
+        assert_eq!(part.preview_head(key, &home, &beside()), None);
         assert_eq!(part.looks_at(key, &home), [""; 0]);
     }
+}
+
+// [screen.widths]
+#[test]
+fn the_heading_above_the_preview_has_the_title_and_a_long_one_follows_in_full() {
+    let mut home = busy();
+    let part = Sessions::default();
+    let above = |key, home: &Home| part.preview_head(key, home, &beside()).unwrap();
+    let row = |head: Head| text(&head.rows(81, false, false)).concat();
+    // A chapter stands under its session.
+    let head = above("s0/3", &home);
+    assert_eq!(head.tap, Some(Tap("open s0".into())));
+    assert_eq!(row(head), "● Fix the flaky upload test  2m");
+    let facts = "  Opus high   Claude B 43% left   /src/vapor   fix-upload-lock";
+    assert_eq!(text(&part.preview("s0", &home, &beside()))[0], facts);
+
+    home.sessions[0].title = "Fix the flaky upload test that fails when two workers hold the \
+                              same lock on a slow disk in CI"
+        .into();
+    let cut = row(above("s0", &home));
+    assert!(cut.starts_with("● Fix the flaky upload test that fails") && cut.ends_with("…  2m"));
+    assert_eq!(
+        text(&part.preview("s0", &home, &beside()))[..3],
+        [
+            "  Fix the flaky upload test that fails when two workers hold the same lock on a",
+            "  slow disk in CI",
+            facts,
+        ]
+    );
 }
 
 proptest! {

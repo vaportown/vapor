@@ -17,7 +17,7 @@ mod head;
 mod rows;
 
 use crate::curve;
-use crate::fit::Token;
+use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, about, until, when};
 use crate::layout::is_blank;
 use crate::run::Event;
@@ -63,6 +63,8 @@ pub struct Usage {
     spread: Option<Client>,
     /// The list has the whole screen, because a small one has no room for more.
     whole: bool,
+    /// It had that before the login in it was opened, so Esc goes back to the whole list.
+    listed: bool,
     /// The highlighted pill of that row. Without one it is the first.
     on: Option<Act>,
     /// The highlighted item of the settings. Without one it is the first.
@@ -391,12 +393,12 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     }
     if let Some(recent) = login.speed {
         let says = match (recent, login.usual_speed) {
-            (0, None) => "none in 3 hours".into(),
-            (0, Some(0)) => "none in two days".into(),
-            (_, None) => format!("{} over 3 hours", rate(recent)),
+            (0, None) => "none in 3h".into(),
+            (0, Some(0)) => "none in 2 days".into(),
+            (_, None) => format!("{} over 3h", rate(recent)),
             (_, Some(usual)) => {
                 let (recent, usual) = (rate(recent), rate(usual));
-                format!("{recent} over 3 hours, {usual} over two days")
+                format!("{recent} over 3h, {usual} over 2 days")
             }
         };
         facts.push(("Speed", says));
@@ -448,26 +450,26 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     rows.collect()
 }
 
-/// The sessions that run on this login.
-fn sessions(login: &Login, home: &Home, width: usize, cx: &Cx) -> Vec<Line> {
+/// The sessions that run on this login, in rows like those of their own list.
+fn sessions(login: &Login, home: &Home, width: u16, cx: &Cx) -> Vec<Line> {
     let on_it = |session: &&Session| {
         session.login.as_ref() == Some(&login.id) && session.state != SessionState::Closed
     };
-    let row = |session: &Session| {
-        let title = Piece::new(Tone::Text, format!(" {}", session.title));
-        let age = age(cx.now, session.updated);
-        let right = if width >= 60 {
-            format!("{:<14}{age:>4}", tiles::model(session))
-        } else {
-            age
-        };
-        Line {
-            tap: Some(Tap(format!("open {}", session.id))),
-            right: vec![Piece::new(Tone::Dim, right)],
-            ..Line::new("", vec![Piece::state(session.state), title])
-        }
+    let sessions: Vec<_> = home.sessions.iter().filter(on_it).collect();
+    let row = |session: &&Session| {
+        let sign = Token::of(tiles::sign(session, home)).cells(1);
+        let title = Token::title(Tone::Text, &*session.title, 24);
+        let age = Token::new(Tone::Dim, age(cx.now, session.updated));
+        let right = vec![tiles::model_word(session), age.cells(4).ends()];
+        (vec![sign, title], right)
     };
-    home.sessions.iter().filter(on_it).map(row).collect()
+    let rows: Vec<_> = sessions.iter().map(row).collect();
+    let rows = fit::table(&rows, width).into_iter().zip(sessions);
+    let rows = rows.map(|(line, session)| Line {
+        tap: Some(Tap(format!("open {}", session.id))),
+        ..line
+    });
+    rows.collect()
 }
 
 /// Both limits of a login with their curves, what else there is to know, and its sessions.
@@ -501,7 +503,7 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
     }
     lines.extend(blank(space));
     lines.extend(facts(login, home, has_day, width, cx));
-    let sessions = sessions(login, home, width, cx);
+    let sessions = sessions(login, home, cx.width, cx);
     if !sessions.is_empty() {
         lines.push(Line::blank());
         lines.extend(sessions);
@@ -549,8 +551,7 @@ fn morning(now: Secs, utc_offset: i32) -> Secs {
 
 /// Pills beside each other, in as many rows as they need. The space before the first word and
 /// the one after the last stand in the margins. A thumb needs an empty row above each.
-fn in_rows(pills: Vec<Piece>, width: usize, cx: &Cx) -> Vec<Line> {
-    let thumbs = cx.narrow() && cx.room.is_none();
+fn in_rows(pills: Vec<Piece>, width: usize, thumbs: bool) -> Vec<Line> {
     let mut rows: Vec<(usize, Line)> = Vec::new();
     for pill in pills {
         let wide = pill.width();
@@ -588,9 +589,9 @@ fn narrowed(mut row: Line, cells: u16) -> Line {
     row
 }
 
-/// The forecast for all logins, in rows of this many cells. What happens first comes first.
-/// Nothing, when the heading says it.
-fn caption(home: &Home, cells: u16, cx: &Cx) -> Vec<Line> {
+/// The forecast for all logins, in rows of this many cells. What happens first comes first, and
+/// a part that needs more than these rows goes as a whole. Nothing, when the heading says it.
+fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
     if cells == 0 || head::says_all(usage) {
         return Vec::new();
@@ -601,21 +602,29 @@ fn caption(home: &Home, cells: u16, cx: &Cx) -> Vec<Line> {
         _ => Tone::Title,
     };
     let tones = std::iter::once(first).chain(std::iter::repeat(Tone::Dim));
-    let (long, cells) = (says.width(), usize::from(cells));
-    let parts: Vec<_> = match long <= cells {
+    let fits = |text: &str| text.width() <= usize::from(cells);
+    let parts: Vec<_> = match fits(&says) {
         true => vec![says.as_str()],
         false => says.split(", ").collect(),
     };
-    let rows = parts.into_iter().zip(tones);
-    rows.flat_map(|(part, tone)| words(tone, part, cells))
-        .collect()
+    let mut rows = Vec::new();
+    for (part, tone) in parts.into_iter().zip(tones) {
+        // In two rows it reads as it does above the curve, so no short word stands alone.
+        let cells = if fits(part) { cells } else { cells.min(WORDS) };
+        let part = words(tone, part, cells.into());
+        if rows.len() + part.len() > most {
+            break;
+        }
+        rows.extend(part);
+    }
+    rows
 }
 
 /// The curve of all logins above their rows, with the days under it. The forecast stands at
 /// its right end, unless the column is too narrow for both.
 fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
     let words = if cx.width >= SPLIT { WORDS } else { 0 };
-    let says = caption(home, words, cx);
+    let says = caption(home, (words, high + 1), cx);
     let taken = if says.is_empty() { 0 } else { words + GAP };
     let pieces = curve::all(curve, (cx.width - taken, high as u16), cx.utc_offset);
     let mut says = says.into_iter();
@@ -630,8 +639,10 @@ fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
 /// to a short list while the list has no more than `most`.
 fn beside(lines: &mut Vec<Line>, curve: &Curve, most: usize, home: &Home, cx: &Cx) {
     let cells = cx.width - TABLE - GAP;
-    let says = caption(home, cells, cx).into_iter().next();
-    let around = 1 + usize::from(says.is_some());
+    // The days and the least curve come before the words.
+    let room = most.max(lines.len()).saturating_sub(1 + CURVE.0);
+    let says = caption(home, (cells, room), cx);
+    let around = 1 + says.len();
     let high = lines.len().max(most.min(around + CURVE.1));
     if high < around + CURVE.0 {
         return;
@@ -639,7 +650,7 @@ fn beside(lines: &mut Vec<Line>, curve: &Curve, most: usize, home: &Home, cx: &C
     lines.resize_with(high, Line::blank);
     let rows = curve::all(curve, (cells, (high - around) as u16), cx.utc_offset);
     let rows = rows.into_iter().map(|piece| vec![piece]);
-    let rows = says.map(|line| line.left).into_iter().chain(rows);
+    let rows = says.into_iter().map(|line| line.left).chain(rows);
     for (line, mut right) in lines.iter_mut().zip(rows) {
         let used: usize = right.iter().map(Piece::width).sum();
         let rest = usize::from(cells).saturating_sub(used);
@@ -674,41 +685,123 @@ impl Usage {
         home.usage.logins.chunk_by(same).collect()
     }
 
+    /// The logins of the row with this key.
+    fn in_row<'a>(&self, key: &str, home: &'a Home) -> &'a [Login] {
+        let has = |group: &&[Login]| group.iter().any(|login| login.id == key);
+        self.groups(home).into_iter().find(has).unwrap_or_default()
+    }
+
     fn is_at(&self, login: &Login) -> bool {
         matches!(&self.at, Row::Login(id) if *id == login.id)
     }
 
-    /// The row with the highlight, counted from the top.
-    fn place(&self, home: &Home) -> Option<usize> {
+    /// The most rows that the list may take while nobody has opened it or a login. Headings of
+    /// three rows stand only where every login has a row, so the screen needs no shorter form.
+    fn limit(&self, cx: &Cx) -> Option<usize> {
+        let opened = self.whole || self.step.is_some() || self.spread.is_some();
+        let least = if cx.tall { None } else { Some(0) };
+        let room = cx.room.map(usize::from).or(least);
+        room.filter(|_| !opened)
+    }
+
+    /// The pane has no room for every row, so a closed list leaves some out.
+    fn is_short(&self, home: &Home, cx: &Cx) -> bool {
+        let rows = |group: &&[Login]| rows::count(group, cx.now);
+        let logins: usize = self.groups(home).iter().map(rows).sum();
+        logins + self.last_rows(home, cx).len() > usize::from(cx.room.unwrap_or_default())
+    }
+
+    /// The logins that have a row, and how many have none. Where a closed list has no room for
+    /// all of them, the highlighted one stays, then one for each client, and then those that
+    /// matter most.
+    fn shown<'a>(&self, home: &'a Home, cx: &Cx) -> (Vec<&'a [Login]>, usize) {
         let groups = self.groups(home);
+        let rows = |n: &usize| rows::count(groups[*n], cx.now);
+        let all: usize = (0..groups.len()).map(|n| rows(&n)).sum();
+        let Some(room) = self.limit(cx).filter(|room| *room < all) else {
+            return (groups, 0);
+        };
+        let level = |group: &[Login]| rows::level(group, &home.usage.clients);
+        let is_first = |n: usize| {
+            let client = groups[n][0].client;
+            let own = (0..groups.len()).filter(|n| groups[*n][0].client == client);
+            own.min_by_key(|n| level(groups[*n])) == Some(n)
+        };
+        let marked = |n: usize| cx.focused && groups[n].iter().any(|login| self.is_at(login));
+        let mut order: Vec<_> = (0..groups.len()).collect();
+        order.sort_by_cached_key(|n| (!marked(*n), !is_first(*n), level(groups[*n])));
+        // The last row says how many more there are.
+        let least = usize::from((0..groups.len()).any(marked));
+        let room = room.saturating_sub(1).max(least);
+        // These need no more than a row each. What else stands under one of them comes before
+        // the row of another login.
+        let first = order
+            .iter()
+            .filter(|n| marked(**n) || is_first(**n))
+            .count();
+        let fits = |many: &usize| {
+            let used: usize = order[..*many].iter().map(rows).sum();
+            *many <= room && (*many <= first || used <= room)
+        };
+        let many = (0..=order.len()).rev().find(fits).unwrap_or_default();
+        order.truncate(many);
+        order.sort_unstable();
+        let shown: Vec<_> = order.into_iter().map(|n| groups[n]).collect();
+        let count: usize = shown.iter().map(|group| group.len()).sum();
+        (shown, home.usage.logins.len() - count)
+    }
+
+    /// The logins without a row, from the one that matters most.
+    fn hidden<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Login> {
+        let (shown, _) = self.shown(home, cx);
+        let has_row = |of: &Login| {
+            shown
+                .iter()
+                .any(|group| group.iter().any(|l| l.id == of.id))
+        };
+        let logins = home.usage.logins.iter();
+        let mut hidden: Vec<_> = logins.filter(|login| !has_row(login)).collect();
+        let level = |of: &Login| rows::level(std::slice::from_ref(of), &home.usage.clients);
+        hidden.sort_by_key(|login| level(login));
+        hidden
+    }
+
+    /// The highlight is on the row that says how many more logins there are.
+    fn on_more(&self, home: &Home, cx: &Cx) -> bool {
+        self.at == Row::Last && self.shown(home, cx).1 > 0
+    }
+
+    /// The row with the highlight, counted from the top.
+    fn place(&self, home: &Home, cx: &Cx) -> Option<usize> {
+        let (shown, _) = self.shown(home, cx);
         match self.at {
-            Row::Last => Some(groups.len()),
+            Row::Last => Some(shown.len()),
             Row::Login(_) => {
                 let has = |group: &&[Login]| group.iter().any(|login| self.is_at(login));
-                groups.iter().position(has)
+                shown.iter().position(has)
             }
         }
     }
 
     /// Looks for the highlighted login again. If it is gone, its neighbour takes over.
-    fn find(&mut self, home: &Home) {
-        match self.place(home) {
+    fn find(&mut self, home: &Home, cx: &Cx) {
+        match self.place(home, cx) {
             Some(index) => self.index = index,
-            None => self.go(home, self.index),
+            None => self.go(home, cx, self.index),
         }
     }
 
-    fn go(&mut self, home: &Home, index: usize) {
-        let groups = self.groups(home);
-        let index = index.min(groups.len());
-        if self.place(home) != Some(index) {
-            self.at = match groups.get(index) {
+    fn go(&mut self, home: &Home, cx: &Cx, index: usize) {
+        let (shown, _) = self.shown(home, cx);
+        let index = index.min(shown.len());
+        if self.place(home, cx) != Some(index) {
+            self.at = match shown.get(index) {
                 Some(group) => Row::Login(group[0].id.clone()),
                 None => Row::Last,
             };
             self.show(None);
         }
-        self.index = self.place(home).unwrap_or(index);
+        self.index = self.place(home, cx).unwrap_or(index);
     }
 
     fn show(&mut self, step: Option<Step>) {
@@ -716,15 +809,36 @@ impl Usage {
         self.on = None;
     }
 
+    /// Gives every login a row. The highlight goes to the first one that had none.
+    fn show_all(&mut self, home: &Home, cx: &Cx) {
+        let (shown, _) = self.shown(home, cx);
+        let mut groups = self.groups(home).into_iter();
+        let hidden = groups.find(|group| !shown.iter().any(|of| of[0].id == group[0].id));
+        if let Some(group) = hidden {
+            self.at = Row::Login(group[0].id.clone());
+        }
+        self.show(None);
+        self.whole = true;
+        self.find(home, cx);
+    }
+
     /// Shows what can be done with the highlighted login, or each of several empty ones.
     fn unfold(&mut self, home: &Home, cx: &Cx) {
-        self.whole = cx.room.is_none();
+        if self.on_more(home, cx) {
+            return self.show_all(home, cx);
+        }
+        if self.spread.is_none() {
+            self.listed = self.whole;
+        }
+        self.whole |= self.is_short(home, cx);
         if let [first, _, ..] = self.marked(home) {
             self.spread = Some(first.client);
             self.at = Row::Login(first.id.clone());
             self.show(None);
-            return self.find(home);
+            return self.find(home, cx);
         }
+        // A low pane has no rows for what a login says, unless they stand in a preview.
+        self.whole |= !cx.tall && cx.beside.is_none();
         if let Some(history) = &mut self.history {
             history.refresh();
         }
@@ -734,14 +848,16 @@ impl Usage {
     /// Back to the short list.
     fn close(&mut self) {
         self.show(None);
-        self.whole = false;
+        (self.whole, self.listed) = (false, false);
         self.spread = None;
     }
 
-    /// One layer back: from an open login to the empty ones around it, or to the short list.
+    /// One layer back: from an open login to the empty ones around it or to the whole list,
+    /// if it was opened from there, and in the end to the short list.
     fn back(&mut self) {
-        match self.spread {
-            Some(_) if self.step.is_some() => self.show(None),
+        match (self.step.is_some(), self.spread) {
+            (true, spread) if spread.is_some() || self.listed => self.show(None),
+            (false, Some(_)) if self.listed => self.spread = None,
             _ => self.close(),
         }
     }
@@ -777,6 +893,7 @@ impl Usage {
     /// The pills of the highlighted row.
     fn pills(&self, home: &Home, cx: &Cx) -> Vec<Act> {
         let login = match self.marked(home) {
+            [] if self.on_more(home, cx) => return Vec::new(),
             [] => return self.last(home),
             [login] => login,
             _ => return Vec::new(),
@@ -879,7 +996,7 @@ impl Usage {
         }
         let id = Some(login.id.as_str());
         let pills = self.buttons(&self.pills(home, cx), id, Tone::Text, cx);
-        lines.extend(in_rows(pills, room, cx));
+        lines.extend(in_rows(pills, room, cx.narrow()));
         for line in &mut lines {
             line.asks = !menu;
         }
@@ -903,8 +1020,11 @@ impl Usage {
         if alone {
             lines.push(Line::blank());
             lines.extend(facts(login, home, false, room, cx));
-            let sessions = sessions(login, home, room, cx);
-            if !sessions.is_empty() {
+            // While the other parts are there, the list of all sessions names the login. Only a
+            // list that has the column to itself hears of no limit.
+            let hides = self.whole && cx.room.is_none();
+            let sessions = hides.then(|| sessions(login, home, width, cx));
+            if let Some(sessions) = sessions.filter(|rows| !rows.is_empty()) {
                 lines.push(Line::blank());
                 lines.extend(sessions);
             }
@@ -965,7 +1085,8 @@ impl Usage {
     /// The row that adds a login and opens the settings.
     fn last_rows(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let pills = self.buttons(&self.last(home), None, Tone::Dim, cx);
-        let mut lines = in_rows(pills, cx.width.into(), cx);
+        let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
+        let mut lines = in_rows(pills, cx.width.into(), thumbs);
         for line in &mut lines {
             line.key = "last".into();
         }
@@ -1058,6 +1179,7 @@ impl Usage {
     fn carry_out(&mut self, act: Act, home: &Home, cx: &Cx) -> Did {
         let act = match act {
             Act::Show(step) => {
+                self.whole |= step == Step::Add && self.is_short(home, cx);
                 self.show(Some(step));
                 self.item = "";
                 return Did::Done;
@@ -1094,7 +1216,11 @@ impl Part for Usage {
         }
         let head = Head::of(Which::Usage).right(head::clients(&home.usage, cx));
         let opened = self.whole || self.spread.is_some();
-        Some(if opened { head.tap("close") } else { head })
+        Some(match opened {
+            true => head.tap("close"),
+            false if self.is_short(home, cx) => head.tap("more"),
+            false => head,
+        })
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
@@ -1113,6 +1239,7 @@ impl Part for Usage {
             Some(Step::Menu) => Token::new(Tone::Dim, "Esc close"),
             Some(_) => Token::new(Tone::Dim, "Esc back"),
             None => match logins {
+                [] if self.on_more(home, cx) => enter("show all"),
                 [] => {
                     let pills = self.last(home);
                     match pills.get(self.on(&pills)) {
@@ -1126,7 +1253,7 @@ impl Part for Usage {
         };
         Foot {
             left: match logins {
-                [] => Vec::new(),
+                [] => head::hidden(self.hidden(home, cx), cx),
                 logins => head::foot(logins, cx),
             },
             right: vec![right],
@@ -1143,17 +1270,51 @@ impl Part for Usage {
         }
         let wide = cx.width >= WIDE;
         let width = if wide { TABLE } else { cx.width };
-        let groups = self.groups(home);
+        let limit = self.limit(cx);
+        let last = self.last_rows(home, cx);
+        let (mut groups, more) = self.shown(home, cx);
+        // The highlight brings the last row into view, and the first logins make room for it.
+        let on_last = cx.focused && self.at == Row::Last && more == 0;
+        if let Some(room) = limit.filter(|_| on_last) {
+            let over = (groups.len() + last.len()).saturating_sub(room);
+            groups.drain(..over.min(groups.len()));
+        }
+        let after = if on_last {
+            last.len()
+        } else {
+            usize::from(more > 0)
+        };
         let rows = rows::list(&groups, &usage.clients, width, cx);
         let mut rows = rows.into_iter().peekable();
-        let mut lines = Vec::new();
+        let mut blocks = Vec::new();
         for (n, group) in groups.iter().enumerate() {
             let own = std::iter::from_fn(|| rows.next_if(|(of, _)| *of == n));
             let own = own.map(|(_, row)| if wide { narrowed(row, TABLE) } else { row });
-            lines.extend(self.group(group, (own.collect(), width), home, cx));
+            let own: Vec<_> = own.collect();
+            blocks.push((own.len(), self.group(group, (own, width), home, cx)));
+        }
+        if let Some(room) = limit {
+            let count: usize = blocks.iter().map(|(_, rows)| rows.len()).sum();
+            let mut over = (count + after).saturating_sub(room);
+            // What the person can claim goes first, then a tight five hours, and no login does.
+            for alone in [false, true] {
+                for (own, rows) in blocks.iter_mut().rev() {
+                    let least = if alone { 1 } else { *own };
+                    let keep = rows.len().saturating_sub(over).max(least);
+                    over -= rows.len() - keep;
+                    rows.truncate(keep);
+                }
+            }
+        }
+        let mut lines: Vec<_> = blocks.into_iter().flat_map(|(_, rows)| rows).collect();
+        if more > 0 && !lines.is_empty() {
+            let words = Piece::new(Tone::Dim, format!("↓ {more} more"));
+            let mut line = Line::new("more", vec![words]);
+            line.marked = cx.focused && self.at == Row::Last;
+            line.tap = Some(Tap("more".into()));
+            lines.push(line);
         }
 
-        let last = self.last_rows(home, cx);
         // What the list may take without its last rows and the empty one before them.
         let most = cx.room.map(usize::from).unwrap_or_default();
         let most = most.saturating_sub(last.len() + 1);
@@ -1174,13 +1335,17 @@ impl Part for Usage {
                 }
             }
         }
-        // These aren't actions of the login above them. A low pane has no row for that.
-        let blanks = [lines.last(), last.first()];
-        let blank = blanks.into_iter().flatten().any(is_blank);
-        if !blank && (self.whole || lines.len() <= most) {
-            lines.push(Line::blank());
+        let fits = |room| more == 0 && lines.len() + last.len() <= room;
+        if on_last || limit.is_none_or(fits) {
+            // These aren't actions of the login above them. A low pane has no row for that.
+            let blanks = [lines.last(), last.first()];
+            let blank = blanks.into_iter().flatten().any(is_blank);
+            if !blank && (self.whole || lines.len() <= most) {
+                lines.push(Line::blank());
+            }
+            lines.extend(last);
         }
-        lines.extend(last);
+        lines.truncate(limit.unwrap_or(lines.len()));
         lines
     }
 
@@ -1191,8 +1356,8 @@ impl Part for Usage {
         if self.step == Some(Step::Settings) {
             return self.key_in_settings(key.code, home);
         }
-        self.find(home);
-        let last = self.groups(home).len();
+        self.find(home, cx);
+        let last = self.shown(home, cx).0.len();
         let pills = self.pills(home, cx);
         let on = self.on(&pills);
         // A question goes back to the pill that asked it.
@@ -1200,10 +1365,10 @@ impl Part for Usage {
         match key.code {
             Code::Up if self.index == 0 => return Did::Pass,
             Code::Down if self.index == last => return Did::Pass,
-            Code::Up => self.go(home, self.index - 1),
-            Code::Down => self.go(home, self.index + 1),
-            Code::Home | Code::PageUp if self.whole => self.go(home, 0),
-            Code::End | Code::PageDown if self.whole => self.go(home, last),
+            Code::Up => self.go(home, cx, self.index - 1),
+            Code::Down => self.go(home, cx, self.index + 1),
+            Code::Home | Code::PageUp if self.whole => self.go(home, cx, 0),
+            Code::End | Code::PageDown if self.whole => self.go(home, cx, last),
             Code::Enter => match pills.get(on) {
                 Some(act) => return self.carry_out(act.clone(), home, cx),
                 None => self.unfold(home, cx),
@@ -1221,7 +1386,6 @@ impl Part for Usage {
                     step => Act::Show(step),
                 });
             }
-            Code::Left if self.step.is_some() => self.show(None),
             Code::Left | Code::Esc
                 if self.step.is_some() || self.whole || self.spread.is_some() =>
             {
@@ -1243,6 +1407,7 @@ impl Part for Usage {
             }
             "close" if self.step == Some(Step::Settings) => self.leave_settings(),
             "close" => self.close(),
+            "more" => self.show_all(home, cx),
             "login" => {
                 let to = Row::Login(of.into());
                 if self.at == to && self.step.is_some() {
@@ -1250,8 +1415,11 @@ impl Part for Usage {
                 } else {
                     self.show(None);
                     self.at = to;
-                    self.find(home);
-                    self.unfold(home, cx);
+                    // Nothing opens in the place of a login that went away.
+                    match self.marked(home) {
+                        [] => self.find(home, cx),
+                        _ => self.unfold(home, cx),
+                    }
                 }
             }
             "pill" => {
@@ -1263,7 +1431,7 @@ impl Part for Usage {
                 if row != self.at {
                     self.show(None);
                     self.at = row;
-                    self.find(home);
+                    self.find(home, cx);
                 }
                 let pills = self.pills(home, cx);
                 let act = n.parse().ok().and_then(|n: usize| pills.get(n).cloned());
@@ -1282,10 +1450,10 @@ impl Part for Usage {
         Did::Done
     }
 
-    fn enter(&mut self, from: From, home: &Home, _cx: &Cx) {
+    fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         match from {
-            From::Above => self.go(home, 0),
-            From::Below => self.go(home, usize::MAX),
+            From::Above => self.go(home, cx, 0),
+            From::Below => self.go(home, cx, usize::MAX),
         }
     }
 
@@ -1297,8 +1465,8 @@ impl Part for Usage {
         self.whole || self.step == Some(Step::Settings)
     }
 
-    fn changed(&mut self, home: &Home, _cx: &Cx) {
-        self.find(home);
+    fn changed(&mut self, home: &Home, cx: &Cx) {
+        self.find(home, cx);
         self.saved.take_if(|(was, _)| *was != home.settings);
         // The last login went away, or an earlier daemon answers.
         let gone = home.usage.outlook == Outlook::NotSetUp || home.settings.rows.is_empty();
@@ -1307,21 +1475,31 @@ impl Part for Usage {
         }
     }
 
-    fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
-        let mut groups = self.groups(home).into_iter();
-        let has = |group: &&[Login]| group.iter().any(|login| login.id == key);
-        let logins = groups.find(has).unwrap_or_default();
-        let about = |login: &Login| {
-            let mut lines = vec![head::who(login, cx.width)];
-            lines[0].tap = Some(Tap(format!("login {}", login.id)));
-            lines.extend(words(Tone::Dim, &summary(login, cx), cx.width.into()));
-            lines
+    fn preview_head(&self, key: &str, home: &Home, _cx: &Cx) -> Option<Head> {
+        let (title, plan) = match self.in_row(key, home) {
+            [] => return None,
+            [login] => (head::address(login, Tone::Title), head::plan(login)),
+            logins @ [first, ..] => {
+                let words = format!("{} empty logins", logins.len());
+                (Token::new(Tone::Title, words), first.client.name().into())
+            }
         };
-        let mut lines = match logins {
-            [login] => [about(login), more(login, home, cx)].concat(),
+        let head = Head::about(Head::of(Which::Usage).sign, vec![title]);
+        let plan = Token::new(Tone::Dim, plan).or(20, "");
+        Some(head.right(vec![plan]).tap(format!("login {key}")))
+    }
+
+    fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        let says = |login: &Login| words(Tone::Dim, &summary(login, cx), cx.width.into());
+        let mut lines = match self.in_row(key, home) {
+            [login] => [says(login), more(login, home, cx)].concat(),
             logins => {
-                let each: Vec<_> = logins.iter().map(about).collect();
-                each.join(&Line::blank())
+                let each = logins.iter().map(|login| {
+                    let mut who = head::who(login, cx.width);
+                    who.tap = Some(Tap(format!("login {}", login.id)));
+                    [vec![who], says(login)].concat()
+                });
+                each.collect::<Vec<_>>().join(&Line::blank())
             }
         };
         for line in &mut lines {
@@ -1376,6 +1554,7 @@ impl Part for Usage {
     }
 }
 
+/// A pane with rows for one login and none for a curve.
 #[cfg(test)]
 fn usage_pane(width: u16, now: Secs) -> Cx {
     Cx {
@@ -1385,7 +1564,7 @@ fn usage_pane(width: u16, now: Secs) -> Cx {
         now,
         utc_offset: 0,
         pictures: false,
-        room: None,
+        room: Some(3),
         tall: false,
         tiles: false,
         beside: None,

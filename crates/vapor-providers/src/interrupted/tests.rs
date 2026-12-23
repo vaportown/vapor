@@ -2546,6 +2546,24 @@ fn antigravity_progress_requires_a_dated_step_from_the_client_or_model() {
 }
 
 #[test]
+fn what_antigravity_did_in_the_second_of_its_start_came_after_it() {
+    use HandoffProgress::{Advanced, PromptOnly, Unknown};
+    let request = step(0, T, "USER_INPUT", "USER_EXPLICIT");
+    let request = with(request, "content", json!("Handoff."));
+    let tool = with(step(1, T, "GENERIC", "MODEL"), "content", json!("Edited."));
+    let rows = [request, tool];
+    let progress = |rows: &[Value], start| {
+        let antigravity = vapor_proto::ProviderKind::Antigravity;
+        handoff_progress(antigravity, &lines(rows), "Handoff.", start)
+    };
+    for start in [T * 1000, T * 1000 + 999] {
+        assert_eq!(progress(&rows[..1], start), PromptOnly);
+        assert_eq!(progress(&rows, start), Advanced);
+    }
+    assert_eq!(progress(&rows, (T + 1) * 1000), Unknown);
+}
+
+#[test]
 fn antigravity_quota_failures_are_usage_limits_with_a_stable_identity() {
     let exhausted = "Model error: RESOURCE_EXHAUSTED (code 429): quota exceeded";
     let a = agy_failed(4, T + 100, exhausted);
