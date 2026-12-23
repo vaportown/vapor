@@ -66,12 +66,22 @@ fn every_line_of_an_answer_has_the_same_id_and_the_same_numbers() {
 }
 
 #[test]
-fn what_a_fork_copied_and_what_claude_code_wrote_itself_used_nothing() {
-    let mut copied = claude_row("req-1", "a");
-    copied["forkedFrom"] = json!({"sessionId": "other", "messageUuid": "a"});
-    let mut own_error = claude_row("req-2", "b");
+fn what_claude_code_wrote_itself_used_nothing() {
+    let mut own_error = claude_row("req-1", "a");
     own_error["message"]["model"] = json!("<synthetic>");
-    assert_eq!(read(Writer::Claude, &[copied, own_error]), []);
+    assert_eq!(read(Writer::Claude, &[own_error]), []);
+}
+
+#[test]
+fn a_fork_has_the_same_answers_as_the_conversation_before_it() {
+    let row = claude_row("req-1", "a");
+    let mut copied = row.clone();
+    copied["forkedFrom"] = json!({"sessionId": "other", "messageUuid": "a"});
+    copied["sessionId"] = json!("another");
+    assert_eq!(
+        read(Writer::Claude, &[copied]),
+        read(Writer::Claude, &[row])
+    );
 }
 
 #[test]
@@ -214,6 +224,13 @@ fn a_codex_that_only_writes_totals_leaves_one_gap() {
     assert_eq!(answers.len(), 2);
     assert_eq!(answers[0].id, answers[1].id);
     assert_eq!(answers[0].tokens, None);
+    // A helper starts with the total of its parent, whose own file says what that was.
+    let helper = [
+        codex_meta(OWN, Some("parent")),
+        codex_total(500),
+        codex_record(OWN, "resp-1", 100, 0, 5),
+    ];
+    assert_eq!(read(Writer::Codex, &helper).len(), 1);
     // Before its first answer, Codex tells about the limits alone.
     let mut empty = codex_total(0);
     empty["payload"]["info"].take();
@@ -390,4 +407,108 @@ fn fields(value: &Value, at: String, found: &mut Vec<String>) {
         fields(value, at.clone(), found);
         found.push(at);
     }
+}
+
+#[test]
+fn a_run_without_a_conversation_says_what_each_model_used() {
+    let run = |client, frame: Value| of_run(client, "asked", &frame);
+    let claude = json!({
+        "type": "result", "subtype": "success", "num_turns": 2, "result": "made up",
+        "usage": {
+            "input_tokens": 12, "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 300, "output_tokens": 40,
+            "cache_creation": {"ephemeral_1h_input_tokens": 300, "ephemeral_5m_input_tokens": 0}
+        },
+        "modelUsage": {
+            "claude-haiku-5-5": {"inputTokens": 7, "outputTokens": 1, "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0, "webSearchRequests": 0, "costUSD": 0.1},
+            "claude-opus-5-6": {"inputTokens": 12, "outputTokens": 40, "cacheReadInputTokens": 900,
+                "cacheCreationInputTokens": 300, "webSearchRequests": 0, "costUSD": 0.1}
+        }
+    });
+    let little = Tokens {
+        input: 7,
+        output: 1,
+        ..Tokens::default()
+    };
+    let all = Tokens {
+        input: 12,
+        cache_read: 900,
+        cache_write_hour: 300,
+        output: 40,
+        ..Tokens::default()
+    };
+    let both = [
+        ("claude-haiku-5-5".into(), little),
+        ("claude-opus-5-6".into(), all),
+    ];
+    assert_eq!(run(ProviderKind::Claude, claude), Some(both.into()));
+
+    let codex = json!({"type": "turn.completed", "usage": {
+        "input_tokens": 1_000, "cached_input_tokens": 900, "output_tokens": 40,
+        "reasoning_output_tokens": 30
+    }});
+    let antigravity = json!({"event": "result", "result": {"status": "SUCCESS", "usage": {
+        "input_tokens": 1_000, "cache_read_tokens": 900, "output_tokens": 40,
+        "thinking_tokens": 30, "total_tokens": 1_040
+    }}});
+    let one = Tokens {
+        input: 100,
+        cache_read: 900,
+        output: 40,
+        ..Tokens::default()
+    };
+    let one = Some(vec![("asked".to_owned(), one)]);
+    assert_eq!(run(ProviderKind::Codex, codex), one);
+    assert_eq!(run(ProviderKind::Antigravity, antigravity), one);
+    let silent = [
+        (ProviderKind::Claude, json!({"type": "result"})),
+        (
+            ProviderKind::Codex,
+            json!({"type": "turn.completed", "usage": {}}),
+        ),
+        (
+            ProviderKind::Antigravity,
+            json!({"event": "result", "result": {}}),
+        ),
+    ];
+    for (client, frame) in silent {
+        assert_eq!(run(client, frame), None, "nobody knows");
+    }
+}
+
+#[test]
+fn a_rollout_says_in_its_first_line_whom_it_helps() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("2026/12/20");
+    std::fs::create_dir_all(&day).unwrap();
+    let write = |name: &str, rows: &[Value]| {
+        let rows = rows.iter().map(|row| format!("{row}\n"));
+        std::fs::write(day.join(name), rows.collect::<String>()).unwrap();
+    };
+    let mut side = codex_meta("side", None);
+    side["payload"]["session_id"] = json!("side");
+    side["payload"]["thread_source"] = json!("tui_side_chat");
+    side["payload"]["forked_from_id"] = json!(OWN);
+    let mut other = codex_meta("other", None);
+    other["payload"]["session_id"] = json!("other");
+    other["payload"]["forked_from_id"] = json!(OWN);
+    write("a.jsonl", &[codex_meta("helper", Some(OWN))]);
+    write("b.jsonl", &[side]);
+    write("c.jsonl", &[other]);
+    write("d.jsonl.zst", &[]);
+    write("e.jsonl", &[]);
+    let mut helpers = Helpers::default();
+    let reader = Reader::new(Writer::Codex, OWN);
+    let mut look = || {
+        helpers.rollouts(dir.path(), 1_797_768_000, 1_797_768_000);
+        let its = helpers.of(&day.join("own.jsonl"), &reader);
+        let its = its.into_iter().map(|(_, reader)| reader.own);
+        its.collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(look(), ["helper".to_owned(), "side".to_owned()].into());
+    assert_eq!(look(), [].into(), "they are known");
+    // Codex was still at its first line.
+    write("e.jsonl", &[codex_meta("late", Some(OWN))]);
+    assert_eq!(look(), ["late".to_owned()].into());
 }

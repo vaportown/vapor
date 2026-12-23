@@ -1,0 +1,570 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! One made-up mission, in files of the shape that Claude Code 2.1.357, Codex 0.180.0, and
+//! Antigravity 1.6.3 write.
+
+use super::*;
+use crate::missions::bench::task;
+use serde_json::{Value, json};
+use std::io::Write as _;
+use vapor_proto::home::Role;
+use vapor_proto::missions::{Author, FACET, MissionRecord, facet};
+use vapor_store::missions::NewMission;
+
+/// 2026-12-20 12:00 UTC.
+const NOON: Secs = 1_797_768_000;
+const HOUR: Secs = 3_600;
+
+/// Each of these costs a whole number of fuel: 20 and 10 with Opus, and 16 with Astra.
+const WORK: Tokens = [10_000, 100_000, 0, 10_000, 3_000];
+const HELP: Tokens = [10_000, 0, 10_000, 0, 500];
+const OTHER: Tokens = [10_000, 100_000, 0, 0, 1_000];
+
+fn time(at: Secs) -> String {
+    const FIRST: Secs = NOON - 12 * HOUR - 19 * DAY;
+    let (day, rest) = ((at - FIRST) / DAY, (at - FIRST) % DAY);
+    let (hour, minute) = (rest / HOUR, rest % HOUR / 60);
+    format!(
+        "2026-12-{:02}T{hour:02}:{minute:02}:{:02}.250Z",
+        day + 1,
+        rest % 60
+    )
+}
+
+/// An ID as Codex makes them, which begins with the time.
+fn id(n: u64) -> String {
+    let ms = NOON * 1_000;
+    format!("{:08x}-{:04x}-7000-8000-{n:012}", ms >> 16, ms & 0xffff)
+}
+
+fn claude(request: &str, at: Secs, [input, read, write, hour, output]: Tokens) -> Value {
+    json!({
+        "type": "assistant", "uuid": format!("{request}-{at}"), "timestamp": time(at),
+        "requestId": request, "message": {
+            "id": format!("msg-{request}"), "role": "assistant", "model": "claude-opus-5-6",
+            "content": [{"type": "text", "text": "made up"}],
+            "usage": {
+                "input_tokens": input, "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": write + hour, "output_tokens": output,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": write, "ephemeral_1h_input_tokens": hour
+                }
+            }
+        }
+    })
+}
+
+fn codex(own: &str, response: &str, at: Secs, model: &str, tokens: Tokens) -> Value {
+    let [input, read, write, _, output] = tokens;
+    json!({"timestamp": time(at), "type": "token_usage_record", "payload": {
+        "thread_id": own, "response_id": response, "model": model, "usage": {
+            "input_tokens": input + read + write, "cached_input_tokens": read,
+            "cache_write_input_tokens": write, "output_tokens": output
+        }
+    }})
+}
+
+fn codex_head(own: &str, root: Option<&str>) -> Value {
+    json!({"timestamp": time(NOON), "type": "session_meta", "payload": {
+        "id": own, "session_id": root.unwrap_or(own), "parent_thread_id": root,
+        "forked_from_id": root, "thread_source": root.map_or("user", |_| "subagent"),
+        "base_instructions": "made up"
+    }})
+}
+
+fn antigravity(step: u64, at: Secs, [input, read, _, _, output]: Tokens) -> Value {
+    json!({
+        "step_index": step, "type": "PLANNER_RESPONSE", "status": "DONE",
+        "created_at": time(at), "model": "gemini-4-neon-xhigh", "content": "made up",
+        "input_tokens": input, "cache_read_tokens": read, "output_tokens": output
+    })
+}
+
+/// What a million tokens cost, in tenths of a US dollar, and the longest context with that
+/// price. Zero stands for no price.
+fn prices(provider: &str, model: &str) -> Option<(Tokens, u64)> {
+    match (provider, model) {
+        ("anthropic", "claude-opus-5-6") => Some(([40, 2, 50, 80, 200], u64::MAX)),
+        ("openai", "gpt-6.3-astra") => Some(([80, 4, 100, 0, 400], 272_000)),
+        ("google", "gemini-4-neon-xhigh") => Some(([30, 0, 0, 0, 150], u64::MAX)),
+        _ => None,
+    }
+}
+
+struct Bed {
+    dir: tempfile::TempDir,
+    books: Books,
+    now: Secs,
+    mission: MissionRecord,
+    /// Trail doesn't answer.
+    silent: bool,
+    asked: usize,
+}
+
+impl Bed {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = VaporStore::open(&dir.path().join("vapor.db"), "host").unwrap();
+        // The counting began before the mission.
+        db.counted_missions(NOON - 60).unwrap();
+        let new = NewMission {
+            key: "docs".into(),
+            title: "Docs".into(),
+            brief: "Check the examples.".into(),
+            folder: "/work/app".into(),
+            by: Author::Person,
+        };
+        let (mission, _) = db.create_mission(&new, NOON).unwrap();
+        Self {
+            dir,
+            books: Books::default(),
+            now: NOON + 2 * HOUR,
+            mission,
+            silent: false,
+            asked: 0,
+        }
+    }
+
+    fn db(&self) -> VaporStore {
+        VaporStore::open(&self.dir.path().join("vapor.db"), "host").unwrap()
+    }
+
+    fn session(&self, name: &str, provider: ProviderKind, login: &str, conversation: &str) {
+        let mut session = task(name);
+        session.provider = provider;
+        session.account_id = Some(AccountId(login.into()));
+        (session.created_at_secs, session.updated_at_secs) = (NOON, NOON + HOUR);
+        let mission = facet(&self.mission.id, Role::Worker);
+        session.facets.insert(FACET.into(), mission);
+        let native = json!({"id": conversation, "account_id": login});
+        session.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        self.db().upsert_task(&session).unwrap();
+    }
+
+    /// Changes the database behind the store's back.
+    fn sql(&self, statement: &str) {
+        let db = vapor_store::sqlite_ffi::open_raw_for_tests(self.path("vapor.db"));
+        db.unwrap().execute_batch(statement).unwrap();
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.dir.path().join(file)
+    }
+
+    fn write(&self, file: &str, rows: &[Value]) {
+        let path = self.path(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::options();
+        let mut file = file.create(true).append(true).open(path).unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+    }
+
+    fn look(&mut self) -> bool {
+        let login = |id: &str, provider| AccountRecord {
+            facets: Default::default(),
+            id: AccountId(id.into()),
+            label: id.into(),
+            provider,
+            host_id: None,
+            pinned_host: None,
+            config_dir: Some(self.path(id).to_string_lossy().into()),
+            readiness: vapor_proto::AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+        let logins = [
+            login("one", ProviderKind::Claude),
+            login("two", ProviderKind::Claude),
+            login("codex", ProviderKind::Codex),
+            login("agy", ProviderKind::Antigravity),
+        ];
+        let (silent, asked) = (self.silent, &mut self.asked);
+        let mut ask = |provider: &str, model: &str, tokens: Tokens| {
+            *asked += 1;
+            if silent {
+                return Err(());
+            }
+            let Some((prices, most)) = prices(provider, model) else {
+                return Ok(None);
+            };
+            let read: u64 = tokens[..4].iter().sum();
+            let priced = (0..5).all(|kind| tokens[kind] == 0 || prices[kind] > 0);
+            let cost: u64 = tokens.iter().zip(prices).map(|(n, p)| n * p * 10).sum();
+            Ok((read <= most && priced).then_some(cost))
+        };
+        let db = VaporStore::open(&self.dir.path().join("vapor.db"), "host").unwrap();
+        let home = self.dir.path().to_owned();
+        let at = At {
+            home: &home,
+            logins: &logins,
+            now: self.now,
+            offset: &|_| 0,
+        };
+        self.books.look(&db, &at, &mut ask).unwrap()
+    }
+
+    fn fuel(&mut self) -> MissionFuel {
+        while self.look() {}
+        self.books.shown[&self.mission.id].fuel.unwrap_or_default()
+    }
+
+    /// A chat in Claude Code with a helper, a Codex worker with one, and an Antigravity
+    /// worker.
+    fn whole() -> Self {
+        let bed = Self::new();
+        bed.session("chat", ProviderKind::Claude, "one", &id(1));
+        bed.session("w1", ProviderKind::Codex, "codex", &id(2));
+        bed.session("w2", ProviderKind::Antigravity, "agy", &id(3));
+        // Each block of an answer is a line, and each repeats the numbers. [trap 1]
+        let first = claude("a", NOON + 60, WORK);
+        let second = claude("b", NOON + 120, WORK);
+        bed.write(
+            &chat("one"),
+            &[first.clone(), first, second.clone(), second],
+        );
+        bed.write(&helper("one", "x"), &[claude("c", NOON + 90, HELP)]);
+        let astra = "gpt-6.3-astra";
+        let answer = codex(&id(2), "d", NOON + 60, astra, OTHER);
+        bed.write(&rollout(2), &[codex_head(&id(2), None), answer.clone()]);
+        // The helper starts with a copy of its parent. [trap 3]
+        let own = codex(&id(4), "e", NOON + 90, astra, OTHER);
+        let rows = [
+            codex_head(&id(4), Some(&id(2))),
+            codex_head(&id(2), None),
+            answer,
+            own,
+        ];
+        bed.write(&rollout(4), &rows);
+        bed.write(
+            &steps(),
+            &[antigravity(2, NOON + 60, [10_000, 0, 0, 0, 2_000])],
+        );
+        bed
+    }
+}
+
+fn chat(login: &str) -> String {
+    format!("{login}/projects/-work-app/{}.jsonl", id(1))
+}
+
+fn helper(login: &str, name: &str) -> String {
+    format!(
+        "{login}/projects/-work-app/{}/subagents/agent-{name}.jsonl",
+        id(1)
+    )
+}
+
+fn rollout(n: u64) -> String {
+    format!(
+        "codex/sessions/2026/12/20/rollout-2026-12-20T12-00-00-{}.jsonl",
+        id(n)
+    )
+}
+
+fn steps() -> String {
+    format!(
+        "agy/brain/{}/.system_generated/logs/transcript.jsonl",
+        id(3)
+    )
+}
+
+/// Two answers of 20 in the chat and 10 for its helper, 16 for the Codex worker and as much
+/// for its helper, and 6 for Antigravity.
+const ALL: u32 = 88;
+
+fn exactly(fuel: u32) -> MissionFuel {
+    MissionFuel {
+        week: fuel,
+        all: fuel,
+        ..MissionFuel::default()
+    }
+}
+
+fn at_least(fuel: u32) -> MissionFuel {
+    MissionFuel {
+        week_at_least: true,
+        all_at_least: true,
+        ..exactly(fuel)
+    }
+}
+
+#[test]
+fn a_mission_used_what_its_sessions_and_their_helpers_did_on_every_client() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(bed.fuel(), exactly(ALL), "nothing counts again");
+}
+
+#[test]
+fn a_conversation_on_another_login_adds_only_what_is_new() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let old = std::fs::read(bed.path(&chat("one"))).unwrap();
+    bed.write(&chat("two"), &[]);
+    std::fs::write(bed.path(&chat("two")), old).unwrap();
+    bed.write(&chat("two"), &[claude("f", NOON + HOUR, WORK)]);
+    // In a fork every old line stands again. Vapor never saw the conversation with `g`.
+    let mut fork = [claude("a", NOON + 60, WORK), claude("g", NOON + 300, HELP)];
+    for row in &mut fork {
+        row["forkedFrom"] = json!({"sessionId": id(1), "messageUuid": "a"});
+    }
+    bed.write(&chat("two"), &fork);
+    // Claude Code copies the files of helpers without a mark, with their old times.
+    let copied = [
+        claude("old", NOON - DAY, WORK),
+        claude("c", NOON + 90, HELP),
+    ];
+    bed.write(&helper("two", "y"), &copied);
+    bed.session("chat", ProviderKind::Claude, "two", &id(1));
+    assert_eq!(bed.fuel(), exactly(ALL + 30));
+}
+
+#[test]
+fn what_has_no_price_or_no_numbers_makes_the_sum_at_least() {
+    // Codex reviews with a model that has no price.
+    let mut bed = Bed::whole();
+    let review = codex(&id(2), "g", NOON + HOUR, "codex-auto-review", OTHER);
+    bed.write(&rollout(2), &[review]);
+    assert_eq!(bed.fuel(), at_least(ALL));
+
+    // An answer that read more than the usual price covers.
+    let mut bed = Bed::whole();
+    let long = codex(
+        &id(2),
+        "g",
+        NOON + HOUR,
+        "gpt-6.3-astra",
+        [300_000, 0, 0, 0, 0],
+    );
+    bed.write(&rollout(2), &[long]);
+    assert_eq!(bed.fuel(), at_least(ALL + 240));
+
+    // OpenCode writes no numbers that Vapor reads.
+    let mut bed = Bed::whole();
+    let mut session = bed.db().get_task("w2").unwrap().unwrap();
+    session.id = "w3".into();
+    session.facets.remove(NATIVE_SESSION_FACET);
+    let local = json!({"family": "local"});
+    session
+        .facets
+        .insert(vapor_proto::dispatch::Started::FACET.into(), local);
+    bed.db().upsert_task(&session).unwrap();
+    assert_eq!(bed.fuel(), at_least(ALL));
+}
+
+#[test]
+fn calls_that_shorten_a_conversation_count_from_their_own_file() {
+    let boundary = json!({
+        "type": "system", "subtype": "compact_boundary", "uuid": "g", "timestamp": time(NOON + 200)
+    });
+    // An older Claude Code doesn't write them down.
+    let mut bed = Bed::whole();
+    bed.write(&chat("one"), std::slice::from_ref(&boundary));
+    assert_eq!(bed.fuel(), at_least(ALL));
+
+    let mut bed = Bed::whole();
+    let row = |uuid: &str, parent: &str, attachment: Value| {
+        json!({"uuid": uuid, "parentUuid": parent, "timestamp": time(NOON + 199),
+            "attachment": attachment})
+    };
+    let usage = claude("h", NOON, WORK)["message"]["usage"].clone();
+    let calls = [
+        row("1", "0", json!({"sent": {"model": "claude-opus-5-6"}})),
+        row(
+            "2",
+            "1",
+            json!({"came": {"requestId": "h", "usage": usage}}),
+        ),
+    ];
+    let record = format!(
+        "one/projects/-work-app/{}/subagents/model-calls/calls.jsonl.record",
+        id(1)
+    );
+    bed.write(&record, &calls);
+    bed.write(&chat("one"), &[boundary]);
+    assert_eq!(bed.fuel(), exactly(ALL + 20));
+}
+
+#[test]
+fn a_file_that_was_written_anew_counts_nothing_twice() {
+    let mut bed = Bed::whole();
+    let path = bed.path(&chat("one"));
+    // The client is still at its last line.
+    let mut half = claude("f", NOON + HOUR, WORK).to_string();
+    let rest = half.split_off(60);
+    let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+    file.write_all(half.as_bytes()).unwrap();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    writeln!(file, "{rest}").unwrap();
+    assert_eq!(bed.fuel(), exactly(ALL + 20));
+
+    // Shorter, and then with other lines before the ones that it had.
+    std::fs::write(&path, "").unwrap();
+    bed.write(&chat("one"), &[claude("b", NOON + 120, WORK)]);
+    assert_eq!(bed.fuel(), exactly(ALL + 20));
+    let rows = [
+        claude("i", NOON + HOUR, HELP),
+        claude("a", NOON + 60, WORK),
+        claude("b", NOON + 120, WORK),
+    ];
+    std::fs::write(&path, "").unwrap();
+    bed.write(&chat("one"), &rows);
+    assert_eq!(bed.fuel(), exactly(ALL + 30));
+}
+
+#[test]
+fn a_daemon_that_starts_again_goes_on_where_it_was() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    bed.books = Books::default();
+    bed.write(&chat("one"), &[claude("f", NOON + HOUR, WORK)]);
+    assert_eq!(bed.fuel(), exactly(ALL + 20));
+
+    // The database can't take the last part, so it doesn't know its answers, and it isn't read.
+    bed.write(&chat("one"), &[claude("g", NOON + HOUR, WORK)]);
+    let before = bed.db().used_files(&bed.mission.id).unwrap();
+    bed.sql(
+        "CREATE TRIGGER no_file BEFORE INSERT ON used_files
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    );
+    let home = bed.dir.path().to_owned();
+    let at = At {
+        home: &home,
+        logins: &[],
+        now: bed.now,
+        offset: &|_| 0,
+    };
+    let failed = Books::default().look(&bed.db(), &at, &mut |_, _, _| Ok(None));
+    assert!(failed.is_err());
+    bed.sql("DROP TRIGGER no_file");
+    assert_eq!(bed.db().used_files(&bed.mission.id).unwrap(), before);
+    bed.books = Books::default();
+    assert_eq!(bed.fuel(), exactly(ALL + 40));
+}
+
+#[test]
+fn a_week_is_today_and_the_six_days_before_it() {
+    let mut bed = Bed::whole();
+    bed.write(&chat("one"), &[claude("f", NOON + DAY, WORK)]);
+    let week = |bed: &mut Bed, days: Secs| {
+        bed.now = NOON + days * DAY;
+        let fuel = bed.fuel();
+        (fuel.week, fuel.all)
+    };
+    assert_eq!(week(&mut bed, 6), (ALL + 20, ALL + 20));
+    assert_eq!(week(&mut bed, 7), (20, ALL + 20));
+    assert_eq!(week(&mut bed, 8), (0, ALL + 20));
+}
+
+#[test]
+fn a_mission_from_before_the_counting_says_at_least() {
+    let mut bed = Bed::whole();
+    let began = NOON + HOUR;
+    bed.sql(&format!(
+        "UPDATE _vapor_meta SET value='{began}' WHERE key='used_since'"
+    ));
+    assert_eq!(bed.fuel(), at_least(ALL));
+    bed.now = NOON + 7 * DAY;
+    let later = MissionFuel {
+        week: 0,
+        all: ALL,
+        week_at_least: false,
+        all_at_least: true,
+        ..MissionFuel::default()
+    };
+    assert_eq!(bed.fuel(), later);
+}
+
+#[test]
+fn a_mission_without_any_use_has_no_number() {
+    let mut bed = Bed::new();
+    assert!(!bed.look());
+    assert_eq!(bed.books.shown[&bed.mission.id].fuel, None);
+}
+
+#[test]
+fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
+    let mut bed = Bed::whole();
+    bed.silent = true;
+    assert_eq!(bed.fuel(), at_least(0));
+    assert_eq!(bed.asked, 1, "Trail doesn't answer, so the rest waits");
+    bed.silent = false;
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let asked = bed.asked;
+    assert_eq!(bed.fuel(), exactly(ALL));
+    assert_eq!(bed.asked, asked);
+    // Yesterday's prices are better than none.
+    (bed.now, bed.silent) = (bed.now + DAY + 1, true);
+    assert_eq!(bed.fuel(), exactly(ALL));
+}
+
+#[test]
+fn an_archived_mission_rests_once_everything_is_read() {
+    let mut bed = Bed::whole();
+    bed.fuel();
+    bed.sql("UPDATE missions SET status='archived', busy=0, check_at=NULL, revision=revision+1");
+    let settled = |bed: &Bed| bed.db().counted_missions(NOON).unwrap().0[0].settled;
+    bed.fuel();
+    assert!(!settled(&bed), "a client may still write its last lines");
+    let past = SystemTime::now() - Duration::from_secs(120);
+    for file in [
+        chat("one"),
+        helper("one", "x"),
+        rollout(2),
+        rollout(4),
+        steps(),
+    ] {
+        let file = std::fs::File::options()
+            .append(true)
+            .open(bed.path(&file))
+            .unwrap();
+        file.set_modified(past).unwrap();
+    }
+    assert_eq!(bed.fuel(), exactly(ALL));
+    assert!(settled(&bed));
+    // Nothing is read any more, until somebody opens it again.
+    bed.write(&chat("one"), &[claude("f", NOON + HOUR, WORK)]);
+    assert_eq!(bed.fuel(), exactly(ALL));
+    bed.sql("UPDATE missions SET status='paused', revision=revision+1");
+    assert_eq!(bed.fuel(), exactly(ALL + 20));
+}
+
+#[test]
+fn a_day_begins_at_midnight_where_the_person_is() {
+    // 2026-12-20 02:00 UTC is still the evening of the 19th in Halifax.
+    let two = NOON - 10 * HOUR;
+    assert_eq!(day(two, 0), 20_807);
+    assert_eq!(day(two, -4 * 3_600), 20_806);
+}
+
+#[test]
+fn a_model_goes_by_the_name_that_the_price_list_has() {
+    let names = [
+        (
+            "claude",
+            "claude-opus-5-6[1m]",
+            Some(("anthropic", "claude-opus-5-6")),
+        ),
+        (
+            "antigravity",
+            "claude-opus-5-6-medium",
+            Some(("anthropic", "claude-opus-5-6")),
+        ),
+        (
+            "antigravity",
+            "gemini-4-neon-xhigh",
+            Some(("google", "gemini-4-neon-xhigh")),
+        ),
+        ("codex", "gpt-6.3-astra", Some(("openai", "gpt-6.3-astra"))),
+        ("codex", "a model", None),
+        ("vapor", "", None),
+    ];
+    for (client, model, name) in names {
+        assert_eq!(listed(client, model), name, "{model}");
+    }
+}
