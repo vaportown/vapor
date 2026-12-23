@@ -10480,6 +10480,72 @@ mod tests {
         assert_eq!(written.text(), "\x1b[B\r");
     }
 
+    // [missions.reserve]
+    #[test]
+    fn a_lost_renewal_reply_cannot_spend_the_mission_reserve() {
+        use vapor_core::Renewal as Answer;
+        use vapor_proto::Lease;
+
+        struct Reply(Option<Answer>);
+        impl PoolTransport for Reply {
+            fn renew_or_leave(&self, token: LeaseToken, ttl: u64) -> Result<Answer, String> {
+                assert_eq!((token, ttl), (LeaseToken(7), 300));
+                self.0.ok_or_else(|| "no reply".into())
+            }
+            fn renew_lease(&self, token: LeaseToken, ttl: u64) -> Result<bool, String> {
+                Ok(self.renew_or_leave(token, ttl)? != Answer::Lost)
+            }
+            fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+                panic!("the client must keep its lease")
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+                assert_eq!(self.0, Some(Answer::Lost));
+                Ok(vec![])
+            }
+            fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+                panic!("the client must keep its lease")
+            }
+        }
+
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let heartbeat = LeaseHeartbeat::default();
+        heartbeat.shared.0.lock().unwrap().renewal = Some(renewal::test_renewal(None));
+        pty.heartbeat = Some(Arc::clone(&heartbeat.shared));
+        let renew = |now, reply| {
+            renewal::tick(&heartbeat.shared, &Reply(reply), 300, now);
+            let lease = heartbeat.current().unwrap();
+            assert_eq!(lease.token, LeaseToken(7));
+            lease.expires_at_secs
+        };
+        let send = |bytes: &[u8]| {
+            pty.send_turn(bytes, &router, router.input_generation())
+                .unwrap()
+        };
+
+        assert!(send(b"Next"));
+        assert_eq!(renew(100, Some(Answer::Leave)), 400);
+        assert!(!send(b"\r"));
+        // Neither a lost reply nor the passage of the lease deadline grants permission.
+        for at in [200, 203, 401] {
+            assert_eq!(renew(at, None), 400);
+            assert!(!send(b"\r"));
+        }
+        assert_eq!(written.text(), "Next");
+        router.forward(b"\r");
+        assert_eq!(written.text(), "Next\r");
+        assert_eq!(renew(403, Some(Answer::Kept)), 400);
+        assert!(!send(b"Again"));
+        assert_eq!(renew(404, Some(Answer::Kept)), 704);
+        assert!(send(b"Again"));
+        assert_eq!(written.text(), "Next\rAgain");
+
+        // An expired lease with no replacement gives no permission either.
+        assert_eq!(renew(504, Some(Answer::Leave)), 804);
+        assert_eq!(renew(805, Some(Answer::Lost)), 804);
+        assert!(!send(b"\r"));
+    }
+
     #[test]
     fn sleep_past_expiry_recounts_the_same_login_and_keeps_the_queue() {
         use vapor_proto::QueuedPrompt;
@@ -17148,6 +17214,74 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // [limit.wait] The person switched from Sonnet to Opus before reaching the limit.
+    #[test]
+    fn a_waiting_session_uses_the_running_models_week_and_the_shared_meters() {
+        use vapor_proto::home::Family;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+        config.started = Some((
+            dir.path().to_owned(),
+            vapor_proto::dispatch::Started {
+                family: Family::Sonnet,
+                effort: None,
+            },
+        ));
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let switched = ["--model", "claude-opus-5-6"].map(String::from);
+        runner.kept.borrow_mut().insert(
+            ProviderKind::Claude,
+            running::Kept::of(ProviderKind::Claude, &switched),
+        );
+        let full = || Some(window(10_000, Some(u64::MAX)));
+        let group = |name: &str| vapor_proto::QuotaGroup {
+            name: name.into(),
+            models: vec![name.into()],
+            five_hour: None,
+            weekly: full(),
+        };
+        let mut usage = UsageSnapshot {
+            observed_at_secs: 100,
+            five_hour: None,
+            weekly: None,
+            groups: vec![group("sonnet")],
+            earned_reset_available: false,
+        };
+        let login = |usage| metered("claude:a", dir.path(), usage);
+        let current = login(usage.clone());
+        let mut park = runner
+            .park_at_limit(&current, false, 0, &Default::default())
+            .0;
+        let waiting = runner.wait_for_own_login(
+            &current,
+            0,
+            &mut park,
+            WalkOutcome::Exhausted,
+            Instant::now(),
+        );
+        assert!(waiting.is_none());
+        let returned = |usage: &UsageSnapshot, now| {
+            runner.own_login_returned(&current, &[login(usage.clone())], now)
+        };
+        // Sonnet alone cannot establish that this session ran out, even on a later poll.
+        assert!(!returned(&usage, 100));
+        usage.groups.clear();
+        assert!(!returned(&usage, 101));
+        usage.groups = vec![group("sonnet"), group("opus")];
+        usage.groups[1].weekly = Some(window(10_000, Some(200)));
+        assert!(!returned(&usage, 102));
+        usage.five_hour = full();
+        assert!(!returned(&usage, 103));
+        usage.five_hour = None;
+        assert!(!returned(&usage, 199));
+        usage.five_hour = full();
+        assert!(!returned(&usage, 200));
+        usage.weekly = usage.five_hour.take();
+        assert!(!returned(&usage, 201));
+        usage.weekly = None;
+        assert!(returned(&usage, 202));
     }
 
     // [limit.wait] A failed lookup after the only reset must not cost the only retry.

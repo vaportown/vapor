@@ -507,13 +507,13 @@ mod tests {
     // [screen.guard]
     #[test]
     fn a_tap_or_enter_for_sign_in_cannot_add_a_login() {
-        use crate::first_run::{FirstRun, Found, Here};
+        use crate::first_run::{FirstRun, Found, Here, Startup};
         use vapor_proto::home::{Client, Rex};
 
         let setup = |found| {
             let here = Here {
                 rex: Rex::Connected,
-                service: true,
+                startup: Startup::Automatic,
                 login: false,
                 clients: vec![(Client::Codex, found)],
             };

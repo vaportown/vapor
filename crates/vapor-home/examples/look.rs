@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_home::columns::HIGH;
-use vapor_home::first_run::{FirstRun, Found, Here};
+use vapor_home::first_run::{FirstRun, Found, Here, Startup};
 use vapor_home::grid::sgr;
 use vapor_home::keys::Input;
 use vapor_home::link::FromDaemon;
@@ -239,7 +239,11 @@ impl Shot {
         };
         Here {
             rex,
-            service: matches!(self.state.as_str(), "summaries" | "key"),
+            startup: if matches!(self.state.as_str(), "summaries" | "key") {
+                Startup::Automatic
+            } else {
+                Startup::Install
+            },
             login: false,
             clients: vec![
                 (Client::Claude, found),
@@ -267,7 +271,7 @@ impl Shot {
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
         let mut parts = screen::parts();
-        if home.usage.outlook == Outlook::NotSetUp || self.here().service {
+        if home.usage.outlook == Outlook::NotSetUp || self.here().startup == Startup::Automatic {
             let here = self.here();
             home.rex = here.rex;
             let setup = match self.state.as_str() {
