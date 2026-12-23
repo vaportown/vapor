@@ -187,11 +187,12 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
-    // The start page of vapor.town shows these two, each as tall as what is in it.
+    // The start page of vapor.town shows these two, each as tall as what is in it. In a higher
+    // pane the lists would stand at the bottom.
     for cols in [80, 40] {
         let mut shot = Shot {
             cols,
-            rows: 99,
+            rows: HIGH - 1,
             plain: true,
             state: "site".into(),
             ..Shot::default()
