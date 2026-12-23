@@ -2133,6 +2133,46 @@ fn a_claude_failure_is_reported_only_while_nothing_has_followed_it() {
     assert_eq!(claude_turn_failure(&cut).unwrap().id, reported.id);
 }
 
+/// While a limit stands, the client writes rows of its own: the notice of its wait, results
+/// of background work that it holds in its queue, and the entry of its limit menu. None of
+/// them says that the login has room again.
+#[test]
+fn a_claude_usage_limit_stands_while_only_the_client_writes() {
+    for (what, after) in [
+        (
+            "the notice of the client's own wait",
+            vec![claude(
+                4_900,
+                json!({"type":"system","subtype":"informational","content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
+            )],
+        ),
+        (
+            "a background result held in the queue",
+            vec![
+                turn_note(4_000, "turn_duration"),
+                claude(
+                    3_000,
+                    json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
+                ),
+            ],
+        ),
+        (
+            "the entry of the limit menu",
+            vec![claude(
+                3_000,
+                json!({"type":"system","subtype":"local_command","content":"<command-name>/rate-limit-options</command-name>"}),
+            )],
+        ),
+    ] {
+        let rows = [vec![prompt(20_000), usage_limit()], after].concat();
+        assert_eq!(
+            kind(claude_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{what}"
+        );
+    }
+}
+
 #[test]
 fn claude_failures_within_the_window_are_counted() {
     let failure = |ago_ms| api_error(ago_ms, "overloaded", Value::Null, json!(529));
@@ -3208,4 +3248,33 @@ fn around() -> impl Strategy<Value = u64> {
 /// A time within the eight hours after the fixture failure.
 fn after() -> impl Strategy<Value = u64> {
     (0u64..8 * 3_600_000).prop_map(|ms| NOW_MS + ms)
+}
+
+#[test]
+fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
+    use vapor_proto::ProviderKind::*;
+    let said = |at| {
+        json!({"type":"assistant", "timestamp":stamp(at),
+        "message":{"content":[{"type":"text","text":"ok"}]}})
+    };
+    let mut failure = said(NOW_MS);
+    failure["isApiErrorMessage"] = json!(true);
+    let mut helper = said(NOW_MS);
+    helper["isSidechain"] = json!(true);
+    let before = lines(&[said(NOW_MS - 1), failure, helper]);
+    assert_eq!(first_answer_ms(Claude, &before, NOW_MS), None);
+    let after = before + &lines(&[said(NOW_MS + 1), said(NOW_MS + 2)]);
+    assert_eq!(first_answer_ms(Claude, &after, NOW_MS), Some(NOW_MS + 1));
+    let prompt = codex(0, json!({"type":"user_message","message":"go"}));
+    let answer = codex(0, json!({"type":"agent_message","message":"ok"}));
+    assert_eq!(first_answer_ms(Codex, &lines(&[prompt]), NOW_MS), None);
+    assert_eq!(
+        first_answer_ms(Codex, &lines(&[answer]), NOW_MS),
+        Some(NOW_MS)
+    );
+    let response = json!({"created_at":stamp(NOW_MS), "source":"MODEL", "type":"PLANNER_RESPONSE","status":"DONE","content":"ok"});
+    assert_eq!(
+        first_answer_ms(Antigravity, &lines(&[response]), NOW_MS),
+        Some(NOW_MS)
+    );
 }

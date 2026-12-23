@@ -424,7 +424,7 @@ mod tests {
     }
 
     fn activity(messages: &mut UnboundedReceiver<ToDaemon>) -> SessionActivity {
-        let ToDaemon::Event(event, None) = messages.try_recv().unwrap() else {
+        let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
             panic!("expected a status without a reply channel");
         };
         let PoolEvent::SessionStatus { activity, .. } = *event else {
@@ -530,7 +530,7 @@ mod tests {
             .begun(asked.subscribe(), "ses_1".into(), "gemma:2b")
             .await;
         assert_eq!(adopted(&mut messages).as_deref(), Some("ses_1"));
-        let ToDaemon::Event(event, None) = messages.try_recv().unwrap() else {
+        let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
             panic!("expected a title");
         };
         assert!(

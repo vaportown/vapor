@@ -2038,7 +2038,8 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         let mut screen = at_the_queue((156, 60), FromDaemon::Event(all));
         // What led to the request is what its session did.
         let sessions = vec!["s0".to_owned()];
-        assert!(asked(&mut screen).contains(&HomeRequest::Look { sessions }));
+        let rows = Vec::new();
+        assert!(asked(&mut screen).contains(&HomeRequest::Look { sessions, rows }));
 
         let (col, row) = place(screen.frame(), "Allow once").unwrap();
         let answer = if taps {

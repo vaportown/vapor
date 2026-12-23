@@ -729,7 +729,8 @@ async fn review_hook(
     };
     let policy = match state
         .approval_controls()
-        .hook_policy(&db, &subject, task.pid)
+        .begin_hook(&db, &subject, task.pid, req.provider)
+        .await
     {
         Ok(policy) => policy,
         Err(StatusCode::FORBIDDEN) => {
