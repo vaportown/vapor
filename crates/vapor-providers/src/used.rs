@@ -14,6 +14,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use vapor_proto::ProviderKind;
@@ -148,20 +149,23 @@ impl Writer {
         }
     }
 
-    /// The answer that a line tells of. `own` is the ID of the conversation in this file.
-    pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Option<Answer> {
+    /// The answers that a line tells of. `own` is the ID of the conversation in this file.
+    pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Vec<Answer> {
         // Most of a file is what people, tools, and models said. That needs no parsing.
-        let text = std::str::from_utf8(line).ok()?;
+        let text = std::str::from_utf8(line).unwrap_or_default();
         let may = |words: &[&str]| words.iter().any(|word| text.contains(word));
-        match self {
-            Self::Claude if may(&["\"usage\"", "compact_boundary"]) => claude(text),
+        let answers = match self {
+            Self::Claude if may(&["\"assistant\"", "compact_boundary"]) => claude(text),
             Self::ClaudeCalls => claude_call(text, memory),
             Self::Codex if may(&["token_usage_record", "last_token_usage", "session_meta"]) => {
-                codex(text, own, memory)
+                codex(text, own, memory).map(|answer| vec![answer])
             }
-            Self::Antigravity if may(&["_tokens\""]) => antigravity(text, own),
+            Self::Antigravity if may(&["_tokens\"", "PLANNER_RESPONSE"]) => {
+                antigravity(text, own).map(|answer| vec![answer])
+            }
             _ => None,
-        }
+        };
+        answers.unwrap_or_default()
     }
 }
 
@@ -200,13 +204,17 @@ struct ClaudeMessage<'a> {
     usage: Option<ClaudeUsage>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ClaudeUsage {
     input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_creation: Option<ClaudeWrites>,
+    /// Every call of a model that the answer took.
+    iterations: Option<Vec<ClaudeUsage>>,
+    /// Who took such a call, when it isn't clear.
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -231,17 +239,55 @@ impl From<ClaudeUsage> for Tokens {
     }
 }
 
-fn claude(line: &str) -> Option<Answer> {
+/// A model never answers for nothing, so 0 says that the client doesn't know.
+fn known(tokens: Tokens) -> Option<Tokens> {
+    (tokens != Tokens::default()).then_some(tokens)
+}
+
+/// What each model used for one answer. Most answers take one call. The numbers beside the list
+/// of calls leave out a model that declined before another one answered, one that gave advice,
+/// and a call that shortened the conversation. Now and then all of them are 0.
+fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> Vec<Answer> {
+    let mut calls = usage.iterations.take().unwrap_or_default();
+    if calls.is_empty() {
+        calls.push(usage);
+    }
+    let mut sums = BTreeMap::<Option<String>, Tokens>::new();
+    for mut call in calls {
+        let other = call.model.take().filter(|its| its != model);
+        let sum = sums.entry(other).or_default();
+        let its = Tokens::from(call);
+        *sum = Tokens {
+            input: sum.input.saturating_add(its.input),
+            cache_read: sum.cache_read.saturating_add(its.cache_read),
+            cache_write: sum.cache_write.saturating_add(its.cache_write),
+            cache_write_hour: sum.cache_write_hour.saturating_add(its.cache_write_hour),
+            output: sum.output.saturating_add(its.output),
+        };
+    }
+    let answer = |(other, tokens): (Option<String>, Tokens)| Answer {
+        id: match &other {
+            Some(other) => id("claude", &format!("{name}/{other}")),
+            None => id("claude", name),
+        },
+        at,
+        model: other.unwrap_or_else(|| model.into()),
+        tokens: known(tokens),
+    };
+    sums.into_iter().map(answer).collect()
+}
+
+fn claude(line: &str) -> Option<Vec<Answer>> {
     let row: ClaudeRow = serde_json::from_str(line).ok()?;
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.subtype == "compact_boundary" {
         // An older Claude Code doesn't write down the call that shortened the conversation.
-        return Some(Answer {
+        return Some(vec![Answer {
             id: id("claude", &row.uuid),
             at,
             model: String::new(),
             tokens: None,
-        });
+        }]);
     }
     let message = row.message.filter(|_| row.kind == "assistant")?;
     // Claude Code writes its own errors as answers of this model. They used nothing.
@@ -253,12 +299,8 @@ fn claude(line: &str) -> Option<Answer> {
         .request
         .filter(|id| !id.is_empty())
         .unwrap_or(message.id);
-    (!name.is_empty()).then(|| Answer {
-        id: id("claude", &name),
-        at,
-        model: message.model.into(),
-        tokens: message.usage.map(Tokens::from),
-    })
+    let usage = message.usage.unwrap_or_default();
+    (!name.is_empty()).then(|| claude_answers(&name, at, &message.model, usage))
 }
 
 #[derive(Deserialize)]
@@ -296,7 +338,7 @@ struct Came<'a> {
 
 /// One row says which model was asked, the next what it was asked, and a later one what came.
 /// Each names the row before it.
-fn claude_call(line: &str, memory: &mut Memory) -> Option<Answer> {
+fn claude_call(line: &str, memory: &mut Memory) -> Option<Vec<Answer>> {
     let row: CallRow = serde_json::from_str(line).ok()?;
     let parent = row.parent.map(|parent| id("row", &parent));
     let asked = |memory: &Memory| {
@@ -319,12 +361,9 @@ fn claude_call(line: &str, memory: &mut Memory) -> Option<Answer> {
     };
     // Without a request there was no answer. A call that was stopped may still have cost.
     let (request, usage) = (came.request?, came.usage?);
-    Some(Answer {
-        id: id("claude", &request),
-        at: parse_rfc3339_to_unix_secs(&row.timestamp)?,
-        model: asked(memory).unwrap_or_default(),
-        tokens: Some(usage.into()),
-    })
+    let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
+    let model = asked(memory).unwrap_or_default();
+    Some(claude_answers(&request, at, &model, usage))
 }
 
 #[derive(Deserialize)]
@@ -400,7 +439,7 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
             id: id("codex", &payload.response_id),
             at,
             model: payload.model.into(),
-            tokens: payload.usage.map(Tokens::from),
+            tokens: payload.usage.map(Tokens::from).and_then(known),
         });
     }
     // A Codex that writes no such records only has the totals.
@@ -418,6 +457,8 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
 
 #[derive(Deserialize)]
 struct AntigravityRow<'a> {
+    #[serde(rename = "type", borrow, default)]
+    kind: Cow<'a, str>,
     step_index: u64,
     #[serde(borrow, default)]
     created_at: Cow<'a, str>,
@@ -431,20 +472,21 @@ struct AntigravityRow<'a> {
 
 fn antigravity(line: &str, own: &str) -> Option<Answer> {
     let row: AntigravityRow = serde_json::from_str(line).ok()?;
-    let tokens = Tokens {
+    let tokens = known(Tokens {
         input: row.input_tokens.unwrap_or(0),
         cache_read: row.cache_read_tokens.unwrap_or(0),
         output: row.output_tokens.unwrap_or(0),
         ..Tokens::default()
-    };
-    if tokens == Tokens::default() {
+    });
+    // Most other steps have no numbers because no model took part in them.
+    if tokens.is_none() && row.kind != "PLANNER_RESPONSE" {
         return None;
     }
     Some(Answer {
         id: id("antigravity", &format!("{own}/{}", row.step_index)),
         at: parse_rfc3339_to_unix_secs(&row.created_at)?,
         model: row.model.unwrap_or_default().into(),
-        tokens: Some(tokens),
+        tokens,
     })
 }
 
