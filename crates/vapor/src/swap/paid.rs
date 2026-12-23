@@ -252,6 +252,7 @@ mod tests {
         }
     }
 
+    // [limit.wait]
     #[test]
     fn what_the_person_sends_after_the_stop_is_theirs_to_pay() {
         // They can send it before the next look at the screen.

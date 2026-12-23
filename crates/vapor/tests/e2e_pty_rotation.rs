@@ -6641,12 +6641,26 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
     fn run_inbox_message(
         dir: &Path,
         script: &str,
-        (provider, prompt): (ProviderKind, Option<&str>),
+        client: (ProviderKind, Option<&str>),
         cols: u16,
         idle_settle: Duration,
         message: InboxMessage,
         draft: Option<(&'static str, &'static [u8])>,
     ) -> (String, Vec<(String, &'static str)>) {
+        let (captured, settled, _) =
+            run_inbox_events(dir, script, client, cols, idle_settle, message, draft);
+        (captured, settled)
+    }
+
+    fn run_inbox_events(
+        dir: &Path,
+        script: &str,
+        (provider, prompt): (ProviderKind, Option<&str>),
+        cols: u16,
+        idle_settle: Duration,
+        message: InboxMessage,
+        draft: Option<(&'static str, &'static [u8])>,
+    ) -> (String, Vec<(String, &'static str)>, Vec<PoolEvent>) {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
         let path = dir.join("mock_inbox.sh");
@@ -6663,6 +6677,7 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
         config.cols = cols;
         config.pace = fast_pace();
         config.pace.idle_settle = idle_settle;
+        config.pace.text_waits = Duration::from_millis(200);
         // A message the client never shows is given up after the short wait, so a
         // trial that waits it out stays brief.
         config.pace.echo_wait = Duration::ZERO;
@@ -6692,7 +6707,9 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
             tx: input,
             signal: None,
         };
+        let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
+            .with_event_callback(sink)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -6708,7 +6725,8 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
             "a session that ended takes no more messages"
         );
         let settled = settled.lock().unwrap().clone();
-        (captured, settled)
+        let events = events.lock().unwrap().clone();
+        (captured, settled, events)
     }
 
     fn real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft() {
@@ -7080,6 +7098,45 @@ printf "\033[2J\033[HDURING=[%s] AFTER=[%s] NEW=[%s]\r\n" "$during" "$after" "$l
             settled,
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
         );
+    }
+
+    /// The sender hears that the message was left in the editor. The session says it, too.
+    fn real_pty_a_message_that_stays_in_the_editor_asks_for_the_person() {
+        let dir = unique_temp_dir("inbox-left");
+        let frames = inbox_frames(&dir);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             cat '{draft}'\n\
+             keys=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             sleep 1.5\n\
+             cat '{idle}'\n\
+             sleep 0.5\n\
+             printf \"\\033[2J\\033[HENTERS=[%s]\\r\\n\" \"$keys\"\n",
+            idle = frames.idle,
+            draft = frames.draft,
+        );
+        let (captured, settled, events) = run_inbox_events(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            200,
+            Duration::from_millis(60),
+            InboxMessage::simple(
+                INBOX_E2E_ID,
+                "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
+            ),
+            None,
+        );
+        assert!(
+            captured.contains("ENTERS=[0d0d0d]"),
+            "captured:\n{captured}"
+        );
+        assert_eq!(settled[0].1, InboxSettle::LEFT_IN_EDITOR);
+        assert!(asked_for_enter(&events), "{events:?}");
     }
 
     fn real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw() {
@@ -12809,6 +12866,7 @@ exit 8
         assert!(lost.is_empty(), "{lost:#?}");
     }
 
+    // [limit.switch]
     /// The person types while Claude Code works, and it keeps the message until the turn ends.
     /// The limit ends that turn. The next login gets the message once, typed or in the handoff
     /// file. It never gets one that they took back.
@@ -12974,6 +13032,7 @@ printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
         (outcome, screen.as_string(), events)
     }
 
+    // [limit.wait]
     fn real_pty_claude_leaves_a_login_that_goes_on_with_paid_credits() {
         let (outcome, screen, events) = paid_session("paid-move", true);
         assert_eq!(outcome.exit_code, 0, "{screen}");
@@ -12983,6 +13042,7 @@ printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
         assert_eq!(missed(&events), []);
     }
 
+    // [limit.wait]
     fn real_pty_claude_uses_paid_credits_only_for_what_the_person_sends_at_the_limit() {
         let (outcome, screen, events) = paid_session("paid-wait", false);
         assert_eq!(outcome.exit_code, 0, "{screen}");
@@ -15673,6 +15733,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_skips_an_empty_editor_that_reports_a_turn_in_progress,
         real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own,
         real_pty_inbox_presses_enter_again_when_the_client_swallowed_the_first,
+        real_pty_a_message_that_stays_in_the_editor_asks_for_the_person,
         real_pty_mission_prompt_gets_one_enter_across_a_lost_redraw,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,

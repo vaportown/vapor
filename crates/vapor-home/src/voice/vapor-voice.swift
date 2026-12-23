@@ -194,12 +194,17 @@ func language() async throws -> Locale {
     throw Why.language
 }
 
+/// Whether the microphone may open. It never does right after macOS has asked, because the person
+/// may have gone to another window before they said yes.
 func allowed() async -> Bool {
-    switch AVCaptureDevice.authorizationStatus(for: .audio) {
-    case .authorized: true
-    case .notDetermined: await saying("asking") { await AVCaptureDevice.requestAccess(for: .audio) }
-    default: false
+    let status = AVCaptureDevice.authorizationStatus(for: .audio)
+    if status != .notDetermined { return status == .authorized }
+    let yes = await saying("asking") { await AVCaptureDevice.requestAccess(for: .audio) }
+    if yes {
+        say("allowed")
+        _exit(0)
     }
+    return false
 }
 
 /// Asks before Apple sends what the language needs. It never listens after a download, because

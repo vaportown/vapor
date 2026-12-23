@@ -8,8 +8,10 @@
 //! its own automatic mode only for a new conversation.
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::ProviderKind;
+use std::path::Path;
+use vapor_proto::{AccountRecord, ProviderKind};
 use vapor_providers::mode::{self, Mode};
+use vapor_providers::{claude, folder_trust};
 
 /// The mode of a session, and what its running client was given.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +166,53 @@ impl Held {
         args.splice(0..0, add.iter().map(|word| (*word).to_owned()));
         add
     }
+}
+
+/// The pane says this when a folder that the person named stays closed.
+pub(super) const LEFT_OUT: &str = "This login doesn't trust a folder from --add-dir, so it isn't \
+     open. Add it again with /add-dir.";
+
+/// Leaves out each folder of `--add-dir` that this login of Claude Code doesn't trust. The client
+/// asks about it at every start, also after a yes in the same conversation. Nobody sees that
+/// question after a move, and the session would stay at its limit. Says whether one is missing.
+pub(super) fn only_trusted(account: &AccountRecord, cwd: &str, args: &mut Vec<String>) -> bool {
+    let login = [claude::login_folder(account)];
+    let home = vapor_os::paths::local_client_home();
+    let own = Path::new(cwd).canonicalize().ok();
+    let trusts = |folder: &str| {
+        let Ok(folder) = Path::new(cwd).join(folder).canonicalize() else {
+            return false;
+        };
+        // A yes covers everything below the folder that it was given for.
+        let above = folder.ancestors().filter_map(Path::to_str);
+        let above: Vec<_> = above.map(str::to_owned).collect();
+        let home = home.as_deref();
+        own.as_ref().is_some_and(|own| folder.starts_with(own))
+            || folder_trust::trusted(ProviderKind::Claude, &login, home, &[], &above)
+                .is_some_and(|trusted| !trusted.is_empty())
+    };
+    let end = args.iter().position(|arg| arg == "--");
+    let prompt = args.split_off(end.unwrap_or(args.len()));
+    let named = args.len();
+    let mut lists = false;
+    args.retain(|arg| {
+        if arg.starts_with('-') {
+            lists = arg == "--add-dir";
+            let folder = arg.strip_prefix("--add-dir=");
+            return folder.is_none_or(trusts);
+        }
+        !lists || trusts(arg)
+    });
+    let missing = args.len() < named;
+    // Without a folder the option ends the client.
+    let empty = |args: &[String], at: usize| {
+        args[at] == "--add-dir" && args.get(at + 1).is_none_or(|next| next.starts_with('-'))
+    };
+    while let Some(at) = (0..args.len()).find(|at| empty(args, *at)) {
+        args.remove(at);
+    }
+    args.extend(prompt);
+    missing
 }
 
 /// Whether the client opens a conversation that it had before, to go on with it or to fork it.

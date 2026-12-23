@@ -225,6 +225,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
                 let said = before.find(|old| old.client == new.client);
                 new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
             }
+            facts.end_together(&mut usage);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {

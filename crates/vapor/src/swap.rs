@@ -3647,7 +3647,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             unix_ms(active.started_at)
         };
         let adopted = handover.is_some();
-        drop(handover);
+        let messages = handover.map(|mut handed| handed.messages.take());
 
         active.heartbeat = Some(Arc::clone(&heartbeat.shared));
         let mut reserve_notice = renewal::ReserveNotice::default();
@@ -3740,6 +3740,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             inbox: Inbox::new(self.config.pace),
             link: inbox_link,
         };
+        if let Some(messages) = &messages {
+            inbox.goes_on(messages.as_deref());
+        }
         let mut view = ScreenView::default();
         let mut judged_progress = active.native_progress;
         let mut context = ConversationContext::new(&self.config);
@@ -5261,6 +5264,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         kept: self.kept.borrow().clone(),
                         home: self.home.get(),
                         declinable: self.declinable.get() || active.declinable.get() == Some(true),
+                        messages: Some(inbox.outcomes()),
                     };
                     let agreed = handover::confirms(&program, &handed);
                     // The daemon can have renewed these two during the check.
@@ -6116,7 +6120,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         match active.send_turn_while(&bytes, &router, input_at_detection, || {
                             inbox.write_current(unix_ms(SystemTime::now()))
                         }) {
-                            Ok(true) => self.note_reply(&inbox),
+                            Ok(true) => {
+                                if let Some(text) = inbox.needs_enter() {
+                                    followup.watch(text, router.typing().generation);
+                                }
+                                self.note_reply(&inbox);
+                            }
                             Ok(false) => inbox.withheld(),
                             Err(_) => inbox.write_failed(),
                         }
@@ -8506,6 +8515,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             reviewed: owned_auto_review,
         };
         let permissions = self.held.borrow_mut().settle(&start, &mut extra);
+        // The person sees what a client asks that they start themself.
+        let left_out = account.provider == ProviderKind::Claude
+            && typed.is_empty()
+            && mode::only_trusted(account, &self.config.cwd, &mut extra);
         let model = self
             .config
             .model
@@ -8598,7 +8611,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
-            None
+            left_out.then_some(mode::LEFT_OUT)
         };
         Ok((spec, review_route, launch_notice))
     }
