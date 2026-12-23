@@ -7143,7 +7143,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         }
 
         /// A recording, with the places where a key went in. The limit menu and the screen of
-        /// the copy as it opens again come from the classic renderer's other recordings.
+        /// the copy as it opens again come from the classic renderer's other recordings. The
+        /// client asks at its start which status reports the terminal knows. The wrapper would
+        /// answer, and the stand-in reads keys only.
         fn recorded(recording: &'a str, keys: [usize; 5]) -> Self {
             let classic = include_str!("../../vapor-vt/tests/fixtures/classic/short-156.txt");
             let screen = |shows: &str| {
@@ -7156,8 +7158,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             let mut from = 0;
             Self {
                 limit: screen("limit-menu"),
-                questions: keys
-                    .map(|key| recording[std::mem::replace(&mut from, key)..key].to_string()),
+                questions: keys.map(|key| {
+                    recording[std::mem::replace(&mut from, key)..key].replace("\x1b]7501;?\x07", "")
+                }),
                 copied: &recording[keys[4]..],
                 resumed: screen("copied"),
                 login: "robin2@example.test",
@@ -7243,7 +7246,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  stty icanon\n\
                  cat '{copied}'\n\
                  IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
-                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS after %s, keys %s\\r\\n' \"$(printf %s \"$line\" | od -An -c | tr -d '\\n')\" \"$keys\"; sleep 1; exit 10; }}\n\
+                 [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  printf '\\033[2J\\033[HKEYS=%s\\r\\n' \"$keys\"\n\
                  cat '{working}'\n\
                  n=0; while [ ! -f '{found}' ]; do n=$((n+1)); [ $n -gt 250 ] && {{ printf 'COPY_NEVER_FOUND\\r\\n'; exit 9; }}; sleep 0.02; done\n\
