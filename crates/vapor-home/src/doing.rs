@@ -77,8 +77,30 @@ fn change(live: &[Live], home: &Home) -> Option<Token> {
     })
 }
 
-/// What the client and the daemon say now.
+/// Each thing that goes on, for the rows of the preview, and how much runs beside them.
+pub(crate) fn each(session: &Session, home: &Home) -> (Vec<Token>, Vec<Token>) {
+    let live = home.live(&session.id);
+    match (change(live, home), session.state) {
+        (Some(change), _) => (vec![change], Vec::new()),
+        (None, SessionState::Working) => goes_on(live),
+        (None, SessionState::Done | SessionState::Closed) => (pulls(live), Vec::new()),
+        (None, _) => (Vec::new(), Vec::new()),
+    }
+}
+
+/// What the client and the daemon say now, or where the session is.
 fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
+    let (mut left, right) = goes_on(live);
+    if left.is_empty() {
+        left = place(session);
+    } else if let Some(branch) = &session.branch {
+        left.push(Token::new(Tone::Dim, branch).or(1, ""));
+    }
+    (left, right)
+}
+
+/// What runs, and how much runs beside it, which stands at the right end.
+fn goes_on(live: &[Live]) -> (Vec<Token>, Vec<Token>) {
     let mut left: Vec<Token> = Vec::new();
     let mut right = Vec::new();
     for live in live {
@@ -91,11 +113,6 @@ fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
             ),
             live => left.extend(told(live, left.len())),
         }
-    }
-    if left.is_empty() {
-        left = place(session);
-    } else if let Some(branch) = &session.branch {
-        left.push(Token::new(Tone::Dim, branch).or(1, ""));
     }
     (left, right)
 }
@@ -127,10 +144,16 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
                 ),
                 PullState::Ready => (" checks passed".into(), " ✓".into()),
                 PullState::Failed => (" checks failed".into(), " ✗".into()),
+                PullState::Conflicting => (" has conflicts".into(), " ✗".into()),
                 PullState::Merged => (" merged".into(), " merged".into()),
                 PullState::ClosedUnmerged => (" closed".into(), " closed".into()),
             };
-            let word = Token::new(Tone::Dim, format!("PR #{number}{long}"));
+            // Nobody checks or merges it until somebody has resolved them.
+            let tone = match state {
+                PullState::Conflicting => Tone::Caution,
+                _ => Tone::Dim,
+            };
+            let word = Token::new(tone, format!("PR #{number}{long}"));
             let word = word.or(3, format!("#{number}{short}"));
             Some(if nth == 0 { word } else { word.or(7, "") })
         }

@@ -18,8 +18,6 @@ use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
 use vapor_proto::home::{Chapter, Home, Place, Session, SessionState};
 
-/// Cells that a title keeps before the words at the right give way.
-const TITLE: usize = 24;
 /// With less room than this, the summary of a chapter stands under its title.
 const WIDE: u16 = 64;
 
@@ -33,6 +31,9 @@ struct Extras {
     /// The sessions from the first one on that have a second row.
     second: usize,
 }
+
+/// From this width on, a row has room for the model with its level beside a title of 35 cells.
+const ROOMY: u16 = 63;
 
 /// The one place that decides how much of the list a number of free rows shows.
 const fn extras(room: usize, titles: usize, rest: usize, names: usize) -> Extras {
@@ -213,10 +214,20 @@ impl Sessions {
 
     /// The words of the row with the title. The same word of every row has the same place.
     fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
-        let left = vec![
-            Token::of(tiles::sign(session, home)).cells(1),
-            Token::title(Tone::Title, &*session.title, TITLE),
-        ];
+        // In a search and in the other order, each row names its group.
+        let roomy = cx.width >= ROOMY && !self.by_time && !self.searches();
+        // Cells that a title keeps before the words at the right give way. A shorter one leaves
+        // them what it doesn't need.
+        let least = session.title.width().min(match cx.width {
+            _ if roomy => 35,
+            ..50 => 24,
+            _ => 27,
+        });
+        // The sign opens the chapters, as the right arrow does. The rest of the row opens the
+        // session.
+        let sign = Token::of(tiles::sign(session, home)).cells(1);
+        let sign = sign.tap(format!("chapters {}", session.id));
+        let left = vec![sign, Token::title(Tone::Title, &*session.title, least)];
         let group = self.whereabouts(home, session).unwrap_or_default();
         let group = Token::new(Tone::Dim, group).or(1, "");
         let when = match session.state {
@@ -227,13 +238,26 @@ impl Sessions {
             _ => age(cx.now, session.updated),
         };
         let when = Token::new(Tone::Dim, when).cells(4).ends();
-        let mut right = vec![group, tiles::login(session, home)];
-        // Beside a preview that says it in full, the title needs the cells more.
-        if cx.beside.is_none() {
-            right.push(tiles::model_word(session));
-        }
-        right.push(when);
+        // Beside a preview, which says it in full, a tight row names only Ultra.
+        let model = if cx.beside.is_none() || roomy {
+            tiles::model_word(session)
+        } else {
+            tiles::ultra(session)
+        };
+        let right = vec![group, tiles::login(session, home), model, when];
         (left, right)
+    }
+
+    /// The row of this session has only the start of its title, and no preview has all of it.
+    pub(super) fn cuts(&self, session: &Session, home: &Home, cx: &Cx) -> bool {
+        let rows = if cx.beside.is_none() {
+            self.list(home, cx)
+        } else {
+            Vec::new()
+        };
+        let mut lines = rows.iter().map(|(_, line)| line);
+        let row = lines.find(|line| line.key == session.id);
+        row.is_some_and(|line| !line.text().contains(&*session.title))
     }
 
     /// Where a session is, when no name above it says so.
@@ -345,7 +369,7 @@ impl Sessions {
                 .pieces(tone, usize::MAX)
         };
         for chapter in chapters {
-            let id = format!("{}/{}", session.id, chapter.number);
+            let id = chapter_key(chapter);
             let new = |indent: usize, left| Line {
                 indent: u16::try_from(indent).unwrap_or(u16::MAX),
                 tap: Some(Tap(format!("open {}", session.id))),
@@ -384,6 +408,11 @@ impl Sessions {
     }
 }
 
+/// The key of a chapter's rows, from which [`Sessions::session_of`] finds the session again.
+pub(super) fn chapter_key(chapter: &Chapter) -> String {
+    format!("{}/{}", chapter.session, chapter.number)
+}
+
 /// The last row, which leads to the closed sessions.
 pub(super) fn gone(home: &Home) -> Row {
     let count = home.recently_closed;
@@ -413,9 +442,12 @@ impl View {
             return Self { from: 0, to: len };
         }
         let at = rows.iter().position(|(_, line)| line.marked);
+        // The chapters that somebody opened come into view with their session.
+        let end = at.map_or(0, |at| at + own(&rows[at..]));
         if room < 3 {
             let from = at.unwrap_or(top.min(len - 1));
-            return Self { from, to: from + 1 };
+            let to = end.clamp(from + 1, from + room);
+            return Self { from, to };
         }
         let last = len + 1 - room;
         let view = |from: usize| match from {
@@ -435,10 +467,20 @@ impl View {
         let same = view(top);
         match at {
             Some(at) if at < same.from => view(at),
-            Some(at) if at >= same.to => view(at + 3 - room),
+            Some(at) if end > same.to => view((end + 2).saturating_sub(room).min(at)),
             _ => same,
         }
     }
+}
+
+/// How many of these rows belong to the first one, such as the chapters under a session.
+fn own(rows: &[Row]) -> usize {
+    let key = rows.first().map_or("", |(_, line)| &*line.key);
+    let below = |line: &Line| match line.key.strip_prefix(key) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    };
+    rows.iter().take_while(|(_, line)| below(line)).count()
 }
 
 /// Where the rows in view begin, for the next frame.
@@ -457,7 +499,8 @@ pub(super) fn window(mut rows: Vec<Row>, room: usize, top: usize) -> Vec<Row> {
         let tap = Some(Tap("list".into()));
         (None, Line { tap, ..line })
     };
-    // One of two rows has the session, and the other one counts those after it first.
+    // One of two rows has the session. The other one has its first chapter, or else counts the
+    // sessions after it.
     let left = room.saturating_sub(to - from);
     let below = (to < rows.len() && left > 0).then(|| more("↓", &rows[to..]));
     let left = left - usize::from(below.is_some());

@@ -11,11 +11,9 @@ use crate::view::{Code, Group, Line};
 use std::cmp::Reverse;
 
 /// From this width on, the preview stands beside the small screen.
-const TWO: u16 = 100;
-/// From this width on, the sessions stand beside the preview.
-const THREE: u16 = 150;
-/// From this width on, sessions may stand beside each other.
-const MANY: u16 = 200;
+const TWO: u16 = 92;
+/// From this width on, the sessions leave the small screen and stand beside each other.
+const MANY: u16 = 219;
 /// From this height on, the tiles of such a pane show what the sessions did last.
 pub const HIGH: u16 = 60;
 
@@ -23,14 +21,16 @@ pub const HIGH: u16 = 60;
 const FIRST: u16 = 61;
 /// Cells for the words of one tile, at least and at most.
 const TILE: (u16, u16) = (47, 60);
-/// Cells for the words of the small screen beside other columns, as many as in a pane of 54.
+/// Cells for the words of the small screen beside other columns, as many as in a pane of 54. It
+/// has fewer where the preview needs them, and more where nothing else does.
 const MAIN: u16 = 50;
 /// Empty cells between two columns, about as wide as an empty row is high.
 const APART: u16 = 2;
 /// Cells around the words of a column.
 const AROUND: u16 = 4;
-/// Cells for the words of the preview: at least beside several tiles, and at most.
-const PREVIEW: (u16, u16) = (50, 81);
+/// Cells for the words of the preview: at least beside the small screen, at least beside tiles,
+/// and at most, because longer rows are hard to read.
+const PREVIEW: (u16, u16, u16) = (40, 50, 81);
 
 /// Rows of a tile that shows what its session did last, at least and at most. With 15 it says
 /// everything that it has.
@@ -71,29 +71,25 @@ impl Columns {
         if cols < TWO {
             return Self::one(cols);
         }
-        let main = Margins::around(0, MAIN);
         // What is left for words.
-        let rest = cols - main.end() - APART - AROUND;
-        if cols < THREE {
-            let side = Margins::around(main.end() + APART, rest.min(PREVIEW.1));
+        let rest = cols - AROUND - APART - AROUND;
+        if cols < MANY {
+            let main = MAIN.clamp(rest.saturating_sub(PREVIEW.2), rest - PREVIEW.0);
+            let main = Margins::around(0, main.min(Margins::of(cols).width));
+            let side = (rest - main.width).min(PREVIEW.2);
             return Self {
                 main,
-                side: Some(side),
+                side: Some(Margins::around(main.end() + APART, side)),
                 tiles: None,
             };
         }
-        let rest = rest - APART - AROUND;
-        let across = match cols {
-            ..MANY => 1,
-            _ => ((rest + AROUND - PREVIEW.0) / (TILE.0 + AROUND)).max(1),
-        };
+        let main = Margins::around(0, MAIN);
+        let rest = rest - MAIN - APART - AROUND;
+        let across = (rest + AROUND - PREVIEW.1) / (TILE.0 + AROUND);
         let gaps = AROUND * (across - 1);
-        let side = match across {
-            1 => rest - rest.div_ceil(2).min(TILE.1),
-            // The preview gets most of what the tiles don't need, because it is for reading.
-            _ => PREVIEW.0 + (rest - TILE.0 * across - gaps - PREVIEW.0) * 4 / 5,
-        };
-        let side = Margins::around(main.end() + APART, side.min(PREVIEW.1));
+        // The preview gets most of what the tiles don't need, because it is for reading.
+        let side = PREVIEW.1 + (rest - TILE.0 * across - gaps - PREVIEW.1) * 4 / 5;
+        let side = Margins::around(main.end() + APART, side.min(PREVIEW.2));
         let tile = ((rest - side.width - gaps) / across).min(TILE.1);
         let first = Margins::around(side.end() + APART, tile);
         Self {
@@ -460,11 +456,13 @@ mod tests {
     // [screen.wide]
     #[test]
     fn a_wider_pane_adds_columns_at_the_right() {
-        assert_eq!(cells(99), [(3, 95)]);
+        assert_eq!(cells(91), [(3, 87)]);
+        assert_eq!(cells(92), [(3, 42), (51, 40)]);
         assert_eq!(cells(104), [(3, 50), (59, 44)]);
-        assert_eq!(cells(149), [(3, 50), (59, 81)]);
-        assert_eq!(cells(156), [(3, 50), (59, 45), (110, 45)]);
-        assert_eq!(cells(199), [(3, 50), (59, 73), (138, 60)]);
+        assert_eq!(cells(141), [(3, 50), (59, 81)]);
+        // Beyond that the preview has what it needs, and the titles get the rest.
+        assert_eq!(cells(156), [(3, 65), (74, 81)]);
+        assert_eq!(cells(218), [(3, 100), (109, 81)]);
         assert_eq!(cells(219), [(3, 50), (59, 54), (119, 47), (170, 47)]);
         let tiles = [(146, 53), (203, 53), (260, 53)];
         assert_eq!(cells(315), [&[(3, 50), (59, 81)][..], &tiles].concat());
@@ -680,7 +678,7 @@ mod tests {
                 prop_assert!(left + width < cols, "{all:?}");
             }
             for (left, width) in all.iter().skip(1) {
-                prop_assert!((40..=PREVIEW.1).contains(width), "{left} {all:?}");
+                prop_assert!((PREVIEW.0..=PREVIEW.2).contains(width), "{left} {all:?}");
             }
         }
 

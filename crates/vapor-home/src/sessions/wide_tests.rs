@@ -183,9 +183,19 @@ fn the_chapter_that_a_search_found_is_in_view() {
         ..old.clone()
     }));
     let part = searching(&home, "reproduce");
-    let rows = text(&part.preview("s0", &home, &beside()));
-    let at = rows.iter().position(|row| row.ends_with("Reproduce it"));
-    assert_eq!(rows[at.unwrap() - 1], "  56 later");
+    let first = |rows: Vec<Line>| {
+        let rows = text(&rows);
+        let at = rows.iter().position(|row| row == "Chapters · 59");
+        rows[at.unwrap() + 1].clone()
+    };
+    let found = first(part.preview("s0", &home, &beside()));
+    assert_eq!(found, "  3  Reproduce it  1h");
+    // The list has only the title of the chapter with the highlight.
+    let part = Sessions::default();
+    let marked = first(part.preview("s0/2", &home, &beside()));
+    assert_eq!(marked, "  2  Read the queue code  1h");
+    let newest = first(part.preview("s0", &home, &beside()));
+    assert_eq!(newest, "  59  Try again  40m");
 }
 
 #[test]
