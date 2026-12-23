@@ -398,3 +398,107 @@ fn fields(value: &Value, at: String, found: &mut Vec<String>) {
         found.push(at);
     }
 }
+
+#[test]
+fn a_run_without_a_conversation_says_what_each_model_used() {
+    let run = |client, frame: Value| of_run(client, "asked", &frame);
+    let claude = json!({
+        "type": "result", "subtype": "success", "num_turns": 2, "result": "made up",
+        "usage": {
+            "input_tokens": 12, "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 300, "output_tokens": 40,
+            "cache_creation": {"ephemeral_1h_input_tokens": 300, "ephemeral_5m_input_tokens": 0}
+        },
+        "modelUsage": {
+            "claude-haiku-5-5": {"inputTokens": 7, "outputTokens": 1, "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0, "webSearchRequests": 0, "costUSD": 0.1},
+            "claude-opus-5-6": {"inputTokens": 12, "outputTokens": 40, "cacheReadInputTokens": 900,
+                "cacheCreationInputTokens": 300, "webSearchRequests": 0, "costUSD": 0.1}
+        }
+    });
+    let little = Tokens {
+        input: 7,
+        output: 1,
+        ..Tokens::default()
+    };
+    let all = Tokens {
+        input: 12,
+        cache_read: 900,
+        cache_write_hour: 300,
+        output: 40,
+        ..Tokens::default()
+    };
+    let both = [
+        ("claude-haiku-5-5".into(), little),
+        ("claude-opus-5-6".into(), all),
+    ];
+    assert_eq!(run(ProviderKind::Claude, claude), Some(both.into()));
+
+    let codex = json!({"type": "turn.completed", "usage": {
+        "input_tokens": 1_000, "cached_input_tokens": 900, "output_tokens": 40,
+        "reasoning_output_tokens": 30
+    }});
+    let antigravity = json!({"event": "result", "result": {"status": "SUCCESS", "usage": {
+        "input_tokens": 1_000, "cache_read_tokens": 900, "output_tokens": 40,
+        "thinking_tokens": 30, "total_tokens": 1_040
+    }}});
+    let one = Tokens {
+        input: 100,
+        cache_read: 900,
+        output: 40,
+        ..Tokens::default()
+    };
+    let one = Some(vec![("asked".to_owned(), one)]);
+    assert_eq!(run(ProviderKind::Codex, codex), one);
+    assert_eq!(run(ProviderKind::Antigravity, antigravity), one);
+    let silent = [
+        (ProviderKind::Claude, json!({"type": "result"})),
+        (
+            ProviderKind::Codex,
+            json!({"type": "turn.completed", "usage": {}}),
+        ),
+        (
+            ProviderKind::Antigravity,
+            json!({"event": "result", "result": {}}),
+        ),
+    ];
+    for (client, frame) in silent {
+        assert_eq!(run(client, frame), None, "nobody knows");
+    }
+}
+
+#[test]
+fn a_rollout_says_in_its_first_line_whom_it_helps() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("2026/12/20");
+    std::fs::create_dir_all(&day).unwrap();
+    let write = |name: &str, rows: &[Value]| {
+        let rows = rows.iter().map(|row| format!("{row}\n"));
+        std::fs::write(day.join(name), rows.collect::<String>()).unwrap();
+    };
+    let mut side = codex_meta("side", None);
+    side["payload"]["session_id"] = json!("side");
+    side["payload"]["thread_source"] = json!("tui_side_chat");
+    side["payload"]["forked_from_id"] = json!(OWN);
+    let mut other = codex_meta("other", None);
+    other["payload"]["session_id"] = json!("other");
+    other["payload"]["forked_from_id"] = json!(OWN);
+    write("a.jsonl", &[codex_meta("helper", Some(OWN))]);
+    write("b.jsonl", &[side]);
+    write("c.jsonl", &[other]);
+    write("d.jsonl.zst", &[]);
+    write("e.jsonl", &[]);
+    let mut helpers = Helpers::default();
+    let reader = Reader::new(Writer::Codex, OWN);
+    let mut look = || {
+        helpers.rollouts(dir.path(), 1_797_768_000, 1_797_768_000);
+        let its = helpers.of(&day.join("own.jsonl"), &reader);
+        let its = its.into_iter().map(|(_, reader)| reader.own);
+        its.collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(look(), ["helper".to_owned(), "side".to_owned()].into());
+    assert_eq!(look(), [].into(), "they are known");
+    // Codex was still at its first line.
+    write("e.jsonl", &[codex_meta("late", Some(OWN))]);
+    assert_eq!(look(), ["late".to_owned()].into());
+}

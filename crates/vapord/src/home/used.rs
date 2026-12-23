@@ -554,7 +554,7 @@ async fn receipt(
     });
     let mut command = tokio::process::Command::new(trail);
     command.arg("helper-receipt");
-    let said = crate::trail_revisions::pipe(command, Some(body.to_string().as_bytes()), 65_536);
+    let said = crate::trail::revisions::pipe(command, Some(body.to_string().as_bytes()), 65_536);
     let said = said.await.ok_or(())?;
     let said: serde_json::Value = serde_json::from_slice(&said).map_err(|_| ())?;
     match said["microfuel"].as_u64() {
