@@ -518,6 +518,41 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
 }
 
 #[test]
+fn an_open_list_says_that_something_needs_the_person() {
+    let mut home = sample::busy();
+    let needs = std::mem::take(&mut home.needs);
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(80, 24);
+    let mut ask = |screen: &mut Screen, count: usize, ms| {
+        home.version += 1;
+        home.needs = needs[..count].to_vec();
+        let all = HomeEvent::All(Box::new(home.clone()));
+        screen.daemon(FromDaemon::Event(all), ms);
+        let grid = Canvas::new(screen.frame(), 24, &Theme::default()).grid;
+        grid.text().lines().map(String::from).collect::<Vec<_>>()
+    };
+    ask(&mut screen, 0, 0);
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 1_000);
+    let list = ask(&mut screen, 0, 2_000);
+    assert_eq!(list[23], "");
+    for (count, words) in [(1, "   ◆ 1 needs you"), (3, "   ◆ 3 need you")] {
+        let now = ask(&mut screen, count, 3_000);
+        assert_eq!((&now[..23], now[23].as_str()), (&list[..23], words));
+    }
+    // It leads to the first one.
+    screen.input(Input::Tap { col: 6, row: 23 }, 4_000);
+    let frame = screen.frame();
+    let target = &frame.rows[frame.target().unwrap()];
+    let first = (Which::Queue, queue::key(&needs[0]));
+    assert_eq!((target.which, target.key.clone()), first);
+}
+
+#[test]
 fn the_models_to_choose_from_start_at_the_first_one() {
     let mut screen = Screen::new(parts(), None, None);
     screen.clock(sample::NOW, 3_600);

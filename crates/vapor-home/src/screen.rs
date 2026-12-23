@@ -18,7 +18,9 @@ use crate::view::{
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
-use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs};
+use vapor_proto::home::{
+    Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs, SessionState,
+};
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -499,12 +501,40 @@ impl Screen {
         };
         self.frame = stack.place_in(self.columns.main, self.rows, &mut self.scroll);
         self.frame.cols = self.cols;
+        self.count_hidden();
         self.wall();
         self.beside();
         self.targets.note(&self.frame, self.ms, self.by_daemon);
         self.by_daemon = false;
         self.want();
         &self.frame
+    }
+
+    /// An open list has a small pane to itself, also while something needs the person. The last
+    /// row says so. It is empty otherwise, so nothing moves when a request comes.
+    fn count_hidden(&mut self) {
+        let last = self.rows.saturating_sub(1);
+        let hides = self.open.is_some_and(|open| open != Which::Queue);
+        if !hides || self.frame.rows.iter().any(|row| row.y == last) {
+            return;
+        }
+        let Some(first) = self.lines(Which::Queue).into_iter().next() else {
+            return;
+        };
+        let words = match self.home.needs.len() {
+            1 => " 1 needs you".into(),
+            count => format!(" {count} need you"),
+        };
+        let mark = Piece::state(SessionState::NeedsYou);
+        let line = Line {
+            tap: first.tap,
+            ..Line::new("", vec![mark, Piece::new(Tone::Text, words)])
+        };
+        self.frame.foot(self.columns.main, last, line);
+        // A tap leads to the first request, and the list makes room for it.
+        if let Some(row) = self.frame.rows.last_mut() {
+            (row.region, row.which) = (Region::Main, Which::Queue);
+        }
     }
 
     /// Gives the closed parts of a large pane the rows that their short forms leave free, and
