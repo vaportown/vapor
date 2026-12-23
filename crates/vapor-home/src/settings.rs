@@ -33,6 +33,9 @@ const GAP: usize = 2;
 const MARK: usize = 4;
 /// With fewer cells than this, a sentence beside its name would be a tall and narrow column.
 const LEAST: usize = 36;
+/// A wide pane gives a sentence no more than this. Two short rows are quicker to read than one
+/// long row, and they are the same in every pane that has room for them.
+const MOST: usize = 44;
 
 /// What an item says, or what it can say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,7 +224,8 @@ impl Item {
             Value::Quality(_) => 0,
         };
         let at = beside.unwrap_or(self.indent() + mark);
-        let mut says = wrap(&self.says, width.saturating_sub(at), 0).into_iter();
+        let room = width.saturating_sub(at).min(MOST);
+        let mut says = wrap(&self.says, room, 0).into_iter();
         let mut head = self.head(width.saturating_sub(self.indent()));
         if let (Some(at), Some(row)) = (beside, head.first_mut()) {
             let space = " ".repeat(at - self.ends());

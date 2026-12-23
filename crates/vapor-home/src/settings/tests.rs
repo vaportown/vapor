@@ -59,26 +59,27 @@ fn a_sentence_stands_beside_its_name_or_under_it() {
     assert_eq!(
         text(&items, 75),
         "\
-Model quality  ‹ Best ›            New sessions start with Opus max, Astra
-                                   ultra, and Neon xhigh.
+Model quality  ‹ Best ›            New sessions start with Opus and Astra
+                                   max, Neon xhigh.
 [✓] Claim usage resets             Only free ones, right before a limit
                                    stops you or the offer ends.
-[✓] Approve routine permissions    Rules and a model check each request.
-                                   Money, secrets, and large deletions
-                                   still come to you.
-[ ] Continue incomplete turns      After an error or a limit, or when the
-                                   last answer leaves requested work
-                                   undone.
+[✓] Approve routine permissions    Including pushes and deploys. You decide
+                                   on money, secrets, and large deletions.
+[ ] Continue incomplete turns      After an error, a limit, or an answer
+                                   that leaves requested work undone.
 [✓] Switch logins at usage limits  The session goes on in the same pane
                                    with another of your logins.
-[✓] Summarize sessions             Claude reads their text and writes
-                                   titles and chapters, for at most 20
-                                   cents a day."
+[✓] Summarize sessions             Claude reads them and writes titles and
+                                   chapters, for at most 20 cents a day."
     );
+    // A wider pane doesn't pull them apart.
+    for width in 75..=140 {
+        assert!(lines(&items, width).iter().all(|rows| rows.len() == 2));
+    }
     let under = "\
 Model quality  ‹ Best ›
-New sessions start with Opus max,
-Astra ultra, and Neon xhigh.
+New sessions start with Opus and
+Astra max, Neon xhigh.
 [✓] Claim usage resets
     Only free ones, right before a
     limit stops you or the offer
@@ -114,10 +115,10 @@ fn the_quality_names_the_models_that_each_value_means() {
     let says = |settings: &Settings, chosen: &Chosen| items(&[], settings, chosen)[0].says.clone();
     let mut chosen = Chosen::default();
     let mut settings = sample::quiet().settings;
-    let best = "New sessions start with Opus max, Astra ultra, and Neon xhigh.";
+    let best = "New sessions start with Opus and Astra max, Neon xhigh.";
     assert_eq!(says(&settings, &chosen), best);
     chosen.quality = Some(Quality::Balanced);
-    let balanced = "New sessions start with Opus high, Astra high, and Neon high.";
+    let balanced = "New sessions start with Opus and Astra medium, Neon high.";
     assert_eq!(says(&settings, &chosen), balanced);
 
     // No client is set up, so there are no models to name.

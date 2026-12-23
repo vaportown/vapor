@@ -626,19 +626,18 @@ fn the_settings_take_the_place_of_the_logins() {
         " Settings   Close
 
 >Model quality  ‹ Best ›
- New sessions start with Opus max, Astra ultra,
- and Neon xhigh.
+ New sessions start with Opus and Astra max,
+ Neon xhigh.
 
  [✓] Claim usage resets
      Only free ones, right before a limit stops
      you or the offer ends.
  [✓] Approve routine permissions
-     Rules and a model check each request. Money,
-     secrets, and large deletions still come to
-     you.
+     Including pushes and deploys. You decide on
+     money, secrets, and large deletions.
  [✓] Continue incomplete turns
-     After an error or a limit, or when the last
-     answer leaves requested work undone.
+     After an error, a limit, or an answer that
+     leaves requested work undone.
  [✓] Switch logins at usage limits
      The session goes on in the same pane with
      another of your logins.
@@ -646,8 +645,8 @@ fn the_settings_take_the_place_of_the_logins() {
        When no login of the session's own client
        has room.
  [✓] Summarize sessions
-     Claude reads their text and writes titles
-     and chapters, for at most 20 cents a day.
+     Claude reads them and writes titles and
+     chapters, for at most 20 cents a day.
  [✓] Renew sign-ins
      In Vapor Browser, in the last three days
      before a Claude sign-in ends."

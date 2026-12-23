@@ -410,16 +410,17 @@ fn walk(cases: u32) {
                     Effect::Reopen | Effect::Started | Effect::End(_) => {}
                 }
             }
-            let wheel = screen.scroll.free || screen.tiles.scroll.free;
             let (cols, rows) = (screen.cols, screen.rows);
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
+            // The wheel chose the place, or the list in setup is open from its top.
+            let freely = screen.scroll.free || screen.tiles.scroll.free;
             screen.stale = true;
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
             let shown = Canvas::new(frame, rows, &theme).grid.text();
-            if cols >= 20 && rows >= 8 && !wheel {
+            if cols >= 20 && rows >= 8 && !freely {
                 let main = frame.main().map(|i| frame.rows[i].which);
                 prop_assert_eq!(main, Some(focus),
                     "the highlight is in view, {}x{}, last first: {:?}\n{}", cols, rows, so_far, shown);
@@ -639,8 +640,12 @@ fn the_list_has_the_screen_until_somebody_keeps_it() {
 fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button() {
     for (cols, rows) in [(30, 20), (40, 24), (60, 20), (80, 16)] {
         let mut screen = opened(sample::defaults(), true, cols, rows);
-        let first = text(&mut screen);
-        assert!(first.contains("Model quality") && !first.contains("Keep these"));
+        // Also when the pane gets its width a moment later.
+        for cols in [cols, cols + 7, cols] {
+            screen.resize(cols, rows);
+            let first = text(&mut screen);
+            assert!(first.contains("Model quality") && !first.contains("Keep these"));
+        }
         assert_eq!(press(&mut screen, Code::Enter, 1_000), []);
         let then = text(&mut screen);
         assert!(then.contains("Keep these") && then.contains("Summarize sessions"));

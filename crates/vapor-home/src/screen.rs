@@ -318,8 +318,10 @@ impl Screen {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        // Text has other rows on another width, so the place where the person read is gone.
-        self.scroll.free &= cols == self.cols;
+        // Text has other rows on another width, so the place where the person read is gone. The
+        // list in setup is still read from its top.
+        let top = self.open == Some(Which::Setup) && self.scroll.offset == 0;
+        self.scroll.free &= cols == self.cols || top;
         self.scroll.tapped = None;
         if (self.cols, self.rows) != (cols, rows) {
             self.list_at = None;

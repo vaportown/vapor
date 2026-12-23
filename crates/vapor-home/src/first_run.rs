@@ -668,7 +668,7 @@ impl Page<'_> {
         let apart = fits(first) || scrolls;
         let airy = fits(between) || self.cx.narrow();
         let under = fits(1) || scrolls;
-        let title = fits(2) || scrolls;
+        let title = (airy && fits(2)) || scrolls;
 
         if title {
             self.words(Tone::Title, "Vapor defaults");

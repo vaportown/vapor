@@ -703,17 +703,17 @@ mod tests {
         for cols in [40, 80] {
             let mut screen = Screen::new(parts(), None, None);
             screen.clock(sample::NOW, 0);
+            screen.resize(cols, 14);
             screen.daemon(all(sample::defaults()), 0);
-            // The lowest pane that shows the last switch. Its sentence is below the edge.
-            let mut last = |rows: u16| {
-                screen.resize(cols, rows);
+            // The wheel stops where the last switch comes into view. Its price is below the edge.
+            let tap = (0..40).find_map(|_| {
+                screen.input(Input::Wheel { by: 1, col: 4 }, 100);
                 on(screen.frame(), "[✓] Summarize sessions")
-            };
-            let tap = (4..60).find_map(&mut last).unwrap();
+            });
             let frame = screen.frame();
             assert!(on(frame, "Keep these").is_none() && on(frame, "cents a day").is_none());
             screen.effects();
-            screen.input(tap, 1_000);
+            screen.input(tap.unwrap(), 1_000);
             assert!(screen.effects().is_empty(), "it waits for the button");
             assert!(on(screen.frame(), "[ ] Summarize sessions").is_some());
         }

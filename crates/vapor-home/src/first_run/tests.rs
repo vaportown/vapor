@@ -587,7 +587,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
     let home = sample::defaults();
     let mut part = asked(&home);
     assert!(part.open());
-    let best = "New sessions start with Opus max, Astra ultra, and Neon xhigh.";
+    let best = "New sessions start with Opus and Astra max, Neon xhigh.";
     let row = |setting: Setting| format!("[✓] {:<31}{}", setting.label(), setting.says());
     let mut all = vec![
         "Vapor defaults".to_owned(),
@@ -676,7 +676,7 @@ fn a_choice_waits_for_the_button() {
         press(&mut part, &home, &[code]);
         assert_eq!(listed(&part, &home)[0], "> Model quality  ‹ Balanced ›");
         let row = &rows(&part, &home)[1];
-        let means = "New sessions start with Opus high, Astra high, and Neon high.";
+        let means = "New sessions start with Opus and Astra medium, Neon high.";
         assert!(row.ends_with(means), "{row}");
         press(&mut part, &home, &[code]);
         assert_eq!(listed(&part, &home)[0], "> Model quality  ‹ Best ›");
@@ -836,8 +836,13 @@ fn the_list_takes_the_rows_it_has_and_scrolls_in_fewer() {
         };
         part.lines(&home, &cx)
     };
-    // The screen leaves this much in a terminal of 80 by 24.
-    assert!(shown(75, 20).len() <= 20);
+    // A terminal of 80 by 24 leaves this much, and it has all of the list with space between
+    // the switches.
+    let lines = shown(75, 20);
+    assert!(lines.len() <= 20);
+    let switch = |pair: &&[Line]| pair[1].text().starts_with("[✓]");
+    let mut above = lines.windows(2).filter(switch).skip(1);
+    assert!(above.all(|pair| is_blank(&pair[0])));
     for width in [48, 55, 75, 100] {
         let scrolls = shown(width, 1).len();
         let whole = shown(width, 200);
