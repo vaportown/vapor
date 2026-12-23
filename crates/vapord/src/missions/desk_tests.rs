@@ -1800,6 +1800,54 @@ fn an_unreadable_manager_keeps_its_worker_and_folder_across_a_restart() {
 }
 
 #[test]
+fn a_worker_keeps_its_real_folder_after_a_mission_edit_and_restart() {
+    use vapor_proto::missions::Edit;
+
+    let mut bed = Bed::new();
+    let owner = bed.works("Uploads");
+    let worker = bed.worker(&owner).session.unwrap();
+    let original = bed.home.path().join("work");
+    let alias = bed.home.path().join("alias");
+    std::os::unix::fs::symlink(&original, &alias).unwrap();
+    let moved = bed.home.path().join("elsewhere");
+    std::fs::create_dir(&moved).unwrap();
+    let neighbor = bed.start("Downloads");
+    let edit = |id: &str, path: &Path| {
+        let edit = Edit {
+            folder: Some(path.to_string_lossy().into()),
+            ..Edit::default()
+        };
+        bed.db()
+            .edit_mission(id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+    };
+    edit(&neighbor, &alias);
+    assert_eq!(
+        bed.desk.folder(&bed.mission(&neighbor).0, bed.clock()),
+        Folder::Shared { taken: true }
+    );
+    edit(&owner, &moved);
+    let third = bed.start("Web");
+    edit(&third, &moved);
+    bed.restart();
+    let start = Act::Start {
+        client: Client::Claude,
+        model: Family::Opus,
+        effort: None,
+        brief: "Check the links.".into(),
+    };
+    for id in [&neighbor, &third] {
+        crate::missions::act(&bed.desk.state, id, &Author::Chat, &start).unwrap();
+    }
+    bed.run();
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Queued);
+    assert_eq!(bed.worker(&third).stage, Stage::Open);
+    bed.close(&worker);
+    bed.run();
+    assert_eq!(bed.worker(&neighbor).stage, Stage::Open);
+}
+
+#[test]
 fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
     let mut bed = Bed::new();
     let owner = bed.works("Uploads");

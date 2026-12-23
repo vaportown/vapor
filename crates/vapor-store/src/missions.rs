@@ -120,6 +120,13 @@ pub struct Managed {
     pub unread: Vec<Entry>,
 }
 
+/// A manager and the folder for workers that don't have a session yet.
+pub struct OtherManager {
+    pub id: String,
+    pub folder: String,
+    pub manager: String,
+}
+
 /// A mission, as the screen and the commands show it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
@@ -808,6 +815,29 @@ impl VaporStore {
         })
     }
 
+    /// A wrapper confirmed the person's choice. The menu may contain secrets,
+    /// so only the decision and the session that asked belong in the log.
+    pub fn mission_permission(&self, session: &str, allow: bool, now: Secs) -> Result<(), String> {
+        self.write_missions(|conn| {
+            let Some(id) = of_session(conn, session)? else {
+                return Ok(());
+            };
+            if stored_status(conn, &id)?.is_none() {
+                return Ok(());
+            }
+            let who = vapor_proto::missions::short_name(&id, session).unwrap_or("this session");
+            let choice = if allow { "allowed" } else { "rejected" };
+            let decision = NewEntry {
+                author: Author::Person,
+                kind: EntryKind::Decision,
+                text: format!("The person {choice} the permission request from {who}."),
+                session: Some(session.into()),
+                key: None,
+            };
+            append(conn, &id, &decision, now).map(drop)
+        })
+    }
+
     /// Changes what a mission is asked to do. A new brief is looked at at once.
     pub fn edit_mission(
         &self,
@@ -1050,20 +1080,27 @@ impl VaporStore {
         })
     }
 
-    /// Managers whose workers may be using the same folder. A mission can still
-    /// have a worker there even when we can't read its schedule or log.
-    pub fn other_mission_managers(&self, mission: &MissionRecord) -> Result<Vec<String>, String> {
+    /// The daemon compares the actual session directories. A mission can have
+    /// workers outside its current folder or an unreadable schedule or log.
+    pub fn other_mission_managers(
+        &self,
+        mission: &MissionRecord,
+    ) -> Result<Vec<OtherManager>, String> {
         self.read_missions(|conn| {
             let rows = conn.query_cached(
                 &format!(
-                    "SELECT CAST(manager AS BLOB) FROM missions
-                     WHERE folder=?1 AND id<>?2 AND ({MANAGED})"
+                    "SELECT id,folder,CAST(manager AS BLOB) FROM missions
+                     WHERE id<>?1 AND ({MANAGED})"
                 ),
-                &[mission.folder.as_str().into(), mission.id.as_str().into()],
+                &[mission.id.as_str().into()],
             )?;
             Ok(rows
                 .iter()
-                .map(|row| manager_text(row, 0).to_owned())
+                .map(|row| OtherManager {
+                    id: row.get_string(0),
+                    folder: row.get_string(1),
+                    manager: manager_text(row, 2).to_owned(),
+                })
                 .collect())
         })
     }

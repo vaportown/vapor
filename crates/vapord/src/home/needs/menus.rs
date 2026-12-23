@@ -137,8 +137,19 @@ impl Menus {
         }
     }
 
-    /// Takes in a report. Returns its number, and whether the person's screen changes.
+    #[cfg(test)]
     fn take(&self, session: &str, pid: u32, report: Report) -> (u64, bool) {
+        self.take_with(session, pid, report, |_| true)
+    }
+
+    /// Takes in a report. Returns its number, and whether the person's screen changes.
+    fn take_with(
+        &self,
+        session: &str,
+        pid: u32,
+        report: Report,
+        save: impl FnOnce(bool) -> bool,
+    ) -> (u64, bool) {
         let mut sessions = self.lock();
         let number = self.moved();
         let mut known = sessions
@@ -157,6 +168,7 @@ impl Menus {
         let mut changed = known.menu != report.menu;
         // A confirmation before dispatch cancels the waiting answer. It cannot prove
         // that the wrapper pressed the choice this person made.
+        let mut confirmed = None;
         if let Some(took) = report.took
             && let Some(asked) = known.asked.take_if(|asked| asked.answer.id == took.id)
             && known.last_sent == Some(took.id)
@@ -165,12 +177,20 @@ impl Menus {
                 known.pressed = Some(Instant::now());
                 changed = true;
             }
-            let _ = asked.done.send(took.pressed);
+            confirmed = Some((asked, took.pressed));
         }
         known.menu = report.menu;
         known.report = number;
         sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
         sessions.insert(session.to_owned(), known);
+        drop(sessions);
+        // The screen may have disconnected after dispatch. Record the wrapper's
+        // confirmation once, before acknowledging it to any waiting screen.
+        if let Some((asked, pressed)) = confirmed
+            && (!pressed || save(asked.answer.allow))
+        {
+            let _ = asked.done.send(pressed);
+        }
         (number, changed)
     }
 
@@ -268,16 +288,40 @@ pub(crate) async fn report(
     }
     let (reader, peer) = (state.clone(), peer.map(|p| p.0.0));
     let id = report.session_id.clone();
-    let (session, pid) = crate::blocking::run(move || wrapper(&reader, &id, peer))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::FORBIDDEN)?;
+    let (session, number, changed) = crate::blocking::run(move || {
+        let (session, pid) = wrapper(&reader, &id, peer)?;
+        let save = |allow| {
+            let Some(task) = reader.get_task(&session) else {
+                return false;
+            };
+            if vapor_proto::missions::mission_of(&task).is_none() {
+                return true;
+            }
+            let saved = reader
+                .vapor_store()
+                .map_err(|e| e.to_string())
+                .and_then(|db| db.mission_permission(&session, allow, DaemonState::now_secs()));
+            if let Err(why) = saved {
+                eprintln!("vapord: couldn't record the permission decision: {why}");
+                return false;
+            }
+            reader.mission_wake().notify_one();
+            true
+        };
+        let (number, changed) = reader
+            .notifications()
+            .menus
+            .take_with(&session, pid, report, save);
+        Some((session, number, changed))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .ok_or(StatusCode::FORBIDDEN)?;
 
     let menus = &state.notifications().menus;
     let mut moves = menus.moves.subscribe();
     let mut closing = state.event_log().closing();
     let until = Instant::now() + HOLD;
-    let (number, changed) = menus.take(&session, pid, report);
     if changed {
         touch(&state);
     }

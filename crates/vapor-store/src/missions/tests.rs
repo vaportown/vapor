@@ -725,10 +725,9 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     .unwrap();
 
     assert!(db.managed_mission(&owner.id).is_err());
-    assert_eq!(
-        db.other_mission_managers(&neighbor).unwrap(),
-        [working.manager]
-    );
+    let others = db.other_mission_managers(&neighbor).unwrap();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0].manager, working.manager);
     let elsewhere = Edit {
         folder: Some("/src/elsewhere".into()),
         ..Edit::default()
@@ -736,7 +735,10 @@ fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
     let moved = db
         .edit_mission(&neighbor.id, &elsewhere, Author::Person, None, NOW)
         .unwrap();
-    assert!(db.other_mission_managers(&moved).unwrap().is_empty());
+    // Only the daemon knows where each worker actually runs.
+    let others = db.other_mission_managers(&moved).unwrap();
+    assert_eq!(others[0].folder, owner.folder);
+    assert_eq!(others[0].manager, working.manager);
 }
 
 #[test]
@@ -759,7 +761,7 @@ fn invalid_bytes_in_a_manager_do_not_stop_other_missions() {
     );
     assert_eq!(db.list_missions(None, 1).unwrap().len(), 2);
     assert_eq!(db.managed_mission(&good.id).unwrap().unwrap().mission, good);
-    assert_eq!(db.other_mission_managers(&good).unwrap(), [""]);
+    assert_eq!(db.other_mission_managers(&good).unwrap()[0].manager, "");
     db.read_missions(|conn| {
         let rows = conn.query(
             "SELECT hex(manager) FROM missions WHERE id=?1",

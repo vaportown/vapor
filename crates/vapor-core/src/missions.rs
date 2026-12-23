@@ -381,6 +381,9 @@ pub enum Folder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenSession {
     pub doing: Doing,
+    /// A worker outside the mission's current folder keeps its real directory.
+    /// The flag says whether another mission is using that directory.
+    pub elsewhere: Option<(std::path::PathBuf, bool)>,
     /// Its newest finished turn, and what it answered.
     pub turn: Option<(String, String)>,
     /// How long it has shown no sign of life. Time in which the computer sleeps doesn't count.
@@ -578,6 +581,12 @@ impl Worker {
             })
     }
 
+    /// A queued start has no claim. An open pane releases its directory only
+    /// once its work has finished and the result is accounted for.
+    pub fn uses_folder(&self, sessions: &BTreeMap<String, SeenSession>) -> bool {
+        self.holds_place() && !self.rests(self.session.as_ref().and_then(|id| sessions.get(id)))
+    }
+
     /// Keeps what it was told for its next pane.
     fn keep_words(&mut self) {
         // Resume a delivered instruction in its conversation without repeating it.
@@ -676,8 +685,7 @@ impl Manager {
 
     /// Whether a worker of this mission is busy in the mission's folder.
     pub fn works(&self, sessions: &BTreeMap<String, SeenSession>) -> bool {
-        let rests = |w: &Worker| w.rests(w.session.as_ref().and_then(|id| sessions.get(id)));
-        self.workers.iter().any(|w| w.holds_place() && !rests(w))
+        self.workers.iter().any(|w| w.uses_folder(sessions))
     }
 
     /// The logins to use only when nothing else has room.
@@ -914,6 +922,35 @@ impl<'a> View<'a> {
         Ok((step, name))
     }
 
+    /// A resumed worker and a follow-up use the session's directory. New
+    /// workers use the mission's current folder, or a new Git worktree.
+    fn folder_free(&self, workers: &[Worker], index: usize) -> bool {
+        let place = |worker: &Worker| {
+            let session = self.seen.sessions.get(worker.session.as_ref()?)?;
+            session.elsewhere.as_ref()
+        };
+        let here = place(&workers[index]);
+        match here {
+            Some((_, true)) => return false,
+            None => match self.seen.folder {
+                Folder::Own => return true,
+                Folder::Shared { taken: true } => return false,
+                Folder::Shared { taken: false } => {}
+            },
+            _ => {}
+        }
+        let pending = |w: &Worker| matches!(w.stage, Stage::Opening { asked: false, .. });
+        !workers.iter().enumerate().any(|(i, worker)| {
+            // Several starts planned for separate worktrees can now share
+            // one directory. Let the first open and the others wait.
+            if i == index || (i > index && pending(worker) && pending(&workers[index])) {
+                return false;
+            }
+            place(worker).map(|p| &p.0) == here.map(|p| &p.0)
+                && worker.uses_folder(&self.seen.sessions)
+        })
+    }
+
     /// What the stored record asks for outside the store.
     pub fn todo(self) -> Vec<Do> {
         let View {
@@ -923,8 +960,6 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
-        let may_type = mission.status == Status::Active
-            && !matches!(self.seen.folder, Folder::Shared { taken: true });
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -942,14 +977,18 @@ impl<'a> View<'a> {
                 session: chat.clone(),
             });
         }
-        for worker in &manager.workers {
+        for (i, worker) in manager.workers.iter().enumerate() {
             let (key, session) = (worker.key.clone(), worker.session.clone());
             match &worker.stage {
-                Stage::Opening { asked: false, .. } if may_open => todo.push(Do::Open {
-                    key,
-                    worker: worker.name.clone(),
-                    session,
-                }),
+                Stage::Opening { asked: false, .. }
+                    if may_open && self.folder_free(&manager.workers, i) =>
+                {
+                    todo.push(Do::Open {
+                        key,
+                        worker: worker.name.clone(),
+                        session,
+                    })
+                }
                 // Vapor may have asked for it, and stopped before it could note that.
                 Stage::Opening { asked: false, .. } if mission.status != Status::Active => {
                     todo.push(Do::Settle { key, session });
@@ -962,8 +1001,9 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open if may_type && worker.owes => {
+                Stage::Open if mission.status == Status::Active && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
+                        && self.folder_free(&manager.workers, i)
                         && !tell.claimed
                         && !tell.delivered
                         && tell.at.is_some_and(|at| !passed(now, at, TYPED))
@@ -1429,7 +1469,7 @@ impl<'a> Work<'a> {
     fn tell(&mut self, i: usize, session: &SeenSession) {
         let now = self.view.now;
         let turn = session.turn.as_ref().map(|(id, _)| id.clone());
-        let ready = self.active() && self.folder_free(Some(i));
+        let ready = self.active() && self.view.folder_free(&self.step.manager.workers, i);
         let manager = &mut self.step.manager;
         let worker = &mut manager.workers[i];
         let ready = ready && now >= worker.retry_at;
@@ -1645,16 +1685,6 @@ impl<'a> Work<'a> {
         worker.rests(self.seen(worker.session.as_ref()))
     }
 
-    /// Whether a worker may start to work in the mission's folder.
-    fn folder_free(&self, but: Option<usize>) -> bool {
-        let Folder::Shared { taken } = self.view.seen.folder else {
-            return true;
-        };
-        let workers = &self.step.manager.workers;
-        let in_it = |i: usize| Some(i) != but && workers[i].holds_place() && !self.at_rest(i);
-        !taken && !(0..workers.len()).any(in_it)
-    }
-
     /// Opens a pane for every worker that waits, as long as there are places.
     fn start_workers(&mut self) {
         if !self.view.seen.rex {
@@ -1662,16 +1692,17 @@ impl<'a> Work<'a> {
         }
         loop {
             let workers = &self.step.manager.workers;
-            let ready = |w: &Worker| w.stage == Stage::Queued && w.retry_at <= self.view.now;
-            let Some(i) = workers.iter().position(ready) else {
+            let Some(i) = (0..workers.len()).find(|&i| {
+                let worker = &workers[i];
+                worker.stage == Stage::Queued
+                    && worker.retry_at <= self.view.now
+                    && self.view.folder_free(workers, i)
+            }) else {
                 return;
             };
             let open = workers.iter().filter(|w| w.holds_place()).count();
             if open >= self.view.mission.max_workers.max(1) as usize {
                 return self.make_room();
-            }
-            if !self.folder_free(None) {
-                return;
             }
             let worker = &mut self.step.manager.workers[i];
             worker.panes += 1;

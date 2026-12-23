@@ -27,6 +27,8 @@ const DAY: Secs = 24 * HOUR;
 /// A session, and the program in its pane.
 struct Session {
     chat: bool,
+    /// The directory in which this worker actually started.
+    folder: Option<String>,
     doing: Doing,
     turn: Option<(String, String)>,
     turns: u32,
@@ -99,6 +101,7 @@ impl Session {
     fn new(chat: bool, now: Secs) -> Self {
         Self {
             chat,
+            folder: None,
             doing: Doing::Opening,
             turn: None,
             turns: 0,
@@ -122,6 +125,7 @@ impl Session {
     fn seen(&self, now: Secs) -> SeenSession {
         let silent = self.mute || self.doing != Doing::Working;
         SeenSession {
+            elsewhere: None,
             doing: self.doing.clone(),
             turn: self.turn.clone(),
             silent: if silent { now - self.since } else { 0 },
@@ -578,12 +582,39 @@ impl Week {
             all.filter_map(|id| Some((id.clone(), self.sessions.get(id)?.seen(self.now))))
                 .collect()
         };
-        let works = |(other, m): (usize, &Mission)| {
-            let near = other != i && !m.own && (m.active() || m.busy);
-            near && m.manager.works(&sessions(m))
-        };
+        let mut seen = sessions(mission);
+        let mut occupied = BTreeSet::new();
+        if !mission.own {
+            for (other, m) in self.missions.iter().enumerate() {
+                if other == i || m.own || !(m.active() || m.busy) {
+                    continue;
+                }
+                let observed = sessions(m);
+                for worker in m
+                    .manager
+                    .workers
+                    .iter()
+                    .filter(|w| w.uses_folder(&observed))
+                {
+                    let folder = worker
+                        .session
+                        .as_ref()
+                        .and_then(|id| self.sessions.get(id))
+                        .and_then(|s| s.folder.as_ref())
+                        .unwrap_or(&m.record.folder);
+                    occupied.insert(folder);
+                }
+            }
+            for (id, session) in &mut seen {
+                if let Some(folder) = &self.sessions[id].folder
+                    && folder != &mission.record.folder
+                {
+                    session.elsewhere = Some((folder.into(), occupied.contains(folder)));
+                }
+            }
+        }
         Seen {
-            sessions: sessions(mission),
+            sessions: seen,
             turn: mission.run.map(|(id, _)| id),
             room: self.room(&mission.manager),
             rex: self.rex <= self.now,
@@ -591,7 +622,7 @@ impl Week {
                 Folder::Own
             } else {
                 Folder::Shared {
-                    taken: self.missions.iter().enumerate().any(works),
+                    taken: occupied.contains(&mission.record.folder),
                 }
             },
             usual: Family::Opus,
@@ -876,7 +907,13 @@ impl Week {
             _ => None,
         };
         let known = self.sessions.entry(id.clone());
-        let session = known.or_insert_with(|| Session::new(chat, now));
+        let session = known.or_insert_with(|| {
+            let mut session = Session::new(chat, now);
+            if !chat {
+                session.folder = Some(self.missions[i].record.folder.clone());
+            }
+            session
+        });
         session.stopped = false;
         session.does(Doing::Opening, now, None);
         if chat {
@@ -988,9 +1025,15 @@ impl Week {
         let shared = self.missions.iter().filter(|m| !m.own);
         let workers = shared.flat_map(|m| &m.manager.workers);
         let in_it = workers.filter_map(|w| w.session.as_ref());
-        let in_it: Vec<_> = in_it.filter(works).collect();
-        if in_it.len() > 1 {
-            return Err(format!("{in_it:?} work in one folder"));
+        let mut writing = BTreeMap::new();
+        for id in in_it.filter(works) {
+            let folder = self.sessions[id]
+                .folder
+                .as_ref()
+                .ok_or("a worker has no folder")?;
+            if let Some(other) = writing.insert(folder, id) {
+                return Err(format!("{other} and {id} work in {folder}"));
+            }
         }
         for m in &mut self.missions {
             let id = &m.record.id;
@@ -1119,6 +1162,78 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
     Ok(week.kinds)
+}
+
+#[test]
+fn moving_a_mission_leaves_its_first_worker_in_the_original_folder() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(2, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    week.missions[2].record.folder = "/other".into();
+    week.asks(2, &start());
+    week.asks(3, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    assert_eq!(week.sessions["m-2-w2"].doing, Doing::Working);
+    assert_eq!(week.missions[3].manager.workers[0].stage, Stage::Queued);
+    week.check(5)?;
+    let first = week.sessions.get_mut("m-2-w1").unwrap();
+    first.alive = false;
+    first.does(Doing::Closed(How::Person), week.now, None);
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    assert_eq!(week.sessions["m-3-w1"].doing, Doing::Working);
+    week.check(5)
+}
+
+// [missions.turn]
+#[test]
+fn a_permission_decision_invalidates_a_pending_stop() -> Result<(), String> {
+    let mut week = Week::new(0, true);
+    week.faults = false;
+    week.asks(0, &start());
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.sessions
+        .get_mut("m-0-w1")
+        .unwrap()
+        .does(Doing::Asking, week.now, None);
+    week.missions[0].write(
+        week.now,
+        Author::Person,
+        EntryKind::Message,
+        "Check progress.".into(),
+    );
+    week.now += 31;
+    week.keeps()?;
+    let (turn, _) = week.missions[0]
+        .run
+        .expect("a turn about the blocked worker");
+    let answer = week.answer(vec![Act::Stop {
+        session: "w1".into(),
+    }]);
+    week.missions[0]
+        .write(
+            week.now,
+            Author::Person,
+            EntryKind::Decision,
+            "The person allowed the permission request from w1.".into(),
+        )
+        .session = Some("m-0-w1".into());
+    week.look(0, |view| view.ended(turn, answer))?;
+    assert_eq!(week.missions[0].manager.workers[0].stage, Stage::Open);
+    week.keeps()?;
+    assert!(week.sessions["m-0-w1"].alive);
+    Ok(())
 }
 
 // [missions.recover]

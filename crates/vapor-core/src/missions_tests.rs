@@ -264,6 +264,7 @@ impl Bed {
 
     fn does(&mut self, session: &str, doing: Doing) {
         let new = SeenSession {
+            elsewhere: None,
             doing: Doing::Opening,
             turn: None,
             silent: 0,
@@ -1661,6 +1662,40 @@ fn without_git_one_worker_at_a_time_uses_the_folder() {
     assert_eq!(bed.todo(), [open("m-1-w2", "w2", None)]);
     bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
     assert_eq!(bed.todo(), [open("m-1-w2", "w2", None)]);
+}
+
+#[test]
+fn pending_starts_share_the_new_folder_one_at_a_time() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("First.")).unwrap();
+    bed.act(Author::Chat, start("Second.")).unwrap();
+    assert_eq!(bed.todo().len(), 2);
+    bed.mission.folder = "/shared".into();
+    bed.seen.folder = Folder::Shared { taken: false };
+    assert_eq!(bed.todo(), [open("m-1-w1", "w1", None)]);
+    bed.open("w1");
+    assert!(bed.todo().is_empty());
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(20);
+    assert_eq!(bed.todo(), [open("m-1-w2", "w2", None)]);
+}
+
+#[test]
+fn a_follow_up_uses_the_workers_folder_after_a_move() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(20);
+    bed.mission.folder = "/new".into();
+    bed.seen.folder = Folder::Shared { taken: false };
+    bed.session(W1).elsewhere = Some(("/work/docs".into(), true));
+    bed.act(Author::Chat, tell("w1", "One more page.")).unwrap();
+    assert!(bed.todo().is_empty());
+
+    bed.seen.folder = Folder::Shared { taken: true };
+    bed.session(W1).elsewhere = Some(("/work/docs".into(), false));
+    bed.look();
+    assert!(matches!(bed.todo()[..], [Do::Type { .. }]));
 }
 
 #[test]
