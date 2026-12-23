@@ -312,6 +312,14 @@ fn ends_with(answer: &Value) -> String {
     format!("cat <<'END'\n{frame}\nEND")
 }
 
+/// A client at its limit. It says so in the place of its answer, and calls that an error.
+fn at_its_limit() -> String {
+    ends_with(&json!("You've hit your limit · resets 5pm")).replace(
+        "\"type\":\"result\"",
+        "\"type\":\"result\",\"is_error\":true",
+    )
+}
+
 /// A client whose answer fits.
 fn says(status: &str, next: Secs, actions: Value) -> String {
     let answer = json!({"status": status, "next_check": rfc3339(next), "actions": actions});
@@ -854,11 +862,7 @@ fn a_hold_or_sign_out_after_login_selection_stops_the_client() {
 fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
-    let limit = json!("You've hit your limit · resets 5pm");
-    bed.clients([
-        ends_with(&limit),
-        says("Looked at it.", T0 + DAY, json!([])),
-    ]);
+    bed.clients([at_its_limit(), says("Looked at it.", T0 + DAY, json!([]))]);
     bed.wait(120);
     assert_eq!(bed.turns(), ["claude:a", "claude:b"]);
     assert_eq!(
@@ -893,8 +897,7 @@ fn what_every_turn_of_the_manager_used_counts_for_the_mission() {
         looked(next).replace(end, &format!("\"usage\":{usage},{end}"))
     };
     // The first login is at its limit, so that run used nothing.
-    let limit = ends_with(&json!("You've hit your limit · resets 5pm"));
-    bed.clients([limit, told(T0 + DAY)]);
+    bed.clients([at_its_limit(), told(T0 + DAY)]);
     bed.wait(120);
     assert_eq!(sums(&bed), ([900, 70, 0, 0, 40], 0));
     bed.clients([told(T0 + 2 * DAY)]);

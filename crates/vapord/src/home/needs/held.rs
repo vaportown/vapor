@@ -66,15 +66,15 @@ impl Held {
 
 /// Where a session works. A client shortens the paths that it shows.
 #[derive(Clone, Copy)]
-pub(super) struct Place<'a> {
-    pub(super) folder: &'a str,
-    pub(super) home: &'a Path,
+pub(crate) struct Place<'a> {
+    pub(crate) folder: &'a str,
+    pub(crate) home: &'a Path,
 }
 
 impl Place<'_> {
     /// Whether `menu` shows exactly this request, however the client breaks its lines. The
     /// reason for another one would mislead the person, so a likely match isn't enough.
-    fn shows(self, menu: &str, request: &str) -> bool {
+    pub(crate) fn shows(self, menu: &str, request: &str) -> bool {
         let bare = |text: &str| text.split_whitespace().collect::<String>();
         let (shown, asked) = (bare(menu), bare(request));
         if shown == asked || shown.strip_prefix("Run") == Some(asked.as_str()) {

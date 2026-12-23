@@ -939,10 +939,17 @@ fn a_limit_is_told_from_a_failure() {
     ] {
         assert_eq!(outcome, Outcome::Limit);
     }
-    // An answer may speak of a limit.
+    // An answer may speak of a limit, and so may a model that gives none.
     let answer = ANSWER.replace("Fine.", "w1 hit your usage limit.");
     let outcome = hear(ProviderKind::Codex, said(ProviderKind::Codex, &answer));
     assert!(matches!(outcome, Outcome::Answer(..)), "{outcome:?}");
+    for provider in CLIENTS {
+        let words = "w1 hit your usage limit, so I wait.";
+        assert_eq!(
+            hear(provider, said(provider, words)),
+            Outcome::Failed(format!("The client said: {words}"))
+        );
+    }
     assert_eq!(
         codex("The model gpt-9 does not exist."),
         Outcome::Failed("The client said: The model gpt-9 does not exist.".into())

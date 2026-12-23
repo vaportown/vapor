@@ -10,7 +10,7 @@
 //! No rule here needs ink: every one is about which rows are where.
 
 use crate::rows::{
-    eq_norm_words, eq_norm_words_iter, hint_eq_clauses, hint_starts_with_clauses,
+    eq_norm_str, eq_norm_words, eq_norm_words_iter, hint_eq_clauses, hint_starts_with_clauses,
     rsplit_once_hint_sep, starts_with_ci, strip_prefix_norm_words,
 };
 
@@ -362,7 +362,7 @@ impl crate::VtScreen {
         let lines = self.visible_lines();
         match composer_rows(&lines) {
             Some(rows) => rows.limit,
-            None => pro_picker(&lines).then_some(INDIVIDUAL_LIMIT),
+            None => menu_confirms_limit(&lines).then_some(INDIVIDUAL_LIMIT),
         }
     }
 }
@@ -370,7 +370,7 @@ impl crate::VtScreen {
 /// The CLI writes the refusal at the left margin, then its error ID and one blank
 /// row above the editor. An answer quoting the warning is indented. The service
 /// can leave the transcript at the last successful tool call.
-fn quota_refusal(before: &[String], picker_reset: Option<&str>) -> Option<AntigravityLimit> {
+fn quota_refusal(before: &[String], menu: Option<(&str, &str)>) -> Option<AntigravityLimit> {
     let [body @ .., gap] = before else {
         return None;
     };
@@ -392,25 +392,19 @@ fn quota_refusal(before: &[String], picker_reset: Option<&str>) -> Option<Antigr
         return None;
     }
     let notice = &block[..id];
-    if quota_with_clock(notice, picker_reset) {
+    if quota_with_clock(notice, menu) {
         return Some(INDIVIDUAL_LIMIT);
     }
-    picker_reset.is_none().then(|| usage_limit(notice))?
+    menu.is_none().then(|| usage_limit(notice))?
 }
+
+/// The client sets the name of the person's plan before "quota limit.".
+const REACHED_QUOTA: &str = "⚠ You've reached your";
 
 const SHORT_LIMITS: &[(Scope, &str)] = &[
     (
         Scope::Model,
         "⚠ You have exhausted your quota on this model.",
-    ),
-    (Scope::Individual, "⚠ You've reached your quota limit."),
-    (
-        Scope::Individual,
-        "⚠ You've reached your Google AI Pro quota limit.",
-    ),
-    (
-        Scope::Individual,
-        "⚠ You've reached your Google AI Ultra quota limit.",
     ),
     (Scope::Individual, "⚠ 5-hour usage limit reached"),
     (
@@ -452,10 +446,41 @@ pub(crate) fn limit_openings() -> impl Iterator<Item = &'static str> {
         .iter()
         .chain(TIMED_LIMITS)
         .map(|&(_, text)| text.split_inclusive('.').next().unwrap_or(text))
+        .chain([REACHED_QUOTA])
+}
+
+/// Whether `words` can name a plan, such as "Google AI Pro". A new plan can have any name.
+fn names_plan<'a>(words: impl Iterator<Item = &'a str> + Clone) -> bool {
+    words.clone().count() <= 4
+        && words
+            .flat_map(str::chars)
+            .all(|c| c.is_ascii_alphanumeric())
+}
+
+/// The words of the plan in "⚠ You've reached your Google AI Pro quota limit.". Some logins
+/// get the sentence without one.
+fn reached_quota<'a, I>(mut words: I) -> Option<I>
+where
+    I: DoubleEndedIterator<Item = &'a str> + Clone,
+{
+    let ends = words.next_back() == Some("limit.") && words.next_back() == Some("quota");
+    let starts = REACHED_QUOTA
+        .split(' ')
+        .all(|want| words.next().is_some_and(|word| eq_norm_str(word, want)));
+    (ends && starts && names_plan(words.clone())).then_some(words)
+}
+
+/// Whether `row` offers another plan, as in "Upgrade to AI Ultra".
+fn offers_plan(row: &str) -> bool {
+    row.strip_prefix("Upgrade to ")
+        .is_some_and(|plan| names_plan(plan.split_whitespace()))
 }
 
 fn usage_limit(rows: &[String]) -> Option<AntigravityLimit> {
     let mut words = rows.iter().flat_map(|line| line.split_whitespace());
+    if reached_quota(words.clone()).is_some() {
+        return Some(INDIVIDUAL_LIMIT);
+    }
     if let Some(&(scope, _)) = SHORT_LIMITS
         .iter()
         .find(|(_, text)| eq_norm_words_iter(words.clone(), text))
@@ -507,12 +532,12 @@ fn pro_reset_date(month: &str, day: &str) -> bool {
         && day.parse::<u8>().is_ok_and(|d| (1..=last).contains(&d))
 }
 
-/// The Pro client gives a local clock time, sometimes with a date, and a
-/// wrapped upgrade link. The picker must repeat the complete reset.
-fn quota_with_clock(rows: &[String], picker_reset: Option<&str>) -> bool {
+/// The client gives a local clock time, sometimes with a date, and can offer another plan
+/// with a wrapped link. A `menu` must repeat the plan and the complete reset.
+fn quota_with_clock(rows: &[String], menu: Option<(&str, &str)>) -> bool {
     let offer = rows
         .iter()
-        .position(|row| row.trim_end() == "Upgrade to AI Ultra:");
+        .position(|row| row.trim_end().strip_suffix(':').is_some_and(offers_plan));
     let mut words = rows[..offer.unwrap_or(rows.len())]
         .iter()
         .flat_map(|line| line.split_whitespace());
@@ -525,21 +550,22 @@ fn quota_with_clock(rows: &[String], picker_reset: Option<&str>) -> bool {
     let Some((hours, minutes)) = clock.split_once(':') else {
         return false;
     };
-    let matches_picker = if words.clone().next_back() == Some("at") {
+    let menu_reset = menu.map(|(_, reset)| reset);
+    let matches_menu = if words.clone().next_back() == Some("at") {
         words.next_back();
         let (Some(day), Some(month)) = (words.next_back(), words.next_back()) else {
             return false;
         };
         pro_reset_date(month, day)
-            && picker_reset.is_none_or(|reset| {
+            && menu_reset.is_none_or(|reset| {
                 reset
                     .split_whitespace()
                     .eq([month, day, "at", clock, period])
             })
     } else {
-        picker_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
+        menu_reset.is_none_or(|reset| reset.split_whitespace().eq([clock, period]))
     };
-    if !matches_picker
+    if !matches_menu
         || hours.len() > 2
         || !hours.bytes().all(|b| b.is_ascii_digit())
         || !matches!(hours.parse::<u8>(), Ok(1..=12))
@@ -547,51 +573,46 @@ fn quota_with_clock(rows: &[String], picker_reset: Option<&str>) -> bool {
     {
         return false;
     }
-    let Some(offer) = offer else {
-        return picker_reset.is_none()
-            && [
-                "⚠ You've reached your quota limit. Resets",
-                "⚠ You've reached your Google AI Ultra quota limit. Resets",
-            ]
-            .iter()
-            .any(|text| eq_norm_words_iter(words.clone(), text));
+    if words.next_back() != Some("Resets") {
+        return false;
+    }
+    let Some(plan) = reached_quota(words) else {
+        return false;
     };
-    eq_norm_words_iter(
-        words,
-        "⚠ You've reached your Google AI Pro quota limit. Resets",
-    ) && rows[offer + 1..]
-        .iter()
-        .flat_map(|row| row.trim_end().bytes())
-        .eq(
-            b"https://antigravity.google/g1-upgrade?utm_campaign=argon_cli_limit"
-                .iter()
-                .copied(),
-        )
+    let Some(offer) = offer else {
+        return menu.is_none();
+    };
+    let link: String = rows[offer + 1..].iter().map(|row| row.trim_end()).collect();
+    menu.is_none_or(|(named, _)| named.split_whitespace().eq(plan))
+        && link.starts_with("https://antigravity.google/")
+        && link.ends_with("utm_campaign=argon_cli_limit")
+        && !link.contains(char::is_whitespace)
 }
 
-const PRO_HEADING: &str = "Quota limit reached (Google AI Pro)";
-const PRO_KEYS: &str = "Keyboard: ↑/↓ Navigate enter Select esc Close";
+const MENU_KEYS: &str = "Keyboard: ↑/↓ Navigate enter Select esc Close";
+
+/// The plan in the menu's heading, such as "Quota limit reached (Google AI Pro)".
+fn menu_plan(row: &str) -> Option<&str> {
+    let plan = strip_prefix_norm_words(row.trim(), "Quota limit reached")?;
+    plan.trim().strip_prefix('(')?.strip_suffix(')')
+}
 
 /// The cursor can move below both paid options. Keep the menu off limits
 /// even when its selection or the refusal above it has changed.
-pub(crate) fn pro_menu(rows: &[&str]) -> bool {
+pub(crate) fn limit_menu(rows: &[&str]) -> bool {
     let [body @ .., keys, "", _] = rows else {
         return false;
     };
-    eq_norm_words(keys, PRO_KEYS) && body.iter().any(|row| eq_norm_words(row, PRO_HEADING))
+    eq_norm_words(keys, MENU_KEYS) && body.iter().any(|row| menu_plan(row).is_some())
 }
 
-/// The Pro picker replaces the shortcuts below an empty editor. It can
-/// confirm a refusal but cannot accept a retry, even with a Gemini footer.
-fn pro_picker(lines: &[String]) -> bool {
+/// The menu replaces the shortcuts below an empty editor. It can confirm
+/// a refusal but cannot accept a retry, even with a Gemini footer.
+fn menu_confirms_limit(lines: &[String]) -> bool {
     let Some(end) = lines.iter().rposition(|row| !row.trim().is_empty()) else {
         return false;
     };
-    const OPTIONS: [&str; 10] = [
-        "Antigravity CLI quota limit reached",
-        PRO_HEADING,
-        "",
-        "> Upgrade to AI Ultra",
+    const OPTIONS: [&str; 6] = [
         "Higher rate limits and faster quota refreshes",
         "Add AI credits",
         "Purchase top-up credits in your browser",
@@ -602,13 +623,27 @@ fn pro_picker(lines: &[String]) -> bool {
     let [body @ .., wait, gap, keys, space, footer] = &lines[..=end] else {
         return false;
     };
-    let (editor, options) = body.split_at(body.len().saturating_sub(OPTIONS.len()));
-    let [before @ .., top, input, bottom] = editor else {
+    let (body, options) = body.split_at(body.len().saturating_sub(OPTIONS.len()));
+    let [
+        before @ ..,
+        top,
+        input,
+        bottom,
+        title,
+        heading,
+        blank,
+        choice,
+    ] = body
+    else {
         return false;
     };
-    if !gap.trim().is_empty()
-        || !space.trim().is_empty()
-        || !eq_norm_words(keys, PRO_KEYS)
+    let Some(plan) = menu_plan(heading) else {
+        return false;
+    };
+    if [blank, gap, space].iter().any(|row| !row.trim().is_empty())
+        || !eq_norm_words(title, "Antigravity CLI quota limit reached")
+        || !choice.trim().strip_prefix("> ").is_some_and(offers_plan)
+        || !eq_norm_words(keys, MENU_KEYS)
         || !options
             .iter()
             .zip(OPTIONS)
@@ -623,7 +658,7 @@ fn pro_picker(lines: &[String]) -> bool {
         && rule(top.trim())
         && input.trim() == ">"
         && top.trim() == bottom.trim()
-        && quota_refusal(before, Some(reset)).is_some()
+        && quota_refusal(before, Some((plan, reset))).is_some()
 }
 
 const ID_LABEL: &str = "Error ID:";
@@ -753,7 +788,7 @@ fn read_composer_rows(lines: &[String], require_idle_footer: bool) -> Option<Com
 pub(crate) fn composer(lines: &[String]) -> Option<Composer> {
     composer_rows(lines)
         .map(|rows| rows.state)
-        .or_else(|| pro_picker(lines).then_some(Composer::UsageLimit))
+        .or_else(|| menu_confirms_limit(lines).then_some(Composer::UsageLimit))
 }
 
 #[cfg(test)]
@@ -790,7 +825,15 @@ mod tests {
                 Scope::Individual,
             ),
             (
+                "⚠ You've reached your Google AI Plus quota limit.",
+                Scope::Individual,
+            ),
+            (
                 "⚠ You've reached your quota limit. Resets 1:25 PM.",
+                Scope::Individual,
+            ),
+            (
+                "⚠ You've reached your Team Standard quota limit. Resets Jan 8 at 1:25 PM.",
                 Scope::Individual,
             ),
             (
@@ -828,6 +871,25 @@ mod tests {
             }
             rows.remove(1);
             assert_eq!(composer(&rows), Some(Composer::Empty), "{notice}");
+        }
+        for other in [
+            "⚠ You've reached your goal. Check your quota limit.",
+            "⚠ You've reached your first milestone of the day: the quota limit.",
+            "⚠ You've reached your Google AI Plus quota limit",
+            "⚠ You've reached your Google AI Plus quota.",
+            "⚠ You've reached your Google AI Plus quota limit. Resets later.",
+            "⚠ You've reached the Google AI Plus quota limit.",
+        ] {
+            let rows = screen(&[
+                other,
+                "Error ID: 11111111-2222-4333-8444-555555555555-1234",
+                "",
+                RULE,
+                ">",
+                RULE,
+                FOOTER,
+            ]);
+            assert_eq!(composer(&rows), Some(Composer::Empty), "{other}");
         }
     }
 
