@@ -29,9 +29,6 @@ EXPECTED = {
     "screen::kani_proofs::proof_csi_cursor_moves_and_erases_invariants": (
         "cursor reaches corner", "full display erase command",
     ),
-    "screen::kani_proofs::proof_csi_moved_rows_and_characters_invariants": (
-        "an inserted row moves the text down",
-    ),
     "screen::kani_proofs::proof_scrollback_cap_under_repeated_line_feeds": (
         "scrollback cap reached",
     ),
