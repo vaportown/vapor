@@ -773,9 +773,9 @@ impl<'a> View<'a> {
             (Pane::Asked(session) | Pane::Started(session), Stage::Ended { .. }) => {
                 worker.session = Some(session);
             }
-            (Pane::Never(_), Stage::Ended { why, closing }) => {
+            (Pane::Never(_), Stage::Ended { why, closing }) if *closing => {
                 *closing = false;
-                if *why == Why::Again {
+                if matches!(why, Why::Again | Why::Archived) {
                     worker.stage = Stage::Queued;
                 }
             }
@@ -823,6 +823,8 @@ impl<'a> View<'a> {
             ..
         } = self;
         let may_open = mission.status == Status::Active && self.seen.rex;
+        let may_type = mission.status == Status::Active
+            && !matches!(self.seen.folder, Folder::Shared { taken: true });
         let mut todo = Vec::new();
         if let Some(pane) = &manager.chat.opening {
             let key = pane.key.clone();
@@ -860,9 +862,12 @@ impl<'a> View<'a> {
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
                 }),
-                Stage::Open => {
+                Stage::Open if may_type && worker.owes => {
                     if let (Some(session), Some(tell)) = (&worker.session, &worker.tell)
-                        && tell.at.is_some()
+                        && tell.at.is_some_and(|at| !passed(now, at, TYPED))
+                        && let Some(seen) = self.seen.sessions.get(session)
+                        && matches!(seen.doing, Doing::Idle { .. })
+                        && seen.turn.as_ref().map(|(id, _)| id) == tell.after.as_ref()
                     {
                         todo.push(Do::Type {
                             session: session.clone(),
@@ -1978,7 +1983,15 @@ impl<'a> Work<'a> {
         if self.step.status == Status::Archived && !self.step.manager.archived {
             self.step.manager.archived = true;
             for i in 0..self.step.manager.workers.len() {
-                if !self.step.manager.workers[i].ended() {
+                let worker = &mut self.step.manager.workers[i];
+                // Close panes, but keep work that hadn't reached a worker yet.
+                if matches!(worker.stage, Stage::Queued | Stage::Ended { .. }) {
+                    continue;
+                }
+                if worker.tell.is_some() {
+                    worker.keep_words();
+                    self.end(i, Why::Again);
+                } else {
                     self.end(i, Why::Archived);
                 }
             }
