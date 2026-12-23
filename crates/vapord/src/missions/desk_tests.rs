@@ -41,6 +41,8 @@ struct World {
     logins: Vec<(&'static str, Option<Secs>)>,
     /// The login of every turn that ran.
     turns: Vec<String>,
+    /// A real login, whose own client takes every turn that comes.
+    real: Option<AccountRecord>,
     /// What the client of each coming turn does, as a shell script. After the last one, every
     /// client says that all is well.
     clients: VecDeque<String>,
@@ -115,11 +117,22 @@ impl Hands for Stand {
             active_frontier_sessions: 0,
             supports_images: true,
         };
-        self.world().logins.iter().map(record).collect()
+        let world = self.world();
+        let known = world.logins.iter().map(record);
+        known.chain(world.real.clone()).collect()
     }
 
     fn room(&self, manager: &Manager, now: Secs) -> Room {
         let mut world = self.world();
+        if let Some(real) = &world.real {
+            let client = match real.provider {
+                ProviderKind::Claude => Client::Claude,
+                ProviderKind::Codex => Client::Codex,
+                ProviderKind::Antigravity => Client::Antigravity,
+            };
+            let id = real.id.clone();
+            return Room::Free(Login { id, client });
+        }
         for (_, until) in &mut world.logins {
             *until = until.filter(|at| *at > now);
         }
@@ -215,6 +228,9 @@ impl Hands for Stand {
         assert!(job.dir.join("brief.md").is_file(), "it has nothing to read");
         let mut world = self.world();
         world.turns.push(job.login.id.0.clone());
+        if world.real.is_some() {
+            return job.call();
+        }
         let next = world.clients.pop_front();
         let next = next.unwrap_or_else(|| {
             let day = *lock(&self.now) + DAY;
@@ -335,18 +351,22 @@ impl Bed {
     fn clock(&self) -> Clock {
         Clock {
             now: self.now(),
-            awake: Duration::from_secs(self.now() - T0),
+            awake: Duration::from_secs(self.now().saturating_sub(T0)),
         }
     }
 
     /// The person starts a mission, and its chat has nothing to add to the brief.
     fn start(&self, title: &str) -> String {
+        self.start_with(title, format!("{title}: keep it right."))
+    }
+
+    fn start_with(&self, title: &str, brief: String) -> String {
         let folder = self.home.path().join("work");
         std::fs::create_dir_all(&folder).unwrap();
         let new = NewMission {
             key: title.into(),
             title: title.into(),
-            brief: format!("{title}: keep it right."),
+            brief,
             folder: folder.to_string_lossy().into(),
             by: Author::Person,
         };
@@ -889,4 +909,99 @@ fn a_worker_gets_a_copy_of_the_repository_until_its_work_is_merged() {
     git(&app, &["merge", "-q", &format!("vapor/{id}/w1")]);
     bed.wait(600);
     assert!(!copy.exists());
+}
+
+/// One turn of a real client, to see whether its installed version takes these options and
+/// gives an answer that counts. VAPOR_TEST_TURN is the client and the folder of its login, and
+/// VAPOR_TEST_STORY is a file with the mission.
+#[test]
+#[ignore = "uses a real login; set VAPOR_TEST_TURN and VAPOR_TEST_STORY"]
+fn a_real_client_takes_a_turn() {
+    let set = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let real = set("VAPOR_TEST_TURN");
+    let (client, folder) = real.split_once(' ').expect("a client and its folder");
+    let story: Value =
+        serde_json::from_slice(&std::fs::read(set("VAPOR_TEST_STORY")).unwrap()).unwrap();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let git = |at: &Path, args: &[&str]| {
+        let own = ["-c", "user.name=Ada", "-c", "user.email=ada@example.com"];
+        let mut git = Command::new("git");
+        let done = git.arg("-C").arg(at).args(own).args(args).output();
+        assert!(done.unwrap().status.success(), "git {args:?}");
+    };
+    let commit = |at: &Path, files: &Value, message: &str| {
+        for (name, words) in files.as_object().into_iter().flatten() {
+            std::fs::write(at.join(name), text(words)).unwrap();
+        }
+        git(at, &["add", "-A"]);
+        git(at, &["commit", "-qm", message, "--allow-empty"]);
+    };
+
+    let bed = Bed::new();
+    let clock = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    *lock(&bed.stand.now) = clock;
+    let app = bed.home.path().join("work");
+    std::fs::create_dir_all(&app).unwrap();
+    git(&app, &["init", "-q", "-b", "main"]);
+    commit(&app, &story["files"], "Start");
+    let id = bed.start_with(&text(&story["title"]), text(&story["brief"]));
+    let workers = story["workers"].as_array().cloned().unwrap_or_default();
+    if !workers.is_empty() {
+        let start = |worker: &Value| json!({"do": "start", "client": "claude", "model": "opus", "brief": worker["brief"]});
+        let starts = workers.iter().map(start).collect();
+        bed.clients([says("The work is under way.", bed.now() + DAY, starts)]);
+        bed.wait(120);
+        bed.wait(30);
+        for (worker, its) in bed.mission(&id).1.workers.iter().zip(&workers) {
+            let session = worker.session.clone().expect("a session");
+            let task = bed.stand.state.get_task(&session).unwrap();
+            if its["files"].is_object() {
+                commit(Path::new(&task.cwd), &its["files"], &text(&its["commit"]));
+            }
+            if its["answer"].is_string() {
+                bed.writes(&session, &[], &text(&its["answer"]));
+                bed.stand
+                    .change(&session, |task| task.state = TaskState::Idle);
+            }
+        }
+    }
+    for line in story["person"].as_array().into_iter().flatten() {
+        let entry = vapor_store::missions::NewEntry {
+            author: Author::Person,
+            kind: EntryKind::Note,
+            text: text(line),
+            session: None,
+            key: None,
+        };
+        bed.db().add_to_mission(&id, &entry, bed.now()).unwrap();
+    }
+    let provider = match client {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        _ => ProviderKind::Antigravity,
+    };
+    let mut login = bed.stand.logins().remove(0);
+    login.id = AccountId(format!("{client}:real"));
+    login.provider = provider;
+    login.config_dir = Some(folder.into());
+    bed.stand.world().real = Some(login);
+    let before = bed.turns().len();
+    let began = std::time::Instant::now();
+    for _ in 0..20 {
+        if bed.turns().len() > before {
+            break;
+        }
+        bed.wait(30);
+    }
+    let took = began.elapsed().as_secs_f32();
+    let (mission, manager) = bed.mission(&id);
+    let log = bed.db().mission_log(&id, 1000).unwrap();
+    let asked = bed.db().mission_questions(&id).unwrap();
+    let asked: Vec<_> = asked.into_iter().map(|q| (q.key, q.question)).collect();
+    let said = bed.stand.world().said.clone();
+    let shown = json!({
+        "took": took, "turns": bed.turns(), "mission": mission, "manager": manager, "log": log,
+        "asked": asked, "said": said,
+    });
+    println!("{}", serde_json::to_string_pretty(&shown).unwrap());
 }

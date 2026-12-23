@@ -98,6 +98,12 @@ jobs:
           name: result-mac
           path: ${{ runner.temp }}/result.txt
           retention-days: 3
+      # For now: a program that runs one real turn by hand.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: turn-mac
+          path: ${{ runner.temp }}/turn/
+          retention-days: 1
       - name: Pack this build for the lanes
         if: always() && github.ref == 'refs/heads/rex-first'
         run: bash scripts/lane.sh pack
