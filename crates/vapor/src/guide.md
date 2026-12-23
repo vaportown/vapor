@@ -67,7 +67,7 @@ Only the person can run `vapor history chapters --query-stdin` and `vapor histor
 
 Only the person can run `vapor settings`, outside a session. They can check the default for new sessions with `vapor settings model-quality` and choose `best` or `balanced`. With summaries on, `vapor settings summarize-sessions` names the clients that may read session text and their shared daily limit. If sessions wait an hour without a new summary, it explains why and when Vapor will try again.
 
-Turning summaries on from the command line lets Claude read new sessions. If the person accepts the choice on the screen that names Claude, Codex, and Antigravity, Codex or Antigravity can write when Claude cannot. The three clients share the same 20 cents a day.
+Turning summaries on from the command line lets Claude read new sessions. After the person accepts the notice naming all three clients, Codex or Antigravity can fill in when Claude cannot write. Summaries use the writer’s plan allowance. Vapor counts estimated usage across all three toward one daily limit of 20 cents.
 
 With **Continue incomplete turns** off, Vapor sends no automatic retry, recap, or follow-up to a session the person started. A mission follows its manager.
 
