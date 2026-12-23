@@ -2954,6 +2954,8 @@ fn an_answer_counts_from_the_enter_that_was_pressed_for_it() {
             Act::Wait(400),
             Act::Feed(vec![(2, 1)]),
             Act::Wait(wait),
+            // An item that takes the place by itself has its field closed.
+            key(Code::Enter),
             key(Code::F2),
             Act::Hear(DRAFT),
             key(Code::Enter),
@@ -2963,7 +2965,7 @@ fn an_answer_counts_from_the_enter_that_was_pressed_for_it() {
     let once = Ok(vec!["n2".to_owned()]);
     assert_eq!(until(400, &[ctrl, key(Code::Enter)]), once);
     assert_eq!(until(400, &[Act::Hear(OVER), key(Code::Enter)]), once);
-    // Nobody has read the request yet, so this Enter confirms nothing.
+    // Nobody can have read the request yet, so none of these keys is for it.
     assert_eq!(until(300, &[Act::Wait(900)]), Ok(Vec::new()));
 }
 
