@@ -1570,9 +1570,9 @@ mod tests {
             assert_eq!(s.uneven_rows(4), 0);
         }
         // Seven columns on a terminal, and ten cells here. The rows below can be shifted.
-        let mut s = VtScreen::new(3, 9, 0);
+        let mut s = VtScreen::new(4, 9, 0);
         s.feed("e\u{301}e\u{301}e\u{301}1234\r\n2\r\n3\x1b[2;1H\x1b[2K".as_bytes());
-        assert_eq!(uneven(&s), [true, false, true]);
+        assert_eq!(uneven(&s), [true, false, true, true]);
     }
 
     #[test]
