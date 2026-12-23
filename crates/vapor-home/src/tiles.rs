@@ -502,8 +502,65 @@ fn outcome(moment: &Moment, failed: Tone) -> Vec<Piece> {
     vec![Piece::new(Tone::Dim, counts.join("  "))]
 }
 
+/// A failed Edit tool carries the filename and one word for the outcome.
+/// Older daemons put the failure under an Edited row.
+fn failed_edit(moment: &Moment) -> Option<(&str, &str)> {
+    if moment.kind == MomentKind::Edited {
+        let failed = moment
+            .lines
+            .iter()
+            .any(|line| line.kind == LineKind::Failed);
+        return failed.then_some(("failed", moment.text.as_str()));
+    }
+    let [line] = moment.lines.as_slice() else {
+        return None;
+    };
+    let outcome = line.text.as_str();
+    if moment.kind == MomentKind::Used
+        && line.kind == LineKind::Failed
+        && matches!(outcome, "refused" | "failed")
+    {
+        return Some((outcome, moment.text.strip_prefix("Edit ")?));
+    }
+    None
+}
+
+#[test]
+fn a_refused_or_failed_edit_names_the_file_in_the_tile_and_preview() {
+    for (kind, text, reason, result) in [
+        (MomentKind::Used, "Edit src/parse.rs", "refused", "refused"),
+        (MomentKind::Used, "Edit src/parse.rs", "failed", "failed"),
+        (MomentKind::Edited, "src/parse.rs", "Read only", "failed"),
+    ] {
+        let moments = [Moment {
+            at: 0,
+            kind,
+            text: text.into(),
+            lines: vec![vapor_proto::home::MomentLine {
+                kind: LineKind::Failed,
+                text: reason.into(),
+            }],
+            added: None,
+            removed: None,
+        }];
+        let expected = format!("Edit {result} src/parse.rs");
+        for width in [40, 60, 80] {
+            let tile = gist(&moments, usize::from(width) - 3, 3, 4, Tone::Dim);
+            let preview = record(&moments, width, 6, false);
+            assert_eq!(tile.len(), 1);
+            assert_eq!(tile[0].text(), expected);
+            assert_eq!(preview.len(), 3);
+            assert_eq!(preview[1].text(), expected);
+        }
+    }
+}
+
 /// A moment in one row.
 fn one_row(moment: &Moment, ink: Tone) -> Line {
+    if let Some((result, file)) = failed_edit(moment) {
+        let file = file.lines().next().unwrap_or_default();
+        return words(ink, format!("Edit {result} {file}"));
+    }
     let mut lines = moment.text.lines();
     let mut text = lines.next().unwrap_or_default().to_owned();
     if lines.next().is_some() {
@@ -535,7 +592,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     let free = height.saturating_sub(rows.len() + gap);
     let newest = since
         .last()
-        .filter(|m| free > 1 && m.kind != MomentKind::Edited);
+        .filter(|m| free > 1 && m.kind != MomentKind::Edited && failed_edit(m).is_none());
     let newest = newest.and_then(|m| m.lines.last());
     let steps = since.len().min(free - usize::from(newest.is_some()));
     if steps > 0 {
@@ -549,6 +606,13 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
 
 /// A moment with everything that came back, and how many lines of an edit didn't come.
 fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
+    if let Some((result, file)) = failed_edit(moment) {
+        let rows = start(&format!("Edit {result} {file}"), width, LONG);
+        return (
+            rows.into_iter().map(|row| words(Tone::Text, row)).collect(),
+            0,
+        );
+    }
     if moment.kind == MomentKind::Said {
         let rows = wrap(&plain(&moment.text), width, 0).into_iter();
         return (rows.map(|row| words(Tone::Text, row)).collect(), 0);
@@ -631,9 +695,10 @@ pub(crate) fn folder(path: &str) -> String {
 pub(crate) fn facts(session: &Session, home: &Home, width: usize) -> Vec<Line> {
     let mut logins = home.usage.logins.iter();
     let login = logins.find(|login| session.login.as_ref() == Some(&login.id));
+    // Of the limits that every model shares, the one with the least left stops it first.
     let limit = |only: Option<Family>| {
-        let mut limits = login?.windows.iter();
-        limits.find(|limit| limit.only == only)
+        let limits = login?.windows.iter().filter(|limit| limit.only == only);
+        limits.min_by_key(|limit| limit.left)
     };
     let name = login.map(|login| match limit(None) {
         Some(limit) => format!("{} {}% left", login.name, limit.left),

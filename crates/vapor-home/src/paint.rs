@@ -150,6 +150,7 @@ struct Papers {
     shown: Paper,
     soft: Option<Paper>,
     alarm: Option<Paper>,
+    alarm_shown: Paper,
 }
 
 impl Papers {
@@ -159,6 +160,7 @@ impl Papers {
             shown: theme.shown(),
             soft: theme.ground(Ground::Soft),
             alarm: theme.ground(Ground::Alarm),
+            alarm_shown: theme.alarm_shown(),
         }
     }
 
@@ -166,8 +168,9 @@ impl Papers {
     fn of(&self, row: &Row) -> (&Paper, Option<&Paper>) {
         let own = if row.shown { &self.shown } else { &self.own };
         let ground = match row.ground {
-            // The shade behind the item covers a ground that is no smaller.
             Ground::None => None,
+            // The highlight covers a low tile. Keep the red that says it needs you.
+            Ground::Alarm if row.shown && row.wide => Some(&self.alarm_shown),
             _ if row.shown && row.wide => None,
             Ground::Soft => self.soft.as_ref(),
             Ground::Alarm => self.alarm.as_ref(),
@@ -439,6 +442,37 @@ mod tests {
         assert_eq!(painter.draw(&frame("Fix", true), 6, 0), "");
         let next = painter.draw(&frame("Fixe", true), 6, 0);
         assert_eq!(next, "\x1b[?2026h\x1b[2;6He\x1b[2;6H\x1b[?2026l");
+    }
+
+    #[test]
+    fn a_low_tile_that_needs_you_gets_redder_under_the_highlight() {
+        use crate::theme::Paint;
+
+        let red = |ground, shown| {
+            let mut frame = frame("Fix", false);
+            let tile = frame.rows.iter_mut().find(|r| r.key == "s").unwrap();
+            tile.region = Region::Tiles;
+            tile.wide = true;
+            tile.ground = ground;
+            tile.shown = shown;
+            let cells = tile.around();
+            let canvas = Canvas::new(&frame, 6, &theme());
+            let title = canvas
+                .grid
+                .runs()
+                .into_iter()
+                .find(|run| run.text.contains("9 working"))
+                .unwrap();
+            assert_eq!(title.x..title.x + title.width, cells);
+            let Some(Paint::Rgb(Rgb([r, g, _]))) = title.look.paper else {
+                panic!("the tile has no background");
+            };
+            r.saturating_sub(g)
+        };
+        let alarm = red(Ground::Alarm, false);
+        assert!(alarm > 0);
+        assert!(red(Ground::Alarm, true) > alarm);
+        assert_eq!(red(Ground::Soft, true), 0);
     }
 
     #[test]

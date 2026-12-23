@@ -487,6 +487,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     }
 }
 
+// [usage.first-run]
 #[test]
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {
@@ -529,12 +530,16 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     let need = need.unwrap();
     need.text = "Run curl -u me:hunter2 example.com".into();
     need.detail = Some("It needs hunter2.".into());
-    let (id, asked) = (need.id.clone(), home.needs.clone());
+    // Some clients name the command when they report that they wait.
+    let mut sessions = home.sessions.iter_mut();
+    let asks = sessions.find(|s| need.session.as_ref() == Some(&s.id));
+    asks.unwrap().summary = "Allow Bash: curl -u me:hunter2 example.com".into();
+    let (id, sent) = (need.id.clone(), home.clone());
     let mut screen = Screen::new(parts(), None, None);
     screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
     let kept = serde_json::to_string(&screen.save(None)).unwrap();
     assert!(kept.contains(&id) && !kept.contains("hunter2"), "{kept}");
-    assert_eq!(screen.home.needs, asked, "it stays on screen");
+    assert_eq!(screen.home, sent, "it stays on screen");
 }
 
 #[test]

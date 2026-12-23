@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use vapor_core::missions::{Folder, Manager, Room, Seen, View, Worker};
-use vapor_proto::home::Family;
-use vapor_proto::missions::{Act, Author, MissionRecord};
+use vapor_proto::home::{Family, Secs};
+use vapor_proto::missions::{Act, Author, MissionRecord, Status};
+use vapor_store::missions::Managed;
 
 /// The clock is compared this often, not counted down. So a computer that slept notices what
 /// it missed.
@@ -60,6 +61,28 @@ pub(crate) fn hold(state: &DaemonState, yes: bool) {
     }
 }
 
+/// Both direct commands and the scheduler must stop before making a step
+/// from an unreadable manager. Leave the worker sessions alone.
+pub(super) fn manager(state: &DaemonState, found: &Managed, now: Secs) -> Result<Manager, String> {
+    let why = match Manager::decode(&found.manager) {
+        Ok(manager) => return Ok(manager),
+        Err(why) => why,
+    };
+    let mission = &found.mission;
+    if mission.status == Status::Active
+        || (mission.status == Status::Paused && mission.status_line != why)
+    {
+        let db = state.vapor_store().map_err(|e| e.to_string())?;
+        let paused = crate::home::usage::change_activity(state, &db, false, || {
+            db.pause_unreadable_manager(found, why, now)
+        })?;
+        if paused {
+            crate::home::touch(state);
+        }
+    }
+    Err(why.into())
+}
+
 /// Starts a worker, tells it something, or stops it, for the chat or the person. Returns the
 /// name of a worker that starts. It blocks.
 pub(crate) fn act(
@@ -84,7 +107,7 @@ pub(crate) fn act(
         let found = found.ok_or_else(|| format!("There is no mission {mission}."))?;
         let view = View {
             mission: &found.mission,
-            manager: &Manager::read(&found.manager, 100).0,
+            manager: &manager(state, &found, now)?,
             unread: &found.unread,
             seen: &seen,
             now,

@@ -9,7 +9,7 @@
 use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
-use crate::home::actions::{NewSession, Settled, ended, session_id};
+use crate::home::actions::{NewSession, Settled, conversation, ended, session_id};
 use crate::home::{No, usage};
 use crate::state::DaemonState;
 use std::collections::{BTreeMap, HashSet};
@@ -143,8 +143,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Known {
     managed: Managed,
     manager: Manager,
-    /// Vapor couldn't read what it had stored, and says so.
-    lost: Option<Line>,
     seen: Seen,
 }
 
@@ -187,12 +185,12 @@ impl Desk {
         let mut all = usage::managed(&self.state, &db)?;
         // Whoever waits longest for usage goes first when some comes back.
         all.sort_by_cached_key(|m| {
-            let empty = Manager::read(&m.manager, 0).0.empty;
+            let empty = Manager::decode(&m.manager).ok().and_then(|m| m.empty);
             empty.map_or(u64::MAX, |empty| empty.since)
         });
         for managed in all {
             let id = &managed.mission.id;
-            let rests = |_| !self.changes(id, clock, |view| view.look());
+            let rests = |_| !self.changes(id, clock, |view| view.plan());
             if !(0..ROUNDS).any(rests) {
                 eprintln!("vapord: mission {id} doesn't come to rest");
             }
@@ -201,7 +199,9 @@ impl Desk {
         let mut tasks = Vec::new();
         let mut sessions = Vec::new();
         for managed in db.managed_missions()? {
-            let known = self.know(managed, clock);
+            let Some(known) = self.know(managed, clock) else {
+                continue;
+            };
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
             let todo = known.view(clock).todo();
@@ -261,7 +261,9 @@ impl Desk {
     fn group(&self, db: &VaporStore, clock: Clock) -> Result<(), String> {
         for _ in 0..ROUNDS {
             let all = db.managed_missions()?.into_iter();
-            let known: Vec<_> = all.map(|managed| self.know(managed, clock)).collect();
+            let known: Vec<_> = all
+                .filter_map(|managed| self.know(managed, clock))
+                .collect();
             let views: Vec<_> = known.iter().map(|known| known.view(clock)).collect();
             let steps = group(&views);
             if steps.is_empty() {
@@ -285,7 +287,9 @@ impl Desk {
                 let Some(managed) = managed else {
                     return Ok(None);
                 };
-                let known = self.know(managed, clock);
+                let Some(known) = self.know(managed, clock) else {
+                    return Ok(None);
+                };
                 let Some(step) = rule(known.view(clock)) else {
                     return Ok(None);
                 };
@@ -304,9 +308,8 @@ impl Desk {
         false
     }
 
-    fn store(&self, known: &Known, mut step: Step, clock: Clock) -> Result<bool, String> {
+    fn store(&self, known: &Known, step: Step, clock: Clock) -> Result<bool, String> {
         let mission = &known.managed.mission;
-        step.lines.splice(0..0, known.lost.clone());
         let turn = step.manager.turn.as_ref().map(|turn| turn.id);
         let archives = step.manager.archived && !known.manager.archived;
         let host = &self.state.host_id().0;
@@ -352,14 +355,12 @@ impl Desk {
     }
 
     /// Reads a mission's manager, and sees what is around it.
-    fn know(&self, managed: Managed, clock: Clock) -> Known {
+    fn know(&self, managed: Managed, clock: Clock) -> Option<Known> {
         let mission = &managed.mission;
-        let (mut manager, mut lost) = Manager::read(&managed.manager, 0);
-        if lost.is_some() {
-            let sessions = self.db().and_then(|db| db.mission_sessions(&mission.id));
-            let sessions = sessions.map_or(100, |s| u32::try_from(s.len()).unwrap_or(100));
-            (manager, lost) = Manager::read(&managed.manager, sessions);
-        }
+        let Ok(mut manager) = super::keep::manager(&self.state, &managed, clock.now) else {
+            self.follow(&mission.id, None);
+            return None;
+        };
         let active = mission.status == Status::Active;
         let seen = Seen {
             sessions: self.sessions(mission.chat.as_deref(), &manager, clock),
@@ -394,12 +395,11 @@ impl Desk {
                 }
             }
         }
-        Known {
+        Some(Known {
             managed,
             manager,
-            lost,
             seen,
-        }
+        })
     }
 
     fn sessions(
@@ -441,7 +441,10 @@ impl Desk {
             return Folder::Shared { taken: true };
         };
         let taken = others.iter().any(|json| {
-            let manager = Manager::read(json, 0).0;
+            // We can't prove that a worker has left the shared folder.
+            let Ok(manager) = Manager::decode(json) else {
+                return true;
+            };
             manager.works(&self.sessions(None, &manager, clock))
         });
         Folder::Shared { taken }
@@ -477,6 +480,21 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
+        // Even a close must still belong to a readable manager. Worker
+        // openings have their own check below, repeated after checkout.
+        if !matches!(what, Do::Open { .. }) {
+            let managed = match self.db().and_then(|db| db.managed_mission(mission)) {
+                Ok(Some(managed)) => managed,
+                Ok(None) => return News::Nothing,
+                Err(_) => return News::Again,
+            };
+            let Some(known) = self.know(managed, clock) else {
+                return News::Nothing;
+            };
+            if !known.view(clock).todo().contains(what) {
+                return News::Nothing;
+            }
+        }
         let news = |key: &str, pane| News::Pane {
             mission: mission.into(),
             key: key.into(),
@@ -513,7 +531,12 @@ impl Desk {
                         // An opening can survive a daemon restart. Wait for a fresh
                         // decision if the folder couldn't be read or is in use.
                         Folder::Shared { taken: true } => return News::Again,
-                        Folder::Shared { taken: false } => None,
+                        Folder::Shared { taken: false } => {
+                            if self.folder(&mission, clock) != folder.1 {
+                                return News::Again;
+                            }
+                            None
+                        }
                         Folder::Own => {
                             let state = folder_of(&self.state);
                             let _copying = lock(&self.copying);
@@ -596,7 +619,7 @@ impl Desk {
         if managed.mission.status != Status::Active {
             return Ok(None);
         }
-        let workers = Manager::read(&managed.manager, 0).0.workers;
+        let workers = Manager::decode(&managed.manager)?.workers;
         let worker = workers.into_iter().find(|worker| {
             worker.name == name && matches!(worker.stage, Stage::Opening { asked: false, .. })
         });
@@ -610,10 +633,19 @@ impl Desk {
         session: Option<&str>,
         copy: Option<git::Copy>,
     ) -> Result<String, No> {
-        let prompt = match (&worker.say, worker.ran) {
-            (Some(say), true) => say.clone(),
-            _ => super::keep::prompt(mission, worker, copy.as_ref()),
-        };
+        let mut prompt = super::keep::prompt(mission, worker, copy.as_ref());
+        if let Some(say) = worker.say.as_ref().filter(|_| worker.ran) {
+            let task = session.and_then(|id| self.state.get_task(id));
+            prompt = if task.is_some_and(|task| conversation(&task).is_some()) {
+                say.clone()
+            } else {
+                // OpenCode begins a new conversation in each pane.
+                format!(
+                    "{prompt}\n\nYou began this before, and Vapor can't bring that conversation \
+                     back. This came after it:\n\n{say}"
+                )
+            };
+        }
         if let Some(session) = session {
             return self.hands.reopen(session, &worker.key, Some(prompt));
         }
@@ -639,13 +671,16 @@ impl Desk {
             Ok(managed) => managed?,
             Err(why) => return Some(Outcome::Failed(why)),
         };
-        let known = self.know(managed, clock);
+        if managed.mission.status != Status::Active || stopped() {
+            return None;
+        }
+        let mut known = self.know(managed, clock)?;
         let turn = known.manager.turn.clone().filter(|t| t.id == turn)?;
         let dir = folder_of(&self.state).join("turns");
         let dir = dir.join(format!("{mission}-{}", turn.id));
         let outcome = self
-            .ready(&known, &turn, &dir, clock)
-            .map(|call| call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped));
+            .ready(&mut known, &turn, &dir, clock, stop)
+            .map(|call| call?.run(Duration::from_secs(vapor_core::missions::TURN), &stopped));
         let _ = std::fs::remove_dir_all(&dir);
         match outcome {
             Ok(outcome) => outcome,
@@ -654,14 +689,17 @@ impl Desk {
     }
 
     /// Writes down what a turn has to know, and gets a client ready to read it.
-    fn ready(&self, known: &Known, turn: &Turn, dir: &Path, clock: Clock) -> Result<Call, String> {
+    fn ready(
+        &self,
+        known: &mut Known,
+        turn: &Turn,
+        dir: &Path,
+        clock: Clock,
+        stop: &AtomicBool,
+    ) -> Result<Option<Call>, String> {
         let (mission, manager) = (&known.managed.mission, &known.manager);
         let db = self.db()?;
-        let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
-        let login = login.ok_or("Its login is gone.")?;
         let home = self.state.effective_home_dir();
-        let offer = model_cache::offer(&home, &turn.login, turn.model);
-        let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
 
         let folder = Path::new(&mission.folder);
         let tasks: Vec<_> = manager
@@ -710,18 +748,38 @@ impl Desk {
         let failed = |e: std::io::Error| format!("Vapor couldn't write the turn's folder: {e}");
         vapor_os::private_file::create_dir(dir, true).map_err(failed)?;
         let prompt = facts.write(dir).map_err(failed)?;
+        let shape = facts.shape();
         let folders: Vec<_> = std::iter::once(folder)
             .chain(places.values().map(Path::new))
             .collect();
-        self.hands.client(&Job {
-            login: &login,
-            model: &offer.args(Some(Effort::High)),
-            dir,
-            folders: &folders,
-            prompt: &prompt,
-            shape: &facts.shape(),
-            home: &home,
-        })
+        // Other turns can use up the login while this one waits or reads Git.
+        // Save the charge against the same mission revision as the prompt.
+        known.seen.room = self.hands.room(manager, clock.now);
+        let Some(step) = known.view(clock).begin(turn.id) else {
+            return Ok(None);
+        };
+        let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
+        let Some(login) =
+            login.filter(|l| crate::trail::local_ready(l, self.state.host_id(), clock.now))
+        else {
+            return Ok(None);
+        };
+        let offer = model_cache::offer(&home, &turn.login, turn.model);
+        let offer = offer.ok_or_else(|| format!("This login has no {}.", turn.model.name()))?;
+        if stop.load(Ordering::Relaxed) || !self.store(known, step, clock)? {
+            return Ok(None);
+        }
+        self.hands
+            .client(&Job {
+                login: &login,
+                model: &offer.args(Some(Effort::High)),
+                dir,
+                folders: &folders,
+                prompt: &prompt,
+                shape: &shape,
+                home: &home,
+            })
+            .map(Some)
     }
 
     // ---- What came of it ----
@@ -754,7 +812,7 @@ impl Desk {
         let manager = managed
             .ok()
             .flatten()
-            .map(|m| Manager::read(&m.manager, 0).0);
+            .and_then(|m| Manager::decode(&m.manager).ok());
         let its = manager.and_then(|manager| manager.turn);
         if let Some(turn) = its.filter(|its| its.id == turn) {
             self.hands.empty(&turn.login);
@@ -776,45 +834,52 @@ impl Desk {
             let _copying = lock(&self.copying);
             let managed = db.managed_mission(&kept.mission);
             let Ok(Some(managed)) = managed else { continue };
-            let (manager, lost) = Manager::read(&managed.manager, 0);
+            let Ok(manager) = Manager::decode(&managed.manager) else {
+                continue;
+            };
             let worker = manager.workers.iter().find(|w| w.name == kept.worker);
             let needed = |w: &Worker| !matches!(w.stage, Stage::Ended { closing: false, .. });
             let inside = |task: &TaskRecord| {
                 let over = matches!(task.state, TaskState::Exited | TaskState::Failed);
                 !over && Path::new(&task.cwd).starts_with(&kept.at)
             };
-            if lost.is_some() || worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
+            if worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
                 continue;
             }
             let session = worker.and_then(|worker| worker.session.as_deref());
             let source = session.and_then(|id| self.merge_source(&db, id));
             let folder = Path::new(&managed.mission.folder);
-            if !source.as_ref().is_some_and(|s| git::tidy(folder, &kept, s)) {
-                let reason = match source {
-                    None => "Vapor couldn't verify the worker's landing.",
-                    Some(git::Merge::Local) => {
-                        "Vapor couldn't verify a clean worktree and a local merge into the mission branch."
-                    }
-                    Some(git::Merge::GitHub(_)) => {
-                        "Git couldn't confirm a clean, unlocked worktree at the commit GitHub merged."
-                    }
-                };
-                let entry = NewEntry {
-                    author: Author::Vapor,
-                    kind: EntryKind::Note,
-                    text: format!(
-                        "Vapor kept the worktree and branch for {}. {reason}",
-                        kept.worker
-                    ),
-                    session: session.map(str::to_owned),
-                    key: Some(format!(
-                        "kept/{}/{}",
-                        kept.worker,
-                        session.unwrap_or_default()
-                    )),
-                };
-                let _ = db.add_to_mission(&kept.mission, &entry, now);
-            }
+            let result = source
+                .as_ref()
+                .ok_or(git::Keep::Unverified)
+                .and_then(|source| git::tidy(folder, &kept, source));
+            let Err(why) = result else { continue };
+            let mut key = format!("kept/{}/{}", kept.worker, session.unwrap_or_default());
+            let reason = match (why, source) {
+                (git::Keep::Ignored(path), _) => {
+                    // The same worker may already have a note about an unmerged branch.
+                    key.push_str(&format!("/ignored/{path}"));
+                    format!("Git ignores {path:?}. It may contain work you need.")
+                }
+                (_, None) => "Vapor couldn't verify the worker's landing.".into(),
+                (_, Some(git::Merge::Local)) => {
+                    "Vapor couldn't verify a clean worktree and a local merge into the mission branch.".into()
+                }
+                (_, Some(git::Merge::GitHub(_))) => {
+                    "Git couldn't confirm a clean, unlocked worktree at the commit GitHub merged.".into()
+                }
+            };
+            let entry = NewEntry {
+                author: Author::Vapor,
+                kind: EntryKind::Note,
+                text: format!(
+                    "Vapor kept the worktree and branch for {}. {reason} The worktree is at {:?}.",
+                    kept.worker, kept.at
+                ),
+                session: session.map(str::to_owned),
+                key: Some(key),
+            };
+            let _ = db.add_to_mission(&kept.mission, &entry, now);
         }
     }
 

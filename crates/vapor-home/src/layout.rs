@@ -139,6 +139,8 @@ pub struct Cut {
     pub below: bool,
     /// How many of its rows are hidden above, also when the item has no room.
     pub before: usize,
+    /// Some words that an answer is about lie beyond an edge.
+    pub missing: bool,
 }
 
 impl Cut {
@@ -313,6 +315,7 @@ impl Frame {
                 above: (fits && place.top < start).then(|| place.top.saturating_sub(1)),
                 below: fits && last > end,
                 before: start.saturating_sub(place.top),
+                missing: false,
             };
             let mut lines = match &place.name {
                 Some(name) => vec![name.clone()],
@@ -603,7 +606,17 @@ impl Stack {
         let low = self.parts.len().saturating_sub(self.low);
         let mut low_from = None;
         for (nth, (which, lines)) in self.parts.into_iter().enumerate() {
-            let lines = trim(lines);
+            let mut lines = trim(lines);
+            // Space for a thumb between two rows of a question belongs to the same
+            // item. Otherwise the edge can hide the price without hiding a button.
+            if which == Which::Setup {
+                for i in 1..lines.len().saturating_sub(1) {
+                    let before = &lines[i - 1];
+                    if before.asks && before.key == lines[i + 1].key && is_blank(&lines[i]) {
+                        lines[i].key = before.key.clone();
+                    }
+                }
+            }
             if !lines.is_empty() {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));
@@ -723,10 +736,13 @@ fn view(
         // The name of its group takes the row above it.
         let from = first.saturating_sub(usize::from(named.is_some_and(|name| name < first)));
         let fits = last < from + room;
+        let asks = |(_, line): &Placed| line.asks;
         Cut {
             above: (fits && first < start).then_some(from),
             below: fits && last >= end,
             before: start.saturating_sub(first),
+            missing: first < start && list[first..start].iter().any(asks)
+                || last >= end && list[end..=last].iter().any(asks),
         }
     };
     let cuts: Vec<_> = (at..end.min(list.len())).map(cut).collect();

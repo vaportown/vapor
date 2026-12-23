@@ -1009,6 +1009,7 @@ exec perl -e '
         ));
     }
 
+    // [limit.switch]
     fn real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff() {
         let dir = unique_temp_dir("rotation");
         let cfg_a = dir.join("cfg-a");
@@ -6930,6 +6931,79 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(person.join().unwrap(), ids);
     }
 
+    /// `vapor sessions resume`, "Open" on a closed session, and `vapor rex restore` all start
+    /// the client with `--resume`. When Vapor doesn't know the login, the person answers whether
+    /// to copy the conversation, and Claude Code goes on in a new one.
+    fn real_pty_a_resumed_session_follows_the_copy_that_the_person_allowed() {
+        let dir = unique_temp_dir("copy-by-hand");
+        let cwd = dir.to_string_lossy().into_owned();
+        let login = make_claude_account("claude:a", "A", &dir.join("a"));
+        let projects = dir.join("a/projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(dir.join("a/sessions")).unwrap();
+        fs::create_dir_all(&projects).unwrap();
+        let ids = ["1", "2"].map(|n| format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{n}"));
+        fs::write(projects.join(format!("{}.jsonl", ids[0])), "{}\n").unwrap();
+        let frames = [
+            account_copy_frame(false, 2),
+            samples::CLAUDE_IDLE.to_string(),
+        ];
+        let opens = [0, 1].map(|n| {
+            format!(
+                "printf '{{\"pid\":%s,\"cwd\":\"{cwd}\",\"sessionId\":\"{}\",\"status\":\"idle\"}}' $$ \
+                 > \"$CLAUDE_CONFIG_DIR/sessions/$$.json\"\ncat '{}'\nIFS= read -r line\n",
+                ids[n],
+                frame_file(&dir, &format!("frame-{n}"), &frames[n])
+            )
+        });
+        let client = dir.join("client.sh");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n[ \"$*\" = 'auth status --json' ] && exit 1\n{WATCHDOG}\n\
+                 case \" $* \" in *\" --resume {} \"*) ;; *) exit 6;; esac\nstty -echo\n\
+                 {}[ -z \"$line\" ] || exit 4\n{}[ \"$line\" = bye ] || exit 5\n",
+                ids[0], opens[0], opens[1]
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.resume = Some(vapor::swap::ResumeConversation {
+            id: ids[0].clone(),
+            account: AccountId("claude:a".into()),
+        });
+        config.pace = fast_pace();
+        config.cols = 200;
+        config.handoff_dir = dir.join("handoffs");
+        let (tx, typed) = mpsc::channel();
+        let (tell, told) = mpsc::channel::<Option<String>>();
+        let screen = SharedBuf::default();
+        let shown = screen.clone();
+        let person = std::thread::spawn(move || {
+            let mut told = told.iter().flatten();
+            let first = told.next().expect("no conversation");
+            while !shown.as_string().contains("belongs to another account") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(b"\r".to_vec()).unwrap();
+            let copy = told.find(|id| *id != first).expect("no copy");
+            tx.send(b"bye\r".to_vec()).unwrap();
+            [first, copy]
+        });
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = client.to_string_lossy().into_owned();
+                spec
+            })
+            .with_spawn_callback(move |_, _, _, native| {
+                let _ = tell.send(native.map(str::to_owned));
+            })
+            .run_with_writer(screen.clone(), Some(typed))
+            .unwrap();
+        assert_eq!(outcome.exit_code, 0, "{}", screen.as_string());
+        assert_eq!(person.join().unwrap(), ids);
+    }
+
     // [limit.wait]
     /// With every harness at its limit, the session answers Claude's menu with its choice
     /// to wait here (never the paid one), waits, and walks the pool again when a limit it
@@ -7481,7 +7555,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
     }
 
     fn real_pty_codex_animated_logo_allows_one_paste_and_enter() {
-        check_cross_provider_rotation(false, CodexStartup::Animated);
+        // Temporary repetitions for this lane's long check.
+        for _ in 0..20 {
+            check_cross_provider_rotation(false, CodexStartup::Animated);
+        }
     }
 
     fn real_pty_codex_welcome_without_the_draft_gets_no_enter() {
@@ -7643,16 +7720,19 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                     )
                 }
                 CodexStartup::Animated => {
-                    // Move only the dotted logo throughout both waits. Stop
-                    // on a single complete paste followed by a single Enter.
+                    // Admit the editor with its logo already in place. Otherwise a
+                    // separate idle frame can admit the client just before it clears
+                    // the screen and draws only the heading. Start moving the dots
+                    // when the switch commits, before either input wait begins.
                     let animation = r#"perl -0777 -e '
                         $| = 1; alarm 6;
-                        my ($idle) = <>;
                         my $in = ""; vec($in, 0, 1) = 1;
                         my $tick = 0; my $bytes = ""; my $draft = 0;
-                        print $idle;
-                        print "\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
-                        print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H";
+                        print "\e[?2026h\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
+                        print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H\e[?2026l";
+                        until (-e $ARGV[0]) { select undef, undef, undef, 0.005 }
+                        open my $ack, ">", "$ARGV[0].drawn" or die;
+                        close $ack;
                         while (1) {
                             my $read = $in;
                             if (!select($read, undef, undef, 0.01)) {
@@ -7673,7 +7753,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                             }
                         }
                     '"#;
-                    format!("{animation} '{idle}' || exit $?")
+                    format!("{animation} '{}' || exit $?", start.display())
                 }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
                     // As in AfterPaste, start the reader before showing idle. If
@@ -7805,7 +7885,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             colour: (startup == CodexStartup::Reports).then_some(tx),
             start: matches!(
                 startup,
-                CodexStartup::BeforePaste | CodexStartup::SlowEditor
+                CodexStartup::BeforePaste | CodexStartup::SlowEditor | CodexStartup::Animated
             )
             .then_some(start),
         };
@@ -7825,8 +7905,12 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             .expect("session should run");
         let captured = host_out.as_string();
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
-        assert_eq!(outcome.active_provider, ProviderKind::Codex);
-        assert_eq!(outcome.active_account_id, AccountId("codex:b".to_string()));
+        assert_eq!(outcome.active_provider, ProviderKind::Codex, "{captured}");
+        assert_eq!(
+            outcome.active_account_id,
+            AccountId("codex:b".to_string()),
+            "{captured}"
+        );
         assert_eq!(
             captured.contains("Resume from the handoff file at"),
             matches!(startup, CodexStartup::Erased | CodexStartup::PasteCount),
@@ -7891,6 +7975,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         check_rollout_limit(RolloutLimit::Resumed);
     }
 
+    // [limit.draft]
     fn real_pty_input_during_admission_stays_with_the_original() {
         check_rollout_limit(RolloutLimit::TypedDuringAdmission);
     }
@@ -8800,7 +8885,14 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
     }
 
     fn real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu() {
-        check_warning_recap(Replacement::PaidBeforeEnter);
+        // Temporary repetitions for this lane's long check.
+        for _ in 0..20 {
+            check_warning_recap(Replacement::PaidBeforeEnter);
+        }
+    }
+
+    fn real_pty_codex_warning_keeps_the_answer_when_claude_draws_the_menu_footer_late() {
+        check_warning_recap(Replacement::SplitPaidBeforeEnter);
     }
 
     fn real_pty_codex_warning_recaps_without_retrying_an_unverified_submission() {
@@ -8948,6 +9040,7 @@ exit 0
         StartsThenRefuses,
         FinishesThenWarns,
         PaidBeforeEnter,
+        SplitPaidBeforeEnter,
         NoLogAfterEnter,
         HeaderOnly,
         RequestOnly,
@@ -9001,7 +9094,8 @@ exit 0
             && !silent
             && !title;
         let answered = matches!(replacement, Replacement::FinishesThenWarns);
-        let paid = matches!(replacement, Replacement::PaidBeforeEnter);
+        let split_paid = matches!(replacement, Replacement::SplitPaidBeforeEnter);
+        let paid = split_paid || matches!(replacement, Replacement::PaidBeforeEnter);
         let unverified = matches!(
             replacement,
             Replacement::NoLogAfterEnter
@@ -9323,14 +9417,27 @@ now=$({STAMP})
         } else {
             String::new()
         };
+        let show_footer = split_paid.then(|| signal_fifo(&dir.join("footer.fifo")));
         let second_script = if paid {
+            // The credit choice blocks Enter before the footer confirms a limit.
+            // Make the wrapper finish delivery between these two terminal reads.
+            let (choices, finish) = if split_paid {
+                let (choices, footer) = samples::CLAUDE_LIMIT_MENU.rsplit_once("\r\n\r\n").unwrap();
+                let path = frame_file(&dir, "footer", &format!("\r\n\r\n{footer}"));
+                (
+                    choices,
+                    format!("read -r ack < footer.fifo || exit 6\ncat '{path}'"),
+                )
+            } else {
+                (samples::CLAUDE_LIMIT_MENU, String::new())
+            };
             let handoff = first_handoff_frame(
                 &frame_file(&dir, "claude-idle", samples::CLAUDE_IDLE),
-                &frame_file(&dir, "paid", samples::CLAUDE_LIMIT_MENU),
+                &frame_file(&dir, "paid", choices),
                 false,
             );
             format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\n{handoff}\n\
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 120\n{handoff}\n{finish}\n\
                  dd bs=1 count=1 of=paid-input 2>/dev/null\nexit 7\n"
             )
         } else {
@@ -9482,6 +9589,13 @@ perl -0777 -e '
         let started = AtomicBool::new(false);
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
+            .with_handoff_callback(move |receipt| {
+                if receipt.to_account.0 == "claude:b"
+                    && let Some(mut signal) = show_footer.as_ref()
+                {
+                    signal.write_all(b"ready\n").unwrap();
+                }
+            })
             .with_claim_reset_callback(move |account| {
                 assert_eq!(
                     account.id.0,
@@ -9999,6 +10113,7 @@ perl -0777 -e '
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
+        real_pty_codex_warning_keeps_the_answer_when_claude_draws_the_menu_footer_late,
         real_pty_codex_warning_recaps_without_retrying_an_unverified_submission,
         real_pty_codex_warning_keeps_the_answer_with_only_a_log_header,
         real_pty_codex_warning_keeps_the_answer_when_only_the_request_is_logged,
@@ -10079,6 +10194,7 @@ perl -0777 -e '
         real_pty_codex_warning_allows_a_fresh_submission_after_dismissal,
         real_pty_a_digit_that_answers_claude_does_not_hold_the_session_at_a_limit,
         real_pty_a_session_follows_the_conversation_that_claude_names,
+        real_pty_a_resumed_session_follows_the_copy_that_the_person_allowed,
         real_pty_limit_menu_yields_to_input_when_a_numeric_choice_is_submitted,
         real_pty_limit_menu_yields_to_input_for_a_numeric_choice_with_capacity,
         real_pty_a_missing_folder_keeps_the_original_client_in_charge,

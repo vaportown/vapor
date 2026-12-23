@@ -7,6 +7,7 @@ use super::{No, Reply, models};
 use crate::rex_link::{self, Closing, NewPane, Opened, OurGroup};
 use crate::state::rex_panes::{LABEL, given_labels, pane_label};
 use crate::state::{DaemonState, base_title, local_hostname, runs_conversation};
+use crate::trail::trail_session_id;
 use crate::untracked;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,12 +18,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
+use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
-    HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET, TaskOrigin, TaskRecord,
-    TaskState, is_conversation_id,
+    AccountRecord, HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind, RESUME_FACET,
+    TaskOrigin, TaskRecord, TaskState, is_conversation_id,
 };
 use vapor_providers::host_identity::local_enrollment;
 use vapor_providers::mission_receipts;
@@ -143,11 +145,13 @@ pub(crate) async fn start(
     family: Family,
     mut choice: Choice,
 ) -> Reply {
+    // The key becomes the session's ID. Only the sessions of a mission have readable ones.
+    let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
     let folder = choice.folder.take();
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
     choice.folder = Some(folder.clone());
     let new = NewSession {
-        key,
+        key: key.as_str().into(),
         prompt,
         title: None,
         family,
@@ -450,10 +454,10 @@ pub(crate) fn finish_starts(state: &DaemonState) {
     });
 }
 
-/// Calls the start of this pane failed when no wrapper has registered by then. A mission does
-/// that for its own sessions.
+/// Calls the start of this pane failed when no wrapper has registered by then. The manager of a
+/// mission does that for its workers.
 fn settle_later(state: &DaemonState, task: &TaskRecord, rest: Duration) {
-    if mission_of(task).is_some() {
+    if matches!(mission_of(task), Some((_, Role::Worker))) {
         return;
     }
     let (state, id) = (state.clone(), task.id.clone());
@@ -584,9 +588,15 @@ async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
     Some(block)
 }
 
+/// The conversation that a session goes on with in a new pane, and the login that has it.
+pub(crate) fn conversation(task: &TaskRecord) -> Option<(&str, &str)> {
+    let known = task.facets.get(NATIVE_SESSION_FACET)?;
+    Some((known["id"].as_str()?, known["account_id"].as_str()?))
+}
+
 /// Opens a new pane that continues a session's conversation, and sends `prompt` first. A
-/// session without a conversation starts again with its own prompt. It changes nothing when the
-/// session's pane is open, or when the same `key` opened it before.
+/// session without a conversation starts again, with `prompt` or else with the one that it had.
+/// It changes nothing when the session's pane is open, or when the same `key` opened it before.
 pub(crate) async fn reopen(
     state: &DaemonState,
     session: &str,
@@ -627,10 +637,45 @@ pub(crate) async fn reopen(
     opened.await.unwrap_or_else(failed)
 }
 
+/// The logins that are signed in on this machine.
+async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
+    let (host, name) = (state.host_id(), local_hostname());
+    let mut logins = state.accounts().await;
+    logins.retain(|login| local_enrollment(login, Some(host), &name));
+    logins
+}
+
+/// The session that had this conversation until Claude Code copied it for another login, and
+/// that goes on with the copy. The original stops growing then, so opening it would lose what
+/// came after. What came before `/clear` is complete, and opens by itself.
+async fn copied_in(state: &DaemonState, conversation: &str) -> Option<TaskRecord> {
+    let sid = trail_session_id(ProviderKind::Claude.as_str(), conversation)?;
+    let logins = logins_here(state).await;
+    let (state, id) = (state.clone(), conversation.to_owned());
+    let find = move || {
+        let db = state.vapor_store().ok()?;
+        let past = db.sessions_past_chapter_source(&state.host_id().0, &sid);
+        let home = state.effective_home_dir();
+        let copied = |task: &TaskRecord| {
+            let now = task.facets.get(NATIVE_SESSION_FACET);
+            let now = now.and_then(|known| known["id"].as_str());
+            now.is_some_and(|now| untracked::is_copy(&home, &logins, now, &id))
+        };
+        let past = past.ok()?.into_iter().filter_map(|id| state.get_task(&id));
+        past.filter(copied)
+            .max_by_key(|task| (ended(task).is_none(), task.updated_at_secs))
+    };
+    crate::blocking::run(find).await.ok()?
+}
+
 /// Goes on with what `id` names in a new pane: a session, or a Claude conversation that ran
 /// outside Vapor. None: nobody knows it.
 pub(crate) async fn resume(state: &DaemonState, id: &str) -> Result<Option<String>, No> {
-    if let Some(task) = holder(state, id) {
+    let known = match holder(state, id) {
+        None if is_conversation_id(id) => copied_in(state, id).await,
+        known => known,
+    };
+    if let Some(task) = known {
         let opened = reopen(state, &task.id, &rex_link::random(), None).await;
         return opened.map(Some);
     }
@@ -657,9 +702,7 @@ async fn adopt(state: &DaemonState, conversation: &str) -> Result<Option<String>
         return Ok(Some(task.id));
     }
     rex_link::ready(state).await?;
-    let (host, name) = (state.host_id().clone(), local_hostname());
-    let mut logins = state.accounts().await;
-    logins.retain(|login| local_enrollment(login, Some(&host), &name));
+    let logins = logins_here(state).await;
     let (home, id) = (state.effective_home_dir(), conversation.to_owned());
     let find = move || untracked::locate(&home, &logins, &id, DaemonState::now_secs());
     let found = crate::blocking::run(find).await;
@@ -716,17 +759,15 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Opt
         Some(run) => Some(json!(run.options)),
         None => last.and_then(|resume| resume.get("options")).cloned(),
     };
-    let conversation = task.facets.get(NATIVE_SESSION_FACET);
-    let resume = conversation.and_then(|known| {
-        let (id, account) = (known["id"].as_str()?, known["account_id"].as_str()?);
+    let resume = conversation(task).map(|(id, account)| {
         let mut resume = json!({"id": id, "account_id": account});
-        if let Some(prompt) = prompt {
-            resume["prompt"] = prompt.into();
+        if let Some(prompt) = &prompt {
+            resume["prompt"] = json!(prompt);
         }
         if let Some(options) = options {
             resume["options"] = options;
         }
-        Some(resume)
+        resume
     });
     for facet in [RESUME_FACET, ENDED, LOST_FACET, MISSION_KEY] {
         task.facets.remove(facet);
@@ -736,6 +777,8 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Opt
     }
     if let Some(resume) = resume {
         task.facets.insert(RESUME_FACET.into(), resume);
+    } else if let Some(prompt) = prompt {
+        task.prompt = prompt;
     }
     task.facets.insert(OPENING.into(), key.into());
     task.facets.insert(LABEL.into(), json!(given_labels(task)));

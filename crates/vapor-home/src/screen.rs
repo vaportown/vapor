@@ -124,6 +124,8 @@ struct Look {
     wanted: Vec<String>,
     /// What this feed was asked for.
     sent: Option<Vec<String>>,
+    /// A full refresh on the same feed may need to stop the previous look.
+    reset: bool,
     due: Option<u64>,
 }
 
@@ -326,10 +328,15 @@ impl Screen {
         let mut home = self.known.then(|| self.home.clone());
         self.home.recent = recent;
         // So does a command that a client wants to run, because it can hold a password. The
-        // daemon sends it again.
+        // line of the session that waits may say it, too. The daemon sends both again.
         for need in home.iter_mut().flat_map(|home| &mut home.needs) {
             if need.kind == NeedKind::Permission {
                 (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+            }
+        }
+        for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
+            if session.state == SessionState::NeedsYou {
+                session.summary.clear();
             }
         }
         Saved::new(home, parts, look)
@@ -826,7 +833,7 @@ impl Screen {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
-            None => wanted.is_empty(),
+            None => wanted.is_empty() && !self.look.reset,
         };
         if same {
             self.look.due = None;
@@ -844,6 +851,7 @@ impl Screen {
         }
         let sessions = self.look.wanted.clone();
         self.look.sent = Some(sessions.clone());
+        self.look.reset = false;
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
@@ -919,7 +927,10 @@ impl Screen {
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
         let plain = key == Key::plain(key.code);
-        let enter = plain && key.code == Code::Enter;
+        // These parts also press the button on Shift+Enter. In a field it types a newline.
+        let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
+        let enter =
+            key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
@@ -1038,6 +1049,13 @@ impl Screen {
             return false;
         };
         let row = &self.frame.rows[at];
+        // The search field can stay in view without its result. Either offer of
+        // paid summaries can show a button without the price.
+        if self.focus == Which::Sessions && row.cursor.is_some()
+            || matches!(self.focus, Which::Sessions | Which::Setup) && row.cut.missing
+        {
+            return false;
+        }
         if self.focus == Which::Sessions && self.has_tiles() {
             let Some((key, ..)) = &self.tiles.at else {
                 return false;
@@ -1100,7 +1118,7 @@ impl Screen {
             return;
         }
         let row = &self.frame.rows[hit.row];
-        let (region, above, whole) = (row.region, row.cut.above, row.tap.clone());
+        let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let lists = region == Region::Main && hit.which != Which::Prompt && !row.key.is_empty();
         let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
         let tapped = item.next().filter(|_| lists).map(|first| {
@@ -1116,9 +1134,12 @@ impl Screen {
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
-        if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
+        if let Some(offset) = cut.above.filter(|_| hit.which != Which::Prompt) {
             // The tap may be about words that are out of view. They come into view first.
             scroll.offset = offset;
+            return;
+        }
+        if matches!(hit.which, Which::Sessions | Which::Setup) && cut.missing {
             return;
         }
         scroll.tapped = tapped;
@@ -1229,7 +1250,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
-                self.look.sent = None;
+                self.look.reset |= self.look.sent.take().is_some_and(|ids| !ids.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {

@@ -27,6 +27,18 @@ fn full(account: &AccountRecord, now: u64) -> bool {
     ) || limit_lifts_at(account, now).is_some()
 }
 
+/// The id a Codex rollout names itself by, in its first line.
+fn rollout_id(path: &Path) -> Option<String> {
+    let mut first = String::new();
+    io::BufRead::read_line(
+        &mut io::BufReader::new(std::fs::File::open(path).ok()?),
+        &mut first,
+    )
+    .ok()?;
+    let line: serde_json::Value = serde_json::from_str(&first).ok()?;
+    (line["type"] == "session_meta").then(|| line["payload"]["id"].as_str().map(str::to_owned))?
+}
+
 /// Claude's options without the ones that name a conversation, so that the restart names
 /// the one on screen.
 fn unnamed(args: Vec<String>) -> Vec<String> {
@@ -113,10 +125,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         &self,
         active: &mut LivePty,
         lease: Option<&vapor_proto::Lease>,
+        transcript: Option<&Path>,
         router: &InputRouter,
         observed: u64,
         host_out: &mut W,
-        last_osc_status: &mut Option<TerminalNotice>,
     ) -> Result<bool, String> {
         if active.provider == ProviderKind::Antigravity
             || router.has_draft()
@@ -124,7 +136,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         {
             return Ok(false);
         }
-        let (Some(lease), Some(conversation)) = (lease, active.native_id.clone()) else {
+        // A Codex client that was started fresh has no id yet but the one it writes.
+        let written_id = transcript
+            .filter(|_| active.provider == ProviderKind::Codex)
+            .and_then(rollout_id);
+        let (Some(lease), Some(conversation)) = (lease, active.native_id.clone().or(written_id))
+        else {
             return Ok(false);
         };
         self.follow(&active.account, &conversation, u64::MAX);
@@ -161,12 +178,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .and_then(|()| host_out.flush())
             .map_err(written)?;
         active.paint_screen(host_out).map_err(written)?;
-        emit_osc_force(
-            host_out,
-            ProgramStatus::Working,
-            &format!("Continued on {}", active.account.label),
-            last_osc_status,
-        )?;
         Ok(true)
     }
 }

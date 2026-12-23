@@ -103,6 +103,7 @@ fn answer(part: &mut Sessions, home: &Home, words: &str, found: &[(&str, &str)])
     assert_eq!(did, Did::Done);
 }
 
+// [sessions.count]
 #[test]
 fn the_count_opens_the_list() {
     let mut home = busy();
@@ -125,6 +126,7 @@ fn the_count_opens_the_list() {
     assert!(draw(&part, &home, 75).starts_with(" No open sessions  Rex order"));
 }
 
+// [sessions.rex-order]
 #[test]
 fn the_list_follows_rex() {
     let home = busy();
@@ -172,6 +174,26 @@ fn the_list_follows_rex() {
     assert!(draw(&part, &home, 20).starts_with(" 9 working / 3 done\n"));
 }
 
+// [sessions.rex-order]
+#[test]
+fn the_open_list_follows_a_group_and_its_panes_when_they_move() {
+    let mut home = busy();
+    let mut part = opened(&home);
+    let before = titles(&part, &home);
+
+    // Move api ahead of Vapor and reverse the two panes in its first tab.
+    home.groups.swap(0, 1);
+    let (left, right) = home.sessions.split_at_mut(8);
+    std::mem::swap(&mut left[7].place, &mut right[0].place);
+    part.changed(&home, &cx(75));
+
+    let after = titles(&part, &home);
+    assert_eq!(after[0], before[8]);
+    assert_eq!(after[1], before[7]);
+    assert_eq!(after[2..4], before[9..11]);
+    assert_eq!(after[4..11], before[..7]);
+}
+
 #[test]
 fn a_done_session_says_what_it_did_only_under_the_highlight() {
     let home = busy();
@@ -199,6 +221,7 @@ fn a_session_without_usage_says_when_it_returns() {
     }
 }
 
+// [sessions.filter]
 #[test]
 fn the_filter_shows_the_working_the_done_and_the_closed_ones() {
     let home = busy();
@@ -220,6 +243,7 @@ fn the_filter_shows_the_working_the_done_and_the_closed_ones() {
     assert_eq!(first(&part), is("9 working / 3 done"));
 }
 
+// [sessions.filter]
 #[test]
 fn the_last_update_puts_the_newest_first() {
     let home = busy();
@@ -246,6 +270,7 @@ fn the_last_update_puts_the_newest_first() {
     }
 }
 
+// [sessions.search]
 #[test]
 fn a_search_reads_titles_and_every_chapter() {
     let home = busy();
@@ -280,6 +305,7 @@ fn a_search_reads_titles_and_every_chapter() {
     assert!(!part.open());
 }
 
+// [sessions.search]
 #[test]
 fn the_best_match_comes_first_whether_it_is_open_or_closed() {
     let mut home = busy();
@@ -530,6 +556,7 @@ fn a_session_that_closes_is_looked_up_again() {
     assert!(part.closed.is_empty());
 }
 
+// [sessions.search]
 /// Run it by hand: `cargo test --release -p vapor-home a_letter -- --ignored --nocapture`.
 /// The tests of `vapor_core::find` count the work instead, so they don't depend on a clock.
 #[test]

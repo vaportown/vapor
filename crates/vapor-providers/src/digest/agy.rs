@@ -1,11 +1,14 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A fresh, named Antigravity agent for one turn. Workspace isolation and
-//! permission rules alone do not remove tools. Verify the actual tool list
-//! before writing anything, both at admission and again on the live process.
+//! Run a fresh Antigravity agent with no tools for one turn. Version 1.6.3 lists
+//! every tool in the program at startup. Check the agent, model, folder, and
+//! permission mode before sending input. Stop the group and discard the turn
+//! as soon as the stream reports an unexpected step. A single worker removes
+//! saved summary conversations after the client exits, even on failure.
 
 mod exchange;
+mod forget;
 mod reply;
 #[cfg(test)]
 mod tests;

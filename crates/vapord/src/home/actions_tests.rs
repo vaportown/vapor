@@ -5,8 +5,8 @@ use super::*;
 use crate::rex_link::tests::{FakeRex, groups, until, willing};
 use std::fs;
 use std::path::PathBuf;
-use vapor_proto::PoolEvent;
 use vapor_proto::home::Rex;
+use vapor_proto::{AccountId, PoolEvent};
 use vapor_providers::claude::conversation_path;
 
 /// A daemon with this Rex, and a login of two clients.
@@ -171,23 +171,32 @@ async fn a_mission_opens_its_sessions_in_a_group_of_their_own() {
 async fn the_screen_hears_the_new_session() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
-    let _rex = fake.serve(groups(), willing);
+    let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
-    let choice = Choice {
-        target: vapor_proto::home::Target::Model(Family::Fable),
-        effort: None,
-        folder: Some("/".into()),
+    let ask = async |key: &str| {
+        let choice = Choice {
+            target: vapor_proto::home::Target::Model(Family::Fable),
+            effort: None,
+            folder: Some("/".into()),
+        };
+        let prompt = "Look around".into();
+        start(&state, key.into(), prompt, Family::Fable, choice).await
     };
-    let reply = start(
-        &state,
-        "key".into(),
-        "Look around".into(),
-        Family::Fable,
-        choice,
-    )
-    .await;
-    let started = HomeReply::Started { id: "key".into() };
-    assert_eq!(reply.unwrap(), started);
+    let id = "0123456789abcdef0123456789abcdef";
+    let started = HomeReply::Started { id: id.into() };
+    assert_eq!(ask(id).await.unwrap(), started);
+    // Only the sessions of a mission have readable IDs.
+    for key in [
+        "m-12345678-w1",
+        "",
+        &id[1..],
+        &format!("{id}0"),
+        &id.replace('a', "g"),
+    ] {
+        assert_eq!(ask(key).await.unwrap_err().0, Refusal::Failed);
+        assert_eq!(state.get_task(key), None);
+    }
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
 #[tokio::test]
@@ -325,6 +334,29 @@ async fn a_closed_session_comes_back_with_its_conversation() {
     state.hold_tasks().upsert(task);
     reopen(&state, "one", "key-2", go()).await.unwrap();
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+#[tokio::test]
+async fn a_client_without_its_conversation_begins_with_the_new_words() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    for (key, words, prompt) in [
+        ("key-2", None, "Fix the build"),
+        ("key-3", Some("Write the docs"), "Write the docs"),
+    ] {
+        let mut task = working(&state);
+        task.state = TaskState::Exited;
+        task.facets.remove(NATIVE_SESSION_FACET);
+        state.hold_tasks().upsert(task);
+        let words = words.map(str::to_owned);
+        reopen(&state, "one", key, words).await.unwrap();
+        let task = state.get_task("one").unwrap();
+        assert_eq!(task.state, TaskState::Launching);
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(task.facets.get(RESUME_FACET), None);
+    }
 }
 
 #[tokio::test]
@@ -743,22 +775,26 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
     let _rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
     let mut events = state.subscribe();
-    begin(&state, session("key", "Fix the build"))
-        .await
-        .unwrap();
-    // Nothing waits for real when the clock stands still.
-    tokio::time::pause();
-    while ended(&state.get_task("key").unwrap()).is_none() {
-        events.recv().await.unwrap();
+    // The manager of a mission looks after its workers, and not after its first chat.
+    let chat = Some(("mission-1".to_owned(), Role::Chat));
+    for (key, mission) in [("key", None), ("mission-1-chat", chat)] {
+        let new = || NewSession {
+            mission: mission.clone(),
+            ..session(key, "Fix the build")
+        };
+        begin(&state, new()).await.unwrap();
+        // Nothing waits for real when the clock stands still.
+        tokio::time::pause();
+        while ended(&state.get_task(key).unwrap()).is_none() {
+            events.recv().await.unwrap();
+        }
+        tokio::time::resume();
+        let task = state.get_task(key).unwrap();
+        assert_eq!(task.headline, "It never started.");
+        // The same request can try again.
+        begin(&state, new()).await.unwrap();
+        assert_eq!(ended(&state.get_task(key).unwrap()), None);
     }
-    tokio::time::resume();
-    let task = state.get_task("key").unwrap();
-    assert_eq!(task.headline, "It never started.");
-    // The same request can try again.
-    begin(&state, session("key", "Fix the build"))
-        .await
-        .unwrap();
-    assert_eq!(ended(&state.get_task("key").unwrap()), None);
 }
 
 #[test]
@@ -854,6 +890,44 @@ async fn a_conversation_from_outside_becomes_one_session() {
         panic!("{asked:?}")
     };
     assert_eq!(pane["folder"], *folder);
+}
+
+/// Claude Code copies a conversation for another login, and only the copy grows. `/clear` leaves
+/// one behind that is complete.
+#[tokio::test]
+async fn the_old_id_of_a_copy_leads_to_the_session_that_goes_on() {
+    const NOW: &str = "0f8e6c1a-2222-4222-8333-444455556666";
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let (folder, _) = conversation(&state);
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let db = state.vapor_store().unwrap();
+    for id in [CONVERSATION, NOW] {
+        let mut task = working(&state);
+        task.provider = ProviderKind::Claude;
+        task.account_id = Some(AccountId("claude:a".into()));
+        let native = json!({"provider": "claude", "id": id, "account_id": "claude:a"});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        state.hold_tasks().upsert(task.clone());
+        db.upsert_task(&task).unwrap();
+        let sid = trail_session_id("claude", id).unwrap();
+        db.remember_chapter_source(&state.host_id().0, &task, "birth", &sid)
+            .unwrap();
+    }
+    let login = state.effective_home_dir().join("logins/claude");
+    let file = conversation_path(&login, &folder, NOW);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let write = |from: Value| {
+        let own = json!({"type": "session-owner", "sessionId": NOW});
+        let first = json!({"type": "user", "cwd": folder, "sessionId": NOW, "forkedFrom": from});
+        fs::write(&file, format!("{own}\n{first}\n")).unwrap();
+    };
+    write(json!({"sessionId": CONVERSATION}));
+    assert_eq!(resume(&state, CONVERSATION).await, Ok(Some("one".into())));
+    write(Value::Null);
+    let other = resume(&state, CONVERSATION).await.unwrap().unwrap();
+    assert_ne!(other, "one");
 }
 
 #[tokio::test]
