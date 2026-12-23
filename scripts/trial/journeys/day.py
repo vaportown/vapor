@@ -54,14 +54,15 @@ def one_session(home):
     home.front("Fix the upload")
 
     def goes_on(step, client, login, says, *seconds, within=60):
-        """The next process takes the session over, says so in the pane, and gets one text."""
+        """The next process takes the session over, says so in the pane, and gets one text. Claude Code takes the whole terminal, so Vapor's
+        own lines stand on the screen behind it."""
         nonlocal here
         here = moved(home, here, client, within)
         home.check(here["login"] == login, f"step {step} is on {here['login']}")
         home.check((here["session"], here["task"]) == (first["session"], first["task"]), f"step {step} belongs to another session")
         home.front(says, picture=f"step-{step}")
         lines = [line for line in home.app.text().splitlines() if line.startswith("── Continued")]
-        home.check(len(lines) == step - 1 and says in lines[-1], f"after the move to step {step} the pane says: {lines}")
+        home.check(client == "claude" or len(lines) == step - 1 and says in lines[-1], f"after the move to step {step} the pane says: {lines}")
         ran.append(strength(here))
         until(lambda: len(home.calls("prompt")) >= step, f"nobody tells it to go on with step {step}", 45)
         home.plan(**{GOES_ON: turn(step + 1, *seconds)})
@@ -70,13 +71,13 @@ def one_session(home):
     until(lambda: any(r["step"] == "say" for r in home.calls("step")), "step 1 isn't done")
     back = five_end(ana)
     home.tell("Fix the upload", "steps", steps=[["limit", "five", back - time.time() - 1]])
-    goes_on(2, "claude", "ben@example.com", "Continued on ben@example.com", 7200)
+    goes_on(2, "claude", "ben@example.com", "Copied to ben@example.com", 7200)
     goes_on(3, "codex", "ana@example.com", "Continued in Codex, ana@example.com")
     until(lambda: here["pid"] in [c["pid"] for c in home.clients() if c["state"] == "limit"], "Codex reaches no limit", 30)
     home.front("No login has room", picture="waits")
     me.sees("Fix the upload", "limit")
     me.picture("waits")
-    goes_on(4, "claude", "ana@example.com", "Continued in Claude Code, ana@example.com", within=300)
+    goes_on(4, "claude", "ana@example.com", "You are continuing", within=300)
     late = home.calls("prompt")[3]["at"] - back
     home.say(f"it went on {late:.0f} s after the reset")
     home.check(0 <= late < 45, f"it went on {late:.0f} s after the reset")
@@ -127,42 +128,45 @@ def four_sessions(home):
 
 @journey("limit.other-client", "limit.switch", "limit.safe", "usage.order", limit=420, new=True)
 def claude_full(home):
-    """Every login of Claude Code is used up until next week, and three of Codex have a part of their week left. A long turn with agents and
-    a shell in the background goes on in Codex, and so does one without. A session that is done stays where it is until the person writes
-    to it. When the first login of Codex is used up, too, all three go on with the next one, each in its own conversation."""
+    """Every login of Claude Code is used up until next week, three of Codex have a part of their week left, and Antigravity has nearly all of
+    one that ends sooner. A long turn with agents and a shell in the background goes on in Codex, and so do two others, not all on one login.
+    A session that is done stays where it is until the person writes to it. As one login of Codex after the other is used up, each session
+    goes on with the next one in its own conversation. Only then it goes on in Antigravity."""
     home.login("claude", week=97, week_resets=116)
     home.login("codex", week=83, week_resets=40)
+    home.login("agy", week=6, week_resets=30)
     more = [("claude", "ben", {"week": 100, "week_resets": 117, "out_of_credits": True}), ("claude", "carl", {"week": 100, "week_resets": 118, "out_of_credits": True}),
             ("codex", "ben", {"week": 70, "week_resets": 90}), ("codex", "carl", {"week": 76, "week_resets": 140})]
     folders = [home.login(client, f"{name}@example.com", f".{client}-{name}", **used) for client, name, used in more]
     home.begin()
     for (client, name, _), folder in zip(more, folders):
         home.vapor("harness", "add", "--provider", client, "--config-dir", str(folder), "--email", f"{name}@example.com")
-    long = [["did", "read", f"src/part_{n}.rs", 150] if edit else ["did", "edit", f"src/part_{n}.rs", [" same", "-old", f"+new {n}"]] for n in range(1, 61) for edit in (1, 0)]
+    long = [["did", "read", f"src/part_{n}.rs", 150] if reads else ["did", "edit", f"src/part_{n}.rs", [" same", "-old", f"+new {n}"]] for n in range(1, 61) for reads in (1, 0)]
     home.plan(**{"Fix the upload": [["work", 1], ["say", "I look at every part."], *long, ["helpers", [["Check the retries", 600], ["Check the locks", 600]], "sleep 600"], ["work", 900]],
-                 "Sort the photos": [["work", 900]],
+                 "Sort the photos": [["work", 900]], "Test the door": [["work", 900]],
                  "Write the letter": [["work", 1], ["say", "The letter is written."]], GOES_ON: [["work", 900]]})
-    names = ["Fix the upload", "Sort the photos", "Write the letter"]
+    names = ["Fix the upload", "Sort the photos", "Test the door", "Write the letter"]
     me = home.screen()
     for name in names:
         home.start_session(name, "opus", "max")
-    until(lambda: {"helpers", "say"} <= {r["step"] for r in home.calls("step")} and [r for r in home.calls("step") if r["more"] == ["The letter is written."]]
-          and len(home.calls("prompt")) == 3, "not all three are where they belong", 60)
+    until(lambda: len(home.calls("prompt")) == 4 and any(r["step"] == "helpers" for r in home.calls("step")) and any(r["more"] == ["The letter is written."] for r in home.calls("step")),
+          "not all four are where they belong", 60)
     time.sleep(3)
     old = {c["session"]: c for c in home.clients()}
+    upload, letter = (next(s for s, c in old.items() if c["first"] == name) for name in ("Fix the upload", "Write the letter"))
 
     def told():
-        """The texts that the clients of Codex got."""
-        return [r for r in home.calls("prompt") if r["client"] == "codex"]
+        """The texts that the clients got after the first ones, but not a message that was refused."""
+        return [r for r in home.calls("prompt") if r["client"] != "claude"]
 
-    def all_on(login, count, texts):
-        """So many sessions at work in Codex with this login, once its clients have so many texts."""
+    def all_on(client, sessions, texts):
+        """These sessions at work in this client, once its processes have so many texts."""
         def there():
-            now = [c for c in home.clients() if (c["client"], c["login"], c["state"]) == ("codex", login, "work")]
-            return now if len(now) == count and len(told()) >= texts else None
-        now = until(there, lambda: f"not {count} go on in Codex with {login}: {[(c['first'], c['client'], c['login'], c['state']) for c in home.clients()]}", 100)
-        home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in told() if r["at"] > since))
-        return {c["session"]: c for c in now}
+            now = {c["session"]: c for c in home.clients() if c["client"] == client and c["state"] == "work"}
+            return now if now.keys() == sessions and len(told()) == texts else None
+        now = until(there, lambda: f"not all go on in {client}: {[(old[c['session']]['first'], c['client'], c['login'], c['state']) for c in home.clients()]}, {len(told())} texts instead of {texts}", 100)
+        home.say("they went on after", *(f"{r['at'] - since:.0f} s" for r in told() if r["at"] > since), "with", sorted(c["login"] for c in now.values()))
+        return now
 
     def handed(client):
         """The file that this client was told to read."""
@@ -172,21 +176,19 @@ def claude_full(home):
         return json.loads(Path(file[0]).read_text())
 
     since = time.time()
-    for name in names[:2]:
+    for name in names[:3]:
         home.tell(name, "steps", steps=[["limit", "week"]])
-    now = all_on("ana@example.com", 2, 2)
+    now = all_on("codex", old.keys() - {letter}, 3)
     me.picture("claude-full")
-    letter = next(s for s, c in old.items() if c["first"] == "Write the letter")
-    home.check(sorted([*now, letter]) == sorted(old), "a session was lost, or a new one came")
+    home.check(len({c["login"] for c in now.values()}) > 1, "all three crowd on the login with the least left")
     home.check([c["pid"] for c in home.clients() if c["client"] == "claude"] == [old[letter]["pid"]], "the session that is done didn't stay where it was")
-    upload = next(s for s, c in old.items() if c["first"] == "Fix the upload")
     bundle = handed(now[upload])
     home.check("Fix the upload" in bundle["active_prompt"], f"the file names another request: {bundle['active_prompt']}")
     cut = bundle.get("background_note") or ""
     home.check("Background shells: `b" in cut and re.search("Background agents: `a[^.]+, `a", cut), f"the file doesn't name what ran in the background: {cut}")
     home.check("part_60.rs" in Path(bundle["staged_transcript_path"]).read_text(), "the file's conversation lacks the last step")
     me.tap("Fix the upload")
-    home.front("Continued in Codex, ana@example.com", picture="in-codex")
+    home.front("Continued in Codex, " + now[upload]["login"], picture="in-codex")
 
     me.tap("Write the letter")
     home.front("The letter is written.")
@@ -194,24 +196,26 @@ def claude_full(home):
     home.app.type("Shorten the letter")
     until(lambda: home.client(old[letter]["pid"])["typed"] == "Shorten the letter", "the words don't arrive in the session", 20)
     home.app.key("enter")
-    now = all_on("ana@example.com", 3, 3)
+    now = all_on("codex", old.keys(), 4)
     home.check("Shorten the letter" in handed(now[letter])["active_prompt"], "the message got lost on the way")
-    home.check(sorted(now) == sorted(old), "a session was lost, or a new one came")
-    weak = [strength(c) for c in now.values() if strength(c)[:2] != ("astra", "max")]
-    home.check(not weak, f"a session got weaker in Codex: {weak}")
 
-    talks, since = {s: c["id"] for s, c in now.items()}, time.time()
-    for s in now:
-        home.tell(s, "steps", steps=[["limit", "week"]])
-    now = all_on("ben@example.com", 3, 6)
-    home.check({s: c["id"] for s, c in now.items()} == talks, "a session goes on in another conversation")
-    weak = [strength(c) for c in now.values() if strength(c)[:2] != ("astra", "max")]
-    home.check(not weak, f"a session got weaker with the next login: {weak}")
+    talks, texts = {s: c["id"] for s, c in now.items()}, 4
+    for login in ("ana@example.com", "ben@example.com", "carl@example.com"):  # In the order in which their weeks end.
+        weak = [strength(c) for c in now.values() if strength(c)[:2] != ("astra", "max")]
+        home.check(not weak, f"a session got weaker in Codex: {weak}")
+        home.check({s: c["id"] for s, c in now.items()} == talks, "a session goes on in another conversation")
+        full = [s for s, c in now.items() if c["login"] == login]
+        home.say(f"{len(full)} work on {login} when it is used up")
+        since, texts = time.time(), texts + len(full)
+        for s in full:
+            home.tell(s, "steps", steps=[["limit", "week"]])
+        now = all_on("agy" if login == "carl@example.com" else "codex", old.keys(), texts)
+        me.picture(login.split("@")[0] + "-full")
     for s in now:
         home.tell(s, "steps", steps=[["say", "It is done."]])
-    me.sees("3 done", within=60)
+    me.sees("4 done", within=60)
     me.picture("after")
-    home.check(not comes(lambda: len(told()) != 6, 6), f"{len(told())} texts for three sessions that each moved into Codex and on to the next login")
+    home.check(not comes(lambda: len(told()) != texts, 6), f"{len(told())} texts instead of {texts}")
 
 
 def strength(client):
@@ -247,6 +251,7 @@ def after_update(home):
         home.tell(talk, "type", text="/exit")
         home.tell(talk, "key", key="enter")
         until(lambda: not now(talk), f"{talk} doesn't end")
+        time.sleep(1.5)  # Vapor hears of it a moment later, and nobody types the next command sooner.
 
     def opens(talk, by):
         home.app.open(f"again-{talk[:4]}", ["vapor", "sessions", "resume", by], home.root / "work")
