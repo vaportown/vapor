@@ -5,7 +5,7 @@ use crate::claude_usage::PrivateTempDir;
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::{LazyLock, mpsc},
+    sync::{Condvar, LazyLock, Mutex, mpsc},
     time::{Duration, Instant, SystemTime},
 };
 use vapor_os::{
@@ -13,6 +13,16 @@ use vapor_os::{
     private_file::directory_identity,
     process::{ProgramVersion, program_version},
 };
+
+// Count the running command too. It still needs the wrapper to read its output.
+static PENDING: Mutex<usize> = Mutex::new(0);
+static IDLE: Condvar = Condvar::new();
+
+pub(crate) fn wait_for_idle(timeout: Duration) {
+    if let Ok(pending) = PENDING.lock() {
+        drop(IDLE.wait_timeout_while(pending, timeout, |count| *count != 0));
+    }
+}
 
 // Summaries, managers, and reviewers update the same list, one removal at a time.
 fn enqueue(job: impl FnOnce() + Send + 'static) {
@@ -22,11 +32,21 @@ fn enqueue(job: impl FnOnce() + Send + 'static) {
         let _ = std::thread::Builder::new().spawn(move || {
             for job in jobs {
                 job();
+                if let Ok(mut pending) = PENDING.lock() {
+                    *pending -= 1;
+                    if *pending == 0 {
+                        IDLE.notify_all();
+                    }
+                }
             }
         });
         send
     });
-    let _ = QUEUE.send(Box::new(job));
+    if let Ok(mut pending) = PENDING.lock()
+        && QUEUE.send(Box::new(job)).is_ok()
+    {
+        *pending += 1;
+    }
 }
 
 #[cfg(test)]
