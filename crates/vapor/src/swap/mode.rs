@@ -1,0 +1,204 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! A session stays in the permission mode that the person gave it, on every login and in
+//! every client. One that only plans or reads never comes back as one that writes.
+//!
+//! A client that goes on with a conversation brings its mode back by itself, so Vapor names
+//! its own automatic mode only for a new conversation.
+
+use serde::{Deserialize, Serialize};
+use vapor_proto::ProviderKind;
+use vapor_providers::mode::{self, Mode};
+
+/// The mode of a session, and what its running client was given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Held {
+    /// What the person picked inside a client. A mode that only reads counts as picked
+    /// wherever it is found.
+    chosen: Option<Mode>,
+    /// What a client of this session was last in.
+    last: Option<Mode>,
+    /// The options that the running client was started with name this one.
+    given: Option<Mode>,
+    /// They do so for a conversation that it goes on with, so the record's rows from before
+    /// the start don't say what it is in.
+    replaced: bool,
+    /// It has said its own mode since the start,
+    said: bool,
+    /// and on its screen. The record of Claude Code has the mode of the last turn.
+    seen: bool,
+}
+
+/// How the next client starts.
+pub(super) struct Start<'a> {
+    pub(super) kind: ProviderKind,
+    /// It is the client that the session was opened with, so the arguments are the session's.
+    pub(super) own: bool,
+    /// What the person typed with this very command.
+    pub(super) typed: &'a [String],
+    /// The mode that the session's own options name, whichever client starts.
+    pub(super) named: Option<Mode>,
+    /// The arguments leave permissions to Vapor, and its own review is on.
+    pub(super) reviewed: bool,
+}
+
+impl Held {
+    /// A client starts with these arguments.
+    pub(super) fn starts(&mut self, kind: ProviderKind, args: &[String]) {
+        self.given = Mode::of(kind, args);
+        self.replaced = self.given.is_some() && resumes(kind, args);
+        (self.said, self.seen) = (false, false);
+    }
+
+    /// The conversation's record says this, in the rows that stood there at the first look and
+    /// in later ones.
+    pub(super) fn recorded(&mut self, kind: ProviderKind, old: Option<Mode>, new: Option<Mode>) {
+        let old = old.filter(|_| !self.replaced);
+        for mode in old.into_iter().chain(new) {
+            if kind == ProviderKind::Codex || !self.seen {
+                self.is(mode);
+            }
+        }
+    }
+
+    /// The client's screen says this.
+    pub(super) fn shown(&mut self, mode: Mode) {
+        self.seen = true;
+        self.is(mode);
+    }
+
+    fn is(&mut self, mode: Mode) {
+        let first = !std::mem::replace(&mut self.said, true);
+        let before = self.last.replace(mode);
+        let picked = match self.given {
+            _ if !first => before != Some(mode),
+            // This login can't run what it was given, and the next one may.
+            Some(given) => mode > given || mode < given && mode.only_reads(),
+            None => mode.only_reads(),
+        };
+        if picked {
+            self.chosen = Some(mode);
+        }
+    }
+
+    /// The mode of the session as long as the person hasn't picked another.
+    fn found(&self) -> Option<Mode> {
+        match self.said {
+            true => self.last.max(self.given),
+            false => self.given.or(self.last),
+        }
+    }
+
+    /// Whether only the person may allow a change.
+    pub(super) fn only_reads(&self) -> bool {
+        self.chosen.or(self.found()).is_some_and(Mode::only_reads)
+    }
+
+    /// Settles the mode among the arguments of the next client, once they name its
+    /// conversation. Answers with the options that were added.
+    pub(super) fn settle(
+        &mut self,
+        start: &Start,
+        args: &mut Vec<String>,
+    ) -> &'static [&'static str] {
+        let kind = start.kind;
+        let named = Mode::of(kind, args);
+        let resumes = start.own && resumes(kind, args);
+        // Vapor's own default is decided anew at each start.
+        let found = self.found().filter(|mode| *mode != Mode::Auto);
+        let known = if resumes && kind != ProviderKind::Antigravity
+            || start.own && !mode::left_open(kind, args)
+        {
+            self.chosen
+        } else {
+            self.chosen.or(found).or(start.named)
+        };
+        if Mode::of(kind, start.typed).is_some() || known.is_some() && known == named {
+            return &[];
+        }
+        // A login that couldn't run what it was given left less in the record.
+        let fell_short = self.said && self.last < self.given;
+        let add = match known.filter(|mode| *mode != Mode::Free) {
+            // Codex brings back more than options can say.
+            Some(_) if resumes && kind == ProviderKind::Codex => &[],
+            Some(mode) => {
+                // A client without this mode gets the nearest. The session keeps its own.
+                self.chosen = known;
+                mode.args(kind)
+            }
+            None if start.reviewed && (!resumes || fell_short) => Mode::Auto.args(kind),
+            // The record is newer than an option from an earlier start.
+            None if resumes && self.found().is_some_and(|found| Some(found) != named) => &[],
+            None => return &[],
+        };
+        if named.is_some() {
+            mode::without(kind, args);
+        }
+        args.splice(0..0, add.iter().map(|word| (*word).to_owned()));
+        add
+    }
+}
+
+/// Whether the client goes on with a conversation, which brings its mode back. A fork starts
+/// like a new one.
+fn resumes(kind: ProviderKind, args: &[String]) -> bool {
+    let flags: &[&str] = match kind {
+        ProviderKind::Claude => &["--resume", "-r", "--continue", "-c"],
+        ProviderKind::Codex => &["resume"],
+        ProviderKind::Antigravity => &["--conversation", "--resume", "-r", "--continue", "-c"],
+    };
+    let own = || args.iter().take_while(|arg| *arg != "--");
+    own().any(|arg| flags.contains(&arg.split_once('=').map_or(arg.as_str(), |(name, _)| name)))
+        && !own().any(|arg| arg == "--fork-session")
+}
+
+/// The mode that a client's screen names below its prompt. Without the prompt it says
+/// nothing: a dialog hides both.
+pub(super) fn on_screen(kind: ProviderKind, lines: &[String]) -> Option<Mode> {
+    match kind {
+        ProviderKind::Claude => {
+            let below = |from: usize, start: char| {
+                let rows = lines.get(from..)?;
+                let at = rows
+                    .iter()
+                    .position(|row| row.trim_start().starts_with(start))?;
+                Some(from + at + 1)
+            };
+            let prompt = lines
+                .iter()
+                .rposition(|row| row.trim_start().starts_with('\u{276f}'))?;
+            let foot = below(prompt + 1, '\u{2500}')?;
+            lines[foot..].iter().find_map(|row| {
+                let words = row.trim_start();
+                let said = words.trim_start_matches(['\u{23f8}', '\u{23f5}', '\u{25b6}']);
+                if said.len() == words.len() {
+                    return None;
+                }
+                let said = said.trim_start_matches(['\u{fe0e}', '\u{fe0f}', ' ']);
+                CLAUDE_FOOT
+                    .iter()
+                    .find(|(name, _)| said.starts_with(name))
+                    .map(|(_, mode)| *mode)
+            })
+        }
+        ProviderKind::Antigravity => {
+            let foot = lines.iter().rev().find(|row| !row.trim().is_empty())?;
+            let (before, _) = foot.split_once(" \u{b7} ")?;
+            Mode::antigravity(before.split_whitespace().next_back()?)
+        }
+        // Its record says it at once.
+        ProviderKind::Codex => None,
+    }
+}
+
+/// Seen in Claude Code 2.1.357.
+const CLAUDE_FOOT: [(&str, Mode); 6] = [
+    ("plan mode on", Mode::Plan),
+    ("auto mode on", Mode::Auto),
+    ("accept edits on", Mode::Edit),
+    ("manual mode on", Mode::Ask),
+    ("don't ask on", Mode::Refuse),
+    ("bypass permissions on", Mode::Free),
+];

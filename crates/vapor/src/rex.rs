@@ -6,9 +6,14 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use vapor_os::paths::Platform;
+use vapor_proto::home::Rex;
 
 pub(crate) mod recovery;
 pub(crate) mod settings;
+pub(crate) mod typed;
 
 /// Default macOS Rex.app helper binary path.
 pub const MACOS_REX_APP_BINARY: &str =
@@ -54,6 +59,48 @@ impl RexEnv {
 /// Whether this program runs in a Rex pane.
 pub fn is_inside_rex() -> bool {
     RexEnv::detect().is_inside_rex()
+}
+
+/// Starts Rex when it isn't running. An error says why Rex can't open anything on this computer.
+pub(crate) async fn start() -> Result<(), String> {
+    let program = find_rex_binary();
+    let rex = crate::doctor::ask_rex(program.clone()).await;
+    let fix = match rex {
+        Some(Rex::NotInstalled) => "Get Rex from superlogical.com/rex.",
+        Some(Rex::TooOld) => "Update Rex, and open it again.",
+        Some(Rex::NotRunning) => {
+            match program {
+                _ if Platform::current() == Platform::MacOs => come_forward().await,
+                // Without an app, a server is enough. It stays when this command ends.
+                Some(rex) => ask(&rex, &["server", "start"]).await,
+                None => {}
+            }
+            return Ok(());
+        }
+        // The daemon finds it in a moment, or says what is wrong.
+        Some(Rex::Connected | Rex::Connecting) | None => return Ok(()),
+    };
+    let trouble = rex.and_then(vapor_home::first_run::rex_trouble);
+    let says = trouble.map_or("Rex can't open it.", |(says, _)| says);
+    Err(format!("{says} {fix}"))
+}
+
+/// Brings Rex's window in front of this terminal. Only a Mac does that for a program.
+pub(crate) async fn come_forward() {
+    if Platform::current() == Platform::MacOs {
+        ask(Path::new("/usr/bin/open"), &["-a", "Rex"]).await;
+    }
+}
+
+/// Runs a program that has nothing to say and may take a moment.
+async fn ask(program: &Path, args: &[&str]) {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let _ = tokio::time::timeout(Duration::from_secs(3), command.status()).await;
 }
 
 /// Searches `PATH` and the standard macOS Rex.app bundle location for the `rex` binary.

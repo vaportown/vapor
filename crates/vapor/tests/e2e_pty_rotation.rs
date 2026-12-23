@@ -6279,7 +6279,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         frame: &str,
         tenths: u32,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
-        run_approval_with(label, frame, tenths, false)
+        run_approval_with(label, frame, tenths, false, 200)
     }
 
     fn run_approval_with(
@@ -6287,6 +6287,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         frame: &str,
         tenths: u32,
         redraw: bool,
+        cols: u16,
     ) -> (String, Vec<ApprovalRecord>, Vec<AttentionKind>) {
         let dir = unique_temp_dir(label);
         let cfg = dir.join("cfg");
@@ -6301,7 +6302,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
             .unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId(format!("e2e-{label}"));
-        config.cols = 200;
+        config.cols = cols;
         config.pace = fast_pace();
         config.approvals.mode = ApprovalMode::Auto;
 
@@ -6520,6 +6521,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             samples::CLAUDE_COMMAND_APPROVAL,
             40,
             true,
+            200,
         );
         assert!(captured.contains("DONE keys=[0a]"), "captured:\n{captured}");
         assert_eq!(
@@ -6545,6 +6547,28 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             needs_you.contains(&AttentionKind::Permission),
             "{needs_you:?}"
         );
+    }
+
+    /// Nobody has opened this session's pane, so it has 24 rows. Only the end of the
+    /// request is on the screen.
+    // [queue.unsure]
+    fn real_pty_a_request_taller_than_its_pane_needs_the_person() {
+        let frame = samples::command_request(vapor_vt::ProviderKind::ClaudeCode, 80);
+        let (captured, records, needs_you) =
+            run_approval_with("approval-tall", &frame, 15, false, 80);
+        assert!(captured.contains("DONE keys=[]"), "captured:\n{captured}");
+        assert_eq!(
+            &approval_states(&records)[..2],
+            [ApprovalState::Reviewing, ApprovalState::Escalated],
+            "{records:?}"
+        );
+        assert!(records.iter().all(|r| r.judge.is_none()), "{records:?}");
+        assert_eq!(needs_you, [AttentionKind::Permission]);
+        let said = vapor_vt::encode_osc_7501(
+            vapor_vt::ProgramStatus::Blocked,
+            "Part of the request is off the screen. Review it in the session.",
+        );
+        assert!(captured.contains(&said), "captured:\n{captured}");
     }
 
     /// Claude Code's question about a conversation another account started, or its
@@ -11470,6 +11494,102 @@ cat handoffs/* >> received 2>/dev/null || :
         assert_eq!(limits, ["claude:a"]);
     }
 
+    /// Another client can't know a conversation that nobody could read. It says what the screen
+    /// showed, and "Needs you" asks for the next step until the person types.
+    fn real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client() {
+        if vapor_os::update::is_root() != Some(false) {
+            return; // The superuser can read every file.
+        }
+        let dir = unique_temp_dir("unreadable-conversation");
+        let cwd = dir.to_string_lossy().into_owned();
+        let slug = slug_for_cwd(&cwd);
+        let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
+        fs::create_dir_all(cfg_a.join("projects").join(&slug)).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        write_executable_script(
+            &first,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nlog=\"$CLAUDE_CONFIG_DIR/projects/{slug}/$2.jsonl\"\n\
+                 echo '{}' > \"$log\"\nchmod 000 \"$log\"\ncat '{}'\nsleep 30\n",
+                claude_turn("Move the export to the new interface.", 0)[0],
+                frame_file(&dir, "menu", samples::CLAUDE_LIMIT_MENU),
+            ),
+        );
+        write_executable_script(
+            &second,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 50\n{}\nsleep 0.2\n\
+                 cat '{idle}'\ndd bs=1 count=1 of=typed 2>/dev/null\nsleep 0.6\nexit 0\n",
+                first_handoff_frame(&idle, &working, true),
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
+            .unwrap();
+        let mut codex = make_claude_account("codex:b", "Account B", &cfg_b);
+        codex.provider = ProviderKind::Codex;
+        store.upsert_account(codex).unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+        config.pace = fast_pace();
+        config.primer = false;
+        config.handoff_dir = dir.join("handoffs");
+        let handoff_dir = config.handoff_dir.clone();
+        let asks = |event: &PoolEvent| {
+            matches!(event, PoolEvent::SessionStatus { attention: Some(a), .. }
+                if a.kind == AttentionKind::Error)
+        };
+        let (events, sink) = event_log();
+        let (keys, typed) = mpsc::channel();
+        let screen = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
+                let script = if account.provider == ProviderKind::Codex {
+                    &second
+                } else {
+                    &first
+                };
+                spec.program = script.to_string_lossy().into_owned();
+                spec
+            })
+            .with_event_callback(move |event| {
+                if asks(&event) {
+                    keys.send(b"x".to_vec()).unwrap();
+                }
+                sink(event);
+            })
+            .run_with_writer(screen.clone(), Some(typed))
+            .unwrap();
+        let events = events.lock().unwrap();
+        let screen = format!("{}\n{events:?}", screen.as_string());
+        assert_eq!(outcome.exit_code, 0, "{screen}");
+        let [receipt] = outcome.handoff_receipts.as_slice() else {
+            panic!("expected one move:\n{screen}")
+        };
+        let bundle = committed_bundle(&handoff_dir, receipt);
+        assert!(vapor_providers::stage::left_unread(&bundle), "{bundle:?}");
+        assert_eq!(fs::read(dir.join("typed")).unwrap(), b"x", "{screen}");
+        // A key at a limit repeats the last report, so the item itself can come twice.
+        let asked = events.iter().position(asks).unwrap();
+        let mut later = events[asked..].iter().skip_while(|event| {
+            !matches!(
+                event,
+                PoolEvent::SessionStatus {
+                    attention: None,
+                    ..
+                }
+            )
+        });
+        assert!(
+            later.next().is_some(),
+            "the item stayed after the person typed: {events:?}"
+        );
+        assert!(!later.any(asks), "the item came back: {events:?}");
+    }
+
     /// `vapor claude --continue` and `vapor claude --resume` open a conversation of the login
     /// that they start on. The next login doesn't hold it, so its client says so and ends. A
     /// session that was opened like this still moves at its limit.
@@ -12232,6 +12352,7 @@ exit 8
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
+        real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_codex_login_that_asks_about_hooks_is_named_with_its_question,
@@ -12362,6 +12483,7 @@ exit 8
         real_pty_rotation_resumes_the_fork_a_session_made,
         real_pty_rotation_records_a_placement_it_keeps,
         real_pty_escalates_a_hard_floor_command_without_a_key,
+        real_pty_a_request_taller_than_its_pane_needs_the_person,
         real_pty_rotation_reports_a_limit_after_enter_without_another_redraw,
         real_pty_answers_the_replacements_folder_question_with_arrow_then_enter,
         real_pty_rotation_reports_the_paid_choice_returned_after_enter,
