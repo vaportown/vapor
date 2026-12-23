@@ -124,8 +124,14 @@ pub fn parse_rate_limits_response(
 
     let (five_hour, weekly) = bucket.map(parse_quota_pair).unwrap_or_default();
 
-    let available_credits = parse_available_credits(val, observed_at_secs);
-    let earned_reset_available = !available_credits.is_empty() && rate_limit_reached;
+    let resets = &val["rateLimitResetCredits"];
+    let available_credits = parse_available_credits(&resets["credits"], observed_at_secs);
+    // Codex can return just the count when the details fail to load. A claim still needs
+    // a credit ID, and a list that did load takes precedence over the count.
+    let count_only =
+        resets["credits"].is_null() && resets["availableCount"].as_u64().is_some_and(|n| n > 0);
+    let earned_reset_available =
+        rate_limit_reached && (count_only || !available_credits.is_empty());
 
     let groups = val
         .get("rateLimitsByLimitId")
@@ -215,10 +221,7 @@ fn percent_to_basis_points(pct: f64) -> BasisPoints {
 }
 
 fn parse_available_credits(val: &Value, observed_at_secs: u64) -> Vec<CodexResetCredit> {
-    let Some(credits_obj) = val.get("rateLimitResetCredits").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let Some(credits_arr) = credits_obj.get("credits").and_then(Value::as_array) else {
+    let Some(credits_arr) = val.as_array() else {
         return Vec::new();
     };
 
@@ -798,9 +801,17 @@ pub fn claim_codex_reset_sync(
         });
     }
     let Some(credit) = credit else {
+        let (status, reason) = if reading.usage.earned_reset_available {
+            (
+                ClaimResetStatus::NotClaimed,
+                "Codex reported a free reset without its details. Refresh usage.",
+            )
+        } else {
+            (ClaimResetStatus::NotOffered, "no reset credit available")
+        };
         return Ok(CodexClaimOutcome {
-            status: ClaimResetStatus::NotOffered,
-            reason: Some("no reset credit available".to_string()),
+            status,
+            reason: Some(reason.into()),
             reason_code: None,
             updated_usage: Some(reading.usage),
             idempotency_key: None,
@@ -1819,6 +1830,72 @@ mod tests {
         let path = dir.join(name);
         vapor_test_support::write_executable(&path, body, 0o755);
         path
+    }
+
+    #[test]
+    fn only_a_positive_reset_count_can_stand_in_for_missing_details_at_a_limit() {
+        for (credits, available) in [
+            (json!({"availableCount": 1}), true),
+            (json!({"availableCount": 0}), false),
+            (json!({"availableCount": -1}), false),
+            (json!({"availableCount": 1.5}), false),
+            (json!({"availableCount": "1"}), false),
+            (json!({"availableCount": 1, "credits": []}), false),
+            (
+                json!({"availableCount": 1, "credits": [{"status": "redeemed"}]}),
+                false,
+            ),
+        ] {
+            for allowed in [true, false] {
+                let reply = json!({
+                    "ordinaryUsageAllowed": allowed,
+                    "rateLimitResetCredits": credits,
+                });
+                let reading = parse_rate_limits_response(&reply, 100).unwrap();
+                assert_eq!(reading.usage.earned_reset_available, available && !allowed);
+                assert!(reading.available_credits.is_empty());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reset_count_without_an_id_never_starts_a_claim() {
+        let dir = test_dir();
+        let journal = dir.join("codex-resets.json");
+        let bin = write_mock_codex(
+            &dir,
+            "count-only",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) out='{}' ;;
+    *'"method":"account/read"'*) out='{"account":{"type":"chatgpt","accountId":"test"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        out='{"ordinaryUsageAllowed":false,"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":500000}},"rateLimitResetCredits":{"availableCount":2,"credits":null}}' ;;
+    *) exit 1 ;;
+    esac
+    echo "{\"id\":$id,\"result\":$out}"
+done
+"#,
+        );
+        let outcome = claim_codex_reset_sync(
+            bin.to_str().unwrap(),
+            None,
+            "codex:test",
+            &journal,
+            100,
+            Duration::from_secs(5),
+            ClaimRequester::Unattended,
+        )
+        .unwrap();
+        assert_eq!(outcome.status, ClaimResetStatus::NotClaimed);
+        assert!(outcome.updated_usage.unwrap().earned_reset_available);
+        assert!(outcome.idempotency_key.is_none());
+        assert!(!journal.exists());
     }
 
     #[cfg(unix)]

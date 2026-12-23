@@ -216,6 +216,7 @@ impl Bench {
             id: "claude:sam@example.com".into(),
             client: Client::Claude,
             name: "sam@example.com".into(),
+            code: "sam".into(),
             plan: None,
             state: LoginState::Ready,
             windows: vec![Window {

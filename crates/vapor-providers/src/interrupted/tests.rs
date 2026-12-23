@@ -2143,8 +2143,7 @@ fn a_claude_usage_limit_stands_while_only_the_client_writes() {
             "the notice of the client's own wait",
             vec![claude(
                 4_900,
-                json!({"type":"system","subtype":"informational",
-                       "content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
+                json!({"type":"system","subtype":"informational","content":"Usage limit reached \u{b7} set to continue automatically at 6pm"}),
             )],
         ),
         (
@@ -2153,8 +2152,7 @@ fn a_claude_usage_limit_stands_while_only_the_client_writes() {
                 turn_note(4_000, "turn_duration"),
                 claude(
                     3_000,
-                    json!({"type":"queue-operation","operation":"enqueue",
-                           "content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
+                    json!({"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}),
                 ),
             ],
         ),
@@ -2162,8 +2160,7 @@ fn a_claude_usage_limit_stands_while_only_the_client_writes() {
             "the entry of the limit menu",
             vec![claude(
                 3_000,
-                json!({"type":"system","subtype":"local_command",
-                       "content":"<command-name>/rate-limit-options</command-name>"}),
+                json!({"type":"system","subtype":"local_command","content":"<command-name>/rate-limit-options</command-name>"}),
             )],
         ),
     ] {
@@ -3251,4 +3248,33 @@ fn around() -> impl Strategy<Value = u64> {
 /// A time within the eight hours after the fixture failure.
 fn after() -> impl Strategy<Value = u64> {
     (0u64..8 * 3_600_000).prop_map(|ms| NOW_MS + ms)
+}
+
+#[test]
+fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
+    use vapor_proto::ProviderKind::*;
+    let said = |at| {
+        json!({"type":"assistant", "timestamp":stamp(at),
+        "message":{"content":[{"type":"text","text":"ok"}]}})
+    };
+    let mut failure = said(NOW_MS);
+    failure["isApiErrorMessage"] = json!(true);
+    let mut helper = said(NOW_MS);
+    helper["isSidechain"] = json!(true);
+    let before = lines(&[said(NOW_MS - 1), failure, helper]);
+    assert_eq!(first_answer_ms(Claude, &before, NOW_MS), None);
+    let after = before + &lines(&[said(NOW_MS + 1), said(NOW_MS + 2)]);
+    assert_eq!(first_answer_ms(Claude, &after, NOW_MS), Some(NOW_MS + 1));
+    let prompt = codex(0, json!({"type":"user_message","message":"go"}));
+    let answer = codex(0, json!({"type":"agent_message","message":"ok"}));
+    assert_eq!(first_answer_ms(Codex, &lines(&[prompt]), NOW_MS), None);
+    assert_eq!(
+        first_answer_ms(Codex, &lines(&[answer]), NOW_MS),
+        Some(NOW_MS)
+    );
+    let response = json!({"created_at":stamp(NOW_MS), "source":"MODEL", "type":"PLANNER_RESPONSE","status":"DONE","content":"ok"});
+    assert_eq!(
+        first_answer_ms(Antigravity, &lines(&[response]), NOW_MS),
+        Some(NOW_MS)
+    );
 }
