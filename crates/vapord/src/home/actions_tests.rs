@@ -281,6 +281,37 @@ async fn a_start_without_a_login_leaves_its_key_free() {
 }
 
 #[tokio::test]
+async fn a_start_on_a_chosen_login_never_becomes_one_on_another() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    let on = |login: &str| NewSession {
+        login: Some(login.into()),
+        ..session(&login.replace(':', "-"), "Fix the build")
+    };
+    // The other login has room for it, and it isn't the one that the person chose.
+    let no = begin(&state, on("claude:gone")).await.unwrap_err();
+    assert_eq!(no.0, Refusal::Gone);
+    assert!(rex.lock().unwrap().is_empty());
+    assert_eq!(state.get_task("claude-gone"), None);
+
+    assert_eq!(begin(&state, on("claude:a")).await.unwrap(), "claude-a");
+    let mut task = state.get_task("claude-a").unwrap();
+    assert_eq!(task.facets[FIRST_LOGIN], "claude:a");
+    assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+
+    // It never got a conversation, so it comes back as a prompt for the same login.
+    task.state = TaskState::Exited;
+    state.hold_tasks().upsert(task);
+    let HomeReply::Draft { choice, .. } = open(&state, "claude-a".into(), None).await.unwrap()
+    else {
+        panic!("expected the prompt")
+    };
+    assert_eq!(choice.login.as_deref(), Some("claude:a"));
+}
+
+#[tokio::test]
 async fn a_start_goes_on_when_nobody_waits_for_it() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;

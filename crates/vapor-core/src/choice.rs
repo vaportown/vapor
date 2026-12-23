@@ -206,6 +206,22 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_login_is_another_choice_and_never_the_default() {
+        let mut choices = Home::empty().choices;
+        let opus = model(Family::Opus, Effort::High);
+        let on_b = Choice {
+            login: Some("claude:b".into()),
+            ..opus.clone()
+        };
+        assert!(!same(&opus, &on_b));
+        remember(&mut choices, &opus);
+        remember(&mut choices, &on_b);
+        assert_eq!(choices.recent, [on_b.clone(), opus.clone()]);
+        make_default(&mut choices, &on_b);
+        assert_eq!(choices.default, opus);
+    }
+
+    #[test]
     fn a_start_puts_its_choice_and_its_folder_first() {
         let mut choices = Home::empty().choices;
         let in_folder = |choice: Choice, folder: &str| Choice {

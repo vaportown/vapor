@@ -2979,6 +2979,25 @@ mod tests {
     }
 
     #[test]
+    fn a_record_can_name_the_login_that_its_session_starts_on() {
+        let first = |facets: serde_json::Value| {
+            let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": facets,
+            }))
+            .unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, &task);
+            config.first_login.map(|login| login.0)
+        };
+        assert_eq!(first(serde_json::json!({})), None);
+        let named = serde_json::json!({ vapor_proto::FIRST_LOGIN: "claude:b" });
+        assert_eq!(first(named).as_deref(), Some("claude:b"));
+    }
+
+    #[test]
     fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 40, u32::MAX]
             .into_iter()

@@ -1156,6 +1156,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chosen_login_counts_while_vapor_has_it_and_it_runs_the_model() {
+        let mut home = sample();
+        let id = |home: &Home, client: Client| {
+            let login = home.usage.logins.iter().find(|l| l.client == client);
+            login.unwrap().id.clone()
+        };
+        let (claude, codex) = (id(&home, Client::Claude), id(&home, Client::Codex));
+        let on = |login: &str| Pick {
+            login: Some(login.into()),
+            ..Pick::default()
+        };
+        let pick = on(&claude);
+        assert_eq!(pick.choice(&home).login, Some(claude.clone()));
+        assert!(!pick.differs(&home), "a login never becomes the default");
+        assert_eq!(Pick::after(&pick.choice(&home)).login, None);
+        assert_eq!(on(&codex).choice(&home).login, None, "it can't run Opus");
+        let mission = Pick {
+            target: Some(Target::Mission),
+            ..pick.clone()
+        };
+        assert_eq!(mission.choice(&home).login, None);
+
+        // Enter starts it only on this login. Another one with room doesn't help.
+        let mut full = home.clone();
+        let login = full.usage.logins.iter_mut().find(|l| l.id == claude);
+        login.unwrap().state = LoginState::Empty;
+        assert_eq!(refusal(&Pick::default(), &full, &CX), None);
+        assert_eq!(
+            refusal(&pick, &full, &CX).as_deref(),
+            Some("Claude A has no room for Opus.")
+        );
+
+        home.choices.recent = vec![pick.choice(&home)];
+        let again = recent(&home);
+        assert_eq!(
+            again.len(),
+            1,
+            "the default without the login is another one"
+        );
+        let mut tab = Pick::default();
+        tab.turn(&home);
+        assert_eq!(tab.choice(&home).login, Some(claude.clone()));
+        let mut taken = Pick::default();
+        taken.take(&Word::Again(again[0].clone()), &home);
+        assert_eq!(taken.choice(&home).login, Some(claude.clone()));
+        home.usage.logins.retain(|login| login.id != claude);
+        assert!(recent(&home).is_empty(), "the login is gone");
+        assert_eq!(pick.choice(&home).login, None);
+    }
+
+    #[test]
     fn a_client_picks_its_own_model_or_the_first_one_it_has() {
         let mut home = sample();
         let pick = |home: &Home, client| {

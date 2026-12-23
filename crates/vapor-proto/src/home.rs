@@ -1408,10 +1408,10 @@ mod tests {
                 login: None,
             },
         };
-        assert_eq!(
-            serde_json::to_string(&start).unwrap(),
-            r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#
-        );
+        let line = r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#;
+        assert_eq!(serde_json::to_string(&start).unwrap(), line);
+        // An earlier version saved choices like this one, without a login.
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
         let answer = HomeRequest::Answer {
             need: "n".into(),
             seen: "s".into(),

@@ -16949,6 +16949,39 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert!(runner.transport.snapshot().unwrap().leases.is_empty());
     }
 
+    #[test]
+    fn a_session_starts_on_the_chosen_login_or_not_at_all() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        let sol = |id| (id, "sol", "gpt-6.2-sol", &[][..]);
+        offers(home.path(), &["codex:a", "codex:b", "codex:c"].map(sol));
+        let session = |first: &str| {
+            let store = LocalPoolStore::in_memory();
+            for id in ["codex:a", "codex:b", "codex:c"] {
+                store
+                    .upsert_account(codex_account(id, id, home.path(), false))
+                    .unwrap();
+            }
+            let mut config = picked_codex(home.path(), Family::Sol);
+            config.first_login = Some(AccountId(first.into()));
+            PtySessionRunner::new(config, store)
+        };
+        for id in ["codex:a", "codex:b", "codex:c"] {
+            let runner = session(id);
+            let lease = runner.acquire(asks(&runner.config), None).unwrap().unwrap();
+            assert_eq!(lease.account_id.0, id);
+        }
+        let runner = session("codex:b");
+        let held = AccountId("codex:b".into());
+        runner.transport.hold_account(&held, "x".into()).unwrap();
+        assert_eq!(runner.acquire(asks(&runner.config), None).unwrap(), None);
+        let why = runner.lease_and_spawn().err().unwrap();
+        assert!(
+            why.starts_with("You chose codex:b for this session. ") && why.contains("(1 held)"),
+            "{why}"
+        );
+    }
+
     /// Saves what these logins of one client answered: the family, the release, and the levels.
     fn offers(home: &Path, answers: &[(&str, &str, &str, &[&str])]) {
         let mut lists = serde_json::json!({});
