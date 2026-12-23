@@ -31,7 +31,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - Vapor's service could stop answering for good while it answered a client's question about a folder. It doesn't any more.
 - When Claude Code reports a dialog, a limit, or the end of its turn and Vapor sees nothing of it, Vapor has it draw its screen again.
 - A session could stand at its limit beside a login with room, because Claude Code drew a line in the moment of the switch, or because one start failed. Vapor tries again, and the pane names the login. If that login doesn't trust a folder from `--add-dir`, the session moves without the folder, and the pane says so.
-- A menu in Claude Code, or words that Vapor had typed for a session, could wait until you came, because the client passed over Vapor's key. Vapor waits until the client takes keys, and tells you if its words still stand there after a minute.
+- A menu in Claude Code, or words that Vapor had typed for a session, could wait until you came, because the client passed over Vapor's Enter. Vapor presses it again. If its words still stand there after a minute, **Needs you** says so.
 - `vapor claude --resume` and `--continue` could open a conversation that a running session had open, and both wrote into it. They name that session instead.
 - A Codex conversation that the next login can't read goes on in a new one. A long turn could make a session open another conversation at a switch, and doesn't any more.
 - When a pane got wider, the highlight of a long request could move from “Show all” to “Allow once”. It stays on the same answer.
