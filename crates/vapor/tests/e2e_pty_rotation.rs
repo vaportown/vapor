@@ -7172,6 +7172,10 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
                 fs::write(start, b"go\n").unwrap();
             }
             wait("ENTER_PROMPT");
+            if dismiss {
+                // Until the session has read the editor, Escape and the next key are one Alt key.
+                wait("\x1b]7501;state=idle");
+            }
             tx.send(format!("{request}\r").into_bytes()).unwrap();
             if approve {
                 wait("what to do differently (esc)");
