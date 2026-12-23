@@ -177,6 +177,20 @@ fn a_shortened_conversation_or_an_answer_without_numbers_says_that_something_is_
     assert_eq!((zeros.len(), zeros[0].tokens), (1, None));
 }
 
+#[test]
+fn a_fast_answer_costs_more_than_its_tokens_say() {
+    let usual = claude_row("req-1", "a");
+    let mut fast = usual.clone();
+    fast["message"]["usage"]["speed"] = json!("fast");
+    let answers = read(Writer::Claude, &[fast.clone(), fast]);
+    let [first, more, again @ ..] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(first, &read(Writer::Claude, &[usual])[0]);
+    assert_eq!((more.tokens, &more.model), (None, &first.model));
+    assert_eq!(again, [first.clone(), more.clone()]);
+}
+
 /// One call that shortens a conversation: the model, what it was asked, and what came.
 fn call(name: &str, came: Value) -> [Value; 3] {
     let row = |uuid: String, parent: String, attachment: Value| json!({"uuid": uuid, "parentUuid": parent, "timestamp": NOON, "attachment": attachment});

@@ -215,6 +215,7 @@ struct ClaudeUsage {
     iterations: Option<Vec<ClaudeUsage>>,
     /// Who took such a call, when it isn't clear.
     model: Option<String>,
+    speed: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +249,14 @@ fn known(tokens: Tokens) -> Option<Tokens> {
 /// of calls leave out a model that declined before another one answered, one that gave advice,
 /// and a call that shortened the conversation. Now and then all of them are 0.
 fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> Vec<Answer> {
+    // Trail only knows what the usual speed costs, so there is something missing.
+    let fast = usage.speed.as_deref() == Some("fast");
+    let more = fast.then(|| Answer {
+        id: id("claude", &format!("{name}/fast")),
+        at,
+        model: model.into(),
+        tokens: None,
+    });
     let mut calls = usage.iterations.take().unwrap_or_default();
     if calls.is_empty() {
         calls.push(usage);
@@ -274,7 +283,7 @@ fn claude_answers(name: &str, at: u64, model: &str, mut usage: ClaudeUsage) -> V
         model: other.unwrap_or_else(|| model.into()),
         tokens: known(tokens),
     };
-    sums.into_iter().map(answer).collect()
+    sums.into_iter().map(answer).chain(more).collect()
 }
 
 fn claude(line: &str) -> Option<Vec<Answer>> {
