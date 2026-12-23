@@ -528,7 +528,7 @@ proptest! {
                 }
                 prop_assert_eq!(&lines[row], &second.line(row), "{:?}", control);
                 // The screen may not know of dim ink, but never calls other ink dim.
-                let mut dim = second.screens[second.shown][row][state.dim.0..state.dim.1].iter().flatten();
+                let mut dim = second.screens[second.shown][row][state.dim()].iter().flatten();
                 prop_assert!(dim.all(|(text, dim)| text == " " || *dim), "{:?}", control);
                 let goes_on = |col: usize| second.screens[second.shown][row][col].is_none();
                 for (col, cell) in cells.iter().enumerate() {
