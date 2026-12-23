@@ -4803,6 +4803,72 @@ mod tests {
     }
 
     #[test]
+    fn person_reply_goes_in_later_when_its_keys_stayed_back() {
+        let (mut inbox, start) = reply_ready();
+        let text = || InboxAction::Type(RAW.as_bytes().to_vec());
+        assert_eq!(blind(&mut inbox, quiet(start, IDLE_SETTLE)), text());
+        // Output came in with the key, so nothing was written.
+        inbox.withheld();
+        let later = IDLE_SETTLE + Duration::from_millis(1);
+        assert_eq!(blind(&mut inbox, quiet(start, later)), InboxAction::Nothing);
+        let again = later + IDLE_SETTLE;
+        assert_eq!(blind(&mut inbox, quiet(start, again)), text());
+        let due = again + ENTER_DELAY;
+        for _ in 0..2 {
+            assert_eq!(
+                inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| true),
+                enter()
+            );
+            inbox.withheld();
+        }
+        assert_eq!(
+            inbox.tick(drafted(start, due), &TermModes::default(), &mut |_| true),
+            enter()
+        );
+        let mut works = quiet(start, due + ENTER_DELAY);
+        works.working = true;
+        assert_eq!(blind(&mut inbox, works), settled(REPLY, InboxSettle::SENT));
+    }
+
+    #[test]
+    fn person_reply_whose_keys_stayed_back_never_waits_for_another_prompt() {
+        for entering in [false, true] {
+            for i in 0..4 {
+                let (mut inbox, start) = reply_ready();
+                assert!(matches!(
+                    blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                    InboxAction::Type(_)
+                ));
+                let mut frame = quiet(start, IDLE_SETTLE);
+                if entering {
+                    frame = drafted(start, IDLE_SETTLE + ENTER_DELAY);
+                    let shown = &mut |_: &str| true;
+                    assert_eq!(inbox.tick(frame, &TermModes::default(), shown), enter());
+                }
+                inbox.withheld();
+                match i {
+                    0 => frame.working = true,
+                    1 => frame.clear_to_submit = false,
+                    2 if entering => frame.now += ANSWER_GRACE,
+                    2 => frame.at_empty_prompt = false,
+                    _ => frame.last_typed_ms = Some(frame.now_ms),
+                }
+                let outcome = if entering {
+                    InboxSettle::LEFT_IN_EDITOR
+                } else {
+                    INBOX_REFUSED
+                };
+                assert_eq!(
+                    blind(&mut inbox, frame),
+                    settled(REPLY, outcome),
+                    "entering: {entering}, case {i}"
+                );
+                assert!(!inbox.holding());
+            }
+        }
+    }
+
+    #[test]
     fn person_reply_does_not_submit_a_different_draft_or_after_rotation() {
         for i in 0..5 {
             let (mut inbox, start) = reply_ready();
