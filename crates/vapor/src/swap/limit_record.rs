@@ -6,12 +6,12 @@ use super::*;
 use vapor_proto::{BasisPoints, LimitKind, LimitProgress, home::Effort};
 
 pub(super) struct Current {
-    input: Arc<InputProgress>,
+    router: InputRouter,
     deadline: Option<Instant>,
     facts: LimitProgress,
     since_ms: u64,
+    /// The keys that had come when the limit was seen.
     generation: u64,
-    started: Instant,
     first_key_ms: Option<u64>,
     status: Option<PoolEvent>,
     next: Instant,
@@ -53,14 +53,11 @@ fn kind(active: &LivePty) -> Option<LimitKind> {
 impl Current {
     // An answer can precede a key but reach us later, after the writer scan.
     fn note_input(&mut self) {
-        if self.first_key_ms.is_none()
-            && self.input.selections_read.load(Ordering::SeqCst) != self.generation
-        {
-            let elapsed = self.started.elapsed().as_millis() as u64;
-            let typed = self.input.last_typed_ms.load(Ordering::Relaxed);
+        if self.first_key_ms.is_none() && !self.router.input_current(self.generation) {
+            let ago = self.router.since_last_typed().unwrap_or_default();
             self.first_key_ms = Some(
                 unix_ms(SystemTime::now())
-                    .saturating_sub(elapsed.saturating_sub(typed))
+                    .saturating_sub(ago.as_millis() as u64)
                     .max(self.since_ms),
             );
             self.facts.person_typed = true;
@@ -143,11 +140,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 kind: kind(active),
                 ..Default::default()
             },
-            input: selection.router.input.clone(),
+            router: selection.router.clone(),
             deadline: None,
             since_ms,
             generation: selection.generation,
-            started: selection.router.started,
             first_key_ms: None,
             status: None,
             next: Instant::now(),

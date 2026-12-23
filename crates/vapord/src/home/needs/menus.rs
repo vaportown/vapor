@@ -263,7 +263,7 @@ impl Menus {
         }
     }
 
-    pub(crate) fn forget(&self, session: &str) {
+    pub(super) fn forget(&self, session: &str) {
         self.lock().remove(session);
     }
 }
@@ -369,7 +369,7 @@ mod tests {
         Some(Menu {
             id,
             text: text.into(),
-            detail: None,
+            ..Menu::default()
         })
     }
 

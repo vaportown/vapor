@@ -270,23 +270,26 @@ pub fn is_account_eligible(
     has_queued_images: bool,
     now_secs: u64,
 ) -> bool {
-    if account.readiness != AccountReadiness::Ready || account_limit(account, now_secs) {
-        return false;
-    }
-    if let Some(slot) = vapor_proto::ExclusiveSlotMeta::from_record(account)
-        && slot.state != vapor_proto::ExclusiveSlotState::Active
-    {
-        return false;
-    }
-    if exclude.contains(&account.id) {
-        return false;
-    }
-    if let Some(pinned) = &account.pinned_host
-        && pinned != host_id
-    {
-        return false;
-    }
-    !(has_queued_images && !account.supports_images)
+    account.readiness == AccountReadiness::Ready
+        && !account_limit(account, now_secs)
+        && admits(account, host_id, exclude, has_queued_images)
+}
+
+/// Whether `account` could run the session if it had room.
+pub(crate) fn admits(
+    account: &AccountRecord,
+    host_id: &HostId,
+    exclude: &[AccountId],
+    has_queued_images: bool,
+) -> bool {
+    let slot = vapor_proto::ExclusiveSlotMeta::from_record(account);
+    slot.is_none_or(|slot| slot.state == vapor_proto::ExclusiveSlotState::Active)
+        && !exclude.contains(&account.id)
+        && account
+            .pinned_host
+            .as_ref()
+            .is_none_or(|pin| pin == host_id)
+        && (account.supports_images || !has_queued_images)
 }
 
 #[cfg(test)]

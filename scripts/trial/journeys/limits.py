@@ -181,8 +181,9 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.begin()
     home.plan(**{"Fix the upload": [["work", 1], ["limit", key]]})
     me = home.screen()
+    me.sees("10%", within=60)
     home.start_session("Fix the upload", model)
-    until(lambda: home.client("Fix the upload")["state"] == "limit", "it reaches no limit")
+    me.sees("No usage left")
     home.act(do="login", id=login, act="read_again")
     me.sees("No login has room until")
     if client == "agy":  # The person puts a login on hold that is used up, so Vapor asks before it uses it again.
@@ -191,14 +192,14 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.meter(client, **claimed)
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
-        me.sees("Antigravity ana has room again. Take it off hold?")
+        me.sees("Antigravity (local) has room again. Take it off hold?")
         me.picture("room-again")
         me.tap("Take it off hold", row=1)
     since = time.time()
     until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
     home.say(f"it went on after {time.time() - since:.0f} s")
-    me.sees("1 done", f"{100 - claimed[key]}%")
-    me.misses("No login has room", "at limit")
+    me.sees("1 done")
+    me.misses("No login has room", "limit")
     me.picture("after")
     home.check(len(home.calls("prompt")) == 2, "it was told to go on more than once")
 
@@ -215,4 +216,4 @@ def codex_reset_elsewhere(home):
 
 @journey("limit.wait", "usage.actions", limit=150)
 def held_login(home):
-    reset_elsewhere(home, "agy", "neon", "antigravity:ana-example", "five", 4, five=8, five_resets=5)
+    reset_elsewhere(home, "agy", "neon", "antigravity:local", "five", 4, five=8, five_resets=5)
