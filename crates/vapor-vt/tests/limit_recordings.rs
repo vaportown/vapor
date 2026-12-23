@@ -338,7 +338,8 @@ fn claude_says_above_the_editor_that_it_pays() {
             );
             screen
         };
-        let above = format!("{notice:>1$}", cols - 2);
+        let ending = |before: usize| format!("{notice:>0$}", cols - before);
+        let above = ending(2);
         let pays = |screen: &VtScreen| {
             screen
                 .claude_limit_notice()
@@ -351,7 +352,7 @@ fn claude_says_above_the_editor_that_it_pays() {
         assert_eq!(pays(&rests), says, "{cols} {notice}");
         assert_eq!(rests.claude_rests_on_credits(), says, "{cols} {notice}");
         // The same words elsewhere in that row are the conversation's.
-        for elsewhere in [format!("{notice:>1$}", cols - 3), format!("  {notice} So.")] {
+        for elsewhere in [ending(3), format!("  {notice} So.")] {
             assert!(!pays(&screen(&elsewhere, true)), "{cols} {elsewhere}");
         }
     }
