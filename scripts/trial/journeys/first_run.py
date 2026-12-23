@@ -6,9 +6,9 @@ from home import comes, until
 from journeys import journey
 
 
-@journey("usage.first-run", limit=150)
+@journey("usage.first-run", "settings.first-run", limit=150)
 def nothing_installed(home):
-    """No client is there. Vapor notices when one comes, somebody signs in to it, and the first session starts."""
+    """No client is there. Vapor notices when one comes, somebody signs in to it, turns the summaries off, and the first session starts."""
     home.begin(new=True)
     me = home.screen()
     me.sees("Add a login to start your first session.", "Claude Code", "Codex", "Antigravity", "not installed")
@@ -19,13 +19,16 @@ def nothing_installed(home):
     me.tap("Sign in to Claude Code")
     home.front("Paste code here", within=30, picture="signs-in")
     home.app.key("enter")
-    me.sees("Should Vapor write a short summary of each part of a session?", within=40)
+    me.sees("Vapor does these by itself.", "Keep these", within=40)
     me.picture("signed-in")
 
     def tabs():
         return [name for _, _, tabs in home.app.tree() for _, name, _ in tabs]
     home.check(comes(lambda: not any("login" in name for name in tabs()), 8), f"the tab of the finished sign-in stays: {tabs()}", finding=53)
-    me.tap("No")
+    me.tap("Summarize sessions")
+    me.sees("[ ] Summarize sessions", "[✓] Claim usage resets")
+    me.picture("one-off")
+    me.tap("Keep these")
     me.sees("Cmd+J")
     me.tap("No")
     me.sees("Describe the work", "Opus")
@@ -36,7 +39,7 @@ def nothing_installed(home):
     home.check("summary" not in [r["is"] for r in home.calls()], "it writes summaries although the person said no")
 
 
-@journey("usage.first-run", "prompt.start", "sessions.open", limit=120)
+@journey("usage.first-run", "settings.first-run", "prompt.start", "sessions.open", limit=120)
 def three_clients(home):
     for client in ("claude", "codex", "agy"):
         home.login(client)
@@ -45,9 +48,9 @@ def three_clients(home):
     me.sees("Add Claude Code, Codex, and Antigravity", "signed in")
     me.picture("three-clients")
     me.key("enter")
-    me.sees("Should Vapor write a short summary of each part of a session?")
-    me.picture("summaries")
-    me.tap("Write summaries")
+    me.sees("Vapor does these by itself.", "Keep these")
+    me.picture("list")
+    me.key("enter")
     me.sees("Should Cmd+J bring you to Vapor from anywhere in Rex?")
     me.picture("key")
     me.tap("Add the key")
@@ -74,10 +77,12 @@ def one_client(home):
     me.sees("Fix the upload")
     me.picture("one-client")
     me.tap("Add Codex")
-    # Claude writes the summaries, so nobody is asked about them before it is signed in.
+    me.sees("Vapor does these by itself.", "Fix the upload")
+    me.picture("list")
+    me.tap("Keep these")
     me.sees("Should Cmd+J", "Fix the upload")
     me.tap("No")
-    me.misses("Should Cmd+J", "Should Vapor write a short summary")
+    me.misses("Should Cmd+J", "Vapor does these by itself.")
     me.sees("Fix the upload", "Add a login…")
     me.picture("ready")
     me.key("enter")

@@ -53,7 +53,7 @@ def chapters(home):
     # Sonnet 5.6 is what the name stands for, and Trail has no price for it yet, so this client is an older one.
     home.login("claude", models={"sonnet": "claude-sonnet-5-5"})
     home.begin()
-    home.act(do="summaries", on=True)
+    home.act(do="set", to={"summarize-sessions": True})
     time.sleep(2)  # Vapor leaves out what began before the yes, and it counts in whole seconds.
     home.plan(**{"Fix the upload": [["work", 2], ["say", "The retry starts before the lock is released."]]})
     me = home.screen()
