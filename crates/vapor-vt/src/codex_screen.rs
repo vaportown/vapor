@@ -1684,6 +1684,18 @@ fn read_pane_at_width(lines: &[String], columns: Option<usize>) -> Reading {
     }
 }
 
+/// Whether only the conversation above the empty editor says that the limit was reached. Codex
+/// shows an old refusal again when it opens a conversation that stopped there.
+#[must_use]
+pub fn codex_limit_in_history(lines: &[String]) -> bool {
+    !workspace_limit_picker(lines)
+        && !reserve_picker(lines)
+        && limit_advice(lines).is_none()
+        && editor(lines).is_some_and(|editor| {
+            editor.empty && !editor.reserve && limit_notice_above(lines, editor.row)
+        })
+}
+
 /// Reads the bottom of a Codex screen, whether single-pane or split with a side thread (`│`).
 ///
 /// A usage limit can appear above an empty editor, above a model suggestion,

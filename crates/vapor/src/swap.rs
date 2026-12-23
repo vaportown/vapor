@@ -952,7 +952,11 @@ impl LivePty {
                 index_metadata,
             },
         )?;
-        let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
+        let opens = match provider {
+            ProviderKind::Claude => claude::opens_conversation(&spec.argv),
+            ProviderKind::Codex => codex::only_opens(&spec.argv),
+            ProviderKind::Antigravity => false,
+        };
         pty.opening_history = opens.then_some(0);
         pty.launch_notice = notice;
         Ok(pty)
@@ -1974,13 +1978,22 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if self.only_opened()
-            && state == ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
-            && vapor_vt::claude_limit_in_history(&self.screen.visible_lines())
-        {
-            return ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
+        if !self.only_opened() {
+            return state;
         }
-        state
+        match state {
+            ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+                if vapor_vt::claude_limit_in_history(&self.screen.visible_lines()) =>
+            {
+                ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
+            }
+            ScreenClassification::Codex(CodexState::UsageLimitRefusal)
+                if vapor_vt::codex_limit_in_history(&self.screen.visible_lines()) =>
+            {
+                ScreenClassification::Codex(CodexState::EmptyInputBox)
+            }
+            _ => state,
+        }
     }
 
     fn delivery_refusal(&self, typed: bool, entered: bool) -> Option<PromptDelivery> {
