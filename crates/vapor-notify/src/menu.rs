@@ -12,7 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PATH: &str = "/v2/permission-menu";
+/// Use a separate route so wrappers that ignore expiry never get an answer.
+pub const PATH: &str = "/v2/permission-menu/timed";
 /// The most text that a wrapper offers. A longer request has to be read in the client.
 pub const MAX_TEXT: usize = 64 * 1024;
 
@@ -60,6 +61,28 @@ pub struct Reply {
 pub struct Answer {
     pub id: u64,
     pub allow: bool,
+    /// End of the daemon's interval on the host's continuous clock.
+    expires_at_ms: u64,
+}
+
+impl Answer {
+    /// Includes the time the daemon waits for the wrapper to collect the answer.
+    pub const LIFETIME_MS: u64 = 5_000;
+
+    pub fn new(id: u64, allow: bool, now_ms: u64) -> Self {
+        Self {
+            id,
+            allow,
+            expires_at_ms: now_ms.saturating_add(Self::LIFETIME_MS),
+        }
+    }
+
+    /// A missing clock or a reading before issue cannot authorize a key.
+    pub fn current(self, now_ms: Option<u64>) -> bool {
+        now_ms.is_some_and(|now| {
+            (1..=Self::LIFETIME_MS).contains(&self.expires_at_ms.saturating_sub(now))
+        })
+    }
 }
 
 /// Whether the wrapper pressed the answer to menu `id`.
@@ -74,6 +97,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_answer_is_valid_only_in_its_original_interval() {
+        let answer = Answer::new(3, true, 10_000);
+        assert!(answer.current(Some(10_000)));
+        assert!(answer.current(Some(14_999)));
+        assert!(!answer.current(Some(15_000)));
+        assert!(!answer.current(Some(9_999)));
+        assert!(!answer.current(None));
+        assert!(serde_json::from_str::<Reply>(r#"{"answer":{"id":3,"allow":true}}"#).is_err());
+    }
+
+    #[test]
     fn either_side_can_be_from_a_later_release() {
         let report: Report = serde_json::from_str(
             r#"{"session_id": "s", "instance": "i", "later": 1,
@@ -83,9 +117,9 @@ mod tests {
         assert_eq!(report.menu.unwrap().id, 3);
         assert_eq!(report.took, None);
         let reply: Reply =
-            serde_json::from_str(r#"{"answer": {"id": 3, "allow": true, "later": 1}, "later": 1}"#)
+            serde_json::from_str(r#"{"answer": {"id": 3, "allow": true, "expires_at_ms": 15000, "later": 1}, "later": 1}"#)
                 .unwrap();
-        assert_eq!(reply.answer, Some(Answer { id: 3, allow: true }));
+        assert_eq!(reply.answer, Some(Answer::new(3, true, 10_000)));
         assert_eq!(serde_json::from_str::<Reply>("{}").unwrap().answer, None);
     }
 
