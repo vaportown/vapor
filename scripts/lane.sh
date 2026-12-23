@@ -112,6 +112,12 @@ step() { # name, command...
   wait "$pid" || code=$?
   tail -n 400 "$log"
   report "$name" "$code" "$log"
+  # Keep Cargo's ordinary suite times for comparison with the full workspace run.
+  if [[ ${GITHUB_REF:-} == refs/heads/rex/ci-green && $name == tests-* ]]; then
+    mkdir -p "$RUNNER_TEMP/logs"
+    awk '/^ +Running / { suite=$NF } /^ +Doc-tests / { exit } /^test result:/ { print suite, $0 }' \
+      "$log" > "$RUNNER_TEMP/logs/$name-times.log"
+  fi
   return "$code"
 }
 
@@ -167,6 +173,7 @@ case "$1" in
     complete
     step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
     long tests-long-client cargo test "${which[@]}" --no-fail-fast --test e2e_pty_rotation --test first_session -- --ignored || failed=1
+    long tests-long-wrapper bash scripts/long-tests.sh wrapper || failed=1
     long tests-long-providers bash scripts/long-tests.sh providers || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
