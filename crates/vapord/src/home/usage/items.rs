@@ -180,7 +180,6 @@ fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -
     let Outlook::Empty { resets, to_claim } = read(state).outlook else {
         return None;
     };
-    // A manager can also run on a ready login whose first reading hasn't arrived.
     let super::ManagerRoom::Empty { until: managers } =
         super::room_for_manager(logins, state.host_id(), &[], 0, now)
     else {
@@ -707,11 +706,14 @@ mod tests {
         look(&state, now).unwrap();
         assert!(texts(&state).iter().any(|s| s.contains("missions wait")));
 
-        let mut unread = login("codex:other", 0, 0);
-        unread.usage = None;
-        state.upsert_account(unread).await.unwrap();
-        look(&state, now).unwrap();
-        assert!(texts(&state).is_empty(), "a manager can use the new login");
+        let mut other = login("codex:other", 0, 0);
+        for (usage, waits) in [(None, true), (Some(week(now, 10, reset)), false)] {
+            other.usage = usage;
+            state.upsert_account(other.clone()).await.unwrap();
+            look(&state, now).unwrap();
+            // Until its first reading, each token of the new login may cost money.
+            assert_ne!(texts(&state).is_empty(), waits);
+        }
     }
 
     // Finding 4. [missions.wait] [missions.reserve]

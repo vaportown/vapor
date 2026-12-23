@@ -912,6 +912,7 @@ impl LivePty {
             cmd.env(k, v);
         }
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
+        let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
         identity.apply(&mut cmd);
         // Only Vapor speaks for this pane. The clients and the programs they
         // launch run inside its PTY and must not be able to replace its record.
@@ -950,6 +951,7 @@ impl LivePty {
         )?;
         let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
         pty.opening_history = opens.then_some(0);
+        pty.launch_notice = notice;
         Ok(pty)
     }
 
@@ -3182,7 +3184,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let handover = self.handover.take();
         let (initial_lease, active) = match &handover {
             Some(handed) => self.adopt_handed(handed)?,
-            None => self.lease_and_spawn()?,
+            None => {
+                self.name_what_continues();
+                self.lease_and_spawn()?
+            }
         };
         self.run_active(host_out, host_in, handover, initial_lease, active)
     }
@@ -6066,7 +6071,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         match active.send_turn_while(&bytes, &router, input_at_detection, || {
                             inbox.write_current(unix_ms(SystemTime::now()))
                         }) {
-                            Ok(true) => {}
+                            Ok(true) => self.note_reply(&inbox),
                             Ok(false) => inbox.withheld(),
                             Err(_) => inbox.write_failed(),
                         }
@@ -7207,6 +7212,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     turn = None;
 
                     let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
+                    // Only a finished turn leaves nothing to type, unless the person wants that.
+                    let had_finished = prompts.peek().is_none() && self.config.auto_continue;
                     // The client's own report came while it was hidden, so it won't repeat it.
                     let status = match prompts.peek() {
                         Some(_) => ProgramStatus::Working,
@@ -7322,6 +7329,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reason: self.switch_reason.borrow().clone(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
+                    if had_finished {
+                        self.nothing_was_cut_off();
+                    }
                     // After the handoff, never before: the daemon hears of the switch, and
                     // then which conversation the next client runs.
                     if let Some(cb) = &self.on_spawn {
@@ -7830,7 +7840,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         pty.resumed = resumed;
         pty.forks = forks;
         pty.review_route = review_route;
-        pty.launch_notice = launch_notice;
+        pty.launch_notice = launch_notice.or(pty.launch_notice.filter(|_| initial));
         let chosen = running::Kept::of(pty.provider, &spec.argv);
         // A record can say nothing about ultracode, so the launch is remembered.
         if chosen.has_ultracode() {
@@ -8100,13 +8110,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let had = self.find_account(&resume.account);
             let had = had.unwrap_or_else(|_| account.clone());
             // Up to 0.7.85 Vapor saved the ID that the conversation had before Claude Code
-            // copied it for this login.
+            // copied it for this login. Of several copies, another pane can have one, and two
+            // clients never write to one conversation.
             if had.provider == ProviderKind::Claude
                 && let Some(profile) = provider_config_dir(&had, had.provider)
-                && let Some(live) =
-                    claude::goes_on(&[profile], &resume.id, |_, other_login| other_login)
+                && let [copy] = &claude::copied_for_login(&profile, &resume.id)[..]
             {
-                resume.id = live.id().to_owned();
+                resume.id = copy.clone();
             }
             // Say so here: a client given an unknown id can start a new conversation.
             if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
@@ -8324,6 +8334,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None => spec,
         };
         let launch_notice = if account.provider == ProviderKind::Codex {
+            // The provider is a dependency here, so its own cfg(test) doesn't apply.
+            // Exercise the missing-client fallback unless the test supplied a stand-in.
+            #[cfg(test)]
+            if spec.program == "codex" {
+                spec.program = "/dev/null/codex".into();
+            }
             vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
             None
@@ -10899,6 +10915,7 @@ mod tests {
     mod approval_input;
     mod continuity;
     mod inbox;
+    mod limit_record;
     mod reopen;
     mod replies;
     mod second_look;
@@ -16558,6 +16575,33 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
         own.extend(vapor_providers::codex::NO_MODEL_NUDGE.map(String::from));
         own
+    }
+
+    #[test]
+    fn codex_option_checks_in_unit_tests_only_run_an_explicit_stand_in() {
+        crate::onboarding::stand_in::alone(|home| async move {
+            let program = home.0.join("bin/codex");
+            let calls = program.with_extension("calls");
+            vapor_test_support::write_executable(
+                &program,
+                "#!/bin/sh\necho \"$*\" >> \"$0.calls\"\n",
+                0o755,
+            );
+            let account = codex_account("codex:local", "Local", &home.0, false);
+            let config = RunnerConfig::new(ProviderKind::Codex, "/fixture/project");
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            for initial in [true, false] {
+                runner.build_spawn_spec(&account, initial).unwrap();
+                assert!(!calls.exists(), "asked the Codex on PATH");
+            }
+
+            let runner = runner.with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.to_string_lossy().into_owned();
+                spec
+            });
+            runner.build_spawn_spec(&account, true).unwrap();
+            assert!(fs::read_to_string(calls).unwrap().contains("features list"));
+        });
     }
 
     #[test]
