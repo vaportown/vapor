@@ -478,6 +478,7 @@ pub(crate) async fn manager_limit(state: &DaemonState, login: &AccountId, model:
 mod tests {
     use super::*;
     use vapor_core::ranking::hold_readiness;
+    use vapor_proto::home::{Client, ClientUse};
     use vapor_proto::{
         AcquireLeaseRequest, BasisPoints, ModelTier, QuotaWindow, SessionId, UsageSnapshot,
     };
@@ -512,6 +513,37 @@ mod tests {
     fn room(rows: &[AccountRecord], avoid: &[&str]) -> ManagerRoom {
         let avoid: Vec<_> = avoid.iter().map(|id| AccountId((*id).into())).collect();
         room_for_manager(rows, &HostId("here".into()), &avoid, true, 0, NOW)
+    }
+
+    // [usage.line]
+    #[test]
+    fn the_time_that_a_client_keeps_never_passes_that_of_all_logins() {
+        let usage = |all, codex| {
+            let depleted = |quarters| Outlook::Depleted {
+                at: NOW + quarters * 900,
+                resets: None,
+                to_claim: 0,
+            };
+            Usage {
+                outlook: depleted(all),
+                logins: Vec::new(),
+                clients: vec![ClientUse {
+                    client: Client::Codex,
+                    outlook: depleted(codex),
+                    left: Some(50),
+                    next: None,
+                }],
+                curve: None,
+            }
+        };
+        let shown = usage(80, 64);
+        let next = |mut new| {
+            keep_times(Some(&shown), &mut new, NOW);
+            new
+        };
+        assert_eq!(next(usage(76, 60)), shown, "both moved by little");
+        // By itself, the client would keep its 64.
+        assert_eq!(next(usage(60, 58)), usage(60, 60));
     }
 
     // Finding 2. [usage.forecast]
