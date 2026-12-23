@@ -620,23 +620,55 @@ pub fn clear_orphans(clients: &[u32]) {
         }
         // SAFETY: getsid only looks a process up.
         let session = |pid| unsafe { libc::getsid(pid) };
-        let threads = std::fs::read_dir("/proc/self/task").into_iter().flatten();
-        for thread in threads.flatten() {
-            let children = std::fs::read_to_string(thread.path().join("children"));
-            for pid in children.unwrap_or_default().split_whitespace() {
-                let Ok(pid) = pid.parse::<libc::pid_t>() else {
-                    continue;
-                };
-                if clients.contains(&pid.cast_unsigned()) || session(pid) == session(0) {
-                    continue;
-                }
-                // SAFETY: this looks at one child, and takes only one that has ended.
-                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        for pid in children(std::process::id()) {
+            if clients.contains(&pid.cast_unsigned()) || session(pid) == session(0) {
+                continue;
             }
+            // SAFETY: this looks at one child, and takes only one that has ended.
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = clients;
+}
+
+/// Whether a program that `pid` started still runs.
+pub fn has_children(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !children(pid).is_empty()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        let mut child: libc::pid_t = 0;
+        let size = std::mem::size_of::<libc::pid_t>() as libc::c_int;
+        // SAFETY: the buffer holds the one process ID that this asks for.
+        unsafe { libc::proc_listchildpids(pid, (&raw mut child).cast(), size) > 0 }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn children(pid: u32) -> Vec<libc::pid_t> {
+    let mut found = Vec::new();
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task"));
+    for thread in threads.into_iter().flatten().flatten() {
+        let children = std::fs::read_to_string(thread.path().join("children"));
+        let children = children.unwrap_or_default();
+        found.extend(
+            children
+                .split_whitespace()
+                .flat_map(str::parse::<libc::pid_t>),
+        );
+    }
+    found
 }
 
 #[cfg(target_os = "macos")]
@@ -919,6 +951,18 @@ mod tests {
         // On a thread of its own, so that the other tests keep theirs.
         let raised = std::thread::spawn(raise_priority).join().unwrap();
         assert_eq!(raised, cfg!(target_os = "macos"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_program_has_children_while_one_of_them_runs() {
+        let piped = std::process::Stdio::piped();
+        let mut child = Command::new("cat").stdin(piped).spawn().unwrap();
+        assert!(has_children(std::process::id()));
+        assert!(!has_children(child.id()));
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(!has_children(u32::MAX));
     }
 
     #[cfg(unix)]
