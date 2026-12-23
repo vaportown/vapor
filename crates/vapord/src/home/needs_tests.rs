@@ -192,6 +192,10 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(blind.unwrap_err().0, Refusal::Changed);
 
     let shown = shows(Some((1, "Run git push")), None);
+    // An older wrapper ignores an expiry field. Leave its menu in the pane.
+    let (status, _) = post(&state, wrapper(), &token, "/v2/permission-menu", &shown).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
     let held = post(&state, wrapper(), &token, menu::PATH, &shown);
     let person = async {
         let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
@@ -205,11 +209,8 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
         let (status, reply) = held.await;
         assert_eq!(status, StatusCode::OK);
         let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
-        let reject = menu::Answer {
-            id: 1,
-            allow: false,
-        };
-        assert_eq!(reply.answer, Some(reject));
+        let reject = reply.answer.unwrap();
+        assert_eq!((reject.id, reject.allow), (1, false));
         let done = shows(None, Some((1, true)));
         post(&state, wrapper(), &token, menu::PATH, &done).await
     };
@@ -442,6 +443,73 @@ async fn the_persons_token_is_the_persons_only_outside_every_session() {
             assert_eq!(status, yes, "{verb}");
         }
     }
+}
+
+// [queue.changed]
+#[tokio::test]
+async fn later_and_an_answer_for_a_replaced_question_leave_its_successor_alone() {
+    let state = state();
+    let first = ask(&state, "Deploy?", None, 1, TEXT);
+    let mut next = content("Deploy?", None, TEXT);
+    next.body = Some("Production".into());
+    let second = open(&state, next, 2);
+    assert!(later(&state, first.clone()).await.is_err());
+    assert!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into()))
+            .await
+            .is_err()
+    );
+    let row = state
+        .vapor_store()
+        .unwrap()
+        .notification(&second)
+        .unwrap()
+        .unwrap();
+    assert!(row.life.snoozed_until.is_none() && row.life.resolution.is_none());
+    assert_eq!(read(&state)[0].id, second);
+}
+
+#[tokio::test]
+async fn a_question_with_a_deadline_stays_answerable_after_its_session_ends() {
+    let state = state();
+    let record = session(&state, "s1").await;
+    let expires = Timestamp::from_secs(4_102_444_800);
+    let mut timed = content("Deploy?", Some(&record), TEXT);
+    timed.request.as_mut().unwrap().expires = Some(expires);
+    let first = open(&state, timed.clone(), 1);
+    timed.title = "Publish?".into();
+    let second = open(&state, timed, 2);
+    ask(&state, "Untimed?", Some(&record), 3, TEXT);
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId("s1".into()),
+        account_id: AccountId("codex:work".into()),
+        provider: ProviderKind::Codex,
+        cwd: "/w".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 1,
+    });
+    records::reconcile_at_start(&state).unwrap();
+    let items = read(&state);
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|item| item.text.contains("session ended")));
+    assert_eq!(
+        answer(&state, first, "1".into(), Given::Text("Yes".into())).await,
+        Ok(HomeReply::Done)
+    );
+    let db = state.vapor_store().unwrap();
+    records::tick(&state, expires).unwrap();
+    assert_eq!(
+        db.notification(&second)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .unwrap()
+            .reason,
+        Reason::Expired
+    );
+    assert!(read(&state).is_empty());
 }
 
 // [queue.changed]

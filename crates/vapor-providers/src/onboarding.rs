@@ -14,23 +14,43 @@ use vapor_proto::{
     ImportSource, ImportStatus, ProviderKind,
 };
 
-/// Pick the first available ID while the caller holds the ledger write lock.
+/// Only a new login needs saving. Adding an exclusive slot can also change its owner.
+pub enum Addition {
+    Existing(AccountRecord),
+    New { promoted: Option<AccountRecord> },
+}
+
+/// Match a local folder or pick the first available ID under the same ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
 pub fn prepare_add(
     ledger: &mut PoolLedger,
     record: &mut AccountRecord,
     installation: Option<&HostId>,
-) -> Option<AccountRecord> {
+) -> Addition {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
+    let hostname = crate::host_identity::local_hostname();
+    let local =
+        |row: &AccountRecord| crate::host_identity::local_enrollment(row, installation, &hostname);
+    // Two screens may both have discovered the login before either one saved it.
+    // A missing folder says nothing about whether the two logins share files.
+    if local(record)
+        && let Some(folder) = record.config_dir.as_deref().filter(|dir| !dir.is_empty())
+        && let Some(saved) = ledger.accounts().find(|row| {
+            row.provider == record.provider
+                && local(row)
+                && row.config_dir.as_deref().is_some_and(|other| {
+                    !other.is_empty()
+                        && crate::claude_auth::same_folder(Path::new(folder), Path::new(other))
+                })
+        })
+    {
+        return Addition::Existing(saved.clone());
+    }
     let used = ledger.accounts().map(|a| a.id.clone()).collect();
     record.id = crate::import::next_unique_account_id(record.id.clone(), &used);
     if record.provider.concurrency_mode() == ProviderConcurrency::ExclusiveHostSlot
         && let Some(mut slot) = ExclusiveSlotMeta::from_record(record)
     {
-        let hostname = crate::host_identity::local_hostname();
-        let local = |row: &AccountRecord| {
-            crate::host_identity::local_enrollment(row, installation, &hostname)
-        };
         let on_this_host = local(record);
         if ledger.accounts().any(|other| {
             other.provider == record.provider
@@ -69,10 +89,12 @@ pub fn prepare_add(
             }
             .apply_to_record(&mut owner);
             ledger.upsert_account(owner.clone());
-            return Some(owner);
+            return Addition::New {
+                promoted: Some(owner),
+            };
         }
     }
-    None
+    Addition::New { promoted: None }
 }
 
 #[derive(Default)]

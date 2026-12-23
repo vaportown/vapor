@@ -31,8 +31,8 @@ pub(crate) const MAX_BODY: usize = 2 * MAX_TEXT + 4096;
 const HOLD: Duration = Duration::from_secs(20);
 /// How long an answer waits for a wrapper that is reconnecting.
 const COLLECT: Duration = Duration::from_secs(2);
-/// `COLLECT`, the three seconds in which a wrapper may begin to press, and the way back.
-const PRESS: Duration = Duration::from_secs(6);
+/// Allow a second for confirmation after the last permitted key.
+const PRESS: Duration = Duration::from_millis(Answer::LIFETIME_MS + 1_000);
 /// A client that goes on needs a moment until its session says so.
 pub(super) const SETTLE: Duration = Duration::from_secs(3);
 
@@ -209,10 +209,13 @@ impl Menus {
             if current != seen || known.asked.as_ref().is_some_and(|a| a.at.elapsed() < PRESS) {
                 return Delivery::NotPressed;
             }
+            let Some(issued) = vapor_os::terminal::continuous_millis() else {
+                return Delivery::NotPressed;
+            };
             let (dispatch, dispatched) = oneshot::channel();
             let (done, hears) = oneshot::channel();
             known.asked = Some(Asked {
-                answer: Answer { id: menu.id, allow },
+                answer: Answer::new(menu.id, allow, issued),
                 at: Instant::now(),
                 dispatch: Some(dispatch),
                 done,
@@ -220,13 +223,17 @@ impl Menus {
             (dispatched, hears)
         };
         self.moved();
-        match tokio::time::timeout(PRESS, done).await {
+        let until = Instant::now() + PRESS;
+        match timeout_at(until, done).await {
             Ok(Ok(true)) => Delivery::Pressed,
             Ok(Ok(false)) => Delivery::NotPressed,
             _ => {
                 // Close before checking so a racing reply either counts as sent or fails.
                 dispatched.close();
                 if dispatched.try_recv().is_ok() {
+                    // Losing the wrapper can drop the confirmation sender
+                    // while the answer is still in flight.
+                    tokio::time::sleep_until(until).await;
                     Delivery::Unknown
                 } else {
                     Delivery::NotPressed
@@ -246,7 +253,7 @@ fn registration() -> Option<u128> {
     Some(u128::from_le_bytes(bytes))
 }
 
-/// `POST /v2/permission-menu`: a wrapper says which menu its client shows, and waits for the
+/// `POST /v2/permission-menu/timed`: a wrapper says which menu its client shows, and waits for the
 /// answer. A wrapper takes 404 for an earlier daemon without this route, so nothing here
 /// answers with it.
 pub(crate) async fn report(
@@ -400,8 +407,8 @@ mod tests {
         let person = menus.press("t", &seen, true);
         let wrapper = async {
             tokio::task::yield_now().await;
-            let allow = Some(Answer { id: 1, allow: true });
-            assert_eq!(answer(menus.reply("t", newer)), allow);
+            let allow = answer(menus.reply("t", newer)).unwrap();
+            assert_eq!((allow.id, allow.allow), (1, true));
             assert_eq!(menus.reply("t", newer), None, "it is sent once");
             // The answer is on its way, so nobody can give another one.
             let other = menus.press("t", &seen, false).await;
@@ -489,6 +496,22 @@ mod tests {
         };
         assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_wrapper_after_dispatch_cannot_report_uncertainty_early() {
+        let menus = Menus::default();
+        let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let seen = shown_id(&menus);
+        let began = Instant::now();
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            assert!(answer(menus.reply("t", number)).is_some());
+            menus.forget("t");
+        };
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::Unknown);
+        assert!(began.elapsed() > Duration::from_millis(Answer::LIFETIME_MS));
     }
 
     #[tokio::test(start_paused = true)]

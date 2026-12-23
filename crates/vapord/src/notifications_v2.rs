@@ -357,7 +357,7 @@ pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
 }
 
 /// One clock tick at `at`: every record whose expiry or snooze end has come takes its
-/// step, and what an ended session asked is withdrawn. Returns how many changed.
+/// step. Withdraw requests that ended with their session. Return how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let mut changed = 0;
@@ -378,8 +378,7 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     Ok(changed)
 }
 
-/// Withdraws what sessions asked that have ended. The wrapper of one that was killed never
-/// reports it.
+/// A killed wrapper never reports its exit. Apply the same session-end rules here.
 fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String> {
     let mut changed = 0;
     for session in db.sessions_with_open_notifications()? {
@@ -396,7 +395,7 @@ fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String>
 }
 
 /// Brings every session's records up to date with the session table at start, and
-/// withdraws records of sessions the table no longer holds.
+/// applies session-end rules to records whose session the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
     for task in &state.list_tasks() {
         session_changed(state, task);
@@ -462,7 +461,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .merge(
             Router::new()
-                .route("/permission-menu", post(needs::report))
+                .route("/permission-menu/timed", post(needs::report))
                 .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
         )
 }

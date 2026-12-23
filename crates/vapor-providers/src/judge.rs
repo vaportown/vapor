@@ -6384,7 +6384,8 @@ printf '{"type":"result","structured_output":{"decision":"approve","rationale":"
             cwd: "/work/app",
             task: Some("Run unit tests"),
             screen_tail: "",
-        });
+        })
+        .unwrap();
         fs::write(
             judge_logs.join("transcript.jsonl"),
             serde_json::json!({
