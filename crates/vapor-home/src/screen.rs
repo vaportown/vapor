@@ -499,11 +499,19 @@ impl Screen {
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
         let away = self.away.as_ref().filter(|_| !setup);
-        if let Some(away) = away.filter(|away| away.say_at.is_none()) {
+        let away = away.filter(|away| away.say_at.is_none());
+        if let Some(away) = away {
             let tone = if away.stuck { Tone::Low } else { Tone::Dim };
             say("offline", tone, &away.words);
         }
+        let had = head.len();
         speak(&mut head, words);
+        // Nobody asked for the daemon's words, so nothing below them moves. A second row takes
+        // the empty one above.
+        let empty = head.iter().rposition(layout::is_blank);
+        if let Some(empty) = empty.filter(|_| away.is_some() && head.len() > had) {
+            head.remove(empty);
+        }
 
         let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
         let large = large && self.open.is_none() && !self.first_run();
@@ -1394,22 +1402,13 @@ fn few(words: &str, width: usize, most: usize) -> Vec<String> {
     rows
 }
 
-/// Puts words in the place of the choice line, or under the prompt when that is hidden. When
-/// they need one more row, they take the empty one above, so that nothing below them moves.
+/// Puts words in the place of the choice line, or under the prompt when that is hidden.
 fn speak(head: &mut Vec<Line>, words: Vec<Line>) {
-    if words.is_empty() {
-        return;
-    }
-    let high = head.len();
     match head.iter().position(|l| l.key == CHOICE) {
-        Some(at) => {
+        Some(at) if !words.is_empty() => {
             head.splice(at..=at, words);
         }
-        None => head.extend(words),
-    }
-    let empty = head.iter().rposition(layout::is_blank);
-    if let Some(empty) = empty.filter(|_| head.len() > high) {
-        head.remove(empty);
+        _ => head.extend(words),
     }
 }
 

@@ -988,16 +988,20 @@ fn a_daemon_that_restarts_moves_nothing_and_one_that_stays_away_is_missed() {
 
 #[test]
 fn words_about_the_daemon_move_nothing_that_stands_below() {
-    for cols in [40, 48, 80] {
+    // They need two rows, or one, or one more than what Vapor said before.
+    for (cols, said) in [(40, false), (48, false), (80, false), (80, true)] {
         let mut stage = Stage::new();
         stage.screen.resize(cols, 24);
-        let (before, choice) = (stage.text(), usize::from(stage.row("Claude  Opus")));
+        if said {
+            stage.parts[PROMPT].answer(Did::And(Then::Say("Nothing to start.".into())));
+            stage.press(Code::Enter, 500);
+        }
+        let (before, below) = (stage.text(), usize::from(stage.row("count")));
         let words = "The daemon isn't running. Run `vapor daemon start`.";
         stage.screen.daemon(away(words, true), 1_000);
         let now = stage.text();
-        // One row or two, they end where the choice was.
-        assert!(now[choice].ends_with("start`."), "{now:#?}");
-        assert_eq!(now[choice + 1..], before[choice + 1..]);
+        assert!(now[below - 2].ends_with("start`."), "{now:#?}");
+        assert_eq!(now[below..], before[below..]);
     }
 }
 
