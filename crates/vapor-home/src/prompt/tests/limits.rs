@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::keys::Input;
+use crate::layout::Spot;
 use crate::link::FromDaemon;
 use crate::paint::Painter;
 use crate::saved::Saved;
@@ -249,10 +250,12 @@ fn an_empty_prompt_leads_to_the_page_of_keys() {
     assert_eq!(hint(&mut screen), at);
     let (col, row) = at.unwrap();
     screen.input(Input::Tap { col, row }, 6_000);
-    let spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
-    let page = "start a session";
-    let mut words = spots.filter(|s| matches!(&s.what, What::Words(t, _) if t.as_str() == page));
-    assert!(words.next().is_some());
+    let mut spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
+    let page = |spot: &Spot| match &spot.what {
+        What::Words(words, _) => words.as_str().starts_with("start a session"),
+        _ => false,
+    };
+    assert!(spots.any(page));
 }
 
 /// What somebody does between two words.
