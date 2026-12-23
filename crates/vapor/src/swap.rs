@@ -1361,10 +1361,12 @@ impl LivePty {
         if self.settings.is_none() || (!folder && copy.is_none()) {
             return true;
         }
-        let latest = self.read_settings(pending);
-        if pending.is_some() {
-            return false;
-        }
+        let latest = match self.read_settings(pending) {
+            Ok(settings) => Some(settings),
+            // The question still shows on the next pass, and nobody has said no.
+            Err(settings::Unread::Later) => return false,
+            Err(settings::Unread::Gone) => None,
+        };
         if folder && !latest.as_ref().is_some_and(|s| s.approve_folder) {
             answerer.key_withheld();
         }
@@ -5491,16 +5493,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     && menu
                         .since_last()
                         .is_none_or(|ago| ago >= pace.settle + pace.output_quiet)
+                    && p.late
+                        .is_none_or(|at| now.duration_since(at) >= pace.output_quiet)
                 {
                     match active.rx.try_recv() {
                         Ok(event) => pending_output = Some(event),
                         Err(mpsc::TryRecvError::Empty) => {
-                            if !active.allows(&mut pending_output, |s| s.handoff) {
-                                p.answered = true;
-                            } else if let Ok(Some(step)) = active.step_to_limit_wait(menu) {
-                                p.keys += 1;
-                                p.last_key = Some(now);
-                                p.answered = step == vapor_vt::FolderStep::Confirm;
+                            match active.allows(&mut pending_output, |s| s.handoff) {
+                                Some(true) => {
+                                    if let Ok(Some(step)) = active.step_to_limit_wait(menu) {
+                                        p.keys += 1;
+                                        p.last_key = Some(now);
+                                        p.answered = step == vapor_vt::FolderStep::Confirm;
+                                    }
+                                }
+                                Some(false) => p.answered = true,
+                                // Claude Code reports its menu half a second after it opened,
+                                // often in this very moment.
+                                None => p.late = Some(now),
                             }
                         }
                         Err(mpsc::TryRecvError::Disconnected) => {}
@@ -6036,7 +6046,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    let sent = if active.allows(&mut pending_output, |s| s.continue_turns) {
+                    let allows = active.allows(&mut pending_output, |s| s.continue_turns);
+                    let sent = if allows == Some(true) {
                         self.approval_control.if_current(policy, || {
                             active.send_turn(&bytes, &router, input_at_detection)
                         })
@@ -6320,9 +6331,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 match action {
                     FollowupAction::Nothing => {}
-                    _ if !active.allows(&mut pending_output, |s| {
+                    _ if active.allows(&mut pending_output, |s| {
                         s.followup_turns && s.approvals.max_auto_followups == turns.followups
-                    }) =>
+                    }) != Some(true) =>
                     {
                         followup.policy_changed(now_ms);
                         followup_cancel.cancel();
@@ -10483,6 +10494,8 @@ struct Park {
     /// Keys sent toward that choice, and when the last one went.
     keys: u32,
     last_key: Option<Instant>,
+    /// When nobody could say in time whether the next key may go.
+    late: Option<Instant>,
 }
 
 /// The most keys sent to bring the pointer to the choice to wait here: the menu has at
@@ -10499,6 +10512,7 @@ impl Park {
             answered: false,
             keys: 0,
             last_key: None,
+            late: None,
         }
     }
 }
@@ -14736,7 +14750,7 @@ mod tests {
                 let mut answerer = FolderAnswerer::new(true, vec![FOLDER.into()], now, pace);
                 pty.copier = AccountCopier::new(true, Some("user@example.com".into()), now, pace);
                 let mut read = |at| {
-                    assert!(pty.check_launch_settings(&view, &mut answerer, &mut None));
+                    while !pty.check_launch_settings(&view, &mut answerer, &mut None) {}
                     pty.answer_folder(at, &mut answerer, view.folder_question.as_ref(), None);
                     pty.answer_copy(at, view.account_copy.as_ref(), None);
                 };
