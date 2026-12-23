@@ -96,7 +96,7 @@ Run `vapor codex --approvals off` to review requests yourself in one session. To
 
 ### At a usage limit
 
-By default, Vapor can claim a free reset or move the session to another login of the same client. If none has room, it tries another client. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
+At a limit, Vapor claims the login's free reset if at least a third of a week comes back and the next reset is more than a day away. Otherwise it moves the session to another login of the same client, soonest reset first. If none has room, Vapor claims a free reset there or tries another client. With nothing left, the session waits, shows which login is back first, and goes on by itself. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. OpenCode sessions stay with the model you chose.
 
 A Claude Code or Codex session opens the same conversation on the next login of its client, in the folder or worktree where it works. Vapor asks it to continue a turn that was cut off, then sends the messages that waited in Claude Code. Codex sends its waiting messages itself before the switch. Vapor types nothing after a finished answer. If the conversation doesn't open, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 

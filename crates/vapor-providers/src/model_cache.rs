@@ -417,33 +417,41 @@ impl Lists {
             .max_by_key(|o| version(&o.release))
     }
 
-    /// The logins with room for this. Those in the first group have the newest release, at the
-    /// wanted level, and each later group has less. Logins with the same offer stay in the
-    /// order they came in.
+    /// The logins with room for this, in the groups of [`Self::groups`].
     pub fn takes<'a>(
         &self,
         logins: impl Iterator<Item = &'a AccountRecord>,
         started: &Started,
         now: Secs,
     ) -> Vec<Vec<AccountId>> {
+        let ready = logins.filter(|l| room(l, started.family, now) == Room::Ready);
+        self.groups(ready, started)
+    }
+
+    /// The logins that offer the family. Those in the first group have the newest release, at
+    /// the wanted level, and each later group has less. Logins with the same offer stay in the
+    /// order they came in.
+    pub fn groups<'a>(
+        &self,
+        logins: impl Iterator<Item = &'a AccountRecord>,
+        started: &Started,
+    ) -> Vec<Vec<AccountId>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for login in logins.filter(|l| room(l, started.family, now) == Room::Ready) {
-            if let Some(offer) = self.offer(&login.id, started.family) {
-                let level = started
-                    .effort
-                    .and_then(|want| strength::level(want, &offer.efforts));
-                let switch = started
-                    .word()
-                    .is_none_or(|word| word.is_step() || offer.efforts.contains(&word));
-                // A level above the wanted one means that the model has nothing lower.
-                let rank = (
-                    version(&offer.release),
-                    level <= started.effort,
-                    level,
-                    switch,
-                );
-                groups.entry(Reverse(rank)).or_default().push(offer.login);
-            }
+        for offer in logins.filter_map(|login| self.offer(&login.id, started.family)) {
+            let level = started
+                .effort
+                .and_then(|want| strength::level(want, &offer.efforts));
+            let switch = started
+                .word()
+                .is_none_or(|word| word.is_step() || offer.efforts.contains(&word));
+            // A level above the wanted one means that the model has nothing lower.
+            let rank = (
+                version(&offer.release),
+                level <= started.effort,
+                level,
+                switch,
+            );
+            groups.entry(Reverse(rank)).or_default().push(offer.login);
         }
         groups.into_values().collect()
     }

@@ -88,7 +88,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// What the session last ran in its own client, else what it was started with. Nothing
     /// when nobody said.
-    fn at_home(&self) -> Option<Started> {
+    pub(super) fn at_home(&self) -> Option<Started> {
         self.picked().or_else(|| {
             let home = self.config.provider;
             let kept = self.kept.borrow().get(&home).cloned().unwrap_or_default();

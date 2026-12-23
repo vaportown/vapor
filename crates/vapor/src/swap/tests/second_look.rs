@@ -42,7 +42,9 @@ struct Host(BufWriter, Option<mpsc::Sender<Vec<u8>>>);
 impl Write for Host {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.0.write(buf)?;
-        if self.0.text().contains("will try again")
+        let text = self.0.text();
+        let waits = ["will try again", "goes on after that"];
+        if waits.iter().any(|words| text.contains(words))
             && let Some(keys) = self.1.take()
         {
             keys.send(b"\x1b[I".to_vec()).unwrap();
@@ -540,7 +542,10 @@ fn the_running_login_takes_priority_over_a_ready_spare() {
             .own_wait
             .replace(Some(own_login::OwnWait::new(&own, refused, None, 0)));
         let lease = runner
-            .acquire(request.clone(), Some((&mut Default::default(), false)))
+            .acquire(
+                request.clone(),
+                Some((&own.id, &mut Default::default(), false)),
+            )
             .unwrap();
         assert_eq!(lease.map(|lease| lease.account_id), expected);
     }

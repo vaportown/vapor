@@ -69,10 +69,10 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     // At a limit, it waits.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
         let runner = runner(&[&paid, &full], change);
-        let mut request = asks(&runner.config);
-        request.exclude_accounts.push(full.id.clone());
+        let request = asks(&runner.config);
         let before = &mut Default::default();
-        let lease = runner.acquire(request, Some((before, false))).unwrap();
+        let lease = runner.acquire(request, Some((&full.id, before, false)));
+        let lease = lease.unwrap();
         lease.map(|lease| lease.account_id.0)
     };
     assert_eq!(moves(&as_is), None);
