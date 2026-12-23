@@ -329,6 +329,34 @@ def copied_twice(home):
     home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
 
 
+@journey("limit.switch", "limit.safe", "sessions.reopen", limit=150, classic=True, new=True)
+def refused_at_once(home):
+    """The login is full when the person asks for more. The session goes on in a copy, and the ID that the conversation began with opens that
+    one, although Claude's classic screen shows the refusal before the request and the refusal are in the file of the original."""
+    claudes(home, "ben", week_resets=60)
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The upload works."]], **{words: [["work", 1], ["say", "The tests are there."]] for words in ("Write the tests", "ontinu")}})
+    me = home.screen()
+    home.start_session("Fix the upload", "opus", "max")
+    first = home.client("Fix the upload")
+    me.tap("Fix the upload")
+    home.front("The upload works.")
+    home.meter(".claude", week=100, week_resets=60)
+    home.app.type("Write the tests")
+    home.app.key("enter")
+    last = moved(home, first, "claude")
+    home.front("The tests are there.", picture="continued")
+    last = home.client(last["pid"])
+    home.say("the texts:", [call["prompt"][:200] for call in home.calls("prompt")])
+    home.check(last["id"] != first["id"], "Claude made no copy")
+    until(lambda: recorded(home) == {last["id"]}, "Vapor has the original on record", 20)
+    home.app.type("/exit")
+    home.app.key("enter")
+    until(lambda: all(task["state"] == "exited" for task in json.loads(home.ask("/v1/tasks"))), "the session doesn't end")
+    home.app.open("by-id", ["vapor", "sessions", "resume", first["id"]], home.root / "work")
+    by_id = until(lambda: next(iter(home.clients()), None), lambda: f"the first ID opens nothing: {home.app.text()[-300:]}", 30)
+    home.check(by_id["id"] == last["id"], f"the first ID opens {by_id['id']}, and {last['id']} is the newest")
+
+
 def redrawn(home):
     """Why Vapor had clients draw their screens again, the control that it didn't know, and whether it could read them after that."""
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
