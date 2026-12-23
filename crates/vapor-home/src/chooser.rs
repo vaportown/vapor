@@ -1,0 +1,495 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! The list of models under the prompt, which Tab opens and closes.
+//!
+//! Moving is choosing, so the heading above the prompt always says what Enter starts. No word
+//! changes its place while the choice changes.
+
+use crate::ends;
+use crate::names::{Word, words};
+use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
+use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone};
+use vapor_core::strength;
+use vapor_proto::home::{Choice, Client, Effort, Home, Model, ModelRow, Room, Target};
+
+/// From this width on, the names of the clients are written out.
+const WIDE: u16 = 75;
+/// Below this width, only the shortest names of the clients fit.
+const TINY: u16 = 33;
+
+/// The list while it is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Chooser {
+    /// What Esc goes back to.
+    pub(crate) before: Pick,
+    at: At,
+    /// The column that Up and Down keep to, also past a mission, which has none.
+    column: usize,
+}
+
+/// What the arrows move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Model,
+    Level,
+    Ultra,
+}
+
+/// The client's models, the strongest first.
+fn best_first(row: &ModelRow) -> Vec<&Model> {
+    let strongest = strength::models(row.client);
+    let mut models: Vec<_> = row.models.iter().collect();
+    models.sort_by_key(|m| {
+        let at = strongest.iter().position(|family| *family == m.family);
+        at.unwrap_or(strongest.len())
+    });
+    models
+}
+
+/// The row and the column of a target. A mission stands below the clients.
+fn place(target: Target, home: &Home) -> (usize, Option<usize>) {
+    if let Target::Model(family) = target {
+        for (r, row) in home.models.iter().enumerate() {
+            if let Some(c) = best_first(row).iter().position(|m| m.family == family) {
+                return (r, Some(c));
+            }
+        }
+    }
+    (home.models.len(), None)
+}
+
+/// The levels of the chosen model, and whether it offers Ultra.
+fn levels(target: Target, home: &Home) -> (Vec<Effort>, bool) {
+    let Target::Model(family) = target else {
+        return (Vec::new(), false);
+    };
+    let offered = find(home, family).map_or(&[][..], |m| &m.efforts);
+    let steps = offered.iter().copied().filter(|level| level.is_step());
+    (steps.collect(), offered.contains(&Effort::Ultra))
+}
+
+impl Chooser {
+    pub(crate) fn open(pick: &Pick, home: &Home) -> Self {
+        let mut list = Self {
+            before: pick.clone(),
+            at: At::Model,
+            column: 0,
+        };
+        list.follow(pick, home);
+        list
+    }
+
+    /// Keeps to the column of a choice that didn't come from an arrow.
+    pub(crate) fn follow(&mut self, pick: &Pick, home: &Home) {
+        let target = pick.choice(home).target;
+        if let Some(column) = place(target, home).1 {
+            self.column = column;
+        }
+        let (steps, ultra) = levels(target, home);
+        if steps.is_empty() || (self.at == At::Ultra && !ultra) {
+            self.at = At::Model;
+        }
+    }
+
+    pub(crate) fn on_ultra(&self) -> bool {
+        self.at == At::Ultra
+    }
+
+    /// An arrow moves to the neighbour that the person sees. Past the last model come the
+    /// levels, and past the highest level comes Ultra. False for any other key.
+    pub(crate) fn step(&mut self, code: Code, pick: &mut Pick, home: &Home) -> bool {
+        let choice = pick.choice(home);
+        let (steps, ultra) = levels(choice.target, home);
+        let right = code == Code::Right;
+        match (self.at, code) {
+            (At::Model, Code::Up | Code::Down) => {
+                let (row, _) = place(choice.target, home);
+                let to = around(row, home.models.len() + 1, code == Code::Down);
+                self.go(to, pick, home);
+            }
+            (At::Model, Code::Left | Code::Right) => {
+                let (row, Some(column)) = place(choice.target, home) else {
+                    return true;
+                };
+                let across = home.models[row].models.len();
+                if right && column + 1 == across && !steps.is_empty() {
+                    self.at = At::Level;
+                } else {
+                    self.column = around(column, across, right);
+                    self.go(row, pick, home);
+                }
+            }
+            (_, Code::Up) => self.at = At::Model,
+            (_, Code::Down) => {}
+            (At::Level, Code::Left | Code::Right) => {
+                let at = steps.iter().position(|level| Some(*level) == choice.effort);
+                // A level that has no place in the row stands above all of them.
+                let at = at.unwrap_or(steps.len());
+                let to = if right { at + 1 } else { at.wrapping_sub(1) };
+                match steps.get(to) {
+                    Some(level) => pick.take(&Word::Effort(*level), home),
+                    None if right && ultra => self.at = At::Ultra,
+                    None if !right => self.at = At::Model,
+                    None => {}
+                }
+            }
+            (At::Ultra, Code::Left) => self.at = At::Level,
+            (At::Ultra, Code::Right) => {}
+            (At::Ultra, Code::Char(' ')) => pick.switch_ultra(home),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Chooses the model of this row that stands nearest to the column.
+    fn go(&self, row: usize, pick: &mut Pick, home: &Home) {
+        let models = home.models.get(row).map_or_else(Vec::new, best_first);
+        let last = models.len().saturating_sub(1);
+        let model = models.get(self.column.min(last));
+        let target = model.map_or(Target::Mission, |m| Target::Model(m.family));
+        pick.take(&Word::Target(target), home);
+    }
+}
+
+// ---- Drawing ----
+
+/// A word to click, with the space on both sides that the highlight needs.
+fn word(tone: Tone, text: &str, hit: &Hit) -> Piece {
+    Piece::tap(tone, format!(" {text} "), hit.tap())
+}
+
+fn is_on(piece: &Piece) -> bool {
+    matches!(piece, Piece::Text { tone: Tone::On, .. })
+}
+
+fn client(client: Client, cx: &Cx) -> &'static str {
+    match (client, cx.width) {
+        (_, WIDE..) => client.name(),
+        (Client::Claude, ..TINY) => "Cld",
+        (Client::Codex, ..TINY) => "Cdx",
+        (Client::Antigravity, ..TINY) => "Agy",
+        (Client::OpenCode, ..TINY) => "Opn",
+        (Client::Antigravity, _) => "Antgrv",
+        (Client::OpenCode, _) => "OpnCde",
+        _ => client.name(),
+    }
+}
+
+/// Where the words of the list begin.
+struct Grid {
+    width: usize,
+    /// The first letters of the words. They come from the names and never from the choice.
+    columns: Vec<usize>,
+    gap: usize,
+}
+
+impl Grid {
+    /// `rows` has the cells of the names in each row, and `ends` those of its right end.
+    fn new(rows: &[Vec<usize>], ends: usize, cx: &Cx) -> Self {
+        let label = match cx.width {
+            ..TINY => 5,
+            WIDE.. => 13,
+            _ => 8,
+        };
+        let width = usize::from(cx.width);
+        let columns = |gap: usize| {
+            let most = rows.iter().map(Vec::len).max().unwrap_or(0);
+            let mut columns = vec![label];
+            for at in 0..most {
+                let longest = rows.iter().filter_map(|row| row.get(at)).max();
+                columns.push(columns[at] + longest.unwrap_or(&0) + gap);
+            }
+            columns
+        };
+        let fits = |gap: &usize| {
+            let end = columns(*gap).last().map_or(0, |end| end - gap);
+            end + if ends > 0 { ends + 2 } else { 0 } <= width
+        };
+        let gap = [3, 2, 1].into_iter().find(fits).unwrap_or(1);
+        let mut columns = columns(gap);
+        columns.pop();
+        if columns.is_empty() {
+            columns.push(label);
+        }
+        Self {
+            width,
+            columns,
+            gap,
+        }
+    }
+
+    /// The words from the first column on, each in the next free one. Past the last column,
+    /// a word follows the one before it.
+    fn row(&self, key: &str, label: Option<Piece>, words: &[Piece], flow: bool) -> Line {
+        let columns = &self.columns[..if flow { 1 } else { self.columns.len() }];
+        let mut used = label.as_ref().map_or(0, Piece::width);
+        let mut line = Line::new(key, label.into_iter().collect());
+        for word in words {
+            let next = columns.iter().copied().find(|c| *c > used);
+            let column = next.unwrap_or(used + self.gap - 1);
+            line.left.extend(space(column - 1 - used));
+            used = column - 1 + word.width();
+            line.left.push(word.clone());
+        }
+        line
+    }
+
+    /// How many of these words fit in a row. The loop cuts a single word that doesn't.
+    fn fit(&self, words: &[Piece], flow: bool, ends: usize) -> usize {
+        // The space after the last word may hang over the end of the row.
+        let fits = |n: &usize| {
+            width(&self.row("", None, &words[..*n], flow).left) + ends <= self.width + 1
+        };
+        (1..=words.len()).take_while(fits).last().unwrap_or(1)
+    }
+}
+
+impl Chooser {
+    /// The rows of the list. `text` says whether there is a prompt to start.
+    pub(crate) fn lines(&self, pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Vec<Line> {
+        let choice = pick.choice(home);
+        let mut lines = vec![heading(pick, home, cx, text)];
+        lines.extend(self.models(pick, &choice, home, cx));
+        lines.extend(self.levels(&choice, home, cx));
+        lines.extend(recent_row(home, cx));
+        if cx.narrow() {
+            // The row stays when there is nothing to save, so that nothing moves.
+            let tap = Hit::MakeDefault.tap();
+            let save = Line {
+                tap: Some(Tap(tap.clone())),
+                ..Line::new(
+                    "default",
+                    vec![Piece::tap(Tone::Text, "Make this the default", tap)],
+                )
+            };
+            let differs = pick.differs(home);
+            lines.push(if differs { save } else { Line::blank() });
+        }
+        lines
+    }
+
+    /// One row for each client with its models, and one for a mission.
+    fn models(&self, pick: &Pick, choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
+        // A model without room is dim, and can be looked at.
+        let tone = |target: Target| match room(target, home) {
+            _ if target == choice.target && self.at == At::Model => Tone::On,
+            _ if target == choice.target => Tone::Title,
+            Room::Ready => Tone::Text,
+            _ => Tone::Dim,
+        };
+        let name = |at: usize, m: &Model| {
+            let number = match cx.width {
+                WIDE.. => true,
+                _ => at == 0 && !cx.narrow(),
+            };
+            if number {
+                picker::full(m.family, home)
+            } else {
+                picker::name(m.family, home)
+            }
+        };
+        let rows: Vec<_> = home.models.iter().map(best_first).collect();
+        let names: Vec<Vec<_>> = rows
+            .iter()
+            .map(|row| row.iter().enumerate().map(|(i, m)| name(i, m)).collect())
+            .collect();
+
+        // The end of a row is about its chosen model, or else about the first one with room.
+        let about = |row: &Vec<&Model>| {
+            let chosen = row
+                .iter()
+                .find(|m| choice.target == Target::Model(m.family));
+            let ready = || row.iter().find(|m| m.room == Room::Ready);
+            let model = chosen.or_else(ready).or_else(|| row.first());
+            model.map(|m| pick.with(Target::Model(m.family)).choice(home))
+        };
+        let ends = if cx.narrow() {
+            vec![Vec::new(); rows.len()]
+        } else {
+            let nothing = || pick.with(Target::Mission).choice(home);
+            let choices = rows.iter().map(|row| about(row).unwrap_or_else(nothing));
+            let choices: Vec<_> = choices.collect();
+            ends::column(&choices, usize::from(cx.width) / 3, home, cx)
+        };
+        let widest = ends.iter().map(|end| width(end)).max().unwrap_or(0);
+
+        // The names of the services that are paid by use are the longest ones. They follow
+        // each other when they would push the columns apart.
+        let cells = |names: &Vec<String>| names.iter().map(|n| n.width()).collect::<Vec<_>>();
+        let subscriptions = |row: &ModelRow| row.client != Client::OpenCode;
+        let sizes = home.models.iter().zip(&names);
+        let sizes: Vec<_> = sizes
+            .filter(|(row, _)| subscriptions(row))
+            .map(|(_, names)| cells(names))
+            .collect();
+        let grid = Grid::new(&sizes, widest, cx);
+
+        let mut lines = Vec::new();
+        for (((row, models), names), end) in home.models.iter().zip(&rows).zip(&names).zip(ends) {
+            let words: Vec<_> = models
+                .iter()
+                .zip(names)
+                .map(|(m, name)| {
+                    let target = Target::Model(m.family);
+                    word(tone(target), name, &Hit::Pick(Word::Target(target)))
+                })
+                .collect();
+            let label = client(row.client, cx);
+            let mut label = Some(Piece::tap(
+                Tone::Dim,
+                label,
+                Hit::Pick(Word::Client(row.client)).tap(),
+            ));
+            let (mut rest, mut end) = (&words[..], Some(end));
+            while !rest.is_empty() {
+                let room = end.as_ref().map_or(0, |end| width(end) + 1);
+                let (now, after) = rest.split_at(grid.fit(rest, false, room));
+                let mut line = grid.row(row.client.name(), label.take(), now, false);
+                line.marked = now.iter().any(is_on);
+                line.right = end.take().unwrap_or_default();
+                lines.push(line);
+                rest = after;
+            }
+            lines.extend(thumb(cx));
+        }
+
+        let mission = Hit::Pick(Word::Target(Target::Mission));
+        let on = choice.target == Target::Mission;
+        let mut left = vec![word(tone(Target::Mission), "Mission", &mission)];
+        let about = ["a manager picks the models", "a manager picks"];
+        let start = grid.columns[0].max("Mission  ".len());
+        let room = grid.width.saturating_sub(start);
+        let about = about.into_iter().find(|words| words.len() <= room);
+        left.extend(space(start - "Mission ".len()));
+        left.push(Piece::new(Tone::Dim, about.unwrap_or_default()));
+        lines.push(Line {
+            tap: Some(Tap(mission.tap())),
+            marked: on,
+            ..Line::new("Mission", left)
+        });
+        lines.extend(thumb(cx));
+        lines
+    }
+
+    /// The levels, each in its own place whether the chosen model has it or not, and Ultra.
+    fn levels(&self, choice: &Choice, home: &Home, cx: &Cx) -> Vec<Line> {
+        let (steps, ultra) = levels(choice.target, home);
+        let mut words = Vec::new();
+        if steps.is_empty() {
+            let who = match choice.target {
+                Target::Mission => "The manager sets it",
+                Target::Model(_) => "The model sets it",
+            };
+            words.push(Piece::new(Tone::Dim, who));
+        } else {
+            let all = Effort::ALL.into_iter().filter(|level| level.is_step());
+            let any = |level: &Effort| picker::models(home).any(|m| m.efforts.contains(level));
+            for level in all.filter(any) {
+                let name = match level {
+                    Effort::Medium if cx.width < WIDE => "med",
+                    level => level.name(),
+                };
+                let tone = match self.at {
+                    _ if choice.effort != Some(level) => Tone::Dim,
+                    At::Level => Tone::On,
+                    _ => Tone::Title,
+                };
+                words.push(if steps.contains(&level) {
+                    word(tone, name, &Hit::Pick(Word::Effort(level)))
+                } else {
+                    // A row that begins with a word to click starts one cell early.
+                    let early = usize::from(words.is_empty());
+                    Piece::new(Tone::Dim, " ".repeat(name.len() + 2 - early))
+                });
+            }
+        }
+        let switch = ultra.then(|| {
+            let tone = match (self.at, choice.ultra) {
+                (At::Ultra, _) => Tone::On,
+                (_, true) => Tone::Title,
+                _ => Tone::Dim,
+            };
+            let name = if choice.ultra {
+                "Ultra on"
+            } else {
+                "Ultra off"
+            };
+            word(tone, name, &Hit::Ultra)
+        });
+
+        let does: &[(&str, Hit)] = match (ultra, cx.narrow()) {
+            _ if steps.is_empty() => &[],
+            (true, false) => &[("U ultra", Hit::Ultra), ("⇧⇥ cycle", Hit::Raise)],
+            _ => &[("⇧⇥ cycle", Hit::Raise)],
+        };
+        let mut lines = vec![Line::heading("efforts", "Effort").right(ends::keys(does))];
+        let mut row = Line {
+            marked: self.at == At::Level,
+            ..Line::new("effort", words)
+        };
+        if cx.narrow() {
+            lines.push(row);
+            lines.extend(thumb(cx));
+            // Its row stays for the models without it, so that nothing moves.
+            lines.push(Line {
+                marked: self.at == At::Ultra,
+                tap: ultra.then(|| Tap(Hit::Ultra.tap())),
+                ..Line::new("ultra", switch.into_iter().collect())
+            });
+            lines.extend(thumb(cx));
+        } else {
+            row.marked |= self.at == At::Ultra;
+            row.right = switch.into_iter().collect();
+            lines.push(row);
+        }
+        lines
+    }
+}
+
+/// `Models` and what the keys do here.
+fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
+    // With nothing written, Enter only keeps the choice.
+    let does = if text { "start" } else { "choose" };
+    let (enter, save) = match cx.width {
+        WIDE.. => (format!("Enter {does}"), "Ctrl+S default"),
+        _ => (format!("↵ {does}"), "⌃S default"),
+    };
+    let mut words = ends::keys(&[(&enter, Hit::Start), (save, Hit::MakeDefault)]);
+    if !cx.narrow() {
+        words.insert(0, Piece::new(Tone::Dim, "arrows · "));
+    }
+    if pick.differs(home)
+        && let Some(last) = words.last_mut()
+    {
+        *last = Piece::tap(Tone::Text, save, Hit::MakeDefault.tap());
+    }
+    Line::heading(LIST, "Models").right(words)
+}
+
+/// The last different choices, each with the digit that takes it.
+fn recent_row(home: &Home, cx: &Cx) -> Vec<Line> {
+    let grid = Grid::new(&[], 0, cx);
+    let ready = |choice: &Choice| match away(choice.target, home, cx) {
+        None => Tone::Text,
+        Some(_) => Tone::Dim,
+    };
+    let again = |(i, choice): (usize, Choice)| {
+        let text = format!("{} {}", i + 1, words(&choice));
+        word(ready(&choice), &text, &Hit::Pick(Word::Again(choice)))
+    };
+    let all: Vec<_> = recent(home).into_iter().enumerate().map(again).collect();
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let flow = Grid { gap: 2, ..grid };
+    let fit = flow.fit(&all, true, 0);
+    let label = if cx.width < TINY { "Last" } else { "Recent" };
+    let row = flow.row(
+        "Recent",
+        Some(Piece::new(Tone::Dim, label)),
+        &all[..fit],
+        true,
+    );
+    [row].into_iter().chain(thumb(cx)).collect()
+}

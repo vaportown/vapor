@@ -26,13 +26,16 @@ use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
-use vapor_home::screen::{self, Screen};
+use vapor_home::screen::{self, Effect, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
-use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex};
+use vapor_proto::dispatch::Launched;
+use vapor_proto::home::{
+    Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Outlook, Rex,
+};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|careful|queue|offline]
+     [--state busy|many|rough|morning|quiet|low|careful|queue|offline|prompt|started]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -187,9 +190,32 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
+    // The prompt at the widths of a pane in Rex.
+    let prompt = [
+        ("prompt", "prompt", "", "", ""),
+        ("prompt-models", "prompt", "", "tab", ""),
+        (
+            "prompt-levels",
+            "prompt",
+            "",
+            "tab right right right right",
+            "",
+        ),
+        ("prompt-ultra", "prompt", "", "shift+tab", ""),
+        ("prompt-names", "prompt", "", "@ s", ""),
+        ("prompt-started", "started", "", "enter", ""),
+    ];
+    let in_rex = [
+        (36, 40, false),
+        (54, 40, false),
+        (54, 24, false),
+        (54, 40, true),
+        (84, 40, false),
+    ];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(prompt.iter().map(|view| (view, &in_rex[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
@@ -278,6 +304,8 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
+            "prompt" => (people(), ""),
+            "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
@@ -336,6 +364,14 @@ impl Shot {
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
         }
+        if self.state == "started" {
+            for effect in screen.effects() {
+                if let Effect::Ask(number, HomeRequest::Start { .. }) = effect {
+                    let reply = HomeReply::Started { id: "s0".into() };
+                    screen.daemon(FromDaemon::Reply(number, reply), 20_000);
+                }
+            }
+        }
         // A small pane has no preview, and may not show the words.
         if let Ok((col, row)) = find(&mut screen, self.rows, &self.point)
             && !self.point.is_empty()
@@ -383,6 +419,32 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// A busy day of someone who signs in with several addresses. The first session has just
+/// started on one of them.
+fn people() -> Home {
+    let mut home = sample::busy();
+    for login in &mut home.usage.logins {
+        let (name, code) = match login.name.as_str() {
+            "Claude A" => ("kim@example.com", "kim"),
+            "Claude B" => ("alex@example.com", "alx"),
+            "Codex A" => ("sam@example.com", "sam"),
+            "Codex B" => ("lee@example.com", "lee"),
+            _ => continue,
+        };
+        (login.name, login.code) = (name.into(), code.into());
+    }
+    if let Some(first) = home.sessions.iter_mut().find(|s| s.id == "s0") {
+        first.login = Some("claude-b".into());
+        first.launch = Some(Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Max),
+            changed: false,
+        });
+    }
     home
 }
 

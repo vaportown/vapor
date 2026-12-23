@@ -1,16 +1,19 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The prompt, the choice line under it, and the board that Tab opens.
+//! The prompt with its folder and keys, and the list of models that Tab opens.
 //!
-//! The choice line always says what Enter will do. Enter starts the session in the background
+//! The heading above it always says what Enter will do. Enter starts the session in the background
 //! and leaves the person in the prompt, and a prompt that didn't start comes back.
 
+use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
+use crate::ends;
 use crate::names::{self, Word};
-use crate::picker::{self, Board, Folders, Hit, Pick, around};
+use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
-    CHOICE, CellWidth, Code, Cx, Did, Key, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
+    CHOICE, CellWidth, Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone,
+    Which, cut, wrap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,8 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
-use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
+use vapor_core::choice;
+use vapor_proto::home::{Choice, Effort, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
@@ -34,14 +38,16 @@ pub struct Prompt {
     /// In the order they go out. The first is on its way, and the next one waits for its
     /// reply, so a reply always belongs to the first.
     asks: VecDeque<Ask>,
-    /// What Enter opens while the prompt is empty, and the words for it.
-    started: Option<(String, String)>,
+    /// What Enter opens while the prompt is empty.
+    started: Option<Started>,
     /// Prompts that didn't start, each with the reason. They come back one by one.
     unsent: Vec<(Start, String)>,
     /// The prompt that came back. Sent again as it was, it keeps its key, so a start whose
     /// answer got lost never runs twice.
     again: Option<Start>,
     said: Option<Said>,
+    /// The choices before each letter that may still be the start of a sentence.
+    taken: Vec<Pick>,
     /// Where a name begins that Esc made ordinary text.
     kept: Option<usize>,
     /// The person's own folder, which reads as `~`.
@@ -61,29 +67,39 @@ struct Origins {
     redo: VecDeque<Option<String>>,
 }
 
-/// What shows under the choice line.
+/// The list under the folder and the keys.
 #[derive(Debug, Clone, Default)]
 enum Under {
     #[default]
     Nothing,
-    Board(Board),
+    Models(Chooser),
     /// The names that fit the letters after an `@`, and the highlighted one. `moved` says
     /// that an arrow chose it.
     Names {
         at: usize,
         moved: bool,
     },
-    /// The folders, and the board to go back to.
-    Folders(Folders, Option<Board>),
+    /// The folders, and the models to go back to.
+    Folders(Folders, Option<Chooser>),
 }
 
 impl Under {
-    fn back_to(board: Option<Board>) -> Self {
-        board.map_or(Self::Nothing, Self::Board)
+    fn back_to(models: Option<Chooser>) -> Self {
+        models.map_or(Self::Nothing, Self::Models)
     }
 }
 
-/// Words in the place of the choice line. The next key takes them away, but not before
+/// Something that runs now.
+#[derive(Debug, Clone)]
+struct Started {
+    /// A session or a mission.
+    id: String,
+    choice: Choice,
+    /// Why it got less than usual.
+    less: Option<String>,
+}
+
+/// Words in the place of the folder and the keys. The next key takes them away, but not before
 /// `until`: what a reply brought may have come while the person was typing.
 #[derive(Debug, Clone)]
 struct Said {
@@ -106,8 +122,9 @@ struct Start {
     choice: Choice,
     /// The text field as it was, with its folded pastes.
     field: Value,
-    /// What to say once it has started.
-    words: String,
+    /// Why it gets less than usual.
+    #[serde(default)]
+    less: Option<String>,
 }
 
 impl Start {
@@ -187,6 +204,7 @@ impl Default for Prompt {
             unsent: Vec::new(),
             again: None,
             said: None,
+            taken: Vec::new(),
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
@@ -214,30 +232,41 @@ fn named(choice: &Choice) -> String {
     }
 }
 
-/// Names what a start used when it wasn't the default, or was less than that. That matters
-/// most on a phone, where the choice was typed and not seen.
-fn started(pick: &Pick, home: &Home, me: Option<&str>) -> String {
-    let (choice, less) = (pick.choice(home), picker::less(pick, home));
-    if less.is_none() && choice == Pick::default().choice(home) {
-        return "Started.".into();
-    }
-    let mut words = match choice.target {
-        Target::Mission => "Started a mission".into(),
-        Target::Model(family) => {
-            let client = family.client().name();
-            format!("Started with {client} {}", picker::name(family, home))
-        }
+/// `Opus max on alx`, from what the daemon says about the session as soon as it does.
+fn runs(started: &Started, home: &Home) -> String {
+    let wished = ends::said(&started.choice, home);
+    let Some(session) = home.session(&started.id) else {
+        return wished;
     };
-    if let Some(effort) = choice.effort {
-        words += &format!(" {}", effort.name());
+    let mut words = match &session.launch {
+        Some(ran) if ran.changed => {
+            let family = choice::release(&ran.model).map(|(family, _)| family.name());
+            let level = ran.effort.map_or("", Effort::name);
+            let ran = format!("{} {level}", family.unwrap_or(&ran.model));
+            format!("{}, not {wished},", ran.trim_end())
+        }
+        _ => wished,
+    };
+    let logins = &home.usage.logins;
+    let login = session.login.as_ref();
+    if let Some(login) = login.and_then(|id| logins.iter().find(|login| login.id == *id)) {
+        let code = [&login.code, &login.name]
+            .into_iter()
+            .find(|n| !n.is_empty());
+        words += &format!(" on {}", code.unwrap_or(&login.id));
     }
-    if choice.ultra {
-        words += " with Ultra";
+    words
+}
+
+/// The words of the prompt stand after its sign.
+const SIGN: u16 = 2;
+
+/// The place that is left for them.
+fn beside_the_sign(cx: &Cx) -> Cx {
+    Cx {
+        width: cx.width.saturating_sub(SIGN),
+        ..*cx
     }
-    if let Some(folder) = &choice.folder {
-        words += &format!(" in {}", names::last(&picker::short(folder, me)));
-    }
-    less.map_or_else(|| format!("{words}."), |why| format!("{words}. {why}"))
 }
 
 impl Prompt {
@@ -257,7 +286,7 @@ impl Prompt {
         }
         self.came_from = Some(shell.clone());
         if self.field.is_empty() && !matches!(self.under, Under::Folders(..)) {
-            // The choice line shows the folder, so nothing else may stand in its place.
+            // The folder has to show, so nothing else may stand in its place.
             self.leave();
             self.pick.folder = Some(shell.folder.clone());
         }
@@ -274,7 +303,7 @@ impl Prompt {
         self.said.take_if(|said| cx.now >= said.until);
     }
 
-    /// What stands in the place of the choice line, if anything does.
+    /// What stands in the place of the folder and the keys, if anything does.
     fn news(&self, home: &Home, cx: &Cx) -> Option<Vec<Line>> {
         let width = cx.width.into();
         if let Some(said) = &self.said {
@@ -286,8 +315,8 @@ impl Prompt {
             }
             let line = |row: String| Line::new("said", vec![Piece::new(said.tone, row)]);
             let mut lines: Vec<_> = rows.into_iter().map(line).collect();
-            // The loop hides the choice line when another part is open, but never these
-            // words. It takes the rows after the choice line for the board.
+            // The loop hides the folder when another part is open, but never these words. It
+            // takes the rows after them for the list.
             if !matches!(self.under, Under::Nothing)
                 && let Some(last) = lines.last_mut()
             {
@@ -295,29 +324,32 @@ impl Prompt {
             }
             return Some(lines);
         }
-        if self.starting().is_some_and(|start| self.quiet_since(start)) {
+        if let Some(start) = self.starting().filter(|start| self.quiet_since(start)) {
             let mark = Piece::new(Tone::Working, "●");
-            let words = Piece::new(Tone::Dim, " Starting");
+            let words = format!(" Starting {}", ends::said(&start.choice, home));
+            let words = Piece::new(Tone::Dim, cut(&words, width.saturating_sub(1)));
             return Some(vec![Line::new(CHOICE, vec![mark, words])]);
         }
         // Enter opens it only here. Above an open list, it would read as part of the hint.
-        let (id, words) = self.started.as_ref().filter(|_| cx.focused)?;
-        let actual = home
-            .session(id)
-            .and_then(|s| s.launch.as_ref())
-            .filter(|ran| ran.changed)
-            .map(|ran| format!("{}.", ran.line()));
-        let words = actual.as_deref().unwrap_or(words);
-        let opens = format!("{words} Enter opens it.");
-        let words = if opens.width() <= width {
-            opens
-        } else {
-            cut(words, width)
+        let started = self.started.as_ref().filter(|_| cx.focused)?;
+        let mut words = format!("Started {}", runs(started, home));
+        if let Some(why) = &started.less {
+            words = format!("{words}. {why}");
+        }
+        let opens = ends::keys(&[("↵ open", Hit::Open)]);
+        let room = width.saturating_sub(picker::width(&opens) + 4);
+        let mut rows = wrap(&words, room, 0);
+        rows.truncate(ROWS);
+        let line = |(i, row): (usize, String)| {
+            let sign = if i == 0 { "✓ " } else { "  " };
+            let left = vec![Piece::new(Tone::Done, sign), Piece::new(Tone::Done, row)];
+            let line = Line {
+                tap: Some(Tap(Hit::Open.tap())),
+                ..Line::new(if i == 0 { CHOICE } else { "said" }, left)
+            };
+            line.right(if i == 0 { opens.clone() } else { Vec::new() })
         };
-        Some(vec![Line {
-            tap: Some(Tap(Hit::Open.tap())),
-            ..Line::new(CHOICE, vec![Piece::new(Tone::Done, words)])
-        }])
+        Some(rows.into_iter().enumerate().map(line).collect())
     }
 
     /// Nothing is written or open.
@@ -365,7 +397,7 @@ impl Prompt {
         pick
     }
 
-    /// Takes the highlighted name, because the choice line already shows it.
+    /// Takes the highlighted name, because the heading already shows it.
     fn accept(&mut self, home: &Home) {
         let (names, at) = self.names(home);
         if let Some(name) = names.get(at) {
@@ -393,18 +425,23 @@ impl Prompt {
         }
         self.pick.take(word, home);
         match &mut self.under {
-            Under::Board(board) => board.follow(&self.pick, home),
-            Under::Folders(_, board) => self.under = Under::back_to(board.take()),
+            Under::Models(models) => models.follow(&self.pick, home),
+            Under::Folders(_, models) => self.under = Under::back_to(models.take()),
             _ => {}
         }
     }
 
     fn open_folders(&mut self) {
         self.under = match mem::take(&mut self.under) {
-            Under::Board(board) => Under::Folders(Folders::open(), Some(board)),
-            Under::Folders(folders, board) => Under::Folders(folders, board),
+            Under::Models(models) => Under::Folders(Folders::open(), Some(models)),
+            Under::Folders(folders, models) => Under::Folders(folders, models),
             _ => Under::Folders(Folders::open(), None),
         };
+    }
+
+    fn open_models(&mut self, home: &Home) {
+        self.taken.clear();
+        self.under = Under::Models(Chooser::open(&self.pick, home));
     }
 
     fn blank(&self) -> bool {
@@ -440,7 +477,7 @@ impl Prompt {
         }
     }
 
-    /// The text changed. Letters close the board and keep the choice.
+    /// The text changed. Letters close the list and keep the choice.
     fn typed(&mut self, home: &Home) {
         self.under = Under::Nothing;
         let text = self.field.text();
@@ -523,7 +560,7 @@ impl Prompt {
                 from,
                 key: new_key(),
                 prompt: prompt.into(),
-                words: started(&self.pick, home, self.me.as_deref()),
+                less: picker::less(&self.pick, home),
                 choice,
                 field: self.field.save(),
             },
@@ -538,7 +575,7 @@ impl Prompt {
     }
 
     fn open_started(&mut self, home: &Home) -> Did {
-        let Some((id, _)) = self.started.clone() else {
+        let Some(Started { id, .. }) = self.started.clone() else {
             return Did::Done;
         };
         match home.missions.iter().find(|m| m.id == id) {
@@ -594,16 +631,13 @@ impl Prompt {
                 return Did::And(Then::Focus(Which::Setup));
             }
             Code::Enter if plain => return self.start(home, cx),
-            Code::Tab if plain => match &mut self.under {
-                Under::Board(board) => {
-                    self.pick.turn(home);
-                    board.follow(&self.pick, home);
-                }
-                _ => self.under = Under::Board(Board::open(&self.pick, home)),
+            Code::Tab if plain => match &self.under {
+                Under::Models(_) => self.under = Under::Nothing,
+                _ => self.open_models(home),
             },
             Code::Tab => self.pick.raise(home),
             Code::Esc => match mem::take(&mut self.under) {
-                Under::Board(board) => self.pick = board.before,
+                Under::Models(models) => self.pick = models.before,
                 _ => return Did::Pass,
             },
             // Nothing stands to the right of an empty prompt but the tiles.
@@ -611,17 +645,14 @@ impl Prompt {
             _ if ctrl('s') => return self.make_default(home),
             _ if ctrl('g') => return Did::And(Then::Edit(self.field.text().into())),
             _ => {
-                if plain
-                    && let Under::Board(board) = &mut self.under
-                    && board.step(key.code, &mut self.pick, home)
-                {
-                    return Did::Done;
+                if let Some(did) = self.press_in_models(key, home) {
+                    return did;
                 }
                 let tracking = self.from.is_some()
                     || !self.origins.undo.is_empty()
                     || !self.origins.redo.is_empty();
                 let was_blank = tracking && self.blank();
-                match self.field.key(key, cx) {
+                match self.field.key(key, &beside_the_sign(cx)) {
                     Typed::Pass => return Did::Pass,
                     Typed::Changed => {
                         if tracking {
@@ -638,6 +669,36 @@ impl Prompt {
             }
         }
         Did::Done
+    }
+
+    /// Nothing when the list has no use for the key. A digit takes an earlier choice and `U`
+    /// switches Ultra, unless more letters follow and it was a sentence.
+    fn press_in_models(&mut self, key: Key, home: &Home) -> Option<Did> {
+        let Under::Models(models) = &mut self.under else {
+            return None;
+        };
+        if key == Key::plain(key.code) && models.step(key.code, &mut self.pick, home) {
+            return Some(Did::Done);
+        }
+        let before = self.pick.clone();
+        match key.letter()? {
+            'u' | 'U' => {
+                self.pick.switch_ultra(home);
+                if self.pick.choice(home).ultra == before.choice(home).ultra {
+                    self.pick = before;
+                    return None;
+                }
+            }
+            digit @ '1'..='9' => {
+                let at = digit as usize - '1' as usize;
+                let choice = picker::recent(home).into_iter().nth(at)?;
+                self.pick.take(&Word::Again(choice), home);
+            }
+            _ => return None,
+        }
+        models.follow(&self.pick, home);
+        self.taken.push(before);
+        Some(Did::Letter(None))
     }
 
     /// Nothing when the names have no use for the key, or when they took it as a yes to the
@@ -679,12 +740,12 @@ impl Prompt {
     }
 
     fn press_in_folders(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        let Under::Folders(folders, board) = &mut self.under else {
+        let Under::Folders(folders, models) = &mut self.under else {
             return Did::Pass;
         };
         let me = self.me.as_deref();
         match key.code {
-            Code::Esc => self.under = Under::back_to(board.take()),
+            Code::Esc => self.under = Under::back_to(models.take()),
             Code::Tab
                 if key == Key::plain(Code::Tab) && folders.complete(me, self.reader.as_mut()) => {}
             Code::Enter | Code::Tab => {
@@ -699,17 +760,17 @@ impl Prompt {
         Did::Done
     }
 
-    /// Ctrl+C closes the list of folders, then clears the text, then closes the board, and
+    /// Ctrl+C closes the list of folders, then clears the text, then closes the models, and
     /// then quits.
     fn clear(&mut self) -> Did {
         match mem::take(&mut self.under) {
-            Under::Folders(_, board) => self.under = Under::back_to(board),
+            Under::Folders(_, models) => self.under = Under::back_to(models),
             under if !self.field.is_empty() => {
                 let was_blank = self.blank();
                 self.field.take();
                 self.track_request(was_blank, None);
                 self.kept = None;
-                if let Under::Board(_) = under {
+                if let Under::Models(_) = under {
                     self.under = under;
                 }
                 self.bring_back(0);
@@ -722,14 +783,35 @@ impl Prompt {
 }
 
 impl Part for Prompt {
+    fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        ready(home).then(|| ends::head(&self.shown(home), home, cx))
+    }
+
+    fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if !ready(home) {
+            return Foot::default();
+        }
+        let on_ultra = matches!(&self.under, Under::Models(models) if models.on_ultra());
+        ends::foot(&self.shown(home), home, cx, on_ultra)
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let me = self.me.as_deref();
-        let in_folders = matches!(self.under, Under::Folders(..));
+        // The text cursor stands where the keys go, and in the list of models they move the
+        // highlight.
+        let typing = matches!(self.under, Under::Nothing | Under::Names { .. });
         let field = Cx {
-            focused: cx.focused && !in_folders,
-            ..*cx
+            focused: cx.focused && typing,
+            ..beside_the_sign(cx)
         };
         let mut lines = self.field.lines("prompt", HINT, &field);
+        for (i, line) in lines.iter_mut().enumerate() {
+            let sign = if i == 0 { "❯ " } else { "  " };
+            let tone = if cx.focused { Tone::Title } else { Tone::Dim };
+            line.left.insert(0, Piece::new(tone, sign));
+            line.cursor = line.cursor.map(|at| at + SIGN);
+            line.marked = false;
+        }
         if !ready(home) {
             if let Under::Folders(folders, _) = &self.under {
                 // The screen puts everything after the choice in the scrollable list.
@@ -739,34 +821,31 @@ impl Part for Prompt {
                 );
                 lines.push(Line::blank());
                 lines.extend(folders.field_lines(cx));
-                return lines;
+            } else if self.said.is_some() {
+                lines.extend(self.news(home, cx).unwrap_or_default());
             }
-            if self.said.is_none() {
-                return lines;
-            }
-        }
-        // On a phone, the rows of the board need the space more.
-        if !cx.narrow() || matches!(self.under, Under::Nothing) {
-            lines.push(Line::blank());
+            return lines;
         }
         let pick = self.shown(home);
-        let board = matches!(self.under, Under::Board(_));
-        let choice = || vec![picker::choice_line(&pick, home, cx, board, me)];
-        lines.extend(self.news(home, cx).unwrap_or_else(choice));
-        let under = match &self.under {
-            Under::Nothing => return lines,
-            Under::Board(_) => {
+        let open = !matches!(self.under, Under::Nothing);
+        let rest = || vec![ends::rest(&pick, home, cx, open, me)];
+        lines.extend(self.news(home, cx).unwrap_or_else(rest));
+        match &self.under {
+            Under::Nothing => {}
+            Under::Models(models) => {
                 let text = !self.field.text().trim().is_empty();
-                picker::board(&pick, home, cx, text, me)
+                lines.extend(models.lines(&pick, home, cx, text));
             }
             Under::Names { .. } => {
                 let (names, at) = self.names(home);
-                picker::list(&names, at, home, cx, me)
+                lines.push(Line::heading(LIST, "Names"));
+                lines.extend(picker::list(&names, at, home, cx, me));
             }
-            Under::Folders(folders, _) => folders.lines(home, cx, me),
-        };
-        lines.push(Line::blank());
-        lines.extend(under);
+            Under::Folders(folders, _) => {
+                lines.push(Line::heading(LIST, "Folder"));
+                lines.extend(folders.lines(home, cx, me));
+            }
+        }
         lines
     }
 
@@ -780,17 +859,24 @@ impl Part for Prompt {
         did
     }
 
+    /// The letters were the start of a sentence, so the last one never chose anything.
+    fn take_back(&mut self, _asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        if let Some(before) = self.taken.pop() {
+            self.pick = before;
+            self.under = Under::Nothing;
+        }
+    }
+
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         self.tap_at(tap, 0, home, cx)
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
-        if self.field.tap(tap, cell, cx) {
+        let place = cell.saturating_sub(SIGN);
+        if self.field.tap(tap, place, &beside_the_sign(cx)) {
             self.started = None;
-            if !matches!(self.under, Under::Board(_)) {
-                self.under = Under::Nothing;
-            }
+            self.under = Under::Nothing;
             return Did::Done;
         }
         // Without a login, the row that was tapped is gone.
@@ -805,19 +891,22 @@ impl Part for Prompt {
             self.choose(word, home);
             return Did::Done;
         }
+        if hit == Hit::Undo {
+            return self.press(Key::plain(Code::Esc), home, cx);
+        }
         self.accept(home);
         match hit {
-            Hit::Board => {
-                self.under = match mem::take(&mut self.under) {
-                    Under::Board(_) => Under::Nothing,
-                    Under::Folders(_, board) => Under::back_to(board),
-                    _ => Under::Board(Board::open(&self.pick, home)),
-                }
-            }
+            Hit::Models => match mem::take(&mut self.under) {
+                Under::Models(_) => {}
+                Under::Folders(_, models) => self.under = Under::back_to(models),
+                _ => self.open_models(home),
+            },
             Hit::Raise => self.pick.raise(home),
+            Hit::Ultra => self.pick.switch_ultra(home),
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
-            Hit::Open | Hit::Pick(_) => {}
+            Hit::Start => return self.start(home, cx),
+            Hit::Open | Hit::Undo | Hit::Pick(_) => {}
         }
         Did::Done
     }
@@ -857,7 +946,7 @@ impl Part for Prompt {
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
             match &mut self.under {
-                Under::Folders(_, board) => *board = None,
+                Under::Folders(_, models) => *models = None,
                 _ => self.under = Under::Nothing,
             }
         }
@@ -867,10 +956,10 @@ impl Part for Prompt {
         self.bring_back(cx.now + READ);
     }
 
-    /// All rows of the board are about one choice, so they share what stands beside them.
+    /// All rows of the list are about one choice, so they share what stands beside them.
     fn preview(&self, _key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         match self.under {
-            Under::Board(_) => picker::preview(&self.shown(home), home, cx),
+            Under::Models(_) => picker::preview(&self.shown(home), home, cx),
             _ => Vec::new(),
         }
     }
@@ -920,7 +1009,8 @@ impl Part for Prompt {
         match (self.asks.pop_front(), reply) {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
                 if self.starting().is_none() && self.quiet_since(&start) {
-                    self.started = Some((id, start.words));
+                    let Start { choice, less, .. } = start;
+                    self.started = Some(Started { id, choice, less });
                 }
             }
             (Some(Ask::Start(start)), reply) => {
@@ -2000,7 +2090,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         // Each time counts once, so another folder stays until the person comes again.
         t.press("@api space tab");
         t.typed_in(SITE, 1);
-        assert!(matches!(t.prompt.under, Under::Board(_)));
+        assert!(matches!(t.prompt.under, Under::Models(_)));
         assert_eq!(folder(&t), API);
         t.typed_in(SITE, 2);
         assert!(matches!(t.prompt.under, Under::Nothing));
@@ -2187,9 +2277,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("tab down");
         t.tap("Other…");
         assert_eq!(t.press("ctrl+c"), Did::Done);
-        assert!(matches!(t.prompt.under, Under::Board(_)) && t.text() == TEXT);
+        assert!(matches!(t.prompt.under, Under::Models(_)) && t.text() == TEXT);
         assert_eq!(t.press("ctrl+c"), Did::Done);
-        assert!(matches!(t.prompt.under, Under::Board(_)) && t.text().is_empty());
+        assert!(matches!(t.prompt.under, Under::Models(_)) && t.text().is_empty());
         assert_eq!(t.press("ctrl+c"), Did::Done);
         assert!(matches!(t.prompt.under, Under::Nothing));
         assert!(t.line().starts_with("Codex  Sol"), "the choice stays");
@@ -2291,7 +2381,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.tap("Other…");
         t.press("~/new/ enter");
         assert_eq!(folder(&t), "/Users/me/new");
-        assert!(matches!(t.prompt.under, Under::Board(_)));
+        assert!(matches!(t.prompt.under, Under::Models(_)));
         t.tap("~/src/api");
         assert_eq!(folder(&t), API);
         assert_eq!(t.text(), TEXT);
@@ -2371,7 +2461,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             t.home = first_run();
             t.prompt.changed(&t.home, &t.cx);
             // Someone may tap a row in the moment before it goes away.
-            for late in [Hit::Board, Hit::Folders] {
+            for late in [Hit::Models, Hit::Folders] {
                 t.prompt.tap(&Tap(late.tap()), &t.home, &t.cx);
             }
             assert_eq!(t.press("up"), Did::Pass, "{open}");
@@ -2399,7 +2489,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             assert_eq!(folder(&t), API);
             t.home = first_run();
             t.prompt.changed(&t.home, &t.cx);
-            for late in [Hit::Board, Hit::Folders] {
+            for late in [Hit::Models, Hit::Folders] {
                 t.prompt.tap(&Tap(late.tap()), &t.home, &t.cx);
             }
             let lines = t.prompt.lines(&t.home, &t.cx);
