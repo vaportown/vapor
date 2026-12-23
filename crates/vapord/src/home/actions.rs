@@ -62,7 +62,7 @@ pub(crate) enum Ended {
 /// The facet that says how a pane went away while the client in it still ran.
 pub(crate) const ENDED: &str = "vapor.ended";
 
-/// The facet with the key of the newest opening of a session, when it was opened again.
+/// The facet with the key of a session's newest opening in Rex. Absent: the session's ID.
 const OPENING: &str = "vapor.opening";
 
 /// Absent while the session's pane is open.
@@ -153,7 +153,10 @@ pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String
         if known.as_ref().is_some_and(TaskRecord::has_launch_evidence) {
             return Ok(id);
         }
-        let task = record(&state, id, new).await?;
+        let mut task = record(&state, id, new).await?;
+        if let Some(key) = known.as_ref().and_then(|known| known.facets.get(OPENING)) {
+            task.facets.insert(OPENING.into(), key.clone());
+        }
         rex_link::ready(&state).await?;
         if known.is_some() {
             // Rex refused the first try. The person may have changed the prompt since.
@@ -311,6 +314,10 @@ pub(crate) async fn settle(state: &DaemonState, key: &str) -> Settled {
             let never = |task: &mut TaskRecord| {
                 task.state = TaskState::Failed;
                 task.headline = "It never started.".into();
+                // Rex may have opened a pane under the old key, and its wrapper stops at once.
+                // The next try needs a pane of its own.
+                task.facets
+                    .insert(OPENING.into(), rex_link::random().into());
             };
             state.change_session(&id, never).await;
             Settled::Never
@@ -393,18 +400,26 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     task.updated_at_secs = DaemonState::now_secs();
 }
 
-/// Closes a session's pane, also while it works. An error means that Rex didn't answer.
+/// Closes a session's pane, also while it works. An error means that its client may still run.
 pub(crate) async fn close(state: &DaemonState, session: &str) -> Result<(), No> {
     let _turn = state.session_turn().lock().await;
     let Some(task) = state.get_task(session) else {
         return Ok(());
     };
+    let had_ended = ended(&task).is_some();
     // A pane that Rex opens late must not start a client.
     let stopped = fence(state, session).await;
-    match &task.rex_block {
-        Some(block) => rex_link::close(state, block).await?,
-        None if stopped || ended(&task).is_some() => {}
-        None => return Err(outside()),
+    let mut closed = false;
+    if let Some(block) = &task.rex_block {
+        rex_link::ready(state).await?;
+        if !had_ended {
+            // Rex may have opened it a moment ago.
+            rex_link::appears(state, block).await;
+        }
+        closed = rex_link::close(state, block).await?;
+    }
+    if !(had_ended || stopped || closed) {
+        return Err(outside());
     }
     let closed = |task: &mut TaskRecord| {
         if ended(task).is_none() {

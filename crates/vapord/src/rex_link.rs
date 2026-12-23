@@ -242,12 +242,13 @@ pub(crate) async fn appears(state: &DaemonState, block: &str) {
     let _ = tokio::time::timeout(SOON, rex.wait_for(|_| there())).await;
 }
 
-/// Closes a pane, and Vapor's own group with its last pane.
-pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<(), No> {
+/// Closes a pane, and Vapor's own group with its last pane. No means that Rex doesn't show
+/// such a pane.
+pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<bool, No> {
     ready(state).await?;
     let layout = layout(state).unwrap_or_default();
     let Some(pane) = layout.pane(block) else {
-        return Ok(());
+        return Ok(false);
     };
     // A group that the person renamed is theirs.
     let names = [OurGroup::Sessions, OurGroup::Missions].map(OurGroup::name);
@@ -255,8 +256,9 @@ pub(crate) async fn close(state: &DaemonState, block: &str) -> Result<(), No> {
     let tidy = groups.any(|g| g.id == pane.group && g.ours && names.contains(&&*g.name));
     let ask = json!({"group": pane.group, "block": block, "tidy": tidy});
     match state.rex_link().ask(JUMP, "close", ask).await {
-        Ok(_) => Ok(()),
-        Err(Miss::No(why)) if missing(&why) => Ok(()),
+        Ok(_) => Ok(true),
+        // The person was faster.
+        Err(Miss::No(why)) if missing(&why) => Ok(true),
         Err(Miss::No(why)) => {
             eprintln!("vapord: Rex didn't close a pane: {why}");
             Err(No::new(Refusal::Rex, "Rex couldn't close that pane."))

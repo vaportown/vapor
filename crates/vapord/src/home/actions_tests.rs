@@ -203,12 +203,19 @@ async fn a_session_outside_rex_says_so() {
     let task = working(&state);
     let _rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
+    let home = state.effective_home_dir();
+    assert!(mission_receipts::claim(&home, "one", 1234));
+    // Nothing waits for real when the clock stands still.
+    tokio::time::pause();
     for block in [None, Some("b-9".to_owned())] {
         let mut task = task.clone();
         task.rex_block = block;
         state.hold_tasks().upsert(task);
         let no = open(&state, "one".into(), None).await.unwrap_err();
         assert_eq!(no, outside());
+        // Its client goes on, so Vapor must not call it closed.
+        assert_eq!(close(&state, "one").await, Err(outside()));
+        assert_eq!(ended(&state.get_task("one").unwrap()), None);
     }
 }
 
@@ -322,6 +329,20 @@ async fn an_uncertain_start_is_settled_before_the_next_one() {
         "it started after a no"
     );
     assert!(ended(&state.get_task("key").unwrap()).is_some());
+
+    // Rex may have opened a pane for the lost request, and its wrapper has given up. The same
+    // key in Rex would bring that pane back.
+    until(&state, Rex::Connecting).await;
+    let rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    begin(&state, session("key", "Fix the build"))
+        .await
+        .unwrap();
+    let asked = rex.lock().unwrap().clone();
+    assert_ne!(opens(&asked)[0]["key"], "key");
+    let task = state.get_task("key").unwrap();
+    assert_eq!(task.rex_block.as_deref(), Some("b-new"));
+    assert!(mission_receipts::claim(&home, "key", 1));
 }
 
 #[test]
