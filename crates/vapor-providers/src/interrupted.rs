@@ -413,7 +413,10 @@ fn codex_http_status(info: &Value) -> Option<&Value> {
 fn codex_transient(error: &Value) -> bool {
     match &error["codex_error_info"] {
         Value::String(kind) => match kind.as_str() {
-            "server_overloaded" | "internal_server_error" => true,
+            "server_overloaded"
+            | "internal_server_error"
+            | "rate_limit_exceeded"
+            | "policy_capacity_unavailable" => true,
             // Current Codex names a dropped stream only in its message.
             "other" => error["message"].as_str().is_some_and(|message| {
                 message.starts_with("stream disconnected before completion")
@@ -425,13 +428,23 @@ fn codex_transient(error: &Value) -> bool {
 }
 
 fn codex_usage_limit(error: &Value) -> bool {
-    error["codex_error_info"] == "usage_limit_exceeded"
-        || error["codex_error_info"].as_object().is_some_and(|kinds| {
+    match &error["codex_error_info"] {
+        Value::String(kind) => matches!(
+            kind.as_str(),
+            "usage_limit_exceeded"
+                | "api_key_spend_limit_exceeded"
+                | "project_spend_limit_exceeded"
+                | "organization_spend_limit_exceeded"
+                | "gateway_spend_limit_exceeded"
+        ),
+        Value::Object(kinds) => {
             kinds.len() == 1
                 && kinds
                     .get("usage_limit_exceeded")
                     .is_some_and(Value::is_object)
-        })
+        }
+        _ => false,
+    }
 }
 
 /// A failed refresh can arrive as "other". Only the client's complete
@@ -475,6 +488,8 @@ fn codex_summary(error: &Value, kind: FailureKind) -> String {
         Value::String(kind) => match kind.as_str() {
             "server_overloaded" => "Codex server overloaded",
             "internal_server_error" => "Codex internal server error",
+            "rate_limit_exceeded" => "Codex rate limit reached",
+            "policy_capacity_unavailable" => "Codex policy capacity unavailable",
             _ => "Codex stream disconnected before completion",
         }
         .to_owned(),

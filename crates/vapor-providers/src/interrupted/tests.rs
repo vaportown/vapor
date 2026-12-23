@@ -816,6 +816,64 @@ fn codex_failures_that_asking_again_can_get_past() {
     );
 }
 
+// [limit.switch] Codex 0.179 retries brief refusals itself before ending the turn.
+#[test]
+fn codex_spend_limits_and_short_refusals_are_told_apart() {
+    for info in [
+        "api_key_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "gateway_spend_limit_exceeded",
+    ] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(
+            kind(codex_turn_failure(&lines(&rows))),
+            Some(FailureKind::UsageLimit),
+            "{info}"
+        );
+        let bare = codex(5_000, json!({"type":"error","codex_error_info":info}));
+        let tail = lines(&[started(9_000), bare]);
+        assert_eq!(
+            kind(codex_turn_failure(&tail)),
+            Some(FailureKind::UsageLimit)
+        );
+        assert!(codex_limit_still_current(&tail, NOW_MS - 10_000, None));
+        assert_eq!(codex_turn_failure(tail.trim_end()), None);
+        assert_eq!(
+            codex_turn_failure(&format!("{tail}{}\n", started(1_000))),
+            None
+        );
+    }
+    for info in ["rate_limit_exceeded", "policy_capacity_unavailable"] {
+        let rows = [started(9_000), failed(5_000, json!(info))];
+        assert_eq!(codex_recent(&rows), Some(1), "{info}");
+        for event in ["stream_error", "error"] {
+            let warning = codex(5_000, json!({"type":event,"codex_error_info":info}));
+            assert_eq!(codex_turn_failure(&lines(&[started(9_000), warning])), None);
+        }
+    }
+}
+
+#[test]
+fn codex_spend_limits_require_the_clients_error_code() {
+    let text = failed(5_000, json!("project_spend_limit_exceeded")).to_string();
+    for payload in [
+        json!({"type":"agent_message","message":text}),
+        json!({"type":"user_message","message":text}),
+        json!({"type":"exec_command_end","aggregated_output":text}),
+        json!({"type":"error","message":text}),
+    ] {
+        let quote = codex(5_000, payload);
+        assert_eq!(codex_turn_failure(&lines(&[started(9_000), quote])), None);
+    }
+    for info in ["session_budget_exceeded", "unknown_spend_limit_exceeded"] {
+        assert_eq!(
+            codex_turn_failure(&lines(&[failed(5_000, json!(info))])),
+            None
+        );
+    }
+}
+
 #[test]
 fn codex_summaries_name_the_cause_and_its_status() {
     let summary = |info: Value| {
@@ -826,6 +884,14 @@ fn codex_summaries_name_the_cause_and_its_status() {
     assert_eq!(
         summary(json!("server_overloaded")),
         "Codex server overloaded"
+    );
+    assert_eq!(
+        summary(json!("rate_limit_exceeded")),
+        "Codex rate limit reached"
+    );
+    assert_eq!(
+        summary(json!("policy_capacity_unavailable")),
+        "Codex policy capacity unavailable"
     );
     assert_eq!(
         summary(json!({"http_connection_failed":{"http_status_code":503}})),
