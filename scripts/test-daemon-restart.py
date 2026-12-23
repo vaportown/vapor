@@ -6,6 +6,7 @@
 Usage: test-daemon-restart.py <folder with vapor and vapord>
 The client in the session is a stand-in. Everything it needs is in a temporary folder.
 """
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -93,7 +94,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         while not (value := found()):
             assert time.monotonic() < end, (what, bytes(shown[-3000:]), (home / "log").read_text())
             if terminal and select.select([terminal], [], [], 0.02)[0]:
-                shown.extend(os.read(terminal, 65536))
+                with contextlib.suppress(OSError):  # Linux refuses once the wrapper is gone.
+                    shown.extend(os.read(terminal, 65536))
             elif not terminal:
                 time.sleep(0.02)
         return value
@@ -169,12 +171,15 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert second.returncode == 1 and re.fullmatch(words, second.stderr), second
 
             os.write(terminal, b"quit\r")
-            _, status = os.waitpid(wrapper, 0)
+            # A Mac doesn't let a program end before its last output is read. A terminal always reads.
+            _, status = until("the end of the wrapper", lambda: (gone := os.waitpid(wrapper, os.WNOHANG))[0] and gone)
             wrapper = terminal = None
             assert os.waitstatus_to_exitcode(status) == 3, status
             until("the end of the session", lambda: ask("GET", "/v1/tasks") == [])
         finally:
             if wrapper:
+                if terminal:
+                    os.close(terminal)  # Or the wait below never ends on a Mac, and hides what failed.
                 os.kill(wrapper, signal.SIGKILL)
                 os.waitpid(wrapper, 0)
             if daemon:

@@ -55,9 +55,8 @@ impl Write for Host {
     }
 }
 
-/// The one login fills up, has room again, and the session has to go on with the sentence
-/// that continues its turn. Only the client that already owns the conversation may take it.
-pub(super) fn assert_goes_on(provider: ProviderKind, limit: &str) {
+/// Only the client that already owns the conversation may take the continuation.
+pub(super) fn assert_goes_on(provider: ProviderKind, limit: &str, switching_off: bool) {
     let dir = unique_temp_dir("second-look");
     let login = dir.join("login");
     let slug = claude::slug_for_cwd(dir.to_str().unwrap());
@@ -182,6 +181,24 @@ printf '%s' "$(< '{working}')"
     config.pace.idle_recheck = Duration::from_secs(1);
     config.handoff_dir = dir.join("handoffs");
     config.primer = false;
+    let spare = switching_off.then(|| {
+        let saved = dir.join(vapor_proto::settings::Saved::FILE);
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        fs::write(saved, r#"{"switch-logins":false}"#).unwrap();
+        let reader = settings::Reader::start(
+            &config,
+            Permissions::default(),
+            false,
+            Some(dir.to_path_buf()),
+            |_| None,
+        )
+        .unwrap();
+        let initial = reader.request().blocking_recv().unwrap().0;
+        config.use_settings(reader, initial);
+        let profile = dir.join("spare");
+        fs::create_dir_all(&profile).unwrap();
+        codex_account("spare", "Spare", &profile, false)
+    });
     let program = script.to_string_lossy().into_owned();
     let (keys, typed_by_person) = mpsc::channel();
     let at_limit = Arc::clone(&meters);
@@ -199,13 +216,20 @@ printf '%s' "$(< '{working}')"
     });
     let out = BufWriter::default();
     let outcome = PtySessionRunner::new(config, store)
-        .with_spawn_customizer(move |_, mut spec| {
+        .with_spawn_customizer(move |account, mut spec| {
+            assert_eq!(account.id.0, "own");
             spec.program = program.clone();
             spec
         })
         .with_event_callback(move |event| {
             if matches!(event, PoolEvent::LimitHit { .. }) {
                 at_limit.read();
+                if let Some(spare) = &spare {
+                    LocalPoolStore::open(at_limit.pool.clone())
+                        .unwrap()
+                        .upsert_account(spare.clone())
+                        .unwrap();
+                }
             }
         })
         .run_with_writer(Host(out.clone(), Some(keys)), Some(typed_by_person))

@@ -1,0 +1,41 @@
+# Copyright 2026 XTE Industries LLC
+# SPDX-License-Identifier: FSL-1.1-MIT
+
+"""The daemon goes away and comes back. No session may notice."""
+from home import comes, until
+from journeys import journey
+
+
+@journey("queue.answer-once", "screen.letters", limit=150)
+def away_and_back(home):
+    """One session works on, one waits for an answer, and the person writes a prompt."""
+    home.login("claude")
+    home.login("codex")
+    home.approvals("off")
+    home.begin()
+    home.plan(**{"Sort the photos": [["work", 8], ["say", "All of them are sorted."]],
+                 "Clean the build": [["run", "rm -rf build", "Start from nothing"], ["say", "Clean."]]})
+    me = home.screen()
+    home.start_session("Sort the photos", "opus")
+    home.start_session("Clean the build", "astra")
+    me.sees("rm -rf build", "Allow once")
+    pids = {c["pid"] for c in home.clients()}
+    took = home.stop("vapord")
+    home.check(took < 5, f"the daemon needed {took:.1f} s to stop")
+    me.sees("The daemon isn't running")
+    me.picture("away")
+    me.type("Write the notes")
+    me.sees("Write the notes")
+    until(lambda: any(c["first"] == "Sort the photos" and c["state"] == "idle" for c in home.clients()), "the session doesn't end its work without the daemon")
+    home.start_daemon()
+    me.sees("rm -rf build", "Allow once", "Write the notes", within=30)
+    home.check(comes(lambda: "1 done" in me.text(), 15), "a session that ended its turn while the daemon was away stays “working”", finding=73)
+    me.misses("The daemon isn't running")
+    me.picture("back")
+    until(lambda: {c["pid"] for c in home.clients()} == pids, "a client was started again", 10)
+    me.tap("Allow once")
+    until(lambda: any(r["client"] == "codex" and r["step"] == "say" for r in home.calls("step")), "the answer doesn't arrive after the daemon came back", 20)
+    me.misses("rm -rf build")
+    home.check(len(home.calls("answered")) + sum(bool(r["allow"]) for r in home.calls("hook")) == 1, "the request got more than one answer")
+    me.key("enter")
+    home.client("Write the notes")
