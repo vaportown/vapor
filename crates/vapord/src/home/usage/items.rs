@@ -759,6 +759,29 @@ mod tests {
         assert_eq!(moment(at, at - 8 * DAY), "16 Dec");
     }
 
+    /// One item speaks for the sessions that go on by themselves, and only for those.
+    #[tokio::test]
+    async fn a_session_that_keeps_its_login_stays_in_the_queue_while_no_login_has_room() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let mut row = with(week(now, 100, now + 2 * HOUR));
+        row.id.0 = "codex:a".into();
+        state.upsert_account(row).await.unwrap();
+        look(&state, now).unwrap();
+        let kept = format!("Usage limit reached. {}", vapor_proto::KEPT_BY_TEXT);
+        for (id, message) in [("waits", "Usage limit reached."), ("kept", kept.as_str())] {
+            let mut task = task(id);
+            task.attention = Some(TaskAttention {
+                kind: AttentionKind::Limit,
+                message: message.into(),
+                since_secs: 1,
+            });
+            state.hold_tasks().upsert(task.clone());
+            crate::notifications_v2::session_changed(&state, &task);
+        }
+        assert_eq!(texts(&state), [kept]);
+    }
+
     // [missions.wait]
     #[tokio::test]
     async fn one_item_says_that_no_login_has_room_for_hours() {

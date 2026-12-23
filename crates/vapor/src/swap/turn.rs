@@ -11,9 +11,6 @@ use vapor_os::private_file::{self, Create};
 /// A session waits no longer than this for the others. One of them can hang.
 const LONGEST_WAIT: Duration = Duration::from_secs(45);
 
-/// Whoever typed this recently looks at the pane, and waits for no other session.
-pub(super) const AT_THE_PANE: Duration = Duration::from_secs(60);
-
 /// Held from the search for a login until the next client is in the pane. Ten clients that
 /// start at once are all late, and a late one counts as failed.
 pub(super) struct Turn(Option<File>);
