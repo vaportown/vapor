@@ -112,7 +112,8 @@ impl Scene {
     async fn new(used: u16) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let state = Some(dir.path().join("pool.json"));
-        let state = DaemonState::new(RoutingPolicy::default(), state, None);
+        let state = DaemonState::new(RoutingPolicy::default(), state, None)
+            .with_home_dir(dir.path().to_owned());
         let ends = (DaemonState::now_secs() + 2 * DAY) / 60 * 60;
         let account = Arc::new(StdMutex::new(Account {
             used: BasisPoints(used),
@@ -160,6 +161,13 @@ impl Scene {
             supports_images: true,
         };
         self.state.upsert_account(row).await.unwrap();
+    }
+
+    async fn turn_off_claims(&self) {
+        use vapor_proto::settings::Setting::ClaimResets;
+        crate::settings::set(&self.state, [(ClaimResets, false)].into(), false)
+            .await
+            .unwrap();
     }
 
     /// What follows a pass over the logins.
@@ -333,7 +341,7 @@ async fn vapor_asks_about_a_login_that_it_may_not_use() {
             let hold = scene.state.hold_account(&scene.id, "travel".into());
             hold.await.unwrap();
         } else {
-            scene.state.set_auto_claim_reset(false);
+            scene.turn_off_claims().await;
         }
         let until = scene.until();
         let words =
@@ -375,7 +383,7 @@ async fn words_that_vapor_doesnt_know_are_for_the_person() {
 
     // Someone used it, so the question goes away.
     let scene = Scene::new(9_900).await;
-    scene.state.set_auto_claim_reset(false);
+    scene.turn_off_claims().await;
     scene.pass().await;
     assert_eq!(scene.items().len(), 1);
     scene.change(|account| account.offers.clear());
@@ -483,6 +491,34 @@ async fn only_a_verified_current_week_can_clear_the_limit() {
         assert_eq!(after.usage, row.usage);
         assert_eq!(scene.items().len(), 1);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_waiting_for_the_meter_respects_a_change_of_mind() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| account.used = BasisPoints::FULL);
+    let file = scene
+        .state
+        .effective_home_dir()
+        .join(vapor_proto::settings::Saved::FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let meter = Arc::clone(&scene.account);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || {
+        std::fs::write(&file, r#"{"claim-resets":false}"#).unwrap();
+        (ORG.into(), reading(&lock(&meter)))
+    });
+    let answer = scene
+        .state
+        .claim_reset(&scene.id, ClaimRequester::Unattended)
+        .await
+        .unwrap();
+    assert_eq!(answer.status, ClaimResetStatus::NotClaimed);
+    assert_eq!(answer.reason, Some(format!("{}.", Stop::Off)));
+    assert_eq!(scene.presses(), 0);
 }
 
 #[tokio::test(start_paused = true)]
