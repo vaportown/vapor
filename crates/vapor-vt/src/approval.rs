@@ -214,8 +214,14 @@ impl ApprovalRequest {
     pub fn could_be(&self, other: &Self) -> bool {
         // Another width breaks the rows in other places.
         let compact = |text: &str| -> String { text.split_whitespace().collect() };
+        // Antigravity puts three dots after the last row that fits.
+        let seen = |part: &str| {
+            let mut rows = compact(part);
+            rows.truncate(rows.strip_suffix("...").map_or(rows.len(), str::len));
+            rows
+        };
         let holds = |whole: &Self, part: &str| {
-            let part = compact(part);
+            let part = seen(part);
             compact(&whole.summary).contains(&part)
                 || match &whole.shown {
                     Some(shown) => compact(&shown.text).contains(&part),
@@ -230,7 +236,7 @@ impl ApprovalRequest {
                 (Some(part), None) => holds(other, part),
                 (None, Some(part)) => holds(self, part),
                 (Some(one), Some(two)) => {
-                    let (one, two) = (compact(one), compact(two));
+                    let (one, two) = (seen(one), seen(two));
                     one.contains(&two) || two.contains(&one)
                 }
             }
