@@ -214,6 +214,13 @@ fn a_codex_that_only_writes_totals_leaves_one_gap() {
     assert_eq!(answers.len(), 2);
     assert_eq!(answers[0].id, answers[1].id);
     assert_eq!(answers[0].tokens, None);
+    // A helper starts with the total of its parent, whose own file says what that was.
+    let helper = [
+        codex_meta(OWN, Some("parent")),
+        codex_total(500),
+        codex_record(OWN, "resp-1", 100, 0, 5),
+    ];
+    assert_eq!(read(Writer::Codex, &helper).len(), 1);
     // Before its first answer, Codex tells about the limits alone.
     let mut empty = codex_total(0);
     empty["payload"]["info"].take();

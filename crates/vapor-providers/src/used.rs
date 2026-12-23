@@ -58,7 +58,8 @@ pub struct Memory {
     /// The calls that wait for their answer: the row that an answer names, and the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     calls: Vec<(u64, String)>,
-    /// Codex has said what an answer in this file used.
+    /// A running total of Codex says nothing new here. Either the record of an answer came
+    /// before it, or this is a helper, which starts with its parent's total.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     says: bool,
 }
@@ -143,7 +144,7 @@ impl Writer {
         match self {
             Self::Claude if may(&["\"usage\"", "compact_boundary"]) => claude(text),
             Self::ClaudeCalls => claude_call(text, memory),
-            Self::Codex if may(&["token_usage_record", "last_token_usage"]) => {
+            Self::Codex if may(&["token_usage_record", "last_token_usage", "session_meta"]) => {
                 codex(text, own, memory)
             }
             Self::Antigravity if may(&["_tokens\""]) => antigravity(text, own),
@@ -334,6 +335,7 @@ struct CodexRow<'a> {
 struct CodexPayload<'a> {
     #[serde(rename = "type", borrow, default)]
     kind: Cow<'a, str>,
+    parent_thread_id: Option<IgnoredAny>,
     #[serde(borrow, default)]
     thread_id: Cow<'a, str>,
     #[serde(borrow, default)]
@@ -363,6 +365,10 @@ struct CodexUsage {
 fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
     let row: CodexRow = serde_json::from_str(line).ok()?;
     let payload = row.payload?;
+    if row.kind == "session_meta" {
+        memory.says |= payload.parent_thread_id.is_some();
+        return None;
+    }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.kind == "token_usage_record" {
         if payload.thread_id != own || payload.response_id.is_empty() {
@@ -388,7 +394,7 @@ fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
             tokens,
         });
     }
-    // A Codex from before these records only has the totals.
+    // A Codex that writes no such records only has the totals.
     let answered = payload.kind == "token_count"
         && payload
             .info

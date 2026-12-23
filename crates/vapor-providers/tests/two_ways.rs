@@ -116,14 +116,37 @@ fn codex(kind: &str, second: i64, payload: Value) -> Value {
     json!({"timestamp": at(second), "type": kind, "payload": payload})
 }
 
-fn meta(second: i64, id: &str, parent: Option<&str>) -> Value {
-    codex(
-        "session_meta",
-        second,
-        json!({
-            "id": id, "session_id": ROLLOUT, "parent_thread_id": parent, "forked_from_id": parent,
-            "cwd": "/w/app", "cli_version": "0.180.0", "originator": "codex_cli", "source": "cli"
+/// The head of a rollout: of the root, of a helper it started, or of a review of its commands.
+fn meta(second: i64, id: &str) -> Value {
+    let mut head = json!({
+        "id": id, "session_id": ROLLOUT, "parent_thread_id": null, "forked_from_id": null,
+        "cwd": "/w/app", "cli_version": "0.180.0", "originator": "codex_cli", "source": "cli",
+        "thread_source": "user"
+    });
+    let more = match id {
+        HELPER => json!({
+            "parent_thread_id": ROLLOUT, "forked_from_id": ROLLOUT, "thread_source": "subagent",
+            "agent_path": "/root/links", "agent_nickname": "Links",
+            "source": {"subagent": {"thread_spawn": {"parent_thread_id": ROLLOUT, "depth": 1,
+                "agent_path": "/root/links", "agent_nickname": "Links", "agent_role": null}}}
         }),
+        REVIEW => json!({
+            "parent_thread_id": ROLLOUT, "thread_source": "guardian_review",
+            "source": {"subagent": {"other": "guardian"}}
+        }),
+        _ => json!({}),
+    };
+    head.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    codex("session_meta", second, head)
+}
+
+fn settings(second: i64, id: &str) -> Value {
+    codex(
+        "event_msg",
+        second,
+        json!({"type": "thread_settings_applied", "thread_id": id}),
     )
 }
 
@@ -275,7 +298,7 @@ impl Mission {
 
         let model = "gpt-6.3-astra";
         let own = format!("{ROLLOUT}-t");
-        let mut rows = vec![meta(20, ROLLOUT, None)];
+        let mut rows = vec![meta(20, ROLLOUT)];
         rows.extend(turn(20, &own, model));
         rows.extend(response(
             22,
@@ -299,7 +322,7 @@ impl Mission {
         it.used("openai", model, [4_000, 22_000, 0, 0, 900]);
         // The helper starts with its parent's head, and its total with the parent's total.
         let own = format!("{HELPER}-t");
-        let mut rows = vec![meta(24, HELPER, Some(ROLLOUT)), meta(20, ROLLOUT, None)];
+        let mut rows = vec![meta(24, HELPER), meta(20, ROLLOUT), settings(24, HELPER)];
         rows.extend(turn(24, &own, model));
         rows.extend(response(
             26,
@@ -374,7 +397,12 @@ impl Mission {
     fn truth(&self, trail: &Trail) -> String {
         let sums: Vec<_> = self.truth.iter().map(|((p, m), t)| (*p, *m, *t)).collect();
         let (amount, unknown) = trail.price(&sums);
-        format!("{amount} microfuel, no price for {unknown:?}")
+        let mut out = format!("{amount} microfuel, no price for {unknown:?}");
+        for provider in ["anthropic", "openai", "google"] {
+            let part: Vec<_> = sums.iter().filter(|s| s.0 == provider).copied().collect();
+            out += &format!("; {provider} {}", trail.price(&part).0);
+        }
+        out
     }
 
     fn there(&self, trail: &Trail) -> String {
@@ -383,16 +411,19 @@ impl Mission {
             .iter()
             .map(|(harness, id, path)| json!({"harness": harness, "id": id, "path": path}))
             .collect();
-        let body = json!({"sources": sources, "started_at_secs": START});
         let mut out = String::new();
-        for args in [
-            &["mission-receipt"][..],
-            &["mission-receipt"],
-            &["mission-receipt", "--live"],
-        ] {
+        let mut ask = |what: &str, args: &[&str], sources: &[Value]| {
             let start = Instant::now();
-            let said = trail.ask(args, &body);
-            out += &format!("\n        {} in {:?}", said.trim(), start.elapsed());
+            let said = trail.ask(args, &json!({"sources": sources, "started_at_secs": START}));
+            out += &format!("\n        {what}: {} in {:?}", said.trim(), start.elapsed());
+        };
+        ask("all, first time", &["mission-receipt"], &sources);
+        ask("all, again", &["mission-receipt"], &sources);
+        ask("all, live", &["mission-receipt", "--live"], &sources);
+        for (source, (harness, ..)) in sources.iter().zip(&self.sources) {
+            let source = std::slice::from_ref(source);
+            ask(harness, &["mission-receipt"], source);
+            ask(harness, &["mission-receipt", "--live"], source);
         }
         out
     }
@@ -602,7 +633,7 @@ fn both_ways() {
         }),
         ("a review by a model without a price", |it| {
             let own = format!("{REVIEW}-t");
-            let mut rows = vec![meta(25, REVIEW, Some(ROLLOUT))];
+            let mut rows = vec![meta(25, REVIEW), settings(25, REVIEW)];
             rows.extend(turn(25, &own, "codex-auto-review"));
             rows.extend(response(
                 26,
@@ -654,7 +685,7 @@ fn both_ways() {
                 it.file(Writer::Claude, CHAT, it.chat(), &rows);
                 for i in 0..2_000 {
                     let id = format!("019b3000-0000-7000-9000-{i:012}");
-                    let mut head = meta(1, &id, None);
+                    let mut head = meta(1, &id);
                     head["payload"]["base_instructions"] = json!("x".repeat(20_000));
                     write(&it.rollout(&id), &[head]);
                 }
