@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """A session reaches the usage limit of its login in the middle of its work."""
+import json
 import re
 import time
 
 from home import comes, until
 from journeys import journey
 
-WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", 7200]]}
+WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
 
 
 def begin(home, *more):
@@ -64,8 +65,8 @@ def other_client(home):
 
 def nobody_has_room(home, client, model):
     """The only login is used up. The session waits, says so, and goes on after the reset."""
-    reset = int(time.time()) + 75
-    home.login(client, five=96, five_resets=75 / 3600)
+    login = home.login(client, five=96, five_resets=45 / 3600)
+    reset = json.loads((login / "trial.json").read_text())["five_resets"]
     home.begin()
     home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit"], ["work", 3], ["say", "It waits for the lock."]]})
     me = home.screen()
@@ -123,7 +124,7 @@ def no_login(home):
     home.login("claude")
     home.login("codex", five=100, five_resets=4)
     home.begin()
-    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 5 * 3600 - 600]]})
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "five", 5 * 3600 - 600]]})
     me = home.screen()
     home.start_session("Fix the upload", "opus")
     me.sees("No usage left")
@@ -150,7 +151,7 @@ def free_reset(home):
     home.stop("vapord")
     home.start_daemon()  # It looks at every login that it knows when it starts, and then every three minutes.
     until(lambda: any("usage" in r["url"] for r in home.calls("page opened")), "Vapor doesn't look for free resets", 60)
-    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", 60 * 3600, "week"]]})
+    home.plan(**{"Fix the upload": [["work", 1], ["say", "The retry starts too early."], ["limit", "week"], ["work", 1], ["say", "It waits for the lock."]]})
     me = home.screen()
     home.start_session("Fix the upload", "opus")
     until(lambda: home.calls("reset claimed"), "it doesn't claim the reset", 60)

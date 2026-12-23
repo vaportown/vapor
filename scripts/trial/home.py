@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import http.client, json, os, platform, re, shutil, signal, socket, subprocess, sys, time, uuid
+import http.client, json, math, os, platform, re, shutil, signal, socket, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -27,6 +27,19 @@ FOLDERS = {"claude": ".claude", "codex": ".codex", "agy": ".gemini/antigravity-c
 
 class Miss(Exception):
     """What a journey saw instead of what SPEC.md promises."""
+
+
+class Skip(Exception):
+    """Why these programs can't take a journey."""
+
+
+def last_screens(folder, out):
+    """The last picture of every screen in this folder. A screen that ends leaves nothing, so the first call counts."""
+    for tape in folder.glob("*.tap"):
+        if not (out / f"last-{tape.stem}.txt").exists():
+            screen = Recording(tape).read()
+            (out / f"last-{tape.stem}.svg").write_text(screen.svg())
+            (out / f"last-{tape.stem}.txt").write_text(screen.text())
 
 
 def until(true, what, within=15):
@@ -107,6 +120,7 @@ class Home:
 
     def keep(self):
         """After a failure: the text of every pane in Rex, and what Vapor's own list says."""
+        last_screens(self.x, self.out)
         try:
             for group, _, tabs in self.app.tree():
                 for _, tab, panes in tabs:
@@ -143,12 +157,13 @@ class Home:
         return folder
 
     def meter(self, folder, **more):
-        """Changes what a login's client says from now on about who is signed in and what is used."""
+        """Changes what a login's client says from now on about who is signed in and what is used.
+        A reset comes with a full minute, because the clients name no seconds."""
         file = self.root / FOLDERS.get(folder, folder) / "trial.json" if isinstance(folder, str) else folder / "trial.json"
         old = json.loads(file.read_text()) if file.exists() else {}
         for name in ("five_resets", "week_resets"):
             if name in more:
-                more[name] = int(time.time() + more[name] * 3600)
+                more[name] = math.ceil((time.time() + more[name] * 3600) / 60) * 60
         file.write_text(json.dumps({**old, **more}))
 
     def plan(self, **steps):
@@ -253,6 +268,9 @@ class Home:
 
     def free_reset(self, client_folder, login="claude:ana-example", days=8):
         """Gives a Claude login a free reset of its week, and a stand-in for Vapor Browser in which it is signed in. Goes before `begin`."""
+        # The words are those that `scripts/runtime-sizes.py` looks for in a release.
+        if b"A build for tests opens no password store." in (self.bin / "vapor").read_bytes():
+            raise Skip("these programs were built with their tests, and then Vapor opens no browser")
         self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
         with socket.create_server(("127.0.0.1", 0)) as s:
             port = s.getsockname()[1]
@@ -333,6 +351,9 @@ class Screen:
     def text(self):
         """Everything on the screen in one line, with one space between words."""
         return " ".join(self.tape.read().text().split())
+
+    def rows(self):
+        return self.tape.read().text().splitlines()
 
     def sees(self, *words, within=20):
         """Waits until all of these words are on the screen at once. Returns the milliseconds since the last key or tap."""

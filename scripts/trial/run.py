@@ -13,10 +13,11 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
-from home import PREFIX, TMP, Home, Miss, end_all, signal_group
+from home import PREFIX, TMP, Home, Miss, Skip, end_all, last_screens, signal_group
 from journeys import JOURNEYS
 from rex import RexError, fetch
-from terminal import Recording
+
+SKIPPED = 3
 
 
 def alone(name, root, programs, out):
@@ -24,6 +25,10 @@ def alone(name, root, programs, out):
     home, wrong = Home(root, programs, out), None
     try:
         JOURNEYS[name](home)
+    except Skip as e:
+        home.end()
+        print(e, flush=True)
+        return SKIPPED
     except Exception as e:
         wrong = str(e) if isinstance(e, (Miss, RexError)) else f"{type(e).__name__}: {e}"
         print(traceback.format_exc(), flush=True)
@@ -36,10 +41,8 @@ def alone(name, root, programs, out):
 
 def keep(root, out):
     """What helps to understand a failure: the last screens, their recordings, and the programs' own logs. `Home.keep` adds the panes."""
+    last_screens(root / ".trial", out)
     for tape in (root / ".trial").glob("*.tap"):
-        screen = Recording(tape).read()
-        (out / f"last-{tape.stem}.svg").write_text(screen.svg())
-        (out / f"last-{tape.stem}.txt").write_text(screen.text())
         shutil.copy(tape, out)
     shutil.copytree(root / ".trial/logs", out / "logs", dirs_exist_ok=True)
 
@@ -65,7 +68,9 @@ def together(names, programs, out):
             signal_group(program.pid, signal.SIGKILL)
             program.wait()
             last = ((out / name / "steps.txt").read_text().strip().splitlines() or ["nothing"])[-1]
-            if late or program.returncode:
+            if program.returncode == SKIPPED:
+                line = f"SKIP {name}: {last}"
+            elif late or program.returncode:
                 failed += 1
                 line = f"FAIL {name}: " + (f"not over after {took:.0f} s, and the last step was: {last}" if late else last)
                 keep(root, out / name)

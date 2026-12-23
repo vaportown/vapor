@@ -7,7 +7,7 @@ clients keep, and never talks to anybody.
 What it does with a prompt comes from ~/.trial/plan.json. The first key that the prompt contains gives a list of steps, and
 without one it works for three seconds and says "Done.".
   ["work", seconds, "words"]  ["say", "words"]  ["wait"]  ["end", exit code]
-  ["limit"] at the end of the five hours that run, or ["limit", seconds until the reset, "five" or "week"]
+  ["limit"], the five hours or with ["limit", "week"] the week are used up, or ["limit", "five", seconds until the reset]
   ["run", "command", "why", "output"]  ["ask", "question", ["a", "b"]]  ["shell", "command"]
   ["did", "read" | "search" | "ran" | "edit", …]  one step of its work, see `did`
 `Home.tell` replaces the steps while it runs.
@@ -99,14 +99,15 @@ def claude_words(at):
 
 def claude_usage():
     if not LOGIN.get("signed_in"):
-        out({"type": "result", "is_error": True, "num_turns": 0, "result": "Not logged in · Please run /login"})
+        out({"type": "result", "subtype": "success", "is_error": True, "num_turns": 0, "result": "Not logged in · Please run /login"})
         return 1
     week = claude_words(reset("week", 300000))
-    rows = [f"Current session: {used('five')}% used · resets {claude_words(reset('five', 9000))} (UTC)",
+    rows = ["You are currently using your subscription to power your Claude Code usage", "",
+            f"Current session: {used('five')}% used · resets {claude_words(reset('five', 9000))} (UTC)",
             f"Current week (all models): {used('week')}% used · resets {week} (UTC)"]
     if "fable" in LOGIN:
         rows.append(f"Current week (Fable): {LOGIN['fable']}% used · resets {week} (UTC)")
-    out({"type": "result", "num_turns": 0, "total_cost_usd": 0, "duration_api_ms": 0, "modelUsage": {},
+    out({"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "total_cost_usd": 0, "duration_api_ms": 0, "modelUsage": {},
          "usage": {"input_tokens": 0, "output_tokens": 0}, "result": "\n".join(rows)})
     return 0
 
@@ -733,9 +734,9 @@ class Client:
             self.child = subprocess.Popen(more[0], shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.go("work", "Running")
         elif what == "limit":
-            key = more[1] if len(more) > 1 else "five"
+            key = more[0] if more else "five"
             # From now on, the login's own numbers say so, too.
-            LOGIN.update({key: 100, **({key + "_resets": int(time.time() + more[0])} if more else {})})
+            LOGIN.update({key: 100, **({key + "_resets": -int(-(time.time() + more[1]) // 60) * 60} if more[1:] else {})})
             json.dump(LOGIN, open(f"{CFG}/trial.json", "w"))
             self.refuse(LOGIN[key + "_resets"])
         elif what == "end":

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: FSL-1.1-MIT
 
 """The prompt and what it starts: the board, names, a login without room, two Enters, and a restart of the screen."""
-from home import choice, until
+from home import choice, comes, until
 from journeys import journey
 
 
@@ -82,3 +82,18 @@ def two_enters(home):
     again = home.screen("again")
     again.sees("Then write the notes", "Sonnet")
     again.picture("after-restart")
+
+
+@journey("prompt.start", limit=60)
+def preview(home):
+    """The preview beside the prompt goes to what was just started, as Enter would."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.size(156, 60)
+    for prompt in ("Fix the upload", "Write the notes"):
+        me.type(prompt)
+        me.key("enter")
+        me.sees("Enter opens it")
+        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”", finding=54)
+        me.picture("started")

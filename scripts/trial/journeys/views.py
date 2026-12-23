@@ -28,7 +28,7 @@ DAY = {
 def still(me, columns):
     """The words above the usage, without the times and who waits, which go on by themselves.
     Beside the first column stands a preview, and it follows the highlight."""
-    rows = [re.sub("(◆.*?)  .*", r"\1", row[:50 if columns >= 104 else columns]) for row in me.tape.read().text().splitlines()]
+    rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
     return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▎]|\s", "", above)
 
@@ -63,3 +63,23 @@ def all_sizes(home):
                 me.picture(f"{name}-after")
                 me.key("esc", "ctrl+u")
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
+
+
+@journey("screen.rows", limit=60)
+def small_pane(home):
+    """A request comes while the list of sessions is open in a pane of 20 rows."""
+    home.login("claude")
+    home.approvals("off")
+    home.begin()
+    home.plan(**{"Clean the build": [["work", 3], ["run", "rm -rf build", "Start from nothing"], ["say", "Clean."]]})
+    me = home.screen()
+    me.size(60, 20)
+    home.start_session("Clean the build", "opus")
+    me.tap("1 working")
+    me.sees("1 needs you")
+    me.picture("list")
+    me.tap("1 needs you")
+    me.sees("Describe the work", "Allow once")
+    me.picture("request")
+    first = next(n for n, row in enumerate(me.rows()) if "Clean the build" in row)
+    home.check(not me.rows()[first - 1].strip(), "no blank row stands above the request", finding=56)
