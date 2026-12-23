@@ -95,8 +95,8 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
         let mut request = asks(&runner.config);
         request.exclude_accounts.push(full.id.clone());
         let before = &mut Default::default();
-        let lease = runner.acquire(request, Some((before, false))).unwrap();
-        lease.map(|lease| lease.account_id.0)
+        let lease = runner.acquire(request, Some((&full.id, before, false)));
+        lease.unwrap().map(|lease| lease.account_id.0)
     };
     for worker in [false, true] {
         let equal = Some("codex:3-equal".to_owned());
@@ -106,6 +106,31 @@ fn a_session_goes_on_in_another_client_with_an_equal_model_or_waits() {
         let low = Some("codex:2-low".to_owned());
         assert_eq!(goes(&logins, worker, Effort::High), low);
     }
+}
+
+// [limit.switch]
+/// The service can refuse a conversation on a login that has room. The switch then leaves the
+/// session's own login in.
+#[test]
+fn a_new_conversation_begins_on_the_same_login_while_that_has_room() {
+    let goes = |used: u16, anew: bool| {
+        let own = login("codex:own", Some(used));
+        let store = LocalPoolStore::in_memory();
+        for login in [own.clone(), login("codex:other", Some(0))] {
+            store.upsert_account(login).unwrap();
+        }
+        let runner = PtySessionRunner::new(RunnerConfig::new(ProviderKind::Codex, "/work"), store);
+        let mut request = asks(&runner.config);
+        if !anew {
+            request.exclude_accounts.push(own.id.clone());
+        }
+        let before = &mut Default::default();
+        let lease = runner.acquire(request, Some((&own.id, before, false)));
+        lease.unwrap().unwrap().account_id.0
+    };
+    assert_eq!(goes(5_000, true), "codex:own");
+    assert_eq!(goes(10_000, true), "codex:other");
+    assert_eq!(goes(5_000, false), "codex:other");
 }
 
 // [missions.wait]
@@ -156,10 +181,10 @@ fn a_worker_costs_money_only_where_no_other_login_could_take_it() {
     // At a limit, it waits.
     let moves = |change: &dyn Fn(&mut RunnerConfig)| {
         let runner = runner(&[&paid, &full], change);
-        let mut request = asks(&runner.config);
-        request.exclude_accounts.push(full.id.clone());
+        let request = asks(&runner.config);
         let before = &mut Default::default();
-        let lease = runner.acquire(request, Some((before, false))).unwrap();
+        let lease = runner.acquire(request, Some((&full.id, before, false)));
+        let lease = lease.unwrap();
         lease.map(|lease| lease.account_id.0)
     };
     assert_eq!(moves(&as_is), None);
@@ -287,7 +312,8 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
             runner.acquire(request, None).unwrap()
         } else {
             request.exclude_accounts.push(full.id.clone());
-            runner.acquire(request, Some((before, false))).unwrap()
+            let replacement = Some((&full.id, before, false));
+            runner.acquire(request, replacement).unwrap()
         };
         let held = runner.transport.0.snapshot().unwrap().leases.len();
         assert_eq!(held, usize::from(lease.is_some()));
@@ -295,15 +321,15 @@ fn a_login_that_joins_before_the_lease_is_looked_at_too() {
     };
     let (paid, free) = (login("codex:paid", None), login("codex:free", Some(0)));
     let small = login("codex:small", Some(0));
-    for starts in [false, true] {
-        assert_eq!(gets(paid.clone(), true, starts), None);
-        let found = Some("codex:free".to_owned());
-        assert_eq!(gets(free.clone(), true, starts), found);
-    }
-    for worker in [false, true] {
-        assert_eq!(gets(small.clone(), worker, false), None);
-    }
+    assert_eq!(gets(paid.clone(), true, true), None);
+    let found = Some("codex:free".to_owned());
+    assert_eq!(gets(free.clone(), true, true), found);
+    assert_eq!(gets(small.clone(), false, true), None);
     // The person may use it.
     let found = Some("codex:paid".to_owned());
-    assert_eq!(gets(paid, false, false), found);
+    assert_eq!(gets(paid.clone(), false, true), found);
+    // A move only goes where the list shows room, so it finds the new login when it looks again.
+    for joins in [paid, free, small] {
+        assert_eq!(gets(joins, true, false), None);
+    }
 }

@@ -9,9 +9,8 @@
 //! 3. Another login of its client with room. When only the limit of its own model is full, and
 //!    no other login has room for that model: Opus on its own login.
 //! 4. Claim the free reset of a login of its client, if a seventh of a week comes back.
-//! 5. Another client: the one that the session began in, then Claude Code and Codex, then
-//!    Antigravity.
-//! 6. A login with little left.
+//! 5. Another client: the one that the session began in, then Claude Code and Codex.
+//! 6. A login with little left, then Antigravity.
 //! 7. Any free reset that gives back five points.
 //! 8. Wait for the login that has room first.
 //!
@@ -202,6 +201,30 @@ fn limits(login: &Login) -> impl Iterator<Item = (&QuotaWindow, u64)> {
     five_hour.chain(weeks.map(|limit| (limit, HOUR_OF_WEEK)))
 }
 
+/// What is left of a limit. All of it, once its reset has passed.
+fn left(limit: &QuotaWindow, now: u64) -> u64 {
+    match limit.resets_at_secs {
+        Some(at) if at <= now => ALL,
+        _ => limit.used.remaining().into(),
+    }
+}
+
+/// How little of a limit counts as nothing.
+fn nothing(login: &Login, on: impl Fn(Rule) -> bool) -> u64 {
+    match login.at_work {
+        1.. if on(Rule::SeveralTurns) => SEVERAL_TURNS,
+        _ if on(Rule::OneTurn) => ONE_TURN,
+        _ => 0,
+    }
+}
+
+impl Login {
+    /// Whether its limits leave a turn. Its door can be closed all the same.
+    pub fn has_turns(&self, now: u64) -> bool {
+        limits(self).all(|(limit, _)| left(limit, now) > nothing(self, |_| true))
+    }
+}
+
 fn offer_ends(login: &Login) -> Option<u64> {
     login.reset.and_then(|reset| reset.ends)
 }
@@ -211,21 +234,12 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         self.off != Some(rule)
     }
 
-    /// What is left of a limit. All of it, once its reset has passed.
     fn left(&self, limit: &QuotaWindow) -> u64 {
-        match limit.resets_at_secs {
-            Some(at) if at <= self.now => ALL,
-            _ => limit.used.remaining().into(),
-        }
+        left(limit, self.now)
     }
 
     fn is_full(&self, login: &Login, limit: &QuotaWindow) -> bool {
-        let nothing = match login.at_work {
-            1.. if self.on(Rule::SeveralTurns) => SEVERAL_TURNS,
-            _ if self.on(Rule::OneTurn) => ONE_TURN,
-            _ => 0,
-        };
-        self.left(limit) <= nothing
+        self.left(limit) <= nothing(login, |rule| self.on(rule))
     }
 
     /// From when the login takes turns. `None` when nobody knows.
@@ -373,14 +387,20 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         logins.collect()
     }
 
-    /// The clients in their order: the session's own, the one it began in, and Antigravity
-    /// last, because one login serves all of its sessions.
-    fn place(&self, login: &Login) -> (bool, bool, bool) {
+    /// The clients in their order: the session's own, then the one it began in.
+    fn place(&self, login: &Login) -> (bool, bool) {
         (
             login.client != self.session.client,
             login.client != self.session.home && self.on(Rule::HomeFirst),
-            login.client == ProviderKind::Antigravity && self.on(Rule::AntigravityLast),
         )
+    }
+
+    /// One login of Antigravity serves all of its sessions, so it comes after what little the
+    /// others have left, unless the session began there.
+    fn comes_last(&self, login: &Login) -> bool {
+        login.client == ProviderKind::Antigravity
+            && login.client != self.session.home
+            && self.on(Rule::AntigravityLast)
     }
 
     /// What expires first goes first. Without a date nothing expires.
@@ -472,17 +492,19 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         {
             return say(4, step);
         }
-        if self.on(Rule::OtherClient) {
-            let elsewhere = others.iter().copied().filter(|login| !same_client(login));
+        let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
+        let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
+        for (line, last) in [(5, false), (6, true)] {
+            let group = || {
+                let others = others.iter().copied();
+                others.filter(move |login| self.comes_last(login) == last)
+            };
+            let elsewhere =
+                group().filter(|login| !same_client(login) && self.on(Rule::OtherClient));
             if let Some(step) = self.best_move(elsewhere) {
-                return say(5, step);
+                return say(line, step);
             }
-        }
-        if self.on(Rule::LittleLeft) {
-            let left = |login: &Login| limits(login).map(|(limit, _)| self.left(limit)).min();
-            let most = |login: &Login| Reverse(left(login).filter(|_| self.on(Rule::MostLeft)));
-            let little = others.iter().copied();
-            let little = little.filter(|login| self.takes_turns(login));
+            let little = group().filter(|l| self.takes_turns(l) && self.on(Rule::LittleLeft));
             if let Some(login) =
                 little.min_by_key(|l| (self.place(l), (self.offers)(l), most(l), &l.id))
             {

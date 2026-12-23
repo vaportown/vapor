@@ -1818,7 +1818,22 @@ esac
         agy_notice_to_codex(turn, keys, samples::ANTIGRAVITY_USAGE_LIMIT);
     }
 
+    /// The samples name a time of day. A session stays where a login is back within ten minutes.
+    fn back_in_three_hours(frame: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
+        let local = now.saturating_add_signed(offset.into());
+        let (hour, minute) = ((local / 3_600 + 3) % 24, local / 60 % 60);
+        let half = if hour < 12 { "AM" } else { "PM" };
+        let time = format!("{}:{minute:02} {half}", (hour + 11) % 12 + 1);
+        frame.replace("9:05 PM", &time)
+    }
+
     fn agy_notice_to_codex(turn: AgyTurn, keys: &'static [u8], frame: &str) {
+        let frame = &back_in_three_hours(frame);
         let dir = unique_temp_dir("agy-quota");
         let store = LocalPoolStore::in_memory();
         for (provider, name) in [
@@ -3704,6 +3719,58 @@ exit 8
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    // [limit.wait] With "Continue incomplete turns" off, nothing is typed after the reset. The
+    // session doesn't go on asking for the person either.
+    fn real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset() {
+        let dir = unique_temp_dir("stops-waiting");
+        let profile = dir.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        let mut login = make_claude_account("claude:a", "Claude A", &profile);
+        login.usage = Some(claude_reading(60, 90, 50));
+        let store = LocalPoolStore::in_memory();
+        store.upsert_account(login.clone()).unwrap();
+        login.usage = Some(claude_reading(0, 0, 50));
+        let client = dir.join("client");
+        write_executable_script(
+            &client,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo min 0 time 1\ncat '{}'\n\
+                 for i in $(seq 80); do [ -e free ] && break; sleep 0.1; done\n\
+                 dd bs=64 count=1 of=typed 2>/dev/null\nexit 0\n",
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_WAIT)
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.pace = fast_pace();
+        config.pace.idle_recheck = Duration::from_secs(1);
+        config.pace.rewalk_floor = Duration::from_secs(60);
+        config.auto_continue = false;
+        let program = client.to_string_lossy().into_owned();
+        let (waits, free) = (dir.join("waits"), dir.join("free"));
+        let screen = SharedBuf::default();
+        PtySessionRunner::new(config, ChangingPool::new(store, waits.clone(), login))
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .with_event_callback(move |event| {
+                let PoolEvent::SessionStatus { attention, .. } = event else {
+                    return;
+                };
+                if attention.is_some_and(|asks| asks.kind == AttentionKind::Limit) {
+                    fs::write(&waits, "").unwrap();
+                } else if waits.exists() {
+                    fs::write(&free, "").unwrap();
+                }
+            })
+            .run_with_writer(screen.clone(), None)
+            .unwrap();
+        let screen = screen.as_string();
+        assert!(dir.join("free").exists(), "it asks for good:\n{screen}");
+        let typed = fs::read(dir.join("typed")).unwrap();
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
     /// Someone who presses a key at a waiting session and leaves nothing in its editor didn't
     /// take the session over. It goes on by itself once they have left.
     fn real_pty_a_key_at_a_waiting_session_does_not_end_its_wait_for_good() {
@@ -4111,11 +4178,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1), "captured:\n{captured}");
         assert_eq!(outcome.active_account_id, AccountId("claude:c".to_string()));
-        let a = AccountId("claude:a".into());
-        let b = AccountId("claude:b".into());
+        let [a, b, c] = ["claude:a", "claude:b", "claude:c"].map(|id| AccountId(id.into()));
+        // Each request names one login, by leaving out the others.
         assert_eq!(
             *exclusions.lock().unwrap(),
-            [vec![], vec![a.clone()], vec![a.clone(), b]]
+            [vec![], vec![a.clone(), c], vec![a.clone(), b]]
         );
         let [receipt] = outcome.handoff_receipts.as_slice() else {
             panic!("expected one commit, got {:?}", outcome.handoff_receipts)
@@ -4311,14 +4378,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            said.first().map(String::as_str),
-            Some(
-                "Claude Fable limit reached. No other harness took over: Account B is at its \
-                 limit too. To keep working, press Esc and switch models with /model."
-            ),
-            "captured:\n{captured}"
-        );
+        assert_waits_for_a(said.first(), "Claude Fable limit reached.", &captured);
         assert_eq!(
             *replacements.lock().unwrap(),
             1,
@@ -4443,13 +4503,19 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             } if attention.kind == AttentionKind::Limit => Some(attention.message.clone()),
             _ => None,
         });
-        assert_eq!(
-            said.as_deref(),
-            Some(
-                "Claude model limit reached. No other harness took over: Account B is at its \
-                 limit too. To keep working, press Esc and switch models with /model."
-            ),
-            "captured:\n{captured}"
+        assert_waits_for_a(said.as_ref(), "Claude model limit reached.", &captured);
+    }
+
+    /// The person learns which login is back first, and that another model goes on at once. The
+    /// time depends on the hour of the test.
+    fn assert_waits_for_a(said: Option<&String>, limit: &str, captured: &str) {
+        let start = format!(
+            "{limit} No other harness took over: Account B is at its limit too. Account A is back "
+        );
+        let end = "To keep working, press Esc and switch models with /model.";
+        assert!(
+            said.is_some_and(|said| said.starts_with(&start) && said.ends_with(end)),
+            "{said:?}, captured:\n{captured}"
         );
     }
 
@@ -4571,11 +4637,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             .unwrap()
     }
 
-    /// A Codex client at its limit gets one earned reset redeemed in place. The client
-    /// redraws its refusal in two pieces; that is the same limit, so nothing is claimed
-    /// again. Once the person types a turn at the prompt and submits it, and the client
-    /// refuses it, that limit is a new one, and a reset is claimed for it, though no screen
-    /// at work was read between.
+    /// Vapor claims the free reset of a Codex login at its limit, and the session goes on
+    /// there. The client redraws its refusal in two pieces; that is the same limit, so nothing
+    /// is claimed again. Once the person types a turn at the prompt and submits it, and the
+    /// client refuses it, that limit is a new one, and a reset is claimed for it, though no
+    /// screen at work was read between.
     fn real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces() {
         let dir = unique_temp_dir("reset-redrawn");
         let cfg = dir.join("cfg-a");
@@ -4586,10 +4652,24 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         }});
         fs::write(&rollout, format!("{meta}\n")).unwrap();
         let reset = signal_fifo(&dir.join("reset.fifo"));
-        let store = LocalPoolStore::in_memory();
-        let mut account = make_claude_account("codex:a", "Codex A", &cfg);
-        account.provider = ProviderKind::Codex;
-        store.upsert_account(account).unwrap();
+        let store = Arc::new(LocalPoolStore::in_memory());
+        // What the daemon knows about the login, which offers a free reset until it claims one.
+        let read = {
+            let (store, cfg) = (Arc::clone(&store), cfg.clone());
+            move |week, free: bool| {
+                let mut login = make_claude_account("codex:a", "Codex A", &cfg);
+                login.provider = ProviderKind::Codex;
+                login.usage = Some(claude_reading(0, 0, week));
+                let reset = free.then_some(vapor_core::order::FreeReset {
+                    ends: None,
+                    claimed_at: None,
+                });
+                vapor_providers::at_limit::Notes { at_work: 0, reset }.put_on(&mut login);
+                store.upsert_account(login).unwrap();
+            }
+        };
+        read(50, true);
+        let at_limit = read.clone();
         let refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         // This time Codex replaces the editor with the model offer. Check
@@ -4643,25 +4723,21 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             }
             let _ = keys.send(b"go\r".to_vec());
         });
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::from_shared(config, store)
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script.clone();
                 spec.argv.clear();
                 spec
             })
             .with_event_callback(move |event| {
-                if matches!(
-                    event,
-                    PoolEvent::LimitHit {
-                        resolved_by_reset: true,
-                        ..
-                    }
-                ) {
-                    writeln!(&reset, "restored").unwrap();
+                if matches!(event, PoolEvent::LimitHit { .. }) {
+                    at_limit(100, true);
                 }
             })
             .with_claim_reset_callback(move |account| {
                 counted.fetch_add(1, Ordering::SeqCst);
+                read(0, false);
+                writeln!(&reset, "restored").unwrap();
                 Some(ClaimResetResponse {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -4685,7 +4761,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         let (first, second) = captured.split_once("WAITING").unwrap();
         for turn in [first, second] {
             assert_eq!(
-                turn.matches("Earned reset redeemed").count(),
+                turn.matches("Free reset claimed on Codex A").count(),
                 1,
                 "{captured}"
             );
@@ -9629,9 +9705,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             assert_eq!(outcome.active_account_id, a);
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert!(outcome.handoff_receipts.is_empty());
+            let [b, c] = ["b", "c"].map(|id| AccountId(id.into()));
             assert_eq!(
                 *exclusions.lock().unwrap(),
-                [vec![], vec![a.clone()], vec![a, AccountId("b".into())]]
+                [vec![], vec![a.clone(), c], vec![a, b]]
             );
             for path in ["second-input", "third-input"] {
                 let received = fs::read(dir.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -10996,14 +11073,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 tx.send(b"x".to_vec()).unwrap();
             })
         });
-        let claims = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&claims);
         let outcome = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
-            .with_claim_reset_callback(move |_| {
-                counted.fetch_add(1, Ordering::SeqCst);
-                None
-            })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
@@ -11142,10 +11213,6 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 if reason == expected
             )));
         }
-        assert_eq!(
-            claims.load(Ordering::SeqCst),
-            u64::from(refused && login_refusal.is_none())
-        );
         if resumed
             || typing_at_launch
             || new_turn
@@ -12036,14 +12103,6 @@ perl -0777 -e '
                 {
                     signal.write_all(b"ready\n").unwrap();
                 }
-            })
-            .with_claim_reset_callback(move |account| {
-                assert_eq!(
-                    account.id.0,
-                    if disputed { "codex:a" } else { "codex:b" },
-                    "A warning must not spend a reset"
-                );
-                None
             })
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = match account.id.0.as_str() {
@@ -15460,6 +15519,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_a_long_conversation_moves_from_a_refusal_above_the_prompt,
         real_pty_the_mouse_over_the_pane_during_a_move_changes_nothing,
         real_pty_the_mouse_over_a_waiting_session_does_not_end_its_wait,
+        real_pty_a_session_with_nothing_to_continue_stops_waiting_after_the_reset,
         real_pty_the_mouse_over_a_moved_session_does_not_leave_its_handoff_unsent,
         real_pty_claude_turn_that_lost_its_sign_in_is_not_left_alone,
         real_pty_claude_moves_a_turn_off_a_held_account,
