@@ -1328,9 +1328,9 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
         "meter" => Some(SummaryResult::Meter),
-        "usage" | "unqualified" | automatic::QUOTE_UNAVAILABLE | automatic::QUOTE_EXCEEDED => {
-            Some(SummaryResult::Unavailable)
-        }
+        automatic::QUOTE_UNAVAILABLE => Some(SummaryResult::EstimateMissing),
+        automatic::QUOTE_EXCEEDED => Some(SummaryResult::EstimateLimit),
+        "usage" | "unqualified" => Some(SummaryResult::Unavailable),
         _ => None,
     }
 }
@@ -1362,7 +1362,7 @@ pub(crate) async fn generate(
     let result = job.produce(successor).await;
     let observation = match result {
         Ok(Publication::Turn | Publication::Chapter) => Some(SummaryResult::Published),
-        Ok(Publication::EstimateLimit) => Some(SummaryResult::Unavailable),
+        Ok(Publication::EstimateLimit) => Some(SummaryResult::EstimateLimit),
         Ok(Publication::Cached) => None,
         Err(reason) => summary_failure(reason),
     };

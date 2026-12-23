@@ -10,9 +10,9 @@
 //!
 //! Only failures that asking again can get past count as [`FailureKind::Transient`]: a lost
 //! or timed-out connection, a failing or overloaded server, a server that held requests back
-//! for a moment, a computer that slept. A usage limit is reported as
-//! [`FailureKind::UsageLimit`] and is never continued here. Every other failure (a rejected
-//! request, a sign-in problem, a blocked network, a cancelled turn) is not reported at all.
+//! for a moment, a computer that slept. Usage limits and expired sign-ins go to the
+//! wrapper to find another login. A rejected request, blocked network or cancelled turn
+//! is not reported at all.
 //! A failure also stops being reported the moment anything follows it in the conversation,
 //! so an interrupt, a typed message or a queued one always wins.
 //!
@@ -66,7 +66,12 @@ pub enum FailureKind {
     Transient,
     /// The account is out of usage. Asking again before it renews only fails again.
     UsageLimit,
+    /// This login cannot continue until the person signs in again.
+    SignInExpired,
 }
+
+/// The wrapper and daemon use this reason to keep sign-ins out of quota history.
+pub const CLAUDE_SIGN_IN_EXPIRED: &str = "Claude sign-in expired";
 
 /// The failure a conversation's latest turn ended on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,7 +270,16 @@ pub(crate) fn claude_usage_limit(row: &Value) -> bool {
         && claude_error_words(row).any(claude_synthetic_usage_limit_notice)
 }
 
+fn claude_sign_in_expired(row: &Value) -> bool {
+    claude_failed(row)
+        && row["error"] == "authentication_failed"
+        && (row["apiErrorStatus"].is_null() || row["apiErrorStatus"] == 401)
+}
+
 fn claude_summary(row: &Value, kind: FailureKind) -> String {
+    if kind == FailureKind::SignInExpired {
+        return CLAUDE_SIGN_IN_EXPIRED.to_owned();
+    }
     if kind == FailureKind::UsageLimit {
         return "Claude usage limit reached".to_owned();
     }
@@ -305,7 +319,7 @@ pub fn claude_turn_failure(transcript_tail: &str) -> Option<TurnFailure> {
     claude_failure(transcript_tail, None)
 }
 
-/// As for [`claude_turn_failure`], with the session id required on a usage
+/// As for [`claude_turn_failure`], with the session id required on a login or usage
 /// refusal. A fork may include another conversation's error.
 pub fn claude_session_failure(transcript_tail: &str, session: &str) -> Option<TurnFailure> {
     claude_failure(transcript_tail, Some(session))
@@ -334,22 +348,30 @@ fn claude_failure(transcript_tail: &str, session: Option<&str>) -> Option<TurnFa
             Some("assistant") if claude_failed(&row) || claude_usage_limit(&row) => {
                 let kind = if claude_transient(&row) {
                     FailureKind::Transient
+                } else if session.is_some_and(|id| row["sessionId"] != id) {
+                    return None;
+                } else if claude_sign_in_expired(&row) {
+                    FailureKind::SignInExpired
                 } else if claude_usage_limit(&row) {
-                    if session.is_some_and(|id| row["sessionId"] != id) {
-                        return None;
-                    }
                     FailureKind::UsageLimit
                 } else {
                     return None;
                 };
+                // A rewritten row at the same instant cannot turn a quota report
+                // into a sign-out, or the other way around, during a switch.
+                let cause: &[u8] = if kind == FailureKind::SignInExpired {
+                    b"auth"
+                } else {
+                    &[]
+                };
                 let failure = TurnFailure {
-                    id: failure_id("claude", &row["timestamp"], &[], line),
+                    id: failure_id("claude", &row["timestamp"], cause, line),
                     kind,
                     at_ms: record_ms(&row["timestamp"]).unwrap_or(0),
                     summary: claude_summary(&row, kind),
                     recent: 1,
                 };
-                if kind == FailureKind::UsageLimit {
+                if kind != FailureKind::Transient {
                     return Some(failure);
                 }
                 if waiting || crate::claude::question_pending(&rows) {
@@ -1014,7 +1036,9 @@ pub fn handoff_progress(
                     .first()
                     .filter(|t| t.role == "user")
                     .map_or(Unknown, |t| request(&t.text)),
-                Some("assistant") if claude_usage_limit(&row) => continue,
+                Some("assistant") if claude_usage_limit(&row) || claude_sign_in_expired(&row) => {
+                    continue;
+                }
                 Some("assistant") => progress,
                 Some("queue-operation") if row["operation"] == "enqueue" => continue,
                 Some("attachment" | "queue-operation") => Unknown,
@@ -1265,6 +1289,7 @@ pub enum ContinuationDecision {
     LeaveToPerson(&'static str),
 }
 
+const SIGN_IN_EXPIRED: &str = "the turn stopped because the sign-in expired";
 const USAGE_LIMIT: &str = "the turn stopped at a usage limit";
 const NO_TIMESTAMP: &str = "the failure has no readable time";
 const NOT_THIS_SESSION: &str = "the failure is from before this session started";
@@ -1302,8 +1327,10 @@ impl ContinuationPolicy {
     ) -> ContinuationDecision {
         use ContinuationDecision::{Continue, LeaveToPerson, WaitUntil};
         let at_ms = failure.at_ms;
-        if failure.kind != FailureKind::Transient {
-            return LeaveToPerson(USAGE_LIMIT);
+        match failure.kind {
+            FailureKind::SignInExpired => return LeaveToPerson(SIGN_IN_EXPIRED),
+            FailureKind::UsageLimit => return LeaveToPerson(USAGE_LIMIT),
+            FailureKind::Transient => {}
         }
         if at_ms == 0 {
             return LeaveToPerson(NO_TIMESTAMP);
