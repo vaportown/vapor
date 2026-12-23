@@ -5,6 +5,7 @@
 
 use super::{Action, finish, personal};
 use crate::client::VaporClient;
+use crate::command::own_record;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -37,7 +38,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         return Ok(1);
     }
     let client = VaporClient::from_env()?;
-    let task = client.get_task(id).await?;
+    let task = own_record(&client, id).await?;
     let (began, now) = (Instant::now(), SystemTime::now().duration_since(UNIX_EPOCH));
     let now = now.unwrap_or_default().as_secs();
     let session = SessionId(format!("vapor-{pid}-{now}"));
