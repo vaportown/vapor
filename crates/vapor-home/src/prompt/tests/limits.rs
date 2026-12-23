@@ -1,7 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What holds in the prompt however much there is: a key is quick, and no word gets lost.
+//! What holds in the prompt however much there is, and however wide the pane is: a key is quick,
+//! no word gets lost, and none is cut.
 
 use super::*;
 use crate::keys::Input;
@@ -10,6 +11,8 @@ use crate::paint::Painter;
 use crate::saved::Saved;
 use crate::screen::{Effect, Screen, with_prompt};
 use crate::theme::Theme;
+use std::collections::BTreeSet;
+use std::ops::Bound::{Excluded, Unbounded};
 use std::time::{Duration, Instant};
 
 fn screen(prompt: Prompt, saved: Saved) -> Screen {
@@ -85,6 +88,146 @@ fn a_key_takes_under_eight_milliseconds() {
         let in_ms = took.as_secs_f64() * 1_000.0;
         println!("PERF_METRIC home_prompt_{what}_ms={in_ms:.3}");
         assert!(took < Duration::from_millis(8), "{what} took {took:?}");
+    }
+}
+
+type State = (&'static str, fn(&mut Try));
+
+/// What can stand around the text while no list is open.
+const STATES: [State; 15] = [
+    ("as it opens", |_| ()),
+    ("medium", |t| _ = t.press("shift+tab shift+tab shift+tab")),
+    ("with Ultra", |t| _ = t.press("shift+tab")),
+    ("a mission", |t| _ = t.press("@mission space")),
+    ("a login", |t| t.prompt.pick.login = Some("claude-a".into())),
+    ("used up", |t| {
+        let until = Some(NOW + 9_600);
+        t.home.models[0].models[1].room = Room::UsedUp { until };
+        t.press("enter");
+    }),
+    ("used up for days", |t| {
+        let until = Some(NOW + 3 * 86_400);
+        t.home.models[0].models[1].room = Room::UsedUp { until };
+    }),
+    ("on hold", |t| {
+        picker::tests::hold_claude(&mut t.home, None);
+        t.press("enter");
+    }),
+    ("another model", |t| {
+        let until = Some(NOW + 9_600);
+        t.home.models[0].models[1].room = Room::UsedUp { until };
+        t.home.choices.instead = instead::astra();
+    }),
+    ("starting", |t| _ = t.press("enter")),
+    ("started", |t| {
+        t.press("enter");
+        t.reply(HomeReply::Started { id: "one".into() });
+    }),
+    ("refused", |t| {
+        t.press("enter");
+        t.refuse("Rex isn't running. Open Rex, and press Enter again.");
+    }),
+    ("saved", |t| {
+        t.press("shift+tab ctrl+s");
+        t.reply(HomeReply::Done);
+    }),
+    ("cleared", |t| _ = t.press("ctrl+c")),
+    ("earlier", |t| _ = t.press("ctrl+c up")),
+];
+
+fn rows(t: &Try) -> Vec<Line> {
+    let (home, cx) = (&t.home, &t.cx);
+    let head = t.prompt.head(home, cx).unwrap();
+    let mut rows = head.rows(cx.width, cx.tall, true);
+    rows.extend(t.prompt.lines(home, cx));
+    let foot = t.prompt.foot(home, cx);
+    rows.push(fit::line(foot.left, foot.right, cx.width));
+    rows
+}
+
+#[test]
+fn no_width_cuts_a_word_around_the_text() {
+    // A short form isn't a cut, and `max·u` is one.
+    const SHORT: [&str; 3] = ["cla", "max", "med"];
+    let mut cut = BTreeSet::new();
+    for (state, make) in STATES {
+        let mut t = Try::new();
+        make(&mut t);
+        let mut drawn = Vec::new();
+        for tall in [false, true] {
+            for width in 27..=200 {
+                (t.cx.width, t.cx.tall) = (width, tall);
+                cut.extend(too_long(&t).map(|row| format!("{state} at {width}: {row}")));
+                drawn.extend(rows(&t).iter().map(Line::text));
+            }
+        }
+        let words: BTreeSet<&str> = (drawn.iter().flat_map(|row| row.split_whitespace()))
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|word| word.len() > 1 && word.starts_with(char::is_alphabetic))
+            .collect();
+        for word in &words {
+            // In this order, a word that goes on where this one ends comes next.
+            let next = words.range::<str, _>((Excluded(*word), Unbounded)).next();
+            if next.is_some_and(|next| next.starts_with(word)) && !SHORT.contains(word) {
+                cut.insert(format!("{state}: {word}"));
+            }
+        }
+    }
+    // The longest names stand on the narrowest panes.
+    let models = Try::new()
+        .home
+        .models
+        .into_iter()
+        .flat_map(|row| row.models);
+    for family in models.map(|model| model.family) {
+        let until = Some(NOW + 3 * 86_400);
+        for room in [Room::Ready, Room::UsedUp { until }, Room::NoLogin] {
+            for ultra in [false, true] {
+                let mut t = Try::new();
+                crate::sample::name_models(&mut t.home);
+                t.prompt.pick = Pick::default().with(Target::Model(family));
+                if ultra {
+                    t.prompt.pick.switch_ultra(&t.home);
+                }
+                for model in t.home.models.iter_mut().flat_map(|row| &mut row.models) {
+                    model.room = room;
+                }
+                for (width, tall) in (27..=60).flat_map(|n| [(n, false), (n, true)]) {
+                    (t.cx.width, t.cx.tall) = (width, tall);
+                    cut.extend(too_long(&t).map(|row| format!("{room:?} at {width}: {row}")));
+                }
+            }
+        }
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
+}
+
+/// The rows that don't fit, or that end in the middle of a word. A path may begin at one of its
+/// folders.
+fn too_long(t: &Try) -> impl Iterator<Item = String> {
+    let width = usize::from(t.cx.width);
+    rows(t).into_iter().filter_map(move |row| {
+        let text = row.text();
+        let cells = picker::width(&row.left) + picker::width(&row.right);
+        (cells > width || text.replace("…/", "").contains('…')).then_some(text)
+    })
+}
+
+#[test]
+fn no_row_moves_while_the_choice_changes() {
+    for cols in [30, 36, 54, 84, 99, 104, 156, 315, 360] {
+        for tall in [false, true] {
+            let mut t = Try::new();
+            (t.cx.width, t.cx.tall) = (Margins::of(cols).width, tall);
+            let keys = |t: &Try| rows(t).into_iter().map(|row| row.key).collect::<Vec<_>>();
+            let first = keys(&t);
+            // All the levels, and then a model of each kind.
+            let levels = ["shift+tab"; 7].into_iter();
+            for pressed in levels.chain(["@sol space", "@kimi space", "@mission space"]) {
+                t.press(pressed);
+                assert_eq!(keys(&t), first, "{pressed} at {cols}");
+            }
+        }
     }
 }
 
