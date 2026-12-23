@@ -30,6 +30,7 @@ mod own_login;
 mod program_status;
 mod prompt;
 mod recap;
+mod renderer;
 mod renewal;
 pub(crate) mod running;
 mod selection;
@@ -911,6 +912,7 @@ impl LivePty {
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
+        renderer::only_one(&mut cmd, spec);
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
         identity.apply(&mut cmd);
@@ -2145,13 +2147,13 @@ impl LivePty {
     }
 
     fn kill_and_reap(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        renderer::hang_up(&mut *self.child, Instant::now() + END_GRACE);
     }
 
-    /// Ends the client out of sight, within [`END_GRACE`]. What it prints then, and how it
-    /// ends, is no part of the session.
+    /// Ends the client out of sight. What it prints then, and how it ends, is no part of the
+    /// session.
     fn end(self) {
+        let until = renderer::patience(self.provider, self.started, Instant::now(), END_GRACE);
         let Self {
             mut child,
             rx,
@@ -2159,20 +2161,8 @@ impl LivePty {
             master,
             ..
         } = self;
-        if matches!(child.try_wait(), Ok(None)) {
-            // This killer only hangs up.
-            let _ = child.clone_killer().kill();
-        }
         std::thread::spawn(move || {
-            let until = Instant::now() + END_GRACE;
-            while matches!(child.try_wait(), Ok(None)) {
-                if Instant::now() >= until {
-                    let _ = child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = child.wait();
+            renderer::hang_up(&mut *child, until);
             // Its output needs a reader until here, or it could wait forever to print. And a
             // terminal that closes sends an Enter, which a client could still take.
             drop((rx, writer, master));
@@ -2732,6 +2722,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     chosen: RefCell<running::Kept>,
     /// The permission mode of the session.
     held: RefCell<mode::Held>,
+    /// Whether the session's last Claude Code drew in fullscreen.
+    fullscreen: Cell<Option<bool>>,
     /// What a session of this computer locks while it starts its next client.
     turns: Option<PathBuf>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
@@ -2800,6 +2792,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             follower: RefCell::default(),
             chosen: RefCell::default(),
             held: RefCell::default(),
+            fullscreen: Cell::default(),
             turns: None,
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
@@ -3367,7 +3360,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(mode) = mode::on_screen(active.provider, &lines) {
             self.held.borrow_mut().shown(mode);
         }
-        if active.provider == ProviderKind::Claude && running::border_says_ultracode(&lines) {
+        if active.provider != ProviderKind::Claude {
+            return;
+        }
+        self.fullscreen.set(Some(active.modes.alt_screen));
+        if running::border_says_ultracode(&lines) {
             let mut kept = self.kept.borrow_mut();
             kept.entry(active.provider).or_default().ultracode_is_on();
         }
@@ -8256,6 +8253,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .map(|(_, v)| std::ffi::OsString::from(v))
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
+        renderer::keep(&mut spec, account.provider, self.fullscreen.get());
         // The primer looks at the settings that this brings up to date.
         vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
@@ -10880,6 +10878,7 @@ mod tests {
     mod continuity;
     mod inbox;
     mod limit_record;
+    mod renderer;
     mod reopen;
     mod replies;
     mod second_look;
