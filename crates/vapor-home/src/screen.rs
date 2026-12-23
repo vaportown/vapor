@@ -264,6 +264,8 @@ pub struct Screen {
     /// Something changed since the last frame, and whether the daemon was the cause.
     stale: bool,
     by_daemon: bool,
+    /// A new second has begun since the last frame, and that alone can move rows.
+    ticked: bool,
     look: Look,
     /// When words of sessions were drawn last, and when the newest ones are.
     words_at: u64,
@@ -345,6 +347,7 @@ impl Screen {
             targets: Targets::default(),
             stale: true,
             by_daemon: false,
+            ticked: false,
             look: Look::default(),
             words_at: 0,
             words_due: None,
@@ -366,7 +369,7 @@ impl Screen {
     pub fn clock(&mut self, now: Secs, utc_offset: i32) {
         if (now, utc_offset) != (self.now, self.utc_offset) {
             (self.now, self.utc_offset) = (now, utc_offset);
-            (self.by_daemon, self.stale) = (true, true);
+            self.ticked = true;
         }
     }
 
@@ -690,6 +693,9 @@ impl Screen {
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
     pub(crate) fn prepare(&mut self) -> &Frame {
+        if std::mem::take(&mut self.ticked) && !self.stale {
+            (self.by_daemon, self.stale) = (true, true);
+        }
         if !std::mem::take(&mut self.stale) {
             return &self.frame;
         }
@@ -1394,8 +1400,11 @@ impl Screen {
             self.last_key = arrived;
         }
         self.tell_in_view(arrived);
-        // Keys that arrive together each act on what the one before them did.
+        // Keys that arrive together each act on what the one before them did. The person saw the
+        // rows as they were before a new second, so it moves them only after that.
+        let ticked = std::mem::take(&mut self.ticked);
         self.prepare();
+        self.ticked = ticked;
         self.stale = !matches!(input, Input::Point { .. } | Input::Focus(_));
         self.elsewhere = matches!(input, Input::Focus(false));
         if !self.elsewhere {
