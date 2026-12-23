@@ -23,6 +23,8 @@ struct Fake {
     needs: bool,
     /// Rows of words under each item that its answer is about.
     asks: usize,
+    /// When its rows change by themselves.
+    changes: Option<Secs>,
 }
 
 #[derive(Clone, Default)]
@@ -165,6 +167,10 @@ impl Part for FakePart {
             self.note(format!("about {session}"));
         }
         self.reply(reply, home, cx)
+    }
+
+    fn changes_at(&self, _now: Secs) -> Option<Secs> {
+        self.shared.0.borrow().changes
     }
 
     fn save(&self) -> serde_json::Value {
@@ -684,6 +690,19 @@ fn a_missing_change_opens_the_feed_again_once() {
     stage.needs(10, vec![need("a", "ls")], 1_020);
     assert_eq!(stage.screen.effects(), []);
     assert_eq!(stage.screen.home.needs.len(), 1);
+}
+
+#[test]
+fn rows_change_by_themselves_with_the_minute_or_when_a_part_says_so() {
+    let mut stage = Stage::new();
+    stage.screen.clock(600 + 15, 0);
+    assert_eq!(stage.screen.changes_in(), 45);
+    stage.parts[QUEUE].0.borrow_mut().changes = Some(600 + 20);
+    stage.parts[USAGE].0.borrow_mut().changes = Some(600 + 90);
+    assert_eq!(stage.screen.changes_in(), 5);
+    // What was due by now is on screen, or the loop would never sleep again.
+    stage.screen.clock(600 + 20, 0);
+    assert_eq!(stage.screen.changes_in(), 40);
 }
 
 #[test]

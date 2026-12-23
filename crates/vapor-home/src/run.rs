@@ -5,7 +5,7 @@
 //!
 //! One thread waits on one channel and draws. It never waits for anything else: input, the
 //! feed, requests, and the disk each have a thread of their own. With nothing to do it sleeps
-//! until the next minute, when the ages on screen change.
+//! until the next minute, when the ages on screen change, or until a part has something new.
 
 use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
@@ -26,6 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_os::process::raise_priority;
 use vapor_os::terminal::{self, Size};
+use vapor_proto::home::Secs;
 
 /// How the screen ended. The terminal is as it was before.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,8 +156,20 @@ const KEEP: u64 = 2_000;
 
 /// Runs the screen on any host.
 pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Result<Ended> {
+    drive_by(&Real(Instant::now()), host, link, options)
+}
+
+fn drive_by(
+    clock: &dyn Clock,
+    host: &mut dyn Host,
+    link: &dyn Link,
+    options: &Options,
+) -> io::Result<Ended> {
     raise_priority();
-    let clock = Clock(Instant::now());
+    let tell_time = |screen: &mut Screen| {
+        let (now, utc_offset) = clock.wall();
+        screen.clock(now, utc_offset);
+    };
     let saved = options.saved.as_deref().and_then(Saved::read);
     let look = saved.as_ref().and_then(|s| s.look.clone());
     let look = look.filter(|l| l.terminal == options.terminal);
@@ -175,8 +188,7 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
     let mut rows = resize(host, &mut screen, &mut painter)?;
-    let (now, offset) = clock.wall();
-    screen.clock(now, offset);
+    tell_time(&mut screen);
     // The first frame comes from the last run, before anything can answer.
     if let Err(e) = host.write(painter.draw(screen.frame(), rows, 0).as_bytes()) {
         return gone(e);
@@ -199,16 +211,14 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
     let mut parser = Parser::default();
     let mut parser_due = None;
     let mut keep_due: Option<u64> = None;
-    let mut minute = next_minute(now, clock.ms());
     let ended = 'ended: loop {
-        let wake = [Some(minute), screen.wake_at(), parser_due, keep_due]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(minute);
+        let changes = clock.ms() + screen.changes_in() * 1_000;
+        let wake = [screen.wake_at(), parser_due, keep_due].into_iter();
+        let wake = wake.flatten().fold(changes, u64::min);
         let Ok(mut event) = clock.wait(&events, wake) else {
             break Ended::HungUp;
         };
+        tell_time(&mut screen);
         let drawn_by = clock.ms() + TOGETHER;
         let mut inputs = Vec::new();
         while let Some(heard) = event {
@@ -263,11 +273,6 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                 screen.input(input, ms);
             }
         }
-        if ms >= minute {
-            let (now, offset) = clock.wall();
-            screen.clock(now, offset);
-            minute = next_minute(now, ms);
-        }
         screen.settle(ms);
         let mut started = false;
         loop {
@@ -281,6 +286,7 @@ pub fn drive(host: &mut dyn Host, link: &dyn Link, options: &Options) -> io::Res
                     Effect::Reopen => feed.open(link),
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);
+                        tell_time(&mut screen);
                         painter.forget();
                         rows = resize(host, &mut screen, &mut painter)?;
                         screen.edited(part, text);
@@ -369,23 +375,30 @@ impl Own {
     }
 }
 
-struct Clock(Instant);
-
-impl Clock {
+/// Where the loop gets the time, and where it sleeps. A test lets the time pass itself.
+trait Clock {
     /// Milliseconds since the start.
+    fn ms(&self) -> u64;
+    /// The time on the wall, and what to add to it for the hour here.
+    fn wall(&self) -> (Secs, i32);
+    /// Sleeps until an event comes, or until this time.
+    fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()>;
+}
+
+struct Real(Instant);
+
+impl Clock for Real {
     fn ms(&self) -> u64 {
         u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// The time on the wall, and what to add to it for the hour here.
-    fn wall(&self) -> (u64, i32) {
+    fn wall(&self) -> (Secs, i32) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         (now, terminal::utc_offset(now).unwrap_or(0))
     }
 
-    /// Sleeps until an event comes, or until this time.
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
         let long = Duration::from_millis(until.saturating_sub(self.ms()));
         match events.recv_timeout(long) {
@@ -394,10 +407,6 @@ impl Clock {
             Err(RecvTimeoutError::Disconnected) => Err(()),
         }
     }
-}
-
-fn next_minute(now: u64, ms: u64) -> u64 {
-    ms + (60 - now % 60) * 1_000
 }
 
 /// The daemon's feed. When a change went missing it is opened again, and what the earlier
@@ -443,8 +452,11 @@ fn forward(
 mod tests {
     use super::*;
     use crate::sample;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::sync::Mutex;
-    use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeRequest};
+    use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest};
+    use vapor_vt::VtScreen;
 
     /// Shows the screen to a test.
     struct Paper {
@@ -600,6 +612,108 @@ mod tests {
         second.feeds.recv().unwrap();
         assert_eq!(second.end(Event::End(None)).0, Ended::HungUp);
         look(&options);
+    }
+
+    /// Time that passes from one event of a test to the next, and stops at its end.
+    struct Script {
+        ms: Cell<u64>,
+        wakes: Cell<u32>,
+        events: RefCell<VecDeque<(u64, Event)>>,
+        end: u64,
+    }
+
+    impl Clock for Script {
+        fn ms(&self) -> u64 {
+            self.ms.get()
+        }
+
+        fn wall(&self) -> (Secs, i32) {
+            (sample::NOW + self.ms.get() / 1_000, 0)
+        }
+
+        fn wait(&self, _: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
+            let mut events = self.events.borrow_mut();
+            let next = events.pop_front_if(|(at, _)| *at <= until);
+            let at = next.as_ref().map_or(until, |(at, _)| *at);
+            if at > self.end {
+                return Err(());
+            }
+            self.wakes.update(|wakes| wakes + 1);
+            assert!(self.wakes.get() < 1_000, "the loop never sleeps");
+            self.ms.set(at.max(self.ms.get()));
+            Ok(next.map(|(_, event)| event))
+        }
+    }
+
+    struct Played {
+        shown: String,
+        written: Vec<String>,
+        wakes: u32,
+    }
+
+    /// Runs the screen from a full minute until `end`.
+    fn play(events: Vec<(u64, Event)>, end: u64) -> Played {
+        let ((listening, _input), (written, read), (feed, _feeds)) =
+            (channel(), channel(), channel());
+        let mut paper = Paper {
+            listening,
+            written,
+            gone: false,
+        };
+        let clock = Script {
+            ms: Cell::default(),
+            wakes: Cell::default(),
+            events: RefCell::new(events.into()),
+            end,
+        };
+        let feeds = Feeds(Mutex::new(feed));
+        let ended = drive_by(&clock, &mut paper, &feeds, &Options::default());
+        assert_eq!(ended.unwrap(), Ended::HungUp);
+        drop(paper);
+        let written: Vec<String> = read.iter().collect();
+        let mut terminal = VtScreen::new(24, 80, 0);
+        for bytes in &written {
+            terminal.feed(bytes.as_bytes());
+        }
+        Played {
+            shown: terminal.visible_lines().join("\n"),
+            written,
+            wakes: clock.wakes.get(),
+        }
+    }
+
+    #[test]
+    fn words_about_a_key_make_way_two_seconds_later() {
+        let day = |last: &[(u64, &str)]| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            // Shift+Tab raises the effort, and Ctrl+S makes the choice the default.
+            let keys = |(at, keys): (u64, &str)| (at, Event::Bytes(keys.into()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                keys((10_000, "\x1b[Z")),
+                keys((11_000, "\x13")),
+                (
+                    11_010,
+                    Event::Daemon(0, FromDaemon::Reply(1, HomeReply::Done)),
+                ),
+            ];
+            events.extend(last.iter().copied().map(keys));
+            play(events, 20_000).shown
+        };
+        let said = "Claude Opus xhigh is the default.";
+        let shown = day(&[(12_000, "a")]);
+        assert!(shown.contains(said), "{shown}");
+        let shown = day(&[(12_000, "a"), (13_100, "b")]);
+        assert!(shown.contains("Claude  Opus  xhigh"), "{shown}");
+    }
+
+    // [screen.fast]
+    #[test]
+    fn a_quiet_hour_writes_nothing_and_wakes_once_a_minute() {
+        let start = play(Vec::new(), 0);
+        let hour = play(Vec::new(), 3_600_000);
+        assert_eq!(hour.written, start.written);
+        assert_eq!((start.wakes, hour.wakes), (0, 60));
     }
 
     #[test]

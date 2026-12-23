@@ -1,6 +1,4 @@
--- The event log. It is host-local like the mission tables: nothing here feeds the
--- replication outbox, and other hosts read it through this host's daemon.
--- Additive only: an older daemon that opens this file ignores these tables.
+-- The event log.
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT,

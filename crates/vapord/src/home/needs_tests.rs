@@ -211,6 +211,26 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(late, Err(gone));
 }
 
+// "It changed" would say that nothing was pressed, and the client may be at work already.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_nobody_confirms_may_have_arrived() {
+    let state = state();
+    session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("git push needs approval"));
+    let shown = shows(Some((1, "Run git push")), None);
+    // The wrapper takes the answer and is not heard of again.
+    let takes = post(&state, wrapper(), &token, menu::PATH, &shown);
+    let person = async {
+        let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
+        let asked = needs.remove(0);
+        answer(&state, asked.id, asked.seen, Given::One(ALLOW.into())).await
+    };
+    let (said, _) = tokio::join!(person, takes);
+    assert_eq!(said, Err(No::new(Refusal::Failed, UNSURE)));
+    assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
+}
+
 #[tokio::test]
 async fn no_session_answers_or_offers_a_menu_for_another() {
     let state = state();

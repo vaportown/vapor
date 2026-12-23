@@ -1238,7 +1238,7 @@ async fn handle_ws(mut socket: WebSocket, state: DaemonState) {
             recv = rx.recv() => {
                 match recv {
                     Ok(mut event) => {
-                        state.populate_event_facets(&mut event).await;
+                        state.present_event(&mut event);
                         if send_event(&mut socket, &event).await.is_err() {
                             break;
                         }

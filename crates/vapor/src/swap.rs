@@ -9738,7 +9738,8 @@ fn no_eligible_harness_error(
     let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
     if matching.is_empty() {
         return format!(
-            "No eligible harness for `{}`. Run `vapor harness ls` to check availability.",
+            "Vapor has no {} login. Run `vapor harness login {}` to add one.",
+            crate::onboarding::logins::name(provider),
             provider.as_str()
         );
     }
@@ -9771,18 +9772,25 @@ fn no_eligible_harness_error(
     if signed_out > 0 {
         parts.push(format!("{signed_out} signed out"));
     }
-    if parts.is_empty() {
-        format!(
-            "No eligible harness for `{}`. Run `vapor harness ls` to check availability.",
-            provider.as_str()
-        )
-    } else {
-        format!(
-            "No eligible harness for `{}` ({}). Run `vapor harness ls` to check availability.",
-            provider.as_str(),
-            parts.join(", ")
-        )
+    let mut says = format!("No eligible harness for `{}`", provider.as_str());
+    if !parts.is_empty() {
+        says.push_str(&format!(" ({})", parts.join(", ")));
     }
+    says.push('.');
+    // One that needs the person doesn't come back by itself.
+    let back = matching.iter().filter_map(|login| {
+        let limit = vapor_core::ranking::account_limit_until(login, now_secs);
+        match &login.readiness {
+            AccountReadiness::Ready => limit,
+            other => Some(vapor_core::ranking::lifts_at(other)?).max(limit),
+        }
+    });
+    if let Some(at) = back.filter(|at| *at > now_secs).min() {
+        let offset = vapor_os::terminal::utc_offset(now_secs).unwrap_or(0);
+        let at = vapor_core::usage_outlook::when(at, now_secs, offset);
+        says.push_str(&format!(" The first one is back {at}."));
+    }
+    says + " Run `vapor harness ls` to check availability."
 }
 
 /// Test hooks on a session's key writes, kept out of the platform's test module so
@@ -14973,7 +14981,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
         assert_eq!(
             runner.run_with_writer(Vec::new(), None).err().as_deref(),
-            Some("No eligible harness for `claude`. Run `vapor harness ls` to check availability."),
+            Some("Vapor has no Claude Code login. Run `vapor harness login claude` to add one."),
         );
     }
 
@@ -15012,6 +15020,10 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let mut signed_out = codex_account("claude:c", "c", Path::new("/fixture/c"), false);
         signed_out.provider = ProviderKind::Claude;
         signed_out.readiness = AccountReadiness::SignedOut;
+        // Its limit ends first, and that brings nothing back.
+        signed_out.usage.clone_from(&at_limit.usage);
+        let weekly = signed_out.usage.as_mut().unwrap().weekly.as_mut().unwrap();
+        weekly.resets_at_secs = Some(now + 60);
         let other_provider = codex_account("codex:other", "other", Path::new("/fixture/o"), false);
 
         assert_eq!(
@@ -15027,12 +15039,12 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 ],
                 now
             ),
-            "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out). Run `vapor harness ls` to check availability."
+            "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out). \
+             The first one is back in 17m. Run `vapor harness ls` to check availability."
         );
-        // Provider with no matching harnesses preserves the generic message.
         assert_eq!(
             no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], now),
-            "No eligible harness for `antigravity`. Run `vapor harness ls` to check availability."
+            "Vapor has no Antigravity login. Run `vapor harness login antigravity` to add one."
         );
         // Expired 100% window is not counted as at limit and falls back to the generic message.
         let mut expired = codex_account("claude:e", "e", Path::new("/fixture/e"), false);

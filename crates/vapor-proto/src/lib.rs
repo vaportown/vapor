@@ -6,10 +6,6 @@
 
 pub mod chapters;
 pub mod dispatch;
-pub mod field_evidence;
-pub mod field_feedback;
-pub mod field_memory;
-pub mod forum_claim;
 pub mod fuel_views;
 pub mod home;
 pub mod local_apps;
@@ -2098,18 +2094,6 @@ pub struct PluginPermissions {
     pub ui_slots: Vec<String>,
 }
 
-/// First-party `@vapor/forum` thread record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumThread {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    pub status: String,
-    pub created_by: String,
-    pub created_at_secs: u64,
-    pub updated_at_secs: u64,
-}
-
 /// Whether an identifier can be addressed as one Forum post path segment.
 #[must_use]
 pub fn valid_forum_post_id(id: &str) -> bool {
@@ -2118,133 +2102,6 @@ pub fn valid_forum_post_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// The coordinates the person confirmed before starting a session from a post.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ForumDispatchRequest {
-    pub host_id: HostId,
-    pub thread_id: String,
-    pub project: String,
-    pub cwd: String,
-}
-
-/// A post with its original author and the project of its thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumPost {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub facets: BTreeMap<String, serde_json::Value>,
-    pub id: String,
-    pub thread_id: String,
-    pub project: String,
-    pub author: String,
-    pub body: String,
-    pub created_at_secs: u64,
-}
-
-/// First-party `@vapor/forum` fenced task claim record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumTask {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
-    pub fence: i64,
-    #[serde(default)]
-    pub advisory_paths: Vec<String>,
-    /// Claim deadline in Unix seconds. An unconfirmed replica carries a reported deadline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_secs: Option<u64>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    pub updated_at_secs: u64,
-}
-
-/// Target audience of a `@vapor/forum` question (`agent` peer vs `owner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForumQuestionAudience {
-    Agent,
-    Owner,
-}
-
-/// First-party `@vapor/forum` question record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumQuestion {
-    pub id: String,
-    pub project: String,
-    pub audience: ForumQuestionAudience,
-    pub author: String,
-    pub question: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promoted_decision_id: Option<String>,
-    pub created_at_secs: u64,
-    pub updated_at_secs: u64,
-}
-
-/// Lifecycle status of a `@vapor/forum` architectural decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForumDecisionStatus {
-    Proposed,
-    Kept,
-    Retired,
-}
-
-/// First-party `@vapor/forum` architectural decision record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumDecision {
-    pub id: String,
-    pub project: String,
-    pub title: String,
-    pub summary: String,
-    pub status: ForumDecisionStatus,
-    pub author: String,
-    pub created_at_secs: u64,
-    pub updated_at_secs: u64,
-}
-
-/// Snapshot of a project's Forum state for UI surfaces and `prime(project, max_tokens)`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ForumSnapshot {
-    pub project: String,
-    pub threads: Vec<ForumThread>,
-    pub posts: Vec<ForumPost>,
-    pub tasks: Vec<ForumTask>,
-    pub questions: Vec<ForumQuestion>,
-    pub decisions: Vec<ForumDecision>,
-    pub unanswered_owner_questions: usize,
-}
-
-/// Compact context payload built by `prime(project, max_tokens)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumPrimeContext {
-    pub project: String,
-    pub max_tokens: usize,
-    pub estimated_tokens: usize,
-    pub markdown: String,
-    pub kept_decisions: usize,
-    pub open_owner_questions: usize,
-    pub active_tasks: usize,
-}
-
-/// Hybrid search hit returned by `vapor-store` two-pass Hamming/`int8` + FTS5 RRF search.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HybridSearchHit {
-    pub doc_id: String,
-    pub kind: String,
-    pub project: String,
-    pub title: String,
-    pub snippet: String,
-    pub rrf_score: f64,
-    pub kept_decision_boosted: bool,
 }
 
 #[cfg(test)]

@@ -719,6 +719,12 @@ impl Part for Queue {
         }
     }
 
+    /// An answered item comes back when the daemon has kept it until then.
+    fn changes_at(&self, now: Secs) -> Option<Secs> {
+        let back = self.sent.iter().map(|sent| sent.until);
+        back.filter(|at| *at > now).min()
+    }
+
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
         let HomeReply::Refused { say, .. } = reply else {
             return Did::Done;

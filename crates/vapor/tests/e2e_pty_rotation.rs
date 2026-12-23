@@ -572,7 +572,7 @@ mod unix_e2e {
                 "{command} should refuse the launch"
             );
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(error.contains("vapor harness ls"), "{command}: {error}");
+            assert!(error.contains("Vapor has no "), "{command}: {error}");
         }
     }
 
