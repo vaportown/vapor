@@ -169,6 +169,28 @@ fn a_session_comes_back_until_its_client_says_something() {
 }
 
 #[test]
+fn a_client_shortens_its_conversation_until_its_next_word() {
+    let mut a = Bench::new();
+    a.takes("claude:1", 100);
+    let says = |words: LiveActivity| {
+        move |a: &mut TaskRecord| {
+            a.headline = words.label().into();
+            a.updated_at_secs += 5;
+        }
+    };
+    a.put(says(LiveActivity::Thinking));
+    assert_eq!(a.read(), None);
+    a.put(says(LiveActivity::Compacting));
+    let compacts = Some(change(Changing::Compacting, 30));
+    assert_eq!(a.read(), compacts);
+    // Something else about the session was written down.
+    a.put(|a| a.updated_at_secs = 90);
+    assert_eq!(a.read(), compacts);
+    a.put(says(LiveActivity::Thinking));
+    assert_eq!(a.read(), None);
+}
+
+#[test]
 fn a_change_stands_for_a_second_and_ends_with_the_next_work() {
     let moves = change(to("claude:2"), 1_000);
     let says = Some(Live::Changing(to("claude:2")));

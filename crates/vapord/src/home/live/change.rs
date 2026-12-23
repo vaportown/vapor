@@ -1,11 +1,12 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What happens to a session itself: it moves to another login, or Vapor opens it again.
+//! What happens to a session itself: it moves to another login, its client shortens the
+//! conversation, or Vapor opens it again.
 
 use crate::{state::DaemonState, tasks::REOPENING};
 use vapor_proto::home::{Changing, Live, Secs};
-use vapor_proto::{AccountId, RESUME_FACET, SessionId, TaskRecord, TaskState};
+use vapor_proto::{AccountId, LiveActivity, RESUME_FACET, SessionId, TaskRecord, TaskState};
 use vapor_providers::recent::Doing;
 
 /// Nothing here takes longer. What nobody ended says nothing any more after this.
@@ -24,18 +25,18 @@ pub(in crate::home) struct Changes(Option<Change>);
 impl Changes {
     pub(in crate::home) fn read(&mut self, state: &DaemonState, session: &str) -> Option<Change> {
         let before = self.0.take();
-        let reopened = matches!(&before, Some(change) if change.what == Changing::Reopening);
         let task = state.with_tasks(|tasks| {
             let task = tasks.by_id(session)?;
-            let opens = reopens(task, reopened).then_some(task.updated_at_secs);
-            Some((opens, task.session_id.clone(), task.account_id.clone()))
+            let what = noted(task, before.as_ref().map(|change| &change.what));
+            let noted = what.map(|what| Change {
+                what,
+                since: task.updated_at_secs,
+            });
+            Some((noted, task.session_id.clone(), task.account_id.clone()))
         });
-        let (opens, wrapper, login) = task.flatten()?;
-        let mut change = match opens {
-            Some(since) => Change {
-                what: Changing::Reopening,
-                since,
-            },
+        let (noted, wrapper, login) = task.flatten()?;
+        let mut change = match noted {
+            Some(change) => change,
             // The lock of the sessions is free again. Nobody may hold it and wait for this one.
             None => moves(state, &wrapper?, &login?)?,
         };
@@ -48,15 +49,20 @@ impl Changes {
     }
 }
 
-/// Whether the client of a conversation that Vapor opens again isn't there yet. Its wrapper
-/// comes first, and then the record says the same as for a new session. `before` tells them apart.
-fn reopens(task: &TaskRecord, before: bool) -> bool {
+/// What the session's own record says that it goes through.
+fn noted(task: &TaskRecord, before: Option<&Changing>) -> Option<Changing> {
+    let opens = || task.facets.contains_key(RESUME_FACET) || task.headline == REOPENING;
+    // Its wrapper is there, and its client isn't yet. A new session says the same.
+    let starts = || task.headline.starts_with("Running on ");
     match task.state {
-        TaskState::Launching => {
-            task.facets.contains_key(RESUME_FACET) || task.headline == REOPENING
+        TaskState::Launching if opens() => Some(Changing::Reopening),
+        TaskState::Working if before == Some(&Changing::Reopening) && starts() => {
+            Some(Changing::Reopening)
         }
-        TaskState::Working => before && task.headline.starts_with("Running on "),
-        _ => false,
+        TaskState::Working if task.headline == LiveActivity::Compacting.label() => {
+            Some(Changing::Compacting)
+        }
+        _ => None,
     }
 }
 
