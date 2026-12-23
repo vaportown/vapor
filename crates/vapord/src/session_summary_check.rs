@@ -20,7 +20,7 @@ use vapor_proto::{
     TaskRecord, TaskState,
     chapters::{SessionSummaryCheck, SummaryGate, SummaryObservation},
 };
-use vapor_store::mission_effects::automatic::Work;
+use vapor_store::summaries::automatic::Work;
 
 #[derive(Default)]
 pub(crate) struct Checks(Mutex<VecDeque<Observation>>);
