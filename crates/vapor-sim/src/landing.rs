@@ -260,13 +260,14 @@ impl Forge {
             },
             auto_merge: self.auto_merge,
             conflicting: false,
+            review: self.review,
         };
         CommitChecks {
             sha: self.sha(),
             checks,
             required,
         }
-        .into_poll(pr, self.review)
+        .into_poll(pr)
     }
 }
 
@@ -485,9 +486,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 Effect::Stop => stopped = true,
             }
         }
-        if let Observation::Poll { pr, checks, .. }
-        | Observation::ReviewBlocked { pr, checks, .. } = &seen
-        {
+        if let Observation::Poll { pr, checks, .. } = &seen {
             last_complete = complete_set(checks).map(|set| (pr.head_sha.clone(), set));
         }
         report.was_advisory |= state.phase == LandingPhase::Advisory;
@@ -677,6 +676,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
         labels: vec![],
         auto_merge: false,
         conflicting: false,
+        review: None,
     };
     let passing = |pr: &PrView| CommitChecks {
         sha: pr.head_sha.clone(),
@@ -694,11 +694,11 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
         head.head_sha = "b".repeat(40);
         let reply = passing(&head);
         head = first;
-        let seen = reply.into_poll(head.clone(), None);
+        let seen = reply.into_poll(head.clone());
         assert!(step(&mut state, seen, now).is_empty());
         assert!(!state.required_ready);
     }
-    let poll = passing(&head).into_poll(head.clone(), None);
+    let poll = passing(&head).into_poll(head.clone());
     assert!(step(&mut state, poll.clone(), 60).is_empty());
     assert_eq!(
         step(&mut state, poll, 80),

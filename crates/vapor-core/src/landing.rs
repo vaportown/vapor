@@ -128,17 +128,9 @@ pub struct CommitChecks {
 impl CommitChecks {
     /// Seeing the same head twice doesn't rule out an intervening push.
     #[must_use]
-    pub fn into_poll(self, pr: PrView, review: Option<ReviewBlock>) -> Observation {
+    pub fn into_poll(self, pr: PrView) -> Observation {
         if self.sha.is_empty() || self.sha != pr.head_sha {
             return Observation::ForgeError;
-        }
-        if let Some(reason) = review.filter(|_| pr.state == PrState::Open) {
-            return Observation::ReviewBlocked {
-                pr,
-                checks: self.checks,
-                required: self.required,
-                reason,
-            };
         }
         Observation::Poll {
             pr,
@@ -190,6 +182,9 @@ pub struct PrView {
     /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
     #[serde(default)]
     pub conflicting: bool,
+    /// A review decision that prevents a new merge request.
+    #[serde(default)]
+    pub review: Option<ReviewBlock>,
 }
 
 /// What the daemon learned since the last step.
@@ -202,13 +197,6 @@ pub enum Observation {
         pr: PrView,
         checks: Vec<Check>,
         required: Vec<String>,
-    },
-    /// The latest read still blocks a merge, even if the checks passed.
-    ReviewBlocked {
-        pr: PrView,
-        checks: Vec<Check>,
-        required: Vec<String>,
-        reason: ReviewBlock,
     },
     /// The forge could not be read. Never a check failure.
     ForgeError,
@@ -801,7 +789,6 @@ impl LandingState {
         pr: PrView,
         checks: &[Check],
         required: Vec<String>,
-        review: Option<ReviewBlock>,
         now: u64,
         out: &mut Vec<Effect>,
     ) {
@@ -881,14 +868,14 @@ impl LandingState {
         self.required_ready = ready;
         if self.phase == LandingPhase::Merging || pr.auto_merge {
             self.phase = LandingPhase::Merging;
-            self.detail = review.map_or("", ReviewBlock::detail).to_owned();
+            self.detail = pr.review.map_or("", ReviewBlock::detail).to_owned();
             return;
         }
         let hold = pr
             .labels
             .iter()
             .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
-        let wait = if let Some(reason) = review {
+        let wait = if let Some(reason) = pr.review {
             reason.detail()
         } else if !ready {
             ""
@@ -1058,10 +1045,6 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
         }
         return out;
     }
-    let review = match &seen {
-        Observation::ReviewBlocked { reason, .. } => Some(*reason),
-        _ => None,
-    };
     match seen {
         // A pull request that merged stays merged: cancelling only ends the watch.
         Observation::Cancelled if state.phase == LandingPhase::Advisory => {
@@ -1079,17 +1062,11 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
             pr,
             checks,
             required,
-        }
-        | Observation::ReviewBlocked {
-            pr,
-            checks,
-            required,
-            ..
         } if !pr.head_sha.is_empty() => {
             state.errors = 0;
-            state.poll(pr, &checks, required, review, now, &mut out);
+            state.poll(pr, &checks, required, now, &mut out);
         }
-        Observation::Poll { .. } | Observation::ReviewBlocked { .. } | Observation::ForgeError => {
+        Observation::Poll { .. } | Observation::ForgeError => {
             state.errors = state.errors.saturating_add(1);
             state.expire(now, &mut out);
         }
@@ -1240,9 +1217,7 @@ pub fn verify_step(
         return Ok(());
     }
     let poll = match seen {
-        Observation::Poll { pr, checks, .. } | Observation::ReviewBlocked { pr, checks, .. } => {
-            Some((pr, checks))
-        }
+        Observation::Poll { pr, checks, .. } => Some((pr, checks)),
         _ => None,
     };
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
@@ -1261,7 +1236,7 @@ pub fn verify_step(
                 if failing {
                     return Err("a merge was queued with a failed check on the head".into());
                 }
-                if matches!(seen, Observation::ReviewBlocked { .. }) {
+                if pr.review.is_some() {
                     return Err("a merge was queued while a review blocked it".into());
                 }
                 if !before.merge || !after.merge {
@@ -1398,11 +1373,7 @@ pub fn verify_step(
     }
     if after.merged_head != before.merged_head {
         let observed = match seen {
-            Observation::Poll { pr, .. } | Observation::ReviewBlocked { pr, .. }
-                if pr.state == PrState::Merged =>
-            {
-                &pr.head_sha
-            }
+            Observation::Poll { pr, .. } if pr.state == PrState::Merged => &pr.head_sha,
             Observation::RecallMerged { head_sha } => head_sha,
             _ => return Err("the merged head changed without a merge observation".into()),
         };
@@ -1466,6 +1437,7 @@ mod tests {
             labels: Vec::new(),
             auto_merge: false,
             conflicting: false,
+            review: None,
         }
     }
 
@@ -1880,12 +1852,14 @@ mod tests {
         let passing = [check("build", Bucket::Pass)];
         for reason in [ReviewBlock::ChangesRequested, ReviewBlock::Required] {
             let mut s = new();
-            let blocked = Observation::ReviewBlocked {
-                pr: open(A),
-                checks: passing.to_vec(),
-                required: vec!["build".into()],
-                reason,
-            };
+            let blocked = poll(
+                PrView {
+                    review: Some(reason),
+                    ..open(A)
+                },
+                &passing,
+                &["build"],
+            );
             let before = s.clone();
             assert!(go(&mut s, blocked.clone(), 1_010).is_empty());
             assert_eq!((s.phase, s.detail.as_str()), (Checking, reason.detail()));

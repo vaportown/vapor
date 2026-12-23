@@ -119,15 +119,6 @@ pub type MergeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), MergeFailure>>
 pub trait Forge: Send + Sync {
     /// The pull request as it stands.
     fn pr<'a>(&'a self, repo: &'a str, pr: u64) -> ForgeFuture<'a, PrView>;
-    /// Older in-memory forges supply the two parts of their snapshot separately.
-    #[doc(hidden)]
-    fn checks<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<Check>> {
-        Box::pin(async { Err("checks need a commit ID".into()) })
-    }
-    #[doc(hidden)]
-    fn required<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, Vec<String>> {
-        Box::pin(async { Err("required checks need a commit ID".into()) })
-    }
     /// The commit a workflow run was started for.
     fn run_head<'a>(&'a self, repo: &'a str, run: u64) -> ForgeFuture<'a, String>;
     /// The end of the log of a failed job.
@@ -149,36 +140,14 @@ pub trait Forge: Send + Sync {
         url: &'a str,
         repo: &'a str,
         pr: u64,
-    ) -> ForgeFuture<'a, (PrView, Option<ReviewBlock>)> {
-        Box::pin(async move { Ok((self.pr_for_url(url, repo, pr).await?, None)) })
-    }
-    /// Read the head and fetch checks by its ID. Only the in-memory test
-    /// forges use the default, where the answers belong to one fixture.
+    ) -> ForgeFuture<'a, PrView>;
+    /// Read the head and fetch its checks and their required flags by commit ID.
     fn head_and_checks<'a>(
         &'a self,
         url: &'a str,
         repo: &'a str,
         pr: u64,
-        known: Option<(String, Vec<String>)>,
-    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
-        Box::pin(async move {
-            let view = self.pr_for_url(url, repo, pr).await?;
-            let sha = view.head_sha.clone();
-            let checks = self.checks(repo, pr).await?;
-            let required = match known {
-                Some((head, names)) if head == sha => names,
-                _ => self.required(repo, pr).await?,
-            };
-            Ok((
-                view,
-                CommitChecks {
-                    sha,
-                    checks,
-                    required,
-                },
-            ))
-        })
-    }
+    ) -> ForgeFuture<'a, (PrView, CommitChecks)>;
     fn queue_merge_for_url<'a>(
         &'a self,
         _url: &'a str,
@@ -376,12 +345,13 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
         labels,
         auto_merge,
         conflicting,
+        review: None,
     })
 }
 
 /// GitHub may give no overall decision when reviews are optional. A request
 /// for changes from any reviewer still counts, including on a later page.
-fn parse_reviewed_pr(out: &str, pr: u64) -> Result<(PrView, Option<ReviewBlock>), String> {
+fn parse_reviewed_pr(out: &str, pr: u64) -> Result<PrView, String> {
     let answer = json(out, "pull request reviews")?;
     let incomplete = "GitHub returned incomplete pull request reviews";
     let pages = answer.as_array().ok_or(incomplete)?;
@@ -396,8 +366,8 @@ fn parse_reviewed_pr(out: &str, pr: u64) -> Result<(PrView, Option<ReviewBlock>)
         let value = page
             .pointer("/data/repository/pullRequest")
             .ok_or(incomplete)?;
-        let view = parse_view(value, pr)?;
-        let decision = match value.get("reviewDecision") {
+        let mut view = parse_view(value, pr)?;
+        view.review = match value.get("reviewDecision") {
             Some(Value::Null) => None,
             Some(Value::String(word)) => match word.as_str() {
                 "CHANGES_REQUESTED" => Some(ReviewBlock::ChangesRequested),
@@ -407,14 +377,10 @@ fn parse_reviewed_pr(out: &str, pr: u64) -> Result<(PrView, Option<ReviewBlock>)
             },
             _ => return Err(incomplete.into()),
         };
-        let current = (view, decision);
-        if snapshot
-            .as_ref()
-            .is_some_and(|previous| previous != &current)
-        {
+        if snapshot.as_ref().is_some_and(|previous| previous != &view) {
             return Err(incomplete.into());
         }
-        snapshot = Some(current);
+        snapshot = Some(view);
         for review in page_nodes(&value["latestReviews"], index + 1 < pages.len(), &mut total)? {
             seen += 1;
             match text(review, "state", "a review")? {
@@ -427,15 +393,11 @@ fn parse_reviewed_pr(out: &str, pr: u64) -> Result<(PrView, Option<ReviewBlock>)
     if total != Some(seen) {
         return Err(incomplete.into());
     }
-    let (view, decision) = snapshot.ok_or(incomplete)?;
-    Ok((
-        view,
-        if requested {
-            Some(ReviewBlock::ChangesRequested)
-        } else {
-            decision
-        },
-    ))
+    let mut view = snapshot.ok_or(incomplete)?;
+    if requested {
+        view.review = Some(ReviewBlock::ChangesRequested);
+    }
+    Ok(view)
 }
 
 /// The rollup contains both Actions runs and statuses posted by other services.
@@ -835,7 +797,7 @@ impl Forge for GhForge {
         url: &'a str,
         repo: &'a str,
         pr: u64,
-    ) -> ForgeFuture<'a, (PrView, Option<ReviewBlock>)> {
+    ) -> ForgeFuture<'a, PrView> {
         Box::pin(async move {
             let host = ghe_host_for_url(url)?;
             let out = graphql_on_host(host.as_deref(), &review_args(repo, pr)?).await?;
@@ -848,7 +810,6 @@ impl Forge for GhForge {
         url: &'a str,
         repo: &'a str,
         pr: u64,
-        _known: Option<(String, Vec<String>)>,
     ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
         Box::pin(async move {
             let host = ghe_host_for_url(url)?;
@@ -1029,9 +990,6 @@ pub(crate) struct LandingNotes {
     waiters: StdMutex<HashMap<String, LandingWaiters>>,
     /// The landings being advanced or cancelled at this moment: one at a time each.
     busy: StdMutex<HashSet<String>>,
-    /// Cached names for forges that read them separately. GitHub supplies
-    /// a fresh required flag with each check.
-    required: StdMutex<HashMap<String, (String, Vec<String>)>>,
     /// When ended landings were last pruned, in seconds.
     swept: std::sync::atomic::AtomicU64,
     /// Monotonic floor from observed `landing_tick` timestamps, keeping lease
@@ -1087,14 +1045,9 @@ impl LandingNotes {
         })
     }
 
-    fn required(&self) -> std::sync::MutexGuard<'_, HashMap<String, (String, Vec<String>)>> {
-        self.required.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// Drops what is kept about a landing that is over, keeping active waiter
     /// leases and unacknowledged held notifications until acknowledged or expired.
     fn forget(&self, id: &str) {
-        self.required().remove(id);
         let mut map = self.waiters();
         if let Some(entry) = map.get_mut(id) {
             entry.last_merge_refusal = None;
@@ -2049,41 +2002,22 @@ pub(crate) fn plan_inbox(
     Ok(plan)
 }
 
-/// One complete read of the forge for landing `id`, or
-/// [`Observation::ForgeError`] when any part of it failed.
+/// Read the pull request and its checks, returning [`Observation::ForgeError`]
+/// if any part of the read fails.
 ///
 /// GitHub returns the checks with their commit ID. Before allowing a merge,
 /// read the head again for fresh reviews, labels, draft state, and branch changes.
-async fn observe(
-    forge: &dyn Forge,
-    notes: &LandingNotes,
-    id: &str,
-    url: &str,
-    repo: &str,
-    pr: u64,
-) -> Observation {
+async fn observe(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observation {
     let read = async {
-        let known = notes.required().get(id).cloned();
-        let (mut view, reply) = forge.head_and_checks(url, repo, pr, known).await?;
-        let mut review = None;
+        let (mut view, reply) = forge.head_and_checks(url, repo, pr).await?;
         if !reply.checks.iter().any(|c| c.bucket.failed()) {
-            let (again, decision) = forge.reviewed_pr_for_url(url, repo, pr).await?;
-            review = decision;
+            let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
             if again.head_sha != view.head_sha {
                 return Err("the head commit moved while its checks were read".to_owned());
             }
             view = again;
         }
-        let poll = reply.into_poll(view, review);
-        if let Observation::Poll { pr, required, .. }
-        | Observation::ReviewBlocked { pr, required, .. } = &poll
-            && !required.is_empty()
-        {
-            notes
-                .required()
-                .insert(id.to_owned(), (pr.head_sha.clone(), required.clone()));
-        }
-        Ok(poll)
+        Ok(reply.into_poll(view))
     };
     match read.await {
         Ok(seen) => seen,
@@ -3343,7 +3277,7 @@ impl DaemonState {
         let mut seen = if due.cancel_requested.is_some() {
             Observation::Cancelled
         } else {
-            observe(forge, notes, id, &due.url, &due.repo, due.pr).await
+            observe(forge, &due.url, &due.repo, due.pr).await
         };
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
@@ -3765,14 +3699,14 @@ mod tests {
             parse_reviewed_pr(&serde_json::json!([page]).to_string(), 20)
         };
         let open = parse_pr(PR_OPEN, 20).unwrap();
-        assert_eq!(review(Value::Null).unwrap(), (open.clone(), None));
-        assert_eq!(review("APPROVED".into()).unwrap(), (open, None));
+        assert_eq!(review(Value::Null).unwrap(), open);
+        assert_eq!(review("APPROVED".into()).unwrap(), open);
         assert_eq!(
-            review("CHANGES_REQUESTED".into()).unwrap().1,
+            review("CHANGES_REQUESTED".into()).unwrap().review,
             Some(ReviewBlock::ChangesRequested)
         );
         assert_eq!(
-            review("REVIEW_REQUIRED".into()).unwrap().1,
+            review("REVIEW_REQUIRED".into()).unwrap().review,
             Some(ReviewBlock::Required)
         );
         assert!(review("UNKNOWN".into()).is_err());
@@ -3784,9 +3718,12 @@ mod tests {
         let read = |pages: &[Value]| parse_reviewed_pr(&serde_json::to_string(pages).unwrap(), 20);
         assert!(read(&pages).is_err());
         pages.push(review_page(Value::Null, &["CHANGES_REQUESTED"], 2, false));
-        assert_eq!(read(&pages).unwrap().1, Some(ReviewBlock::ChangesRequested));
+        assert_eq!(
+            read(&pages).unwrap().review,
+            Some(ReviewBlock::ChangesRequested)
+        );
         pages[1] = review_page(Value::Null, &["DISMISSED"], 2, false);
-        assert_eq!(read(&pages).unwrap().1, None);
+        assert_eq!(read(&pages).unwrap().review, None);
         pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = SHA_NEXT.into();
         assert!(read(&pages).is_err());
         pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = HEAD.into();
@@ -4258,6 +4195,7 @@ mod tests {
                 labels: Vec::new(),
                 auto_merge: false,
                 conflicting: false,
+                review: None,
             };
             let seen = Observation::Poll {
                 pr: merged,
@@ -4475,6 +4413,7 @@ mod tests {
                 labels: Vec::new(),
                 auto_merge: false,
                 conflicting: false,
+                review: None,
             };
             let seen = Observation::Poll {
                 pr,
@@ -4607,6 +4546,7 @@ mod tests {
                     labels: Vec::new(),
                     auto_merge: false,
                     conflicting: false,
+                    review: None,
                 },
                 checks: vec![Check {
                     name: "Required".into(),
@@ -4645,11 +4585,11 @@ mod tests {
             _: &'a str,
             repo: &'a str,
             pr: u64,
-        ) -> ForgeFuture<'a, (PrView, Option<ReviewBlock>)> {
+        ) -> ForgeFuture<'a, PrView> {
             Box::pin(async move {
-                let view = self.pr(repo, pr).await?;
-                let review = self.0.lock().unwrap().review;
-                Ok((view, review))
+                let mut view = self.pr(repo, pr).await?;
+                view.review = self.0.lock().unwrap().review;
+                Ok(view)
             })
         }
 
@@ -4658,7 +4598,6 @@ mod tests {
             _: &'a str,
             _: &'a str,
             _: u64,
-            _: Option<(String, Vec<String>)>,
         ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
             let f = self.0.lock().unwrap();
             let view = f.pr.clone();

@@ -326,16 +326,41 @@ fn in_cache(at: &Path, path: &Path) -> bool {
     })
 }
 
+/// What a folder holds, for a manager that can't look.
+fn holds(folder: &Path) -> String {
+    const MOST: usize = 100;
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return "Vapor can't look into it.".into();
+    };
+    let mut names: Vec<_> = entries
+        .flatten()
+        .map(|at| at.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".git")
+        .collect();
+    names.sort_unstable();
+    match names.len() {
+        0 => "It is empty.".into(),
+        n if n > MOST => {
+            let some = names[..MOST].join(", ");
+            format!("It holds {some}, and {} more.", n - MOST)
+        }
+        _ => format!("It holds {}.", names.join(", ")),
+    }
+}
+
 /// What a manager has to know about the repository. `workers` has the folder of each worker,
 /// by its name.
 pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> String {
+    let holds = holds(folder);
     if repository(folder).is_none() {
-        return "The folder isn't under git.".into();
+        return format!("The folder isn't under git. {holds}");
     }
-    let mut text = String::new();
+    let mut text = format!("The mission's folder is under git. {holds}\n\n");
     let mut show = |title: &str, at: &Path, args: &[&str], most: usize| {
         let said = quick(at, args).unwrap_or_else(|why| format!("(git failed: {why})"));
-        let lines: Vec<_> = said.lines().take(most).collect();
+        // One line of a generated file can be longer than everything else together.
+        let short = |line: &str| line.chars().take(300).collect::<String>();
+        let lines: Vec<_> = said.lines().take(most).map(short).collect();
         let left = said.lines().count().saturating_sub(most);
         let _ = write!(text, "{title}\n\n{}\n", lines.join("\n"));
         if left > 0 {
@@ -345,7 +370,7 @@ pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> Str
     };
     let log = ["log", "-10", "--date=iso-strict", "--format=%h %ad %an: %s"];
     let status = ["status", "--short", "--branch"];
-    show("The mission's folder:", folder, &status, 40);
+    show("What isn't committed in it:", folder, &status, 40);
     show("Its newest commits:", folder, &log, 10);
     show("Worktrees:", folder, &["worktree", "list"], 40);
     let Ok(base) = quick(folder, &["rev-parse", "HEAD"]) else {
@@ -353,11 +378,11 @@ pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> Str
     };
     let since = format!("{base}..HEAD");
     let changed = format!("{base}...HEAD");
-    for (name, place) in workers {
-        let place = Path::new(place);
-        if place == folder || !place.is_dir() {
-            continue;
-        }
+    let places = workers.iter().map(|(name, place)| (name, Path::new(place)));
+    let copies: Vec<_> = places
+        .filter(|(_, place)| *place != folder && place.is_dir())
+        .collect();
+    for (name, place) in &copies {
         show(
             &format!("{name}, what isn't committed:"),
             place,
@@ -373,6 +398,10 @@ pub(super) fn describe(folder: &Path, workers: &BTreeMap<String, String>) -> Str
             &files,
             40,
         );
+    }
+    for (name, place) in copies {
+        let diff = ["diff", "--no-ext-diff", "--no-textconv", &changed];
+        show(&format!("{name}, the changes:"), place, &diff, 200);
     }
     text
 }
@@ -704,6 +733,9 @@ mod tests {
             "Add b",
             "b.txt",
             "?? c.txt",
+            // Not every client can open a file, so the text has what matters.
+            "It holds web.",
+            "+new",
         ] {
             assert!(text.contains(words), "{words:?} is missing in:\n{text}");
         }
