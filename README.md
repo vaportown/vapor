@@ -7,17 +7,15 @@ Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts 
   <img alt="Vapor in a wide Rex pane. At the left, the prompt, two requests, missions, and the usage of each login. In the middle, one permission request in full, with its answers. At the right, all sessions." src="docs/images/screen.png">
 </picture>
 
-Run `vapor` in any Rex pane on macOS or Linux. One screen opens, in a Rex group of its own:
+Run `vapor` in any Rex pane on macOS or Linux to open the screen in its own Rex group. If it's already open, Vapor brings it forward. Use `vapor --here` to open the screen in the current pane.
 
 - **The prompt.** Type what you want and press Enter. The session starts in the background, and you stay at the prompt. Tab opens a board to choose the client, the model, and the effort.
 - **What needs you.** Permission requests and questions wait under the prompt. Vapor checks that the pane still shows the same request before it sends your answer.
-- **Sessions.** Enter brings a session's pane forward. Search covers titles and [chapter summaries](docs/prompt-history.md), also of closed sessions.
+- **Sessions.** Press Ctrl+F to search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. Press Enter on a session to open it. After a restart of Rex, Vapor offers to reopen the sessions that ended with it.
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
 - **Usage.** One line says when all your subscriptions will be empty, or how much will expire unused. Under it, each one shows what is left and when it resets.
 
-A wider window adds columns at the right. From 100 columns on, a preview shows the whole request, or the chapters and latest steps of the session you point at. From 150 columns on, all sessions stand beside the preview. From 220 columns on, they stand side by side, each with a summary and, if there is room, what it did last.
-
-At a usage limit, a session goes on in the same pane with another subscription that has room.
+At 100 columns, a preview opens on the right for the request or session you point at. At 150 columns, sessions appear beside the preview. At 219 columns, two sessions fit side by side. Taller panes also show recent activity.
 
 ## Install
 
@@ -42,11 +40,11 @@ The default install directory is `~/.local/bin`. If your shell cannot find Vapor
 
 ## Add your logins
 
-The installer opens Vapor. To open it again, run `vapor` in a Rex pane. On a new machine, the screen lists Claude Code, Codex, and Antigravity, and says which ones are signed in. Press Enter to add those logins, or to sign in to a client. Vapor also installs a service that runs its daemon while you are logged in to the computer.
+The installer opens Vapor and shows which clients are signed in. Press Enter to add those logins or sign in to a client. Adding a login starts a service that runs while you are logged in to the computer.
 
 A login is one subscription set up on this machine. Commands call it a harness. Two logins of the same subscription share its limits. See [Claude Code sign-in](docs/harness-sign-in.md) if a login is about to expire.
 
-To set up a machine without the screen, run these commands. `vapor harness login` starts the client's own sign-in, so Vapor never sees your password.
+To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 
 ```sh
 vapor daemon install
@@ -60,7 +58,7 @@ vapor doctor
 
 Open a Rex pane in your project folder and run `vapor`. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The line under the prompt names the client, model, effort, and folder that Enter will use.
 
-Names after `@` change that line without the board. This prompt starts Codex with its Sol model at maximum effort, in a folder called `api`:
+Type `@` to see available names. If the list includes Sol, max, and the folder `api`, this prompt selects all three. Unknown names stay in the prompt.
 
 ```text
 @sol @max @api fix the flaky upload test
@@ -68,19 +66,19 @@ Names after `@` change that line without the board. This prompt starts Codex wit
 
 [The guide](https://vapor.town/docs) lists the names and the keys. A click or a tap works too.
 
-To start a client in the pane you are in, name it:
+To start Claude Code in the current pane, name it directly.
 
 ```sh
 vapor claude
 ```
 
-`vapor codex` and `vapor agy` work the same way. The second one starts Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
+Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
 
 ### Permission requests
 
-In a new session, the client's own review, a fixed rule, or a model on another of your logins can allow a request once, without you. Fixed rules keep money, secrets, and big deletes from that model. Vapor never refuses a request: the rest waits for you on the screen. If Vapor can't read the choices with certainty, open the pane. You can also [answer from another terminal](docs/notifications.md).
+In a new session, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read the choices with certainty, open the pane. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
 
-To answer every request yourself, start a session with `--approvals off`, or put this in `~/.config/vapor/approvals.json`:
+For example, run `vapor codex --approvals off` to review tool requests yourself. To make this the default, put the following in `~/.config/vapor/approvals.json`.
 
 ```json
 { "mode": "off" }
@@ -88,7 +86,9 @@ To answer every request yourself, start a session with `--approvals off`, or put
 
 ### At a usage limit
 
-Vapor looks for another login of the same client, and then for one of another client. A switch can start a new conversation in the same pane. Review the handoff before relying on context from the previous client. When no login has room, the session waits until one has. OpenCode sessions stay with the model you chose.
+Vapor looks for another login of the same client. If none has room, it tries another client unless you reopened the conversation. When no eligible login has room, the session waits. OpenCode sessions stay with the model you chose.
+
+A switch can start a new conversation in the same pane. Review the handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 
 Reviews of requests, mission managers, and the summaries that you allow run on your own logins and count against their limits.
 
@@ -98,22 +98,24 @@ Run `vapor guide` for [the instructions available inside a session](docs/agents.
 
 ## Update
 
-If you installed Vapor with the script, `vapord` checks for updates 2 to 10 minutes after it starts, then every 12 to 24 hours. It installs signed releases in the background. Your sessions keep running while `vapord` restarts. To get notifications without automatic installs, put this in `~/.config/vapor/config.toml`:
+With the default script installation, `vapord` checks for updates 2 to 10 minutes after it starts, then every 12 to 24 hours. It installs signed releases in the background. Your sessions keep running while `vapord` restarts. To get notifications without automatic installs, add this setting to `~/.config/vapor/config.toml`.
 
 ```toml
 [update]
 mode = "notify"
 ```
 
-Run `vapor update --check` to see what's available and `vapor update` to install it. If your release was withdrawn, `vapor update` returns to an older release and keeps your update settings. If a package manager owns the installation, follow the instructions it reports.
+Run `vapor update --check` to see what's available and `vapor update` to install it. For a package manager, follow the instructions Vapor prints. If you installed as root or outside your home folder, rerun the installer.
 
-Run `vapor update --rollback` to return to a previous release and pause automatic installs. Vapor picks the most recent one it kept, skipping known withdrawals. If Vapor can't change the setting, it tells you how to set `notify` by hand. When you install a newer release with `vapor update`, the new daemon restores your previous update mode on startup unless you changed it.
+If Vapor learns that your release was withdrawn, `vapor update` returns to a previous release and keeps your update settings. To go back yourself and pause automatic installs, run `vapor update --rollback`. Both need a previous release on disk and skip known withdrawals. If vapor.town is unavailable, the updater can use a signed release from GitHub, but it lacks the withdrawal list. A manual rollback could then select a withdrawn release.
+
+If Vapor can't pause automatic installs, it tells you how to set `notify` by hand. After you install a newer release with `vapor update`, the daemon restores your previous mode on startup unless you changed it.
 
 In its sessions, Vapor turns off Antigravity's own updater and Codex's question about updates. While you are signed in, `vapord` runs `agy update` and `codex update` in the background, at most every six hours. It updates only the copies that their own installers made. If you installed Codex another way, or chose a release, run `codex update` yourself. `vapor doctor` tells you if the last update failed.
 
 ## Usage data
 
-After a notice at the first run, official releases send command names, their outcomes, the version, and the operating system to vapor.town. They also send crash reports. Usage data leaves out your prompts, terminal output, file names, and project names. The [privacy page](https://vapor.town/privacy) has the details. To send nothing, run:
+After a notice at the first run, official releases send command names, their outcomes, the version, and the operating system to vapor.town. They also send crash reports. Usage data leaves out your prompts, terminal output, file names, and project names. The [privacy page](https://vapor.town/privacy) has the details. To turn off usage data and crash reports, run this command.
 
 ```sh
 vapor telemetry disable
@@ -123,7 +125,7 @@ vapor telemetry disable
 
 ## Build from source
 
-Use stable Rust, a C compiler, and SQLite development headers on GNU/Linux. These commands build the local programs and show the CLI help without replacing an installed release.
+Use stable Rust and a C compiler. On GNU/Linux, also install pkg-config and the SQLite development headers. These commands build the local programs and show the CLI help without replacing an installed release.
 
 ```sh
 cargo build --locked --bin vapor --bin vapord

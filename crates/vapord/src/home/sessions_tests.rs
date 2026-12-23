@@ -684,6 +684,25 @@ fn a_change_among_the_closed_sessions_gives_them_another_number() {
     assert_ne!(number(&next), seen[4]);
 }
 
+#[tokio::test]
+async fn a_change_in_what_is_written_about_closed_sessions_gives_them_another_number() {
+    let book = Book::new();
+    let number = || open(&book.state, None).3;
+    book.talk(&mut task("open"), 1);
+    let mut closed = task("closed");
+    closed.state = TaskState::Exited;
+    let id = book.talk(&mut closed, 2);
+    let first = number();
+    // The chapters of an open one are in the feed themselves.
+    summarized(&book.state, "open").await;
+    assert_eq!(number(), first);
+    summarized(&book.state, "closed").await;
+    let second = number();
+    assert_ne!(second, first);
+    withdraw(&book.state, id, None).await.unwrap();
+    assert!(![first, second].contains(&number()));
+}
+
 #[test]
 fn a_search_returns_the_best_fifty() {
     let book = Book::new();
@@ -714,6 +733,7 @@ fn a_search_returns_the_best_fifty() {
 
 // ---- Titles ----
 
+// [sessions.chapters]
 #[tokio::test]
 async fn the_first_chapter_names_a_session() {
     let book = Book::new();

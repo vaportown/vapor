@@ -49,6 +49,7 @@ pub(super) async fn open(
         let _ = closing.wait_for(|closing| *closing).await;
     };
     let feed = Feed::new(state, peer.map(|peer| peer.named_by(&headers)));
+    let id = feed.eyes.feed.clone();
     let lines = futures_util::stream::unfold(feed, |mut feed| async move {
         let mut line = serde_json::to_vec(&feed.next().await?).ok()?;
         line.push(b'\n');
@@ -58,6 +59,10 @@ pub(super) async fn open(
         [
             (header::CONTENT_TYPE, "application/x-ndjson"),
             (header::CACHE_CONTROL, "no-store"),
+            (
+                axum::http::HeaderName::from_static("x-vapor-feed"),
+                id.as_str(),
+            ),
         ],
         Body::from_stream(lines.take_until(stops)),
     )
@@ -115,11 +120,19 @@ impl Feed {
             self.looked = Instant::now();
             let state = self.state.clone();
             let mut home = crate::blocking::run(move || read(&state)).await.ok()?;
+            // Withdraw the old reason with the new request, even during a slow read.
+            home.recent = self.eyes.clear_moved();
             if let Some(mut event) = event(self.sent.as_ref(), &mut home) {
                 match &mut event {
-                    HomeEvent::All(all) => all.recent = self.eyes.all(),
-                    HomeEvent::Change(change) => self.eyes.forget(&change.gone),
+                    HomeEvent::All(all) => all.recent.extend(self.eyes.all()),
+                    HomeEvent::Change(change) => {
+                        // Removing a session already removes its words.
+                        let gone = &change.gone;
+                        self.eyes.forget(gone);
+                        change.recent.retain(|r| !gone.contains(&r.session));
+                    }
                 }
+                home.recent.clear();
                 self.sent = Some(home);
                 return Some(event);
             }

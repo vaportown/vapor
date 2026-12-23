@@ -28,7 +28,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod harness_login;
 mod opencode;
 mod to_daemon;
-use crate::shared::{account_runway, label, session_row, session_table_header, terminal_safe};
+use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
 use to_daemon::{Registration, ToDaemon};
 
 #[derive(Debug)]
@@ -214,6 +214,12 @@ where
         "forum" => Err(FORUM_GONE.into()),
         "field" => Err(FIELD_GONE.into()),
         "files" => Err(FILES_GONE.into()),
+        "login" | "logout" => Err("Run `vapor harness login` to sign a login in.".into()),
+        gone @ ("links" | "notes" | "panel" | "trigger" | "workflow" | "health" | "routing"
+        | "sync" | "backup" | "agent" | "facts" | "describe" | "cloud" | "plugin"
+        | "fuel" | "host" | "connection" | "index-media") => Err(format!(
+            "`vapor {gone}` left Vapor with 0.8. `vapor --help` shows what there is."
+        )),
         "guide" => match iter.next().as_deref() {
             None => Ok(Command::Guide),
             Some("-h" | "--help") => Ok(Command::Help),
@@ -1441,26 +1447,6 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 );
                 return Ok(0);
             }
-            let h = &report.pool_horizon;
-            let pressure_label = match h.pressure {
-                vapor_proto::FuelPressureBand::Abundant => "abundant",
-                vapor_proto::FuelPressureBand::Conserving => "conserving",
-                vapor_proto::FuelPressureBand::ProtectedReserve => "protected reserve",
-            };
-            println!(
-                "Pool fuel horizon: {pressure_label} (ready: {}, parked: {}, last standing: {}, missions admitted: {})",
-                h.active_ready_count,
-                h.parked_available_count,
-                if h.last_standing_harness { "yes" } else { "no" },
-                if h.missions_admitted { "yes" } else { "no" },
-            );
-            println!(
-                "  Remaining: {:.1} fuel · Scheduled Missions: {:.1} fuel · Interactive reserve: {:.1} fuel",
-                h.estimated_pool_remaining_microfuel as f64 / 1e6,
-                h.committed_mission_demand_microfuel as f64 / 1e6,
-                h.interactive_reserve_microfuel as f64 / 1e6,
-            );
-            println!("  {}", h.reason);
             if report.harnesses.is_empty() {
                 println!("No harnesses registered.");
                 return Ok(0);
@@ -1678,7 +1664,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let row = format!(
                     "  {} · {}{note}",
                     account.display_name(),
-                    account_runway(account)
+                    account_room(account, snap.generated_at_secs)
                 );
                 println!("{}", label(&row));
             }
@@ -2817,6 +2803,16 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_name_that_left_with_0_8_does_not_read_like_a_typo() {
+        for name in ["links", "panel", "host"] {
+            let said = parse_args(vec_s(&[name])).unwrap_err();
+            assert!(said.contains("left Vapor with 0.8"), "{said}");
+        }
+        let said = parse_args(vec_s(&["login"])).unwrap_err();
+        assert!(said.contains("vapor harness login"), "{said}");
+    }
 
     #[test]
     fn arguments_that_name_another_session_are_found_in_any_spelling() {
@@ -4384,6 +4380,15 @@ mod tests {
             actual, golden,
             "root help differs from tests/golden/help.txt"
         );
+    }
+
+    // [approvals.off]
+    #[test]
+    fn the_approvals_flag_turns_off_review_and_stays_out_of_the_client_arguments() {
+        let mut args = vec_s(&["--approvals", "off", "--resume"]);
+        let flags = extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(flags.approvals, Some(crate::approvals::ApprovalMode::Off));
+        assert_eq!(args, vec_s(&["--resume"]));
     }
 
     #[test]

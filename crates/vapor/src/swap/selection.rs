@@ -124,6 +124,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let signed_out = self.on_claude_signed_out.clone();
         let access = self.local_access.clone();
         let recovery = self.rex_recovery;
+        // The person can have picked another model in the client since the start.
+        let kept = self.kept.clone();
         #[cfg(test)]
         let check = self.claude_auth_check.clone();
         move |reply| {
@@ -136,6 +138,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             worker.on_claude_signed_out = signed_out;
             worker.local_access = access;
             worker.rex_recovery = recovery;
+            worker.kept = kept;
             #[cfg(test)]
             {
                 worker.claude_auth_check = check;

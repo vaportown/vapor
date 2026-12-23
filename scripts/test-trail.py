@@ -153,7 +153,8 @@ for line in sys.stdin:
                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             limit = time.monotonic() + 10
-            while not sock.is_socket():
+            # The daemon opens its socket first, and writes the token when its state is loaded.
+            while not (sock.is_socket() and (root / "local-token").is_file()):
                 if daemon.poll() is not None or time.monotonic() > limit:
                     raise RuntimeError("fixture daemon did not start")
                 time.sleep(0.01)
@@ -208,16 +209,8 @@ for line in sys.stdin:
             assert result["recommended"] is None
             assert [(c["account"], c["fit"]) for c in result["candidates"]] == [(key, "unknown")]
 
-            # The existing meter display receives a clock estimate even when call coverage
-            # is too sparse to answer a fuel budget question.
-            limit = time.monotonic() + 10
-            while True:
-                status = subprocess.check_output([str(vapor), "harness", "status"], env=env, text=True, timeout=10)
-                if "primary meter resets before projected exhaustion" in status:
-                    break
-                if time.monotonic() > limit:
-                    raise AssertionError("harness status did not show the observed quota runway")
-                time.sleep(0.05)
+            status = subprocess.check_output([str(vapor), "harness", "status"], env=env, text=True, timeout=10)
+            assert "75% left" in status, status
 
             lease = request(sock, "POST", "/v1/leases/acquire",
                             dict(session_id="fixture-session",host_id="local",provider="codex",

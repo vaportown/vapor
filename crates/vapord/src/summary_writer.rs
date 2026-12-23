@@ -1684,6 +1684,7 @@ async fn local_status_members_fit_the_metadata_pipe_without_widening_selection()
     assert!(read().await.is_none());
 }
 
+// [sessions.chapters]
 /// What the database and the index do for one summary: a finished turn is queued, paid for,
 /// and given a chapter.
 #[test]

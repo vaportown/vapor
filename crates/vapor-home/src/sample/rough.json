@@ -37,7 +37,7 @@
     "seq": 1,
     "moments": [
       {"at": 1798125120, "kind": "said", "text": "The build fails in the generated code."},
-      {"at": 1798125270, "kind": "ran", "text": "cargo build --workspace --all-targets --locked --message-format short", "lines": [{"kind": "failed", "text": "error[E0308]: mismatched types"}, {"kind": "plain", "text": "\t--> crates/billing/src/migration/steps/copy_invoices_and_line_items.rs:1184:17"}, {"kind": "plain", "text": "\t| \t\tlet rows: Option<Vec<LineItem>> = copy(&old, &new)?;"}, {"kind": "plain", "text": "================================================================================================================================================================"}]},
+      {"at": 1798125270, "kind": "ran", "text": "cargo build --workspace --all-targets --locked --message-format short", "lines": [{"kind": "failed", "text": "error[E0308]: mismatched types"}, {"kind": "failed", "text": "\t--> crates/billing/src/migration/steps/copy_invoices_and_line_items.rs:1184:17"}, {"kind": "failed", "text": "\t| \t\tlet rows: Option<Vec<LineItem>> = copy(&old, &new)?;"}, {"kind": "failed", "text": "================================================================================================================================================================"}]},
       {"at": 1798125420, "kind": "used", "text": "mcp__tickets__search {\"query\":\"copy invoices\",\"project\":\"billing\",\"limit\":50,\"fields\":[\"title\",\"state\",\"labels\"]}"}
     ]
   }

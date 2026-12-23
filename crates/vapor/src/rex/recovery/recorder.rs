@@ -5,10 +5,10 @@
 
 use super::{
     Checkpoint, Recovery, Server, file_matches, home, now, options, profile, profile_key, server,
-    uuid,
 };
 use crate::swap::RunnerConfig;
-use crate::trail::NativeSource;
+use crate::swap::running::Kept;
+use crate::trail::{NativeSource, antigravity_presence};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Write};
@@ -149,7 +149,7 @@ impl Recorder {
         &mut self,
         config: &RunnerConfig,
         account: &AccountRecord,
-        route: Option<&vapor_providers::mission_routing::ModelRoute>,
+        used: Option<&Kept>,
         child: Option<u32>,
         native: Option<&str>,
         out: &mut impl Write,
@@ -160,7 +160,7 @@ impl Recorder {
                 account: account.id.clone(),
                 provider: account.provider,
                 profile: profile(account)?,
-                options: options::capture(config, account.provider, route)?,
+                options: options::capture(config, account.provider, &account.id, used)?,
                 claude: native.map(str::to_owned),
             }))
         })();
@@ -292,7 +292,7 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
     let root = client.profile.canonicalize().ok()?;
     let profile_key = profile_key(&root)?;
     let (conversation, path) = if client.provider == ProviderKind::Antigravity {
-        let id = presence(&root, vapor_os::process::writable_files(client.child)?)?;
+        let id = antigravity_presence(&root, &vapor_os::process::writable_files(client.child)?)?;
         let file = root.join("conversations").join(format!("{id}.db"));
         (id, file)
     } else {
@@ -341,19 +341,6 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
     file_matches(&item, &root).then_some(item)
 }
 
-/// Antigravity can keep several databases open. Its own writable presence
-/// lock names the foreground conversation, including while it is idle.
-fn presence(root: &Path, files: Vec<PathBuf>) -> Option<String> {
-    let dir = root.join("presence");
-    let mut ids = files
-        .iter()
-        .filter(|p| p.parent() == Some(&dir) && p.extension().is_some_and(|e| e == "lock"))
-        .filter_map(|p| p.file_stem()?.to_str())
-        .filter(|id| uuid(id));
-    let first = ids.next()?;
-    ids.all(|id| id == first).then(|| first.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,21 +363,5 @@ mod tests {
                 "mac=c3e8f1992492468bbb9c43c67df7b6cadbfa65641fab6dcd1b53a487a78b697d\x1b\\"
             )
         );
-    }
-
-    #[test]
-    fn agy_may_open_many_databases_but_must_own_one_presence_lock() {
-        let root = Path::new("/local");
-        let mut files = vec![
-            root.join(format!("conversations/{ID}.db")),
-            root.join(format!("unrelated/{ID}.lock")),
-            root.join("presence/not-an-id.lock"),
-        ];
-        assert!(presence(root, files.clone()).is_none());
-        let held = root.join(format!("presence/{ID}.lock"));
-        files.extend([held.clone(), held]);
-        assert_eq!(presence(root, files.clone()).as_deref(), Some(ID));
-        files.push(root.join("presence/12345678-aaaa-4bbb-8ccc-0123456789ac.lock"));
-        assert!(presence(root, files).is_none());
     }
 }

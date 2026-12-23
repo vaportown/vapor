@@ -34,14 +34,10 @@ pub(crate) struct Run {
 
 // These commands run without opening the telemetry state.
 const TRAIL_WAIT_REPORT: &str = "trail session-waits";
-const OPENCODE_BENCHMARKS: &str = "opencode benchmarks";
 const CODEX_DOCTOR: &str = "doctor codex";
 
 fn passive(command: &str) -> bool {
-    matches!(
-        command,
-        "telemetry" | TRAIL_WAIT_REPORT | OPENCODE_BENCHMARKS | CODEX_DOCTOR
-    )
+    matches!(command, "telemetry" | TRAIL_WAIT_REPORT | CODEX_DOCTOR)
 }
 
 /// Starts telemetry for a run of `vapor` with `args`: sets up the recorder and the
@@ -162,7 +158,6 @@ pub(crate) fn command_name(args: &[String]) -> &'static str {
         "attention" => "attention",
         "ask" => "ask",
         "land" => "land",
-        "opencode" if second == Some("benchmarks") => OPENCODE_BENCHMARKS,
         "mission" | "missions" => "mission",
         "claude" => "claude",
         "codex" => "codex",
@@ -322,9 +317,6 @@ mod tests {
         assert_eq!(name(&["daemon", "restart"]), "daemon restart");
         assert_eq!(name(&["search", "my private query"]), "search");
         assert_eq!(name(&["presence", "wait", "--until", "idle"]), "presence");
-        let benchmarks = name(&["opencode", "benchmarks", "--json"]);
-        assert_eq!(benchmarks, OPENCODE_BENCHMARKS);
-        assert!(passive(benchmarks));
         assert_eq!(
             name(&["trail", "--d", "ledger", "session-waits"]),
             TRAIL_WAIT_REPORT

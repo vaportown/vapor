@@ -1094,6 +1094,9 @@ impl VaporStore {
     ) -> Result<Queued, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
+            if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id)? {
+                return Ok(Queued::NoSession);
+            }
             let mut message_id = put.id.to_owned();
             if let Some(notice) = landing {
                 // A fresh registration can unmute the same record while
@@ -1230,10 +1233,23 @@ impl VaporStore {
             if waiting.is_empty() {
                 return Ok(None);
             }
+            // Keep a paused instruction queued under its original key. Other
+            // senders can still reach the wrapper while the mission waits.
+            let mut withheld = std::collections::BTreeSet::new();
+            for row in &waiting {
+                if row.source == "mission"
+                    && !crate::missions::may_tell(conn, &row.session, &row.id)?
+                {
+                    withheld.insert(row.id.clone());
+                }
+            }
             // Expire before choosing a carrier, including after a lost claim.
             // The original row stays available with its delivery outcome.
             let mut expired = Vec::new();
             waiting.retain(|row| {
+                if withheld.contains(&row.id) {
+                    return false;
+                }
                 if InboxMessage::live_deadline(&row.id, row.delivery_mode, row.created)
                     .is_some_and(|until| now >= until)
                 {
@@ -1252,6 +1268,9 @@ impl VaporStore {
             };
             decided.drop.extend(expired);
             for (id, outcome) in &decided.drop {
+                if withheld.contains(id) {
+                    continue;
+                }
                 conn.execute(
                     "UPDATE session_inbox SET state = 'failed', outcome = ?3, settled_at = ?4 \
                      WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",
@@ -1266,6 +1285,10 @@ impl VaporStore {
             let Some(claim) = decided.claim else {
                 return Ok(None);
             };
+            if withheld.contains(&claim.id) || claim.carries.iter().any(|id| withheld.contains(id))
+            {
+                return Ok(None);
+            }
             let claimed = conn.execute(
                 "UPDATE session_inbox SET state = 'claimed', claimed_at = ?3, carrier = NULL \
                  WHERE id = ?1 AND wrapper_session = ?2 AND state = 'queued'",

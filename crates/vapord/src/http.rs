@@ -30,7 +30,7 @@ use vapor_proto::{
 use vapor_providers::codex_rpc::ClaimRequester;
 
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
-use crate::logins::{By, ByThePerson};
+use crate::logins::{By, ByThePerson, read_new};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -186,7 +186,6 @@ fn scoped_router(
         ))
         .route("/v1/snapshot", snapshot_route.clone())
         .route("/v1/pool/snapshot", snapshot_route)
-        .route("/v1/pool/horizon", get(pool_horizon))
         .route("/v1/accounts/health", get(account_health_report))
         .route("/v1/harnesses/health", get(account_health_report))
         .route("/v1/harnesses/resets", get(harness_quota_history))
@@ -594,7 +593,10 @@ async fn upsert_account(
         .upsert_account(account)
         .await
         .map_err(internal_error)?;
-    let signed_out = |readiness: &AccountReadiness| *readiness == AccountReadiness::SignedOut;
+    let signed_out = |readiness: &AccountReadiness| {
+        let codex = vapor_providers::onboarding::signed_out_of_codex();
+        *readiness == AccountReadiness::SignedOut || *readiness == codex
+    };
     let change = match before {
         None => Some("harness.added"),
         Some(before) if signed_out(&before) && !signed_out(&saved.readiness) => {
@@ -604,6 +606,7 @@ async fn upsert_account(
     };
     if let Some(change) = change {
         record_harness_changed(&state, change, &saved.id, &by);
+        read_new(&state, &saved).await;
     }
     Ok(Json(saved))
 }
@@ -617,6 +620,7 @@ async fn add_harness(
     let added = state.save_account(account, true).await;
     let added = added.map_err(internal_error)?;
     record_harness_changed(&state, "harness.added", &added.id, &by);
+    read_new(&state, &added).await;
     Ok(Json(added))
 }
 
@@ -823,7 +827,7 @@ async fn commit_handoff(
 async fn probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
@@ -834,7 +838,7 @@ async fn probe_usage(
 async fn local_probe_usage(
     State(state): State<DaemonState>,
 ) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
-    crate::probe::invalidate_negative_claude_reset_caches();
+    state.resets().look_again();
     state
         .probe_local_usage_shared(crate::state::PROBE_REPLY_WAIT)
         .await
@@ -916,13 +920,6 @@ async fn harness_quota_history(
         .map_err(|e| internal_error(io::Error::other(e)))?
         .map(Json)
         .map_err(internal_error)
-}
-
-async fn pool_horizon(
-    State(state): State<DaemonState>,
-    axum::extract::Query(query): axum::extract::Query<ProviderFilterQuery>,
-) -> Json<vapor_proto::PoolFuelHorizon> {
-    Json(state.pool_fuel_horizon(query.provider).await)
 }
 
 async fn activate_account_slot(
@@ -1337,6 +1334,41 @@ mod tests {
         assert_eq!(rows[0].id.0, "codex:dev-example");
         assert_eq!(rows[1].id.0, "codex:dev-example-2");
         assert_ne!(rows[0].label, rows[1].label);
+    }
+
+    #[tokio::test]
+    async fn a_new_login_is_read_at_once() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone());
+        let add = async |mut login: serde_json::Value| {
+            login["readiness"] = "ready".into();
+            login["supports_images"] = true.into();
+            login["active_sessions"] = 0.into();
+            login["active_frontier_sessions"] = 0.into();
+            let request = Request::post("/v1/accounts/new")
+                .header("authorization", "Bearer person")
+                .header("content-type", "application/json")
+                .body(Body::from(login.to_string()));
+            let answer = app.clone().oneshot(request.unwrap()).await;
+            assert_eq!(answer.unwrap().status(), StatusCode::OK);
+        };
+        add(serde_json::json!({
+            "id": "codex:a", "label": "a@example.test", "provider": "codex",
+            "host_id": "elsewhere", "config_dir": std::env::temp_dir(),
+        }))
+        .await;
+        assert!(!state.has_read_logins(), "it's on another machine");
+        // Parked, so that no client starts here.
+        add(serde_json::json!({
+            "id": "antigravity:a", "label": "a@example.test", "provider": "antigravity",
+            "facets": { vapor_proto::EXCLUSIVE_SLOT_FACET: { "state": "parked" } },
+        }))
+        .await;
+        assert!(state.has_read_logins());
     }
 
     /// The wrapper of a session that began under an earlier version sends and reads less.

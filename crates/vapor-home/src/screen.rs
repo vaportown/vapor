@@ -8,17 +8,20 @@
 
 use crate::columns::{Columns, HIGH, Height, Wall};
 use crate::keys::Input;
-use crate::layout::{self, Frame, Region, Scroll, Stack};
+use crate::layout::{self, Frame, Region, Row, Scroll, Stack};
 use crate::link::FromDaemon;
 use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
-use crate::targets::{self, HOLD, Hit, Targets};
+use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
     CHOICE, Code, Cx, Did, From, Key, Line, Part, Piece, Then, Tiles, Tone, Which, cut, wrap,
 };
 use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
-use vapor_proto::home::{Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, Outlook, Secs};
+use vapor_proto::home::{
+    Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
+    SessionState,
+};
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
@@ -47,6 +50,8 @@ const WORDS: u64 = 250;
 const GLANCE: u64 = 2_000;
 /// The daemon hears which sessions are in view once that has stayed the same for so long.
 const LOOK: u64 = 100;
+/// From this height on, an open list or the board leaves the last row to what it hides.
+const FOOT: u16 = 12;
 
 /// The parts that ship.
 pub fn parts() -> Parts {
@@ -119,6 +124,8 @@ struct Look {
     wanted: Vec<String>,
     /// What this feed was asked for.
     sent: Option<Vec<String>>,
+    /// A full refresh on the same feed may need to stop the previous look.
+    reset: bool,
     due: Option<u64>,
 }
 
@@ -137,6 +144,8 @@ pub struct Screen {
     /// anything.
     known: bool,
     focus: Which,
+    /// When the prompt got the highlight back without the person asking for it.
+    prompt_returned: Option<Since>,
     /// The part that had the screen in the last frame, or the models to choose from.
     open: Option<Which>,
     board: bool,
@@ -215,6 +224,7 @@ impl Screen {
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
             focus: Which::Prompt,
+            prompt_returned: None,
             open: None,
             board: false,
             block,
@@ -315,8 +325,20 @@ impl Screen {
         let parts = self.saved_parts();
         // What people and agents said to each other stays out of Vapor's files.
         let recent = std::mem::take(&mut self.home.recent);
-        let home = self.known.then(|| self.home.clone());
+        let mut home = self.known.then(|| self.home.clone());
         self.home.recent = recent;
+        // So does a command that a client wants to run, because it can hold a password. The
+        // line of the session that waits may say it, too. The daemon sends both again.
+        for need in home.iter_mut().flat_map(|home| &mut home.needs) {
+            if need.kind == NeedKind::Permission {
+                (need.text, need.detail, need.reply) = (String::new(), None, Reply::Pane);
+            }
+        }
+        for session in home.iter_mut().flat_map(|home| &mut home.sessions) {
+            if session.state == SessionState::NeedsYou {
+                session.summary.clear();
+            }
+        }
         Saved::new(home, parts, look)
     }
 
@@ -430,6 +452,9 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        if let Some(since) = &mut self.prompt_returned {
+            since.show(ms);
+        }
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -480,23 +505,41 @@ impl Screen {
         let width = usize::from(self.cx(Which::Prompt).width);
         // A provider's error can be any length.
         let most = (rows / 3).max(3);
+        let mut words = Vec::new();
+        let mut say = |key: &str, tone, text: &str| {
+            let rows = few(text, width, most).into_iter();
+            words.extend(rows.map(|row| Line::new(key, vec![Piece::new(tone, row)])));
+        };
         if let Some(said) = &self.said {
-            speak(&mut head, few(&said.words, width, most));
+            say(CHOICE, Tone::Text, &said.words);
         }
         // Before the daemon ever ran, setup says what to do about it.
         let setup = !self.known && !self.lines(Which::Setup).is_empty();
         let away = self.away.as_ref().filter(|_| !setup);
-        if let Some(away) = away.filter(|away| away.say_at.is_none()) {
+        let away = away.filter(|away| away.say_at.is_none());
+        if let Some(away) = away {
             let tone = if away.stuck { Tone::Low } else { Tone::Dim };
-            let line = |row| Line::new("offline", vec![Piece::new(tone, row)]);
-            head.extend(few(&away.words, width, most).into_iter().map(line));
+            say("offline", tone, &away.words);
+        }
+        let had = head.len();
+        speak(&mut head, words);
+        // Nobody asked for the daemon's words, so nothing below them moves. A second row takes
+        // the empty one above.
+        let empty = head.iter().rposition(layout::is_blank);
+        if let Some(empty) = empty.filter(|_| away.is_some() && head.len() > had) {
+            head.remove(empty);
         }
 
-        let used = 2 + head.len();
-        self.room = u16::try_from(rows.saturating_sub(used)).unwrap_or(1).max(1);
-        let board = if has_board { board } else { Vec::new() };
         let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
         let large = large && self.open.is_none() && !self.first_run();
+        // The row stays free without a request, too, so that nothing moves when one comes.
+        let covers = has_board || open.is_some_and(|open| open != Which::Queue);
+        let foot = covers && !large && self.rows >= FOOT;
+        let high = self.rows - u16::from(foot);
+        let used = 2 + head.len();
+        let room = usize::from(high).saturating_sub(used);
+        self.room = u16::try_from(room).unwrap_or(1).max(1);
+        let board = if has_board { board } else { Vec::new() };
         let roomy = large && self.share((head.len() + board.len()).saturating_sub(2));
         let parts = ALL[1..]
             .iter()
@@ -513,14 +556,47 @@ impl Screen {
             // comes.
             low: if large { 4 } else { 0 },
         };
-        self.frame = stack.place_in(self.columns.main, self.rows, &mut self.scroll);
+        self.frame = stack.place_in(self.columns.main, high, &mut self.scroll);
         self.frame.cols = self.cols;
+        if foot {
+            self.count_hidden();
+        }
         self.wall();
         self.beside();
         self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         self.want();
         &self.frame
+    }
+
+    /// An open list and the board can fill a small pane, also while something needs the person.
+    /// The last row says so at its end, because at its start it would look like one more session.
+    fn count_hidden(&mut self) {
+        let asks = |row: &Row| row.which == Which::Queue && !row.spots.is_empty();
+        if self.frame.rows.iter().any(asks) {
+            return;
+        }
+        let Some(first) = self.lines(Which::Queue).into_iter().next() else {
+            return;
+        };
+        let words = match self.home.needs.len() {
+            0 => return,
+            1 => " 1 needs you".into(),
+            count => format!(" {count} need you"),
+        };
+        let words = vec![
+            Piece::state(SessionState::NeedsYou),
+            Piece::new(Tone::Text, words),
+        ];
+        let line = Line {
+            tap: first.tap,
+            ..Line::new("", Vec::new()).right(words)
+        };
+        self.frame.foot(self.columns.main, self.rows - 1, line);
+        // A tap leads to the first request, and the list makes room for it.
+        if let Some(row) = self.frame.rows.last_mut() {
+            (row.region, row.which) = (Region::Main, Which::Queue);
+        }
     }
 
     /// Tells the parts which words that ask for an answer someone can have read.
@@ -757,7 +833,7 @@ impl Screen {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
-            None => wanted.is_empty(),
+            None => wanted.is_empty() && !self.look.reset,
         };
         if same {
             self.look.due = None;
@@ -775,6 +851,7 @@ impl Screen {
         }
         let sessions = self.look.wanted.clone();
         self.look.sent = Some(sessions.clone());
+        self.look.reset = false;
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let ask = Effect::Ask(self.asked_so_far, HomeRequest::Look { sessions });
@@ -850,7 +927,10 @@ impl Screen {
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
         let plain = key == Key::plain(key.code);
-        let enter = plain && key.code == Code::Enter;
+        // These parts also press the button on Shift+Enter. In a field it types a newline.
+        let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
+        let enter =
+            key.code == Code::Enter && !key.ctrl && !key.alt && (!key.shift || accepts_shift);
         let again = self.pressed.is_some_and(|at| arrived < at + HOLD);
         self.pressed = enter.then_some(arrived);
         self.still_until = self.ms + HOLD;
@@ -962,9 +1042,32 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
-        let target = self.frame.target().map(|i| self.frame.rows[i].cut);
-        self.focus == Which::Prompt
-            || target.is_some_and(|cut| !(scrolled && cut.hides())) && self.targets.steady(arrived)
+        if self.focus == Which::Prompt {
+            return self.prompt_returned.is_none_or(|since| since.held(arrived));
+        }
+        let Some(at) = self.frame.target() else {
+            return false;
+        };
+        let row = &self.frame.rows[at];
+        // The search field can stay in view without its result. Either offer of
+        // paid summaries can show a button without the price.
+        if self.focus == Which::Sessions && row.cursor.is_some()
+            || matches!(self.focus, Which::Sessions | Which::Setup) && row.cut.missing
+        {
+            return false;
+        }
+        if self.focus == Which::Sessions && self.has_tiles() {
+            let Some((key, ..)) = &self.tiles.at else {
+                return false;
+            };
+            // The wheel can move the selected tile without changing the selection.
+            if row.item() != (Region::Tiles, self.focus, key.as_str())
+                || !self.targets.settled(at, arrived)
+            {
+                return false;
+            }
+        }
+        !(scrolled && row.cut.hides()) && self.targets.steady(arrived)
     }
 
     fn offer(&mut self, which: Which, key: Key) -> Did {
@@ -1015,7 +1118,7 @@ impl Screen {
             return;
         }
         let row = &self.frame.rows[hit.row];
-        let (region, above, whole) = (row.region, row.cut.above, row.tap.clone());
+        let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let lists = region == Region::Main && hit.which != Which::Prompt && !row.key.is_empty();
         let mut item = self.frame.rows.iter().filter(|r| r.item() == row.item());
         let tapped = item.next().filter(|_| lists).map(|first| {
@@ -1031,9 +1134,12 @@ impl Screen {
         let scroll = self.scroll_of(region);
         // The rows stay where the finger found them.
         (scroll.free, scroll.tapped) = (true, None);
-        if let Some(offset) = above.filter(|_| hit.which != Which::Prompt) {
+        if let Some(offset) = cut.above.filter(|_| hit.which != Which::Prompt) {
             // The tap may be about words that are out of view. They come into view first.
             scroll.offset = offset;
+            return;
+        }
+        if matches!(hit.which, Which::Sessions | Which::Setup) && cut.missing {
             return;
         }
         scroll.tapped = tapped;
@@ -1144,7 +1250,7 @@ impl Screen {
                 self.home = *home;
                 self.known = true;
                 self.missed = false;
-                self.look.sent = None;
+                self.look.reset |= self.look.sent.take().is_some_and(|ids| !ids.is_empty());
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(change) => {
@@ -1161,7 +1267,7 @@ impl Screen {
         }
         if new && !self.first_run() && self.focus == Which::Setup {
             // The first login is there. The prompt is the next step.
-            self.move_to(Which::Prompt);
+            self.return_to_prompt();
         }
         self.welcome();
     }
@@ -1250,6 +1356,7 @@ impl Screen {
             }
         }
         self.focus = which;
+        self.prompt_returned = None;
         let cx = self.cx(which);
         self.parts[which as usize].enter(from, &self.home, &cx);
     }
@@ -1288,8 +1395,14 @@ impl Screen {
     fn keep_focus(&mut self) {
         self.measure();
         if self.focus != Which::Prompt && !self.shows(self.focus) {
-            self.move_to(Which::Prompt);
+            self.return_to_prompt();
         }
+    }
+
+    /// Enter may still be meant for the part that just disappeared.
+    fn return_to_prompt(&mut self) {
+        self.move_to(Which::Prompt);
+        self.prompt_returned = Some(Since::Pending);
     }
 }
 
@@ -1345,15 +1458,12 @@ fn few(words: &str, width: usize, most: usize) -> Vec<String> {
 }
 
 /// Puts words in the place of the choice line, or under the prompt when that is hidden.
-fn speak(head: &mut Vec<Line>, rows: Vec<String>) {
-    let rows = rows
-        .into_iter()
-        .map(|row| Line::new(CHOICE, vec![Piece::new(Tone::Text, row)]));
+fn speak(head: &mut Vec<Line>, words: Vec<Line>) {
     match head.iter().position(|l| l.key == CHOICE) {
-        Some(at) => {
-            head.splice(at..=at, rows);
+        Some(at) if !words.is_empty() => {
+            head.splice(at..=at, words);
         }
-        None => head.extend(rows),
+        _ => head.extend(words),
     }
 }
 

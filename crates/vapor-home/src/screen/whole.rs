@@ -487,6 +487,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     }
 }
 
+// [usage.first-run]
 #[test]
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {
@@ -516,6 +517,80 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
         let spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
         let end = spots.map(|spot| spot.x + spot.width).max();
         assert_eq!(end, Some(64), "at {cols}");
+    }
+}
+
+#[test]
+fn a_command_that_waits_for_the_person_is_never_kept() {
+    let mut home = sample::busy();
+    let need = home
+        .needs
+        .iter_mut()
+        .find(|n| n.kind == NeedKind::Permission);
+    let need = need.unwrap();
+    need.text = "Run curl -u me:hunter2 example.com".into();
+    need.detail = Some("It needs hunter2.".into());
+    // Some clients name the command when they report that they wait.
+    let mut sessions = home.sessions.iter_mut();
+    let asks = sessions.find(|s| need.session.as_ref() == Some(&s.id));
+    asks.unwrap().summary = "Allow Bash: curl -u me:hunter2 example.com".into();
+    let (id, sent) = (need.id.clone(), home.clone());
+    let mut screen = Screen::new(parts(), None, None);
+    screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+    let kept = serde_json::to_string(&screen.save(None)).unwrap();
+    assert!(kept.contains(&id) && !kept.contains("hunter2"), "{kept}");
+    assert_eq!(screen.home, sent, "it stays on screen");
+}
+
+#[test]
+fn what_fills_a_small_pane_says_that_something_needs_the_person() {
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    // The open list of sessions, and the board.
+    for (key, rows) in [(find, 24), (Key::plain(Code::Tab), 12)] {
+        let mut home = sample::busy();
+        let mut needs = std::mem::take(&mut home.needs);
+        // The row of a session says what it asks, and that would change here, too.
+        needs.iter_mut().for_each(|need| need.session = None);
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(80, rows);
+        let mut ask = |screen: &mut Screen, count: usize, ms| {
+            home.version += 1;
+            home.needs = needs[..count].to_vec();
+            let all = HomeEvent::All(Box::new(home.clone()));
+            screen.daemon(FromDaemon::Event(all), ms);
+            let text = Canvas::new(screen.frame(), rows, &Theme::default())
+                .grid
+                .text();
+            // The line at the edge says how long the list is.
+            text.lines()
+                .map(|row| row.trim_end_matches([' ', '▕']).to_owned())
+                .collect::<Vec<_>>()
+        };
+        ask(&mut screen, 0, 0);
+        screen.input(Input::Key(key), 1_000);
+        let before = ask(&mut screen, 0, 2_000);
+        let last = usize::from(rows) - 1;
+        assert_ne!(before[last - 1], "", "it fills the pane");
+        assert_eq!(before[last], "");
+        for (count, words) in [(1, "◆ 1 needs you"), (3, "◆ 3 need you")] {
+            let now = ask(&mut screen, count, 3_000);
+            let words = format!("{words:>78}");
+            assert_eq!((&now[..last], &now[last]), (&before[..last], &words));
+        }
+        // It leads to the first one.
+        let tap = Input::Tap {
+            col: 70,
+            row: rows - 1,
+        };
+        screen.input(tap, 4_000);
+        let frame = screen.frame();
+        let target = &frame.rows[frame.target().unwrap()];
+        let first = (Which::Queue, queue::key(&needs[0]));
+        assert_eq!((target.which, target.key.clone()), first);
     }
 }
 

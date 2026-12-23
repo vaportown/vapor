@@ -1,6 +1,6 @@
 # Watch a GitHub pull request
 
-Run this from the branch with the pull request. Vapor uses the GitHub CLI to find the request and follows its required checks.
+In a Vapor session, run these commands on the branch with the pull request. Vapor uses the GitHub CLI to find the request and watch its required checks.
 
 ```sh
 vapor land --no-merge
@@ -17,7 +17,7 @@ If you upgrade from 0.7.85 with a watch on another code host, Vapor ends that wa
 
 ## Merge after review
 
-Only request a merge when you have authority to do so. After reviewing the current commit, run `vapor land --merge <url>` with the full HTTPS URL of the pull request. This can upgrade a watch that began with `--no-merge`. The default merge method is squash.
+On a new watch, `vapor land` requests a squash merge by default. Keep `--no-merge` until you have permission to merge and have reviewed the current commit. To upgrade that watch, run `vapor land --merge <url>` with the full HTTPS URL of the pull request.
 
 A draft or a `hold` label prevents a merge. If checks fail, fix the problem on the same branch and review the new commit. Verify the merged commit on GitHub before reporting success.
 

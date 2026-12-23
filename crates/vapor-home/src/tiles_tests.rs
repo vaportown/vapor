@@ -398,7 +398,7 @@ fn a_record_that_is_too_long_starts_with_whole_steps_and_a_row_for_each_one_befo
     let before = [
         "",
         "Used    Grep fn retry",
-        "Ran     cargo test upload -- --count 50",
+        "Ran     cargo test upload -- --count 50  failed",
         "",
         "The retry starts before the lock is released, so two",
         "jobs write the same part.",
@@ -434,6 +434,44 @@ fn a_pasted_text_takes_a_few_rows() {
     assert_eq!(rows[1], "Ran     step 1");
     assert_eq!(rows[6..], ["        step 6", "        19 more lines", ""]);
     assert_eq!(one_row(&ran, Tone::Text).text(), "Ran     step 1…");
+}
+
+#[test]
+fn a_step_that_failed_says_so_in_one_word() {
+    let mut ran = moment(
+        MomentKind::Ran,
+        "cargo test -p upload --test queue -- --nocapture",
+    );
+    let line = |text: &str| MomentLine {
+        kind: LineKind::Failed,
+        text: text.into(),
+    };
+    ran.lines = ["Exit code 101", "3 of 50 runs failed"].map(line).into();
+    // The word has room of its own, so the command goes on in a second row.
+    let (rows, _) = told(&ran, 60);
+    assert_eq!(
+        text(&rows),
+        [
+            "Ran     cargo test -p upload --test queue --  failed",
+            "            --nocapture",
+            "        Exit code 101",
+            "        3 of 50 runs failed",
+        ]
+    );
+    let red = |row: &Line| {
+        let mut pieces = row.left.iter().chain(&row.right);
+        pieces.any(|p| matches!(p, Piece::Text { tone, .. } if *tone == Tone::Removed))
+    };
+    let reds: Vec<_> = rows.iter().map(red).collect();
+    assert_eq!(reds, [true, false, false, false]);
+    // In a tile the word is as quiet as the others there.
+    let row = one_row(&ran, Tone::Quiet);
+    assert!(row.text().ends_with("  failed") && !red(&row));
+    for line in &mut ran.lines {
+        line.kind = LineKind::Plain;
+    }
+    let one = "Ran     cargo test -p upload --test queue -- --nocapture";
+    assert_eq!(text(&told(&ran, 60).0)[0], one);
 }
 
 #[test]
@@ -625,6 +663,13 @@ fn the_facts_name_the_login_and_what_it_has_left() {
         "fix-upload-lock",
     ];
     assert_eq!(rows(&home, 45), narrow);
+    // The five hours end before the week does.
+    let mut soon = home.clone();
+    for login in &mut soon.usage.logins {
+        login.windows[1].left = 12;
+    }
+    let five = ["Opus high   Claude B 12% left   /src/vapor   fix-upload-lock"];
+    assert_eq!(rows(&soon, 79), five);
     // This model has a week of its own, and nothing of it is left.
     let fable = Session {
         family: Some(Family::Fable),
@@ -689,11 +734,11 @@ fn what_is_cut_leaves_the_edge_of_its_ground_free() {
     let mut recent = upload();
     let long = "cargo test -p upload --test retry ".repeat(4);
     let mut ran = moment(MomentKind::Ran, &long);
-    let line = |kind| MomentLine {
-        kind,
-        text: long.clone(),
+    let line = MomentLine {
+        kind: LineKind::Plain,
+        text: long,
     };
-    ran.lines = vec![line(LineKind::Plain), line(LineKind::Failed)];
+    ran.lines = vec![line.clone(), line];
     recent.moments = vec![ran];
     let home = busy();
     let session = session(SessionState::Working);

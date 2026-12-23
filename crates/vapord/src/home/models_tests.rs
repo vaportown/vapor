@@ -221,9 +221,23 @@ async fn a_used_up_model_says_when_the_first_login_returns() {
         ("claude:a", "opus", "claude-opus-5-6"),
         ("claude:b", "opus", "claude-opus-5-6"),
         ("claude:c", "opus", "claude-opus-5-6"),
+        ("claude:d", "opus", "claude-opus-5-6"),
     ]);
-    let board = format!("Claude: Opus claude-opus-5-6 UsedUp {{ until: Some({soon}) }}");
-    assert_eq!(place.board(), [board]);
+    let until = |at: Option<Secs>| {
+        let room = Room::UsedUp { until: at };
+        [format!("Claude: Opus claude-opus-5-6 {room:?}")]
+    };
+    assert_eq!(place.board(), until(Some(soon)));
+    // One more login reached a limit that no meter shows. If Vapor tries it again before the
+    // first known reset, nobody knows which one is first.
+    for (at, first) in [(soon + 60, Some(soon)), (soon - 60, None)] {
+        let paused = AccountReadiness::Limited {
+            resets_at_secs: Some(at),
+            reason: vapor_core::ranking::LIMIT_SEEN.into(),
+        };
+        place.login("claude:d", ProviderKind::Claude, paused).await;
+        assert_eq!(place.board(), until(first));
+    }
     let no = launch(&place.1, Family::Opus).unwrap_err();
     assert_eq!(no, No::new(Refusal::UsedUp, "No login has room for Opus."));
 

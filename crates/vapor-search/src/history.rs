@@ -11,6 +11,7 @@ use crate::SearchIndex;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+pub use vapor_proto::chapters::valid_trail_id as valid_session;
 use vapor_store::sqlite_ffi::SqliteConn;
 
 /// What older versions record as the origin of a row's columns.
@@ -25,10 +26,6 @@ fn hex(s: &str) -> bool {
     s.len() == 24
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-pub fn valid_session(s: &str) -> bool {
-    s.split_once(':')
-        .is_some_and(|(h, id)| matches!(h, "codex" | "claude" | "antigravity") && hex(id))
 }
 fn valid_exchange(s: &str) -> bool {
     s.strip_prefix("e_").is_some_and(hex)

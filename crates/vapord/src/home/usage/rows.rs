@@ -3,6 +3,7 @@
 
 //! The logins as the screen lists them, and what the forecast knows about each.
 
+use super::Banked;
 use crate::auto_claim::unattended_allowed;
 use crate::http::DEFAULT_HOLD_REASON;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +18,7 @@ use vapor_proto::{
     ProviderKind, QuotaWindow, UsageReading,
 };
 use vapor_providers::model_cache::client;
-use vapor_providers::onboarding::duplicate_readiness;
+use vapor_providers::onboarding::{duplicate_readiness, signed_out_of_codex};
 
 /// What each login's limits read over the last week.
 pub(super) type History = BTreeMap<AccountId, Vec<UsageReading>>;
@@ -29,11 +30,11 @@ pub(super) struct Facts {
     pub rows: Vec<AccountRecord>,
     /// Why a login's last reading failed.
     pub trouble: BTreeMap<AccountId, String>,
-    /// When the resets that a Codex login has banked expire, where Codex says so.
-    pub banked: BTreeMap<AccountId, Vec<Option<Secs>>>,
+    /// The free resets that a login can use.
+    pub banked: BTreeMap<AccountId, Banked>,
     /// What the person or a session did with a login last.
     pub changed: BTreeMap<AccountId, Change>,
-    /// Vapor claims the banked resets by itself.
+    /// Vapor claims free resets by itself.
     pub claims: bool,
     /// A mission is active, and its manager's reserve is held back.
     pub reserve: bool,
@@ -42,6 +43,16 @@ pub(super) struct Facts {
 }
 
 impl Facts {
+    /// What the curves depend on, apart from the readings and the time.
+    pub(super) fn without_use(&self) -> Self {
+        let mut facts = self.clone();
+        for row in &mut facts.rows {
+            row.usage = None;
+            (row.active_sessions, row.active_frontier_sessions) = (0, 0);
+        }
+        facts
+    }
+
     /// The forecast, and the rows in the order Vapor uses the logins.
     pub(super) fn read(&self, history: &History, now: Secs) -> Usage {
         let holders = reserve_holders(&self.rows, now);
@@ -58,7 +69,7 @@ impl Facts {
             if usable {
                 counted.insert(row.id.0.as_str());
             }
-            let (resets, itself) = self.resets(row);
+            let (resets, itself) = self.resets(row, now);
             let known = history.get(&row.id).map(Vec::as_slice);
             let meter = Meter {
                 id: row.id.0.clone(),
@@ -77,6 +88,9 @@ impl Facts {
             // Those with room first, then the empty ones as they reset.
             let back = (state == LoginState::Empty).then(|| empty_until(row, now));
             let tenths = |look| speed(&meter, now, look).map(|speed| (speed * 10.0).round() as u32);
+            // Two days without use are only known after two days.
+            let first = meter.readings.first();
+            let two_days = first.is_some_and(|first| first.from_secs + USUAL <= now);
             let login = Login {
                 id: row.id.0.clone(),
                 client: client(row.provider),
@@ -84,7 +98,7 @@ impl Facts {
                 plan: row.login_plan().map(str::to_owned),
                 windows: windows(row, now),
                 speed: tenths(RECENT),
-                usual_speed: tenths(USUAL),
+                usual_speed: tenths(USUAL).filter(|_| two_days),
                 sessions: row.active_sessions,
                 read: row.usage.as_ref().map(|usage| usage.observed_at_secs),
                 trouble: self.trouble(row, &state),
@@ -123,16 +137,10 @@ impl Facts {
 
     /// When each reset that this login can claim expires, and whether Vapor claims it by
     /// itself.
-    fn resets(&self, row: &AccountRecord) -> (Vec<Option<Secs>>, bool) {
-        let offered = row.usage.as_ref().is_some_and(|u| u.earned_reset_available);
-        match row.provider {
-            ProviderKind::Codex => (
-                self.banked.get(&row.id).cloned().unwrap_or_default(),
-                self.claims && unattended_allowed(row),
-            ),
-            ProviderKind::Claude if offered => (vec![None], false),
-            _ => (Vec::new(), false),
-        }
+    fn resets(&self, row: &AccountRecord, now: Secs) -> (Vec<Option<Secs>>, bool) {
+        let Banked { mut ends, by_vapor } = self.banked.get(&row.id).cloned().unwrap_or_default();
+        ends.retain(|by| by.is_none_or(|by| by > now));
+        (ends, by_vapor && self.claims && unattended_allowed(row))
     }
 
     fn trouble(&self, row: &AccountRecord, state: &LoginState) -> Option<String> {
@@ -179,6 +187,7 @@ fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
     };
     match &row.readiness {
         AccountReadiness::SignedOut => return LoginState::SignedOut,
+        readiness if *readiness == signed_out_of_codex() => return LoginState::SignedOut,
         AccountReadiness::Held { reason } => return on_hold(None, reason),
         AccountReadiness::Limited {
             resets_at_secs: until,
@@ -478,11 +487,13 @@ mod tests {
             curve,
             ..
         } = facts.read(&history, NOW);
-        // 12% in three hours, and 24% in the day that it has been read.
-        assert_eq!(
-            (logins[0].speed, logins[0].usual_speed),
-            (Some(40), Some(10))
-        );
+        // 12% in three hours. Nobody knows what the day before this one was like.
+        assert_eq!((logins[0].speed, logins[0].usual_speed), (Some(40), None));
+        let mut longer = history.clone();
+        let readings = longer.values_mut().next().unwrap();
+        readings.insert(0, was(7_200, 48 * HOUR));
+        let speeds = facts.read(&longer, NOW).logins.remove(0);
+        assert_eq!((speeds.speed, speeds.usual_speed), (Some(40), Some(5)));
         let Outlook::Depleted { at, .. } = outlook else {
             panic!("{outlook:?}");
         };
@@ -497,11 +508,14 @@ mod tests {
     #[test]
     fn a_banked_reset_counts_in_the_forecast_only_when_vapor_claims_it() {
         let mut empty = row("a", ProviderKind::Codex, 0, 3 * DAY);
-        let banked = vec![Some(NOW + 20 * DAY), None];
-        let read = |row: &AccountRecord, claims| {
+        let read = |row: &AccountRecord, claims, by_vapor| {
+            let banked = Banked {
+                ends: vec![Some(NOW), Some(NOW + 20 * DAY), None],
+                by_vapor,
+            };
             let facts = Facts {
                 rows: vec![row.clone()],
-                banked: BTreeMap::from([(row.id.clone(), banked.clone())]),
+                banked: BTreeMap::from([(row.id.clone(), banked)]),
                 claims,
                 ..Default::default()
             };
@@ -512,15 +526,18 @@ mod tests {
         };
         let resets = Some(NOW + 3 * DAY);
         let empty_for = |to_claim| Outlook::Empty { resets, to_claim };
-        let (outlook, shown) = read(&empty, true);
+        // One of the three has expired.
+        let (outlook, shown) = read(&empty, true, true);
         assert_eq!(shown, (2, Some(NOW + 20 * DAY), true));
         assert_eq!(outlook, Outlook::TooSoon { left: 0 });
-        let (outlook, shown) = read(&empty, false);
-        assert_eq!(shown, (2, Some(NOW + 20 * DAY), false));
-        assert_eq!(outlook, empty_for(2));
+        for (claims, by_vapor) in [(false, true), (true, false)] {
+            let (outlook, shown) = read(&empty, claims, by_vapor);
+            assert_eq!(shown, (2, Some(NOW + 20 * DAY), false));
+            assert_eq!(outlook, empty_for(2));
+        }
         // Nothing claims for a login that a person holds.
         empty.readiness = hold_readiness("travel".into(), None);
-        assert_eq!(read(&empty, true).1, (2, Some(NOW + 20 * DAY), false));
+        assert_eq!(read(&empty, true, true).1, (2, Some(NOW + 20 * DAY), false));
     }
 
     #[test]
