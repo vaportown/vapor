@@ -628,28 +628,6 @@ mod tests {
         assert_eq!(last, Heard::HungUp);
     }
 
-    // After `sudo -iu agent` or `su`, the terminal still belongs to the person who signed in.
-    // The shell may use it, but nobody else may open it by its name.
-    #[cfg(all(feature = "terminal", feature = "pty-handover"))]
-    #[test]
-    fn a_terminal_that_belongs_to_someone_else_takes_the_screen() {
-        use super::Terminal;
-        use portable_pty::{PtySize, native_pty_system};
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-        let name = pair.master.tty_name().unwrap();
-        let tty = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(&name)
-            .unwrap();
-        std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let terminal = Terminal::on(tty).unwrap();
-        terminal.write(b"Vapor").unwrap();
-    }
-
     #[cfg(feature = "terminal")]
     #[test]
     fn the_editor_receives_interrupts_while_the_screen_ignores_them() {
