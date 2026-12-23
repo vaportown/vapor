@@ -544,7 +544,7 @@ impl Sessions {
             Some(1) => Vec::new(),
             _ => self.under(draw, session),
         };
-        let mut title = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
+        let mut title = vec![Piece::session(session), Piece::new(Tone::Text, " ")];
         if draw.each == Some(2) && under.is_empty() {
             // As in a tile, a long title goes on where nothing else stands.
             let used = right.iter().map(Piece::width).sum::<usize>() + 4;

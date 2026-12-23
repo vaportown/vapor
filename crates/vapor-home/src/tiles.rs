@@ -302,7 +302,7 @@ fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
         SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
-    let mut left = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
+    let mut left = vec![Piece::session(session), Piece::new(Tone::Text, " ")];
     left.extend(name);
     Line::new("", left).right(vec![Piece::new(Tone::Dim, updated)])
 }
