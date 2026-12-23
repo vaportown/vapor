@@ -23,6 +23,8 @@ use vapor_proto::home::{
     SessionState, Target,
 };
 
+mod letters;
+
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
 pub type Parts = [Box<dyn Part>; 6];
 
@@ -204,6 +206,8 @@ pub struct Screen {
     /// Until then, events of the daemon wait here.
     still_until: u64,
     last_key: u64,
+    /// Letters that may still be the start of a sentence.
+    letters: letters::Letters,
     searching: bool,
     held: VecDeque<FromDaemon>,
     /// A change went missing. Later ones don't fit until the feed starts again.
@@ -288,6 +292,7 @@ impl Screen {
             tapped: None,
             still_until: 0,
             last_key: 0,
+            letters: letters::Letters::default(),
             searching: false,
             held: VecDeque::new(),
             missed: false,
@@ -365,7 +370,13 @@ impl Screen {
         let held = self.held.front().map(|_| 0);
         let away = self.away.as_ref().and_then(|away| away.say_at);
         let daemon = held.or(away).map(|at| at.max(self.still_until));
-        let all = [daemon, self.words_due, self.look.due].into_iter();
+        let all = [
+            daemon,
+            self.words_due,
+            self.look.due,
+            self.letters.wake_at(),
+        ]
+        .into_iter();
         all.flatten().min()
     }
 
@@ -1108,6 +1119,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
+        self.after_letters(&input, arrived);
         if input == Input::Key(Key::plain(Code::Esc)) && self.paste_notice.take().is_some() {
             return;
         }
@@ -1218,11 +1230,14 @@ impl Screen {
         if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
             return;
         }
-        let did = self.offer(which, key, arrived);
-        if did != Did::Pass {
-            self.move_to(which);
-            self.done(which, did);
-            return;
+        match self.offer(which, key, arrived) {
+            Did::Pass => {}
+            Did::Letter(then) => return self.letter_acted(which, key, then, arrived),
+            did => {
+                self.move_to(which);
+                self.done(which, did);
+                return;
+            }
         }
         match key.code {
             _ if ctrl('c') && quitting => self.effects.push(Effect::End(Exit::Quit)),
@@ -1517,6 +1532,9 @@ impl Screen {
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
         self.send_look();
+        if self.letters.wake_at().is_some_and(|due| ms >= due) {
+            self.letters_count();
+        }
         if ms >= self.still_until {
             self.take_in(ms);
         }
@@ -1663,13 +1681,14 @@ impl Screen {
     // ---- What follows ----
 
     fn done(&mut self, part: Which, did: Did) {
-        match did {
-            Did::Pass | Did::Done => {}
-            Did::And(Then::Ask(request)) => self.ask(part, request),
-            Did::And(Then::Focus(which)) => self.move_to(which),
-            Did::And(Then::Say(words)) => self.say(words, 0),
-            Did::And(Then::Edit(text)) => self.effects.push(Effect::Edit(part, text)),
-            Did::And(Then::Quit) => self.effects.push(Effect::End(Exit::Quit)),
+        if let Did::And(then) | Did::Letter(Some(then)) = did {
+            match then {
+                Then::Ask(request) => self.ask(part, request),
+                Then::Focus(which) => self.move_to(which),
+                Then::Say(words) => self.say(words, 0),
+                Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
+            }
         }
         self.keep_focus();
     }

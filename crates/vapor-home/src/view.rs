@@ -351,6 +351,11 @@ pub enum Did {
     Pass,
     Done,
     And(Then),
+    /// A letter acted on the highlight, as `L` does on an item of the queue. When other letters
+    /// follow within a moment, it was the start of a sentence: the loop calls
+    /// [`Part::take_back`] and types all of them in the prompt. What it asks the daemon waits
+    /// until then. The same letter again acts again.
+    Letter(Option<Then>),
 }
 
 /// What a part shows in columns of its own.
@@ -396,6 +401,11 @@ pub trait Part {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did;
+
+    /// Undo a [`Did::Letter`], because it was the start of a sentence. `asked` is what it
+    /// wanted from the daemon, which never heard of it. After several presses this comes once
+    /// for each, the last one first. The prompt then gets the letters again, as text.
+    fn take_back(&mut self, _asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {}
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did;
 
