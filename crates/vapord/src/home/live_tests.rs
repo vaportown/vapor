@@ -39,7 +39,11 @@ impl Bench {
     /// The same for "a", when its record says that this goes on.
     fn at(&mut self, ms: u64, doing: &Doing) -> Option<Vec<Live>> {
         let doing = Some(doing.clone());
-        self.lines.read("a", Facts { doing });
+        let facts = Facts {
+            doing,
+            ..Facts::default()
+        };
+        self.lines.read("a", facts);
         self.news(ms).pop().map(|now| now.live)
     }
 }

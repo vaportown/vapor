@@ -300,6 +300,9 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
     };
     let tap = |screen: &mut Screen, (col, row), ms| {
         screen.input(Input::Tap { col, row }, ms);
+        // The rows stay under the finger until the next key. Here they may go.
+        screen.scroll.follow();
+        screen.stale = true;
         (screen.effects(), shown(screen))
     };
     let mut paths = VecDeque::from([vec![Code::Down]]);

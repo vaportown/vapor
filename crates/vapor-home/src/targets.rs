@@ -595,6 +595,8 @@ mod tests {
         ] {
             let mut home = sample::morning(0);
             home.sessions.truncate(1);
+            // The row that leads to these would keep the highlight in the list.
+            home.recently_closed = 0;
             let mut screen = Screen::new(parts(), None, None);
             screen.clock(sample::NOW, 0);
             screen.resize(220, 24);
