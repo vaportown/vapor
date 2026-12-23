@@ -205,7 +205,9 @@ fn path(home: &Path, session: &str) -> io::Result<PathBuf> {
     Ok(starts(home).join(session))
 }
 
-fn hold(home: &Path, session: &str, opening: &str, pid: u32) -> io::Result<Option<File>> {
+/// Like [`try_claim`], returning the locked file so a wrapper can keep it across
+/// an update. Keep the file open for the whole session.
+pub fn hold(home: &Path, session: &str, opening: &str, pid: u32) -> io::Result<Option<File>> {
     let Some((mut file, mark)) = locked(home, session)? else {
         return Ok(None);
     };

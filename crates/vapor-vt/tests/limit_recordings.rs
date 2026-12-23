@@ -77,9 +77,11 @@ fn claude_quotes_in_answers_and_tool_output_are_not_refusals() {
         "❯ You've hit your Opus limit · resets 10pm",
         "⏺ You've hit your Opus limit · resets 10pm",
         "⏺ Now using usage credits",
+        "⏺ Now using credits",
         "⏺ Usage limit reached · brief included wrap-up, then usage credits",
         "⏺ Bash(cat notice.txt)\r\n  ⎿  You've hit your usage limit",
         "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using usage credits",
+        "⏺ Bash(cat notice.txt)\r\n  ⎿  Now using credits",
         &format!("⏺ The client printed this line.\r\n\r\n{notice}"),
         &format!("⏺ Bash(cat notice.txt)\r\n{notice}"),
         &format!("● Read(a long file name\r\n     on two rows)\r\n{notice}"),
@@ -231,6 +233,7 @@ fn claude_can_spend_credits_while_still_working() {
         "⚠ You're now using usage credits · Your 5-hour limit resets 10pm",
         "You’re now using extra usage · Your weekly limit resets Wed 8pm",
         "Now using extra usage",
+        "Now using credits",
         "Continuing with usage credits",
         "⚠ Usage limit reached · brief included wrap-up, then usage credits",
     ] {
@@ -277,6 +280,25 @@ fn claude_can_spend_credits_while_still_working() {
         prompt_echo_while_working(provider, &paid, "keep this"),
         None
     );
+}
+
+#[test]
+fn claude_paid_wrap_up_must_finish_drawing_across_rows() {
+    for cols in [40, 60, 80] {
+        let mut screen = VtScreen::new(12, cols, 0);
+        let rule = "─".repeat(cols);
+        screen.feed(format!(
+            "{rule}\r\n❯ \r\n{rule}\r\n  ⚠ Usage limit reached · brief included wrap-up, then usage cred"
+        ).as_bytes());
+        assert_eq!(screen.claude_limit_notice(), None, "{cols}");
+        screen.feed(b"its\r\n  esc to interrupt");
+        assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Working);
+        assert_eq!(
+            screen.claude_limit_notice(),
+            Some(ClaudeLimitNotice::UsageCredits),
+            "{cols}"
+        );
+    }
 }
 
 #[test]

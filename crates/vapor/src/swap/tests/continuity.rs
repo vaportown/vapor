@@ -1378,6 +1378,35 @@ fn a_known_full_writer_prevents_screen_review_while_the_preview_is_missing() {
 }
 
 #[test]
+fn an_antigravity_sign_in_error_needs_a_complete_current_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = dir.path().join("transcript.jsonl");
+    let full = dir.path().join("transcript_full.jsonl");
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Antigravity;
+    let mut reader = FailureReader::new(&pty, &pty.cwd);
+    reader.started_at = UNIX_EPOCH;
+    let error = serde_json::json!({"type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE",
+        "step_index":2,"created_at":"2026-12-13T01:00:02Z","error":"authentication expired; please sign in again"});
+    assert!(reader.parse_failure(&error.to_string()).is_none());
+    let row = format!("{error}\n");
+    let failure = reader.parse_failure(&row).unwrap();
+    fs::write(&primary, &row).unwrap();
+    let current = || reader.verifies(Some(&primary), &failure.id);
+    assert!(current());
+    fs::write(&full, format!("{row}{{")).unwrap();
+    assert!(!current());
+    let next = serde_json::json!({"type":"USER_INPUT","source":"USER","status":"DONE",
+        "step_index":3,"content":"Wait for me."});
+    fs::write(&full, format!("{row}{next}\n")).unwrap();
+    assert!(!current());
+    fs::write(&full, &row).unwrap();
+    assert!(current());
+    reader.started_at = UNIX_EPOCH + Duration::from_millis(failure.at_ms);
+    assert!(!reader.verifies(Some(&primary), &failure.id));
+}
+
+#[test]
 fn a_newer_full_step_vetoes_an_antigravity_retry_at_paste_and_enter() {
     let dir = tempfile::tempdir().unwrap();
     let (mut pty, _tx, _, _) = idle_handoff_client();
@@ -1980,7 +2009,7 @@ fn router_tracks_live_drafts_and_ignores_stale_resumed_limit() {
         last: None,
         reading: false,
     };
-    // An unnamed Claude log and an Antigravity log cannot start a walk.
+    // A quota in an unnamed Claude log or an Antigravity log cannot start a walk.
     reader.started_at = UNIX_EPOCH;
     for other in [ProviderKind::Claude, ProviderKind::Antigravity] {
         reader.provider = other;
