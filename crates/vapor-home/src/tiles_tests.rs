@@ -325,8 +325,30 @@ fn a_long_list_of_chapters_leaves_room_for_the_record() {
 }
 
 #[test]
+fn older_moments_come_in_above_and_move_nothing() {
+    let all = upload().moments;
+    let newest = &all[all.len() - 2..];
+    let rows = |moments: &[Moment], more| text(&record(moments, 60, 12, more));
+    let (first, then) = (rows(newest, true), rows(&all, false));
+    assert_eq!((first.len(), then.len()), (12, 12));
+    assert_eq!(first[..3], ["", "", ""]);
+    assert_eq!(first[3..], then[3..]);
+    // When nothing older follows, there is no gap above them.
+    assert_eq!(rows(newest, false)[1..], then[3..]);
+    // The preview knows it from the daemon.
+    let recent = |more| Recent {
+        moments: newest.to_vec(),
+        more,
+        ..upload()
+    };
+    let session = session(SessionState::Working);
+    let rows = |more| preview(&session, Some(&recent(more)), &[], &busy(), &cx(60, 40)).len();
+    assert_eq!((rows(true), rows(false) < 40), (40, true));
+}
+
+#[test]
 fn a_record_that_is_too_long_starts_with_whole_steps_and_a_row_for_each_one_before() {
-    let rows = |rows| text(&record(&upload().moments, 60, rows));
+    let rows = |rows| text(&record(&upload().moments, 60, rows, false));
     let newest = [
         "Edited  src/upload/queue.rs  +2  -2",
         "          let job = self.next(worker)?;",
@@ -363,18 +385,18 @@ fn a_last_answer_that_is_too_long_shows_its_beginning() {
     let lines: Vec<_> = (1..=40).map(|n| format!("Result {n}")).collect();
     let said = moment(MomentKind::Said, &lines.join("\n"));
     let asked = moment(MomentKind::Asked, "What came out?");
-    let rows = text(&record(&[asked, said], 60, 12));
+    let rows = text(&record(&[asked, said], 60, 12, false));
     assert_eq!((rows.len(), &*rows[1]), (12, "Result 1"));
     assert_eq!(rows[10], "31 more lines");
-    assert_eq!(record(&[], 60, 12), []);
-    assert_eq!(record(&upload().moments, 60, 2), []);
+    assert_eq!(record(&[], 60, 12, false), []);
+    assert_eq!(record(&upload().moments, 60, 2, false), []);
 }
 
 #[test]
 fn a_pasted_text_takes_a_few_rows() {
     let lines: Vec<_> = (1..=25).map(|n| format!("step {n}")).collect();
     let ran = moment(MomentKind::Ran, &lines.join("\n"));
-    let rows = text(&record(std::slice::from_ref(&ran), 60, 90));
+    let rows = text(&record(std::slice::from_ref(&ran), 60, 90, false));
     assert_eq!(rows[1], "Ran     step 1");
     assert_eq!(rows[6..], ["        step 6", "        19 more lines", ""]);
     assert_eq!(one_row(&ran, Tone::Text).text(), "Ran     step 1…");
