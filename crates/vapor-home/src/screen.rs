@@ -727,6 +727,8 @@ impl Screen {
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
     pub(crate) fn prepare(&mut self) -> &Frame {
+        // What a new second changes came by itself. A key after a pause brings a new second with
+        // it, too, and then the changes are the person's own.
         if std::mem::take(&mut self.ticked) && !self.stale {
             (self.by_daemon, self.stale) = (true, true);
         }
