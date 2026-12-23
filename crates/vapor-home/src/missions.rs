@@ -16,7 +16,7 @@ use crate::view::{
     Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap,
 };
 use unicode_width::UnicodeWidthStr;
-use vapor_core::usage_outlook::when;
+use vapor_core::usage_outlook::{until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, Mission, MissionAct, MissionState, Place, Secs, Session,
     SessionState,
@@ -175,7 +175,7 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
     Some(match state {
         MissionState::NeedsYou => "needs you".into(),
         MissionState::WaitingForUsage { until: Some(at) } => {
-            format!("no usage until {}", when(at, now, utc_offset))
+            format!("no usage {}", until(at, now, utc_offset))
         }
         MissionState::WaitingForUsage { until: None } => "no usage".into(),
         MissionState::Working => match workers {
@@ -207,7 +207,7 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> (Option<Piece>, Option<Piec
         MissionState::Archived => Some(age(cx.now, mission.updated)),
         // The mark says already that it waits for usage, and the title needs the room.
         MissionState::WaitingForUsage { until: Some(at) } if !roomy => {
-            Some(format!("until {}", when(at, cx.now, cx.utc_offset)))
+            Some(until(at, cx.now, cx.utc_offset))
         }
         state => {
             let workers = open_workers(mission, home).len();
