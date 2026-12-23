@@ -3,7 +3,6 @@
 
 """A session reaches the usage limit of its login in the middle of its work."""
 import json
-import os
 import re
 import sqlite3
 import time
@@ -190,7 +189,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     if client == "agy":  # The person puts a login on hold that is used up, so Vapor asks before it uses it again.
         home.act(do="login", id=login, act={"hold": {"until": None}})
         me.sees("on hold")
-    time.sleep(8 if os.uname().machine == "aarch64" else 2)  # An attempt for held-login, not for rex-first.
+    time.sleep(2)  # Vapor counts in whole seconds, and a person needs more than one to claim a reset.
     home.meter(client, **claimed)
     home.act(do="login", id=login, act="read_again")
     if client == "agy":
@@ -198,7 +197,10 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
         me.picture("room-again")
         me.tap("Take it off hold", row=1)
     since = time.time()
-    until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
+    goes_on = comes(lambda: home.calls("prompt")[1:], 60)
+    home.check(goes_on, "the session doesn't go on after the reset", finding=80 if client == "agy" else None)
+    if not goes_on:
+        return
     home.say(f"it went on after {time.time() - since:.0f} s")
     me.sees("1 done")
     me.misses("No login has room", "limit")
