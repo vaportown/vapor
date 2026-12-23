@@ -345,6 +345,37 @@ fn old_readings_count_only_where_nothing_could_have_changed() {
 }
 
 #[test]
+fn a_late_reading_goes_on_at_the_last_speed() {
+    // On 22 December 2026 four sessions used 55% of one login's week in five and a half
+    // hours, and Vapor's reading of that login had stopped at the start.
+    let busy = |left, age| {
+        History {
+            recent: 10.0,
+            age,
+            ..History::new(left, dec(21, 13), 0.1)
+        }
+        .of("Claude A")
+    };
+    let out = depleted(NOW + 4 * HOUR, dec(21, 13));
+    check("read now", &[busy(40.0, 0)], out);
+    check("read an hour ago", &[busy(50.0, HOUR)], out);
+    let old = busy(62.0, 5 * HOUR + 30 * MINUTE);
+    let stale = Outlook::Stale {
+        read: NOW - 5 * HOUR - 30 * MINUTE,
+    };
+    check("read before the work began", &[old.clone()], stale);
+    let full = login("Claude B", 100.0, dec(23, 13), 0.0);
+    check("next to a full login", &[old, full.clone()], stale);
+    // Little depends on this one, so the line forecasts, and its work still counts.
+    let last = [busy(20.0, 5 * HOUR + 30 * MINUTE), full];
+    let gone = last.each_ref().map(|m| gone_on(m, NOW));
+    assert_eq!(gone[0].readings.last().unwrap().weekly.used.0, 10_000);
+    assert_eq!(gone[1], last[1]);
+    assert_eq!(used_and_open(&last, NOW, RECENT).0, 0.0);
+    assert!(used_and_open(&gone, NOW, RECENT).0 > 10.0);
+}
+
+#[test]
 fn without_enough_to_go_on_it_says_what_is_missing() {
     let short = History {
         hours: 2,

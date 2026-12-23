@@ -445,6 +445,7 @@ struct RuntimeNotes {
     /// Wakes the feed of every open screen.
     home: crate::home::Signal,
     home_kept: crate::home::sessions::Kept,
+    usage: crate::home::usage::Notes,
     health: health::Health,
     file_upload_slots: Arc<tokio::sync::Semaphore>,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
@@ -539,6 +540,7 @@ impl Default for RuntimeNotes {
         Self {
             home: crate::home::Signal::default(),
             home_kept: crate::home::sessions::Kept::default(),
+            usage: crate::home::usage::Notes::default(),
             health: health::Health::default(),
             native_login: RwLock::default(),
             local_logins: RwLock::default(),
@@ -928,9 +930,11 @@ impl DaemonState {
     ) -> io::Result<Self> {
         let mut ledger = PoolLedger::new();
         let local_leases = LocalLeases::default();
+        let usage = crate::home::usage::Notes::default();
         if let Some(ref path) = state_path {
             match load_snapshot(path) {
                 Ok(snapshot) => {
+                    usage.keep_same_client(saved_same_client(path));
                     local_leases.restore(&snapshot, &host_id);
                     if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
                         let watermark = raw.parse::<u64>().map_err(|_| {
@@ -980,6 +984,7 @@ impl DaemonState {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::new(RuntimeNotes {
                     local_leases,
+                    usage,
                     ..RuntimeNotes::default()
                 }),
                 ledger: Arc::new(RwLock::new(ledger)),
@@ -1263,6 +1268,10 @@ impl DaemonState {
 
     pub(crate) fn home_kept(&self) -> &crate::home::sessions::Kept {
         &self.inner.runtime.home_kept
+    }
+
+    pub(crate) fn usage_notes(&self) -> &crate::home::usage::Notes {
+        &self.inner.runtime.usage
     }
 
     /// Broadcasts `event` on the live event channel, updates any linked task record,
@@ -6436,9 +6445,12 @@ impl DaemonState {
 
     pub(crate) async fn acquire_from(
         &self,
-        req: AcquireLeaseRequest,
+        mut req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
+        // The person's choice holds for every session, also one that an earlier version of
+        // the wrapper runs.
+        req.allow_cross_provider &= !self.usage_notes().same_client();
         if local
             && req.allow_cross_provider
             && self.inner.policy.allow_cross_provider
@@ -6958,10 +6970,29 @@ impl DaemonState {
             self.local_leases().save(&mut snapshot, self.host_id())?;
             snapshot
         };
-        crate::blocking::run(move || save_snapshot_atomic(&path, &snapshot))
+        let mut policy = self.inner.policy.clone();
+        policy.allow_cross_provider &= !self.usage_notes().same_client();
+        let file = PoolFile { snapshot, policy };
+        crate::blocking::run(move || save_snapshot_atomic(&path, &file))
             .await
             .map_err(io::Error::other)?
     }
+}
+
+/// What `pool.json` holds. A session reads `policy` from it while no daemon runs.
+#[derive(Serialize)]
+struct PoolFile {
+    #[serde(flatten)]
+    snapshot: PoolSnapshot,
+    policy: RoutingPolicy,
+}
+
+/// Whether the pool file says that a session stays with its client. The file also holds every
+/// login, so one without a policy, or with one that can't be read, is still good.
+fn saved_same_client(path: &Path) -> bool {
+    let read = std::fs::read(path).ok();
+    let file = read.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    file.is_some_and(|file| file["policy"]["allow_cross_provider"] == false)
 }
 
 /// Loads a `PoolSnapshot` from a JSON file on disk.
@@ -6971,7 +7002,7 @@ pub fn load_snapshot(path: &Path) -> io::Result<PoolSnapshot> {
 }
 
 /// Writes `snapshot` as pretty JSON to a temporary file in the same directory and atomically renames it.
-pub fn save_snapshot_atomic(path: &Path, snapshot: &PoolSnapshot) -> io::Result<()> {
+pub fn save_snapshot_atomic(path: &Path, snapshot: &impl Serialize) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
