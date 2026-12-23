@@ -357,6 +357,8 @@ fn output_after_exit(rx: &mpsc::Receiver<PtyEvent>, wait: Duration) -> (Vec<Vec<
 }
 /// How often the interactive loop checks whether the host terminal was resized.
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the wrapper clears away the programs that a client left behind and that have ended.
+const ORPHANS_EVERY: Duration = Duration::from_secs(60);
 
 /// How long an attached replacement stays one row short before its size is put back.
 /// Claude Code repaints its whole screen on each size it reads, but two resizes that land
@@ -3420,6 +3422,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// to capability queries reach the child untouched, and the child PTY tracks the real
     /// terminal size.
     pub fn run_interactive(mut self) -> Result<SessionOutcome, String> {
+        // The daemon tells a session's programs from the person's by what they run under.
+        vapor_os::process::adopt_orphans();
         let mut host_out = host_tty::output()
             .map_err(|err| format!("could not prepare terminal output ({err})"))?;
         let raw_guard = match RawModeGuard::enter() {
@@ -3693,6 +3697,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut reset_from_native_id: Option<String> = None;
         let mut pending_output = None;
         let mut last_resize_check = Instant::now();
+        let mut orphans_cleared = Instant::now();
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
@@ -3830,6 +3835,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // redraws) instead of acting on what was read at the old width.
                     view = ScreenView::read(&active);
                 }
+            }
+            if orphans_cleared.elapsed() >= ORPHANS_EVERY {
+                orphans_cleared = Instant::now();
+                let clients = std::iter::once(&active).chain(&pending_pty);
+                let clients: Vec<_> = clients.filter_map(|pty| pty.child.process_id()).collect();
+                vapor_os::process::clear_orphans(&clients);
             }
 
             let output = pending_output.take().map_or_else(

@@ -33,7 +33,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::naming::title_from_intent;
 use vapor_core::{
-    NameSignals, PoolLedger, RemoveAccountError, RoutingPolicy, builtin_session_name,
+    NameSignals, PoolLedger, RemoveAccountError, Renewal, RoutingPolicy, builtin_session_name,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
@@ -224,7 +224,7 @@ struct RuntimeNotes {
     usage: crate::home::usage::Notes,
     health: health::Health,
     chapter_reads: crate::prompt_history::chapter_reads::ChapterReads,
-    summary_checks: crate::prompt_history::summary_policy::automatic::check::Checks,
+    summary_checks: crate::prompt_history::automatic::check::Checks,
     account_import_lock: Mutex<()>,
     conversation_resume_lock: Mutex<()>,
     limit_persist_pending: std::sync::atomic::AtomicBool,
@@ -756,9 +756,7 @@ impl DaemonState {
         &self.inner.runtime.event_log
     }
 
-    pub(crate) fn summary_checks(
-        &self,
-    ) -> &crate::prompt_history::summary_policy::automatic::check::Checks {
+    pub(crate) fn summary_checks(&self) -> &crate::prompt_history::automatic::check::Checks {
         &self.inner.runtime.summary_checks
     }
 
@@ -2984,15 +2982,14 @@ impl DaemonState {
         Ok(self.snapshot().await)
     }
 
-    /// [`Self::helper_capacity_binding`] for a summary that the person asks for, as the
-    /// payer's identity and the time of its reading.
+    /// [`Self::helper_capacity_binding`] as the payer's identity and the time of its reading.
     #[cfg(test)]
     pub(crate) async fn spare_capacity(
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
     ) -> Option<(String, u64)> {
-        self.helper_capacity_binding(id, own, false)
+        self.helper_capacity_binding(id, own)
             .await
             .map(|capacity| (capacity.identity.key, capacity.at))
     }
@@ -3001,15 +2998,14 @@ impl DaemonState {
         &self,
         id: &AccountId,
         own: Option<LeaseToken>,
-        automatic: bool,
     ) -> Option<crate::trail::Capacity> {
         let check = async |pending: Option<&mut crate::session_approval::input::PendingPrompts>| {
             let ledger = self.inner.ledger.read().await;
             let bindings = self.inner.runtime.trail_bindings.read().await;
-            self.with_helper_capacity(&ledger, &bindings, (id, own), automatic, pending, Some)
+            self.with_helper_capacity(&ledger, &bindings, (id, own), pending, Some)
         };
         let mut pending = crate::session_approval::input::PendingPrompts::default();
-        let capacity = check((automatic && own.is_none()).then_some(&mut pending)).await;
+        let capacity = check(own.is_none().then_some(&mut pending)).await;
         if capacity.is_some() {
             return capacity;
         }
@@ -3022,7 +3018,6 @@ impl DaemonState {
         ledger: &PoolLedger,
         bindings: &HashMap<AccountId, crate::trail::Binding>,
         (id, own): (&AccountId, Option<LeaseToken>),
-        automatic: bool,
         mut pending: Option<&mut crate::session_approval::input::PendingPrompts>,
         use_capacity: impl FnOnce(crate::trail::Capacity) -> Option<T>,
     ) -> Option<T> {
@@ -3051,7 +3046,7 @@ impl DaemonState {
                 && lease.provider == account.provider
         }) {
             if lease.account_id == *id {
-                if !automatic || account.provider != ProviderKind::Claude {
+                if account.provider != ProviderKind::Claude {
                     return None;
                 }
                 shared.push(lease);
@@ -3060,8 +3055,8 @@ impl DaemonState {
             }
         }
         let mut capacity = bound.capacity();
-        // A wrapper keeps its lease between turns. Only automatic summaries
-        // can share that login, and only while every holder is verifiably idle.
+        // A wrapper keeps its lease between turns. A summary can share that
+        // login only while every holder is verifiably idle.
         // Include the holders in the evidence rechecked after each forecast.
         let holders_needed = shared.len();
         let tasks;
@@ -3129,21 +3124,14 @@ impl DaemonState {
         let commit = move || {
             let ledger = state.inner.ledger.try_read().ok()?;
             let bindings = state.inner.runtime.trail_bindings.try_read().ok()?;
-            state.with_helper_capacity(
-                &ledger,
-                &bindings,
-                (&id, Some(token)),
-                true,
-                None,
-                |latest| {
-                    if latest != meter {
-                        return None;
-                    }
-                    state
-                        .approval_controls()
-                        .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
-                },
-            )
+            state.with_helper_capacity(&ledger, &bindings, (&id, Some(token)), None, |latest| {
+                if latest != meter {
+                    return None;
+                }
+                state
+                    .approval_controls()
+                    .while_idle(&latest.idle, || reserve(confirmed, Self::now_secs()))
+            })
         };
         Ok(Box::new(move || {
             commit().ok_or("capacity")?.map_err(|_| "budget")
@@ -3676,13 +3664,15 @@ impl DaemonState {
 
     /// Attempts to acquire a lease for a caller on this host.
     pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {
-        self.acquire_from(req, true).await
+        self.acquire_from(req, true, false).await
     }
 
+    /// `use_reserve` lets this one session use what is left for mission managers.
     pub(crate) async fn acquire_from(
         &self,
         mut req: AcquireLeaseRequest,
         local: bool,
+        use_reserve: bool,
     ) -> io::Result<Option<Lease>> {
         // The person's choice holds for every session, also one that an earlier version of
         // the wrapper runs.
@@ -3702,6 +3692,7 @@ impl DaemonState {
                 Some(self.host_id().clone())
             });
             let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
+            let reserve = reserve.filter(|_| !use_reserve);
             let acquired = ledger.acquire_with_selection(
                 &req,
                 now,
@@ -3756,7 +3747,7 @@ impl DaemonState {
     }
 
     /// Renews a live, non-expired lease until `now + ttl_secs`.
-    pub async fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> io::Result<bool> {
+    pub async fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> io::Result<Renewal> {
         self.renew_lease_with_clock(token, ttl_secs, Self::now_secs)
             .await
     }
@@ -3766,22 +3757,26 @@ impl DaemonState {
         token: LeaseToken,
         ttl_secs: u64,
         clock: impl FnOnce() -> u64,
-    ) -> io::Result<bool> {
-        let renewed = {
+    ) -> io::Result<Renewal> {
+        let renewal = {
             let mut ledger = self.inner.ledger.write().await;
             // A switch ahead of us can already have seen this lease expire.
-            let renewed = ledger.renew(token, clock(), ttl_secs);
-            if renewed && let Some(lease) = ledger.get_lease(token) {
+            let now = clock();
+            let reserve = crate::home::usage::reserve(self, ledger.accounts(), now);
+            let renewal = ledger.renew_or_leave(token, now, ttl_secs, reserve.as_deref());
+            if renewal != Renewal::Lost
+                && let Some(lease) = ledger.get_lease(token)
+            {
                 self.local_leases().renewed(lease);
             }
-            renewed
+            renewal
         };
 
-        if renewed {
+        if renewal != Renewal::Lost {
             self.persist().await?;
         }
 
-        Ok(renewed)
+        Ok(renewal)
     }
 
     /// Releases a live lease by fencing token, persisting and broadcasting on success.
@@ -4469,7 +4464,7 @@ mod tests {
         assert!(futures_util::poll!(&mut renewal).is_pending());
         now.set(lease.expires_at_secs);
         drop(ledger);
-        assert!(!renewal.await.unwrap());
+        assert_eq!(renewal.await.unwrap(), Renewal::Lost);
         assert_eq!(
             state.ledger().read().await.get_lease(lease.token),
             Some(&lease)

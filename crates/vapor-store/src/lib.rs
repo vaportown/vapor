@@ -14,8 +14,6 @@ mod history;
 pub mod landings;
 pub mod local_apps;
 pub mod local_health;
-pub mod mission_effects;
-pub mod mission_shadow;
 pub mod missions;
 pub mod notifications;
 pub mod portable_app;
@@ -23,11 +21,11 @@ mod schema;
 pub mod scrub;
 pub mod session_approval;
 pub mod session_input;
-pub mod session_views;
 pub mod shepherd;
 #[cfg(target_env = "musl")]
 pub mod sqlite_alloc;
 pub mod sqlite_ffi;
+pub mod summaries;
 #[cfg(any(test, feature = "test-template"))]
 mod template;
 pub mod usage_readings;
@@ -74,8 +72,6 @@ impl Device {
 struct StoreInner {
     conn: SqliteConn,
     clock: Device,
-    mission_shadow_host: Option<String>,
-    mission_effects_enabled: bool,
     landing_lookups: Vec<std::sync::Weak<landings::LandingRecipient>>,
 }
 
@@ -119,17 +115,10 @@ impl VaporStore {
     }
 
     fn with_conn(conn: SqliteConn, device_id: &str) -> Self {
-        // Without its witness, the store refuses to start or to confirm a launch that has a
-        // receipt. Everything else works.
-        if session_views::open_witness(&conn).is_err() {
-            let _ = conn.exec_batch("DETACH DATABASE view_witness");
-        }
         Self {
             inner: Arc::new(Mutex::new(StoreInner {
                 conn,
                 clock: Device(normalize_device_hex16(device_id)),
-                mission_shadow_host: None,
-                mission_effects_enabled: false,
                 landing_lookups: Vec::new(),
             })),
         }
@@ -183,6 +172,19 @@ impl VaporStore {
         guard
             .conn
             .with_tx(|conn| write_task(conn, guard.clock.device_hex16(), task))
+    }
+
+    /// Stores a session that is about to start. Its ID must be new: that of a session that was
+    /// removed counts too.
+    pub fn add_task(&self, task: &TaskRecord) -> Result<(), String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            let known = "SELECT 1 FROM core_tasks WHERE id=?1";
+            if !conn.query(known, &[task.id.as_str().into()])?.is_empty() {
+                return Err("a session with this ID already exists".into());
+            }
+            write_task(conn, guard.clock.device_hex16(), task)
+        })
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<TaskRecord>, String> {
@@ -442,6 +444,18 @@ mod tests {
         assert!(!store.remove_task("task-000", 3001).unwrap());
         assert_eq!(store.get_task("task-000").unwrap(), None);
         assert_eq!(store.list_tasks().unwrap().len(), 149);
+    }
+
+    #[test]
+    fn a_new_session_never_takes_the_id_of_another_one() {
+        let store = VaporStore::open_in_memory("host").unwrap();
+        let first = sample_task("task", "First", 1);
+        store.add_task(&first).unwrap();
+        assert!(store.add_task(&sample_task("task", "Second", 2)).is_err());
+        assert_eq!(store.get_task("task").unwrap(), Some(first));
+        store.remove_task("task", 3).unwrap();
+        assert!(store.add_task(&sample_task("task", "Third", 4)).is_err());
+        assert_eq!(store.get_task("task").unwrap(), None);
     }
 
     #[test]

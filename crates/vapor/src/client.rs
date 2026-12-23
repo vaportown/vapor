@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use vapor_core::contracts::{PoolTransport, RoutingPolicy};
+use vapor_core::contracts::{PoolTransport, Renewal, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_os::secrets::Zeroizing;
 use vapor_proto::{
@@ -114,7 +114,6 @@ const RESET_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 fn request_io_timeout(method: &str, path: &str) -> Duration {
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
-        ("POST", "/v1/routing/preview") => ROUTING_PREVIEW_TIMEOUT,
         ("POST", "/v1/dispatch") if path.contains("?beside=") => Duration::from_secs(60),
         ("POST", route)
             if route.starts_with("/v1/accounts/") && route.ends_with("/claim-reset") =>
@@ -137,9 +136,6 @@ fn reset_claim_waits_for_the_provider_without_changing_other_response_deadlines(
     );
     assert_eq!(request_io_timeout("GET", "/v1/snapshot"), IO_TIMEOUT);
 }
-
-// Discovery can use 20 seconds on the host. A paired relay waits 30 seconds.
-const ROUTING_PREVIEW_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn actor_io_timeout(method: &str, path: &str) -> Duration {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
@@ -172,7 +168,6 @@ fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<Stri
         "/v1/history/auto-summaries/models" | "/v1/history/auto-summaries/selection" => {
             "summary model selection"
         }
-        "/v1/routing/review" => "routing review",
         _ => return None,
     };
     let message = match status {
@@ -184,7 +179,6 @@ fn settings_error(path: &str, status: u16, version: Option<&str>) -> Option<Stri
             }).unwrap_or("unknown version");
             format!("The running host ({running}) doesn’t offer {feature}. This CLI is {}. Check `vapor daemon status`. If an update is pending, run `vapor daemon restart` when sessions and jobs are idle.", env!("CARGO_PKG_VERSION"))
         }
-        409 if path == "/v1/routing/review" => "Routing changed or is managed on this host. Run `vapor routing review` before editing.".to_owned(),
         409 => "The summary settings changed or the selected model or effort is unavailable. Check `vapor history auto-summaries status` and `vapor history auto-summaries models`.".to_owned(),
         _ => format!("The host couldn’t confirm {feature}. Check the host and review the settings before trying again."),
     };
@@ -811,6 +805,13 @@ impl std::fmt::Debug for VaporClient {
 }
 
 #[derive(Debug, Serialize)]
+struct AcquireLeaseBody<'a> {
+    #[serde(flatten)]
+    lease: &'a AcquireLeaseRequest,
+    use_reserve: bool,
+}
+
+#[derive(Debug, Serialize)]
 struct RenewLeaseBody {
     token: LeaseToken,
     ttl_secs: u64,
@@ -819,6 +820,8 @@ struct RenewLeaseBody {
 #[derive(Debug, Deserialize)]
 struct RenewLeaseResponse {
     renewed: bool,
+    #[serde(default)]
+    leave: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1497,6 +1500,48 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
             .acquire_lease(req.clone())
+    }
+
+    /// Asks the daemon for a lease. `use_reserve` lets this session use what is left for mission
+    /// managers. The local pool holds nothing back.
+    fn acquire(
+        &self,
+        req: AcquireLeaseRequest,
+        use_reserve: bool,
+    ) -> Result<Option<Lease>, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&AcquireLeaseBody {
+                lease: &req,
+                use_reserve,
+            })
+            .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
+                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
+                        return Ok(None);
+                    }
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/acquire returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.acquire_lease(req);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .acquire_lease(req)
     }
 
     /// Renews a lease (`POST /v1/leases/renew`), falling back locally.
@@ -3042,54 +3087,32 @@ impl PoolTransport for VaporClient {
     }
 
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(&req)
-                .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
-            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
-                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
-                        return Ok(None);
-                    }
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
-                }
-                Ok(resp) => {
-                    return Err(format!(
-                        "vapord /v1/leases/acquire returned HTTP {}",
-                        resp.status
-                    ));
-                }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        return fb.acquire_lease(req);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        self.fallback
-            .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .acquire_lease(req)
+        self.acquire(req, false)
+    }
+
+    fn acquire_reserve(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        self.acquire(req, true)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        Ok(self.renew_or_leave(token, ttl_secs)? != Renewal::Lost)
+    }
+
+    fn renew_or_leave(&self, token: LeaseToken, ttl_secs: u64) -> Result<Renewal, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
                 .map_err(|e| format!("failed to serialize renew request: {e}"))?;
             match self.req_sync(ep, "POST", "/v1/leases/renew", Some(&body)) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.is_empty() {
-                        return Ok(true);
-                    }
-                    if let Ok(parsed) = serde_json::from_slice::<RenewLeaseResponse>(&resp.body) {
-                        return Ok(parsed.renewed);
-                    }
-                    return serde_json::from_slice::<bool>(&resp.body)
-                        .map_err(|e| format!("invalid renew response from vapord: {e}"));
+                    let answer: RenewLeaseResponse = serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid renew response from vapord: {e}"))?;
+                    return Ok(match answer {
+                        RenewLeaseResponse { renewed: false, .. } => Renewal::Lost,
+                        RenewLeaseResponse { leave: true, .. } => Renewal::Leave,
+                        _ => Renewal::Kept,
+                    });
                 }
-                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(false),
+                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(Renewal::Lost),
                 Ok(resp) => {
                     return Err(format!(
                         "vapord /v1/leases/renew returned HTTP {}",
@@ -3098,7 +3121,7 @@ impl PoolTransport for VaporClient {
                 }
                 Err(err) => {
                     if let Some(fb) = &self.fallback {
-                        return fb.renew_lease(token, ttl_secs);
+                        return fb.renew_or_leave(token, ttl_secs);
                     }
                     return Err(err);
                 }
@@ -3107,7 +3130,7 @@ impl PoolTransport for VaporClient {
         self.fallback
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .renew_lease(token, ttl_secs)
+            .renew_or_leave(token, ttl_secs)
     }
 
     fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
@@ -3451,7 +3474,6 @@ impl From<MissionFailure> for String {
 
 const MISSION_COMMANDS: &str = "/v1/missions/commands";
 const REVIEWED_MISSION_COMMANDS: &str = "/v1/missions/commands?reviewed_cwd=true";
-const ROUTING_PREVIEW: &str = "/v1/routing/preview";
 
 // Older hosts return a sentence for a rejected directory. Match known replies
 // exactly and keep arbitrary host or proxy text out of the terminal.
@@ -3461,10 +3483,7 @@ fn mission_project_hint(
     response: &HttpResponse,
 ) -> Option<&'static str> {
     if method != "POST"
-        || !matches!(
-            resource,
-            MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS | ROUTING_PREVIEW
-        )
+        || !matches!(resource, MISSION_COMMANDS | REVIEWED_MISSION_COMMANDS)
         || !matches!(response.status, 400 | 412)
     {
         return None;
@@ -3472,28 +3491,6 @@ fn mission_project_hint(
     #[derive(serde::Deserialize)]
     struct Rejection<'a> {
         error: &'a str,
-    }
-    if resource == ROUTING_PREVIEW {
-        // Earlier hosts answer a rejected preview directory with this plain text.
-        let error = match serde_json::from_slice::<Rejection<'_>>(&response.body) {
-            Ok(rejection) => rejection.error,
-            Err(_) if response.body == b"Select a project on this host" => {
-                "Select a project and its matching directory on this host."
-            }
-            Err(_) => return None,
-        };
-        return match (response.status, error) {
-            (400, "Select a project and its matching directory on this host.") => Some(
-                "Run `vapor routing preview taste` from a Git project directly under ~/src or a folder open in Rex, or pass `--project NAME --cwd PATH` for one.",
-            ),
-            (400, "Choose an absolute project directory.") => {
-                Some("Pass `--project NAME --cwd PATH` with an absolute folder path on the host.")
-            }
-            (400, "The project directory is unavailable." | "Choose a project directory.") => {
-                Some("The project folder is unavailable. Check the `--cwd` path on the host.")
-            }
-            _ => None,
-        };
     }
     let rejection: Rejection<'_> = serde_json::from_slice(&response.body).ok()?;
     match (response.status, rejection.error) {
@@ -4181,11 +4178,6 @@ exit 1
                 .unwrap()
                 .contains("status")
         );
-        assert!(
-            settings_error("/v1/routing/review", 409, None)
-                .unwrap()
-                .contains("routing review")
-        );
         assert!(settings_error("/v2/missions", 404, None).is_none());
     }
 
@@ -4754,6 +4746,65 @@ exit 1
         );
     }
 
+    /// What a client sends for one request, and what it makes of the daemon's `answer`.
+    async fn exchange<T: Send + 'static>(
+        answer: &str,
+        ask: impl FnOnce(VaporClient) -> T + Send + 'static,
+    ) -> (String, T) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = VaporClient::new(&url, None).unwrap();
+        let asks = tokio::task::spawn_blocking(move || ask(client));
+        let mut daemon = accept_tcp_bounded(&listener).await;
+        let mut sent = Vec::new();
+        while !sent.ends_with(b"}") {
+            assert!(daemon.read_buf(&mut sent).await.unwrap() > 0);
+        }
+        let length = answer.len();
+        let head =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        daemon.write_all((head + answer).as_bytes()).await.unwrap();
+        drop(daemon);
+        (String::from_utf8(sent).unwrap(), asks.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_renewal_says_when_only_the_managers_reserve_is_left() {
+        for (answer, renewal) in [
+            // The daemon can be of an earlier version.
+            (r#"{"renewed":true}"#, Renewal::Kept),
+            (r#"{"renewed":true,"leave":false}"#, Renewal::Kept),
+            (r#"{"renewed":true,"leave":true}"#, Renewal::Leave),
+            (r#"{"renewed":false,"leave":false}"#, Renewal::Lost),
+        ] {
+            let renew = |client: VaporClient| client.renew_or_leave(LeaseToken(7), 60);
+            assert_eq!(exchange(answer, renew).await.1, Ok(renewal), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_person_can_let_a_session_use_the_managers_reserve() {
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("one".into()),
+            host_id: HostId("here".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let asks = request.clone();
+        let (sent, _) = exchange("null", |client| client.acquire_reserve(asks)).await;
+        assert!(sent.contains(r#""session_id":"one""#) && sent.contains(r#""use_reserve":true"#));
+        let (sent, _) = exchange("null", |client| {
+            PoolTransport::acquire_lease(&client, request)
+        })
+        .await;
+        assert!(sent.contains(r#""use_reserve":false"#));
+    }
+
     #[test]
     fn local_pool_store_persists_and_implements_pool_transport() {
         let dir = tempfile::tempdir().unwrap();
@@ -4813,7 +4864,6 @@ exit 1
             VaporClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let command = "/v1/missions/commands";
         let reviewed = "/v1/missions/commands?reviewed_cwd=true";
-        let preview = "/v1/routing/preview";
         let mismatch = r#"{"error":"Select a project and its matching directory on this host."}"#;
         let changed = r#"{"error":"The Mission project directory changed."}"#;
         let generic = "The host could not complete the Mission request.";
@@ -4855,32 +4905,6 @@ exit 1
             (command, 412, mismatch, generic),
             ("/v1/fuel-pools/commands", 400, mismatch, generic),
             (command, 409, mismatch, "Read its current state"),
-            (preview, 400, mismatch, "--project NAME --cwd PATH"),
-            (
-                preview,
-                400,
-                "Select a project on this host",
-                "--project NAME --cwd PATH",
-            ),
-            (
-                preview,
-                400,
-                r#"{"error":"Choose an absolute project directory."}"#,
-                "absolute",
-            ),
-            (
-                preview,
-                400,
-                r#"{"error":"The project directory is unavailable."}"#,
-                "--cwd",
-            ),
-            (
-                preview,
-                400,
-                "Select a project on this host /private/untrusted",
-                generic,
-            ),
-            (preview, 412, mismatch, generic),
         ] {
             let serve = async {
                 let mut stream = accept_tcp_bounded(&listener).await;
@@ -4947,53 +4971,6 @@ exit 1
                 )
             );
             assert!(result.unwrap_err().contains(expected));
-        }
-    }
-
-    #[tokio::test]
-    async fn slow_routing_preview_outlasts_an_ordinary_relay_request() {
-        use tokio::io::AsyncBufReadExt;
-
-        for (method, resource, should_complete) in [
-            ("POST", "/v1/routing/preview", true),
-            ("GET", "/v1/routing/preferences", false),
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/api/relay", listener.local_addr().unwrap());
-            let client = VaporClient::new(&url, None).unwrap();
-            let call = tokio::spawn(async move {
-                client
-                    .mission_request::<bool>(method, resource, Some("studio"), None)
-                    .await
-            });
-            let mut stream = accept_tcp_bounded(&listener).await;
-            let mut first_line = String::new();
-            tokio::io::BufReader::new(&mut stream)
-                .read_line(&mut first_line)
-                .await
-                .unwrap();
-            assert_eq!(
-                first_line,
-                format!("{method} /api/relay{resource}?host_id=studio HTTP/1.1\r\n")
-            );
-
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(23)).await;
-            tokio::task::yield_now().await;
-            tokio::time::resume();
-            if should_complete {
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntrue")
-                    .await
-                    .unwrap();
-            }
-            drop(stream);
-            let result = call.await.unwrap();
-            if should_complete {
-                assert!(result.unwrap());
-            } else {
-                assert!(result.unwrap_err().contains("timed out"));
-            }
         }
     }
 

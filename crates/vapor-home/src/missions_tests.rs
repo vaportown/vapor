@@ -3,7 +3,7 @@
 
 use super::*;
 use proptest::prelude::*;
-use vapor_proto::home::{Client, Effort, Family, Group, LogLine, Role};
+use vapor_proto::home::{Client, Effort, Family, Group, LogKind, LogLine, Role};
 
 /// Tuesday, 22 December 2026, 18:00 UTC.
 const NOW: u64 = 1_797_962_400;
@@ -15,6 +15,9 @@ fn cx(width: u16) -> Cx {
         focused: true,
         now: NOW,
         utc_offset: 0,
+        room: None,
+        tiles: false,
+        beside: None,
     }
 }
 
@@ -212,7 +215,7 @@ fn a_phone_shows_the_state_or_the_next_check() {
     let until = Some(NOW + 40 * 3_600);
     home.missions[2].state = MissionState::WaitingForUsage { until };
     let shown = draw(&part, &home, 38);
-    assert!(shown.contains("◆ Docs  until Thu 10am\n"), "{shown}");
+    assert!(shown.contains("◇ Docs  until Thu 10am\n"), "{shown}");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 //! Which local process is on the other end of a connection, and whose descendant it
 //! is. This is attribution among processes of the same user, not proof of who sent a
-//! request: a process can leave the tree it was started in.
+//! request: a process can leave the tree and the terminal session it was started in.
 //!
 //! - A Unix socket's peer comes from the socket itself (the caller asks its stream).
 //! - A loopback TCP client is found by the socket it holds: on Linux through
@@ -136,21 +136,76 @@ pub use windows::descends_from;
 /// line of parents cannot be read to the top.
 #[cfg(not(windows))]
 pub fn descends_from(pid: u32, ancestors: &[u32]) -> Option<bool> {
+    climb(pid, parent_pid, |at| ancestors.contains(&at))
+}
+
+/// Whether process `pid` belongs to one of these wrappers: it runs under one, or its terminal
+/// session or that of a program above it began under one. A program that outlives the one that
+/// started it stays in its terminal session. `None` when that can't be told, also when the
+/// program that began the terminal session of `pid` has ended.
+pub fn belongs_to(pid: u32, wrappers: &[u32]) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        belongs(pid, wrappers, parent_pid, session_leader)
+    }
+    #[cfg(not(unix))]
+    {
+        descends_from(pid, wrappers)
+    }
+}
+
+/// Whether `found` holds for `pid` or for a process above it, or `None` when the line of
+/// parents can't be read to the top.
+#[cfg(not(windows))]
+fn climb(
+    pid: u32,
+    parent: impl Fn(u32) -> Option<u32>,
+    found: impl Fn(u32) -> bool,
+) -> Option<bool> {
     let mut at = pid;
     for _ in 0..256 {
-        if ancestors.contains(&at) {
+        if found(at) {
             return Some(true);
         }
         if at <= 1 {
             return Some(false);
         }
-        let parent = parent_pid(at)?;
+        let parent = parent(at)?;
         if parent == at {
             return Some(false);
         }
         at = parent;
     }
     None
+}
+
+/// The rule of [`belongs_to`]. `leader` gives the process that began a terminal session.
+#[cfg(unix)]
+fn belongs(
+    pid: u32,
+    wrappers: &[u32],
+    parent: impl Fn(u32) -> Option<u32>,
+    leader: impl Fn(u32) -> Option<u32>,
+) -> Option<bool> {
+    // Linux gives 0 for a sender in another container.
+    if pid == 0 {
+        return None;
+    }
+    let runs_under = |at| climb(at, &parent, |at| wrappers.contains(&at)) == Some(true);
+    if climb(pid, &parent, |at| {
+        wrappers.contains(&at) || leader(at).is_some_and(runs_under)
+    })? {
+        return Some(true);
+    }
+    let first = leader(pid)?;
+    (first <= 1 || parent(first).is_some()).then_some(false)
+}
+
+#[cfg(unix)]
+fn session_leader(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // SAFETY: getsid only looks the process up.
+    u32::try_from(unsafe { libc::getsid(pid) }).ok()
 }
 
 /// The process holding the client end of a loopback TCP connection to `server` from
@@ -476,6 +531,78 @@ mod tests {
         assert_eq!(descends_from(me, &[me]), Some(true));
         assert_eq!(descends_from(1, &[me]), Some(false));
         assert_eq!(descends_from(me, &[]), Some(false));
+        assert_eq!(belongs_to(me, &[parent]), Some(true));
+        assert_eq!(belongs_to(1, &[me]), Some(false));
+    }
+
+    #[test]
+    fn a_program_belongs_to_the_wrapper_whose_terminal_session_it_keeps() {
+        // Each process with its parent and the leader of its terminal session.
+        let table = [
+            (1, 0, 1),
+            (10, 1, 10),
+            (20, 10, 20), // the person's shell
+            (21, 20, 20),
+            (30, 10, 30), // a wrapper
+            (31, 30, 31), // its client
+            (32, 31, 32), // a shell of the client
+            (33, 32, 32),
+            (34, 1, 31), // left behind by the client
+            (35, 1, 32), // left behind by the client's shell
+            (36, 35, 36),
+            (37, 1, 99), // the leader has ended
+            (38, 99, 38),
+            (39, 1, 1),   // an app
+            (40, 20, 40), // another wrapper, in the person's shell
+            (41, 40, 41),
+        ];
+        let row = |pid| table.iter().find(|row| row.0 == pid);
+        let parent = |pid| row(pid).map(|row| row.1);
+        let leader = |pid| row(pid).map(|row| row.2);
+        let whose = |pid| belongs(pid, &[30, 40], parent, leader);
+        for pid in 30..=36 {
+            assert_eq!(whose(pid), Some(true), "{pid}");
+        }
+        assert_eq!(whose(41), Some(true));
+        for pid in [1, 10, 20, 21, 39] {
+            assert_eq!(whose(pid), Some(false), "{pid}");
+        }
+        for pid in [0, 37, 38, 50] {
+            assert_eq!(whose(pid), None, "{pid}");
+        }
+        assert_eq!(belongs(34, &[40], parent, leader), Some(false));
+    }
+
+    #[test]
+    fn a_program_left_behind_still_belongs_to_the_wrapper_of_its_client() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut client = Command::new("sh");
+        // The shell waits for the inner one, which leaves its program behind.
+        client.args(["-c", "(sleep 1000 >&- & echo $!); echo; exec cat"]);
+        client.stdin(Stdio::piped()).stdout(Stdio::piped());
+        // SAFETY: setsid is safe between fork and exec.
+        unsafe {
+            client.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut client = client.spawn().unwrap();
+        let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+        let left = lines.next().unwrap().unwrap().parse::<u32>().unwrap();
+        lines.next().unwrap().unwrap();
+
+        let me = std::process::id();
+        assert_eq!(belongs_to(left, &[me]), Some(true));
+        assert_eq!(belongs_to(left, &[client.id()]), Some(true));
+        assert_eq!(belongs_to(left, &[]), Some(false));
+        client.kill().unwrap();
+        client.wait().unwrap();
+        assert_ne!(belongs_to(left, &[]), Some(false));
+        // SAFETY: this signals the program that this test started.
+        unsafe { libc::kill(left as libc::pid_t, libc::SIGKILL) };
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

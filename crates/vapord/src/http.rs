@@ -18,7 +18,7 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
-use vapor_core::RemoveAccountError;
+use vapor_core::{RemoveAccountError, Renewal};
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
@@ -51,6 +51,16 @@ impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<DaemonState> for
     }
 }
 
+/// Request payload for `POST /v1/leases/acquire`.
+#[derive(Debug, Deserialize)]
+struct AcquireLease {
+    #[serde(flatten)]
+    lease: AcquireLeaseRequest,
+    /// The person lets this session use what is left for mission managers.
+    #[serde(default)]
+    use_reserve: bool,
+}
+
 /// Request payload for `POST /v1/leases/renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseRequest {
@@ -62,6 +72,9 @@ pub struct RenewLeaseRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseResponse {
     pub renewed: bool,
+    /// Only a mission manager's reserve is left. The session finishes its turn, then waits.
+    #[serde(default)]
+    pub leave: bool,
 }
 
 /// Request payload for `POST /v1/leases/release`.
@@ -735,10 +748,10 @@ struct LeaseCaller(bool);
 async fn acquire_lease(
     State(state): State<DaemonState>,
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
-    Json(req): Json<AcquireLeaseRequest>,
+    Json(ask): Json<AcquireLease>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
     state
-        .acquire_from(req, local)
+        .acquire_from(ask.lease, local, ask.use_reserve)
         .await
         .map(Json)
         .map_err(internal_error)
@@ -748,11 +761,14 @@ async fn renew_lease(
     State(state): State<DaemonState>,
     Json(req): Json<RenewLeaseRequest>,
 ) -> Result<Json<RenewLeaseResponse>, (StatusCode, String)> {
-    let renewed = state
+    let renewal = state
         .renew_lease(req.token, req.ttl_secs)
         .await
         .map_err(internal_error)?;
-    Ok(Json(RenewLeaseResponse { renewed }))
+    Ok(Json(RenewLeaseResponse {
+        renewed: renewal != Renewal::Lost,
+        leave: renewal == Renewal::Leave,
+    }))
 }
 
 async fn release_lease(
@@ -1276,6 +1292,58 @@ mod tests {
         assert_ne!(rows[0].label, rows[1].label);
     }
 
+    /// The wrapper of a session that began under an earlier version sends and reads less.
+    #[tokio::test]
+    async fn a_session_uses_what_is_left_for_managers_only_when_the_person_lets_it() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = json!({
+            "id": "codex:a", "label": "a", "provider": "codex", "readiness": "ready",
+            "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+            "usage": {
+                "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                "weekly": {
+                    "used": 9_500, "resets_at_secs": now + 90_000, "window_secs": 604_800,
+                },
+            },
+        });
+        let login = serde_json::from_value(login).unwrap();
+        state.upsert_account(login).await.unwrap();
+        state.mission_memory().note(true, 0);
+        let post = |path: &str, body: &Value| {
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = router(state.clone()).oneshot(request);
+            async {
+                let bytes = to_bytes(answer.await.unwrap().into_body(), 4096)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let mut ask = json!({
+            "session_id": "one", "host_id": "here", "provider": "codex", "tier": "standard",
+            "exclude_accounts": [], "allow_model_fallback": false,
+            "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 60,
+        });
+        assert_eq!(post("/v1/leases/acquire", &ask).await, Value::Null);
+        ask["use_reserve"] = true.into();
+        let lease = post("/v1/leases/acquire", &ask).await;
+        assert_eq!(lease["account_id"], "codex:a");
+        let renew = json!({"token": lease["token"], "ttl_secs": 60});
+        for on in [true, false] {
+            state.mission_memory().note(on, 0);
+            let answer = post("/v1/leases/renew", &renew).await;
+            assert_eq!(answer, json!({"renewed": true, "leave": on}));
+        }
+    }
+
     #[tokio::test]
     async fn a_remote_listener_starts_no_chosen_model() {
         use tower::ServiceExt;
@@ -1334,10 +1402,7 @@ mod tests {
             "/v1/sessions/adopt",
             "/v1/sessions/recover-rex",
             "/v1/history/session-summaries",
-            "/v1/history/plan",
-            "/v1/history/apply",
             "/v1/history/forget",
-            "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
             "/v1/mission",

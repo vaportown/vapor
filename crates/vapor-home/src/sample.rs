@@ -5,8 +5,8 @@
 
 use vapor_proto::home::{
     Answer, Chapter, Choice, Client, Effort, Family, Group, Home, LogKind, LogLine, Login,
-    LoginState, Mission, MissionState, Model, ModelRow, Need, NeedKind, Outlook, Place, Reply, Rex,
-    Role, Room, Secs, Session, SessionState, Target, Window,
+    LoginState, Mission, MissionState, Model, ModelRow, Need, NeedKind, Outlook, Place, Recent,
+    Reply, Rex, Role, Room, Secs, Session, SessionState, Target, Window,
 };
 
 /// Thursday, 24 December 2026, 3:20pm UTC.
@@ -45,6 +45,7 @@ pub fn busy() -> Home {
         chapters,
         needs: needs(),
         missions,
+        recent: recent(),
         ..quiet()
     }
 }
@@ -284,6 +285,11 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
         chapter("s13", 5, "Locking", "One writer for each file."),
     ];
     (sessions, chapters)
+}
+
+/// What the sessions of the busy day did last.
+fn recent() -> Vec<Recent> {
+    serde_json::from_str(include_str!("sample/recent.json")).expect("the file has this shape")
 }
 
 fn needs() -> Vec<Need> {
@@ -589,6 +595,9 @@ mod tests {
         assert_eq!(home.missions.len(), 5);
         for need in &home.needs {
             assert!(home.session(need.session.as_ref().unwrap()).is_some());
+        }
+        for session in own {
+            assert!(home.recent(&session.id).is_some(), "{}", session.title);
         }
         assert_eq!(first_run().usage.outlook, Outlook::NotSetUp);
     }

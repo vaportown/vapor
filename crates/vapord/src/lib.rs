@@ -21,7 +21,6 @@ mod home;
 pub mod http;
 pub mod inbox;
 pub mod landing;
-mod mission_shadow;
 mod missions;
 mod presence;
 mod prompt_history;
@@ -29,6 +28,7 @@ mod session_approval;
 mod shared_pass;
 pub mod shepherd;
 mod signins;
+mod summary_writer;
 
 #[cfg(test)]
 #[must_use]
