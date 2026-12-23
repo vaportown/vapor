@@ -231,6 +231,30 @@ fn no_row_moves_while_the_choice_changes() {
     }
 }
 
+#[test]
+fn an_empty_prompt_leads_to_the_page_of_keys() {
+    let mut screen = screen(Prompt::default(), first(crate::sample::busy()));
+    screen.resize(104, 40);
+    let hint = |screen: &mut Screen| {
+        let tap = Some(Tap(Hit::Keys.tap()));
+        screen.frame().rows.iter().find_map(|row| {
+            let spot = row.spots.iter().find(|spot| spot.tap == tap)?;
+            Some((spot.x, row.y))
+        })
+    };
+    let at = hint(&mut screen);
+    screen.input(Input::Key(keys("x")[0]), 2_000);
+    assert_eq!(hint(&mut screen), None, "a `?` is a letter there");
+    screen.input(Input::Key(keys("back")[0]), 4_000);
+    assert_eq!(hint(&mut screen), at);
+    let (col, row) = at.unwrap();
+    screen.input(Input::Tap { col, row }, 6_000);
+    let spots = screen.frame().rows.iter().flat_map(|row| &row.spots);
+    let page = "start a session";
+    let mut words = spots.filter(|s| matches!(&s.what, What::Words(t, _) if t.as_str() == page));
+    assert!(words.next().is_some());
+}
+
 /// What somebody does between two words.
 #[derive(Debug, Clone)]
 enum Does {

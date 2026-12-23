@@ -1237,14 +1237,19 @@ impl Part for Prompt {
             return ends::foot_of_started(choice, *stood_in, id, home, cx);
         }
         let pick = self.shown(home);
-        match &self.under {
+        let mut foot = match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
             Under::Nothing if !cx.tall => {
                 let keys = ends::of_prompt(cx, self.voice.hears());
                 ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
             }
             _ => ends::foot(&pick, home, cx, enter, open),
+        };
+        // A `?` is a letter everywhere else in the prompt.
+        if self.free() {
+            foot.right.insert(0, ends::all_keys());
         }
+        foot
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -1380,6 +1385,7 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Start => return self.start(home, cx),
+            Hit::Keys => return Did::And(Then::Keys),
             Hit::Open | Hit::Undo | Hit::Speak | Hit::Pick(_) => {}
         }
         Did::Done

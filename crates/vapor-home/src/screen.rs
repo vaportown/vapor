@@ -2109,6 +2109,7 @@ impl Screen {
                 }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
+                Then::Keys => self.help = Some(Scroll::default()),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),
             }
         }

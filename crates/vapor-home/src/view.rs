@@ -530,6 +530,8 @@ pub enum Then {
     Say(String),
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].
     Edit(String),
+    /// Show the page with every key.
+    Keys,
     Quit,
 }
 

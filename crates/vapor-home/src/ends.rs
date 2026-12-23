@@ -410,6 +410,12 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     undo.into_iter().chain([does]).collect()
 }
 
+/// Leads to the page with every key, as long as nothing else needs the room.
+pub(crate) fn all_keys() -> Token {
+    let words = Token::new(Tone::Dim, "? keys").tap(Hit::Keys.tap());
+    words.or(1, "")
+}
+
 /// The keys while somebody speaks, and what Enter starts, which the heading doesn't say then.
 pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home) -> Foot {
     let choice = pick.choice(home);
