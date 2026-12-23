@@ -178,6 +178,28 @@ fn answer(number: u64) -> HomeReply {
     }
 }
 
+// [screen.widths]
+#[test]
+fn the_prompt_the_choice_and_the_answers_fit() {
+    for cols in [40, 60, 80] {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(cols, 24);
+        let home = HomeEvent::All(Box::new(sample::busy()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        let prompt = "Fix the flaky upload test";
+        screen.input(Input::Paste(prompt.into()), 1_000);
+        let choice = ["Claude  Opus  high", "api"];
+        let answers = ["Allow once", "Reject", "Later", "Open"];
+        let text = Canvas::new(screen.frame(), 24, &Theme::default())
+            .grid
+            .text();
+        for words in [prompt].iter().chain(&choice).chain(&answers) {
+            assert!(text.contains(words), "{words} at {cols}\n{text}");
+        }
+    }
+}
+
 proptest! {
     // Each of these draws up to thirty whole screens.
     #![proptest_config(ProptestConfig::with_cases(48))]
@@ -198,8 +220,10 @@ proptest! {
         let mut painter = Painter::new(theme);
         let mut terminal = VtScreen::new(24, 80, 0);
         let (mut ms, mut version) = (1_000, 1);
+        let mut so_far = Vec::new();
         screen.clock(sample::NOW, 3_600);
         for act in std::iter::once(Act::Day(first)).chain(acts) {
+            so_far.insert(0, act.clone());
             match act {
                 Act::Key(key) => screen.input(Input::Key(key), ms),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
@@ -235,7 +259,9 @@ proptest! {
             let shown = Canvas::new(frame, rows, &theme).grid.text();
             if cols >= 20 && rows >= 8 && !wheel && !empty {
                 let main = frame.main().map(|i| frame.rows[i].which);
-                prop_assert_eq!(main, Some(focus), "the highlight is in view\n{}", shown);
+                // One line, because the check prints no more than that.
+                let last = format!("{cols}x{rows}, last first: {so_far:?}");
+                prop_assert_eq!(main, Some(focus), "the highlight is in view, {}\n{}", last, shown);
             }
             let bytes = painter.draw(frame, rows, ms);
             let control = only_ours(&bytes, pictures).chars().find(|c| c.is_control());
