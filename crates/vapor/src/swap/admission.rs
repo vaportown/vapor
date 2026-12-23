@@ -110,7 +110,7 @@ pub(super) fn wait_for_replacement_admission(
         if ended.is_none() && !matches!(rep.child.try_wait(), Ok(None)) {
             ended = Some(now);
         }
-        let ready_by = drew.map_or(begun + SLOWEST_START, |_| begun + timeout) + looked_up;
+        let ready_by = drew.map_or(begun + SLOWEST_START, |at| at + timeout) + looked_up;
         let deadline = ended.map_or(ready_by, |at| ready_by.min(at + LAST_WORDS));
         if now >= deadline {
             let recognized = view.folder_question.is_some() || view.account_copy.is_some();

@@ -19,8 +19,10 @@ pub(super) struct Turn(Option<File>);
 /// most often, so it comes next. Nobody types in a mission's workers, and they come last.
 pub(super) fn pause(last_key: Option<Duration>) -> Duration {
     Duration::from_millis(match last_key.map(|ago| ago.as_secs() / 60) {
-        Some(_) => 50,
-        None => 50,
+        Some(0..10) => 50,
+        Some(10..120) => 200,
+        Some(_) => 500,
+        None => 1_000,
     })
 }
 
