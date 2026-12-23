@@ -733,6 +733,7 @@ fn a_search_returns_the_best_fifty() {
 
 // ---- Titles ----
 
+// [sessions.chapters]
 #[tokio::test]
 async fn the_first_chapter_names_a_session() {
     let book = Book::new();
