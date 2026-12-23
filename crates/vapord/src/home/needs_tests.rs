@@ -65,9 +65,9 @@ fn prompts(state: &DaemonState, session: &str, words: Option<&str>) {
     });
 }
 
-/// Opens a record as `vapor ask` does.
-fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
-    let content = Content {
+/// What a program declares with `vapor ask`.
+fn content(title: &str, session: Option<&str>, request: &str) -> Content {
+    Content {
         kind: Kind::NeedsYou,
         need: Some(Asks::Question),
         origin: Origin {
@@ -84,7 +84,12 @@ fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request
             session: session.map(str::to_owned),
             ..Refs::default()
         },
-    };
+    }
+}
+
+/// Opens a record as `vapor ask` does.
+fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
+    let content = content(title, session, request);
     let id = fresh_id().unwrap();
     let w = Write {
         host: &state.host_id().0,
@@ -309,7 +314,7 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
 
 #[test]
 fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
-    let offers = |json: &str| reply(Some(&serde_json::from_str(json).unwrap()));
+    let offers = |json: &str| reply(&content("Go?", None, json));
     assert_eq!(offers(TEXT), wire::Reply::Text);
     let several = CHOICE
         .replace("\"choice\"", "\"multi\"")
@@ -317,11 +322,40 @@ fn a_request_offers_other_words_or_a_way_to_dismiss_it() {
     assert!(matches!(offers(&several), wire::Reply::Several { .. }));
     let own_words = CHOICE.replace("dismiss", "reply");
     assert_eq!(labels(&offers(&own_words)), ["Redis", "Postgres", "Other…"]);
+    // Nobody can choose from options that the request doesn't let them choose.
+    let no_choice = CHOICE.replace("\"choose\"", "\"open\"");
+    assert_eq!(labels(&offers(&no_choice)), ["Dismiss"]);
+    let mut other = content("Go?", None, TEXT);
+    other.request = Some(Request::open_only());
+    assert_eq!(reply(&other), wire::Reply::Pane);
+    other.request = None;
+    assert_eq!(reply(&other), wire::Reply::Pane);
+}
+
+#[test]
+fn an_answer_that_vapor_knows_is_called_what_it_does() {
+    let offers = |json: &str| reply(&content("Go?", None, json));
+    for action in record::ACTION_IDS {
+        let one = json!({"answer_path": "mailbox", "actions": [{"id": action, "label": "Theirs"}]});
+        let reply = offers(&one.to_string());
+        assert!(!labels(&reply).contains(&"Theirs"), "{action}");
+    }
+    // Options of the asker's own stay out of a list with one of Vapor's answers.
+    let mixed = r#"{"answer": {"kind": "choice", "options": ["Reject", "Go on"]},
+        "answer_path": "mailbox", "actions": [{"id": "choose", "label": "Choose"},
+        {"id": "allow_once", "label": "Reject"}, {"id": "reject_once", "label": "Allow once"}]}"#;
+    let wire::Reply::One { answers } = offers(mixed) else {
+        panic!("one answer");
+    };
+    let shown: Vec<_> = answers.iter().map(|a| (&*a.id, &*a.label)).collect();
+    assert_eq!(shown, [(ALLOW, "Allow once"), (REJECT, "Reject")]);
+
     let renew = r#"{"answer_path": "mailbox", "actions": [{"id": "dismiss", "label": "Dismiss"},
         {"id": "approve", "label": "Renew sign-in"}]}"#;
-    assert_eq!(labels(&offers(renew)), ["Renew sign-in", "Dismiss"]);
-    assert_eq!(reply(Some(&Request::open_only())), wire::Reply::Pane);
-    assert_eq!(reply(None), wire::Reply::Pane);
+    assert_eq!(labels(&offers(renew)), ["Approve", "Dismiss"]);
+    let mut ours = content("Go?", None, renew);
+    ours.origin.signal = "daemon".into();
+    assert_eq!(labels(&reply(&ours)), ["Renew sign-in", "Dismiss"]);
 }
 
 #[tokio::test]

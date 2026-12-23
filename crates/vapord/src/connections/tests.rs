@@ -79,6 +79,43 @@ async fn a_request_from_inside_a_running_session_is_refused() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+// The program that asks is this test, and its session's wrapper is the process above it.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_program_of_the_session_acts_in_its_name() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = listener.local_addr().unwrap();
+    let socket = std::net::TcpStream::connect(server).unwrap();
+    let client = socket.local_addr().unwrap();
+    let held = Peer::Tcp { server, client };
+    let me = Peer::Process(std::process::id());
+    let state = daemon_with_a_session(std::os::unix::process::parent_id()).await;
+    let record = state.task_id_for_session("wrapper-1").unwrap();
+    for session in ["wrapper-1", &record] {
+        let from = |peer| from_session(&state, peer, session).is_ok();
+        assert!(
+            from(Some(me)) && from(Some(held)) && from(None),
+            "{session}"
+        );
+        assert!(!from(Some(Peer::Process(1))) && !from(Some(Peer::Unknown)));
+    }
+    assert!(from_session(&state, Some(me), "wrapper-2").is_err());
+
+    // A session next to this one, whose wrapper is another program.
+    let mut other = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let state = daemon_with_a_session(other.id()).await;
+    assert_eq!(wrapper(&state, "wrapper-1"), Some(other.id()));
+    assert!(from_session(&state, Some(me), "wrapper-1").is_err());
+    assert!(from_session(&state, Some(held), "wrapper-1").is_err());
+    // Its wrapper ended, so nothing runs in it any more.
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(wrapper(&state, "wrapper-1"), None);
+}
+
 // A request names its process to spare the daemon a search. An agent can write any name.
 #[cfg(unix)]
 #[tokio::test]
