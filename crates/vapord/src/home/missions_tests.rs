@@ -110,7 +110,7 @@ async fn looking_at_an_archived_mission_starts_nothing() {
         assert_eq!(chat(&state, open.clone()).await.unwrap(), own);
         let now = shown();
         assert_eq!((now.state, now.next_check), (MissionState::Paused, None));
-        assert!(now.status.contains("vapor mission resume"), "{now:?}");
+        assert!(now.status.contains("so it is paused"), "{now:?}");
     }
     assert_eq!(chat(&state, "other".into()).await.unwrap(), "other");
 }
