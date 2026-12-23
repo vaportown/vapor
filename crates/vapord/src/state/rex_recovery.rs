@@ -640,7 +640,8 @@ mod tests {
             let mut task = state.get_task("original").unwrap();
             task.facets.insert(ENDED.into(), json!(Ended::Closed));
             state.hold_tasks().upsert(task);
-            let rex = fake.serve(groups(), willing);
+            // A pane that Rex shows again wasn't closed after all.
+            let rex = fake.serve(json!([]), willing);
             until(&state, Rex::Connected).await;
             state.reap_dead_tasks().await.unwrap();
             if let Some(job) = state.recover_lost_sessions() {
