@@ -539,7 +539,10 @@ impl Queue {
     }
 
     fn ticks(&self, need: &Need) -> &[usize] {
-        self.ticked.get(&version(need)).map_or(&[], Vec::as_slice)
+        self.ticked
+            .get(&version(need))
+            .filter(|picks| picks.iter().all(|&n| ticks(need, n)))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
@@ -1381,7 +1384,7 @@ impl Part for Queue {
                 writing: self.writing,
                 open: self.open,
             });
-        if place.is_none() && self.finished.is_empty() {
+        if place.is_none() && self.finished.is_empty() && self.ticked.is_empty() {
             return written;
         }
         let finished: Vec<_> = self
@@ -1389,7 +1392,8 @@ impl Part for Queue {
             .iter()
             .map(|(title, field)| (title, field.save()))
             .collect();
-        serde_json::json!({ "written": written, "place": place, "finished": finished })
+        let ticked: Vec<_> = self.ticked.iter().collect();
+        serde_json::json!({ "written": written, "place": place, "finished": finished, "ticked": ticked })
     }
 
     fn restore(&mut self, mut saved: Value) {
@@ -1410,6 +1414,11 @@ impl Part for Queue {
                     let mut field = Field::default();
                     field.restore(saved);
                     self.finished.push_back((title, field));
+                }
+            }
+            if let Ok(ticked) = serde_json::from_value::<Vec<_>>(saved["ticked"].take()) {
+                for (version, picks) in ticked {
+                    self.ticked.insert(version, picks);
                 }
             }
             saved = saved["written"].take();

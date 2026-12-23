@@ -425,8 +425,13 @@ fn ticks_go_together_with_the_persons_own_words() {
     let both = answer("checks", Given::Text("Unit tests\nA".into()));
     let mut queue = entered(&home);
     press(&mut queue, &home, &own);
-    assert!(draw(&queue, &home, WIDE).contains("✓ Unit tests    · Lint   [Other…]"));
-    assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
+    let mut restored = Queue::default();
+    restored.restore(queue.save());
+    restored.changed(&home, &cx(WIDE));
+    for mut queue in [queue, restored] {
+        assert!(draw(&queue, &home, WIDE).contains("✓ Unit tests    · Lint   [Other…]"));
+        assert_eq!(press(&mut queue, &home, &[Code::Enter]), both);
+    }
 
     // "Send" is about everything on the screen too.
     let mut queue = entered(&home);
