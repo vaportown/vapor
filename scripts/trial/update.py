@@ -59,6 +59,8 @@ class Person:
                 raise Skip("these programs were built with debug assertions, and then no session moves into an update")
         self.home, self.old, self.target, self.system, self.screens = home, since, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
+        if since.startswith("0.7."):
+            home.set("folds", False)  # It never sends a text that its client draws as a label, and here its program goes on until its session moves.
         # The programs under test become a release. Until the update, only Rex is there.
         programs, web = home.x / "programs", home.x / "web"
         programs.mkdir()

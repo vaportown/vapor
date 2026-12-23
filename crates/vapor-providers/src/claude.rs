@@ -3130,9 +3130,13 @@ mod tests {
         );
         let all = format!("{first}{last}");
         write_at(&conversation_path(&src, cwd, id), &all, 4_000);
-        write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
-        place_conversation(&src, &dst, cwd, id, 78).unwrap();
-        assert_eq!(fs::read_to_string(&placed).unwrap(), all);
+        let refusal = said("2026-12-23T10:00:00.000Z").replace("user", "assistant");
+        let refusal = refusal.replace('}', r#","isApiErrorMessage":true}"#);
+        for (now, own) in [(78, "{\"type\":\"mode\"}\n"), (79, &refusal)] {
+            write_at(&placed, &format!("{first}{own}"), 5_000);
+            place_conversation(&src, &dst, cwd, id, now).unwrap();
+            assert_eq!(fs::read_to_string(&placed).unwrap(), all, "{own}");
+        }
     }
 
     /// Some people let several logins share their conversations: `projects` is a link there.

@@ -80,7 +80,7 @@ def choice(args):
     return model, effort
 
 
-PORTS = itertools.count(20_000 + os.getpid() * 4 % 12_000)
+PORTS = itertools.count(int(os.environ.get("VAPOR_TRIAL_PORT") or 20_000 + os.getpid() * 4 % 12_000))
 
 
 def free_port():
