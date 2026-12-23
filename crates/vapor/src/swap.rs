@@ -7657,15 +7657,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|_| self.config.provider != ProviderKind::Antigravity)
             .or_else(|| self.first_login().filter(|_| initial));
         let (mut own, mut at_limit) = (own_login.clone(), false);
+        // How many sessions worked on the login that a move goes to when it looked, and the
+        // login that the pool refused last.
+        let (mut at_work, mut refused) = (0, None);
+        // Before a session leaves its client, the daemon reads the full logins of that client
+        // once more. One of them can have got room early.
+        let mut reads_again = !initial;
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // A worker starts on a login billed per token by its name.
+        // A worker starts on a login billed per token by its name. Every other session starts
+        // where the person starts it.
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
             if own_login.as_ref() == Some(&login.id) {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            now.person_only(&self.config, login) || self.runs_less_on(login, &lists)
+            self.config.worker && now.person_only(&self.config, login)
+                || self.runs_less_on(login, &lists)
         };
         loop {
             if !current() {
@@ -7698,10 +7706,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                     _ => return Ok(None),
                 };
+                let row = before.accounts.iter().find(|login| login.id == to);
+                request.allow_cross_provider = row.is_some_and(|l| l.provider != req.provider);
+                at_work = row.map_or(0, |l| vapor_providers::at_limit::Notes::of(l).at_work);
+                // Another session can have been faster. When none was, the pool knows more about
+                // this login, and the list goes on without it.
+                if refused == Some((to.clone(), at_work)) {
+                    req.exclude_accounts.push(to);
+                    continue;
+                }
                 before.out.push(to.clone());
-                let mut logins = before.accounts.iter();
-                request.allow_cross_provider =
-                    logins.any(|login| login.id == to && login.provider != req.provider);
                 own = Some(to);
             } else {
                 let unfit = before.accounts.iter().filter(|l| not_for_it(before, l));
@@ -7710,27 +7724,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
             // The lease has to be for this login.
             if let Some(own) = &own {
-                let others = before.accounts.iter().map(|login| &login.id);
-                let others = others.filter(|id| *id != own && !req.exclude_accounts.contains(id));
-                request.exclude_accounts.extend(others.cloned());
+                let reads = request.allow_cross_provider && std::mem::take(&mut reads_again);
+                let host = &self.config.host_id;
+                let others = before.accounts.iter().filter(|login| {
+                    let full = !ranking::is_account_eligible(login, host, &[], false, before.at);
+                    login.id != *own && !(reads && full && login.provider == req.provider)
+                });
+                let others = others.map(|login| login.id.clone());
+                let others = others.filter(|id| !req.exclude_accounts.contains(id));
+                request.exclude_accounts.extend(others);
             }
             let excluded = request.exclude_accounts.clone();
             let lease = if at_limit {
                 self.acquire_at_limit(request, &before.accounts)?
             } else if initial {
                 self.acquire_provider_default(request, &before.accounts, &current)?
-            } else if use_reserve {
-                self.transport.acquire_reserve(request)?
             } else {
-                self.transport.acquire_lease(request)?
+                (self.transport).acquire_next(request, use_reserve, at_work)?
             };
             let Some(lease) = lease else {
                 if only.is_some() {
                     return Ok(None);
                 }
                 if !initial {
-                    // The pool knows more about this login. The list goes on without it.
-                    req.exclude_accounts.extend(own.take());
+                    refused = own.take().map(|login| (login, at_work));
                     continue;
                 }
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
@@ -10773,8 +10790,8 @@ fn command_to_open(account: &AccountRecord) -> String {
 }
 
 /// What a session that stays at its limit tells the person: the limit, what became of each
-/// harness the rotation tried, and, for a limit on one model, that another model still
-/// works on this harness.
+/// login that it tried, and, for a limit on one model, that another model still works on this
+/// login.
 fn rotation_failed_headline(
     reason: &str,
     model: Option<&LimitedModel>,
@@ -10810,7 +10827,7 @@ fn rotation_failed_headline(
         }
     }
     if !outcomes.is_empty() {
-        text.push_str(" No other harness took over: ");
+        text.push_str(" No other login took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
     } else if refusal.is_none()
@@ -18095,7 +18112,8 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
         let mut signed_out =
             codex_account("claude:stale", "stale", Path::new("/fixture/claude"), false);
         signed_out.provider = ProviderKind::Claude;
-        let codex = codex_account("codex:backup", "backup", Path::new("/fixture/codex"), false);
+        let mut codex = codex_account("codex:backup", "backup", Path::new("/fixture/codex"), false);
+        codex.usage.as_mut().unwrap().weekly = Some(window(0, None));
         store.upsert_account(signed_out).unwrap();
         store.upsert_account(codex).unwrap();
 
@@ -18981,7 +18999,8 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
             (Family::Terra, ModelTier::Hydrogen),
         ] {
             let store = LocalPoolStore::in_memory();
-            let codex = codex_account("codex:a", "A", home.path(), false);
+            let mut codex = codex_account("codex:a", "A", home.path(), false);
+            codex.usage.as_mut().unwrap().weekly = Some(window(0, None));
             let claude = claude_account("claude:b", home.path(), AccountReadiness::Ready);
             store.upsert_account(codex.clone()).unwrap();
             store.upsert_account(claude.clone()).unwrap();
@@ -20461,9 +20480,9 @@ esac
         store
             .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
             .unwrap();
-        store
-            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
-            .unwrap();
+        let mut next = codex_account("codex:b", "Codex B", &cfg_b, false);
+        next.usage.as_mut().unwrap().weekly = Some(window(0, None));
+        store.upsert_account(next).unwrap();
         store
             .upsert_account(claude_account("claude:c", &cfg_c, AccountReadiness::Ready))
             .unwrap();
@@ -20671,12 +20690,12 @@ esac
         }
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &changed, wait),
-            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+            "Codex usage limit reached. No other login took over: work is at its limit too, \
              and the conversation changed during the switch."
         );
         assert_eq!(
             rotation_failed_headline("Codex usage limit reached", None, &mixed, wait),
-            "Codex usage limit reached. No other harness took over: work is at its limit too, \
+            "Codex usage limit reached. No other login took over: work is at its limit too, \
              and home asks whether to trust its hooks. To answer, run \
              `CODEX_HOME='/logins/my home' codex` in this session's folder."
         );
@@ -20701,7 +20720,7 @@ esac
                 ]),
                 wait,
             ),
-            "Claude Fable limit reached. No other harness took over: personal is at its limit \
+            "Claude Fable limit reached. No other login took over: personal is at its limit \
              too, and work did not reach its prompt. \
              To keep working, press Esc and switch models with /model."
         );
@@ -20712,7 +20731,7 @@ esac
                 &tried(&[("personal", SwitchMiss::Limited)]),
                 wait,
             ),
-            "Claude model limit reached. No other harness took over: personal is at its limit \
+            "Claude model limit reached. No other login took over: personal is at its limit \
              too. To keep working, press Esc and switch models with /model."
         );
         assert_eq!(
@@ -20726,7 +20745,7 @@ esac
                 ]),
                 wait,
             ),
-            "Codex usage limit reached. No other harness took over: a and b are at their limits \
+            "Codex usage limit reached. No other login took over: a and b are at their limits \
              too, and c did not reach its prompt."
         );
         assert_eq!(
@@ -20740,7 +20759,7 @@ esac
                 ]),
                 wait,
             ),
-            "Claude usage limit reached. No other harness took over: a, b, and c did not reach \
+            "Claude usage limit reached. No other login took over: a, b, and c did not reach \
              their prompts."
         );
     }

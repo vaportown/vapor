@@ -36,11 +36,27 @@ macro_rules! trials {
 
 fn main() {
     #[cfg(unix)]
+    always_in_the_morning();
+    #[cfg(unix)]
     std::process::exit(harness::run(unix_e2e::TRIALS, unix_e2e::LONG_RUN));
     #[cfg(not(unix))]
     println!(
         "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
     );
+}
+
+/// The client's screens say "resets 10pm", and a session waits for a login that is back within
+/// ten minutes. So the tests run in a time zone where it is just after five in the morning.
+#[cfg(unix)]
+fn always_in_the_morning() {
+    use std::os::unix::process::CommandExt;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let zone = format!("XXX{}", (now / 3_600 % 24).cast_signed() - 5);
+    if std::env::var("TZ").as_ref() != Ok(&zone) {
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args(std::env::args_os().skip(1)).env("TZ", zone);
+        panic!("the tests don't start again: {}", again.exec());
+    }
 }
 
 #[cfg(unix)]
@@ -1783,6 +1799,9 @@ esac
             fs::create_dir_all(&profile).unwrap();
             let mut account = make_claude_account(&format!("{name}:a"), name, &profile);
             account.provider = provider;
+            if provider == ProviderKind::Codex {
+                account.usage = Some(claude_reading(0, 5, 5));
+            }
             store.upsert_account(account).unwrap();
         }
 
@@ -2424,6 +2443,7 @@ perl -MTime::HiRes=sleep -e '
         store.upsert_account(agy).unwrap();
         let mut codex = make_claude_account("codex:a", "codex", &dir);
         codex.provider = ProviderKind::Codex;
+        codex.usage = Some(claude_reading(0, 5, 5));
         store.upsert_account(codex).unwrap();
         let expected = format!("/model claude-opus-5-5-high {CONTINUE_PROMPT}");
         let first = dir.join("agy");
@@ -4445,7 +4465,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     /// time depends on the hour of the test.
     fn assert_waits_for_a(said: Option<&String>, limit: &str, captured: &str) {
         let start = format!(
-            "{limit} No other harness took over: Account B is at its limit too. Account A is back "
+            "{limit} No other login took over: Account B is at its limit too. Account A is back "
         );
         let end = "To keep working, press Esc and switch models with /model.";
         assert!(
@@ -7991,14 +8011,16 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         Vec<PoolEvent>,
         Vec<(String, Option<String>)>,
     ) {
-        run_claude_pool_and_report(config, harnesses, |_| {})
+        run_claude_pool_and_report(config, harnesses, None, |_| {})
     }
 
-    /// The same, with what the session reports about its limits.
+    /// The same, with what the session reports about its limits. The last login can join once a
+    /// file exists.
     #[allow(clippy::type_complexity)]
     fn run_claude_pool_and_report(
         config: RunnerConfig,
         harnesses: &[(&str, &Path, &Path)],
+        joins: Option<PathBuf>,
         report: impl Fn(vapor_proto::LimitProgress) + Send + Sync + 'static,
     ) -> (
         Result<vapor::SessionOutcome, String>,
@@ -8008,6 +8030,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     ) {
         let store = LocalPoolStore::in_memory();
         let mut scripts = Vec::new();
+        let mut late = None;
         for (id, cfg, script) in harnesses {
             let mut account = make_claude_account(id, &format!("Account {id}"), cfg);
             if id.starts_with("codex") {
@@ -8015,14 +8038,24 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             } else if id.starts_with("antigravity") {
                 account.provider = ProviderKind::Antigravity;
             }
-            store.upsert_account(account).unwrap();
             scripts.push((id.to_string(), script.to_string_lossy().into_owned()));
+            if joins.is_some() && scripts.len() == harnesses.len() {
+                account.usage = Some(claude_reading(0, 10, 10));
+                late = Some(account);
+            } else {
+                store.upsert_account(account).unwrap();
+            }
         }
+        let pool = ChangingPool {
+            store,
+            when: joins.unwrap_or_default(),
+            then: Mutex::new(late),
+        };
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
         let seen = Arc::clone(&spawned);
         let (events, sink) = event_log();
         let host_out = SharedBuf::default();
-        let outcome = PtySessionRunner::new(config, store)
+        let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = scripts
                     .iter()
@@ -10110,15 +10143,30 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
 
     // [limit.other-client]
     fn real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room() {
-        check_cross_provider(true, CodexStartup::Ready, true);
+        check_cross_provider(true, CodexStartup::Ready, Begins::Named);
+    }
+
+    // [limit.other-client] [sessions.reopen]
+    /// Codex can't open a conversation of Claude Code, so it gets a handoff.
+    fn real_pty_a_claude_session_that_opens_again_goes_to_codex() {
+        check_cross_provider(true, CodexStartup::Ready, Begins::Again);
     }
 
     fn check_cross_provider_rotation(pin_initial_provider: bool, startup: CodexStartup) {
-        check_cross_provider(pin_initial_provider, startup, false);
+        check_cross_provider(pin_initial_provider, startup, Begins::ByHand);
     }
 
-    /// With `named`, the session was started on Opus, as one from the prompt is.
-    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, named: bool) {
+    /// How the session begins that goes to another client.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Begins {
+        ByHand,
+        /// On Opus, as one from the prompt does.
+        Named,
+        /// With a conversation from before a restart, whose turn was cut off.
+        Again,
+    }
+
+    fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, begins: Begins) {
         // [limit.other-client] Both clients can use the same address.
         const BANNER: &str = "── Continued in Codex, demo@example.com ──";
         let dir = unique_temp_dir("cross-provider");
@@ -10336,13 +10384,33 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.extra_args = vec!["--permission-mode".to_string(), "plan".to_string()];
         // Claude prints only the limit menu. It never echoes or records the request.
         const REQUEST: &str = "Find the failing parser test.\nExplain it before editing.";
-        if named {
+        const OPENED: &str = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+        if begins != Begins::ByHand {
             config.initial_prompt = Some(REQUEST.into());
             config.model = None;
             config.started = Some((
                 dir.to_path_buf(),
                 vapor_proto::dispatch::Started::new(vapor_proto::home::Family::Opus, None),
             ));
+        }
+        if begins == Begins::Again {
+            let project = cfg_a.join("projects").join(slug_for_cwd(&config.cwd));
+            fs::create_dir_all(&project).unwrap();
+            let asked = serde_json::json!({
+                "type": "user", "sessionId": OPENED, "cwd": config.cwd,
+                "timestamp": "2026-12-22T12:00:00.000Z",
+                "message": {"role": "user", "content": REQUEST},
+            });
+            fs::write(
+                project.join(format!("{OPENED}.jsonl")),
+                format!("{asked}\n"),
+            )
+            .unwrap();
+            config.initial_prompt = Some(CONTINUE_PROMPT.into());
+            config.resume = Some(vapor::swap::ResumeConversation {
+                id: OPENED.into(),
+                account: AccountId("claude:a".into()),
+            });
         }
         config.primer = false;
         let (a, b) = (
@@ -10399,8 +10467,14 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             !args.contains("opus") && !args.contains("--permission-mode"),
             "Claude's options reached Codex: {args:?}"
         );
+        assert!(!args.contains(OPENED), "{args:?}");
         let receipt = &outcome.handoff_receipts[0];
-        if named {
+        if begins == Begins::Again {
+            let bundle = committed_bundle(&dir.join("handoffs"), receipt);
+            let told = serde_json::to_string(&bundle).unwrap();
+            assert!(told.contains("Find the failing parser test."), "{told}");
+        }
+        if begins == Begins::Named {
             let bundle = committed_bundle(&dir.join("handoffs"), receipt);
             assert_eq!(bundle.active_prompt.as_deref(), Some(REQUEST));
             assert!(
@@ -12626,7 +12700,8 @@ perl -0777 -e '
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
-        /// What Antigravity does when its login comes first, until it reaches a limit of its own.
+        /// What Antigravity does until it reaches a limit of its own. The next login only joins
+        /// once this client runs, because it would come first.
         between: Option<&'a str>,
         /// The next login.
         next: &'a str,
@@ -12733,9 +12808,12 @@ exit 8
             if self.refused {
                 pool.push(("claude:c", c.as_path(), last));
             }
-            let script = dir.join("between");
+            let (script, began) = (dir.join("between"), dir.join("began"));
             if let Some(does) = self.between {
-                write_executable_script(&script, &format!("#!/bin/sh\n{WATCHDOG}\n{does}"));
+                write_executable_script(
+                    &script,
+                    &format!("#!/bin/sh\n{WATCHDOG}\n: > '{}'\n{does}", began.display()),
+                );
                 pool.insert(
                     1,
                     ("antigravity:a", antigravity.as_path(), script.as_path()),
@@ -12743,8 +12821,9 @@ exit 8
             }
             let ended = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&ended);
+            let joins = self.between.map(|_| began);
             let (result, output, events, _) =
-                run_claude_pool_and_report(config, &pool, move |facts| {
+                run_claude_pool_and_report(config, &pool, joins, move |facts| {
                     seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
                 });
             let outcome = result.unwrap();
@@ -14350,9 +14429,9 @@ exit 8
         a.usage = Some(claude_reading(0, 50, 50));
         store.upsert_account(a.clone()).unwrap();
         a.readiness = readiness;
-        store
-            .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
-            .unwrap();
+        let mut b = make_claude_account("claude:b", "Account B", &cfg_b);
+        b.usage = Some(claude_reading(0, 5, 5));
+        store.upsert_account(b).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
         config.primer = false;
@@ -15372,6 +15451,9 @@ exit(-e 'known' ? 0 : 57);
             fs::create_dir_all(profile).unwrap();
             let mut account = make_claude_account(id, id, profile);
             account.provider = provider;
+            if provider == ProviderKind::Codex {
+                account.usage = Some(claude_reading(0, 5, 5));
+            }
             store.upsert_account(account).unwrap();
         }
         let (folder, file, rows, refusal) = if provider == ProviderKind::Codex {
@@ -16371,6 +16453,7 @@ exit 8
         real_pty_a_new_session_answers_for_a_repository_trusted_on_another_login,
         real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
+        real_pty_a_claude_session_that_opens_again_goes_to_codex,
         real_pty_permission_changes_apply_between_two_requests,
         real_pty_approves_a_harmless_command_with_one_enter,
         real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,

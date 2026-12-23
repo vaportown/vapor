@@ -823,6 +823,8 @@ struct AcquireLeaseBody<'a> {
     lease: &'a AcquireLeaseRequest,
     use_reserve: bool,
     at_limit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at_work: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1335,17 +1337,20 @@ impl VaporClient {
 
     /// Asks the daemon for a lease. `use_reserve` lets this session use what is left for mission
     /// managers, and the local pool holds nothing back. `at_limit` asks for a login without room.
+    /// For a move, `at_work` says how many sessions worked on that login when this one looked.
     fn acquire(
         &self,
         req: &AcquireLeaseRequest,
         use_reserve: bool,
         at_limit: bool,
+        at_work: Option<u32>,
     ) -> Result<Option<Lease>, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&AcquireLeaseBody {
                 lease: req,
                 use_reserve,
                 at_limit,
+                at_work,
             })
             .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
             match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
@@ -2393,15 +2398,20 @@ impl PoolTransport for VaporClient {
     }
 
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        self.acquire(&req, false, false)
+        self.acquire(&req, false, false, None)
     }
 
-    fn acquire_reserve(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        self.acquire(&req, true, false)
+    fn acquire_next(
+        &self,
+        req: AcquireLeaseRequest,
+        use_reserve: bool,
+        at_work: u32,
+    ) -> Result<Option<Lease>, String> {
+        self.acquire(&req, use_reserve, false, Some(at_work))
     }
 
     fn acquire_at_limit(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
-        self.acquire(&req, false, true)
+        self.acquire(&req, false, true, None)
     }
 
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
@@ -3927,8 +3937,8 @@ exit 1
                 r#""use_reserve":false,"at_limit":false}"#,
             ),
             (
-                PoolTransport::acquire_reserve,
-                r#""use_reserve":true,"at_limit":false}"#,
+                |client, request| client.acquire_next(request, true, 3),
+                r#""use_reserve":true,"at_limit":false,"at_work":3}"#,
             ),
             (
                 PoolTransport::acquire_at_limit,
