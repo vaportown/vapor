@@ -146,18 +146,17 @@ pub(crate) fn act(
 ) -> Result<Option<String>, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let now = DaemonState::now_secs();
-    // What the sessions do makes no difference here. The next look sees it.
-    let seen = Seen {
-        sessions: Default::default(),
-        turn: None,
-        room: Room::Empty { until: None },
-        rex: false,
-        folder: Folder::Own,
-        usual: crate::home::missions::default_model(state),
-    };
     for _ in 0..32 {
         let found = db.managed_mission(mission)?;
         let found = found.ok_or_else(|| format!("There is no mission {mission}."))?;
+        let seen = Seen {
+            sessions: Default::default(),
+            turn: None,
+            room: Room::Empty { until: None },
+            rex: false,
+            folder: Folder::Own,
+            usual: crate::home::missions::mission_choice(state, &found.mission).family,
+        };
         let view = View {
             mission: &found.mission,
             manager: &manager(state, &found, now)?,

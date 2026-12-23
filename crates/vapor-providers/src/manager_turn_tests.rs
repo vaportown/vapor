@@ -137,6 +137,8 @@ impl Bench {
         ];
         let model = |family, room| Model {
             family,
+            name: None,
+            cost: None,
             release: None,
             newest: None,
             by_effort: Vec::new(),
@@ -487,12 +489,13 @@ fn a_manager_reads_no_password_that_a_worker_asked_about() {
             seq: if read { 2 } else { 4 },
             author: Author::Person,
             kind: EntryKind::Answer,
-            text: "The log shows TOKEN=hunter2. Use it?\n\nAnswer: No. Use TOKEN=theirs.".into(),
+            text: "The log shows TOKEN=hunter2. Use it?\n\nAnswer: Yes, TOKEN=hunter2.".into(),
+            session: Some("m-1-w1".into()),
             ..bench.log[2].clone()
         });
         let prompt = bench.with(|facts| facts.write(&dir).unwrap());
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap();
-        assert!(log.contains("TOKEN=theirs"), "{log}");
+        assert!(log.contains("Answer: Yes"), "{log}");
         for text in [prompt, log] {
             assert!(!text.contains("hunter2"), "{text}");
         }
@@ -613,6 +616,11 @@ fn the_prompt_the_shape_and_the_types_agree() {
     let required = shape["required"].as_array().unwrap();
     assert_eq!(example.as_object().unwrap().len(), required.len());
 
+    let start = &shape["properties"]["actions"]["items"]["anyOf"][0]["properties"];
+    assert_eq!(
+        start["effort"]["enum"],
+        json!(["low", "medium", "high", "xhigh", "max", null])
+    );
     // A model without a login can't be chosen, and a limit by the person counts.
     let models = |bench: &Bench| {
         let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();

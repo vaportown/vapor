@@ -626,13 +626,8 @@ mod tests {
         }
         let room =
             async |repairs| manager_room(&state, &[ProviderKind::Claude], &[], repairs).await;
-        // After two repairs the manager would run Fable. Both logins must wait.
-        assert_eq!(
-            room(2).await,
-            ManagerRoom::Empty {
-                until: Some(now + 90_000)
-            }
-        );
+        // Fable's limit doesn't affect either kind of turn on Opus.
+        assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(refused) = room(0).await else {
             panic!("both logins have room")
         };
@@ -647,12 +642,7 @@ mod tests {
             model_cache::room(&row, Family::Sonnet, DaemonState::now_secs()),
             Room::Ready
         );
-        assert_eq!(
-            room(2).await,
-            ManagerRoom::Empty {
-                until: Some(now + 90_000)
-            }
-        );
+        assert_eq!(room(2).await, room(0).await);
         let ManagerRoom::Free(next) = room(0).await else {
             panic!("the other login has room")
         };
@@ -662,15 +652,14 @@ mod tests {
         );
     }
 
-    // [missions.wait] A refusal on a repair must leave the usual model available.
+    // [missions.wait] Repairs and ordinary turns share a model limit.
     #[tokio::test]
-    async fn a_refused_repair_leaves_room_for_an_ordinary_turn() {
+    async fn a_refused_repair_stops_an_ordinary_turn_on_the_same_login() {
         let dir = crate::TempDir::new("vapord-manager-repair");
         let state = start(&dir);
         for (provider, model) in [
-            (ProviderKind::Claude, Family::Fable),
+            (ProviderKind::Claude, Family::Opus),
             (ProviderKind::Codex, Family::Astra),
-            (ProviderKind::Antigravity, Family::Carbon),
         ] {
             let mut row = only(5_000, 60);
             row.provider = provider;
@@ -684,7 +673,7 @@ mod tests {
             );
             assert_eq!(
                 manager_room(&state, &[provider], &[], 0).await,
-                ManagerRoom::Free(id)
+                ManagerRoom::Empty { until: None }
             );
         }
     }
@@ -729,6 +718,29 @@ mod tests {
             reason: vapor_core::ranking::LIMIT_SEEN.into(),
         };
         assert_eq!(room(&[second, paused], &[]), empty(Some(NOW + 900)));
+    }
+
+    // [missions.wait] A login with room can have used up the week of the manager's own model.
+    #[test]
+    fn a_manager_leaves_out_a_login_whose_week_of_its_model_is_full() {
+        let mut full = login("claude:full", 6_000, 90_000);
+        full.provider = ProviderKind::Claude;
+        let opus = vapor_proto::QuotaGroup {
+            name: "opus".into(),
+            models: vec!["opus".into()],
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(NOW + 200_000),
+                window_secs: 604_800,
+            }),
+        };
+        full.usage.as_mut().unwrap().groups.push(opus);
+        let later = login("codex:later", 5_000, 300_000);
+        let free = ManagerRoom::Free(later.id.clone());
+        assert_eq!(room(&[full.clone(), later], &[]), free);
+        let until = Some(NOW + 200_000);
+        assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }
 
     /// A session of Claude Code that may move to another client asks for a login.
@@ -803,7 +815,7 @@ mod tests {
         };
         assert!(create("bad", "").await.is_err());
         assert!(gets_a_login(&state).await);
-        assert!(models::launch(&state, Family::Opus).is_ok());
+        assert!(models::launch(&state, Family::Opus, None).is_ok());
 
         // No supervisor runs here. The chat itself must see the reserve.
         let HomeReply::Started { id: first } = create("a", "First").await.unwrap() else {
@@ -811,7 +823,8 @@ mod tests {
         };
         let db = state.vapor_store().unwrap();
         let log = db.mission_log(&first, 2).unwrap();
-        let No(Refusal::UsedUp, why) = models::launch(&state, Family::Opus).unwrap_err() else {
+        let No(Refusal::UsedUp, why) = models::launch(&state, Family::Opus, None).unwrap_err()
+        else {
             panic!("expected the last tenth to be reserved")
         };
         assert!(log.iter().any(|line| line.text.contains(&why)), "{log:?}");

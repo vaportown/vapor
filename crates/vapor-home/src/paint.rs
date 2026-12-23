@@ -5,25 +5,13 @@
 
 use crate::bar;
 use crate::grid::{Grid, Safe};
-use crate::layout::{Frame, Region, Row, Spot, What, is_pill};
+use crate::layout::{Frame, Row, Spot, What, is_pill};
 use crate::motion::{self, Times};
 use crate::pictures::{self, Album, Picture, Shown};
-use crate::theme::{ACCENT, Depth, Look, Paper, Rgb, Theme};
-use crate::view::{Card, CellWidth, Ground, Tone};
+use crate::theme::{ACCENT, Look, Paint, Paper, Rgb, Theme};
+use crate::view::{CellWidth, FIELD, Form, Ground, Tone};
 use std::fmt::Write;
-use std::ops::Range;
 use vapor_os::terminal::Size;
-
-/// The signs at both ends of a card's row.
-const fn signs(card: Card) -> Option<[char; 2]> {
-    match card {
-        Card::None => None,
-        Card::Top => Some(['╭', '╮']),
-        Card::Side => Some(['│', '│']),
-        Card::Rule => Some(['├', '┤']),
-        Card::End => Some(['╰', '╯']),
-    }
-}
 
 /// Everything on screen, before it becomes bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,52 +31,45 @@ impl Canvas {
             cursor: None,
             follows: frame.previews,
         };
+        let papers = Papers::new(theme);
+        let line = papers.own.line();
         for (x, rows) in &frame.thumbs {
             for y in rows.clone() {
-                canvas
-                    .grid
-                    .put_in(*x..x.saturating_add(1), y, &Safe::new("▕"), theme.edge());
+                let sign = Safe::new("▕");
+                canvas.grid.put_in(*x..x.saturating_add(1), y, &sign, line);
             }
         }
-        let papers = Papers::new(theme);
-        let main = frame.main();
-        // The mark stands beside every row of a tile, because a tile is one thing.
-        let tile = main.map(|i| &frame.rows[i]);
-        let tile = tile.filter(|row| row.region == Region::Tiles && row.cursor.is_none());
-        for (i, row) in frame.rows.iter().enumerate() {
+        // The text field that somebody types in has the cursor, and its sign on the first row.
+        let typed = frame.rows.iter().position(|row| row.cursor.is_some());
+        canvas.cursor = typed.and_then(|i| Some((frame.rows[i].cursor?, frame.rows[i].y)));
+        let field = typed.map(|i| {
+            let mut rows = frame.rows.iter();
+            let first =
+                rows.position(|row| row.edge == Some(FIELD) && row.item() == frame.rows[i].item());
+            first.unwrap_or(i)
+        });
+        for (i, (row, lit)) in frame.rows.iter().zip(frame.lit()).enumerate() {
             let y = row.y;
-            let (own, ground) = papers.of(row);
-            let line = papers.own.line();
-            canvas.card(row, line);
+            let (own, ground) = papers.of(row, lit);
+            if row.form == Form::Rule {
+                canvas.rule(row, if row.lit { papers.own.mark() } else { line });
+            }
             if let Some(look) = own.fill() {
-                canvas.grid.fill(row.around(), y, look);
+                canvas.grid.fill(row.shaded(lit), y, look);
             }
             if let Some(look) = ground.and_then(Paper::fill) {
                 canvas.grid.fill(row.on_ground(), y, look);
             }
-            let (start, end) = row.sides();
-            let mark = if main == Some(i) || tile.is_some_and(|tile| tile.item() == row.item()) {
-                canvas.cursor = row.cursor.map(|x| (x, y)).or(canvas.cursor);
-                // A corner in the color of the mark keeps the card closed.
-                let corner = signs(row.card).filter(|_| row.card.is_line());
-                Some((start, corner.map_or('▎', |[first, _]| first), theme.mark()))
-            } else if row.marked {
-                let inside = u16::from(row.card != Card::None);
-                Some((start + inside, '▸', papers.own.look(Tone::Text)))
-            } else {
-                row.edge.map(|c| (start, c, line))
+            let sign = match row.edge {
+                _ if row.form != Form::Row => None,
+                _ if field == Some(i) => Some((FIELD, own.mark())),
+                Some(FIELD) => Some((FIELD, own.look(Tone::Dim))),
+                _ if row.marked && row.cursor.is_none() => Some(('▸', own.mark())),
+                edge => edge.map(|sign| (sign, own.line())),
             };
-            let mut put = |x: u16, sign: char, look| {
-                let sign = Safe::new(&sign.to_string());
+            if let Some((sign, look)) = sign {
+                let (x, sign) = (row.margins.mark(), Safe::new(&sign.to_string()));
                 canvas.grid.put_in(x..x + 1, y, &sign, look);
-            };
-            if let Some((x, sign, look)) = mark {
-                put(x, sign, look);
-            }
-            // On a small pane the end of a card has the cell that shows how far a list goes.
-            let scrolls = |(x, rows): &(u16, Range<u16>)| *x == end && rows.contains(&y);
-            if row.card == Card::Side && frame.thumbs.iter().any(scrolls) {
-                put(end, '┃', papers.own.look(Tone::Dim));
             }
             for spot in &row.spots {
                 canvas.put(spot, row, ground.unwrap_or(own), theme.motion);
@@ -97,24 +78,17 @@ impl Canvas {
         canvas
     }
 
-    /// The hairlines of a card. One that runs across leaves a space around its words.
-    fn card(&mut self, row: &Row, look: Look) {
-        let Some(signs) = signs(row.card) else {
-            return;
-        };
-        let (start, end) = row.sides();
-        if row.card.is_line() {
-            let across = Safe::new(&"─".repeat(usize::from(end - start - 1)));
-            self.grid.put_in(start + 1..end, row.y, &across, look);
-            for spot in row.spots.iter().filter(|spot| spot.width > 0) {
-                let around = spot.x - 1..(spot.x + spot.width + 1).min(end);
-                let space = Safe::new(&" ".repeat(around.len()));
-                self.grid.put_in(around, row.y, &space, Look::default());
-            }
-        }
-        for (x, sign) in [start, end].into_iter().zip(signs) {
-            let sign = Safe::new(&sign.to_string());
-            self.grid.put_in(x..x + 1, row.y, &sign, look);
+    /// The line through a heading leaves a space around its words.
+    fn rule(&mut self, row: &Row, look: Look) {
+        let across = row.margins.across();
+        let line = if row.lit { "━" } else { "─" }.repeat(across.len());
+        self.grid
+            .put_in(across.clone(), row.y, &Safe::new(&line), look);
+        for spot in row.spots.iter().filter(|spot| spot.width > 0) {
+            let from = spot.x.saturating_sub(1).max(across.start);
+            let to = (spot.x + spot.width + 1).min(across.end);
+            let space = Safe::new(&" ".repeat(usize::from(to.saturating_sub(from))));
+            self.grid.put_in(from..to, row.y, &space, Look::default());
         }
     }
 
@@ -134,22 +108,46 @@ impl Canvas {
         };
         match (&spot.what, art) {
             (What::Words(text, tone), art) => {
-                put(0, text, paper.look(*tone));
-                let Some(colors) = art else { return };
-                if *tone == Tone::On && is_pill(text) && spot.width > 2 {
+                let mut look = paper.look(*tone);
+                if matches!(row.form, Form::Rule | Form::Title) {
+                    // Only the heading above the highlight stands out.
+                    match tone {
+                        Tone::Name | Tone::Title if row.lit => look.bold = true,
+                        Tone::Name | Tone::Title | Tone::Text if !row.lit => {
+                            look = paper.look(Tone::Dim);
+                        }
+                        _ => {}
+                    }
+                }
+                if *tone == Tone::Name {
+                    put(0, &Safe::new(&text.as_str().to_uppercase()), look);
+                } else {
+                    put(0, text, look);
+                }
+                if art.is_none() {
+                    return;
+                }
+                if *tone == Tone::On
+                    && let Some(Paint::Rgb(color)) = look.paper
+                    && is_pill(text)
+                    && spot.width > 2
+                {
                     // Round ends take the place of the space on both sides.
                     for (offset, right) in [(0, false), (spot.width - 1, true)] {
                         put(offset, &Safe::new(" "), paper.plain());
-                        let color = colors.ink;
                         show(spot.x + offset, Picture::Cap { right, color });
                     }
                 }
                 let word = text.as_str().trim_start();
-                if *tone == Tone::Working && word.trim_end() == "●" && motion {
+                if *tone == Tone::Working
+                    && let Some(Paint::Rgb(color)) = look.ink
+                    && word.trim_end() == "●"
+                    && motion
+                {
                     let before = &text.as_str()[..text.as_str().len() - word.len()];
                     let dot = spot.x + before.width() as u16;
                     if let Some(x) = dot.checked_sub(1) {
-                        show(x, Picture::Glow { color: colors.ink });
+                        show(x, Picture::Glow { color });
                     }
                 }
             }
@@ -193,6 +191,8 @@ impl Canvas {
 /// What rows stand on.
 struct Papers {
     own: Paper,
+    heading: Paper,
+    marked: Paper,
     shown: Paper,
     soft: Option<Paper>,
     alarm: Option<Paper>,
@@ -203,6 +203,8 @@ impl Papers {
     fn new(theme: &Theme) -> Self {
         Self {
             own: theme.paper(),
+            heading: theme.heading(),
+            marked: theme.marked(),
             shown: theme.shown(),
             soft: theme.ground(Ground::Soft),
             alarm: theme.ground(Ground::Alarm),
@@ -211,17 +213,22 @@ impl Papers {
     }
 
     /// What lies behind a row, and the ground on top of that.
-    fn of(&self, row: &Row) -> (&Paper, Option<&Paper>) {
-        let own = if row.shown { &self.shown } else { &self.own };
+    fn of(&self, row: &Row, lit: bool) -> (&Paper, Option<&Paper>) {
+        // The highlight covers a whole tile. One that needs the person stays red, only stronger.
+        let covered = row.wide && (lit || row.shown);
+        let own = match row.form {
+            Form::Title if row.lit => &self.heading,
+            Form::Row if covered && row.ground == Ground::Alarm => &self.alarm_shown,
+            Form::Row if covered || lit => &self.marked,
+            Form::Row if row.shown => &self.shown,
+            _ => &self.own,
+        };
         let ground = match row.ground {
-            Ground::None => None,
-            // The highlight covers a low tile. Keep the red that says it needs you.
-            Ground::Alarm if row.shown && row.wide => Some(&self.alarm_shown),
-            _ if row.shown && row.wide => None,
             Ground::Soft => self.soft.as_ref(),
             Ground::Alarm => self.alarm.as_ref(),
+            Ground::None => None,
         };
-        (own, ground)
+        (own, ground.filter(|_| !covered))
     }
 }
 
@@ -267,8 +274,7 @@ impl Painter {
     fn wipe(&mut self, (cols, rows): (u16, u16), out: &mut String) -> Canvas {
         out.push_str("\x1b[0m\x1b[2J\x1b[?25l");
         out.push_str(CLICKS);
-        if self.theme.depth == Depth::Full {
-            let Rgb([r, g, b]) = ACCENT;
+        if let Some(Paint::Rgb(Rgb([r, g, b]))) = self.theme.paper().mark().ink {
             let _ = write!(out, "\x1b]12;#{r:02x}{g:02x}{b:02x}\x07");
         }
         self.clear_pictures(out);
@@ -383,10 +389,10 @@ fn together(bytes: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{Scroll, Stack};
+    use crate::layout::{Region, Scroll, Stack};
     use crate::pictures::tests::Wall;
-    use crate::theme::Colors;
-    use crate::view::{Card, Line, Piece, Which};
+    use crate::theme::{Colors, Depth};
+    use crate::view::{Line, Piece, Which};
     use vapor_proto::home::Client;
 
     fn theme() -> Theme {
@@ -494,13 +500,13 @@ mod tests {
     fn a_low_tile_that_needs_you_gets_redder_under_the_highlight() {
         use crate::theme::Paint;
 
-        let red = |ground, shown| {
+        let red = |ground, marked| {
             let mut frame = frame("Fix", false);
             let tile = frame.rows.iter_mut().find(|r| r.key == "s").unwrap();
             tile.region = Region::Tiles;
             tile.wide = true;
             tile.ground = ground;
-            tile.shown = shown;
+            tile.marked = marked;
             let cells = tile.around();
             let canvas = Canvas::new(&frame, 6, &theme());
             let title = canvas
@@ -524,134 +530,76 @@ mod tests {
     #[test]
     fn the_orange_mark_follows_the_highlight() {
         let canvas = |focused| Canvas::new(&frame("Fix", focused), 6, &theme());
-        assert_eq!(canvas(true).grid.text(), "\n▎ Fix\n\n  9 working\n\n\n");
+        assert_eq!(canvas(true).grid.text(), "\n❯ Fix\n\n  9 working\n\n\n");
         assert_eq!(canvas(true).cursor, Some((5, 1)));
-        assert_eq!(canvas(false).grid.text(), "\n  Fix\n\n▎ 9 working\n\n\n");
+        assert_eq!(canvas(false).grid.text(), "\n  Fix\n\n▸ 9 working\n\n\n");
         assert_eq!(canvas(false).cursor, None);
-        // A field with the text cursor has the orange mark, and the row it aims at has `▸`.
+        // While somebody types, the row that Enter takes has the highlight.
         let mut both = frame("Fix", true);
         both.rows[3].marked = true;
         let both = Canvas::new(&both, 6, &theme()).grid.text();
-        assert_eq!(both, "\n▎ Fix\n\n▸ 9 working\n\n\n");
+        assert_eq!(both, "\n❯ Fix\n\n▸ 9 working\n\n\n");
     }
 
-    /// A row outside of a card, and a card with every kind of row.
-    fn card(cols: u16, on: Option<Card>) -> Frame {
-        let row = |card, left: &str, right: &str| {
-            let right = vec![Piece::new(Tone::Dim, right)];
-            Line::new(left, vec![Piece::new(Tone::Text, left)])
-                .right(right)
-                .card(card)
+    #[test]
+    fn a_field_keeps_its_sign_on_its_first_row() {
+        let orange = theme().paper().mark().ink;
+        let signs = |at: Option<usize>| {
+            let field = (0..3).map(|row| Line {
+                cursor: (at == Some(row)).then_some(0),
+                marked: at == Some(row),
+                edge: (row == 0).then_some(FIELD),
+                ..Line::new("prompt", vec![Piece::new(Tone::Text, "words")])
+            });
+            let stack = Stack {
+                head: field.collect(),
+                ..Stack::default()
+            };
+            let frame = stack.place(30, 6, &mut Scroll::default());
+            let canvas = Canvas::new(&frame, 6, &theme());
+            let runs = canvas.grid.runs().into_iter();
+            let signs = runs.filter(|run| run.text.contains(FIELD));
+            signs
+                .map(|run| (run.y, run.look.ink == orange))
+                .collect::<Vec<_>>()
         };
-        let mut lines = vec![
-            row(Card::None, "Above", "right"),
-            row(Card::Top, "Opus", "32%"),
-            row(Card::Side, "Fix it", "end"),
-            row(Card::Rule, "Models", "Esc"),
-            row(Card::Side, "Sonnet", "9%"),
-            row(Card::End, "api", "Enter"),
+        assert_eq!(signs(Some(2)), [(1, true)]);
+        assert_eq!(signs(None), [(1, false)]);
+    }
+
+    #[test]
+    fn one_shade_lies_behind_every_row_of_the_highlighted_item() {
+        let row = |key: &str, words: &str| Line::new(key, vec![Piece::new(Tone::Text, words)]);
+        let title = Line {
+            marked: true,
+            ..row("a", "Rotate the keys")
+        };
+        let rows = vec![
+            title,
+            row("a", "Run it"),
+            Line::blank(),
+            row("a", "Allow once"),
+            row("b", "Another"),
         ];
-        for line in &mut lines {
-            line.marked = Some(line.card) == on;
-        }
-        Stack {
-            head: lines,
+        let frame = Stack {
+            parts: vec![(Which::Queue, rows)],
             ..Stack::default()
         }
-        .place(cols, 7, &mut Scroll::default())
-    }
-
-    #[test]
-    fn a_card_joins_its_rows_and_keeps_their_words_under_each_other() {
-        let text = |cols, on| {
-            let canvas = Canvas::new(&card(cols, on), 7, &theme());
-            canvas.grid.text()
-        };
-        let expected = "
-  Above                          right
-╭─ Opus ──────────────────────── 32% ─╮
-│ Fix it                          end │
-├─ Models ────────────────────── Esc ─┤
-│ Sonnet                           9% │
-╰─ api ─────────────────────── Enter ─╯
-";
-        assert_eq!(text(39, None), expected);
-        // One more column of the pane beside the frame, where a long list shows its place.
-        let expected = "
-   Above                                       right
- ╭─ Opus ───────────────────────────────────── 32% ─╮
- │ Fix it                                       end │
- ├─ Models ─────────────────────────────────── Esc ─┤
- │ Sonnet                                        9% │
- ╰─ api ──────────────────────────────────── Enter ─╯
-";
-        assert_eq!(text(54, None), expected);
-        for cols in 34..=130 {
-            for row in text(cols, None).lines().skip(2) {
-                let cells: Vec<char> = row.chars().collect();
-                let (start, end) = (usize::from(cols > 51), cells.len() - 1);
-                let sides = |cell: usize| "╭│├╰╮┤╯".contains(cells[cell]);
-                assert!(sides(start) && sides(end), "{cols}: {row}");
-                let lines = cells.iter().filter(|c| "╭│├╰╮┤╯".contains(**c)).count();
-                assert_eq!(lines, 2, "{cols}: {row}");
-            }
+        .place(30, 9, &mut Scroll::default());
+        assert_eq!(frame.lit().iter().filter(|lit| **lit).count(), 4);
+        let canvas = Canvas::new(&frame, 9, &theme());
+        let shade = theme().marked().fill().unwrap().paper;
+        let runs = canvas.grid.runs();
+        let shaded = runs.iter().filter(|run| run.look.paper == shade);
+        let mut cells = [0; 9];
+        for run in shaded {
+            cells[usize::from(run.y)] += run.width;
         }
-        // The words need every cell of a narrower pane.
-        let expected = "
-  Above                    right
-  Opus                       32%
-  Fix it                     end
-  Models                     Esc
-  Sonnet                      9%
-  api                      Enter
-";
-        assert_eq!(text(33, None), expected);
-    }
-
-    #[test]
-    fn the_mark_leaves_a_card_closed() {
-        let signs = |on, cursor: Option<usize>| {
-            let mut frame = card(39, Some(on));
-            if let Some(row) = cursor {
-                frame.rows[row].cursor = Some(5);
-            }
-            let canvas = Canvas::new(&frame, 7, &theme());
-            let runs = canvas.grid.runs();
-            let marks = runs.iter().filter(|run| run.look == theme().mark());
-            let marks: Vec<_> = marks.map(|run| run.text.clone()).collect();
-            let rows = canvas.grid.text();
-            let starts = rows
-                .lines()
-                .skip(2)
-                .map(|row| row.chars().take(2).collect::<String>());
-            (starts.collect::<Vec<_>>(), marks)
-        };
-        let (rows, marks) = signs(Card::Side, None);
-        assert_eq!(rows, ["╭─", "▎ ", "├─", "│▸", "╰─"]);
-        assert_eq!(marks, ["▎"]);
-        // A corner takes the color of the mark.
-        let (rows, marks) = signs(Card::End, None);
-        assert_eq!(rows, ["╭─", "│ ", "├─", "│ ", "╰─"]);
-        assert_eq!(marks, ["╰"]);
-        // The field has the text cursor, and the list its highlight.
-        let (rows, _) = signs(Card::Rule, Some(3));
-        assert_eq!(rows, ["╭─", "▎ ", "├▸", "│ ", "╰─"]);
-    }
-
-    #[test]
-    fn the_end_of_a_card_shows_how_far_its_list_goes_on_a_small_pane() {
-        let mut frame = card(39, None);
-        frame.thumbs.push((38, 3..5));
-        let text = Canvas::new(&frame, 7, &theme()).grid.text();
-        let ends: String = text.lines().filter_map(|row| row.chars().nth(38)).collect();
-        assert_eq!(ends, "╮┃┤│╯");
-        // A wider pane has a cell for it beside the card.
-        let mut frame = card(54, None);
-        frame.thumbs.push((53, 3..5));
-        let text = Canvas::new(&frame, 7, &theme()).grid.text();
-        let ends: Vec<_> = text.lines().filter(|row| row.ends_with('▕')).collect();
-        assert_eq!(ends.len(), 2);
-        assert!(ends[0].ends_with("│▕") && ends[1].ends_with("┤▕"));
+        let first = usize::from(frame.rows.iter().find(|row| row.marked).unwrap().y);
+        let across = frame.rows[first].margins.across().len() as u16;
+        assert_eq!(cells[first..first + 5], [across, across, across, across, 0]);
+        let marks = canvas.grid.text().matches('▸').count();
+        assert_eq!(marks, 1, "only its first row has the sign");
     }
 
     // [screen.tap]

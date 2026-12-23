@@ -37,6 +37,32 @@ pub(super) struct LimitLatch {
     pub(super) redeemed: bool,
     /// The Enters sent to the client when the latch was set.
     pub(super) enters_at: u64,
+    /// Why the session did not move, as reported so far.
+    pub(super) missed: Vec<SwitchMissedWhy>,
+}
+
+impl<T: PoolTransport + 'static> PtySessionRunner<T> {
+    /// Reports that the session stays at a limit it has reported. It tries again until it
+    /// has moved, so each reason counts once per limit.
+    pub(super) fn switch_missed(
+        &self,
+        active: &LivePty,
+        limit: &mut LimitLatch,
+        why: SwitchMissedWhy,
+    ) {
+        if !limit.reported || limit.missed.contains(&why) {
+            return;
+        }
+        limit.missed.push(why);
+        self.emit_event(PoolEvent::SwitchMissed(SwitchMissed {
+            session_id: self.config.session_id.clone(),
+            account_id: active.account.id.clone(),
+            provider: active.provider,
+            to_account: self.tried.borrow().clone(),
+            why,
+            at_secs: now_secs(),
+        }));
+    }
 }
 
 impl Park {
@@ -217,7 +243,7 @@ impl FailureReader {
 
     fn parse_session_failure(&self, tail: &str) -> Option<TurnFailure> {
         let session = match self.provider {
-            ProviderKind::Claude => Some(self.claude_session()?.0),
+            ProviderKind::Claude => Some(self.claude_session()?.id),
             _ => None,
         };
         let failure = session_failure(self.provider, tail, session.as_deref())?;

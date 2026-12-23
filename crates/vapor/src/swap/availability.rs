@@ -7,6 +7,7 @@
 
 use super::*;
 use vapor_proto::{BasisPoints, QuotaWindow, UsageSnapshot};
+use vapor_providers::host_identity;
 
 type Ready = BTreeMap<AccountId, (u32, u32)>;
 
@@ -128,7 +129,17 @@ impl Snapshot {
         previous: bool,
         home: Option<&Path>,
     ) -> Result<Self, String> {
-        let accounts = transport.list_accounts()?;
+        let mut accounts = transport.list_accounts()?;
+        // A pin can name this machine by its installation, by its name, or as "local", and the
+        // session knows only one of them.
+        let installation = vapor_os::paths::local_client_home()
+            .and_then(|home| host_identity::load_host_id(&home));
+        let name = host_identity::local_hostname();
+        for login in &mut accounts {
+            if host_identity::local_enrollment(login, installation.as_ref(), &name) {
+                login.pinned_host = None;
+            }
+        }
         let at = now_secs();
         let same_client = pool.and_then(saved_same_client).unwrap_or(previous);
         // Keep disk reads off the terminal thread. A picked model can rule
@@ -234,6 +245,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // Even a pinned client can have logins with different models.
         let opens = initial && self.opens().is_some();
         let needs_list = opens
+            || (initial && self.config.first_login.is_some())
             || self.config.started.is_some()
             || req.provider == ProviderKind::Claude
             || req.allow_cross_provider;
@@ -1130,6 +1142,28 @@ mod tests {
             eligible(&runner, &current, true, &pool, &[]).0,
             Ready::from([(AccountId("b".into()), (0, 0))])
         );
+    }
+
+    // [limit.other-client] On Linux an imported login can be pinned to the machine by its name.
+    #[test]
+    fn a_login_pinned_to_this_machine_by_its_name_wakes_a_parked_session() {
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        runner.config.host_id = vapor_proto::HostId("local".into());
+        let pool = LocalPoolStore::in_memory();
+        let named = |id: &str, host: String| {
+            let mut login = account(id);
+            login.provider = ProviderKind::Antigravity;
+            login.pinned_host = Some(vapor_proto::HostId(host));
+            login
+        };
+        let here = named("agy:here", vapor_providers::host_identity::local_hostname());
+        for login in [&here, &named("agy:there", "another-machine".into())] {
+            pool.upsert_account(login.clone()).unwrap();
+        }
+        let sample = Snapshot::read(&pool, None, false, None).unwrap();
+        let ready = eligible(&runner, &account("a"), false, &sample, &[]).0;
+        assert_eq!(ready.keys().collect::<Vec<_>>(), [&here.id]);
     }
 
     // [missions.reserve] [limit.wait]

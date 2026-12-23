@@ -47,7 +47,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - An answer reaches the prompt it was given for, and reaches it once. `[queue.answer-once]`
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
 - An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
-- A prompt that Vapor can't read with certainty offers no answers and opens in its pane. `[queue.unsure]`
+- Every prompt that waits for you is an item, and one that Vapor can't read in full and with certainty offers no answers and opens in its pane. `[queue.unsure]`
 - With “Approve routine permissions” on, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
 - Vapor never denies a permission request, and fixed rules leave money, secrets, and large deletions to you without asking the judge. `[approvals.person]`
 - With “Approve routine permissions” off, `--approvals off`, or `{"mode":"off"}` in `~/.config/vapor/approvals.json`, permission requests wait for you. `[approvals.off]`
@@ -73,7 +73,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - A manager's turn takes effect whole or not at all, and never when you changed the brief, answered, or decided something meanwhile. `[missions.turn]`
 - A manager's turn has no way to run a command, change a file, or open a web page, whatever the files it reads ask for. It reads nothing outside the mission's folders. `[missions.reads-only]`
 - One start opens one pane, even after a crash. `[missions.start-once]`
-- A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
+- A mission's workers can run on any client. They inherit the mission's effort or use a higher level. Only when no eligible login has room at that strength may a new worker use less. The mission list explains why, and the chat gets one message. Only the person can turn on Ultra for the mission. Its manager uses Opus on Claude Code or Astra on Codex at the chosen effort. After two unsuccessful repairs, the next repair uses max on the same model. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
 - When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`

@@ -29,10 +29,11 @@ use vapor_home::saved::Saved;
 use vapor_home::screen::{self, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
-use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex};
+use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex, SessionState};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|careful|queue|offline]
+     [--state busy|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low|careful]
+     [--state queue|offline]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -154,13 +155,18 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (99, 82, false),
         (104, 39, false),
         (156, 82, false),
+        (219, 60, false),
         (315, 87, true),
         (360, 93, false),
     ];
     let panes = [
         (30, 24, false),
+        (36, 24, false),
         (40, 24, false),
+        (54, 30, false),
+        (54, 60, false),
         (60, 24, true),
+        (84, 40, false),
         (80, 30, false),
         (80, 30, true),
         (80, 12, false),
@@ -184,12 +190,38 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 50, false),
         (156, 50, true),
     ];
+    // The list of the sessions in all of its forms, in panes that people have.
+    let list = [
+        ("list", "busy", "", "", ""),
+        ("list-answered", "answered", "", "", ""),
+        ("list-one", "one", "", "", ""),
+        ("list-many", "many", "", "", ""),
+        ("list-crowd", "crowd", "", "", ""),
+        ("list-stopped", "stopped", "", "", ""),
+        ("list-old-daemon", "old-daemon", "", "", ""),
+        ("list-working", "busy", "9 work", "", ""),
+        ("list-closed", "busy", "closed in the last", "", ""),
+        ("list-chapters", "busy", "Draft the 2.4", "right", ""),
+        ("list-folded", "busy", "Port the search", "left", ""),
+        ("list-newest", "busy", "Port the search", "shift+tab", ""),
+    ];
+    let real = [
+        (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
+        (54, 44, false),
+        (54, 45, true),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+    ];
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
@@ -207,7 +239,14 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 ..Shot::default()
             };
             let name = format!("{view}-{cols}x{rows}{}", if light { "-light" } else { "" });
-            let (canvas, theme) = shot.draw()?;
+            let (canvas, theme) = match shot.draw() {
+                Ok(drawn) => drawn,
+                // A pane may have no room for the words to tap. The others are still worth it.
+                Err(why) => {
+                    println!("{name} is missing. {why}");
+                    continue;
+                }
+            };
             std::fs::write(
                 folder.join(format!("{name}.svg")),
                 draw_svg(&canvas, &theme, &shot),
@@ -279,6 +318,11 @@ impl Shot {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
+            "crowd" => (sample::many(400), ""),
+            "answered" => (answered(), ""),
+            "one" => (one(), ""),
+            "stopped" => (stopped(), ""),
+            "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "site" => (site(), "Fix the flaky upload test"),
@@ -383,6 +427,52 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// The same day while nothing needs the person.
+fn answered() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let sessions = home.sessions.iter_mut();
+    for session in sessions.filter(|s| s.state == SessionState::NeedsYou) {
+        session.state = SessionState::Working;
+    }
+    home
+}
+
+/// One session, which works.
+fn one() -> Home {
+    let mut home = sample::busy();
+    home.sessions.truncate(1);
+    home.needs.clear();
+    home.missions.clear();
+    home
+}
+
+/// A day on which some sessions were cut off, and others wait for usage.
+fn stopped() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    for (n, session) in home.sessions.iter_mut().enumerate() {
+        match n {
+            1 | 8 => (session.state, session.cut_off) = (SessionState::Done, true),
+            2 | 3 | 9 => {
+                let until = Some(sample::NOW + 47 * 3_600 * n as u64 / 2);
+                session.state = SessionState::WaitingForUsage { until };
+            }
+            4 => session.state = SessionState::Done,
+            _ => {}
+        }
+    }
+    home
+}
+
+/// What an earlier daemon sends. It doesn't know what goes on, nor how many were closed.
+fn old_daemon() -> Home {
+    let mut home = sample::busy();
+    home.live.clear();
+    home.recently_closed = 0;
     home
 }
 
@@ -497,24 +587,14 @@ fn hairline(sign: char, x: f32, y: f32) -> Option<String> {
     let (end, below) = (x + CELL.0, y + CELL.1);
     let (cx, cy, r) = (x + CELL.0 / 2.0, y + CELL.1 / 2.0, CELL.0 / 2.0);
     Some(match sign {
-        '─' => format!("M{x:.2} {cy:.2}H{end:.2}"),
-        '│' | '┃' => format!("M{cx:.2} {y:.2}V{below:.2}"),
-        '├' => format!("M{cx:.2} {y:.2}V{below:.2}M{cx:.2} {cy:.2}H{end:.2}"),
-        '┤' => format!("M{cx:.2} {y:.2}V{below:.2}M{x:.2} {cy:.2}H{cx:.2}"),
+        '─' | '━' => format!("M{x:.2} {cy:.2}H{end:.2}"),
+        '│' => format!("M{cx:.2} {y:.2}V{below:.2}"),
         '╭' => format!(
             "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
             cy + r
         ),
-        '╮' => format!(
-            "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
-            cy + r
-        ),
         '╰' => format!(
             "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
-            cy - r
-        ),
-        '╯' => format!(
-            "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
             cy - r
         ),
         _ => return None,
@@ -596,7 +676,6 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             let letters = word.trim_end();
             // A terminal fills its cell with these, whatever the font.
             let block = match letters {
-                "▎" => Some((0.0, 0.25)),
                 "▕" => Some((0.875, 0.125)),
                 _ => None,
             };
@@ -606,7 +685,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
                 .map(|(nth, sign)| hairline(sign, start + nth as f32 * CELL.0, y))
                 .collect();
             if let Some(path) = hairlines.filter(|path| !path.is_empty()) {
-                let wide = if letters == "┃" { 2.4 } else { 1.2 };
+                let wide = if letters.starts_with('━') { 2.4 } else { 1.2 };
                 let _ = writeln!(
                     out,
                     "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"{wide}\"/>"

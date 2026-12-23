@@ -8,6 +8,7 @@
 //! so the screen never waits.
 
 use crate::client::{DEFAULT_DAEMON_URL, DaemonEndpoint};
+use crate::rex::typed::Place;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc::Sender};
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use vapor_home::link::{FromDaemon, Link};
 use vapor_home::run::{FeedLimit, FeedReader, Options};
 use vapor_home::saved::Saved;
 use vapor_proto::HealthResponse;
-use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest, Refusal};
+use vapor_proto::home::{self as wire, Client, HomeEvent, HomeReply, HomeRequest, Refusal};
 use vapor_update::version::Version;
 
 /// Set on the copy that replaced an earlier one, so a daemon that is older than this
@@ -36,15 +37,22 @@ const REPLY_WITHIN: Duration = Duration::from_secs(30);
 const SOON: Duration = Duration::from_secs(1);
 /// An old daemon may take twenty seconds to end, and a new one reads what it left behind.
 const STARTS_WITHIN: Duration = Duration::from_secs(60);
+/// A daemon that hangs keeps nobody waiting for longer who typed a command in another terminal.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
 const LINE_LIMIT: u64 = 64 * 1024 * 1024;
+/// How long Rex may take until the daemon can open a tab in it.
+const REX_STARTS_WITHIN: Duration = Duration::from_secs(20);
+const OTHER_VERSION: &str = "The daemon runs another version of Vapor. Run `vapor daemon restart`.";
+const OTHER_ANSWER: &str = "The daemon answered something else. Run `vapor daemon restart`.";
 
-/// Rex has one screen, in a group of its own, and `vapor` goes there from any pane. The screen
-/// runs in this terminal outside Rex, with `here`, and when Rex or the daemon can't be reached.
+/// Rex has one screen, in a group of its own, and `vapor` goes there from any terminal. The screen
+/// runs in this terminal with `here`, and when Rex or the daemon can't be reached.
 pub(crate) async fn run(here: bool) -> Result<(), String> {
     let daemon = Daemon::local()?;
-    daemon.renew().await?;
     // After an update the screen starts itself again, and nobody typed `vapor`.
     let typed = !daemon.restarted;
+    let place = crate::rex::typed::screen(here || !typed)?;
+    daemon.renew().await?;
     let folder = std::env::current_dir().ok().filter(|_| typed);
     let folder = folder.and_then(|f| work_folder(f, vapor_os::paths::local_client_home()));
     let block = crate::rex::RexEnv::detect().block;
@@ -53,6 +61,18 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     {
         say.iter().for_each(|say| println!("{say}"));
         return Ok(());
+    }
+    if place == Place::Rex {
+        let show = HomeRequest::Show {
+            from: None,
+            folder: folder.clone(),
+            front: true,
+        };
+        // Without Rex or a daemon the screen opens here, and says what is missing.
+        if let Ok(say) = daemon.open_elsewhere(&show).await {
+            println!("{say}");
+            return Ok(());
+        }
     }
     let release = crate::update_cli::hold_release();
     let options = Options {
@@ -83,6 +103,27 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
 pub(crate) async fn open_in_rex() -> Result<(), String> {
     let (group, _) = Daemon::local()?.show(None, None).await?;
     println!("{group}");
+    Ok(())
+}
+
+/// Opens a session in Rex with the words that the person typed in another terminal, and says so
+/// in one line.
+pub(crate) async fn run_in_rex(client: Client, args: Vec<String>) -> Result<(), String> {
+    let opened = async {
+        let folder = std::env::current_dir()
+            .map_err(|error| format!("Vapor can't read this folder: {error}."))?;
+        let folder = (folder.into_os_string().into_string())
+            .map_err(|_| "Rex can't open a folder with this name.")?;
+        let request = HomeRequest::Run {
+            client,
+            args,
+            folder,
+        };
+        Daemon::local()?.open_elsewhere(&request).await
+    };
+    // Whatever went wrong, there is a way around Rex.
+    let or_here = |say: String| format!("{say} Or add `--here` to run in this terminal.");
+    println!("{}", opened.await.map_err(or_here)?);
     Ok(())
 }
 
@@ -167,6 +208,74 @@ impl Daemon {
         probe().await.ok().flatten()
     }
 
+    /// Waits for a daemon that can serve this program, and starts it when none runs.
+    async fn wake(&self) -> Result<(), String> {
+        let version = tokio::time::timeout(ANSWERS_WITHIN, self.version()).await;
+        let hangs = |_| "The daemon doesn't answer. Run `vapor daemon restart`.";
+        if version.map_err(hangs)?.is_none() {
+            let start = self.start.as_ref();
+            start.ok_or("The daemon isn't running. Run `vapor daemon start`.")?()
+                .map_err(|why| format!("The daemon didn't start: {why}"))?;
+            let until = Instant::now() + STARTS_WITHIN;
+            while self.version().await.is_none() {
+                if Instant::now() > until {
+                    return Err(crate::onboarding::computer::SILENT.into());
+                }
+                tokio::time::sleep(FIRST_WAIT).await;
+            }
+        }
+        self.renew().await
+    }
+
+    /// Opens something in Rex for a person who typed a command in another terminal, and brings
+    /// Rex to the front. Returns the line for that terminal.
+    async fn open_elsewhere(&self, request: &HomeRequest) -> Result<String, String> {
+        self.wake().await?;
+        let (start, front) = (crate::rex::start, crate::rex::come_forward);
+        self.open_in(request, start, front).await
+    }
+
+    /// Has the daemon open something in Rex. The first time that Rex is the trouble, `start_rex`
+    /// starts it, and the daemon gets a while to find it. `come_forward` tells whether Rex's app
+    /// is in front.
+    async fn open_in(
+        &self,
+        request: &HomeRequest,
+        start_rex: impl AsyncFnOnce() -> Result<(), String>,
+        come_forward: impl AsyncFnOnce() -> bool,
+    ) -> Result<String, String> {
+        let mut start_rex = Some(start_rex);
+        let mut until = Instant::now();
+        loop {
+            match self.act(request).await? {
+                HomeReply::Shown { say, .. } => {
+                    let in_front = come_forward().await;
+                    return Ok(match say {
+                        None => "Opened in Rex.".into(),
+                        Some(say) if in_front => say,
+                        // An app that opens in the next ten seconds goes there.
+                        Some(say) => format!("{say} Open Rex to see it."),
+                    });
+                }
+                // Nothing is open yet, so it can be asked again.
+                HomeReply::Refused {
+                    why: Refusal::Rex,
+                    say,
+                } => {
+                    if let Some(start) = start_rex.take() {
+                        start().await?;
+                        until = Instant::now() + REX_STARTS_WITHIN;
+                    } else if Instant::now() > until {
+                        return Err(say);
+                    }
+                    tokio::time::sleep(FIRST_WAIT).await;
+                }
+                HomeReply::Refused { say, .. } => return Err(say),
+                _ => return Err(OTHER_ANSWER.into()),
+            }
+        }
+    }
+
     async fn version(&self) -> Option<Version> {
         let health: HealthResponse = self.read_json("GET /v1/health").await?;
         Version::parse(&health.version)
@@ -193,10 +302,15 @@ impl Daemon {
         from: Option<String>,
         folder: Option<String>,
     ) -> Result<(String, Option<String>), String> {
-        match self.act(&HomeRequest::Show { from, folder }).await? {
+        let show = HomeRequest::Show {
+            from,
+            folder,
+            front: false,
+        };
+        match self.act(&show).await? {
             HomeReply::Shown { group, say } => Ok((group, say)),
             HomeReply::Refused { say, .. } => Err(say),
-            _ => Err("The daemon answered something else. Run `vapor daemon restart`.".into()),
+            _ => Err(OTHER_ANSWER.into()),
         }
     }
 }
@@ -380,10 +494,7 @@ impl Daemon {
                     let _ = into.send(FromDaemon::Restart);
                     return;
                 }
-                Ended::OtherFormat => (
-                    "The daemon runs another version of Vapor. Run `vapor daemon restart`.".into(),
-                    true,
-                ),
+                Ended::OtherFormat => (OTHER_VERSION.into(), true),
                 Ended::NotRunning => {
                     // Once, so that a person who stops the daemon keeps it stopped.
                     let start = self.start.as_ref().filter(|_| !started);
@@ -599,7 +710,11 @@ impl Daemon {
         if status != 200 {
             return Ok(HomeReply::Refused {
                 why: Refusal::Failed,
-                say: format!("The daemon refused this with error {status}."),
+                say: match status {
+                    // An earlier daemon doesn't know every request.
+                    422 => OTHER_VERSION.into(),
+                    _ => format!("The daemon refused this with error {status}."),
+                },
             });
         }
         let mut reply = Vec::new();

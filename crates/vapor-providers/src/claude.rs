@@ -16,7 +16,9 @@ use std::time::SystemTime;
 use vapor_core::contracts::{ProviderAdapter, SpawnSpec};
 use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, SessionId};
 
+mod branches;
 mod inbox;
+pub use branches::{GoesOn, goes_on};
 pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
 
@@ -127,6 +129,17 @@ pub fn picks_model(args: &[String]) -> bool {
     options(args)
         .iter()
         .any(|a| a == "--model" || a.starts_with("--model="))
+}
+
+/// Whether a Claude command line opens a conversation that has already begun.
+pub fn opens_conversation(args: &[String]) -> bool {
+    options(args).iter().any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        matches!(
+            name,
+            "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
+        )
+    })
 }
 
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
@@ -391,22 +404,10 @@ impl FoundConversation {
     /// Read the working directory and keep that same descriptor available for adoption.
     pub fn open_with_cwd(&self) -> std::io::Result<(fs::File, Option<String>)> {
         let file = open_profile_transcript(&self.profile, &self.path)?;
-        let cwd = cwd_from_transcript(file.try_clone()?)?;
+        let project = self.path.parent().and_then(Path::file_name);
+        let project = project.and_then(|name| name.to_str()).unwrap_or_default();
+        let cwd = cwd_from_transcript(&file, project)?;
         Ok((file, cwd))
-    }
-
-    /// The conversation that Claude Code copied this one from, for another login or for a
-    /// fork. Each record that it copied names that one. After `/clear` there is none.
-    pub fn copied_from(&self) -> Option<String> {
-        use std::io::{BufRead, Read};
-        /// The first copied record can hold a long request.
-        const MOST: u64 = 4 * 1024 * 1024;
-        let file = open_profile_transcript(&self.profile, &self.path).ok()?;
-        let records = std::io::BufReader::new(file.take(MOST)).split(b'\n');
-        records.map_while(Result::ok).find_map(|record| {
-            let record: Value = serde_json::from_slice(&record).ok()?;
-            Some(record["forkedFrom"]["sessionId"].as_str()?.to_owned())
-        })
     }
 }
 
@@ -451,18 +452,39 @@ pub fn find_conversation_anywhere(profiles: &[PathBuf], id: &str) -> Option<Foun
     best
 }
 
-/// The folder a Claude transcript says its session last ran in: the `cwd` of the last
-/// record that has one. Reads only the end of the file (a transcript can run to hundreds
-/// of megabytes) and only each record's `cwd` field. `None` when no record near the end
-/// names an absolute folder.
-fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    /// The tail read first, then a longer one when a long record fills the first.
-    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
+/// The folder that Claude Code files a session under: the last one named by a record, or a
+/// folder above it, that belongs to `project`. A client can work further down. When no record
+/// near the end names such a folder, the last absolute one.
+fn cwd_from_transcript(file: &fs::File, project: &str) -> std::io::Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Record {
         cwd: Option<String>,
     }
+    let folder = |line: &[u8]| {
+        let cwd = serde_json::from_slice::<Record>(line).ok()?.cwd?;
+        Path::new(&cwd).is_absolute().then_some(cwd)
+    };
+    let filed = last_in_transcript(file.try_clone()?, |line| {
+        let cwd = folder(line)?;
+        let above = Path::new(&cwd).ancestors().filter_map(Path::to_str);
+        let mut above = above.filter(|above| slug_for_cwd(above) == project);
+        above.next().map(str::to_owned)
+    })?;
+    match filed {
+        Some(cwd) => Ok(Some(cwd)),
+        None => last_in_transcript(file.try_clone()?, folder),
+    }
+}
+
+/// What `read` finds in the last record that it finds something in. Reads only the end of the
+/// file, since a transcript can run to hundreds of megabytes.
+fn last_in_transcript<T>(
+    mut file: fs::File,
+    read: impl Fn(&[u8]) -> Option<T>,
+) -> std::io::Result<Option<T>> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// The tail read first, then a longer one when a long record fills the first.
+    const TAILS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
     let len = file.metadata()?.len();
     for tail in TAILS {
         let start = len.saturating_sub(tail);
@@ -478,12 +500,7 @@ fn cwd_from_transcript(mut file: fs::File) -> std::io::Result<Option<String>> {
         } else {
             &bytes[..]
         };
-        let found = whole.split(|&b| b == b'\n').rev().find_map(|line| {
-            serde_json::from_slice::<Record>(line)
-                .ok()?
-                .cwd
-                .filter(|cwd| Path::new(cwd).is_absolute())
-        });
+        let found = whole.split(|&b| b == b'\n').rev().find_map(&read);
         if found.is_some() || start == 0 {
             return Ok(found);
         }
@@ -1312,7 +1329,9 @@ impl PublicHistoryTracker {
 
     fn finish(mut self) -> (HandoffHistory, bool) {
         self.end_message();
-        for message in std::mem::take(&mut self.inbox).unanswered() {
+        // The next client gets what the person typed as messages of their own.
+        let unanswered = std::mem::take(&mut self.inbox).unanswered();
+        for message in unanswered.into_iter().filter(|message| !message.typed) {
             self.asked(message.text);
         }
         let pending = self.forms.pending();
@@ -1756,18 +1775,20 @@ fn scan_and_stage_transcript(
     let run =
         |mut staged: Option<&mut BufWriter<&mut fs::File>>| -> Result<ScannedTranscript, String> {
             let mut reader = BufReader::new(file);
-            let mut line = String::new();
+            let mut line = Vec::new();
             let mut history = PublicHistoryTracker::new(max_turns);
             let mut background = BackgroundTracker::default();
             loop {
                 line.clear();
                 let read = reader
-                    .read_line(&mut line)
+                    .read_until(b'\n', &mut line)
                     .map_err(|_| "Could not read the active Claude conversation.".to_owned())?;
                 if read == 0 {
                     break;
                 }
-                let trimmed = line.trim_end_matches(['\r', '\n']);
+                // One damaged letter must not cost the conversation around it.
+                let text = String::from_utf8_lossy(&line);
+                let trimmed = text.trim_end_matches(['\r', '\n']);
                 if trimmed.trim().is_empty() {
                     continue;
                 }
@@ -1845,26 +1866,36 @@ impl ClaudeAdapter {
         let mut history = HandoffHistory::new(MAX_RECENT_TURNS);
         let mut background = None;
 
-        if let Some(src_transcript) = source.path {
-            let wm = capture_watermark(src_transcript)
-                .map_err(|err| format!("failed to capture Claude transcript watermark: {err}"))?;
-            watermark = Some(wm);
-
-            let staged_dst = src_transcript.file_name().map(|file_name| {
+        if let Some(path) = source.path {
+            let copy = path.file_name().map(|file_name| {
                 handoff_dir
                     .join("staged-transcripts")
                     .join(&handoff_id)
                     .join(file_name)
             });
-            let scanned =
-                scan_and_stage_transcript(src_transcript, staged_dst.as_deref(), MAX_RECENT_TURNS)?;
-            history = scanned.history;
-            if scanned.pending_question {
-                source.action = HandoffAction::Recap;
-            }
-            background = scanned.background;
-            if let Some(dst) = staged_dst {
-                staged_transcript_path = Some(dst.to_string_lossy().into_owned());
+            let scan =
+                |copy: Option<&Path>| scan_and_stage_transcript(path, copy, MAX_RECENT_TURNS).ok();
+            let found = capture_watermark(path).ok().and_then(|mark| {
+                let copied = copy
+                    .as_deref()
+                    .and_then(|copy| Some((scan(Some(copy))?, copy)));
+                match copied {
+                    Some((scanned, copy)) => Some((mark, scanned, Some(copy))),
+                    // A disk without room for the copy can still hold the last turns.
+                    None => Some((mark, scan(None)?, None)),
+                }
+            });
+            if let Some((mark, scanned, copy)) = found {
+                watermark = Some(mark);
+                history = scanned.history;
+                if scanned.pending_question {
+                    source.action = HandoffAction::Recap;
+                }
+                background = scanned.background;
+                staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
+            } else {
+                let same_client = target_account.provider == ProviderKind::Claude;
+                background = Some(source.unread(same_client, &mut history));
             }
         }
 
@@ -1939,7 +1970,7 @@ mod tests {
     }
 
     fn recorded_cwd(path: &Path) -> std::io::Result<Option<String>> {
-        cwd_from_transcript(fs::File::open(path)?)
+        cwd_from_transcript(&fs::File::open(path)?, "")
     }
 
     #[test]
@@ -2384,6 +2415,23 @@ mod tests {
             let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
             without_conversation(&mut line);
             assert_eq!(line, args(&rest), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_opens_a_conversation_only_when_it_is_told_to() {
+        for line in [
+            &["--continue"][..],
+            &["-c"],
+            &["--model", "opus", "--resume"],
+            &["-r", "the export"],
+            &["--resume=0f8e6c1a-1111-4222-8333-444455556666"],
+            &["--from-pr", "7"],
+        ] {
+            assert!(opens_conversation(&args(line)), "{line:?}");
+        }
+        for line in [&["--session-id", "x"][..], &["--", "--resume"], &["fix it"]] {
+            assert!(!opens_conversation(&args(line)), "{line:?}");
         }
     }
 
@@ -3382,26 +3430,95 @@ mod tests {
         assert_eq!(turns[1].text, "Finish testing.");
     }
 
+    /// The handoff after a limit in this conversation.
+    fn handoff_after(path: &Path, target: &AccountRecord) -> HandoffBundle {
+        second_handoff(path, target, None)
+    }
+
+    fn second_handoff(
+        path: &Path,
+        target: &AccountRecord,
+        previous: Option<&HandoffBundle>,
+    ) -> HandoffBundle {
+        ClaudeAdapter::build_session_handoff(
+            &SessionId("session".into()),
+            "/work",
+            &claude_account("claude:src", None),
+            target,
+            "The screen.",
+            path.parent().unwrap(),
+            HandoffSource {
+                path: Some(path),
+                action: HandoffAction::Resume,
+                previous,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_conversation_that_nobody_can_read_goes_on_only_in_the_client_that_wrote_it() {
+        let dir = test_dir();
+        let gone = dir.join("gone.jsonl");
+        let first = dir.join("first.jsonl");
+        let request = "Move the export to the new interface.";
+        let row =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": request}});
+        fs::write(&first, format!("{row}\n")).unwrap();
+        let claude = claude_account("claude:dst", None);
+        let earlier = handoff_after(&first, &claude);
+        let mut codex = claude.clone();
+        codex.provider = ProviderKind::Codex;
+        for (target, waits) in [(claude, false), (codex, true)] {
+            // What an earlier handoff named is still known, also when nobody can read on.
+            for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
+                let bundle = second_handoff(&gone, &target, previous);
+                assert_eq!(bundle.active_prompt.as_deref(), known);
+                let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+                assert!(turns.eq(known), "{:?}", bundle.recent_turns);
+                assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+                assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+                assert_eq!(
+                    crate::stage::is_recap_prompt(&bundle.continuation_prompt),
+                    waits
+                );
+                assert_eq!(crate::stage::left_unread(&bundle), waits);
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_letter_or_a_full_disk_costs_no_request() {
+        let dir = test_dir();
+        let path = dir.join("conversation.jsonl");
+        let mut rows =
+            br#"{"type":"user","message":{"role":"user","content":"Fix the caf"#.to_vec();
+        rows.push(0xe9);
+        rows.extend_from_slice(b" menu.\"}}\n");
+        fs::write(&path, rows).unwrap();
+        let target = claude_account("claude:dst", None);
+        let bundle = handoff_after(&path, &target);
+        assert_eq!(
+            bundle.active_prompt.as_deref(),
+            Some("Fix the caf\u{fffd} menu.")
+        );
+        let copy = bundle.staged_transcript_path.unwrap();
+        assert!(fs::read_to_string(copy).unwrap().contains("Fix the caf"));
+        // Nothing can be written where the copy goes.
+        fs::remove_dir_all(dir.join("staged-transcripts")).unwrap();
+        fs::write(dir.join("staged-transcripts"), "").unwrap();
+        let bundle = handoff_after(&path, &target);
+        assert!(bundle.active_prompt.is_some() && bundle.staged_transcript_path.is_none());
+        assert!(!bundle.continuation_prompt.contains(crate::stage::UNREAD));
+    }
+
     /// What the next client is told to go on with when a limit ends these rows.
     fn goes_on_with(rows: &[Value]) -> String {
         let dir = test_dir();
         let path = dir.join("conversation.jsonl");
         let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
         fs::write(&path, rows).unwrap();
-        let bundle = ClaudeAdapter::build_session_handoff(
-            &SessionId("session".into()),
-            "/work",
-            &claude_account("claude:src", None),
-            &claude_account("claude:dst", None),
-            "",
-            &dir,
-            HandoffSource {
-                path: Some(&path),
-                action: HandoffAction::Resume,
-                previous: None,
-            },
-        )
-        .unwrap();
+        let bundle = handoff_after(&path, &claude_account("claude:dst", None));
         let typed = &bundle.continuation_prompt;
         assert!(
             typed.contains("Resume only the interrupted request"),
@@ -3518,9 +3635,9 @@ mod tests {
                 notice("a"),
             ),
             (
-                "words that still wait",
+                "words that still wait, which follow as a message of their own",
                 vec![test.clone(), queued("enqueue", "And a note."), tool.clone()],
-                both("And a note."),
+                "Add a test.".into(),
             ),
             (
                 "words that were taken back",

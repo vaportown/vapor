@@ -75,6 +75,7 @@ Run `vapor event types` to see the registry for your daemon. A reserved name can
 | `session.updated`, `session.removed` | A session record changes or disappears |
 | `session.activity.changed`, `session.titled` | A wrapper reports activity or a window title change. The title stays out of the log |
 | `session.switch.committed` | A session changes harness at a usage limit |
+| `session.switch.failed`, `session.switch.cancelled` | A session at its usage limit stays on its harness. Check [the reason](#why-did-a-session-stay-on-its-harness) |
 | `session.native.copied` | Claude Code copies a native session between logins. Check [the copy outcome](#which-copy-did-the-session-use) |
 | `approval.requested`, `approval.decided` | A wrapper reports a request for approval or its outcome |
 | `approval.launch.observed` | The host records a phase of a launch choice. Inspect `phase` before concluding that the client acted |
@@ -100,6 +101,22 @@ Older logs can contain these names. When reading a saved log, use its own event 
 | `trigger.fired`, `trigger.suppressed` | A rule ran or reached a limit |
 | `trigger.action.finished`, `trigger.action.failed` | A rule recorded an outcome |
 | `machine.presence.changed` | The host recorded a change in activity |
+
+### Why did a session stay on its harness?
+
+A session at its usage limit looks for another harness until it has moved. The log holds each reason once per limit, so three hours of waiting leave one event. Read `why` on `session.switch.failed` and `session.switch.cancelled`.
+
+| Reason | Type | What happened |
+| --- | --- | --- |
+| `no_room` | `session.switch.failed` | No other harness had room |
+| `not_started` | `session.switch.failed` | The client on the next harness didn't get ready |
+| `no_answer` | `session.switch.failed` | The daemon didn't say which harness has room |
+| `folder` | `session.switch.failed` | The session's folder was gone |
+| `person` | `session.switch.cancelled` | You typed into the session |
+| `client` | `session.switch.cancelled` | The client went on by itself, or the limit left its screen |
+| `record` | `session.switch.cancelled` | The client's record of the conversation changed |
+
+`harness` names the harness at its limit. `to_harness` names the one that Vapor tried last, or is null when it tried none. A later `session.switch.committed` for the same session shows that it moved after all.
 
 ### Which copy did the session use?
 
@@ -129,7 +146,7 @@ The event identifies the harness and native sessions without naming the login. `
 
 ## How the wrapper reports a session
 
-The wrappers for `vapor claude`, `vapor codex`, and `vapor agy` report starts, activity, titles, approvals, limits, switches, native copies, and exits. Look for the `reports` feature on `/v2/meta`. Here's the body for `POST /v2/events/reports` that corresponds to the [session start](#what-an-event-holds).
+The wrappers for `vapor claude`, `vapor codex`, and `vapor agy` report starts, activity, titles, approvals, limits, switches and why they failed, native copies, and exits. Look for the `reports` feature on `/v2/meta`. Here's the body for `POST /v2/events/reports` that corresponds to the [session start](#what-an-event-holds).
 
 ```json
 {
@@ -174,6 +191,8 @@ The daemon keeps one token for you in `~/.local/share/vapor/local-token`. It als
 
 Some requests are yours alone, such as a change to a session's automatic approval. They need your token and a program that belongs to no session. A program belongs to a session when it runs under the wrapper, or when its terminal session began there. If the daemon can't find out where a program came from, it refuses the request and the session goes on.
 
-What you asked a session for, and what its client asks you, can hold a password. A program that sends none of these tokens can list your sessions without the two texts. Their status lines show passwords and keys as `•••`. While a session is starting, its record holds your request, because the wrapper has no token yet and reads it there.
+What you asked a session for, and what its client asks you, can hold a password. Your token opens the two texts for every session, and a session's token only for its own. Other programs can list your sessions without them. Status lines then show passwords and keys as `•••`, also in what `vapor search` prints. While a session is starting, its record holds your request, because the wrapper has no token yet and reads it there.
+
+A [question](notifications.md) and its answer go to you, with your token, and to the programs of the session that asked. The daemon refuses to show them to any other program. How many questions are open is no secret.
 
 An agent works with the rights of your user account. It can open the files that you can open, and a program that it starts can leave the wrapper and the terminal session. So the tokens keep sessions apart and stop mistakes, but they can't stop an agent that sets out to act as you. Among the requests that automatic approval always leaves to you are those that name Vapor's folders or a client's sign-in, and Rex commands that type into a pane. To keep an agent away from your files and tokens, run it under another user account or in a virtual machine.

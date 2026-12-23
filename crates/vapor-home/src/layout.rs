@@ -7,7 +7,7 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Card, Ground, Line, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Form, Ground, Line, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
 use vapor_proto::home::Client;
@@ -27,18 +27,15 @@ pub struct Margins {
 }
 
 impl Margins {
-    /// A pane with a single column.
+    /// A pane with a single column. One cell stays empty at the right.
     pub fn of(cols: u16) -> Self {
+        // A wider pane never has less room than a narrower one.
+        let left = if cols <= 51 { 2 } else { 3 };
         Self {
             from: 0,
             cols,
-            left: if cols <= 51 { 2 } else { 3 },
-            // A wider pane never has less room than a narrower one.
-            width: if cols <= 50 {
-                cols.saturating_sub(3)
-            } else {
-                (cols - 5).clamp(48, WIDEST)
-            },
+            left,
+            width: cols.saturating_sub(left + 1).min(WIDEST),
         }
     }
 
@@ -46,7 +43,7 @@ impl Margins {
     pub const fn around(from: u16, width: u16) -> Self {
         Self {
             from,
-            cols: width + 5,
+            cols: width + 4,
             left: from + 3,
             width,
         }
@@ -69,6 +66,11 @@ impl Margins {
     /// The cell after the last one.
     pub const fn end(&self) -> u16 {
         self.from.saturating_add(self.cols)
+    }
+
+    /// The cells of a line that runs through the column, and of the shade behind a heading.
+    pub fn across(&self) -> Range<u16> {
+        self.from..self.end().min(self.left + self.width + 1)
     }
 
     fn holds(&self, col: u16) -> bool {
@@ -123,7 +125,8 @@ pub struct Row {
     pub tap: Option<Tap>,
     pub asks: bool,
     pub more: bool,
-    pub card: Card,
+    pub form: Form,
+    pub lit: bool,
     pub ground: Ground,
     /// The ground lies behind the whole tile, also behind its marks.
     pub wide: bool,
@@ -170,27 +173,30 @@ impl Row {
         self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_summary_offer())
     }
 
-    /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
-    /// In a card it ends there, too, so that the hairline stays.
-    pub const fn around(&self) -> Range<u16> {
-        let Margins { left, width, .. } = self.margins;
-        left - 1..left + self.card.room(width) + 1
+    /// The cells of the shade behind the highlight and behind what the pointer is on. In the
+    /// lists it runs from edge to edge. A tile with the highlight begins at the mark.
+    pub fn shaded(&self, lit: bool) -> Range<u16> {
+        match self.wide {
+            true if lit => self.margins.mark()..self.around().end,
+            true => self.around(),
+            false => self.margins.across(),
+        }
     }
 
-    /// The cells of the hairlines at both ends of a card.
-    pub const fn sides(&self) -> (u16, u16) {
-        (self.margins.mark(), self.margins.left + self.margins.width)
+    /// The cells of a tile. They go one cell beyond the words, as pills do.
+    pub const fn around(&self) -> Range<u16> {
+        let Margins { left, width, .. } = self.margins;
+        left - 1..left + width + 1
     }
 
     /// The cells of the ground that a row brings. The words on it stand one cell further in
     /// on a tile, and two in the preview.
     pub const fn on_ground(&self) -> Range<u16> {
-        let left = self.margins.left;
-        let end = left + self.card.room(self.margins.width);
+        let Margins { left, width, .. } = self.margins;
         match self.region {
             Region::Tiles if self.wide => self.around(),
-            Region::Tiles => left + 1..end,
-            Region::Main | Region::Side => left..end,
+            Region::Tiles => left + 1..left + width,
+            Region::Main | Region::Side => left..left + width,
         }
     }
 }
@@ -218,6 +224,26 @@ impl Frame {
             previews: false,
             whole: false,
         }
+    }
+
+    /// Which rows belong to the item with the highlight. One shade lies behind all of them,
+    /// also behind an empty row in the middle. A text field has the cursor instead.
+    pub fn lit(&self) -> Vec<bool> {
+        let mut lit = vec![false; self.rows.len()];
+        let marked = |row: &Row| row.marked && row.cursor.is_none() && row.form == Form::Row;
+        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| marked(row)) {
+            lit[i] = true;
+            if row.key.is_empty() {
+                continue;
+            }
+            let same = |other: &Row| other.item() == row.item();
+            let first = self.rows.iter().position(same).unwrap_or(i);
+            let last = self.rows.iter().rposition(same).unwrap_or(i);
+            for (on, other) in lit.iter_mut().zip(&self.rows).take(last + 1).skip(first) {
+                *on |= same(other) || other.key.is_empty();
+            }
+        }
+        lit
     }
 
     /// The row that this cell belongs to.
@@ -364,12 +390,12 @@ impl Frame {
         }
     }
 
-    /// Adds a row of its own under a column.
-    pub fn foot(&mut self, margins: Margins, y: u16, line: Line) {
+    /// Adds a row that stands under a column and doesn't scroll.
+    pub fn foot(&mut self, region: Region, margins: Margins, y: u16, (which, line): (Which, Line)) {
         self.rows.push(Row {
-            region: Region::Side,
+            region,
             y,
-            ..fit(Which::Prompt, line, margins)
+            ..fit(which, line, margins)
         });
     }
 
@@ -481,13 +507,18 @@ fn shorten(spots: &mut Vec<Spot>, room: usize) {
 fn fit(which: Which, line: Line, margins: Margins) -> Row {
     let mut left = spots(line.left);
     let mut right = spots(line.right);
-    let card = line.card.within(margins.width);
-    // On a hairline, a piece of it stands before the first word.
-    let across = usize::from(card.is_line());
-    let from = usize::from(margins.left) + across;
-    let room = card.room(margins.width);
-    let edge = from + usize::from(room);
-    let indent = usize::from(line.indent.min(room));
+    let (from, edge) = {
+        let Range { start, end } = margins.across();
+        let (from, edge) = match line.form {
+            Form::Row => (margins.left, margins.left + margins.width),
+            Form::Rule => (margins.left, end.saturating_sub(margins.left - start)),
+            Form::Title | Form::Foot => (start + 1, end.saturating_sub(1)),
+        };
+        (usize::from(from), usize::from(edge.max(from)))
+    };
+    // A piece of the line stands between the words of a heading.
+    let across = usize::from(line.form == Form::Rule);
+    let indent = usize::from(line.indent).min(edge - from);
     let start = from + indent - usize::from(padded(left.first()));
     // The first words of the left side matter more than the last ones of the right.
     let least = width(&left).min(8);
@@ -524,11 +555,8 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
     }
     left.append(&mut right);
     let start = start as u16;
-    // The text cursor can stand after the last letter, but not on a hairline.
-    let last = match card {
-        Card::None => margins.end().saturating_sub(1),
-        _ => edge as u16,
-    };
+    // The text cursor can stand after the last letter.
+    let last = margins.end().saturating_sub(1);
     Row {
         region: Region::Main,
         y: 0,
@@ -543,7 +571,8 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         tap: line.tap,
         asks: line.asks,
         more: line.more,
-        card,
+        form: line.form,
+        lit: line.lit,
         ground: line.ground,
         wide: false,
         shown: false,
@@ -581,8 +610,8 @@ pub struct Stack {
     pub parts: Vec<(Which, Vec<Line>)>,
     /// One part is open and has the rest of the screen, so its headings stay in place.
     pub open: bool,
-    /// The pane has rows to spare, so longer parts stand further apart.
-    pub roomy: bool,
+    /// Headings take three rows, and an empty one stands above each of them.
+    pub tall: bool,
     /// This many parts at the end stand at the bottom, as long as there is room above them.
     pub low: usize,
     /// While a list is open, leave this much space above the lower parts.
@@ -591,13 +620,14 @@ pub struct Stack {
 
 type Placed = (Which, Line);
 
-/// Empty rows above a part. In a roomy pane, a longer one stands further from the last.
-fn gap(which: Which, rows: usize, roomy: bool) -> usize {
-    if roomy && rows > 1 && which != Which::Queue {
-        2
-    } else {
-        1
-    }
+/// Whether these rows begin with a line, which sets them apart from what stands above.
+fn is_headed(lines: &[Line]) -> bool {
+    lines.first().is_some_and(|line| line.form != Form::Row)
+}
+
+/// Empty rows above a part.
+fn gap(lines: &[Line], tall: bool) -> usize {
+    usize::from(tall || !is_headed(lines))
 }
 
 /// The rows of a part without the empty ones around them.
@@ -617,7 +647,7 @@ pub fn is_blank(line: &Line) -> bool {
         && line.cursor.is_none()
         && line.tap.is_none()
         && line.ground == Ground::None
-        && line.card == Card::None
+        && line.form == Form::Row
         && !line.marked
 }
 
@@ -626,14 +656,15 @@ impl Stack {
     /// above the lower parts. Keep the open list at its old height when there is room.
     pub fn measure(&mut self, list: Which, at: Option<usize>) -> usize {
         let board = self.board.iter().rposition(|l| !is_blank(l));
-        let mut rows = 1 + self.head.len() + board.map_or(0, |i| i + 1);
+        let first = usize::from(!is_headed(&self.head));
+        let mut rows = first + self.head.len() + board.map_or(0, |i| i + 1);
         let low = self.parts.len().saturating_sub(self.low);
         for (i, (which, lines)) in self.parts.iter_mut().enumerate() {
             *lines = trim(std::mem::take(lines));
             if lines.is_empty() {
                 continue;
             }
-            rows += gap(*which, lines.len(), self.roomy);
+            rows += gap(lines, self.tall);
             if i >= low && *which == list {
                 self.space = at.map(|at| at.saturating_sub(rows));
             }
@@ -650,7 +681,11 @@ impl Stack {
     pub fn place_in(self, margins: Margins, rows: u16, scroll: &mut Scroll) -> Frame {
         let rows = usize::from(rows);
         let blank = |which| (which, Line::blank());
-        let mut top: Vec<Placed> = vec![blank(Which::Prompt)];
+        let mut top: Vec<Placed> = Vec::new();
+        // A heading begins in the first row.
+        if !is_headed(&self.head) {
+            top.push(blank(Which::Prompt));
+        }
         top.extend(self.head.into_iter().map(|l| (Which::Prompt, l)));
         let mut list: Vec<Placed> = Vec::new();
         let ends = self.board.iter().rposition(|line| !is_blank(line));
@@ -664,7 +699,7 @@ impl Stack {
                 if nth >= low {
                     low_from = low_from.or(Some((list.len(), which)));
                 }
-                list.extend(repeat_n(blank(which), gap(which, lines.len(), self.roomy)));
+                list.extend(repeat_n(blank(which), gap(&lines, self.tall)));
                 list.extend(lines.into_iter().map(|l| (which, l)));
             }
         }
@@ -877,7 +912,7 @@ mod tests {
         );
         assert_eq!(
             drawn(choice(), 60),
-            "|   Claude  Opus  high                                  api  |"
+            "|   Claude  Opus  high                                   api |"
         );
         let press = |text| Piece::tap(Tone::Text, text, "it");
         let answers = Line::new("", vec![press(" Allow once ")]).right(vec![press(" Open ")]);
@@ -933,11 +968,16 @@ mod tests {
         for cols in 1..200 {
             let (a, b) = (Margins::of(cols), Margins::of(cols + 1));
             assert!(a.width <= b.width, "{cols}");
-            assert!(a.width == 0 || a.left + a.width < cols + 1, "{cols}");
+            assert!(a.width == 0 || a.left + a.width < cols, "{cols}");
         }
-        assert_eq!(Margins::of(50).width, 47);
-        assert_eq!(Margins::of(80).width, 75);
+        assert_eq!(Margins::of(40).width, 37);
+        assert_eq!(Margins::of(54).width, 50);
         assert_eq!(Margins::of(200).width, 100);
+        // A line runs through all of a pane, and in a very wide one as far as the words go.
+        assert_eq!(Margins::of(40).across(), 0..40);
+        assert_eq!(Margins::of(54).across(), 0..54);
+        assert_eq!(Margins::of(200).across(), 0..104);
+        assert_eq!(Margins::around(60, 40).across(), 60..104);
     }
 
     fn lines(key: &str, texts: &[&str]) -> Vec<Line> {
@@ -1175,7 +1215,7 @@ mod tests {
         assert_eq!(frame.at(70, 0), None, "the first row is blank");
         assert_eq!(frame.at(70, 11), None, "and so is the last one");
         // Each has its line: 6 rows of 22 from the start, and 10 of 20 from the fourth on.
-        assert_eq!(frame.thumbs, [(69, 6..7), (119, 2..7)]);
+        assert_eq!(frame.thumbs, [(69, 6..7), (118, 2..7)]);
     }
 
     // [screen.rows]
@@ -1183,7 +1223,7 @@ mod tests {
     fn the_last_parts_stand_at_the_bottom_while_there_is_room() {
         let rows = |rows| {
             let stack = Stack {
-                roomy: true,
+                tall: true,
                 low: 3,
                 ..busy()
             };
@@ -1192,10 +1232,10 @@ mod tests {
         let tall = rows(24);
         assert_eq!(tall[5..10], ["title", "request", "answers", "", "more"]);
         assert_eq!(tall[10..15].concat(), "");
-        // A longer part stands two rows apart, and one row stays empty at the end.
-        let last = ["missions", "", "", "outlook", "", "one", "two"];
+        // One row stays empty at the end.
+        let last = ["", "missions", "", "outlook", "", "one", "two"];
         assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
-        assert_eq!(rows(19)[9..14], ["more", "", "missions", "", ""]);
+        assert_eq!(rows(19)[9..14], ["more", "", "", "missions", ""]);
     }
 
     // [screen.rows]
@@ -1256,10 +1296,7 @@ mod tests {
             ..Group::default()
         };
         let wall = Wall::new(vec![group], 2, 6, Height::Three);
-        let first = Margins {
-            cols: 14,
-            ..Margins::around(60, 10)
-        };
+        let first = Margins::around(60, 10);
         let tile = |key: &str, rows| {
             let row = |n| Line {
                 tap: (n == 0).then(|| Tap(format!("open {key}"))),
@@ -1360,7 +1397,6 @@ mod tests {
         ];
         let side = proptest::collection::vec(piece, 0..4);
         let stick = prop_oneof![Just(Stick::No), Just(Stick::Top), Just(Stick::Heading)];
-        let card = prop_oneof![Just(Card::None), Just(Card::Side), Just(Card::Rule)];
         (
             side.clone(),
             side,
@@ -1368,22 +1404,18 @@ mod tests {
             any::<bool>(),
             proptest::option::of(0_u16..90),
             stick,
-            card,
             "[ab]{0,1}",
         )
-            .prop_map(
-                |(left, right, indent, marked, cursor, stick, card, key)| Line {
-                    left,
-                    right,
-                    indent,
-                    marked,
-                    cursor,
-                    stick,
-                    card,
-                    key,
-                    ..Line::default()
-                },
-            )
+            .prop_map(|(left, right, indent, marked, cursor, stick, key)| Line {
+                left,
+                right,
+                indent,
+                marked,
+                cursor,
+                stick,
+                key,
+                ..Line::default()
+            })
     }
 
     proptest! {
@@ -1394,12 +1426,12 @@ mod tests {
             part in proptest::collection::vec(any_line(), 0..20),
             (cols, rows) in (0_u16..130, 0_u16..30),
             offset in 0_usize..40,
-            (open, free, roomy) in any::<(bool, bool, bool)>(),
+            (open, free, tall) in any::<(bool, bool, bool)>(),
             low in 0_usize..3,
             tapped in proptest::option::of(("[ab]", 0_usize..30)),
         ) {
             let parts = vec![(Which::Queue, part.clone()), (Which::Usage, part)];
-            let stack = Stack { head, board, parts, open, roomy, low, space: None };
+            let stack = Stack { head, board, parts, open, tall, low, space: None };
             let tapped = tapped.map(|(key, y)| (Which::Usage, key, y));
             let mut scroll = Scroll { offset, free, tapped };
             let frame = stack.clone().place(cols, rows, &mut scroll);
@@ -1427,17 +1459,6 @@ mod tests {
                 }
                 prop_assert!(free <= cols.max(3), "{free} on {cols}: {row:?}");
                 prop_assert!(row.cursor.is_none_or(|c| c < cols.max(1)));
-                if row.card != Card::None {
-                    // The hairlines at both ends stay free, and so does the space beside them.
-                    let (start, end) = row.sides();
-                    let inside = row.spots.iter().filter(|spot| spot.width > 0);
-                    for spot in inside {
-                        prop_assert!(spot.x > start, "{row:?}");
-                        prop_assert!(spot.x + spot.width <= end, "{row:?}");
-                    }
-                    prop_assert!(end < cols && row.cursor.is_none_or(|c| c < end), "{row:?}");
-                    prop_assert!(row.around().end <= end && row.on_ground().end <= end);
-                }
             }
         }
     }

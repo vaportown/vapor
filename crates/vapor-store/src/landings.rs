@@ -1004,6 +1004,24 @@ impl VaporStore {
         )
     }
 
+    /// The landings of `host` that a session's conversation asked for, running or over, the
+    /// newest first, at most `limit`.
+    pub fn landings_of(
+        &self,
+        host: &str,
+        session: &str,
+        limit: usize,
+    ) -> Result<Vec<LandingRow>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        landing_rows(
+            &guard.conn,
+            "WHERE host = ?1 AND id IN (
+                 SELECT landing_id FROM landing_sessions WHERE session = ?2 AND NOT muted
+             ) ORDER BY created DESC, id LIMIT ?3",
+            &[host.into(), session.into(), (limit as u64).into()],
+        )
+    }
+
     /// Deletes the landings of `host` that were over before `before`, with their
     /// registrations, and returns their ids. A running landing is never deleted.
     pub fn landing_prune(&self, host: &str, before: u64) -> Result<Vec<String>, String> {
@@ -1606,6 +1624,37 @@ mod tests {
         let rows = db.inbox("first").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, waiting[0].key);
+    }
+
+    #[test]
+    fn a_session_has_the_landings_that_its_own_conversation_asked_for() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let elsewhere = NewLanding {
+            host: "another",
+            ..new("l5", 5, "first")
+        };
+        for (landing, at) in [
+            (new("l1", 1, "first"), 100),
+            (new("l2", 2, "first"), 110),
+            (new("l2", 2, "second"), 120),
+            (new("l3", 3, "second"), 130),
+            (elsewhere, 140),
+        ] {
+            db.landing_register(&landing, at).unwrap();
+        }
+        let of = |session: &str| -> Vec<String> {
+            let rows = db.landings_of(HOST, session, 8).unwrap();
+            rows.into_iter().map(|row| row.id).collect()
+        };
+        assert_eq!(of("first"), ["l2", "l1"]);
+        assert_eq!(of("second"), ["l3", "l2"]);
+        assert!(of("third").is_empty());
+        assert_eq!(db.landings_of(HOST, "first", 1).unwrap()[0].id, "l2");
+
+        // `/new` in the terminal begins another conversation.
+        db.inbox_reset("elsewhere", Some("first"), 150).unwrap();
+        assert!(of("first").is_empty());
+        assert_eq!(of("second"), ["l3", "l2"]);
     }
 
     #[test]

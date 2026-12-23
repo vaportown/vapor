@@ -153,23 +153,45 @@ local function apps(from)
   return here
 end
 
+-- Shows a tab in one of these apps, or tells why the first one didn't.
+local function show(tab, here)
+  local why
+  for _, app in ipairs(here) do
+    local shown, refused = rex.call("client.perform", {
+      client_id = app, action = "session.select", args = tab, timeout_ms = 1500,
+    })
+    if shown then return { shown = true } end
+    why = why or refused
+  end
+  return { shown = false, why = why }
+end
+
+-- What somebody types in another terminal may open Rex's app only now. So the last tab waits ten
+-- seconds for an app that goes there. One that refuses would do so again, and one that took too
+-- long may still go.
+local last_tab
+local function show_soon(tab, tries)
+  last_tab = tab
+  local done = show(tab, apps())
+  local why = done.why or ""
+  if done.shown or why:find("code=refused", 1, true) or why:find("code=timeout", 1, true) then return done end
+  if tries > 0 then
+    rex.after(0.25, function()
+      if last_tab == tab then show_soon(tab, tries - 1) end
+    end)
+  end
+  return { shown = false }
+end
+
 function run.focus(ask)
   local focused, why = rex.call("session.focus_block", { session_id = ask.group, block_id = ask.block })
   if not focused then return nil, why end
   if not ask.show then return {} end
   -- The pane may have moved to another tab a moment ago. The focus made its tab the active one.
-  local view, refused = rex.call("session.view", { session_id = ask.group }), nil
-  for _, app in ipairs(apps(ask.from)) do
-    local shown, reason = rex.call("client.perform", {
-      client_id = app,
-      action = "session.select",
-      args = { session_id = ask.group, window_id = view and view.active_window_id },
-      timeout_ms = 1500,
-    })
-    if shown then return { shown = true } end
-    refused = refused or reason
-  end
-  return { shown = false, why = refused }
+  local view = rex.call("session.view", { session_id = ask.group })
+  local tab = { session_id = ask.group, window_id = view and view.active_window_id }
+  if ask.from then return show(tab, apps(ask.from)) end
+  return show_soon(tab, 40)
 end
 
 local function process(group, block)
@@ -239,9 +261,11 @@ local exits = {
 }
 
 function run.open(ask)
+  -- What the person typed gets its title later, from Vapor. Until then Rex names the tab.
+  local title = ask.title ~= "" and ask.title or nil
   local layout = { block = {
     flavor = "com.superlogical.terminal.shell",
-    label = ask.title,
+    label = title,
     options = { cwd = ask.folder, command = ask.command, exit = exits[ask.closes] },
   } }
   local old = ask.instead
@@ -258,7 +282,7 @@ function run.open(ask)
     end
   end
   local made, why = rex.call("session.new_window", {
-    session_id = ask.group, window_label = ask.title, layout = layout, focus = false,
+    session_id = ask.group, window_label = title, layout = layout, focus = false,
     idempotency_key = ask.key,
   })
   if not made then return nil, why end

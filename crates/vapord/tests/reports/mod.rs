@@ -70,6 +70,8 @@ fn event_type(event: &PoolEvent) -> &'static str {
         PoolEvent::SessionEnded { .. } => "session.ended",
         PoolEvent::SessionTitle { .. } => "session.titled",
         PoolEvent::NativeSessionCopied(_) => "session.native.copied",
+        PoolEvent::SwitchMissed(miss) if miss.why.failed() => "session.switch.failed",
+        PoolEvent::SwitchMissed(_) => "session.switch.cancelled",
         _ => "session.updated",
     }
 }
@@ -381,6 +383,45 @@ async fn a_reported_native_session_copy_is_recorded_and_broadcast() {
         copy.from_id = "a b".into();
     }
     assert_eq!(report(addr, TOKEN, "c2", &odd).await.0, 400);
+}
+
+// A move that did not happen is recorded under the session record with its reason, and
+// the type says whether it failed or was called off.
+#[tokio::test]
+async fn a_reported_missed_switch_is_recorded_with_its_reason() {
+    use vapor_proto::SwitchMissedWhy;
+    let state = crate::refusing_state();
+    let addr = serve(state.clone(), TOKEN).await;
+    adopt(&state, "s1").await;
+    let record = state.list_tasks()[0].id.clone();
+    for (id, why, name, kind) in [
+        ("m1", SwitchMissedWhy::NoRoom, "no_room", "failed"),
+        ("m2", SwitchMissedWhy::Person, "person", "cancelled"),
+    ] {
+        let missed = PoolEvent::SwitchMissed(vapor_proto::SwitchMissed {
+            session_id: SessionId("s1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            to_account: None,
+            why,
+            at_secs: 1_765_000_100,
+        });
+        let (status, body) = report(addr, TOKEN, id, &missed).await;
+        assert_eq!(status, 200, "{body}");
+        let logged = events_of(addr, &format!("session.switch.{kind}")).await;
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert_eq!(logged[0].subject.to_string(), format!("session/{record}"));
+        assert_eq!(
+            logged[0].data,
+            json!({
+                "provider": "claude",
+                "harness": "claude:work",
+                "to_harness": null,
+                "why": name,
+                "wrapper_session": "s1",
+            })
+        );
+    }
 }
 
 // The daemon restarts in the middle of a session. The wrapper's token is gone with

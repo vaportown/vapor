@@ -497,6 +497,8 @@ pub struct Renewal<'a> {
     /// an automatic renewal brings a window forward only to click Authorize, and
     /// needs an existing browser profile.
     pub interactive: bool,
+    /// Whether the person asked for the window again. It says so once for each time.
+    pub again: &'a (dyn Fn() -> bool + Sync),
     /// Whether to stop now, because the daemon is shutting down.
     pub cancelled: &'a (dyn Fn() -> bool + Sync),
 }
@@ -655,13 +657,14 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
                 }
                 known = true;
                 authorize_since = None;
-                if !sign_in_shown {
+                if (who.again)() || !sign_in_shown {
                     client
                         .show_window(&tab, true, Some(&sign_in_message(who.email)), deadline)
                         .map_err(|_| Failure::new(NOT_SHOWN))?;
-                    sign_in_shown = true;
                     shown.on = true;
-                    progress(Progress::NeedsSignIn);
+                    if !std::mem::replace(&mut sign_in_shown, true) {
+                        progress(Progress::NeedsSignIn);
+                    }
                 }
             }
             PageState::Authorize { enabled } => {
@@ -1002,6 +1005,7 @@ mod tests {
             label: "Work",
             email: EMAIL,
             interactive,
+            again: &|| false,
             cancelled: &|| false,
         }
     }
@@ -1168,6 +1172,36 @@ mod tests {
         let failure = drive(&browser, &mut login, URL, &who(PERSON), &mut |_| {}).unwrap_err();
         assert_eq!(failure.reason, NOT_OPENED);
         assert!(!failure.reason.contains("state="));
+    }
+
+    // The person can lose the window behind others, and then asks for it in the queue.
+    #[test]
+    fn a_window_that_waits_comes_forward_again_when_the_person_asks() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let login_page = PageObservation {
+            origin: AUTHORIZE_ORIGIN.into(),
+            path: "/login".into(),
+            is_login_page: true,
+            ..PageObservation::default()
+        };
+        let mut pages = vec![login_page; 4];
+        pages.push(authorize(EMAIL, false));
+        let browser = MockBrowser::new(pages);
+        let mut login = MockLogin {
+            browser: &browser,
+            exits_after_click: true,
+        };
+        let looks = AtomicU8::new(0);
+        let asks = Renewal {
+            again: &|| looks.fetch_add(1, Ordering::Relaxed) == 2,
+            ..who(PERSON)
+        };
+        let mut reported = Vec::new();
+        let result = drive(&browser, &mut login, URL, &asks, &mut |p| reported.push(p));
+        assert_eq!(result, Ok(()));
+        assert_eq!(reported, [Progress::NeedsSignIn]);
+        let shown = browser.shown.borrow();
+        assert_eq!(shown.iter().filter(|(visible, _)| *visible).count(), 2);
     }
 
     #[test]
