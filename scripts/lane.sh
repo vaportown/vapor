@@ -63,7 +63,8 @@ case "$1" in
   lint)
     : > "$out"; failed=0
     step fmt cargo fmt --all -- --check || failed=1
-    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code || failed=1
+    step clippy cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code --force-warn dead_code || failed=1
+    grep -E 'never (used|read|constructed)' "$RUNNER_TEMP/clippy.log" | sort -u | cut -c1-220 >> "$out" || true
     exit "$failed" ;;
   mac)
     : > "$out"
