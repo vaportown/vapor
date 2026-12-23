@@ -538,10 +538,13 @@ struct Reader {
     peer: Option<Peer>,
 }
 
-impl<S: Sync> FromRequestParts<S> for Reader {
+impl FromRequestParts<DaemonState> for Reader {
     type Rejection = axum::extract::rejection::ExtensionRejection;
 
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &DaemonState,
+    ) -> Result<Self, Self::Rejection> {
         let Extension(guard) = Extension::from_request_parts(parts, state).await?;
         let peer = parts.extensions.get::<ConnectInfo<Peer>>();
         Ok(Self {

@@ -384,12 +384,11 @@ async fn a_question_is_read_only_by_the_session_that_asked_and_by_the_person() {
                 }
             }
         }
-        // Whether a question exists is not for others either. How many wait is only a number.
-        let none = "/v2/notifications/ntf_none";
-        assert_eq!(get(none, Some("t"), terminal).await.0, 404);
-        if get(none, None, agent).await.0 != 403 {
-            wrong.push(format!("{n}, the session: an unknown question"));
+        for (token, peer) in [(Some("t"), terminal), (None, agent), (None, other)] {
+            let (status, _) = get("/v2/notifications/ntf_none", token, peer).await;
+            assert_eq!(status, 404);
         }
+        // How many wait is only a number.
         let (status, count) = get("/v2/notifications?count_only=1", None, other).await;
         assert_eq!((status, count["needs_you"].is_u64()), (200, true));
     }
