@@ -5154,7 +5154,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         session_id: self.config.session_id.clone(),
                         account_id: active.account.id.clone(),
                         provider: active.provider,
-                        reason: if active.provider == ProviderKind::Antigravity
+                        reason: if active.provider == ProviderKind::Claude
+                            && !login_blocked
+                            && let Some(LimitedModel::Named(name)) =
+                                claude_limited_model(&active.screen)
+                            && let Some(named) =
+                                vapor_providers::claude_usage::model_limit_reason(&name)
+                        {
+                            named.to_owned()
+                        } else if active.provider == ProviderKind::Antigravity
                             && !login_blocked
                             && active
                                 .screen
@@ -5163,7 +5171,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         {
                             "Antigravity third-party usage limit reached".into()
                         } else {
-                            reason.to_string()
+                            reason.to_owned()
                         },
                         resolved_by_reset: false,
                     });
@@ -17411,33 +17419,47 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let home = tempfile::tempdir().unwrap();
         let config = RunnerConfig::new(ProviderKind::Codex, home.path().to_string_lossy());
         let request = asks(&config);
-        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
         let now = now_secs();
-        let mut other = codex_account("codex:b", "B", home.path(), false);
+        let mut refused = codex_account("codex:b", "B", home.path(), false);
         let original = now + 86_400;
-        other.usage = Some(UsageSnapshot {
+        let moved = now + 604_800;
+        refused.usage = Some(UsageSnapshot {
             observed_at_secs: now - 60,
             weekly: Some(window(10_000, Some(original))),
             ..Default::default()
         });
-        runner.note_limited(&other, now - 30);
         let (mut active, ..) = idle_handoff_client();
         let router = InputRouter::new(Arc::clone(&active.writer));
-        for reset in [Some(original), None, Some(now + 604_800)] {
+        // Codex can restore the week without moving its end. A new date
+        // alone cannot replace a reading that shows the drop.
+        for (weekly, eligible) in [
+            (None, false),
+            (Some(window(9_501, Some(moved))), false),
+            (Some(window(9_500, Some(original))), true),
+            (Some(window(800, Some(original))), true),
+            (Some(window(800, Some(moved))), true),
+            (Some(window(0, None)), true),
+        ] {
+            let runner = PtySessionRunner::new(config.clone(), LocalPoolStore::in_memory());
+            runner.note_limited(&refused, now - 30);
+            let mut other = refused.clone();
             other.usage = Some(UsageSnapshot {
                 observed_at_secs: now,
-                weekly: reset.map(|at| window(800, Some(at))),
+                weekly: weekly.clone(),
                 ..Default::default()
             });
-            runner.transport.upsert_account(other.clone()).unwrap();
+            runner.transport.upsert_account(other).unwrap();
             let select = runner.select_replacement(request.clone(), false, Default::default());
-            let result = active
+            let selection = active
                 .ask_at_limit(&mut Vec::new(), false, &router, 0, select)
                 .unwrap()
-                .unwrap()
-                .result
                 .unwrap();
-            assert_eq!(result.is_some(), reset == Some(now + 604_800));
+            assert_eq!(
+                selection.limited.contains_key(&refused.id),
+                !eligible,
+                "{weekly:?}"
+            );
+            assert_eq!(selection.result.unwrap().is_some(), eligible, "{weekly:?}");
         }
     }
 
