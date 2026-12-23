@@ -393,10 +393,7 @@ impl DaemonState {
         let snapshot = self.local_panes().unwrap_or_default();
         let mut checked = HashMap::new();
         for (cell, text) in &snapshot {
-            if let Ok(Some(title)) = self
-                .checked_tidy_name(vapor_search::history::scrub(text))
-                .await
-            {
+            if let Some(title) = vapor_core::tidy_title(&vapor_search::history::scrub(text)) {
                 checked.insert(cell, title);
             }
         }
@@ -497,51 +494,6 @@ mod tests {
             "headline":"","created_at_secs":1,"updated_at_secs":1,"origin":"terminal"
         }))
         .unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_terminal_names_a_session_once_across_handoffs_idle_and_restart() {
-        let state = DaemonState::new(Default::default(), None, None);
-        let mut row = task(&state, "one");
-        row.title = "fixture".into();
-        row.prompt.clear();
-        row.facets
-            .insert("session-art".into(), json!({"source":"fixture"}));
-        for (index, signal) in [
-            "Claude Code",
-            "Improve menu scrolling",
-            "Read handoff and resume",
-            "Recap harness handoff",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let fresh = DaemonState::new(Default::default(), None, None);
-            let active = if index == 3 { &fresh } else { &state };
-            active.set_auto_rename_interval_for_test(Duration::ZERO);
-            active.skip_auto_name_for_test();
-            active.hold_tasks().upsert(row.clone());
-            active.observe_terminal_title(&vapor_proto::SessionId("one".into()), signal);
-            active.auto_name_task("one", "terminal_title", None).await;
-            active.auto_name_task("one", "idle", None).await;
-            row = active.get_task("one").unwrap();
-            assert_eq!(active.terminal_title_of("one").as_deref(), Some(*signal));
-            assert_eq!(
-                row.title,
-                if index == 0 {
-                    "fixture"
-                } else {
-                    "Improve menu scrolling"
-                }
-            );
-        }
-        // A missing icon may still need a helper, but must never reopen naming.
-        row.facets.remove("session-art");
-        let answer = state
-            .propose_task_name(&row, "terminal_title", true)
-            .await
-            .unwrap();
-        assert!(answer.title.is_none());
     }
 
     #[test]

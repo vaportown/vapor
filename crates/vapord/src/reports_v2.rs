@@ -347,7 +347,7 @@ fn accept_once(
                         Ok((None, record)) => {
                             state
                                 .event_log()
-                                .note_lost(lost(&event), crate::triggers_v2::now());
+                                .note_lost(lost(&event), crate::events_v2::now());
                             Err(crate::tokens::Unlogged { event, record })
                         }
                     }
