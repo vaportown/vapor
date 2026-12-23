@@ -6120,9 +6120,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             inbox.write_current(unix_ms(SystemTime::now()))
                         }) {
                             Ok(true) => {
-                                if let Some(text) = inbox.needs_enter() {
-                                    followup.watch(text, router.typing().generation);
-                                }
+                                let _ = inbox.needs_enter();
                                 self.note_reply(&inbox);
                             }
                             Ok(false) => inbox.withheld(),
