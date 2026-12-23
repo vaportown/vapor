@@ -1,399 +1,456 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A session that waits at its limit, with no other login to take over, goes on when its
-//! own login has room again: its normal reset, or a claimed one. The client is started
-//! again with its conversation. Only the verified editor gets the continuation, never
-//! the limit menu, which can offer paid usage.
+//! Resume the interrupted turn in the editor that still owns the conversation.
 
 use super::*;
 
-/// The wait for the session's own login.
+#[derive(Clone)]
 pub(super) struct OwnWait {
     account: AccountId,
-    /// How many turns the session had sent at the limit. Another one is another wait.
-    enters: u64,
-    generation: u64,
-    wake: Wake,
-    delays: std::array::IntoIter<u64, 3>,
-    last_reading: Option<u64>,
-}
-
-#[derive(Clone, Copy)]
-enum Wake {
-    NeedLimit,
-    NeedRoom,
-    Ready,
-    /// After the timed attempts, only a newer usage reading can wake this login.
-    Retry {
-        at: Option<Instant>,
-        reason: &'static str,
-    },
+    refused: u64,
+    reset: Option<u64>,
+    after: Option<Instant>,
+    available: bool,
+    blocked: bool,
+    pub(super) ready_since: Option<Instant>,
 }
 
 impl OwnWait {
-    fn observe(&mut self, account: &AccountRecord) -> bool {
-        let reading = account.usage.as_ref().map(|u| u.observed_at_secs);
-        let newer = reading > self.last_reading;
-        self.last_reading = self.last_reading.max(reading);
-        newer
-    }
-
-    fn park(&mut self, waiting: &mut Park, outcome: WalkOutcome, now: Instant) -> Option<String> {
-        if let WalkOutcome::RetryOwn(reason) = outcome {
-            let at = self
-                .delays
-                .next()
-                .map(|secs| now + Duration::from_secs(secs));
-            self.wake = Wake::Retry { at, reason };
-        }
-        let Wake::Retry { at, reason } = self.wake else {
-            return None;
-        };
-        let when = if let Some(at) = at {
-            // Another login may become available sooner.
-            waiting.rewalk_at = waiting.rewalk_at.min(at);
-            let delay = at.saturating_duration_since(now);
-            if delay < Duration::from_secs(60) {
-                let seconds = delay.as_secs().max(1);
-                format!("in {seconds} second{}", if seconds == 1 { "" } else { "s" })
-            } else {
-                format!("in {}", wait_words(delay))
-            }
-        } else {
-            "when a new usage reading shows room".to_owned()
-        };
-        Some(format!("{reason} Vapor will try again {when}."))
-    }
-}
-
-/// The id a Codex rollout names itself by, in its first line.
-fn rollout_id(path: &Path) -> Option<String> {
-    let mut first = String::new();
-    io::BufRead::read_line(
-        &mut io::BufReader::new(std::fs::File::open(path).ok()?),
-        &mut first,
-    )
-    .ok()?;
-    let line: serde_json::Value = serde_json::from_str(&first).ok()?;
-    (line["type"] == "session_meta").then(|| line["payload"]["id"].as_str().map(str::to_owned))?
-}
-
-/// Claude's options without the ones that name a conversation, so that the restart names
-/// the one on screen.
-fn unnamed(args: Vec<String>) -> Vec<String> {
-    let mut kept = Vec::with_capacity(args.len());
-    let mut args = args.into_iter().peekable();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-c" | "--continue" | "--fork-session" => {}
-            "-r" | "--resume" | "--session-id" => {
-                args.next_if(|value| !value.starts_with('-'));
-            }
-            _ if arg.starts_with("--resume=") || arg.starts_with("--session-id=") => {}
-            _ => kept.push(arg),
+    pub(super) fn new(
+        login: &AccountRecord,
+        refused: u64,
+        reset: Option<u64>,
+        failures: usize,
+    ) -> Self {
+        Self {
+            account: login.id.clone(),
+            refused,
+            // A second refusal needs a newer reading even after the displayed reset.
+            reset: reset.filter(|_| failures == 0),
+            after: delay(failures).map(|delay| Instant::now() + delay),
+            available: false,
+            blocked: false,
+            ready_since: None,
         }
     }
-    kept
+
+    fn ready(&self, now: u64, at: Instant) -> bool {
+        !self.blocked
+            && self.after.is_none_or(|due| at >= due)
+            && (self.available || self.reset.is_some_and(|reset| now >= reset))
+    }
 }
 
-/// What a restart in place adds to the client's options.
-pub(super) fn resume_args(provider: ProviderKind, options: Vec<String>, id: &str) -> Vec<String> {
-    let (mut args, command) = match provider {
-        ProviderKind::Claude => (unnamed(options), "--resume"),
-        _ => (options, "resume"),
-    };
-    args.extend([command.to_string(), id.to_string()]);
-    args
+fn delay(failures: usize) -> Option<Duration> {
+    match failures {
+        0 => None,
+        1 => Some(Duration::from_secs(30)),
+        2 => Some(Duration::from_secs(120)),
+        _ => Some(Duration::from_secs(600)),
+    }
 }
 
 impl<T: PoolTransport + 'static> PtySessionRunner<T> {
-    fn own_login_full(&self, account: &AccountRecord, now: u64) -> bool {
-        match account.readiness {
-            AccountReadiness::Limited { resets_at_secs, .. } => {
-                return resets_at_secs.is_none_or(|at| at > now);
-            }
-            AccountReadiness::SignedOut | AccountReadiness::Held { .. } => return false,
-            AccountReadiness::Ready => {}
-        }
-        let provider = account.provider;
-        let running = self.used(provider).started(provider);
-        let Some(model) =
-            running.or_else(|| self.picked().filter(|_| provider == self.config.provider))
-        else {
-            // Until the client names its model, any of its meters might apply.
-            return limit_lifts_at(account, now).is_some();
-        };
-        matches!(
-            model_cache::room(account, model.family, now),
-            Room::UsedUp { .. }
-        )
-    }
-
-    pub(super) fn wait_for_own_login(
-        &self,
-        account: &AccountRecord,
-        enters: u64,
-        waiting: &mut Park,
-        outcome: WalkOutcome,
-        now: Instant,
-    ) -> Option<String> {
+    pub(super) fn own_login_returned(&self, accounts: &[AccountRecord], now: u64) -> bool {
         let mut wait = self.own_wait.borrow_mut();
-        let wait = match &mut *wait {
-            Some(w)
-                if w.account == account.id
-                    && w.enters == enters
-                    && w.generation == waiting.generation =>
-            {
-                w
-            }
-            other => other.insert(OwnWait {
-                account: account.id.clone(),
-                enters,
-                generation: waiting.generation,
-                wake: if self.own_login_full(account, now_secs()) {
-                    Wake::NeedRoom
-                } else {
-                    Wake::NeedLimit
-                },
-                delays: [30, 120, 600].into_iter(),
-                last_reading: None,
-            }),
-        };
-        wait.park(waiting, outcome, now)
-    }
-
-    fn own_login_has_room(&self, account: &AccountRecord, now: u64) -> bool {
-        !self.own_login_full(account, now)
-            && vapor_core::ranking::is_account_eligible(
-                account,
-                &self.config.host_id,
-                &[],
-                false,
-                now,
-            )
-    }
-
-    /// Polling the same cached meter is not a new reading.
-    pub(super) fn own_login_returned(
-        &self,
-        current: &AccountRecord,
-        accounts: &[AccountRecord],
-        now: u64,
-    ) -> bool {
-        let mut wait = self.own_wait.borrow_mut();
-        let Some(wait) = wait.as_mut().filter(|w| w.account == current.id) else {
+        let Some(wait) = wait.as_mut() else {
             return false;
         };
-        let Some(own) = accounts.iter().find(|a| a.id == current.id) else {
+        let Some(login) = accounts.iter().find(|a| a.id == wait.account) else {
+            wait.blocked = true;
             return false;
         };
-        let newer = wait.observe(own);
-        let check = match wait.wake {
-            Wake::NeedLimit if self.own_login_full(own, now) => {
-                wait.wake = Wake::NeedRoom;
-                false
-            }
-            Wake::NeedRoom => true,
-            Wake::Retry { at: None, .. } => newer,
-            _ => false,
-        };
-        if check && self.own_login_has_room(own, now) {
-            wait.wake = Wake::Ready;
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn take_own_login(
-        &self,
-        account: &AccountId,
-        enters: u64,
-        input: MenuSelection<'_>,
-        now: Instant,
-    ) -> bool {
-        let mut wait = self.own_wait.borrow_mut();
-        let Some(w) = wait.as_mut() else { return false };
-        if w.account != *account
-            || w.enters != enters
-            || w.generation != input.generation
-            || !input.current()
+        let eligible =
+            vapor_core::ranking::is_account_eligible(login, &self.config.host_id, &[], false, now);
+        wait.blocked = matches!(
+            login.readiness,
+            AccountReadiness::Held { .. } | AccountReadiness::SignedOut
+        ) || vapor_core::ranking::operator_hold(&login.readiness)
+            || (login.readiness == AccountReadiness::Ready
+                && !eligible
+                && !vapor_core::ranking::account_limit(login, now))
+            || availability::reserved(login);
+        let provider = login.provider;
+        let model = self
+            .used(provider)
+            .started(provider)
+            .or_else(|| self.picked().filter(|_| provider == self.config.provider));
+        let full = model.map_or_else(
+            || limit_lifts_at(login, now).is_some(),
+            |model| model_cache::room(login, model.family, now) != Room::Ready,
+        );
+        let reading = login
+            .usage
+            .as_ref()
+            .filter(|usage| {
+                usage.five_hour.is_some()
+                    || usage.weekly.is_some()
+                    || usage
+                        .groups
+                        .iter()
+                        .any(|g| g.five_hour.is_some() || g.weekly.is_some())
+            })
+            .map(|usage| usage.observed_at_secs);
+        wait.available =
+            eligible && !full && reading.is_some_and(|at| at > wait.refused && at <= now);
+        if wait
+            .reset
+            .is_some_and(|reset| reading.is_some_and(|at| at >= reset))
         {
-            *wait = None;
-            return false;
+            // A response from after the reset supersedes the client's estimate.
+            wait.reset = None;
         }
-        let due = matches!(w.wake, Wake::Ready)
-            || matches!(w.wake, Wake::Retry { at: Some(at), .. } if now >= at);
-        if due {
-            w.wake = Wake::NeedLimit;
-        }
-        due
+        wait.ready(now, Instant::now())
     }
 
-    pub(super) fn restart_on_own_login(
-        &self,
-        active: &mut LivePty,
-        lease: Option<&vapor_proto::Lease>,
-        router: &InputRouter,
-        evidence: &WalkEvidence<'_>,
-        host_out: &mut impl Write,
-    ) -> Result<WalkOutcome, String> {
-        if router.has_draft() || shows_draft(to_vt_provider(active.provider), &active.screen) {
-            return Ok(WalkOutcome::Withdrawn);
-        }
-        let Some(lease) = lease else {
-            return Ok(WalkOutcome::RetryOwn("Vapor couldn't confirm the login."));
-        };
-        let (Some(path), Some(_)) = (evidence.source.path, evidence.checkpoint) else {
-            return Ok(WalkOutcome::RetryOwn(
-                "Vapor couldn't read the conversation.",
-            ));
-        };
-        // The running client may have left the conversation named at launch.
-        let conversation = match active.provider {
-            ProviderKind::Claude => path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
-            ProviderKind::Codex => rollout_id(path),
-            ProviderKind::Antigravity => None,
-        };
-        let Some(conversation) = conversation else {
-            return Ok(WalkOutcome::RetryOwn(
-                "Vapor couldn't identify the conversation.",
-            ));
-        };
-        let before = BeforeSwap::new(active);
-        let pool = Arc::clone(&self.transport);
-        let progress = active.progress_seq;
-        let original = ScreenView::read(active).classification;
-        let accounts = active.ask_at_limit(
-            host_out,
-            self.config.answer_status_query,
-            router,
-            evidence.input_at_detection,
-            move |reply| reply.send(pool.list_accounts()),
-        )?;
-        if !router.input_current(evidence.input_at_detection)
-            || active.eof_seen
-            || active.progress_seq != progress
-            || ScreenView::read(active).classification != original
-        {
-            return Ok(WalkOutcome::Withdrawn);
-        }
-        let Some(Ok(accounts)) = accounts else {
-            return Ok(WalkOutcome::RetryOwn("Vapor couldn't check this login."));
-        };
-        // A deadline only permits another check. The login may have filled up
-        // or been put on hold while we waited.
-        let Some(own) = accounts.iter().find(|a| a.id == active.account.id) else {
-            return Ok(WalkOutcome::RetryOwn("Vapor couldn't find this login."));
-        };
-        if let Some(wait) = self.own_wait.borrow_mut().as_mut() {
-            wait.observe(own);
-        }
-        self.follow(&active.account, &conversation, u64::MAX);
-        if !self.own_login_has_room(own, now_secs()) {
-            return Ok(WalkOutcome::RetryOwn("This login is unavailable."));
-        }
-        self.note_the_screen(active);
-        self.launch_accounts.replace(Some(accounts));
-        self.resume_here.replace(Some(conversation));
-        let spawned = self.spawn_for_lease(lease, false);
-        self.resume_here.replace(None);
-        self.launch_accounts.take();
-        let Ok(next) = spawned else {
-            return Ok(WalkOutcome::RetryOwn(
-                "The client couldn't start on this login.",
-            ));
-        };
-        self.finish_restart(active, next, router, evidence, before, host_out)
+    pub(super) fn own_ready(&self, now: Instant) -> bool {
+        self.own_wait
+            .borrow()
+            .as_ref()
+            .is_some_and(|wait| wait.ready(now_secs(), now))
     }
+}
 
-    pub(super) fn finish_restart(
-        &self,
-        active: &mut LivePty,
-        mut next: LivePty,
-        router: &InputRouter,
-        evidence: &WalkEvidence<'_>,
-        before: BeforeSwap,
-        host_out: &mut impl Write,
-    ) -> Result<WalkOutcome, String> {
-        let replies_before = *router.input.replies();
-        let failure = match self.admit_replacement(&mut next, false) {
-            AdmissionResult::Admitted
-                if evidence
-                    .source
-                    .path
-                    .is_some_and(|path| self.reopened(&next, path)) =>
-            {
-                None
+/// A timestamp printed by a client can outlive the connection to the service.
+/// Read only the refusal's rows, never an arbitrary date in a conversation.
+pub(super) fn reset_time(screen: &VtScreen, now: u64) -> Option<u64> {
+    let lines = screen.visible_lines();
+    let start = lines.iter().rposition(|line| {
+        let row = line.trim_start();
+        row.starts_with("⚠ Usage limit reached")
+            || row.starts_with("⚠ Individual quota reached")
+            || row.starts_with("⚠ You've reached your Google AI Pro quota limit")
+            || row.starts_with('⎿') && row.contains("hit your")
+            || row.starts_with('■') && row.contains("hit your usage limit")
+            || row.contains("Wait here, then continue automatically at")
+    })?;
+    let notice = lines[start..]
+        .iter()
+        .take(4)
+        .map(|s| s.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = notice.to_ascii_lowercase();
+    let (_, time) = ["resets ", "try again at ", "continue automatically at "]
+        .into_iter()
+        .find_map(|mark| text.split_once(mark))?;
+    if let Some(relative) = time.strip_prefix("in ") {
+        let mut span = relative.split_whitespace().next()?.trim_end_matches('.');
+        let mut seconds = 0u64;
+        for (unit, factor) in [('d', 86400), ('h', 3600), ('m', 60), ('s', 1)] {
+            if let Some((count, rest)) = span.split_once(unit) {
+                seconds = seconds.checked_add(count.parse::<u64>().ok()?.checked_mul(factor)?)?;
+                span = rest;
             }
-            AdmissionResult::Admitted => Some("Vapor couldn't verify the reopened conversation."),
-            AdmissionResult::Exited => Some("The client closed before it was ready."),
-            AdmissionResult::Limited(_) => Some("The client still shows a usage limit."),
-            AdmissionResult::ModelChange => Some("The client asked to change models."),
-            AdmissionResult::TimedOut => Some("The client didn't reach an empty prompt."),
-        };
-        let decision = if let Some(reason) = failure {
-            if router.input_current(evidence.input_at_detection) {
-                Ok(WalkOutcome::RetryOwn(reason))
-            } else {
-                Ok(WalkOutcome::Withdrawn)
-            }
+        }
+        return (span.is_empty() && (1..=604800).contains(&seconds))
+            .then(|| now.saturating_add(seconds));
+    }
+    let end = time.find("am").into_iter().chain(time.find("pm")).min()? + 2;
+    let utc = time[end..].trim_start().starts_with("(utc)")
+        || time[end..].trim_start().starts_with("(etc/utc)");
+    let offset = |at| {
+        if utc {
+            Some(0)
         } else {
-            before
-                .check(
-                    active,
-                    Some(&mut next),
-                    host_out,
-                    router,
-                    evidence,
-                    None,
-                    None,
-                )
-                .map(|mut check| {
-                    if !check.still_limited
-                        || check.transcript_advanced
-                        || router.has_draft()
-                        || shows_draft(to_vt_provider(active.provider), &active.screen)
-                    {
-                        WalkOutcome::Withdrawn
-                    } else if !check.replacement_ready || !check.replacement_current {
-                        WalkOutcome::RetryOwn("The client was no longer ready.")
-                    } else if active.reserved() && !evidence.use_reserve {
-                        WalkOutcome::RetryOwn("This login has only the mission reserve left.")
-                    } else {
-                        *check.destination = Arc::clone(&next.writer);
-                        WalkOutcome::Committed
-                    }
-                })
-        };
-        if !matches!(decision, Ok(WalkOutcome::Committed)) {
-            next.kill_and_reap();
-            self.pending_carries.borrow_mut().clear();
-            return decision;
+            vapor_os::terminal::utc_offset(at).map(i64::from)
         }
+    };
+    let local = now.checked_add_signed(offset(now)?)?;
+    let label = format!("{} (UTC)", &time[..end]);
+    let reset = vapor_providers::claude_usage::parse_utc_reset_label(&label, local, 604800)?;
+    let estimate = reset.checked_add_signed(-offset(now)?)?;
+    reset
+        .checked_add_signed(-offset(estimate)?)
+        .filter(|&at| at > now)
+}
 
-        self.attach_replacement(active, next, Instant::now(), host_out)?;
-        self.limited.borrow_mut().remove(&active.account.id);
-        active.deliver_prompt(
-            CONTINUE_PROMPT,
-            host_out,
-            &self.config.pace,
-            self.config.answer_status_query,
-            || !router.handoff_current(evidence.input_at_detection, replies_before),
-        )?;
-        Ok(WalkOutcome::Committed)
+pub(super) const UNSENT: &str = "Vapor couldn't continue the turn. Check the editor.";
+const REFUSED: &str =
+    "The client refused to continue three times although this login has room. Check the session.";
+
+pub(super) fn report(tracker: &mut StatusTracker, message: &str) {
+    tracker.forget_base();
+    tracker.set_hold_immediate(Some(Status::needs_you(AttentionKind::Error, message)));
+}
+
+#[derive(Default)]
+pub(super) struct Attempts {
+    pub(super) refusals: usize,
+    sent: Option<Sent>,
+}
+
+struct Sent {
+    generation: u64,
+    digest: u64,
+    at_ms: u64,
+    next: Instant,
+}
+
+pub(super) enum Response {
+    Waiting,
+    Worked,
+    Refused,
+}
+
+impl Attempts {
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> bool {
+        self.sent.is_some()
     }
 
-    fn reopened(&self, next: &LivePty, path: &Path) -> bool {
-        let mut reader = FailureReader::new(next, &self.config.cwd);
-        // The requested id is not evidence. Require Claude's own process record
-        // or the rollout open for writing by this Codex process.
-        reader.native_id = None;
-        let opened = match next.provider {
-            ProviderKind::Claude => reader.named_claude_path(),
-            ProviderKind::Codex => reader.current_writer(),
-            ProviderKind::Antigravity => None,
+    pub(super) fn submitted(&mut self, client: &LivePty, generation: u64) {
+        let now = Instant::now();
+        self.sent = Some(Sent {
+            generation,
+            digest: client.screen_digest,
+            at_ms: unix_ms(SystemTime::now()),
+            next: now,
+        });
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        client: &LivePty,
+        view: &ScreenView,
+        input: MenuSelection<'_>,
+        reader: &mut FailureReader,
+        tracker: &mut StatusTracker,
+    ) -> Response {
+        let Some(sent) = &mut self.sent else {
+            return Response::Waiting;
         };
-        opened.as_deref() == Some(path)
+        if !input.current() || input.generation != sent.generation {
+            *self = Self::default();
+            return Response::Waiting;
+        }
+        let now = Instant::now();
+        let mut worked =
+            at_work(view.classification) || client.native_activity() == SessionActivity::Working;
+        // A repaint can increment the epoch even when it restores the
+        // original refusal. The log can still prove another failed turn.
+        let mut refused = client.screen_digest != sent.digest
+            && is_limit_state(view.classification).is_some()
+            && !is_codex_warning(view.classification);
+        if !worked && !refused && now >= sent.next && client.output_current() {
+            sent.next = now + Duration::from_secs(1);
+            refused = reader
+                .read_fresh_usage_limit(client.last_change)
+                .is_some_and(|failure| failure.at_ms >= sent.at_ms);
+            worked = matches!(reader.read_completed_turn(client.last_change),
+                CompletedTurnRead::Found(turn) if turn.at_ms >= sent.at_ms
+                    && turn.user_prompt.as_deref() == Some(CONTINUE_PROMPT)
+                    && !turn.assistant_response.trim().is_empty());
+        }
+        if worked {
+            tracker.set_hold(None);
+            *self = Self::default();
+            Response::Worked
+        } else if refused {
+            self.sent = None;
+            self.refusals += 1;
+            if self.refusals == 3 {
+                report(tracker, REFUSED);
+            }
+            Response::Refused
+        } else {
+            Response::Waiting
+        }
+    }
+}
+
+impl LivePty {
+    pub(super) fn codex_model_offer(&self) -> bool {
+        self.provider == ProviderKind::Codex
+            && self.screen.frame_complete()
+            && self.screen.drawn_since_resize()
+            && vapor_vt::codex_model_offer(&self.screen.visible_lines())
+    }
+
+    pub(super) fn can_continue(&self, view: &ScreenView) -> bool {
+        let editor = match view.classification {
+            ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+            | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal) => true,
+            ScreenClassification::Codex(
+                CodexState::UsageLimitRefusal | CodexState::EmptyInputBox,
+            ) => matches!(
+                vapor_vt::codex_editor(&self.screen.visible_lines()),
+                Some(vapor_vt::CodexEditor::EmptyAtLimit | vapor_vt::CodexEditor::Empty)
+            ),
+            _ => view.at_empty_prompt,
+        };
+        editor
+            && self.output_current()
+            && self.native_activity() == SessionActivity::Idle
+            && !self.reserved()
+            && !view.recap_card
+            && !view.model_change
+            && view.dialog.is_none()
+            && view.approval.is_none()
+            && view.folder_question.is_none()
+            && view.account_copy.is_none()
+            && !view.person_question()
+            && !offers_paid_usage(&self.screen)
+            && !shows_draft(to_vt_provider(self.provider), &self.screen)
+    }
+
+    pub(super) fn queue_continuation(
+        &mut self,
+        input: MenuSelection<'_>,
+        settle: Duration,
+    ) -> bool {
+        self.blocked_handoff = None;
+        if self.keeper.as_ref().is_some_and(|k| !k.entered) {
+            // A limit interrupted the handoff before Enter. Finish that
+            // same prompt instead of replacing it with a continuation.
+            return false;
+        }
+        let mut keep = keeper::Keeper::new(
+            keeper::Kind::Own,
+            CONTINUE_PROMPT,
+            input.generation,
+            Instant::now(),
+        );
+        if let Some(previous) = self.keeper.take() {
+            keep.rest = previous.waiting();
+        }
+        keep.settle(settle);
+        self.keeper = Some(Box::new(keep));
+        true
+    }
+
+    /// Check both writes under the input writer lock. Terminal replies don't
+    /// change the person's selection, even if they arrive between the writes.
+    pub(super) fn continue_the_turn(
+        &mut self,
+        host: &mut impl Write,
+        input: MenuSelection<'_>,
+        config: &RunnerConfig,
+    ) -> Result<bool, String> {
+        if !self.queue_continuation(input, Duration::ZERO) {
+            return Ok(false);
+        }
+        let pastes = self.pastes_written.get();
+        let entered = self.send_continuation(host, input, config)?;
+        if self.blocked_handoff.is_some() {
+            self.keeper = None;
+        } else if let Some(keep) = &mut self.keeper {
+            keep.wrote(self.pastes_written.get() != pastes, entered, Instant::now());
+        }
+        Ok(entered)
+    }
+
+    pub(super) fn send_continuation(
+        &mut self,
+        host: &mut impl Write,
+        input: MenuSelection<'_>,
+        config: &RunnerConfig,
+    ) -> Result<bool, String> {
+        let current = || input.current() && !input.router.has_draft();
+        if !self.can_continue(&ScreenView::read(self)) {
+            return Ok(false);
+        }
+        let Ok(text) = self.modes.typed_text(CONTINUE_PROMPT) else {
+            return Ok(false);
+        };
+        let epoch = self.screen.screen_epoch();
+        let progress = self.progress_seq;
+        let delay = config.pace.enter_delay;
+        if !self.handoff_allowed(host, config.answer_status_query)? {
+            self.blocked_handoff =
+                PromptDelivery::Paused { typed: false }.blocked(&self.account.label, false);
+            return Ok(false);
+        }
+        if !self
+            .write_handoff_part(&text, host, config.answer_status_query, delay, |pty| {
+                current() && pty.can_continue(&ScreenView::read(pty))
+            })
+            .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        let safe = |pty: &Self| {
+            let view = ScreenView::read(pty);
+            current()
+                && pty.progress_seq == progress
+                && pty.native_activity() == SessionActivity::Idle
+                && !at_work(view.classification)
+                && view.classification
+                    != ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)
+                && !is_codex_warning(view.classification)
+                && !pty.codex_model_offer()
+                && !view.model_change
+                && !view.recap_card
+                && view.dialog.is_none()
+                && view.approval.is_none()
+                && view.folder_question.is_none()
+                && view.account_copy.is_none()
+                && !offers_paid_usage(&pty.screen)
+                && (!shows_draft(to_vt_provider(pty.provider), &pty.screen)
+                    || vapor_vt::classify::prompt_progress(
+                        to_vt_provider(pty.provider),
+                        &pty.screen,
+                        CONTINUE_PROMPT,
+                    )
+                    .is_some())
+        };
+        let started = Instant::now();
+        let ready = |pty: &Self| {
+            started.elapsed() >= delay
+                && pty.output_current()
+                && (pty.shows_prompt(CONTINUE_PROMPT) || pty.screen.screen_epoch() == epoch)
+        };
+        if self.pump_while(
+            host,
+            config.answer_status_query,
+            delay * PROMPT_DRAWN_STEPS,
+            ready,
+            safe,
+        )? == prompt::PromptWait::Changed
+            || !self.drain_while(host, config.answer_status_query, safe)?
+            || !(self.shows_prompt(CONTINUE_PROMPT)
+                || self.screen.screen_epoch() == epoch
+                    && self.can_continue(&ScreenView::read(self)))
+        {
+            return Ok(false);
+        }
+        if !self.handoff_allowed(host, config.answer_status_query)? {
+            self.blocked_handoff =
+                PromptDelivery::Paused { typed: true }.blocked(&self.account.label, false);
+            return Ok(false);
+        }
+        Ok(self
+            .write_handoff_part(b"\r", host, config.answer_status_query, delay, |pty| {
+                !pty.reserved()
+                    && safe(pty)
+                    && (pty.shows_prompt(CONTINUE_PROMPT)
+                        || pty.screen.screen_epoch() == epoch
+                            && pty.can_continue(&ScreenView::read(pty)))
+            })
+            .unwrap_or(false))
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn only_the_first_attempt_can_use_a_deadline_instead_of_a_reading() {
+    let login: AccountRecord = serde_json::from_value(serde_json::json!({
+        "id":"codex:test", "provider":"codex", "label":"Test", "readiness":"ready",
+        "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+    }))
+    .unwrap();
+    let now = Instant::now();
+    let first = OwnWait::new(&login, 100, Some(110), 0);
+    assert!(!first.ready(109, now));
+    assert!(first.ready(110, now));
+    for (refusals, delay) in [(1, 30), (2, 120), (3, 600)] {
+        let mut wait = OwnWait::new(&login, 100, Some(110), refusals);
+        let due = wait.after.unwrap();
+        assert!(due >= now + Duration::from_secs(delay));
+        assert!(!wait.ready(111, due));
+        wait.available = true;
+        assert!(!wait.ready(111, due - Duration::from_millis(1)));
+        assert!(wait.ready(111, due));
     }
 }
