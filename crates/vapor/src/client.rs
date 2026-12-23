@@ -1782,7 +1782,7 @@ impl VaporClient {
             .as_ref()
             .ok_or("vapord daemon not configured")?;
         let path = format!(
-            "/v1/forum/search?q={}&project={}",
+            "/v1/search?q={}&project={}",
             encode_path_segment(query),
             encode_path_segment(project.unwrap_or(""))
         );

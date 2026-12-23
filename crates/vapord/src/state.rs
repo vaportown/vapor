@@ -246,8 +246,6 @@ struct RuntimeNotes {
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
-    /// `search.db` beside `vapor.db`, opened on first use.
-    search: std::sync::OnceLock<Arc<vapor_search::SearchHandle>>,
     #[cfg(test)]
     skip_auto_name: std::sync::atomic::AtomicBool,
     panes: rex_panes::Presentation,
@@ -318,7 +316,6 @@ impl Default for RuntimeNotes {
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
-            search: std::sync::OnceLock::new(),
             missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
@@ -493,24 +490,6 @@ impl DaemonState {
         } else {
             Some(legacy.with_file_name("vapor.db"))
         }
-    }
-
-    /// The search index derived from `vapor.db`. A daemon without a state file keeps
-    /// both in memory.
-    pub fn search(&self) -> Arc<vapor_search::SearchHandle> {
-        self.inner
-            .runtime
-            .search
-            .get_or_init(|| {
-                let path = self
-                    .inner
-                    .tasks_path
-                    .as_ref()
-                    .and_then(|_| self.database_path())
-                    .map(|db| db.with_file_name("search.db"));
-                Arc::new(vapor_search::SearchHandle::new(path))
-            })
-            .clone()
     }
 
     /// Returns the already-opened local store without initializing a new database.

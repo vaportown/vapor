@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Notification records on the daemon: records from what sessions report, the
-//! `/v2/notifications` routes and who may use each, and the clock that ends snoozes,
-//! sends reminders, and expires requests.
+//! `/v2/notifications` routes and who may use each, and the clock that ends snoozes and
+//! expires requests.
 //!
 //! | Route | The person's token | A session's token | A wrapper's token |
 //! | --- | --- | --- | --- |
@@ -348,8 +348,8 @@ pub(crate) fn note_mailbox_disposition(state: &DaemonState, response: &Value) {
     }
 }
 
-/// One clock tick at `at`: every record whose expiry, snooze end, or reminder has
-/// come takes its step. Returns how many changed.
+/// One clock tick at `at`: every record whose expiry or snooze end has come takes its
+/// step. Returns how many changed.
 pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     let mut changed = 0;
