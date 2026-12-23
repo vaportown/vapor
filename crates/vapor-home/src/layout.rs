@@ -200,7 +200,6 @@ impl Row {
     pub const fn on_ground(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
         match self.region {
-            Region::Tiles if self.wide => self.around(),
             Region::Tiles => left + 1..left + width,
             Region::Main | Region::Side => left..left + width,
         }
@@ -215,8 +214,6 @@ pub struct Frame {
     /// Where a line at the edge of a column shows which part of a longer list is in view: its
     /// cell, and its rows.
     pub thumbs: Vec<(u16, Range<u16>)>,
-    /// A column shows more about the item under the pointer.
-    pub previews: bool,
     /// The preview shows every row that an answer is about.
     pub whole: bool,
 }
@@ -227,7 +224,6 @@ impl Frame {
             cols,
             rows: Vec::new(),
             thumbs: Vec::new(),
-            previews: false,
             whole: false,
         }
     }
@@ -311,7 +307,6 @@ impl Frame {
         let first = self.rows.len();
         self.fill(Region::Side, margins, 1, list, thumb);
         self.whole = self.rows[first..].iter().filter(|row| row.asks).count() == asks;
-        self.previews = true;
     }
 
     /// Adds the tiles, each at its place, in these rows of the screen, and what stands above
@@ -423,7 +418,7 @@ impl Frame {
     /// when the selected tile is out of view and Enter has no target.
     pub fn target(&self) -> Option<usize> {
         self.rows.iter().rposition(|row| match row.region {
-            Region::Tiles => row.marked,
+            Region::Tiles => row.marked && row.cursor.is_none(),
             _ => row.marked || row.cursor.is_some(),
         })
     }

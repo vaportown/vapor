@@ -135,7 +135,7 @@ type Item = (Which, String);
 /// The column beside the list. It shows more about one item.
 #[derive(Debug, Default)]
 struct Side {
-    /// The item that the pointer came to last. A key forgets it.
+    /// The item that the pointer came to last, of those that have more. A key forgets it.
     pointed: Option<Item>,
     shown: Option<Item>,
     /// The same, but for the choice of a model, which has the column only while it is open.
@@ -252,6 +252,8 @@ pub struct Screen {
     scroll: Scroll,
     side: Side,
     tiles: Sessions,
+    /// The cell under the pointer. A key forgets it, because it means the highlight.
+    pointer: Option<(u16, u16)>,
     /// Rows of text that the prompt may show, and rows that the parts under it have.
     prompt_rows: u16,
     room: u16,
@@ -342,6 +344,7 @@ impl Screen {
             scroll: Scroll::default(),
             side: Side::default(),
             tiles: Sessions::default(),
+            pointer: None,
             prompt_rows: 1,
             room: 1,
             rooms: [None; 6],
@@ -1011,10 +1014,10 @@ impl Screen {
         let item = lines.iter().filter(|line| line.key == marked.key);
         let pieces = item.flat_map(|line| &line.left);
         let words = |is: fn(Tone) -> bool| {
+            // The sign before a title says nothing by itself.
+            let says = |text: &&str| text.contains(char::is_alphanumeric);
             pieces.clone().find_map(|piece| match piece {
-                Piece::Text { text, tone, .. } if is(*tone) => {
-                    Some(text.trim()).filter(|text| !text.is_empty())
-                }
+                Piece::Text { text, tone, .. } if is(*tone) => Some(text.trim()).filter(says),
                 _ => None,
             })
         };
@@ -1190,6 +1193,7 @@ impl Screen {
     fn beside(&mut self) {
         let Some(margins) = self.columns.side else {
             self.side.shown = None;
+            self.shade();
             return;
         };
         // Keep the previous preview until the new session has something to show.
@@ -1242,21 +1246,37 @@ impl Screen {
         }
     }
 
-    /// Marks what the preview is about: a request, and also the session that asks.
+    /// Marks what is under the pointer, and what the preview is about: a request, and also the
+    /// session that asks.
     fn shade(&mut self) {
-        let Some((which, key)) = self.side.shown.as_ref().filter(|i| i.0 != Which::Prompt) else {
-            return;
-        };
-        let need = self.need(*which, key).cloned();
-        let session = need.as_ref().and_then(|need| need.session.as_ref());
+        let under = self.pointer.and_then(|at| self.item_at(at));
+        let items = [under, self.side.shown.clone()].into_iter().flatten();
+        let items = items.map(|item| (self.need(item.0, &item.1).cloned(), item));
+        let items: Vec<_> = items.collect();
         for row in &mut self.frame.rows {
-            row.shown = (row.which, &row.key) == (*which, key)
-                || match row.which {
-                    Which::Queue => need.as_ref().is_some_and(|need| is_about(&row.key, need)),
-                    Which::Sessions => session == Some(&row.key),
-                    _ => false,
-                };
+            let about = |(need, (which, key)): &(Option<Need>, Item)| match (need, row.which) {
+                (Some(need), Which::Queue) => is_about(&row.key, need),
+                (Some(need), Which::Sessions) => need.session.as_ref() == Some(&row.key),
+                _ => row.which == *which && row.key == *key,
+            };
+            row.shown = row.which != Which::Prompt && items.iter().any(about);
         }
+    }
+
+    /// The item at this cell, if a tap can do something with it. The prompt is one big field.
+    fn item_at(&self, (col, row): (u16, u16)) -> Option<Item> {
+        let row = &self.frame.rows[self.frame.at(col, row)?];
+        let of_a_list = row.form == Form::Row && row.which != Which::Prompt;
+        if !of_a_list || row.region == Region::Side || row.key.is_empty() {
+            return None;
+        }
+        let taps = |other: &Row| other.tap.is_some() || other.spots.iter().any(|s| s.tap.is_some());
+        let mut all = self
+            .frame
+            .rows
+            .iter()
+            .filter(|other| other.item() == row.item());
+        all.any(taps).then(|| (row.which, row.key.clone()))
     }
 
     fn highlighted(&self) -> Option<Item> {
@@ -1372,8 +1392,11 @@ impl Screen {
         self.look.reset = false;
         let InView { sessions, rows } = look;
         // What goes on is soon out of date. A row that comes back into view asks again.
+        let had = self.home.live.len();
         let seen = |id: &String| sessions.contains(id) || rows.contains(id);
         self.home.live.retain(|now| seen(&now.id));
+        // A closed session can still stand there, because a search found it.
+        self.stale |= self.home.live.len() < had;
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look { sessions, rows };
@@ -1461,8 +1484,10 @@ impl Screen {
             }
             // What the terminal says about itself is for the painter.
             Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
-            // It only changes the pace.
-            Input::Focus(_) => {}
+            // It changes the pace. The pointer may have left too, and no terminal says so.
+            Input::Focus(here) => {
+                self.stale |= !here && self.pointer.take().is_some();
+            }
         }
     }
 
@@ -1474,9 +1499,15 @@ impl Screen {
         }
     }
 
-    /// The pointer came to this cell. Only the preview follows it. The highlight and the text
-    /// cursor stay where they are, because Enter can approve a command.
+    /// The pointer came to this cell. A light shade and the preview follow it. The highlight and
+    /// the text cursor stay where they are, because Enter can approve a command.
     fn point(&mut self, col: u16, row: u16) {
+        let before = self.pointer.replace((col, row));
+        let before = before.and_then(|at| self.item_at(at));
+        let after = self.item_at((col, row));
+        // What the preview shows has the shade anyway.
+        let apart = |item: &Option<Item>| item.is_some() && *item != self.side.shown;
+        self.stale |= after != before && (apart(&before) || apart(&after));
         let Some(at) = self.frame.at(col, row) else {
             return;
         };
@@ -1500,6 +1531,7 @@ impl Screen {
         let plain = key == Key::plain(key.code);
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
+        self.pointer = None;
         // These parts also press the button on Shift+Enter. In a field it types a newline.
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
         let enter =
@@ -1706,7 +1738,7 @@ impl Screen {
         self.quitting = false;
         self.scroll.follow();
         self.tiles.scroll.follow();
-        self.side.pointed = None;
+        (self.side.pointed, self.pointer) = (None, None);
         self.hush();
         let stopped = self.paste_stopped();
         let insert = |screen: &mut Self| {

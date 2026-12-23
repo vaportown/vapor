@@ -966,6 +966,31 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     }
 }
 
+#[test]
+fn what_a_closed_session_did_leaves_the_screen_when_nobody_asks_for_it_any_more() {
+    let mut home = sample::busy();
+    home.sessions.truncate(3);
+    let mut screen = opened(home, true, 80, 24);
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    screen.input(Input::Key(find), 1_000);
+    screen.frame();
+    for effect in screen.effects() {
+        if let Effect::Ask(number, HomeRequest::FindClosed { .. }) = effect {
+            let (sessions, chapters) = (sample::busy().sessions, Vec::new());
+            let reply = HomeReply::Found { sessions, chapters };
+            screen.daemon(FromDaemon::Reply(number, reply), 1_000);
+        }
+    }
+    assert!(text(&mut screen).contains("PR #402 merged"));
+    screen.settle(2_000);
+    let kept = screen.frame().clone();
+    screen.stale = true;
+    assert_eq!(&kept, screen.frame());
+}
+
 // [screen.wide]
 #[test]
 fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
