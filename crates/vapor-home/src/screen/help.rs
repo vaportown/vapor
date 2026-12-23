@@ -143,11 +143,13 @@ fn page(width: u16, rows: u16, tall: bool) -> Stack {
     }
 }
 
+/// How to close the page never gives way.
 pub(super) fn foot() -> Foot {
-    let words = |words| vec![Token::title(Tone::Dim, words, 8)];
+    let letters = Token::new(Tone::Dim, "Any letter goes to the prompt");
+    let letters = letters.or(1, "Any letter: the prompt").or(2, "");
     Foot {
-        left: words("Any letter goes to the prompt"),
-        right: words("Esc close"),
+        left: vec![letters],
+        right: vec![Token::new(Tone::Dim, "Esc close")],
     }
 }
 
@@ -228,6 +230,7 @@ impl Screen {
 mod tests {
     use super::*;
     use crate::columns::Columns;
+    use crate::fit::line;
     use crate::paint::Canvas;
     use crate::theme::Theme;
 
@@ -259,6 +262,14 @@ mod tests {
                 assert!(text.contains(does), "{cols}x{rows} {does}\n{text}");
             }
         }
+    }
+
+    #[test]
+    fn the_last_row_says_in_every_width_how_to_close_the_page() {
+        let shown = |width| line(foot().left, foot().right, width).text();
+        assert_eq!(shown(52), "Any letter goes to the prompt  Esc close");
+        assert_eq!(shown(34), "Any letter: the prompt  Esc close");
+        assert_eq!(shown(28), "Esc close");
     }
 
     #[test]

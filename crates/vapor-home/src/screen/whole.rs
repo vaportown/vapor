@@ -1032,6 +1032,89 @@ fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
 
 const ASKS: Code = Code::Char('?');
 
+/// The part whose heading has the heavy line. Exactly one has it.
+fn lit(screen: &mut Screen) -> Which {
+    let rows = screen.frame().rows.iter();
+    let lit = rows.filter(|row| row.form == Form::Rule && row.lit);
+    let lit: Vec<_> = lit.map(|row| row.which).collect();
+    assert_eq!(lit.len(), 1, "{lit:?}");
+    lit[0]
+}
+
+// [screen.rows]
+#[test]
+fn the_arrows_reach_every_part_and_the_heavy_line_goes_along() {
+    let sizes = [(36, 24), (54, 24), (54, 40), (54, 60), (104, 39), (315, 87)];
+    for (cols, rows) in sizes {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        let mut way = vec![lit(&mut screen)];
+        let mut walk = |screen: &mut Screen, code, from: u64| {
+            for nth in 0..60 {
+                press(screen, code, from + 1_000 * nth);
+                let here = lit(screen);
+                assert_eq!(here, screen.focus, "{cols}x{rows}");
+                if way.last() != Some(&here) {
+                    way.push(here);
+                }
+            }
+            std::mem::take(&mut way)
+        };
+        let mut down = walk(&mut screen, Code::Down, 1_000);
+        // The sessions stand at the right of all others there.
+        let mut order = vec![Which::Prompt, Which::Queue, Which::Missions, Which::Usage];
+        order.insert(if screen.has_tiles() { 4 } else { 2 }, Which::Sessions);
+        assert_eq!(down, order, "{cols}x{rows}");
+        down.reverse();
+        assert_eq!(walk(&mut screen, Code::Up, 100_000), down, "{cols}x{rows}");
+    }
+}
+
+// [screen.rows]
+#[test]
+fn nothing_gets_lost_while_the_headings_get_tall_and_short_again() {
+    let down = |times| vec![Key::plain(Code::Down); times];
+    let find = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('f'))
+    };
+    let ways = [
+        ("a text", vec![]),
+        ("the models", vec![Key::plain(Code::Tab)]),
+        ("a row", down(2)),
+        ("the last row", down(60)),
+        ("all sessions", vec![find, Key::plain(Code::Down)]),
+        ("the keys", [down(2), vec![Key::plain(ASKS)]].concat()),
+    ];
+    let days: [fn() -> Home; 3] = [sample::busy, sample::quiet, || sample::many(40)];
+    for home in days {
+        for (name, keys) in &ways {
+            let mut screen = opened(home(), true, 54, 24);
+            let tall = (24..99).find(|rows| {
+                screen.resize(54, *rows);
+                screen.frame();
+                screen.tall
+            });
+            let tall = tall.expect("a pane that is high enough");
+            screen.resize(54, tall - 1);
+            screen.input(Input::Paste("Fix it".into()), 500);
+            for (nth, key) in (1..).zip(keys) {
+                screen.input(Input::Key(*key), nth * 1_000);
+            }
+            let seen = |screen: &mut Screen, rows| {
+                screen.resize(54, rows);
+                let frame = screen.frame();
+                let main = frame.main().map(|at| frame.rows[at].key.clone());
+                (main, draft(screen), screen.help.is_some(), screen.focus)
+            };
+            let before = seen(&mut screen, tall - 1);
+            let words = text(&mut screen);
+            assert_eq!(seen(&mut screen, tall + 1), before, "{name} at {tall}");
+            assert_eq!(seen(&mut screen, tall - 1), before, "{name} at {tall}");
+            assert_eq!(text(&mut screen), words, "{name} at {tall}");
+        }
+    }
+}
+
 /// The page with the keys is open.
 fn has_keys(screen: &mut Screen) -> bool {
     text(screen).contains("KEYS")

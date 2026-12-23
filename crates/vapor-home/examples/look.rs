@@ -48,6 +48,8 @@ struct Shot {
     light: bool,
     /// As in a terminal that shows no pictures.
     plain: bool,
+    /// How many colors the terminal has.
+    depth: Depth,
     color: bool,
     state: String,
     text: Option<String>,
@@ -65,6 +67,7 @@ impl Default for Shot {
             rows: 30,
             light: false,
             plain: false,
+            depth: Depth::Full,
             color: false,
             state: "busy".into(),
             text: None,
@@ -378,6 +381,27 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
+    // The same day in terminals that can do less.
+    for (name, depth) in [
+        ("no-pictures", Depth::Full),
+        ("few-colors", Depth::Few),
+        ("no-colors", Depth::None),
+    ] {
+        for (cols, rows) in [(54, 40), (156, 82)] {
+            let shot = Shot {
+                cols,
+                rows,
+                plain: true,
+                depth,
+                keys: "down".into(),
+                ..Shot::default()
+            };
+            let (canvas, theme) = shot.draw()?;
+            let name = format!("{name}-{cols}x{rows}.svg");
+            std::fs::write(folder.join(&name), draw_svg(&canvas, &theme, &shot))?;
+            let _ = writeln!(page, "<img src=\"{name}\" alt=\"{name}\">");
+        }
+    }
     // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
     // what is in it.
     for cols in [150, 80, 40] {
@@ -553,7 +577,7 @@ impl Shot {
                 ink: Rgb(ink),
                 paper: Rgb(paper),
             }),
-            depth: Depth::Full,
+            depth: self.depth,
             pictures: !self.plain && !self.color,
             motion: true,
         };
@@ -896,6 +920,14 @@ const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
 
 fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
+    // The numbered colors that a theme uses, as most terminals show them.
+    let indexed = |index| match index {
+        1 => Rgb([205, 49, 49]),
+        2 => Rgb([13, 188, 121]),
+        3 => Rgb([229, 229, 16]),
+        202 => Rgb([255, 95, 0]),
+        _ => Rgb([0, 0, 0]),
+    };
     let hex = |Rgb([r, g, b]): Rgb| format!("#{r:02x}{g:02x}{b:02x}");
     let colors = theme.colors.expect("the example sets its colors");
     let (ink, paper) = (hex(colors.ink), hex(colors.paper));
@@ -909,7 +941,8 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
     );
     let color = |paint: Option<Paint>, own: &str| match paint {
         Some(Paint::Rgb(color)) => hex(color),
-        _ => own.to_owned(),
+        Some(Paint::Index(index)) => hex(indexed(index)),
+        None => own.to_owned(),
     };
     let runs = canvas.grid.runs();
     let place = |x: u16, y: u16| (f32::from(x) * CELL.0, f32::from(y) * CELL.1);
