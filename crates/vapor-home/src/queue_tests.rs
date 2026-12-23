@@ -3108,6 +3108,13 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
             What::Words(text, _) => text.as_str().split_whitespace().any(|w| w == "Voice"),
             What::Bar { .. } | What::Curve(_) | What::Mark(_) => false,
         };
+        if open(voice.now().state) && !spots.any(|spot| sign(&spot.what)) {
+            return Err(format!("nobody sees that it listens after {act:?}"));
+        }
+        let since = |word: String| {
+            let at = there.get(&word).copied().unwrap_or(ms);
+            (word, at)
+        };
         there = now.into_iter().map(since).collect();
     }
     Ok(answered)
