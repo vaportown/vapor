@@ -542,7 +542,7 @@ async fn a_session_reads_no_password_that_a_worker_asked_about() {
         let question = json!({"request_id": format!("a{n}"), "title": title, "request": {
             "answer": {"kind": kind, "options": ["TOKEN=hunter2", "A new one"]},
             "answer_path": "mailbox",
-            "actions": [choose, "reply", "dismiss", "open"].map(|id| json!({"id": id, "label": id})),
+            "actions": ([choose, "reply", "dismiss", "open"].map(|id| json!({"id": id, "label": id}))),
         }});
         let request = axum::http::Request::post("/v2/notifications")
             .header("content-type", "application/json")

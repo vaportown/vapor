@@ -11,7 +11,7 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 - A shell tool may stop a long wait. Use `--key <key>` to find the same open question when you ask again. Changing it creates a new ID and tells the earlier caller that the question was replaced.
 - Use `--no-wait` to return at once. Add `--expires-at <UTC timestamp>` to keep the question open after the session ends until the person answers or the deadline passes.
 - Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
-- The person answers under **Needs you**. `vapor notification ls` lists what waits there.
+- The person answers under **Needs you**. `vapor notification ls` lists what your session has waiting there.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.

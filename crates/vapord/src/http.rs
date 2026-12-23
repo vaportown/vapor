@@ -34,6 +34,7 @@ use vapor_providers::session_options::WithOptions;
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
 use crate::logins::{By, ByThePerson, read_new};
 use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
+use crate::tokens::Writer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const DEFAULT_HOLD_REASON: &str = "held by operator";
@@ -114,7 +115,7 @@ pub(crate) fn local_person_refusal(
     peer: Option<Peer>,
 ) -> Option<Response> {
     match guard.authenticated_writer(headers, peer) {
-        Ok(crate::tokens::Writer::Person) => {}
+        Ok(Writer::Person) => {}
         Ok(_) => return Some(StatusCode::FORBIDDEN.into_response()),
         Err((status, _)) => return Some(status.into_response()),
     }
@@ -1048,10 +1049,10 @@ async fn dispatch_task(
     Ok(Json(state.presented_dispatch(response)))
 }
 
-/// Whether the caller sent the person's token, or a session's from inside that session. What the
-/// person asked for and what a client asks the person can hold a password. Other programs read
-/// the record of a session without them.
-struct Known(bool);
+/// Who sent the person's token, or a session's from inside that session. What the person asked
+/// for and what a client asks the person can hold a password. Only the person and the session
+/// itself read them in its record. Other programs read the record without them.
+struct Known(Option<Writer>);
 
 impl FromRequestParts<DaemonState> for Known {
     type Rejection = std::convert::Infallible;
@@ -1069,17 +1070,24 @@ impl FromRequestParts<DaemonState> for Known {
         // Finding the program behind a session's token can take long on a busy computer.
         let known = crate::blocking::run(move || {
             let peer = peer.map(|peer| peer.named_by(&headers));
-            guard.is_some_and(|guard| guard.authenticated_writer(&headers, peer).is_ok())
+            guard?.authenticated_writer(&headers, peer).ok()
         });
-        Ok(Self(known.await.unwrap_or(false)))
+        Ok(Self(known.await.ok().flatten()))
     }
 }
 
 impl Known {
     /// Takes out of `task` what this caller doesn't read.
     fn limit(&self, task: &mut TaskRecord) {
-        if self.0 {
-            return;
+        let session = task.session_id.as_ref();
+        match &self.0 {
+            Some(Writer::Person) => return,
+            Some(Writer::Session { session: by } | Writer::Wrapper { session: by })
+                if session.is_some_and(|session| session.0 == *by) =>
+            {
+                return;
+            }
+            _ => {}
         }
         task.prompt.clear();
         if let Some(asks) = &mut task.attention {

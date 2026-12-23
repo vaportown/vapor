@@ -27,15 +27,19 @@ struct Handoff {
 /// Removes each handoff that is older than [`KEEP`] and belongs to no open session. One that
 /// can't be read or removed stays, and the others still go.
 pub(crate) fn prune(state: &DaemonState, now: SystemTime) -> Result<u64, String> {
+    let home = state.effective_home_dir();
+    // A daemon with a state of its own doesn't know the sessions that name these files.
+    let shared = vapor_store::default_vapor_db_path(&home);
+    if state.database_path().is_some_and(|own| own != shared) {
+        return Ok(0);
+    }
     let sessions = state.list_tasks();
     let open: HashSet<&SessionId> = sessions
         .iter()
         .filter(|task| !matches!(task.state, TaskState::Exited | TaskState::Failed))
         .filter_map(|task| task.session_id.as_ref())
         .collect();
-    let dir = state
-        .effective_home_dir()
-        .join(".local/state/vapor/handoffs");
+    let dir = home.join(".local/state/vapor/handoffs");
     let files = match fs::read_dir(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         files => files.map_err(|e| e.to_string())?,

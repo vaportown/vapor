@@ -7,10 +7,14 @@
 //!
 //! | Route | The person's token | A session's token | A wrapper's token |
 //! | --- | --- | --- | --- |
-//! | `GET` list, count, read, wait for an answer | Yes, as every `/v2` read | Yes | Yes |
+//! | `GET` list, read, wait for an answer | Yes | What its session asked | What its session asked |
 //! | `POST /v2/notifications` (open) | Yes | Yes, for its own session | No |
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
+//!
+//! A question and its answer can hold a password. A session needs no token to read its own,
+//! because the daemon forgets them when it restarts and 0.7.85 sends none: the program that
+//! asks has to run in that session. Everybody can read the count.
 //!
 //! Every write is refused unless it was made on this host: through a listener on
 //! another interface, nothing here changes. The person's token counts as the
@@ -20,12 +24,13 @@
 //! person's, so these rules are one layer, not confinement.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, Path, RawQuery, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, FromRequestParts, Path, RawQuery, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -42,7 +47,7 @@ use vapor_store::VaporStore;
 use vapor_store::notifications::{ListQuery, NotificationRow, Step, StepReceipt, Write, fresh_id};
 
 use crate::connections::{from_session, not_from_a_session};
-use crate::events_v2::HostRule;
+use crate::events_v2::{Guard, HostRule};
 use crate::home::needs;
 use crate::http::Peer;
 use crate::state::DaemonState;
@@ -525,6 +530,46 @@ fn unavailable(err: impl ToString) -> Refused {
     refuse(StatusCode::SERVICE_UNAVAILABLE, err.to_string())
 }
 
+/// Who reads.
+#[derive(Clone)]
+struct Reader {
+    guard: Arc<Guard>,
+    headers: HeaderMap,
+    peer: Option<Peer>,
+}
+
+impl<S: Sync> FromRequestParts<S> for Reader {
+    type Rejection = axum::extract::rejection::ExtensionRejection;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Extension(guard) = Extension::from_request_parts(parts, state).await?;
+        let peer = parts.extensions.get::<ConnectInfo<Peer>>();
+        Ok(Self {
+            guard,
+            headers: parts.headers.clone(),
+            peer: peer.map(|peer| peer.0),
+        })
+    }
+}
+
+impl Reader {
+    /// Whether `session` reads what it asked, and not the person. Refuses everybody else.
+    fn is_session(&self, state: &DaemonState, session: Option<&str>) -> Result<bool, Refused> {
+        if crate::http::local_person_refusal(state, &self.guard, &self.headers, self.peer).is_none()
+        {
+            return Ok(false);
+        }
+        match session {
+            Some(session) if from_session(state, self.peer, session).is_ok() => Ok(true),
+            _ => Err(refuse(
+                StatusCode::FORBIDDEN,
+                "read a question in the session that asked it, or run `vapor notification` in a \
+                 terminal outside every session",
+            )),
+        }
+    }
+}
+
 /// Runs store work on the blocking pool and answers with its JSON.
 async fn on_pool(
     state: DaemonState,
@@ -558,8 +603,12 @@ fn query_pairs(raw: Option<&str>) -> Result<Vec<(&str, &str)>, Refused> {
 }
 
 /// `GET /v2/notifications`: the records and the needs-you count, or with
-/// `count_only` the count alone.
-async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Response {
+/// `count_only` the count alone. A session names itself, and gets its own records.
+async fn list(
+    State(state): State<DaemonState>,
+    reader: Reader,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let mut query = ListQuery {
         limit: 100,
         ..ListQuery::default()
@@ -589,11 +638,14 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
             }
         }
     }
-    on_pool(state, move |_, db| {
+    on_pool(state, move |state, db| {
         let count = db.needs_you_count().map_err(unavailable)?;
         if count_only {
             return Ok(json!({ "needs_you": count }));
         }
+        reader.is_session(state, query.session.as_deref())?;
+        let named = query.session.take();
+        query.session = named.map(|named| session_record(state, &named).unwrap_or(named));
         let rows = db.notifications(&query).map_err(unavailable)?;
         let views: Vec<_> = rows.iter().map(NotificationRow::view).collect();
         Ok(json!({ "notifications": views, "needs_you": count }))
@@ -610,10 +662,10 @@ fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
 async fn show(
     State(state): State<DaemonState>,
     method: axum::http::Method,
-    peer: Option<Extension<ConnectInfo<Peer>>>,
+    reader: Reader,
     Path(id): Path<String>,
 ) -> Response {
-    read_record(state, method, peer.map(|p| p.0.0), id, None).await
+    read_record(state, method, reader, id, None).await
 }
 
 // Dropping a cancelled request leaves the answer for its session.
@@ -660,7 +712,7 @@ impl Drop for AskReader {
 async fn wait(
     State(state): State<DaemonState>,
     method: axum::http::Method,
-    peer: Option<Extension<ConnectInfo<Peer>>>,
+    reader: Reader,
     Path((id, verb)): Path<(String, String)>,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -685,40 +737,45 @@ async fn wait(
         }
         Err(refused) => return refused.into_response(),
     }
-    read_record(state, method, peer.map(|p| p.0.0), id, Some(wait)).await
+    read_record(state, method, reader, id, Some(wait)).await
 }
 
 /// A direct read and a long poll both give the asking session the answer.
-/// A status probe with wait=0, a HEAD, or a read by another session never does.
+/// A status probe with wait=0, a HEAD, or a read by the person never does.
 async fn read_record(
     state: DaemonState,
     method: axum::http::Method,
-    peer: Option<Peer>,
+    reader: Reader,
     id: String,
     wait: Option<u64>,
 ) -> Response {
     let show = wait.is_none();
     let wait = wait.unwrap_or(0);
-    let mut reader = None;
+    let mut is_session = None;
+    let mut waiter = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     let mut head = state.event_log().follow();
     loop {
         head.mark_unchanged();
         let read = {
-            let (state, id) = (state.clone(), id.clone());
-            let waiting = reader.is_some();
+            let (state, id, reader) = (state.clone(), id.clone(), reader.clone());
             let get = method == axum::http::Method::GET;
             crate::blocking::run(move || -> Result<_, Refused> {
                 let db = state.vapor_store().map_err(unavailable)?;
                 let row = found(&db, &id)?;
-                let own = waiting
-                    || (get
-                        && (wait > 0 || (show && row.life.resolution.is_some()))
-                        && row.content.refs.session.as_deref().is_some_and(|session| {
-                            (row.key.starts_with(&format!("session/{session}/ask/"))
-                                || row.key == format!("session/{session}/waiting/{id}"))
-                                && from_session(&state, peer, session).is_ok()
-                        }));
+                let session = row.content.refs.session.as_deref();
+                // Asked once, so that a wait goes on whatever becomes of the session.
+                let is_session = match is_session {
+                    Some(known) => known,
+                    None => reader.is_session(&state, session)?,
+                };
+                let takes = is_session
+                    && get
+                    && (wait > 0 || (show && row.life.resolution.is_some()))
+                    && session.is_some_and(|session| {
+                        row.key.starts_with(&format!("session/{session}/ask/"))
+                            || row.key == format!("session/{session}/waiting/{id}")
+                    });
                 let value = if show {
                     row.to_json()
                 } else {
@@ -729,31 +786,32 @@ async fn read_record(
                         "updated": row.life.updated,
                     })
                 };
-                Ok((own, value))
+                Ok((is_session, takes, value))
             })
             .await
             .map_err(unavailable)
             .and_then(|r| r)
         };
-        let (own, value) = match read {
+        let (known, takes, value) = match read {
             Ok(value) => value,
             Err(refused) => return refused.into_response(),
         };
-        if own && reader.is_none() {
+        is_session = Some(known);
+        if takes && waiter.is_none() {
             let mut readers = state
                 .notifications()
                 .ask_delivery
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             *readers.entry(id.clone()).or_default() += 1;
-            reader = Some(AskReader {
+            waiter = Some(AskReader {
                 state: state.clone(),
                 id: id.clone(),
             });
         }
         if show || value["state"] == "resolved" || state.event_log().is_closing() {
-            if let Some(reader) = reader {
-                return crate::inbox::ask_answer_response(value, move || reader.received());
+            if let Some(waiter) = waiter {
+                return crate::inbox::ask_answer_response(value, move || waiter.received());
             }
             return Json(value).into_response();
         }
@@ -1424,6 +1482,7 @@ mod tests {
         routes()
             .layer(Extension(Writer::Person))
             .layer(Extension(HostRule::Socket))
+            .layer(Extension(Guard::new(state.clone(), HostRule::Socket, None)))
             .with_state(state.clone())
     }
 
