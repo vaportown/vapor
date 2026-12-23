@@ -3,7 +3,7 @@ import VaporProofs.Meter
 
 /-!
 These are reviewed consumer types for the specification theorems. Together with
-the seven types in `Witnesses.auditSignaturePin`, they cover the 43 results in
+the seven types in `Witnesses.auditSignaturePin`, they cover the 44 results in
 `Audit.requiredTheorems`. The kernel must accept each named theorem directly at
 its expected type. Keep the expected types independent of the declarations.
 -/
@@ -32,6 +32,9 @@ example : ∀ bp : BasisPoints, bp.val < bpNinetyPercent → bp.isDemoted = fals
 example : ∀ bp : BasisPoints, bp.val ≥ bpNinetyPercent → bp.isDemoted = true :=
   @VaporProofs.BasisPoints.isDemoted_true_of_ge
 
+example : ∀ (w : QuotaWindow) (reset now : Nat), w.resetsAtSecs = some reset → reset ≤ now →
+    fiveHourDemoted (some w) now = false :=
+  @VaporProofs.fiveHourDemoted_expired
 example : ∀ (five : Option QuotaWindow) (w : QuotaWindow) (now : Nat), w.resetsAtSecs = none →
     scheduledReset five (some w) now = none :=
   @VaporProofs.scheduledReset_no_reset

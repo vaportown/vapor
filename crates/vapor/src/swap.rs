@@ -15106,6 +15106,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         }
     }
 
+    /// What Vapor itself puts before the options of every Codex launch.
+    fn own_codex_options() -> Vec<String> {
+        let mut own = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        own.extend(vapor_providers::codex::NO_UPDATE_QUESTION.map(String::from));
+        own
+    }
+
     #[test]
     fn codex_launch_defaults_to_native_auto_review_and_preserves_explicit_permissions() {
         use crate::approvals::ApprovalMode;
@@ -15127,12 +15134,13 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             config.primer = false;
             config.extra_args = args.iter().map(ToString::to_string).collect();
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
-            (
-                runner.build_spawn_spec(&account, true).unwrap().argv,
-                runner
-                    .build_spawn_spec(&account, false)
-                    .map(|spec| spec.argv),
-            )
+            // Codex would ask about updates at a move, too.
+            let options = |initial| {
+                let argv = runner.build_spawn_spec(&account, initial)?.argv;
+                assert_eq!(argv[..2], vapor_providers::codex::NO_UPDATE_QUESTION);
+                Ok::<_, String>(argv[2..].to_vec())
+            };
+            (options(true).unwrap(), options(false))
         };
         let launch = |args: &[&str], mode, requested| {
             let (initial, replacement) = build(args, mode, requested);
@@ -16761,8 +16769,8 @@ esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
-        // The original options and the primer follow the user to the replacement account.
-        let mut options = vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        // The original options and Vapor's own follow the user to the replacement account.
+        let mut options = own_codex_options();
         options.extend(reviewed);
         assert_eq!(
             argvs[0].1,
@@ -17008,8 +17016,7 @@ esac
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2);
-        let mut expected_replacement =
-            vec!["-c".to_string(), vapor_providers::primer::codex_setting()];
+        let mut expected_replacement = own_codex_options();
         expected_replacement.extend(flags);
         let mut expected_initial = expected_replacement.clone();
         expected_initial.extend(["--".to_string(), "Read /tmp/old-handoff.md".to_string()]);
@@ -17323,26 +17330,14 @@ esac
         assert_eq!(argvs.len(), 2);
         assert_eq!(argvs[0].0, "codex:a");
         assert_eq!(argvs[1].0, "codex:b");
-        assert_eq!(
-            argvs[0].1,
-            vec![
-                "-c".to_string(),
-                vapor_providers::primer::codex_setting(),
-                "-m".to_string(),
-                "gpt-6.3-astra".to_string(),
-                "resume".to_string(),
-                "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
-            ]
-        );
-        assert_eq!(
-            argvs[1].1,
-            vec![
-                "-c".to_string(),
-                vapor_providers::primer::codex_setting(),
-                "-m".to_string(),
-                "gpt-6.3-astra".to_string(),
-            ]
-        );
+        let mut options = own_codex_options();
+        options.extend(["-m".to_string(), "gpt-6.3-astra".to_string()]);
+        assert_eq!(argvs[1].1, options);
+        options.extend([
+            "resume".to_string(),
+            "01a279d3-f01c-70c3-b379-18f73d546c51".to_string(),
+        ]);
+        assert_eq!(argvs[0].1, options);
     }
 
     /// What a session that could not move off a limit says to the person: the limit, what
