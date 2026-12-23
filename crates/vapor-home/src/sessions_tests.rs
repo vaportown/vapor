@@ -1020,6 +1020,33 @@ fn a_search_edit_builds_the_list_only_once() {
     }
 }
 
+// [screen.fast]
+#[test]
+fn a_key_that_moves_the_highlight_writes_the_words_only_once() {
+    let home = busy();
+    let short = Cx {
+        room: Some(20),
+        ..cx(75)
+    };
+    for (mut part, cx) in [(Sessions::default(), short), (opened(&home), cx(75))] {
+        for code in [Code::Right, Code::Down, Code::Down, Code::Up, Code::Left] {
+            LISTS.set(0);
+            part.key(Key::plain(code), &home, &cx);
+            part.lines(&home, &cx);
+            part.foot(&home, &cx);
+            assert_eq!(LISTS.get(), 1, "{code:?}");
+            // The rows without words are the same ones.
+            let keys = |rows: Vec<Row>| -> Vec<_> {
+                let keys = rows.into_iter();
+                keys.map(|(item, line)| (item, line.key, line.marked))
+                    .collect()
+            };
+            let places = keys(part.places(&home, &cx));
+            assert_eq!(places, keys(part.rows(&home, &cx)));
+        }
+    }
+}
+
 // [sessions.search]
 /// Run it by hand: `cargo test --release -p vapor-home a_letter -- --ignored --nocapture`.
 /// The tests of `vapor_core::find` count the work instead, so they don't depend on a clock.
