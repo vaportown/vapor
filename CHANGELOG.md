@@ -24,7 +24,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - Claude Code can go on with paid credits once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits. After that, only a message that you send yourself uses credits, or a turn for which you chose them in Claude Code's menu.
 - When no login of its client has room, a session goes on in Codex before Antigravity, and never with a smaller model. Sessions that reach a limit together go to different logins.
 - A mission uses a login that is billed per token only if none of your other logins could run it. Its worker moves to another client only if the mission allows the model that it would use there.
-- Vapor answers Codex's folder question on Linux, too, and asks you before a session works in a folder that none of your logins trusts. If one of your Codex logins has the folder as `untrusted`, the question waits for you on every Codex login.
+- Vapor answers Codex's folder question on Linux, too. For a repository around the session's folder, or for another folder to which the session moves, it answers only if one of your logins trusts it already. If one of your Codex logins has the folder as `untrusted`, the question waits for you on every Codex login.
 
 ### Fixed
 
