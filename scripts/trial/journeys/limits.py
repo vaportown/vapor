@@ -39,6 +39,14 @@ def moved(home, first, client, within=45):
     return new
 
 
+def drawn_as_recorded(home):
+    """The screen that takes the whole terminal draws the second question about the copy by moving rows. Vapor lost it that way once, and
+    a journey in which everything is written again would prove nothing."""
+    told, whole = home.calls("terminal"), [r for r in home.calls("screen") if r["whole"]]
+    home.say("Rex told where its cursor is:", told[-1]["columns"] if told else None, "it knows frames:", told and told[-1]["framed"])
+    home.check(not whole or home.calls("moves rows"), "no client moved a row, so nothing is proven about its second question")
+
+
 @journey("limit.switch", "limit.safe", limit=150)
 def other_login(home):
     home.login("claude")
@@ -46,7 +54,7 @@ def other_login(home):
     me, first = begin(home, ("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com"))
     new = moved(home, first, "claude")
     home.check(new["account"] != first["account"], "it has the same login as before")
-    home.front("Continued on", "Done.", picture="continued")
+    home.front("Copied to ben@example.com", "Done.", picture="continued")  # Vapor's own line stands on the screen behind Claude's.
     me.sees("1 done")
     me.picture("after")
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
@@ -148,6 +156,7 @@ def four_panes(home):
     copied = {r["pid"]: r["old"] for r in home.calls("copied")}
     for session, c in new.items():
         home.check(copied.get(c["pid"]) == old[session]["id"], f"“{old[session]['first']}” goes on with another conversation")
+    drawn_as_recorded(home)
     until(lambda: recorded(home) == {c["id"] for c in new.values()}, lambda: "Vapor has the old conversations on record", 20)
     me.sees("4 done", within=40)
     me.picture("after")
@@ -176,6 +185,7 @@ def copied_twice(home):
     home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
     home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
     home.check(len(home.calls("prompt")) == 3, f"{len(home.calls('prompt')) - 1} texts for two moves")
+    drawn_as_recorded(home)
 
     def words():
         """What the newest copy has of the work, in its order."""

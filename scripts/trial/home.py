@@ -372,7 +372,7 @@ class Home:
             me = json.loads(file.read_text())
             killed = [pid for pid in me.get("fullscreenBootPending", {}) if not alive(pid)]
             if killed or "fullscreenBootStrikes" in me or "fullscreenAutoDisabled" in me:
-                self.check(False, f"a client of Claude was killed right after its start ({file.parent.name}: {', '.join(killed) or 'the next one saw it'})", finding=83)
+                raise Miss(f"a client of Claude was killed right after its start ({file.parent.name}: {', '.join(killed) or 'the next one saw it'})")
 
     def end(self):
         """Ends everything that began here."""

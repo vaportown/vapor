@@ -25,7 +25,8 @@ def alone(name, root, programs, out):
     home, wrong = Home(root, programs, out), None
     try:
         JOURNEYS[name](home)
-        home.none_killed()
+        if not name.startswith("update"):  # The version before this one did that, and there its programs still run.
+            home.none_killed()
     except Skip as e:
         home.end()
         print(e, flush=True)
