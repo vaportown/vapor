@@ -207,8 +207,14 @@ func fetch(_ transcriber: DictationTranscriber, _ locale: Locale, _ orders: Asyn
     let status = await AssetInventory.status(forModules: [transcriber])
     if status == .installed { return }
     if status == .unsupported { throw Why.language }
+    let wanted = locale.identifier(.bcp47)
     func get() async throws {
         do {
+            // macOS reserves a model for the program that asks, and five at most. One is enough.
+            for other in await AssetInventory.reservedLocales
+            where other.identifier(.bcp47) != wanted {
+                await AssetInventory.release(reservedLocale: other)
+            }
             let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber])
             try await request?.downloadAndInstall()
         } catch {
@@ -219,7 +225,7 @@ func fetch(_ transcriber: DictationTranscriber, _ locale: Locale, _ orders: Asyn
     // Dictation or another app already brought the model to this Mac. macOS calls it installed for
     // this program only after a request, which takes a fifth of a second and loads nothing.
     let here = await DictationTranscriber.installedLocales.map { $0.identifier(.bcp47) }
-    if here.contains(locale.identifier(.bcp47)) { return try await get() }
+    if here.contains(wanted) { return try await get() }
 
     let code = locale.language.languageCode?.identifier ?? locale.identifier
     let name = Locale(identifier: "en").localizedString(forLanguageCode: code) ?? code

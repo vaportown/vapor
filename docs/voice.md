@@ -8,7 +8,7 @@ Vapor carries a small program called `vapor-voice`. At the first F2 it writes th
 
 `vapor-voice` stores no sound and sends none. Apple's documentation says that its [recognizer](https://developer.apple.com/documentation/speech/dictationtranscriber) uses the same models as dictation on the device, and that it supports no language that needs the network.
 
-To remove the program, run `vapor daemon uninstall`.
+`vapor daemon uninstall` removes the program together with the daemon.
 
 ## The microphone
 

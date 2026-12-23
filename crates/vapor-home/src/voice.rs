@@ -316,9 +316,12 @@ impl Talk {
         match (line, state) {
             (_, State::Off) => return false,
             (Line::Words { text }, _) => {
-                self.busy = at;
+                let text = tidy(&text);
                 self.now.draft.clear();
-                self.words(tidy(&text));
+                if !text.is_empty() {
+                    self.busy = at;
+                }
+                self.words(text);
             }
             (Line::Draft { text }, _) => {
                 let text = tidy(&text);
@@ -888,10 +891,11 @@ mod tests {
         let level = || line(r#"{"is":"level","level":1}"#);
         let over = Heard::Failed("Voice ended after two minutes without a word.".into());
 
-        // Sounds that aren't words don't count.
+        // Sounds that aren't words don't count, and neither does an empty piece.
         let mut talk = open(start);
         for secs in 0..120 {
             talk.take(level(), after(secs));
+            talk.take(line(r#"{"is":"words","text":" "}"#), after(secs));
             assert!(!talk.late(after(secs), &limits), "{secs}");
         }
         assert!(talk.late(after(120), &limits));
