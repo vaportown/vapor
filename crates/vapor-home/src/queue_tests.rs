@@ -221,7 +221,11 @@ fn a_person_can_answer_in_their_own_words() {
     let home = home([name()]);
     let mut queue = entered(&home);
     assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
-    press(&mut queue, &home, &"Usage".chars().map(Code::Char).collect::<Vec<_>>());
+    press(
+        &mut queue,
+        &home,
+        &"Usage".chars().map(Code::Char).collect::<Vec<_>>(),
+    );
     let drawn = "\
 >Name the new page |Codex  waiting 4m
  What should the page be called?
@@ -497,7 +501,9 @@ fn unique(id: usize, version: usize) -> Need {
     let word = |n: usize| format!("{name}w{n}");
     let text: Vec<_> = (0..words / 2).map(word).collect();
     let detail: Vec<_> = (words / 2..words).map(word).collect();
-    let labels: Vec<_> = (0..3).map(|n| (n.to_string(), format!("{name}a{n}"))).collect();
+    let labels: Vec<_> = (0..3)
+        .map(|n| (n.to_string(), format!("{name}a{n}")))
+        .collect();
     let labels: Vec<_> = labels.iter().map(|(id, label)| (&**id, &**label)).collect();
     let answers = answers(&labels);
     let reply = match (id + version) % 5 {
@@ -509,7 +515,12 @@ fn unique(id: usize, version: usize) -> Need {
     Need {
         seen: version.to_string(),
         detail: Some(detail.join(" ")),
-        ..need(&format!("n{id}"), "Title", &format!("Run {}", text.join(" ")), reply)
+        ..need(
+            &format!("n{id}"),
+            "Title",
+            &format!("Run {}", text.join(" ")),
+            reply,
+        )
     }
 }
 

@@ -7,9 +7,7 @@
 //! stand above its answers is read by itself, page by page, with the answers after the last row.
 
 use crate::cursor::{Field, Typed};
-use crate::view::{
-    Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap,
-};
+use crate::view::{Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap};
 use serde_json::Value;
 use std::collections::HashMap;
 use vapor_proto::home::{Given, Home, HomeReply, HomeRequest, Need, Reply, Secs};
@@ -207,7 +205,8 @@ fn pills(shown: &Shown<'_>, on: Option<usize>, ticked: &[usize], cx: &Cx) -> Vec
                     row.right.push(pill);
                 } else {
                     if start > used {
-                        row.left.push(Piece::new(Tone::Text, " ".repeat(start - used)));
+                        row.left
+                            .push(Piece::new(Tone::Text, " ".repeat(start - used)));
                     }
                     row.left.push(pill);
                 }
@@ -216,7 +215,10 @@ fn pills(shown: &Shown<'_>, on: Option<usize>, ticked: &[usize], cx: &Cx) -> Vec
         }
     }
     if cx.narrow() {
-        rows = rows.into_iter().flat_map(|row| [Line::blank(), row]).collect();
+        rows = rows
+            .into_iter()
+            .flat_map(|row| [Line::blank(), row])
+            .collect();
     }
     rows
 }
@@ -316,12 +318,17 @@ impl Queue {
     /// Where the person reads. Another width has other rows, so they start again.
     fn reads(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
         let (row, width) = self.page?;
-        Some(if width == cx.width { row.min(shown.text.len()) } else { 0 })
+        Some(if width == cx.width {
+            row.min(shown.text.len())
+        } else {
+            0
+        })
     }
 
     /// The highlight is on one of the choices.
     fn can_choose(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
-        self.reads(shown, cx).is_none_or(|row| row == shown.text.len())
+        self.reads(shown, cx)
+            .is_none_or(|row| row == shown.text.len())
     }
 
     fn send(&mut self, need: &Need, given: Given, home: &Home, cx: &Cx) -> Did {
@@ -344,7 +351,11 @@ impl Queue {
         match shown.choice() {
             Choice::ShowAll => {
                 let all = choices(need, home, true);
-                let whole = Shown { choices: all, text: Vec::new(), ..*shown };
+                let whole = Shown {
+                    choices: all,
+                    text: Vec::new(),
+                    ..*shown
+                };
                 let rows = 1 + shown.text.len() + pills(&whole, None, &[], cx).len();
                 let fits = rows <= usize::from(cx.rows);
                 self.page = Some((if fits { shown.text.len() } else { 0 }, cx.width));
@@ -548,7 +559,10 @@ impl Part for Queue {
             let starts = need.reply != Reply::Text && key.letter().is_some();
             if self.writing || starts {
                 let field = self.written.entry(need.id.clone()).or_default();
-                let cx = Cx { rows: WRITTEN, ..*cx };
+                let cx = Cx {
+                    rows: WRITTEN,
+                    ..*cx
+                };
                 if field.key(key, &cx) != Typed::Pass {
                     self.writing = true;
                     return Did::Done;
@@ -633,7 +647,10 @@ impl Part for Queue {
         let items = self.items(home, cx);
         if let Some(need) = items.get(self.current(&items)) {
             let field = self.written.entry(need.id.clone()).or_default();
-            let drawn = Cx { rows: WRITTEN, ..*cx };
+            let drawn = Cx {
+                rows: WRITTEN,
+                ..*cx
+            };
             if field.tap(tap, cell, &drawn) {
                 let choices = self.shown(need, home, cx).choices;
                 self.on = choices.iter().position(|c| *c == Choice::Write);
@@ -682,7 +699,8 @@ impl Part for Queue {
         self.sent
             .retain(|s| needs.iter().any(|n| n.id == s.id && n.seen == s.seen));
         self.later.retain(|v| needs.iter().any(|n| is(n, v)));
-        self.written.retain(|id, _| needs.iter().any(|n| n.id == *id));
+        self.written
+            .retain(|id, _| needs.iter().any(|n| n.id == *id));
         let items = self.items(home, cx);
         let Some((id, seen)) = self.at.clone() else {
             self.open &= !items.is_empty();
@@ -722,7 +740,9 @@ impl Part for Queue {
     /// Only the person's own words. A request may hold secrets, and stays in memory.
     fn save(&self) -> Value {
         let written = self.written.iter().filter(|(_, field)| !field.is_empty());
-        written.map(|(id, field)| (id.clone(), field.save())).collect()
+        written
+            .map(|(id, field)| (id.clone(), field.save()))
+            .collect()
     }
 
     fn restore(&mut self, saved: Value) {
