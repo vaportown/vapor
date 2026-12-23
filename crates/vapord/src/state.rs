@@ -944,8 +944,9 @@ impl DaemonState {
             PoolEvent::LimitHit {
                 account_id,
                 provider,
+                reason,
                 ..
-            } => {
+            } if reason != vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED => {
                 self.record_internal_health_event(
                     account_id,
                     *provider,
@@ -1464,20 +1465,23 @@ impl DaemonState {
                 return Ok(());
             }
             task.state = TaskState::Failed;
-            task.headline = "Could not start the session. Open its terminal for details.".into();
             task.updated_at_secs = Self::now_secs();
-            // A resume that never started leaves its conversation untouched: it can be
-            // resumed again.
-            if task.facets.contains_key(vapor_proto::RESUME_FACET) {
+            // Restore the saved offer before a failed resume can replace its loss record.
+            let reason = "It couldn't start.";
+            task.headline = if crate::home::needs::lost::refused(&mut task, reason) {
+                reason.into()
+            } else if task.facets.contains_key(vapor_proto::RESUME_FACET) {
                 task.facets.insert(
                     vapor_proto::LOST_FACET.to_owned(),
                     serde_json::json!({"at": task.updated_at_secs}),
                 );
-                task.headline = format!(
+                format!(
                     "Could not resume. Open its terminal for details, or try again with \
                      `vapor sessions resume {id}`"
-                );
-            }
+                )
+            } else {
+                "Could not start the session. Open its terminal for details.".into()
+            };
             db.upsert_task(&task).map_err(io::Error::other)?;
             tasks.refresh_synced(&id, Some(task.clone()));
             drop(tasks);
@@ -1495,11 +1499,9 @@ impl DaemonState {
         session: &vapor_proto::SessionId,
         account: &AccountId,
         now: u64,
-    ) -> Option<(ProviderKind, vapor_proto::ModelTier)> {
-        self.inner
-            .ledger
-            .read()
-            .await
+    ) -> Option<(ProviderKind, Option<vapor_proto::ModelTier>)> {
+        let ledger = self.inner.ledger.read().await;
+        ledger
             .leases()
             .filter(|lease| {
                 &lease.session_id == session
@@ -1507,7 +1509,10 @@ impl DaemonState {
                     && lease.expires_at_secs > now
             })
             .max_by_key(|lease| lease.token.0)
-            .map(|lease| (lease.provider, lease.tier))
+            .map(|lease| (lease.provider, Some(lease.tier)))
+            // A registration retried after an outage can outlive its lease.
+            // The login still identifies the client, but not the model tier.
+            .or_else(|| ledger.get_account(account).map(|row| (row.provider, None)))
     }
 
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
@@ -1619,7 +1624,7 @@ impl DaemonState {
             .registration_route(&req.session_id, &req.account_id, now)
             .await
             .filter(|(provider, _)| *provider == req.provider)
-            .map(|(_, tier)| tier);
+            .and_then(|(_, tier)| tier);
         let (task, invalidated) = {
             let mut store = self
                 .inner
@@ -2354,12 +2359,38 @@ impl DaemonState {
         reason: &str,
     ) -> io::Result<()> {
         let now = Self::now_secs();
-        let holds = self.inner.ledger.read().await.leases().any(|lease| {
+        let owns_login = |lease: &vapor_proto::Lease| {
             &lease.session_id == session_id
                 && &lease.account_id == account_id
                 && lease.provider == provider
                 && lease.expires_at_secs > now
-        });
+        };
+        if provider == ProviderKind::Claude
+            && reason == vapor_providers::interrupted::CLAUDE_SIGN_IN_EXPIRED
+        {
+            let mut ledger = self.inner.ledger.write().await;
+            if !ledger.leases().any(owns_login)
+                || ledger.get_account(account_id).is_none_or(|account| {
+                    account.provider != provider
+                        || matches!(account.readiness, AccountReadiness::Held { .. })
+                })
+            {
+                return Ok(());
+            }
+            let stored = ledger.observe_account_readiness(account_id, AccountReadiness::SignedOut);
+            drop(ledger);
+            if let Some(account) = stored {
+                self.inner
+                    .runtime
+                    .limit_persist_pending
+                    .store(true, Ordering::Release);
+                self.mission_accounts_changed();
+                crate::claude_login::notify(self, account_id, &account.label, now, None);
+                self.emit_event(PoolEvent::AccountUpdated(account));
+            }
+            return Ok(());
+        }
+        let holds = self.inner.ledger.read().await.leases().any(owns_login);
         if provider == ProviderKind::Antigravity
             && reason == "Antigravity third-party usage limit reached"
         {
@@ -4129,16 +4160,33 @@ impl DaemonState {
             return Ok(0);
         }
         let (dead, closed_panes, saved) = self.inspect_lost_sessions(dead, check_panes).await?;
-        // When the machine last started: pid 1 has run since then.
-        let booted_at = if closed_panes.is_empty() {
-            None
-        } else {
-            crate::blocking::run(|| vapor_os::process::age_secs(1))
-                .await
-                .ok()
-                .flatten()
-                .map(|age| now.saturating_sub(age))
-        };
+        let home = self.effective_home_dir();
+        let check_boot = !closed_panes.is_empty();
+        let (dead, booted_at) = crate::blocking::run(move || {
+            // A wrapper that couldn't report its exit may have left the code on disk.
+            let dead = dead
+                .into_iter()
+                .map(|task| {
+                    let code = task
+                        .session_id
+                        .as_ref()
+                        .zip(task.pid)
+                        .and_then(|(session, pid)| {
+                            vapor_providers::mission_receipts::exit_code(&home, session, pid)
+                        });
+                    (task, code)
+                })
+                .collect::<Vec<_>>();
+            // When the machine last started: pid 1 has run since then.
+            let booted_at = if check_boot {
+                vapor_os::process::age_secs(1).map(|age| now.saturating_sub(age))
+            } else {
+                None
+            };
+            (dead, booted_at)
+        })
+        .await
+        .map_err(io::Error::other)?;
         let mut ended_sessions = Vec::new();
         let settled: Vec<PoolEvent> = {
             let mut store = self
@@ -4146,8 +4194,8 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            dead.iter()
-                .filter_map(|t| {
+            dead.into_iter()
+                .filter_map(|(t, code)| {
                     // Re-read under the write lock: while Rex was asked, the session may
                     // have ended on its own or registered again with a live process.
                     let current = store.get(&t.id)?;
@@ -4169,6 +4217,12 @@ impl DaemonState {
                         .filter(|item| rex_recovery::eligible(&current, item));
                     let task = if pane_closed {
                         store.close(&t.id, CLOSED_IN_REX, now)?
+                    } else if let Some(code) = code {
+                        let task = store.session_ended(&t.id, code, now)?;
+                        if task.origin == TaskOrigin::Terminal {
+                            store.remove(&t.id);
+                        }
+                        task
                     } else if let Some(item) = pending {
                         store.lost_with_recovery(&item.session, now, Some(&item.conversation))?
                     } else {
