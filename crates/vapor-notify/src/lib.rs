@@ -49,6 +49,10 @@ pub fn detected_title(need: Need) -> &'static str {
 /// Where an answer came from: Vapor's own screen.
 pub const TERMINAL: &str = "terminal";
 
+/// What an agent hears that runs the removed `vapor report`, from the command and, for a session
+/// that Vapor 0.7.84 started, from the daemon.
+pub const REPORT_GONE: &str = "`vapor report` is gone. Say it in your last message. Put a long report into a Markdown file, and name the file there.";
+
 #[cfg(test)]
 mod tests {
     use super::*;

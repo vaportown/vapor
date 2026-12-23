@@ -164,6 +164,8 @@ pub enum LandingJoin {
     Joined(Box<LandingRow>, bool),
     /// The pull request's running landing has a pending cancellation.
     Cancelling,
+    /// The same repository and number are active under a different canonical URL.
+    DifferentUrl,
     /// Another session owns the pull request's running landing.
     ForeignSession,
 }
@@ -365,6 +367,9 @@ impl VaporStore {
     ) -> Result<Option<(LandingRow, bool)>, String> {
         match self.landing_join_checked(new, false, now)? {
             LandingJoin::Joined(row, created) => Ok(Some((*row, created))),
+            LandingJoin::DifferentUrl => {
+                Err("the active landing has a different pull request URL".into())
+            }
             LandingJoin::Cancelling | LandingJoin::ForeignSession => Ok(None),
         }
     }
@@ -460,11 +465,16 @@ impl VaporStore {
         guard.conn.with_tx(|conn| {
             let key: [SqlVal; 3] = [new.host.into(), new.repo.into(), new.pr.into()];
             let existing = conn.query(
-                "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL FROM landings \
+                "SELECT id, next_poll IS NOT NULL, cancel_requested IS NOT NULL, url FROM landings \
                  WHERE host = ?1 AND repo = ?2 AND pr = ?3",
                 &key,
             )?;
             let running = existing.first().filter(|row| row.get_i64(1) != 0);
+            // The key's host identifies the local machine. Keep that key for
+            // rollback, and check the forge here before changing any row.
+            if running.is_some_and(|row| row.get_string(3) != new.url) {
+                return Ok(LandingJoin::DifferentUrl);
+            }
             if running.is_some_and(|row| row.get_i64(2) != 0) {
                 return Ok(LandingJoin::Cancelling);
             }
@@ -1160,6 +1170,48 @@ mod tests {
             wrapper_session: "wrapper-1",
             text,
             source: "landing",
+        }
+    }
+
+    #[test]
+    fn a_registration_cannot_change_a_running_watch_on_another_forge() {
+        for url in [
+            "https://git.example/o/r/pull/84",
+            "https://gitlab.com/o/r/-/merge_requests/84",
+        ] {
+            let store = VaporStore::open_in_memory(HOST).unwrap();
+            let watch = NewLanding {
+                url,
+                merge: false,
+                ..new("old", 84, "first")
+            };
+            let (before, _) = store.landing_register(&watch, 100).unwrap();
+            let request = NewLanding {
+                upgrade_merge: true,
+                merge_method: "rebase",
+                ..new("fresh", 84, "second")
+            };
+            // Another registration can win the race during the forge lookup.
+            assert_eq!(
+                store.landing_join_checked(&request, false, 110).unwrap(),
+                LandingJoin::DifferentUrl
+            );
+            let watch_only = NewLanding {
+                merge: false,
+                upgrade_merge: false,
+                ..request
+            };
+            assert!(store.landing_register(&watch_only, 120).is_err());
+            assert_eq!(store.landing("old").unwrap().unwrap(), before);
+
+            // Once the watch ends, the old key can serve a fresh landing.
+            store
+                .landing_save(&save("old", "abandoned", None), 130)
+                .unwrap();
+            let (after, created) = store.landing_register(&request, 140).unwrap();
+            assert!(created && after.merge);
+            assert_eq!(after.url, request.url);
+            assert!(store.landing("old").unwrap().is_none());
         }
     }
 
