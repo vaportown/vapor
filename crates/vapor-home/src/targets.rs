@@ -253,13 +253,13 @@ impl Targets {
 /// everywhere, even when dim, as does what the person says yes to.
 fn words(row: &Row) -> String {
     let offer = row.which == Which::Setup && row.asks || row.is_summary_offer();
+    // In the last row, the time and the meter of a recording change all the time beside the keys.
+    let asks = row.which == Which::Queue && row.key != "foot";
     row.spots
         .iter()
         .filter_map(|s| match &s.what {
             What::Words(text, tone)
-                if s.tap.is_some()
-                    || offer
-                    || row.which == Which::Queue && !matches!(tone, Tone::Dim | Tone::Soon) =>
+                if s.tap.is_some() || offer || asks && !matches!(tone, Tone::Dim | Tone::Soon) =>
             {
                 Some(text.as_str())
             }

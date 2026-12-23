@@ -70,7 +70,7 @@ async fn told(state: &DaemonState, before: &Need) -> (Need, Vec<String>) {
     }
 }
 
-// [queue.changed] [queue.person-answers]
+// [queue.changed] [queue.next] [queue.person-answers]
 #[tokio::test]
 async fn a_step_in_the_browser_opens_for_its_own_item_and_the_item_stays_until_it_is_done() {
     let state = daemon();
@@ -140,6 +140,7 @@ async fn a_browser_that_cannot_show_the_step_leaves_the_session() {
     assert_eq!(press(&state, &item, OPEN).await, Err(changed()));
 }
 
+// [queue.next]
 #[tokio::test]
 async fn an_expired_sign_in_opens_its_pane_and_waits_for_the_login() {
     let fake = FakeRex::new();

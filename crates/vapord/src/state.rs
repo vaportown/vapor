@@ -2464,9 +2464,23 @@ impl DaemonState {
         account_id: &AccountId,
         sharing: vapor_proto::Sharing<'_>,
     ) -> io::Result<Option<AccountRecord>> {
+        let set = |ledger: &mut PoolLedger| ledger.set_account_sharing(account_id, sharing);
+        self.change_sharing(set).await
+    }
+
+    /// The same as this copy of a login says it.
+    pub(crate) async fn copy_sharing(&self, copy: &AccountRecord) -> io::Result<()> {
+        let set = |ledger: &mut PoolLedger| ledger.copy_account_sharing(copy);
+        self.change_sharing(set).await.map(drop)
+    }
+
+    async fn change_sharing(
+        &self,
+        change: impl FnOnce(&mut PoolLedger) -> Option<AccountRecord>,
+    ) -> io::Result<Option<AccountRecord>> {
         let updated = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.set_account_sharing(account_id, sharing)
+            change(&mut ledger)
         };
         if let Some(stored) = &updated {
             self.persist().await?;

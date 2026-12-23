@@ -178,7 +178,7 @@ mod tests {
     use super::*;
     use crate::home::carry_out;
     use crate::home::usage::{read, tests::request};
-    use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
+    use crate::rex_link::tests::{FakeRex, groups, list, runs, tab, until, willing};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -379,6 +379,37 @@ mod tests {
         let failed = json!({"group": "made-Sessions", "block": "b-new"});
         assert_eq!(opened[1]["instead"], failed);
         assert_ne!(opened[1]["key"], opened[0]["key"]);
+    }
+
+    /// The sign-in runs in Rex, so a daemon that starts again finds it there.
+    #[tokio::test]
+    async fn a_restart_of_the_daemon_opens_no_second_sign_in() {
+        let waits = |ask: &Value| {
+            let mut answer = shows(ask)?;
+            if ask["run"] == "look" {
+                answer["done"]["vapor"] = true.into();
+            }
+            Some(answer)
+        };
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        fake.serve(groups(), waits);
+        until(&state, Rex::Connected).await;
+        assert_eq!(ask(&state, LoginAct::SignIn).await, HomeReply::Done);
+
+        let tabs = [tab("w-9", "b-new")];
+        let ours = json!([{"id": "made-Sessions", "name": "Sessions", "tabs": tabs}]);
+        // When Rex starts again, the sign-in ends, and what runs in its pane is the person's.
+        let another = ("2001-09-10T00:00:00Z", ["open", "focus"]);
+        for (started, does) in [(fake.started, ["look", "focus"]), another] {
+            let mut later = fake.after_restart();
+            later.started = started;
+            let state = daemon(&later).await;
+            let rex = later.serve(ours.clone(), waits);
+            until(&state, Rex::Connected).await;
+            assert_eq!(ask(&state, LoginAct::SignIn).await, HomeReply::Done);
+            assert_eq!(runs(&list(&rex)), does);
+        }
     }
 
     #[tokio::test]
