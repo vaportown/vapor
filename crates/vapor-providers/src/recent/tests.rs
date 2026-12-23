@@ -63,7 +63,7 @@ impl Bench {
     /// What the record says after another look.
     fn read(&mut self) -> Vec<String> {
         self.record.read().unwrap();
-        self.record.moments().iter().map(shown).collect()
+        self.record.moments().map(shown).collect()
     }
 }
 
@@ -389,7 +389,8 @@ fn a_moment_has_the_time_of_its_row() {
     let mut bench = Bench::new(ProviderKind::Claude);
     bench.add(&lines(&[asks("Fix the parser")]));
     bench.read();
-    assert_eq!(bench.record.moments()[0].at, 1_797_933_600);
+    let at = bench.record.moments().map(|moment| moment.at);
+    assert_eq!(at.collect::<Vec<_>>(), [1_797_933_600]);
 }
 
 #[test]
@@ -470,7 +471,7 @@ fn a_file_that_was_written_anew_starts_over() {
     // What was read stays when the file is gone.
     fs::remove_file(&bench.path).unwrap();
     assert!(bench.record.read().is_err());
-    assert_eq!(bench.record.moments().len(), 2);
+    assert_eq!(bench.record.moments().count(), 2);
 }
 
 #[test]
