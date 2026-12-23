@@ -1288,8 +1288,10 @@ impl Screen {
         let room = layout::tile_rows(self.high());
         let (start, end) = (self.tiles.scroll.offset, self.tiles.scroll.offset + room);
         let places = self.tiles.wall.places.iter();
-        let tall = places.filter(|p| p.is_tall() && p.top < end && p.top + p.rows > start);
-        let mut sessions: Vec<_> = tall.map(|p| p.key.clone()).collect();
+        let (tall, low): (Vec<_>, Vec<_>) = places
+            .filter(|p| p.top < end && p.top + p.rows > start)
+            .partition(|p| p.is_tall());
+        let mut sessions: Vec<_> = tall.iter().map(|p| p.key.clone()).collect();
         if let Some((which, key)) = &self.side.shown {
             sessions.extend(self.parts[*which as usize].looks_at(key, &self.home));
         }
@@ -1297,7 +1299,9 @@ impl Screen {
         sessions.dedup();
         let rows = self.frame.rows.iter();
         let rows = rows.filter(|row| row.which == Which::Sessions && row.region == Region::Main);
-        let mut rows: Vec<_> = rows.map(|row| row.key.clone()).collect();
+        // A low tile has only the row about what goes on, as in the list.
+        let rows = rows.map(|row| &row.key).chain(low.iter().map(|p| &p.key));
+        let mut rows: Vec<_> = rows.cloned().collect();
         rows.sort_unstable();
         rows.dedup();
         rows.retain(|id| self.home.session(id).is_some() && !sessions.contains(id));
