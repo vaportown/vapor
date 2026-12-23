@@ -7,7 +7,7 @@
 //! `crate::missions`. This file reads, writes down what the person or a session asks for, and
 //! wakes that program.
 
-use super::actions::{self, NewSession};
+use super::actions::{self, NewSession, Started};
 use super::{No, Reply, models, usage};
 use crate::events_v2::Guard;
 use crate::http::PrivateJson;
@@ -117,6 +117,15 @@ fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager
             mission.check_at = None;
         }
         mission.status_line = problem.text;
+    } else if mission.status == Status::Active
+        && let Some(why) = manager
+            .workers
+            .iter()
+            .filter(|w| w.holds_place())
+            .find_map(|w| w.weaker.as_ref())
+    {
+        let line = format!("{why} {}", mission.status_line);
+        mission.to_mut().status_line = line.trim_end().into();
     }
     (mission, manager)
 }
@@ -421,34 +430,42 @@ pub(crate) async fn fresh_chat(
         Ok((db.mission_log(&id, 20)?, found.mission))
     });
     let (log, mission) = found.await?;
+    let choice = mission_choice(state, &mission);
     let new = NewSession {
         key,
         prompt: chat_prompt(&mission, &log),
         title: Some(mission.title),
-        family: usual_model(state, &mission.models),
-        effort: None,
-        ultra: false,
+        family: choice.family,
+        effort: choice.effort,
+        ultra: choice.ultra == Some(true),
         folder: mission.folder,
         mission: Some((mission.id, Role::Chat)),
     };
     actions::begin(state, new).await
 }
 
-// The picker can show a different model when a login has no room. The
-// worker still has to meet the choice that the person actually saved.
-pub(crate) fn default_model(state: &DaemonState) -> Family {
-    if let Some(start) = models::saved_start(state) {
-        return start.family;
-    }
-    let choices = models::choices(state);
-    match choices.default.target {
-        Target::Model(family) => vapor_core::choice::first_model(&choices, family.client()),
-        Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
-    }
-}
-
-fn usual_model(state: &DaemonState, allowed: &[Family]) -> Family {
-    model_for(allowed, Some(default_model(state)))
+/// Only the chat carries an Ultra choice for this mission. The person's
+/// default model and effort apply even when the picker shows a different login.
+pub(crate) fn mission_choice(state: &DaemonState, mission: &MissionRecord) -> Started {
+    let chat = mission.chat.as_deref().and_then(|id| state.get_task(id));
+    let chosen = chat.as_ref().and_then(Started::of).or_else(|| {
+        let saved = models::saved_start(state)?;
+        Some(Started::new(saved.family, saved.effort))
+    });
+    let usual = chosen.as_ref().map_or_else(
+        || {
+            let choices = models::choices(state);
+            match choices.default.target {
+                Target::Model(family) => vapor_core::choice::first_model(&choices, family.client()),
+                Target::Mission => choices.models.first().copied().unwrap_or(Family::Opus),
+            }
+        },
+        |start| start.family,
+    );
+    let family = model_for(&mission.models, Some(usual));
+    chosen
+        .filter(|start| start.family == family)
+        .unwrap_or_else(|| Started::new(family, None))
 }
 
 const CHAT: &str = "\
@@ -709,7 +726,7 @@ async fn answer(
             effort,
         } => {
             let mission = find(state, caller, mission, NAME_FOR).await?;
-            let model = model.unwrap_or_else(|| usual_model(state, &mission.models));
+            let model = model.unwrap_or_else(|| mission_choice(state, &mission).family);
             let act = Act::Start {
                 client: model.client(),
                 model,
