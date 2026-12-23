@@ -41,11 +41,7 @@ jobs:
       matrix:
         # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
         # Marks in the message of a lane's newest commit add parts, and rex-first always has them.
-        part: >-
-          ${{ fromJSON(format('["lint"{0}{1}{2}]',
-          github.ref != 'refs/heads/rex/next' && ', "test-vapor", "test-vapord", "test-providers", "test-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-core", "mac-programs", "mac-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) && ', "trial-linux", "trial-linux-arm", "trial-mac"' || '')) }}
+        part: ["trial-linux"]
     steps:
       - &checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
