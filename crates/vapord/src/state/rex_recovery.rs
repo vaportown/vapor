@@ -8,9 +8,11 @@
 
 use super::DaemonState;
 use crate::home::actions::{self, Ended};
-use crate::home::needs::lost;
+use crate::home::needs::lost::{self, pending};
 use std::io;
-use vapor_proto::{AdoptSessionRequest, LOST_FACET, TaskRecord, TaskState};
+use vapor_proto::{
+    AdoptSessionRequest, LOST_FACET, REX_RECOVERY_LIMIT as STOPPED, TaskRecord, TaskState,
+};
 use vapor_providers::interrupted::CONTINUE_PROMPT;
 pub(super) use vapor_providers::rex_recovery::eligible;
 use vapor_providers::rex_recovery::{
@@ -22,7 +24,6 @@ use vapor_providers::rex_recovery::{
 const RECOVERIES: &str = "vapor.recoveries";
 const LIMIT: usize = 3;
 const WINDOW: u64 = 10 * 60;
-const STOPPED: &str = "Vapor reopened this session three times in ten minutes. It stopped trying.";
 
 fn recent(task: &TaskRecord, now: u64) -> Vec<u64> {
     task.facets
@@ -51,6 +52,14 @@ fn record_recovery(task: &mut TaskRecord, now: u64) -> bool {
     times.push(now);
     task.facets.insert(RECOVERIES.into(), times.into());
     true
+}
+
+fn automatic(task: &TaskRecord, key: &str) -> bool {
+    pending(task)
+        && task
+            .session_id
+            .as_ref()
+            .is_some_and(|run| reference(run) == key)
 }
 
 fn conflict() -> io::Error {
@@ -97,11 +106,13 @@ impl DaemonState {
                 return Err(conflict());
             }
             let now = Self::now_secs();
-            if let Some(task) = &mut prior
-                && ((task.state == TaskState::Failed && (!pending(task) || exhausted(task)))
-                    || !record_recovery(task, now))
-            {
-                return Err(conflict());
+            if let Some(task) = &mut prior {
+                if exhausted(task) || !record_recovery(task, now) {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, STOPPED));
+                }
+                if task.state == TaskState::Failed && !pending(task) {
+                    return Err(conflict());
+                }
             }
             tasks.allow_pane_registration(Some(&req.block), Some(&id))?;
             // The new wrapper may end before it saves a record. Then this one brings the session
@@ -217,19 +228,26 @@ impl DaemonState {
     /// Record the attempt in the same write as the opening key. A person can always
     /// reopen from Closed or from an item after automatic recovery has stopped.
     pub(crate) fn count_recovery(task: &mut TaskRecord, key: &str) -> Result<(), crate::home::No> {
-        if pending(task)
-            && task
-                .session_id
-                .as_ref()
-                .is_some_and(|run| reference(run) == key)
-            && !record_recovery(task, Self::now_secs())
-        {
+        if automatic(task, key) && !record_recovery(task, Self::now_secs()) {
             return Err(crate::home::No::new(
                 vapor_proto::home::Refusal::Failed,
                 STOPPED,
             ));
         }
         Ok(())
+    }
+
+    /// No opening will be saved. Count the failed check without spending the checkpoint.
+    pub(crate) async fn recovery_program_failed(&self, task: &TaskRecord, key: &str, why: &str) {
+        self.change_session(&task.id, |current| {
+            if current.session_id == task.session_id
+                && automatic(current, key)
+                && (!record_recovery(current, Self::now_secs()) || exhausted(current))
+            {
+                lost::offer_instead(current, why);
+            }
+        })
+        .await;
     }
 
     /// What the last wrapper of a lost session saved about its client.
@@ -297,14 +315,6 @@ fn interrupted(task: &TaskRecord, db: &vapor_store::VaporStore) -> bool {
                 session_id: session.0.clone(),
             })
             .is_ok_and(|(_, enabled)| enabled)
-}
-
-pub(super) fn pending(task: &TaskRecord) -> bool {
-    task.state == TaskState::Failed
-        && task
-            .facets
-            .get(LOST_FACET)
-            .is_some_and(|f| f["rex_recovery"] == true)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -428,6 +438,7 @@ impl DaemonState {
             return;
         };
         let Some(run) = self.saved_run(&task).await else {
+            self.offer_lost(&task, "Recovery is off.").await;
             return;
         };
         let (state, lost, item) = (self.clone(), task.clone(), run.clone());
@@ -455,15 +466,7 @@ impl DaemonState {
         match crate::blocking::run(look).await.ok().flatten() {
             Some((Next::Closed, _)) => self.close_lost(&task, run).await,
             // The next loss, even during the grace period for a new Rex, ends the loop.
-            Some(_) if exhausted(&task) => {
-                let _turn = self.session_turn().lock().await;
-                self.change_session(id, |current| {
-                    if current.session_id == task.session_id && pending(current) {
-                        lost::offer_instead(current, STOPPED);
-                    }
-                })
-                .await;
-            }
+            Some(_) if exhausted(&task) => self.offer_lost(&task, STOPPED).await,
             Some((Next::Reopen, goes_on)) => {
                 // Each run has one key, written down before Rex hears of it. So the daemon can
                 // stop at any point, and Rex still opens one pane.
@@ -488,6 +491,16 @@ impl DaemonState {
         }
     }
 
+    async fn offer_lost(&self, task: &TaskRecord, reason: &str) {
+        let _turn = self.session_turn().lock().await;
+        self.change_session(&task.id, |current| {
+            if current.session_id == task.session_id && pending(current) {
+                lost::offer_instead(current, reason);
+            }
+        })
+        .await;
+    }
+
     /// Rex couldn't say so at first, but the person had closed the pane.
     async fn close_lost(&self, task: &TaskRecord, item: Checkpoint) {
         let _turn = self.session_turn().lock().await;
@@ -508,7 +521,7 @@ mod tests {
     use super::*;
     use crate::home::actions::{ENDED, ended, tests::opens};
     use crate::rex_client::RexClient;
-    use crate::rex_link::tests::{FakeRex, groups, until, willing};
+    use crate::rex_link::tests::{FakeRex, STARTED, groups, until, willing};
     use serde_json::{Value, json};
     use std::sync::Arc;
     use vapor_proto::home::Rex;
@@ -717,12 +730,15 @@ mod tests {
             pid,
             digest: run.digest(),
         };
-        assert!(restored.claim_rex_restore(claim()).await.is_err());
+        let refusal = restored.claim_rex_restore(claim()).await.unwrap_err();
+        assert_eq!(refusal.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(refusal.to_string(), STOPPED);
         assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
         state.recover_lost_sessions().unwrap().await.unwrap();
         state.reload_tasks();
         assert!(state.recover_lost_sessions().is_none());
-        assert!(restored.claim_rex_restore(claim()).await.is_err());
+        let refusal = restored.claim_rex_restore(claim()).await.unwrap_err();
+        assert_eq!(refusal.to_string(), STOPPED);
         assert_eq!(opens(&rex.lock().unwrap()).len(), 3);
         lost::look(&state).await;
         let needs = crate::home::needs::read(&state);
@@ -957,6 +973,8 @@ mod tests {
             events.recv().await.unwrap();
         }
         assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+        let opened = state.get_task("original").unwrap();
+        assert!(!opened.facets.contains_key(RECOVERIES));
     }
 
     // [sessions.reopen] The recovery's own pane opened, and then no wrapper registered.
@@ -985,5 +1003,69 @@ mod tests {
         let needs = crate::home::needs::read(&state);
         assert_eq!(needs.len(), 1);
         assert!(needs[0].text.contains("It never started."));
+    }
+
+    // [sessions.reopen] The person turns the recovery off while a session waits for it.
+    #[tokio::test]
+    async fn a_session_that_waits_for_the_recovery_is_offered_once_that_is_off() {
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        // Rex has a minute to bring the pane back by itself.
+        let shell = seen(&server("local", "second"), Some(false));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        let mut run = lose(&state);
+        let files = Recovery::new(&state.effective_home_dir());
+        run.session = SessionId::new(run.wrapper, STARTED - 30);
+        files.save(&run).unwrap();
+        let mut task = state.get_task("original").unwrap();
+        task.session_id = Some(run.session.clone());
+        state.hold_tasks().upsert(task);
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        state.recover_lost_sessions().unwrap().await.unwrap();
+        lost::look(&state).await;
+        assert!(crate::home::needs::read(&state).is_empty());
+
+        files.configure(None).unwrap();
+        if let Some(job) = state.recover_lost_sessions() {
+            job.await.unwrap();
+        }
+        lost::look(&state).await;
+        let needs = crate::home::needs::read(&state);
+        assert_eq!(needs.len(), 1, "it stays closed, and nobody hears of it");
+        assert!(needs[0].text.starts_with("1 session ended with Rex"));
+        assert!(needs[0].text.contains("Recovery is off."));
+        assert!(state.recover_lost_sessions().is_none());
+    }
+
+    // [sessions.reopen] An update can briefly leave the daemon without a working wrapper.
+    #[tokio::test]
+    async fn three_failed_wrapper_checks_leave_the_session_to_the_person() {
+        let fake = FakeRex::new();
+        let linked = fake.daemon();
+        let shell = seen(&server("local", "first"), Some(true));
+        let state = linked.clone().with_rex_client(Arc::new(Says(shell)));
+        let run = lose(&state);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+        std::fs::remove_file(state.effective_home_dir().join("vapor")).unwrap();
+        for attempt in 1..=3 {
+            state.recover_lost_sessions().unwrap().await.unwrap();
+            state.reload_tasks();
+            lost::look(&state).await;
+            let needs = crate::home::needs::read(&state);
+            if attempt < 3 {
+                assert!(needs.is_empty());
+            } else {
+                assert_eq!(needs.len(), 1);
+                assert!(needs[0].text.contains("vapor update"));
+            }
+        }
+        assert!(state.recover_lost_sessions().is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        let task = state.get_task("original").unwrap();
+        assert_eq!(state.saved_run(&task).await, Some(run));
     }
 }

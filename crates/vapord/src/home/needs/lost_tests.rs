@@ -507,3 +507,25 @@ async fn a_missing_wrapper_while_finishing_a_start_brings_the_item_back() {
     assert!(shown(&state)[0].contains("It never started."));
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
+
+// [sessions.reopen] The person reads the reason where they asked for the session.
+#[tokio::test]
+async fn a_refusal_doesnt_call_a_session_ended_with_rex_that_ended_alone() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    // Something ended its wrapper long ago, and Rex went on.
+    lose(&state, "one", "b-1", STARTED + 1);
+    let _rex = fake.serve(groups(), |ask| {
+        if ask["run"] == "open" {
+            return Some(json!({"no": "too many windows code=conflict status=409"}));
+        }
+        willing(ask)
+    });
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    assert!(shown(&state).is_empty());
+    let no = actions::reopen(&state, "one", "by hand", None).await;
+    assert!(no.unwrap_err().1.contains("tabs"));
+    look(&state).await;
+    assert_eq!(shown(&state), Vec::<String>::new());
+}

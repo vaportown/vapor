@@ -1800,6 +1800,9 @@ impl VaporClient {
             200 => serde_json::from_slice::<bool>(&response.body)
                 .map(Some)
                 .map_err(|_| "The host could not confirm recovery.".into()),
+            409 if response.body == vapor_proto::REX_RECOVERY_LIMIT.as_bytes() => {
+                Err(vapor_proto::REX_RECOVERY_LIMIT.into())
+            }
             _ => Err(format!(
                 "The host declined this recovery (HTTP {}).",
                 response.status
@@ -3147,6 +3150,7 @@ exit 1
         assert_eq!(actor_io_timeout("POST", "/v1/history/chapters"), IO_TIMEOUT);
     }
 
+    // [sessions.reopen] The pane explains when automatic recovery has stopped.
     #[cfg(unix)]
     #[tokio::test]
     async fn rex_restore_waits_one_minute_for_its_pane_and_never_replays_a_claim() {
@@ -3237,6 +3241,22 @@ exit 1
             .unwrap();
         drop(socket);
         assert_eq!(request.await.unwrap(), Some(true));
+
+        for reason in [vapor_proto::REX_RECOVERY_LIMIT, "other refusal"] {
+            let (request, mut socket) = begin().await;
+            let response = format!(
+                "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{reason}",
+                reason.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            drop(socket);
+            let message = request.await.unwrap_err();
+            if reason == vapor_proto::REX_RECOVERY_LIMIT {
+                assert_eq!(message, reason);
+            } else {
+                assert_eq!(message, "The host declined this recovery (HTTP 409).");
+            }
+        }
 
         let (request, _silent) = begin().await;
         pause();

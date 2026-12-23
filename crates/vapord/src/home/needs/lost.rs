@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
 use vapor_proto::home::Given;
 use vapor_proto::missions::mission_of;
-use vapor_proto::{LOST_FACET, SessionId, TaskRecord};
+use vapor_proto::{LOST_FACET, SessionId, TaskRecord, TaskState};
 use vapor_providers::rex_recovery::{Recovery, reference};
 
 const KEY: &str = "rex/ended-sessions";
@@ -42,6 +42,7 @@ struct Retry {
 pub(crate) fn remember(task: &TaskRecord, next: &mut TaskRecord) {
     next.facets.remove(RETRY);
     if mission_of(task).is_none()
+        && (marked(task) || pending(task))
         && let Some(lost) = task.facets.get(LOST_FACET).and_then(|f| f.as_object())
         && let Some(block) = actions::lost_pane(task)
         && let Some(session) = &task.session_id
@@ -54,6 +55,14 @@ pub(crate) fn remember(task: &TaskRecord, next: &mut TaskRecord) {
         };
         next.facets.insert(RETRY.into(), serde_json::json!(retry));
     }
+}
+
+pub(crate) fn pending(task: &TaskRecord) -> bool {
+    task.state == TaskState::Failed
+        && task
+            .facets
+            .get(LOST_FACET)
+            .is_some_and(|f| f["rex_recovery"] == true)
 }
 
 pub(crate) fn refused(task: &mut TaskRecord, reason: &str) -> bool {
@@ -111,10 +120,7 @@ impl Item {
         task.session_id
             .as_ref()
             .is_some_and(|id| self.waiting.contains_key(id))
-            && task
-                .facets
-                .get(LOST_FACET)
-                .is_some_and(|lost| lost["rex_recovery"] == true)
+            && pending(task)
     }
 
     pub(crate) fn wait(&mut self, run: SessionId, reason: String) {
@@ -359,11 +365,12 @@ pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
             if named.as_ref().is_some_and(|list| !list.contains_key(run)) {
                 continue;
             }
-            last.waiting.remove(run);
+            let waited = last.waiting.remove(run).is_some();
             if reopen {
                 // Share the first key with recovery. After a failed start Rex may
                 // still know that key and return a pane whose wrapper is fenced.
-                let key = if reason(&task).is_some() {
+                // A retry after a missing folder is also the person's own opening.
+                let key = if waited || reason(&task).is_some() {
                     rex_link::random()
                 } else {
                     reference(run)

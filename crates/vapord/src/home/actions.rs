@@ -783,7 +783,13 @@ async fn reopen_inner(
         }
         lost::folder(&state, &task.cwd)?;
         rex_link::ready(&state).await?;
-        let program = session_program(&state).await?;
+        let program = match session_program(&state).await {
+            Ok(program) => program,
+            Err(no) => {
+                state.recovery_program_failed(&task, &key, &no.1).await;
+                return Err(no);
+            }
+        };
         let mut next = task.clone();
         DaemonState::count_recovery(&mut next, &key)?;
         allow(&state, &id, &key).await?;
