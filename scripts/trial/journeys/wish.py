@@ -10,13 +10,14 @@ from journeys.limits import moved
 
 
 def runs(client):
-    """What a client was started with, and what it may do: the model, the level, whether Ultra has a switch, and the mode."""
+    """What a client was started with, and what it may do: the family of the model, the level, the switch for Ultra, and the mode.
+    Until a login has listed its models, Claude Code gets the name of the family."""
     model, level = choice(client["args"])
     switch = re.search(r'"ultracode":\s*(true|false)', " ".join(client["args"]))
     may = client["may"]
     if isinstance(may, dict):
         may = f"{may['active_permission_profile']['id']} {may['approvals_reviewer']}"
-    return (re.sub(r"\[.*", "", str(model)), level, switch and f"ultracode {switch[1]}", may)
+    return (next((name for name in ("opus", "astra") if name in str(model)), model), level, switch and f"ultracode {switch[1]}", may)
 
 
 def on_record(home):
@@ -46,9 +47,9 @@ def there_and_back(home):
     me = home.screen()
     home.start_session("Fix the upload", "opus", "max", ultra=True)
     first = home.client("Fix the upload")
-    shows("at the start", first, "claude-opus-5-6", "max", "ultracode true", "auto")
+    shows("at the start", first, "opus", "max", "ultracode true", "auto")
     second = moved(home, first, "codex")
-    shows("after the limit", second, "gpt-6.2-astra", "ultra", None, ":workspace auto_review")
+    shows("after the limit", second, "astra", "ultra", None, ":workspace auto_review")
     me.sees("1 done", within=40)
     me.picture("in-codex")
     home.tell(second["pid"], "pick", level="high")
@@ -65,16 +66,16 @@ def there_and_back(home):
     me.tap("Fix the upload")
     third = until(lambda: next((c for c in home.clients() if c["pid"] != second["pid"]), None), "it doesn't come back", 30)
     home.check(third["id"] == second["id"], f"it comes back with {third['id']}, and {second['id']} was closed")
-    shows("opened again", third, "gpt-6.2-astra", "high", None, ":workspace auto_review")
+    shows("opened again", third, "astra", "high", None, ":workspace auto_review")
     home.front("Step 2 is done.")
-    home.meter("claude", five=5, five_resets=4)
+    home.meter("claude", five=5, five_resets=4, week=7)
     home.act(do="login", id="claude:ana-example", act="read_again")
-    me.sees("95%")
+    me.sees("93%")
     me.tap("Fix the upload")
     home.app.type("Go on")
     home.app.key("enter")
     last = moved(home, third, "claude")
-    shows("at home", last, "claude-opus-5-6", "high", "ultracode false", "auto")
+    shows("at home", last, "opus", "high", "ultracode false", "auto")
     me.sees("1 done", within=40)
     me.picture("at-home")
     home.check(not wrong, ". ".join(wrong))
