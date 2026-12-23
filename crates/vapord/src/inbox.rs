@@ -48,10 +48,12 @@ use vapor_proto::{
     SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState, TaskState,
 };
 use vapor_store::landings::{InboxPut, LandingNotice};
+use vapor_store::notifications::NotificationRow;
 use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
 use crate::events_v2::Guard;
+use crate::tokens::Writer;
 
 static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -97,7 +99,55 @@ fn validate_exact_inline_line(raw: &str, mode: MessageDeliveryMode) -> Result<St
     Ok(sanitized)
 }
 
+/// Never type a shortened or edited answer. The full record stays available
+/// even when the answer cannot fit on a single terminal line.
+fn ask_answer_line(row: &NotificationRow) -> Option<String> {
+    let resolution = row.life.resolution.as_ref()?;
+    if row.content.need != vapor_notify::Need::Question
+        || resolution.reason != vapor_notify::Reason::Answered
+        || !row.id.starts_with("ntf_")
+        || !row
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let question = serde_json::json!(row.content.title);
+    let answer = match resolution.action.as_deref()? {
+        "reply" => serde_json::json!(resolution.text.as_deref()?),
+        "choose" | "choose_many" => resolution.value.clone()?,
+        "dismiss" => serde_json::json!("Dismiss"),
+        _ => return None,
+    };
+    let line = format!("You asked {question}. The person answered {answer}.");
+    if validate_exact_inline_line(&line, MessageDeliveryMode::MainTurn)
+        .is_ok_and(|checked| checked == line)
+    {
+        return Some(line);
+    }
+    Some(format!(
+        "The person answered your question. Read the full question and answer with `vapor notification show {}`.",
+        row.id
+    ))
+}
+
 impl DaemonState {
+    /// Deliver an interrupted question's answer only to the original session
+    /// record. Retrying after a restart uses the same inbox key.
+    pub fn queue_ask_answer(&self, row: &NotificationRow) -> io::Result<Queued> {
+        let Some(session) = &row.content.refs.session else {
+            return Ok(Queued::NoSession);
+        };
+        if !row.key.starts_with(&format!("session/{session}/ask/")) {
+            return Ok(Queued::NoSession);
+        }
+        let Some(line) = ask_answer_line(row) else {
+            return Ok(Queued::NoSession);
+        };
+        self.queue_session_message(session, &format!("ask/{}", row.id), &line)
+    }
+
     /// Queues `text` for the wrapper of session record `record_id` to type at its
     /// next empty prompt.
     ///
@@ -261,12 +311,43 @@ impl DaemonState {
         }
     }
 
-    /// Queues a courteous message for `session_id_or_wrapper` (`POST /v1/sessions/{id}/messages`).
-    pub fn send_courteous_message(
+    /// Older clients send the wrapper id or its task id. Neither can
+    /// override the session named by the key.
+    fn message_sender(
         &self,
+        writer: Writer,
+        claimed: Option<&str>,
+    ) -> Result<Option<(String, String)>, (StatusCode, String)> {
+        let denied = || {
+            (
+                StatusCode::FORBIDDEN,
+                "You can send messages only in your own name.".to_owned(),
+            )
+        };
+        match writer {
+            Writer::Session { session } => {
+                let task = self.live_wrapper_task(&session).ok_or_else(denied)?;
+                if claimed.is_some_and(|id| id != session && id != task.id) {
+                    return Err(denied());
+                }
+                Ok(Some((task.id, session)))
+            }
+            Writer::Person if claimed.is_none() => Ok(None),
+            _ => Err(denied()),
+        }
+    }
+
+    /// Queues a courteous message for `session_id_or_wrapper` (`POST /v1/sessions/{id}/messages`).
+    fn send_courteous_message(
+        &self,
+        writer: Writer,
         session_id_or_wrapper: &str,
         req: SendSessionMessageRequest,
     ) -> Result<SendSessionMessageResponse, (StatusCode, String)> {
+        let sender = self
+            .message_sender(writer, req.from_session.as_deref())?
+            .map(|(_, wrapper)| wrapper);
+        let expects_reply = sender.is_some() && req.expects_reply;
         let now = Self::now_secs();
         let corr = match req.correlation_id.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => {
@@ -283,16 +364,16 @@ impl DaemonState {
         let key = format!("msg/{corr}/{}", MSG_SEQ.fetch_add(1, Ordering::Relaxed));
         let formatted = format_courteous_message(
             &req.text,
-            req.from_session.as_deref(),
+            Some(sender.as_deref().unwrap_or("the person")),
             Some(&corr),
-            req.expects_reply,
+            expects_reply,
         );
         let meta = InboxMessageMeta {
             message_id: key.clone(),
-            from_session: req.from_session.clone(),
+            from_session: sender,
             correlation_id: Some(corr.clone()),
             delivery_mode: req.delivery_mode,
-            expects_reply: req.expects_reply,
+            expects_reply,
             reply_to_id: None,
             created: now,
         };
@@ -314,8 +395,9 @@ impl DaemonState {
     }
 
     /// Routes a reply back to the original asker identified by `correlation_id`.
-    pub fn reply_courteous_message(
+    fn reply_courteous_message(
         &self,
+        writer: Writer,
         correlation_id: &str,
         req: ReplySessionMessageRequest,
     ) -> Result<SendSessionMessageResponse, (StatusCode, String)> {
@@ -335,6 +417,21 @@ impl DaemonState {
                 format!("no message found for correlation id {correlation_id}"),
             ));
         };
+        let denied = || {
+            (
+                StatusCode::FORBIDDEN,
+                "Only the session that received this message can reply.".to_owned(),
+            )
+        };
+        let (record, sender) = self
+            .message_sender(writer, req.from_session.as_deref())?
+            .ok_or_else(denied)?;
+        if !db
+            .inbox_recipient(&orig.message_id, &record, &sender)
+            .map_err(store_error)?
+        {
+            return Err(denied());
+        }
         let Some(target) = orig.from_session else {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -348,13 +445,13 @@ impl DaemonState {
         );
         let formatted = format_courteous_message(
             &format!("[reply {correlation_id}] {}", req.text.trim()),
-            req.from_session.as_deref(),
+            Some(&sender),
             Some(correlation_id),
             false,
         );
         let meta = InboxMessageMeta {
             message_id: key.clone(),
-            from_session: req.from_session,
+            from_session: Some(sender),
             correlation_id: Some(correlation_id.to_owned()),
             delivery_mode: req.delivery_mode,
             expects_reply: false,
@@ -578,7 +675,9 @@ pub(crate) fn messaging_routes() -> Router<DaemonState> {
 /// `POST /v1/sessions/{id}/messages`: queues a courteous message for a live session.
 pub(crate) async fn send_message(
     State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<Writer>,
     Path(session): Path<String>,
+    peer: crate::prompt_history::Origin,
     Json(body): Json<SendSessionMessageRequest>,
 ) -> Result<Json<SendSessionMessageResponse>, (StatusCode, String)> {
     if body.text.trim().is_empty() {
@@ -587,15 +686,26 @@ pub(crate) async fn send_message(
             "message text must not be empty".to_owned(),
         ));
     }
-    let response = crate::blocking::run(move || state.send_courteous_message(&session, body))
-        .await
-        .map_err(store_error)??;
+    let response = crate::blocking::run(move || {
+        if writer == Writer::Person {
+            crate::connections::not_from_a_session(&state, peer.map(|p| p.0.0)).map_err(|_| {
+                (
+                    StatusCode::FORBIDDEN,
+                    "Send this message with your session key.".to_owned(),
+                )
+            })?;
+        }
+        state.send_courteous_message(writer, &session, body)
+    })
+    .await
+    .map_err(store_error)??;
     Ok(Json(response))
 }
 
 /// `POST /v1/messages/{correlation_id}/reply`: replies back to the asking session.
 pub(crate) async fn reply_message(
     State(state): State<DaemonState>,
+    axum::Extension(writer): axum::Extension<Writer>,
     Path(correlation_id): Path<String>,
     Json(body): Json<ReplySessionMessageRequest>,
 ) -> Result<Json<SendSessionMessageResponse>, (StatusCode, String)> {
@@ -606,7 +716,7 @@ pub(crate) async fn reply_message(
         ));
     }
     let response =
-        crate::blocking::run(move || state.reply_courteous_message(&correlation_id, body))
+        crate::blocking::run(move || state.reply_courteous_message(writer, &correlation_id, body))
             .await
             .map_err(store_error)??;
     Ok(Json(response))
@@ -749,6 +859,74 @@ mod tests {
         assert!(line(&"é ".repeat(2_000)).is_err());
         assert!(valid_key(KEY));
         assert!(!valid_key("") && !valid_key("a\nb") && !valid_key(&"k".repeat(MAX_KEY + 1)));
+    }
+
+    // [queue.answer-once]
+    #[tokio::test]
+    async fn retrying_answer_delivery_queues_one_message_for_the_asking_session() {
+        use serde_json::{Value, json};
+
+        let (state, record) = adopted("wrapper-1").await;
+        let db = state.vapor_store().unwrap();
+        let router = crate::http::router_with_auth(state.clone(), Some("local".into()));
+        let ask = json!({"request_id":"one", "title":"Which branch?", "session":"wrapper-1"});
+        let (status, body) = call(
+            &router,
+            post_guarded("/v2/notifications", &ask.to_string(), "local"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let opened: Value = serde_json::from_str(&body).unwrap();
+        let id = opened["notification"]["id"].as_str().unwrap();
+        let path = format!("/v2/notifications/{id}/answer");
+        let answer = json!({"request_id":"two", "action":"reply", "text":"Use staging."});
+        let (status, body) = call(&router, post_guarded(&path, &answer.to_string(), "local")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let row = db.notification(id).unwrap().unwrap();
+        assert_eq!(state.queue_ask_answer(&row).unwrap(), Queued::Queued);
+        assert_eq!(state.queue_ask_answer(&row).unwrap(), Queued::AlreadyQueued);
+        let messages = db.inbox(&record).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].wrapper_session, "wrapper-1");
+        assert!(messages[0].text.contains("Which branch?"));
+        assert!(messages[0].text.contains("Use staging."));
+        let claim = |wrapper| {
+            state
+                .claim_session_message(wrapper, SessionDeliveryState::IdlePrompt, false)
+                .unwrap()
+        };
+        assert!(claim("other").is_none());
+        let message = claim("wrapper-1").unwrap();
+        assert!(
+            state
+                .settle_session_message("wrapper-1", &message.id, InboxSettle::SENT)
+                .unwrap()
+        );
+        assert_eq!(state.queue_ask_answer(&row).unwrap(), Queued::AlreadyQueued);
+        assert!(claim("wrapper-1").is_none());
+
+        let mut changed = row.clone();
+        changed.content.refs.session = Some("other".into());
+        assert_eq!(state.queue_ask_answer(&changed).unwrap(), Queued::NoSession);
+        changed.content.need = vapor_notify::Need::Permission;
+        assert!(ask_answer_line(&changed).is_none());
+        let mut choice = row.clone();
+        let resolution = choice.life.resolution.as_mut().unwrap();
+        resolution.action = Some("choose_many".into());
+        resolution.text = None;
+        resolution.value = Some(json!(["blue", "green"]));
+        assert!(
+            ask_answer_line(&choice)
+                .unwrap()
+                .contains(r#"["blue","green"]"#)
+        );
+        let mut long = row;
+        for text in ["a".repeat(4000), "user@example.com".into()] {
+            long.life.resolution.as_mut().unwrap().text = Some(text);
+            let line = ask_answer_line(&long).unwrap();
+            assert!(line.contains(&format!("vapor notification show {id}")));
+            assert!(!line.contains("aaaa") && !line.contains("userexample.com"));
+        }
     }
 
     #[tokio::test]
@@ -1167,6 +1345,55 @@ mod tests {
             .unwrap()
     }
 
+    fn session_key(state: &DaemonState, wrapper: &str) -> String {
+        state.tokens().issue(wrapper, "start").unwrap().unwrap().1
+    }
+
+    #[tokio::test]
+    async fn a_session_cannot_impersonate_another_sender_and_a_person_has_no_reply_session() {
+        let (state, record) = adopted("recipient").await;
+        let token = session_key(&state, "recipient");
+        state.set_local_token("person".into());
+        let router = crate::http::router(state.clone());
+        let send = "/v1/sessions/recipient/messages";
+        state
+            .register_wrapper(
+                &SessionId("recipient".into()),
+                Some(state.host_id()),
+                std::process::id(),
+            )
+            .await
+            .unwrap();
+        let mut inside = post_guarded(send, r#"{"text":"Hi"}"#, "person");
+        inside
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::http::Peer::Process(
+                std::process::id(),
+            )));
+        assert_eq!(call(&router, inside).await.0, StatusCode::FORBIDDEN);
+        for key in [token.as_str(), "person"] {
+            let (status, _) = call(
+                &router,
+                post_guarded(send, r#"{"text":"Hi","from_session":"other"}"#, key),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let db = state.vapor_store().unwrap();
+        assert!(db.inbox(&record).unwrap().is_empty());
+        let (status, _) = call(&router, post_guarded(send, r#"{"text":"Hi"}"#, "person")).await;
+        assert_eq!(status, StatusCode::OK);
+        let messages = db.inbox(&record).unwrap();
+        assert_eq!(messages[0].text, "[from the person] Hi");
+        assert!(
+            db.inbox_meta_get(&messages[0].id)
+                .unwrap()
+                .unwrap()
+                .from_session
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn courteous_btw_message_delivers_while_working_and_reply_routes_back_to_asker() {
         let (state, _asker_rec) = adopted("wrapper-asker").await;
@@ -1185,8 +1412,11 @@ mod tests {
             .await
             .unwrap()
             .id;
+        let asker = session_key(&state, "wrapper-asker");
+        let target = session_key(&state, "wrapper-target");
         let token = "test-local-token";
-        let router = crate::http::router_with_auth(state.clone(), Some(token.to_owned()));
+        state.set_local_token(token.to_owned());
+        let router = crate::http::router(state);
 
         // Guarded messaging routes reject unauthenticated requests.
         let (unauth_status, _) = call(
@@ -1229,7 +1459,7 @@ mod tests {
             post_guarded(
                 "/v1/sessions/wrapper-target/messages",
                 r#"{"text":"Do this after your current turn.","delivery_mode":"main_turn","from_session":"wrapper-asker"}"#,
-                token,
+                &asker,
             ),
         )
         .await;
@@ -1239,8 +1469,8 @@ mod tests {
             &router,
             post_guarded(
                 "/v1/sessions/wrapper-target/messages",
-                r#"{"text":"Quick status check on PR #290?","delivery_mode":"btw_side_chat","from_session":"wrapper-asker","expects_reply":true}"#,
-                token,
+                r#"{"text":"Quick status check on PR #290?","delivery_mode":"btw_side_chat","expects_reply":true}"#,
+                &asker,
             ),
         )
         .await;
@@ -1267,6 +1497,7 @@ mod tests {
         assert_eq!(claimed.delivery_mode, MessageDeliveryMode::BtwSideChat);
         assert_eq!(claimed.correlation_id.as_deref(), Some(corr.as_str()));
         assert!(claimed.text.contains("vapor msg reply"));
+        assert_eq!(claimed.from_session.as_deref(), Some("wrapper-asker"));
 
         // Wrapper settles the delivered /btw message.
         let encoded_id = claimed.id.replace('/', "%2F");
@@ -1281,13 +1512,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
+        let path = format!("/v1/messages/{corr}/reply");
+        for (key, body) in [
+            (asker.as_str(), r#"{"text":"Wrong recipient"}"#),
+            (
+                target.as_str(),
+                r#"{"text":"Wrong sender","from_session":"wrapper-asker"}"#,
+            ),
+            (token, r#"{"text":"No session"}"#),
+        ] {
+            assert_eq!(
+                call(&router, post_guarded(&path, body, key)).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+
         // Target replies via correlation_id; reply routes back to wrapper-asker.
         let (status, reply_body) = call(
             &router,
             post_guarded(
                 &format!("/v1/messages/{corr}/reply"),
-                r#"{"text":"PR #290 is green and queued.","from_session":"wrapper-target","delivery_mode":"btw_side_chat"}"#,
-                token,
+                r#"{"text":"PR #290 is green and queued.","delivery_mode":"btw_side_chat"}"#,
+                &target,
             ),
         )
         .await;
@@ -1346,7 +1592,7 @@ mod tests {
             post_guarded(
                 "/v1/sessions/wrapper-target/messages",
                 r#"{"text":"Stop build now.","delivery_mode":"urgent_interrupt","from_session":"wrapper-asker"}"#,
-                token,
+                &asker,
             ),
         )
         .await;
@@ -1389,8 +1635,9 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let token = "test-secret";
-        state.set_local_token(token.to_string());
+        let token = &session_key(&state, "wrapper-asker");
+        let target = session_key(&state, "wrapper-target");
+        state.set_local_token("test-secret".into());
         let router = crate::http::router(state);
 
         // 489 chars total after "[from wrapper-asker] " (21 chars) -> exceeds 488 btw limit.
@@ -1469,7 +1716,7 @@ mod tests {
             post_guarded(
                 &format!("/v1/messages/{}/reply", sent.correlation_id),
                 &body,
-                token,
+                &target,
             ),
         )
         .await;
