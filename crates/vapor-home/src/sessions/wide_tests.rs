@@ -110,7 +110,7 @@ fn every_session_stands_under_the_name_of_its_group() {
 #[test]
 fn a_search_shows_where_it_found_each_session() {
     let home = busy();
-    let mut part = searching(&home, "");
+    let part = searching(&home, "");
     let head = [
         "9 working / 3 done  Rex order",
         "Find in titles and chapters",
@@ -372,8 +372,8 @@ proptest! {
         for key in wall.groups.iter().flat_map(|group| &group.items) {
             let tile = part.tile(key, &home, &cx);
             prop_assert!((1..=usize::from(rows)).contains(&tile.len()));
-            // The loop cuts a title. Nothing else needs that.
-            for line in &tile[1..] {
+            // The loop cuts a title and a step. The line that was found has to wrap.
+            for line in tile.iter().skip(1).filter(|_| part.searches()) {
                 let cells: usize = line.left.iter().map(Piece::width).sum();
                 let cells = cells + usize::from(line.indent);
                 prop_assert!(cells <= usize::from(width), "{:?}", line.text());

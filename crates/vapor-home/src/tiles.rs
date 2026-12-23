@@ -13,6 +13,7 @@
 
 use crate::picker::short;
 use crate::view::{Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
+use std::borrow::Cow;
 use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 use vapor_core::find::Text;
@@ -245,15 +246,20 @@ pub(crate) fn past<'a>(session: &Session, recent: Option<&'a Recent>) -> &'a [Mo
 }
 
 /// What the agent said last, in at most `most` rows, and the moments for the record below it.
-pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, &[Moment]) {
+/// Words that stand here in full aren't in the record a second time.
+pub fn last_words(moments: &[Moment], width: usize, most: usize) -> (Vec<Line>, Cow<'_, [Moment]>) {
     let Some(at) = moments.iter().rposition(|m| m.kind == MomentKind::Said) else {
-        return (Vec::new(), moments);
+        return (Vec::new(), moments.into());
+    };
+    // All of it counts here, also what comes after a long link.
+    let whole = start(&plain(&moments[at].text), width, most + 1).len() <= most;
+    let rest = match (whole, &moments[..at], &moments[at + 1..]) {
+        (false, ..) => moments.into(),
+        (true, before, []) => before.into(),
+        (true, before, since) => [before, since].concat().into(),
     };
     let rows = said(&moments[at], width, most).into_iter();
-    let rows = rows.map(|row| words(Tone::Text, row)).collect();
-    // The record has them a second time when something happened since, or that would be lost.
-    let newest = at + 1 == moments.len();
-    (rows, if newest { &moments[..at] } else { moments })
+    (rows.map(|row| words(Tone::Text, row)).collect(), rest)
 }
 
 // ---- Rows ----

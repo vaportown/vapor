@@ -246,7 +246,7 @@ Ran     cargo test upload -- --count 50";
     assert!(record.ends_with(&format!("{edit}\n")), "{record}");
     // A narrow preview has no column for the times.
     let narrow = text(&shown(&cx(48, 90)));
-    assert_eq!(narrow[3], "Fix the race  2:40pm");
+    assert_eq!(narrow[4], "Fix the race  2:40pm");
 }
 
 #[test]
@@ -431,15 +431,21 @@ fn the_words_above_a_request_never_hide_a_step() {
 
     let (rows, rest) = last_words(&moments[..=at], 60, 6);
     assert_eq!(text(&rows).join(" "), moments[at].text);
-    assert_eq!(rest, &moments[..at]);
-    // Something happened after the words, so the record needs all of it.
+    assert_eq!(rest[..], moments[..at]);
+    // What happened after the words is in the record without them.
     let (_, rest) = last_words(&moments, 60, 6);
-    assert_eq!(rest, moments);
+    assert_eq!(
+        (&rest[..at], &rest[at..]),
+        (&moments[..at], &moments[at + 1..])
+    );
+    // Words that are cut above it stand there in full.
+    let (rows, rest) = last_words(&moments, 20, 2);
+    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
+    assert_eq!(rest[..], moments);
 
     let silent: Vec<_> = moments.iter().filter(|m| !said(m)).cloned().collect();
-    assert_eq!(last_words(&silent, 60, 6), (Vec::new(), &silent[..]));
-    let (rows, _) = last_words(&moments, 20, 2);
-    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
+    let (rows, rest) = last_words(&silent, 60, 6);
+    assert_eq!((rows, &rest[..]), (Vec::new(), &silent[..]));
 }
 
 #[test]
