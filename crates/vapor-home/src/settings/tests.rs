@@ -121,7 +121,8 @@ fn settings_has_each_of_them_once() {
 fn a_sentence_stands_beside_its_name_or_under_it() {
     let settings = with(|settings| set(settings, Setting::ContinueTurns, false, None));
     let list = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
-    // Each has one row, except for who reads the text and what that costs.
+    // Each has one row, except for the two that nobody may miss: what goes through without the
+    // person, and who reads their text at what price.
     let beside = "\
 Model quality for new sessions     Best uses up your limits sooner.
 (•) Best                           Opus and Astra max, Neon xhigh.
@@ -129,8 +130,9 @@ Model quality for new sessions     Best uses up your limits sooner.
 
 Vapor does these without asking.
 [✓] Claim usage resets             Free ones only, never paid ones.
-[✓] Approve routine permissions    Pushes and deploys go through.
-[ ] Continue incomplete turns      After errors, limits, or early stops.
+[✓] Approve routine permissions    Pushes and deploys go through. Money,
+                                   secrets, and big deletions need you.
+[ ] Continue incomplete turns      After errors, limits, or missed work.
 [✓] Switch logins at usage limits  The conversation can go to any client.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
@@ -148,15 +150,16 @@ Vapor does these without asking.
 [✓] Claim usage resets
     Free ones only, never paid ones.
 [✓] Approve routine permissions
-    Pushes and deploys go through.
+    Pushes and deploys go through. Money,
+    secrets, and big deletions need you.
 [ ] Continue incomplete turns
-    After errors, limits, or early stops.
+    After errors, limits, or missed work.
 [✓] Switch logins at usage limits
     The conversation can go to any client.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.";
-    assert_eq!(text(&rows(&list, 50, 17).lines), under);
+    assert_eq!(text(&rows(&list, 50, 18).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
 Model quality for new sessions
@@ -203,7 +206,7 @@ limits sooner.
 }
 
 #[test]
-fn each_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone() {
+fn a_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone() {
     let mut settings = sample::quiet().settings;
     for others in [true, false] {
         set(&mut settings, Setting::OtherClients, others, None);
@@ -218,8 +221,8 @@ fn each_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_al
                     let own: Vec<_> = own.collect();
                     let last = own.last().unwrap().text();
                     assert!(last.trim().contains(' '), "{last} at {width}");
-                    let summaries = item.what == What::Switch(Setting::SummarizeSessions);
-                    let most = 1 + usize::from(summaries);
+                    let longer = [Setting::ApprovePermissions, Setting::SummarizeSessions];
+                    let most = 1 + usize::from(longer.map(What::Switch).contains(&item.what));
                     assert!(width < 75 || own.len() == most, "{last} at {width}");
                 }
                 let heading = lines.iter().take_while(|line| line.key == "list");
@@ -239,20 +242,20 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 28, 8, false),
-        (28, 28, 8, false),
-        (27, 21, 1, false),
-        (21, 21, 1, false),
-        (20, 15, 1, true),
+        (60, 29, 8, false),
+        (29, 29, 8, false),
+        (28, 22, 1, false),
+        (22, 22, 1, false),
+        (21, 16, 1, true),
         // Fewer have to scroll.
-        (4, 15, 1, true),
+        (4, 16, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
         assert_eq!(shown, (used, blank, short), "{room}");
     }
     // The button of the first run is a yes to all of the sentences, so none may go.
-    for (room, used) in [(22, 22), (21, 17), (17, 17), (4, 17)] {
+    for (room, used) in [(23, 23), (22, 18), (18, 18), (4, 18)] {
         let rows = five.rows(&cx(50), room, false);
         assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");
     }
@@ -266,7 +269,8 @@ Model quality for new sessions
 Vapor does these without asking.
 [✓] Claim usage resets
 [✓] Approve routine permissions
-    Pushes and deploys go through.
+    Pushes and deploys go through. Money,
+    secrets, and big deletions need you.
 [✓] Continue incomplete turns
 [✓] Switch logins at usage limits
   [✓] Also switch to another client
@@ -311,29 +315,40 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
             };
             assert!(row.ends_with(does), "{row} at {width}");
             // It stays one row, with space between the two.
-            assert!(row.contains(&format!("{}  ", item.more)), "{row}");
+            assert_eq!(row.len(), row.trim().len());
+            let apart = item.more.is_empty() || row.contains(&format!("{}  ", item.more));
+            assert!(apart, "{row}");
         }
     }
+    let turns = Setting::ContinueTurns;
+    let stop = "Not when you stop it yourself.";
+    assert_eq!(of(turns, false, 75), format!("{stop}  Enter turn off"));
+    // The shortest list doesn't have the first sentence.
+    let after = "After errors, limits, or missed work.";
+    assert_eq!(of(turns, true, 50), format!("{after}  ↵ off"));
+    // A phone has no room for the words. Its list has those that nobody may miss, like every
+    // other.
+    assert_eq!(of(turns, false, 37), "↵ off");
     let approve = Setting::ApprovePermissions;
-    let money = "Money, secrets, and big deletions need you.";
-    assert_eq!(of(approve, false, 75), format!("{money}  Enter turn off"));
-    // The shortest list has this one's sentence, and not the sentence of the next.
-    assert_eq!(of(approve, true, 50), format!("{money}  ↵ off"));
-    let turns = of(Setting::ContinueTurns, true, 50);
-    assert_eq!(turns, "After errors, limits, or early stops.  ↵ off");
-    // A phone has no room for the words, and its list has those that matter most.
-    assert_eq!(of(approve, false, 37), "↵ off");
-    let phone = lines(&list, 37, What::Switch(approve));
-    let phone = phone.iter().map(Line::text).collect::<Vec<_>>().join(" ");
-    let phone = phone.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(phone.ends_with(money), "{phone}");
+    for width in [37, 50, 75] {
+        let shown = lines(&list, width, What::Switch(approve));
+        let shown = shown.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+        let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(shown.ends_with(approve.says()), "{shown}");
+        assert!(["↵ off", "Enter turn off"].contains(&of(approve, true, width).as_str()));
+    }
+    let off = all(&with(|settings| set(settings, approve, false, None)));
+    for short in [true, false] {
+        let row = item(&off, What::Switch(approve)).foot(short, &cx(50));
+        assert_eq!(foot(row, 50), format!("{WAITS}  ↵ on"));
+    }
 
     let [best, balanced] = Quality::ALL.map(What::Quality);
     assert_eq!(
         said(balanced, false, 50),
-        "Your limits last longer.  ↵ choose"
+        "The models think less. Limits last longer.  ↵ choose"
     );
-    let chosen = "The strongest models at their top level.";
+    let chosen = "The models think as long as they can.";
     assert_eq!(said(best, false, 75), chosen);
     // Enter does nothing there. Without any words, the prompt's would stand in the row.
     let phone = item(&list, best).foot(false, &cx(37));
@@ -413,8 +428,8 @@ Model quality for new sessions  Best uses up your limits sooner.
     // A model that the person saved goes before both, until they choose one of them.
     settings.quality.as_mut().unwrap().saved = Some("Opus high".into());
     let saved = "\
-Model quality for new sessions  You saved Opus high. Choose Best or
-                                Balanced to use that instead.
+Model quality for new sessions  You saved Opus high. Best or Balanced
+                                replaces it.
 ( ) Best                        Opus and Astra max, Neon xhigh.
 ( ) Balanced                    Opus, Astra, and Neon at medium.";
     assert_eq!(shown(&settings, &none), saved);
@@ -446,18 +461,29 @@ Model quality for new sessions  Best uses up your limits sooner.
 fn switching_says_whether_it_can_go_to_another_client() {
     let which = What::Switch(Setting::SwitchLogins);
     let says = |settings: &Settings, chosen: &Chosen| {
-        let list = List::of(&[Setting::SwitchLogins], settings, chosen);
-        let Item { says, more, .. } = item(&list, which);
-        format!("{says} {more}")
+        [&Setting::FIRST_RUN[..], &ALL].map(|switches| {
+            let list = List::of(switches, settings, chosen);
+            let Item { says, more, .. } = item(&list, which);
+            format!("{says} {more}")
+        })
     };
     let settings = sample::quiet().settings;
     let mut chosen = Chosen::default();
-    assert_eq!(says(&settings, &chosen), TO_CLIENTS);
+    let any = [
+        "The conversation can go to any client. The same client's logins come first.",
+        // The switch below it says that another client can be next.
+        "The conversation goes along. The same client's logins come first.",
+    ];
+    assert_eq!(says(&settings, &chosen), any);
+    let one = [
+        "The conversation stays in its client. Only the login changes.",
+        "The conversation goes along. Only the login changes.",
+    ];
     let off = with(|settings| set(settings, Setting::OtherClients, false, None));
-    assert_eq!(says(&off, &chosen), ONE_CLIENT);
+    assert_eq!(says(&off, &chosen), one);
     // Also when the person chose that a moment ago.
     chosen.to.insert(Setting::OtherClients, false);
-    assert_eq!(says(&settings, &chosen), ONE_CLIENT);
+    assert_eq!(says(&settings, &chosen), one);
 }
 
 #[test]
@@ -707,8 +733,8 @@ proptest! {
             if !rows.short || item.must {
                 whole.push(item.says.clone());
             }
-            let switch = matches!(item.what, What::Switch(_));
-            if width < 48 && switch && item.must && !item.fixed {
+            let summaries = item.what == What::Switch(Setting::SummarizeSessions);
+            if width < 48 && summaries && !item.fixed {
                 whole.push(item.more.clone());
             }
         }

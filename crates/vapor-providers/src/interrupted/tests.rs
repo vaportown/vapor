@@ -3343,3 +3343,42 @@ fn a_new_answer_excludes_replayed_history_prompts_and_refusals() {
         Some(NOW_MS)
     );
 }
+
+/// Many a turn calls tools for an hour before its first words.
+#[test]
+fn a_tool_call_answers_but_a_late_result_of_the_cut_turn_does_not() {
+    use vapor_proto::ProviderKind::*;
+    let (late, called) = (stamp(NOW_MS), stamp(NOW_MS + 1));
+    let item = |at: &str, kind: &str| json!({"type":"response_item", "timestamp":at, "payload":{"type":kind, "call_id":"c1"}});
+    for (provider, result, call) in [
+        (
+            Claude,
+            json!({"type":"user", "timestamp":late,
+                "message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}),
+            json!({"type":"assistant", "timestamp":called,
+                "message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{}}]}}),
+        ),
+        (
+            Codex,
+            item(&late, "function_call_output"),
+            item(&called, "function_call"),
+        ),
+        (
+            Codex,
+            item(&late, "custom_tool_call_output"),
+            item(&called, "custom_tool_call"),
+        ),
+        (
+            Antigravity,
+            json!({"created_at":late, "source":"MODEL", "type":"GENERIC", "status":"DONE",
+                "content":"ok"}),
+            json!({"created_at":called, "source":"MODEL", "type":"PLANNER_RESPONSE",
+                "status":"DONE", "tool_calls":[{"name":"edit"}]}),
+        ),
+    ] {
+        let before = lines(&[result]);
+        assert_eq!(first_answer_ms(provider, &before, NOW_MS), None);
+        let after = before + &lines(&[call]);
+        assert_eq!(first_answer_ms(provider, &after, NOW_MS), Some(NOW_MS + 1));
+    }
+}
