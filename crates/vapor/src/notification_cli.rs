@@ -263,13 +263,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     if args.is_empty() || help_asked(args) {
         return Ok(Plan::Help(ASK_HELP));
     }
-    // Agents that started before 0.8 were told to ask from a mission with --forum.
-    let args = args.iter().map(|arg| match arg.as_str() {
-        "--forum" => "--no-wait".to_owned(),
-        _ => arg.clone(),
-    });
-    let args: Vec<_> = args.collect();
-    let (words, flags) = split(&args, &["--many", "--no-wait"])?;
+    let (words, flags) = split(args, &["--many", "--no-wait", "--forum"])?;
     let question = words.join(" ");
     if question.trim().is_empty() {
         return Err("Write the question after `vapor ask`.".into());
@@ -283,6 +277,7 @@ fn ask(args: &[String]) -> Result<Plan, String> {
             "--wait",
             "--expires-at",
             "--no-wait",
+            "--forum",
             "--key",
         ],
         "vapor ask",
@@ -334,7 +329,9 @@ fn ask(args: &[String]) -> Result<Plan, String> {
     if let Some(key) = value(&flags, "--key") {
         body["key"] = json!(key);
     }
-    let wait = match (value(&flags, "--wait"), value(&flags, "--no-wait")) {
+    // An older guide told agents to ask from a mission with --forum.
+    let at_once = value(&flags, "--no-wait").or(value(&flags, "--forum"));
+    let wait = match (value(&flags, "--wait"), at_once) {
         (Some(_), Some(_)) => return Err("Use --wait or --no-wait, not both.".into()),
         (Some(secs), None) => Some(
             secs.parse::<u64>()
