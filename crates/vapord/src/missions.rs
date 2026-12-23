@@ -10,7 +10,7 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::Role;
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::Quality;
-use vapor_proto::{AccountId, AccountRecord, SessionId};
+use vapor_proto::{AccountId, AccountRecord, SessionId, TaskRecord};
 use vapor_providers::model_cache::{Lists, client};
 
 #[cfg(test)]
@@ -23,33 +23,38 @@ mod seen;
 pub(crate) use git::repository;
 pub(crate) use keep::{Memory, act, any_active, hold, turns, wish};
 
-/// The logins of other clients that a mission's worker can't move to, because the mission
-/// doesn't allow the model that it would go on with there.
-pub(crate) fn closed_to(
-    state: &DaemonState,
-    session: &SessionId,
-    logins: &[AccountRecord],
-) -> Vec<AccountId> {
-    let closed = || {
-        let task = state.get_task(&state.task_id_for_session(&session.0)?)?;
-        let (mission, role) = mission_of(&task)?;
-        let wish = Started::of(&task).filter(|_| role == Role::Worker)?;
-        let mission = state.vapor_store().ok()?.mission_record(mission).ok()??;
-        if mission.models.is_empty() {
-            return None;
-        }
+/// The logins that a mission's worker can't move to, because the mission doesn't allow the model
+/// that it would go on with there. It can always stay in the client where it is.
+pub(crate) async fn closed_to(state: &DaemonState, session: &SessionId) -> Vec<AccountId> {
+    let task = state.task_id_for_session(&session.0);
+    let task = task.and_then(|id| state.get_task(&id));
+    let is_worker = |task: &TaskRecord| matches!(mission_of(task), Some((_, Role::Worker)));
+    let Some(task) = task.filter(is_worker) else {
+        return Vec::new();
+    };
+    let (state, logins) = (state.clone(), state.accounts().await);
+    let closed = move || {
+        let mission = mission_of(&task)?.0;
+        let allowed = state.vapor_store().ok()?.mission_record(mission).ok()??;
+        let allowed = Some(allowed.models).filter(|models| !models.is_empty())?;
+        let wish = Started::of(&task)?;
         let lists = Lists::read(&state.effective_home_dir());
-        let stays = |login: &&AccountRecord| {
+        let stays = |login: &AccountRecord| {
             let its = client(login.provider);
             let offered = |family| lists.offer(&login.id, family).map(|offer| offer.efforts);
-            its == wish.family.client()
-                || strength::counterpart(&wish, its, Quality::Best, offered)
-                    .is_some_and(|there| mission.models.contains(&there.runs.family))
+            let runs = if its == wish.family.client() {
+                Some(wish.family)
+            } else {
+                let there = strength::counterpart(&wish, its, Quality::Best, offered);
+                there.map(|there| there.runs.family)
+            };
+            login.provider == task.provider || runs.is_some_and(|its| allowed.contains(&its))
         };
-        let others = logins.iter().filter(|login| !stays(login));
-        Some(others.map(|login| login.id.clone()).collect())
+        let others = logins.into_iter().filter(|login| !stays(login));
+        Some(others.map(|login| login.id).collect())
     };
-    closed().unwrap_or_default()
+    let closed = crate::blocking::run(closed).await;
+    closed.ok().flatten().unwrap_or_default()
 }
 
 impl DaemonState {

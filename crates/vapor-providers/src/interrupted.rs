@@ -598,6 +598,15 @@ fn codex_http_status(info: &Value) -> Option<&Value> {
     .then(|| &detail["http_status_code"])
 }
 
+/// Why a turn failed. When Codex couldn't shorten a long conversation before the turn, it says
+/// that first.
+fn codex_words(error: &Value) -> &str {
+    let words = error["message"].as_str().unwrap_or_default().trim();
+    words
+        .strip_prefix("Error running remote compact task: ")
+        .unwrap_or(words)
+}
+
 /// Whether a Codex turn's error names a failure that asking again can get past: the
 /// connection or its stream was lost, the server failed or was overloaded, or Codex used up
 /// its own retries on such a failure.
@@ -609,9 +618,7 @@ fn codex_transient(error: &Value) -> bool {
             | "rate_limit_exceeded"
             | "policy_capacity_unavailable" => true,
             // Current Codex names a dropped stream only in its message.
-            "other" => error["message"].as_str().is_some_and(|message| {
-                message.starts_with("stream disconnected before completion")
-            }),
+            "other" => codex_words(error).starts_with("stream disconnected before completion"),
             _ => false,
         },
         info => codex_http_status(info).is_some_and(server_status),
@@ -655,7 +662,7 @@ fn codex_hold(error: &Value) -> Option<String> {
     {
         return None;
     }
-    let message = error["message"].as_str().unwrap_or_default().trim();
+    let message = codex_words(error);
     let message = message
         .strip_prefix("stream disconnected before completion: ")
         .unwrap_or(message);
@@ -712,8 +719,8 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
         return Some((FailureKind::AccountHeld, notice));
     }
     // Codex passes on the answer of the service as it is.
-    let body = error["message"].as_str().and_then(response_body);
-    if body.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
+    let answer = response_body(codex_words(error));
+    if answer.is_some_and(|body| body["error"]["code"] == "invalid_encrypted_content") {
         return Some((
             FailureKind::ConversationRefused,
             CODEX_CONVERSATION_REFUSED.to_owned(),
@@ -727,9 +734,7 @@ fn codex_refusal(error: &Value) -> Option<(FailureKind, String)> {
     if !info.is_null() && info != "other" {
         return None;
     }
-    let rest = error["message"]
-        .as_str()?
-        .strip_prefix("Your access token could not be refreshed")?;
+    let rest = codex_words(error).strip_prefix("Your access token could not be refreshed")?;
     if rest
         == " because you have since logged out or signed in to another account. Please sign in again."
     {

@@ -1511,7 +1511,7 @@ impl Screen {
     /// For a host that shows each change immediately.
     pub fn input(&mut self, input: Input, ms: u64) {
         self.catch_up();
-        self.shown_at.get_or_insert(ms);
+        self.shown(ms);
         self.input_at(input, ms, ms);
         self.shown(ms);
     }
