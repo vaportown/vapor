@@ -211,8 +211,23 @@ fn with(logins: impl IntoIterator<Item = AccountRecord>, from: &Path) -> Vec<Acc
     };
     let logins = logins.into_iter();
     logins
-        .map(|login| now(login, Sharing::With(from)))
+        .map(|login| named(now(login, Sharing::With(from))))
         .collect()
+}
+
+/// A session of 0.8.0 or 0.8.1 finds whose files the login uses, unless the login has to keep its
+/// own settings, which that session would take away.
+fn named(mut login: AccountRecord) -> AccountRecord {
+    let keeps = match (login.sharing(), &login.config_dir) {
+        (Sharing::With(from), Some(folder)) => {
+            sharing::keeps_settings(login.provider, Path::new(folder), Path::new(from))
+        }
+        _ => None,
+    };
+    if let Some(keeps) = keeps {
+        login.hide_sharing(keeps);
+    }
+    login
 }
 
 async fn save(state: &DaemonState, decided: Option<Vec<AccountRecord>>) {
@@ -223,7 +238,7 @@ async fn save(state: &DaemonState, decided: Option<Vec<AccountRecord>>) {
 
 async fn write_down(state: &DaemonState, decided: Vec<AccountRecord>) -> io::Result<()> {
     for login in decided {
-        state.set_sharing(&login.id, login.sharing()).await?;
+        state.copy_sharing(&login).await?;
     }
     Ok(())
 }
@@ -237,8 +252,9 @@ fn correct(state: &DaemonState, logins: &mut [AccountRecord], home: &Path) -> Ve
         let Some(folder) = login.config_dir.clone().map(PathBuf::from) else {
             continue;
         };
-        // Saving it once more takes away the name that sessions of an earlier version read.
-        if login.has_earlier_sharing() {
+        let named = named(login.clone());
+        if named.hides_sharing() != login.hides_sharing() {
+            *login = named;
             corrected.push(login.clone());
         }
         let sharing = match login.sharing() {
