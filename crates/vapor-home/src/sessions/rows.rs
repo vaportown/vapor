@@ -385,50 +385,67 @@ pub(super) fn gone(home: &Home) -> Row {
     (Some(Item::Head(GONE.into())), line)
 }
 
-/// The rows that fit, with the marked one among them. The first and the last one say how many
-/// sessions are out of view.
-pub(super) fn window(mut rows: Vec<Row>, room: usize) -> Vec<Row> {
-    if rows.len() <= room || room < FEW {
-        return rows;
-    }
-    let at = rows.iter().position(|(_, line)| line.marked).unwrap_or(0);
-    // One row says what is below, and once there is something above, another one says that.
-    let (from, to) = if at + 1 < room {
-        (0, room - 1)
-    } else if at + 2 < rows.len() {
-        (at + 3 - room, at + 1)
-    } else {
-        (rows.len() + 1 - room, rows.len())
-    };
-    let sessions = |rows: &[Row]| {
-        let items = rows.iter().filter_map(|(item, _)| item.as_ref());
-        items
-            .filter(|item| !matches!(item, Item::Chapter(..)))
-            .count()
-    };
-    let (above, below) = (sessions(&rows[..from]), sessions(&rows[to..]));
-    let more = |sign, count| {
-        let words = Piece::new(Tone::Dim, format!("{sign} {count} more"));
-        let tap = Some(Tap("list".into()));
-        let key = format!("more {sign}");
-        (
-            None,
-            Line {
-                tap,
-                ..Line::new(key, vec![words])
+/// The rows in view, from the first one of them on. A row at each end says how many sessions
+/// are beyond it.
+struct View {
+    from: usize,
+    to: usize,
+}
+
+impl View {
+    /// They stay where they were, and move only as far as the marked row needs. A single row
+    /// beyond an end is shown itself, because the row that counts it is no shorter.
+    fn new(rows: &[Row], room: usize, top: usize) -> Self {
+        let len = rows.len();
+        if len <= room || room < FEW {
+            return Self { from: 0, to: len };
+        }
+        let at = rows.iter().position(|(_, line)| line.marked);
+        let last = len + 1 - room;
+        let view = |from: usize| match from {
+            0 | 1 => Self {
+                from: 0,
+                to: room - 1,
             },
-        )
+            from if from >= last => Self {
+                from: last,
+                to: len,
+            },
+            from => Self {
+                from,
+                to: from + room - 2,
+            },
+        };
+        let same = view(top);
+        match at {
+            Some(at) if at < same.from => view(at),
+            Some(at) if at >= same.to => view(at + 3 - room),
+            _ => same,
+        }
+    }
+}
+
+/// Where the rows in view begin, for the next frame.
+pub(super) fn top(rows: &[Row], room: usize, top: usize) -> usize {
+    View::new(rows, room, top).from
+}
+
+/// The rows that fit, with the marked one among them.
+pub(super) fn window(mut rows: Vec<Row>, room: usize, top: usize) -> Vec<Row> {
+    let View { from, to } = View::new(&rows, room, top);
+    let more = |sign: &str, beyond: &[Row]| {
+        let items = beyond.iter().filter_map(|(item, _)| item.as_ref());
+        let sessions = items.filter(|item| !matches!(item, Item::Chapter(..)));
+        let words = format!("{sign} {} more", sessions.count());
+        let line = Line::new(format!("more {sign}"), vec![Piece::new(Tone::Dim, words)]);
+        let tap = Some(Tap("list".into()));
+        (None, Line { tap, ..line })
     };
-    let (below_row, above_row) = (to < rows.len(), from > 0);
+    let above = (from > 0).then(|| more("↑", &rows[..from]));
+    let below = (to < rows.len()).then(|| more("↓", &rows[to..]));
     rows.truncate(to);
     rows.drain(..from);
-    if above_row {
-        rows.insert(0, more("↑", above));
-    }
-    if below_row {
-        rows.push(more("↓", below));
-    }
-    rows
+    above.into_iter().chain(rows).chain(below).collect()
 }
 
 #[cfg(test)]

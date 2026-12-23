@@ -78,6 +78,8 @@ pub struct Sessions {
     /// The highlight, and its place among the items, in case the item goes away.
     at: Item,
     index: usize,
+    /// The first row in view, while there isn't room for all of them.
+    top: usize,
 
     field: Field,
     query: Query,
@@ -419,6 +421,14 @@ impl Sessions {
         self.go(to, &items);
     }
 
+    /// The rows in view follow the highlight. The whole list scrolls by itself.
+    fn follow(&mut self, home: &Home, cx: &Cx) {
+        if !self.open && !cx.tiles {
+            let room = usize::from(cx.room.unwrap_or_default());
+            self.top = rows::top(&self.rows(home, cx), room, self.top);
+        }
+    }
+
     /// Whether there is a tile for what has the highlight.
     fn stands(&self, home: &Home) -> bool {
         let sections = self.sections(home);
@@ -689,7 +699,7 @@ impl Part for Sessions {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let mut rows = self.rows(home, cx);
         if !self.open {
-            rows = rows::window(rows, usize::from(cx.room.unwrap_or_default()));
+            rows = rows::window(rows, usize::from(cx.room.unwrap_or_default()), self.top);
         }
         rows.into_iter().map(|(_, line)| line).collect()
     }
@@ -718,6 +728,7 @@ impl Part for Sessions {
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         let did = self.press(key, home, cx);
         self.note_open(&did);
+        self.follow(home, cx);
         did
     }
 
@@ -749,6 +760,7 @@ impl Part for Sessions {
         }
         self.settle(true, home, cx);
         self.note_open(&did);
+        self.follow(home, cx);
         did
     }
 
@@ -767,6 +779,7 @@ impl Part for Sessions {
         if !self.open && !cx.tiles {
             let to = if from == From::Above { 0 } else { usize::MAX };
             self.go(to, &self.items(home, cx));
+            self.follow(home, cx);
         }
     }
 
@@ -792,6 +805,7 @@ impl Part for Sessions {
             self.look(home);
         }
         self.settle(false, home, cx);
+        self.follow(home, cx);
     }
 
     /// The closed sessions that fit the search, once for the same words, and again when others

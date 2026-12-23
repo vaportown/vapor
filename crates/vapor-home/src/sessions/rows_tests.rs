@@ -123,6 +123,18 @@ fn sessions_out_of_view_come_with_the_highlight() {
     assert_eq!(first, " ↑ 7 more");
     assert!(last.starts_with(">○ Fix the pricing table"), "{last}");
     assert_eq!(press(&mut part, &home, 6, Code::Down), Did::Pass);
+    // On the way up they also wait until the highlight comes to the first one.
+    let titles = |part: &Sessions| {
+        let lines = part.lines(&home, &with(6)).into_iter();
+        lines.map(|line| line.key).collect::<Vec<_>>()
+    };
+    let below = titles(&part);
+    for _ in 0..4 {
+        press(&mut part, &home, 6, Code::Up);
+        assert_eq!(titles(&part), below);
+    }
+    press(&mut part, &home, 6, Code::Up);
+    assert_eq!(titles(&part), ["more ↑", "s6", "s7", "s8", "s9", "more ↓"]);
     // A tap on what is out of view opens the whole list.
     let more = part.lines(&home, &with(6)).remove(0);
     part.tap(&more.tap.unwrap(), &home, &with(6));
