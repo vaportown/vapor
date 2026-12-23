@@ -1099,6 +1099,102 @@ else:
     }
 
     #[tokio::test]
+    async fn replacing_the_sign_in_refreshes_an_imported_login_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_host_id(HostId("test-installation".into()))
+            .with_home_dir(home.to_owned());
+        let folder = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let marker = folder.join("antigravity-oauth-token-unified");
+        let mut row = make_agy(
+            "antigravity:local",
+            "",
+            state.host_id(),
+            ExclusiveSlotState::Active,
+            0,
+        );
+        row.facets.remove(EXCLUSIVE_SLOT_FACET);
+        row.config_dir = Some(folder.to_string_lossy().into_owned());
+        state.ledger().write().await.upsert_account(row);
+
+        for email in ["alex@example.com", "sam@example.com"] {
+            // Two empty files can have the same length and modification time.
+            let replacement = folder.join("empty");
+            std::fs::File::create_new(&replacement)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+            std::fs::rename(replacement, &marker).unwrap();
+            let shown = state.local_snapshot().await;
+            assert!(
+                !shown.accounts[0]
+                    .facets
+                    .contains_key(vapor_proto::NATIVE_LOGIN)
+            );
+            let agy = signed_in_as(home, email);
+            state
+                .probe_local_usage_with_home_and_bins(
+                    home,
+                    agy.to_str().unwrap(),
+                    "missing",
+                    "missing",
+                )
+                .await
+                .unwrap();
+            let shown = state.local_snapshot().await;
+            assert_eq!(
+                shown.accounts[0].facets[vapor_proto::NATIVE_LOGIN]["email"],
+                email
+            );
+        }
+        std::fs::remove_file(marker).unwrap();
+        let shown = state.local_snapshot().await;
+        assert!(
+            !shown.accounts[0]
+                .facets
+                .contains_key(vapor_proto::NATIVE_LOGIN)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_change_during_the_meter_check_discards_both_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let (state, _, _) = switch_fixture(home).await;
+        let state = state.with_home_dir(home.to_owned());
+        let before = state.snapshot().await.accounts;
+        let folder = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&folder).unwrap();
+        let marker = folder.join("antigravity-oauth-token-unified");
+        std::fs::write(home.join("empty"), []).unwrap();
+        let _ = signed_in_as(home, "two@example.com");
+        let changing = home.join("changing");
+        vapor_test_support::write_executable(
+            &changing,
+            r#"#!/bin/sh
+if [ "$1" = "--settings" ]; then
+    mv "${0%/*}/empty" "${0%/*}/.gemini/antigravity-cli/antigravity-oauth-token-unified"
+fi
+exec "${0%/*}/agy" "$@"
+"#,
+            0o700,
+        );
+        state
+            .probe_local_usage_with_home_and_bins(
+                home,
+                changing.to_str().unwrap(),
+                "missing",
+                "missing",
+            )
+            .await
+            .unwrap();
+        assert!(marker.exists());
+        assert_eq!(state.local_snapshot().await.accounts, before);
+    }
+
+    #[tokio::test]
     async fn an_unknown_account_gives_its_usage_to_nobody() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();

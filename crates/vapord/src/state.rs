@@ -2112,6 +2112,7 @@ impl DaemonState {
         }
         if let Some(index) = crate::agy_login::native_index(rows, self.host_id())
             && let Some(login) = &antigravity.reading
+            && login.stamp == crate::agy_login::SignInStamp::read(&self.effective_home_dir())
         {
             login.present(&mut rows[index]);
         }
@@ -2760,6 +2761,7 @@ impl DaemonState {
         active: Option<&AccountRecord>,
         bin: &str,
         home: &Path,
+        stamp: Option<crate::agy_login::SignInStamp>,
     ) -> Option<crate::agy_login::Check> {
         use crate::agy_login::{CachedLogin, Check, observe, registered};
         let row = active?;
@@ -2767,12 +2769,14 @@ impl DaemonState {
         let generation = cache.generation;
         // A display name can wait. A named login needs an address for this meter.
         if registered(row).is_none()
-            && let Some(reading) = cache.reading.as_ref().filter(|c| c.fresh_for_probe(row))
+            && let Some(reading) = cache.reading.as_ref()
+            && reading.stamp == stamp
+            && reading.fresh_for_probe(row)
         {
             return Check::new(accounts, self.host_id(), row, generation, reading.clone());
         }
         drop(cache);
-        let reading = CachedLogin::new(row, observe(bin, home).await);
+        let reading = CachedLogin::new(row, observe(bin, home).await, stamp);
         Check::new(accounts, self.host_id(), row, generation, reading)
     }
 
@@ -3064,9 +3068,12 @@ impl DaemonState {
                 payers: Some(self.usage_payers()),
             },
         );
+        // The meter and status run separately. If the sign-in changes between
+        // them, neither answer tells us who owned the other.
+        let stamp = active.and_then(|_| crate::agy_login::SignInStamp::read(home_dir));
         let (mut pass, check, ()) = tokio::join!(
             meters,
-            self.refresh_native_login(&accounts, active, agy_bin, home_dir),
+            self.refresh_native_login(&accounts, active, agy_bin, home_dir, stamp),
             async {
                 if rotation.is_none() {
                     self.refresh_native_codex_display(&accounts, codex_bin, home_dir, now)
@@ -3074,6 +3081,7 @@ impl DaemonState {
                 }
             },
         );
+        let check = check.filter(|_| stamp == crate::agy_login::SignInStamp::read(home_dir));
         let native_trouble = active.and_then(|row| pass.trouble.remove(&row.id));
         let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();

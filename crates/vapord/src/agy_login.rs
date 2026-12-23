@@ -43,8 +43,40 @@ impl LoginCache {
         previous
     }
 }
+
+/// Metadata can invalidate an address, but only the client can supply one.
+/// A replacement can keep both the length and the modification time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SignInStamp {
+    modified: std::time::SystemTime,
+    length: u64,
+    #[cfg(unix)]
+    file: (u64, u64),
+}
+
+impl SignInStamp {
+    pub fn read(home: &Path) -> Option<Self> {
+        let meta = home
+            .join(".gemini/antigravity-cli/antigravity-oauth-token-unified")
+            .symlink_metadata()
+            .ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            length: meta.len(),
+            #[cfg(unix)]
+            file: (meta.dev(), meta.ino()),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CachedLogin {
+    pub stamp: Option<SignInStamp>,
     account_id: vapor_proto::AccountId,
     login: Option<NativeLogin>,
     pin: Option<HostId>,
@@ -54,8 +86,13 @@ pub(crate) struct CachedLogin {
 }
 
 impl CachedLogin {
-    pub fn new(row: &AccountRecord, login: Option<NativeLogin>) -> Self {
+    pub fn new(
+        row: &AccountRecord,
+        login: Option<NativeLogin>,
+        stamp: Option<SignInStamp>,
+    ) -> Self {
         Self {
+            stamp,
             account_id: row.id.clone(),
             observed_at: crate::DaemonState::now_secs(),
             directory: row.config_dir.clone(),
@@ -463,7 +500,7 @@ mod tests {
                 email: email.into(),
                 plan: None,
             };
-            let mut reading = CachedLogin::new(&rows[0], Some(login));
+            let mut reading = CachedLogin::new(&rows[0], Some(login), None);
             reading.observed_at = at;
             Check::new(&rows, &host, &rows[0], 0, reading).unwrap()
         };
@@ -515,6 +552,7 @@ mod tests {
                 email: "builder@example.org".into(),
                 plan: Some("Google AI Ultra".into()),
             }),
+            None,
         );
         let mut shown = row.clone();
         observation.present(&mut shown);
@@ -541,6 +579,7 @@ mod tests {
                 email: "builder@example.org".into(),
                 plan: None,
             }),
+            None,
         );
         assert!(reading.fresh_for_probe(&row));
         reading.observed_at -= 12 * 60;
@@ -560,7 +599,7 @@ mod tests {
         reading.present(&mut expired);
         assert!(!expired.facets.contains_key(FACET));
 
-        let mut missing = CachedLogin::new(&row, None);
+        let mut missing = CachedLogin::new(&row, None, None);
         assert!(missing.fresh_for_probe(&row));
         missing.observed_at -= 60;
         assert!(!missing.fresh_for_probe(&row));
