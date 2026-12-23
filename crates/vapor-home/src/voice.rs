@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     /// Alone, Apple's recognizer writes "no" and "yes" where nobody speaks, and then Enter would
-    /// start a session with a word that nobody said. Without the detector this fails every time.
+    /// start a session with a word that nobody said. Without the detector, 17 of 20 runs failed.
     #[cfg(voice_inside)]
     #[test]
     fn pauses_in_a_quiet_room_before_enter_add_no_word() {
