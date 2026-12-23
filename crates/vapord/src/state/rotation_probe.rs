@@ -238,7 +238,7 @@ mod tests {
             ..direct.clone()
         };
         let other = state
-            .acquire_from(away.clone(), false)
+            .acquire_from(away.clone(), false, false)
             .await
             .unwrap()
             .unwrap();
@@ -270,7 +270,7 @@ mod tests {
             assert!(state.rotation_candidates(&fallback).await.is_empty());
             assert!(
                 state
-                    .acquire_from(fallback.clone(), false)
+                    .acquire_from(fallback.clone(), false, false)
                     .await
                     .unwrap()
                     .is_none()
@@ -289,7 +289,13 @@ mod tests {
                 .contains_key(&peer)
         );
         fallback.exclude_accounts.push(owner.id.clone());
-        assert!(state.acquire_from(fallback, false).await.unwrap().is_none());
+        assert!(
+            state
+                .acquire_from(fallback, false, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let lease = state.acquire_lease(direct).await.unwrap().unwrap();
         assert_eq!(lease.account_id, owner.id);
         state.ledger().read().await.verify_invariants().unwrap();
@@ -322,7 +328,7 @@ mod tests {
         // for this installation's pin.
         assert!(
             state
-                .acquire_from(req.clone(), false)
+                .acquire_from(req.clone(), false, false)
                 .await
                 .unwrap()
                 .is_none()
@@ -459,7 +465,11 @@ mod tests {
             let (state, req, _) = fixture().await;
             let _busy = state.inner.probe_lock.lock().await;
             let start = tokio::time::Instant::now();
-            let next = state.acquire_from(req, local).await.unwrap().unwrap();
+            let next = state
+                .acquire_from(req, local, false)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(next.provider, ProviderKind::Claude);
             assert_eq!(start.elapsed() >= ROTATION_WAIT, local);
             assert!(start.elapsed() < ROTATION_WAIT + SEAT_CHECK_GRACE);

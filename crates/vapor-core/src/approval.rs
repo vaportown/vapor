@@ -18,10 +18,10 @@
 //! external effects on the person's own projects; leave to the person what is destructive,
 //! off the task, or uncertain.
 
-mod own;
+pub(crate) mod own;
 
 pub use own::Links;
-use own::OWN;
+
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
@@ -381,8 +381,8 @@ pub fn hard_floor_with(
         return Some(SECRETS);
     }
     // Every name that a request writes without a folder is in the working folder.
-    if own::holds(facts.cwd, facts.home) {
-        return Some(OWN);
+    if let Some(reason) = own::reason(facts.cwd, &[String::new()], facts) {
+        return Some(reason);
     }
     if kind != ApprovalActionKind::Command
         && let Some(reason) = own::reason(request, &[facts.cwd.into()], facts)

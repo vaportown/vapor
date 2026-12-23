@@ -24,7 +24,7 @@ pub trait Links: std::fmt::Debug + Sync {
 
 /// Why a word of a command, or the text of another request, goes to the person. `places` are
 /// the folders where the shell may be.
-pub(super) fn reason(
+pub(crate) fn reason(
     text: &str,
     places: &[String],
     facts: &FloorFacts<'_>,
@@ -69,7 +69,7 @@ pub(super) fn above(word: &str, places: &[String], home: Option<&str>) -> bool {
 }
 
 /// Whether a path is in one of the folders, or may be after the shell filled in its wildcards.
-pub(super) fn holds(path: &str, home: Option<&str>) -> bool {
+fn holds(path: &str, home: Option<&str>) -> bool {
     let path = fold(path);
     let parts = parts(&path);
     // Zsh reads `**` as any folders in between.

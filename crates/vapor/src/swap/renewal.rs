@@ -4,6 +4,7 @@
 //! Keep a running client on its own login when sleep outlasts a lease.
 
 use super::*;
+use vapor_core::Renewal as Answer;
 use vapor_proto::Lease;
 
 const RETRY_SECS: u64 = 3;
@@ -14,7 +15,7 @@ const RETRY_SECS: u64 = 3;
 pub(super) struct Renewal {
     pub(super) lease: Lease,
     config_dir: Option<String>,
-    refused: bool,
+    answer: Option<Answer>,
     retry_at: Option<u64>,
 }
 
@@ -23,7 +24,7 @@ impl Renewal {
         Self {
             lease: lease.clone(),
             config_dir: account.config_dir.clone(),
-            refused: false,
+            answer: None,
             retry_at: None,
         }
     }
@@ -39,28 +40,30 @@ impl Renewal {
 
     fn refresh(&mut self, transport: &impl PoolTransport, ttl: u64, now: u64) {
         self.retry_at = Some(now.saturating_add(RETRY_SECS));
-        if !self.refused {
-            match transport.renew_lease(self.lease.token, ttl) {
-                Ok(true) => {
-                    self.lease.expires_at_secs = now.saturating_add(ttl);
-                    self.retry_at = None;
-                    return;
-                }
-                // A lost reply might hide a successful renewal. Only an explicit
-                // refusal lets us ask for another place.
-                Err(_) => return,
-                Ok(false) => self.refused = true,
-            }
+        if self.answer != Some(Answer::Lost) {
+            self.answer = transport.renew_or_leave(self.lease.token, ttl).ok();
         }
-        if let Some(lease) = reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl) {
-            self.lease = lease;
-            self.refused = false;
-            self.retry_at = None;
+        match self.answer {
+            Some(Answer::Kept | Answer::Leave) => {
+                self.lease.expires_at_secs = now.saturating_add(ttl);
+                self.retry_at = None;
+            }
+            Some(Answer::Lost) => {
+                if let Some(lease) =
+                    reacquire(transport, &self.lease, self.config_dir.as_deref(), ttl)
+                {
+                    self.lease = lease;
+                    self.answer = None;
+                    self.retry_at = None;
+                }
+            }
+            // A lost reply might hide a successful renewal. Keep running and retry.
+            None => {}
         }
     }
 }
 
-type Shared = (Mutex<HeartbeatState>, Condvar);
+pub(super) type Shared = (Mutex<HeartbeatState>, Condvar);
 
 pub(super) fn run(shared: &Shared, transport: &impl PoolTransport, ttl: u64) {
     // Relative waits can stop during sleep. Check the wall clock after at
@@ -112,6 +115,16 @@ pub(super) fn tick(shared: &Shared, transport: &impl PoolTransport, ttl: u64, no
     }
 }
 
+impl LivePty {
+    pub(super) fn reserved(&self) -> bool {
+        self.heartbeat.as_ref().is_some_and(|shared| {
+            shared.0.lock().is_ok_and(|state| {
+                state.renewal.as_ref().and_then(|r| r.answer) == Some(Answer::Leave)
+            })
+        })
+    }
+}
+
 impl LeaseHeartbeat {
     pub(super) fn current(&self) -> Option<Lease> {
         let state = self.shared.0.lock().ok()?;
@@ -129,6 +142,56 @@ impl LeaseHeartbeat {
             return renewal.lease.token;
         }
         token
+    }
+}
+
+/// Draw on the host only. The client and the prompt reader must see the same editor.
+#[derive(Default)]
+pub(super) struct ReserveNotice {
+    row: Option<usize>,
+}
+
+impl ReserveNotice {
+    pub(super) fn update(
+        &mut self,
+        reserved: bool,
+        idle: bool,
+        screen: &VtScreen,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if !screen.frame_complete() || reserved == self.row.is_some() {
+            return Ok(());
+        }
+        let (cursor, col) = screen.cursor();
+        let (row, text) = if reserved {
+            if !idle || screen.rows() < 2 {
+                return Ok(());
+            }
+            let row = screen
+                .grid()
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(i, line)| *i != cursor && line.iter().all(|c| *c == ' '))
+                .map_or(usize::from(cursor == 0), |(i, _)| i);
+            self.row = Some(row);
+            let line = "Mission reserve. Press Enter to use it.";
+            (row, line[..line.len().min(screen.cols())].to_owned())
+        } else {
+            let row = self.row.take().unwrap();
+            let Some(line) = screen.grid().get(row) else {
+                return Ok(());
+            };
+            (row, line.iter().collect::<String>().trim_end().to_owned())
+        };
+        write!(
+            out,
+            "\x1b[{};1H\x1b[2K{text}\x1b[{};{}H",
+            row + 1,
+            cursor + 1,
+            col + 1
+        )?;
+        out.flush()
     }
 }
 
@@ -173,4 +236,89 @@ fn reacquire(
         return None;
     }
     Some(lease)
+}
+
+#[cfg(test)]
+pub(super) fn test_renewal(answer: Option<Answer>) -> Renewal {
+    Renewal {
+        lease: Lease {
+            token: LeaseToken(7),
+            session_id: SessionId("session".into()),
+            host_id: HostId("local".into()),
+            account_id: AccountId("codex:a".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 0,
+            expires_at_secs: 300,
+        },
+        config_dir: None,
+        answer,
+        retry_at: None,
+    }
+}
+
+#[test]
+fn leave_renews_the_lease_and_a_missing_reply_clears_the_reserve() {
+    struct Reply(Option<Answer>);
+    impl PoolTransport for Reply {
+        fn renew_or_leave(&self, token: LeaseToken, ttl: u64) -> Result<Answer, String> {
+            assert_eq!((token, ttl), (LeaseToken(7), 300));
+            self.0.ok_or_else(|| "no reply".into())
+        }
+        fn renew_lease(&self, token: LeaseToken, ttl: u64) -> Result<bool, String> {
+            Ok(self.renew_or_leave(token, ttl)? != Answer::Lost)
+        }
+        fn acquire_lease(&self, _: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+            panic!("the client must keep its lease")
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            panic!("only an explicit refusal can start a search")
+        }
+        fn release_lease(&self, _: LeaseToken) -> Result<(), String> {
+            panic!("the client must keep its lease")
+        }
+    }
+
+    let heartbeat = LeaseHeartbeat::default();
+    heartbeat.shared.0.lock().unwrap().renewal = Some(test_renewal(None));
+    let renew = |now, reply| {
+        tick(&heartbeat.shared, &Reply(reply), 300, now);
+        let state = heartbeat.shared.0.lock().unwrap();
+        let renewal = state.renewal.as_ref().unwrap();
+        (renewal.answer, renewal.lease.expires_at_secs)
+    };
+    let leave = Some(Answer::Leave);
+    let kept = Some(Answer::Kept);
+    assert_eq!(renew(100, leave), (leave, 400));
+    assert_eq!(renew(199, kept), (leave, 400));
+    assert_eq!(renew(200, None), (None, 400));
+    assert_eq!(renew(202, kept), (None, 400));
+    assert_eq!(renew(203, kept), (kept, 503));
+    assert_eq!(renew(204, leave), (kept, 503));
+}
+
+#[test]
+fn the_reserve_notice_waits_for_idle_and_preserves_the_editor() {
+    for cols in [40, 60, 80] {
+        let mut screen = VtScreen::new(6, cols, 0);
+        screen.feed(b"Last result\r\n\r\n> unsent draft");
+        let mut host = VtScreen::new(6, cols, 0);
+        host.feed(b"Last result\r\n\r\n> unsent draft");
+        let mut notice = ReserveNotice::default();
+        let mut output = Vec::new();
+        notice.update(true, false, &screen, &mut output).unwrap();
+        assert!(output.is_empty());
+        notice.update(true, true, &screen, &mut output).unwrap();
+        host.feed(&output);
+        assert!(host.tail_text(6).contains("Enter"));
+        assert_eq!(host.cursor(), screen.cursor());
+        assert_eq!(host.visible_lines()[2], "> unsent draft");
+        output.clear();
+        notice.update(true, true, &screen, &mut output).unwrap();
+        assert!(output.is_empty());
+        notice.update(false, true, &screen, &mut output).unwrap();
+        host.feed(&output);
+        assert_eq!(host.grid(), screen.grid());
+        assert_eq!(host.cursor(), screen.cursor());
+    }
 }

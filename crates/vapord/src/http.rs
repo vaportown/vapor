@@ -18,7 +18,7 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
-use vapor_core::RemoveAccountError;
+use vapor_core::{RemoveAccountError, Renewal};
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
@@ -51,6 +51,16 @@ impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<DaemonState> for
     }
 }
 
+/// Request payload for `POST /v1/leases/acquire`.
+#[derive(Debug, Deserialize)]
+struct AcquireLease {
+    #[serde(flatten)]
+    lease: AcquireLeaseRequest,
+    /// The person lets this session use what is left for mission managers.
+    #[serde(default)]
+    use_reserve: bool,
+}
+
 /// Request payload for `POST /v1/leases/renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseRequest {
@@ -62,6 +72,9 @@ pub struct RenewLeaseRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewLeaseResponse {
     pub renewed: bool,
+    /// Only a mission manager's reserve is left. The session finishes its turn, then waits.
+    #[serde(default)]
+    pub leave: bool,
 }
 
 /// Request payload for `POST /v1/leases/release`.
@@ -265,7 +278,8 @@ fn scoped_router(
     }
     let mut protected = protected
         .with_state(state)
-        .layer(middleware::from_fn(refuse_view_reader));
+        .layer(middleware::from_fn(refuse_view_reader))
+        .layer(middleware::from_fn_with_state(rule, refuse_pages));
 
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
         let expected = Arc::new(token);
@@ -289,6 +303,21 @@ async fn list_hosts(State(state): State<DaemonState>) -> Json<Vec<HostSummary>> 
         project_count: state.list_projects().await.len() as u32,
         active_tasks: active_tasks as u32,
     }])
+}
+
+/// Every route here answers programs, never a page in a browser, as `/v2` does. The port in
+/// `Host` may differ from the listener's, because an SSH tunnel has its own.
+async fn refuse_pages(State(rule): State<HostRule>, req: Request, next: Next) -> Response {
+    let rule = match rule {
+        HostRule::Loopback(_) => HostRule::Socket,
+        rule => rule,
+    };
+    match crate::events_v2::check_transport_headers(rule, req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err((status, error)) => {
+            (status, Json(serde_json::json!({ "error": error }))).into_response()
+        }
+    }
 }
 
 /// A token issued for the Sessions view is accepted only on its exact query transports.
@@ -732,10 +761,10 @@ struct LeaseCaller(bool);
 async fn acquire_lease(
     State(state): State<DaemonState>,
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
-    Json(req): Json<AcquireLeaseRequest>,
+    Json(ask): Json<AcquireLease>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
     state
-        .acquire_from(req, local)
+        .acquire_from(ask.lease, local, ask.use_reserve)
         .await
         .map(Json)
         .map_err(internal_error)
@@ -745,11 +774,14 @@ async fn renew_lease(
     State(state): State<DaemonState>,
     Json(req): Json<RenewLeaseRequest>,
 ) -> Result<Json<RenewLeaseResponse>, (StatusCode, String)> {
-    let renewed = state
+    let renewal = state
         .renew_lease(req.token, req.ttl_secs)
         .await
         .map_err(internal_error)?;
-    Ok(Json(RenewLeaseResponse { renewed }))
+    Ok(Json(RenewLeaseResponse {
+        renewed: renewal != Renewal::Lost,
+        leave: renewal == Renewal::Leave,
+    }))
 }
 
 async fn release_lease(
@@ -1242,6 +1274,72 @@ mod tests {
     use super::*;
     use vapor_proto::ProviderKind;
 
+    // Regression: only the newer routes turned pages away.
+    #[tokio::test]
+    async fn no_route_answers_a_page() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        async fn status(rule: HostRule, line: &str, headers: &[(&str, &str)]) -> StatusCode {
+            let state = DaemonState::new(Default::default(), None, None);
+            let (method, path) = line.split_once(' ').unwrap();
+            let mut request = Request::builder().method(method).uri(path);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Body::empty()).unwrap();
+            let app = scoped_router(state, None, rule != HostRule::Relay, rule);
+            app.oneshot(request).await.unwrap().status()
+        }
+
+        let here = HostRule::Loopback(7845);
+        let page: [&[(&str, &str)]; 6] = [
+            &[
+                ("host", "127.0.0.1:7845"),
+                ("origin", "https://page.example"),
+            ],
+            &[("host", "127.0.0.1:7845"), ("origin", "null")],
+            &[("host", "127.0.0.1:7845"), ("sec-fetch-site", "cross-site")],
+            &[("host", "page.example:7845")],
+            &[("host", "127.0.0.1.page.example:7845")],
+            &[
+                ("host", "page.example:7845"),
+                ("origin", "http://page.example:7845"),
+            ],
+        ];
+        for line in [
+            "GET /v1/snapshot",
+            "GET /v1/events",
+            "GET /v1/tasks",
+            "GET /v1/accounts",
+            "POST /v1/accounts/none/hold",
+            "DELETE /v1/accounts/none",
+            "POST /v1/tasks/none/resume",
+            "POST /v1/leases/release",
+        ] {
+            for headers in page {
+                let got = status(here, line, headers).await;
+                assert_eq!(got, StatusCode::FORBIDDEN, "{line} {headers:?}");
+            }
+        }
+
+        // Programs still get an answer: directly, through a tunnel, over the socket, and
+        // from the relay agent in this process.
+        for host in [
+            "127.0.0.1:7845",
+            "localhost:7845",
+            "[::1]:7845",
+            "127.0.0.2:7845",
+            "127.0.0.1:17845",
+        ] {
+            let got = status(here, "GET /v1/snapshot", &[("host", host)]).await;
+            assert_eq!(got, StatusCode::OK, "{host}");
+        }
+        for rule in [HostRule::Socket, HostRule::Relay] {
+            assert_eq!(status(rule, "GET /v1/snapshot", &[]).await, StatusCode::OK);
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_adds_with_the_same_slug_preserve_both_harnesses() {
         use axum::body::Body;
@@ -1272,6 +1370,58 @@ mod tests {
         assert_eq!(rows[0].id.0, "codex:dev-example");
         assert_eq!(rows[1].id.0, "codex:dev-example-2");
         assert_ne!(rows[0].label, rows[1].label);
+    }
+
+    /// The wrapper of a session that began under an earlier version sends and reads less.
+    #[tokio::test]
+    async fn a_session_uses_what_is_left_for_managers_only_when_the_person_lets_it() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use serde_json::{Value, json};
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = json!({
+            "id": "codex:a", "label": "a", "provider": "codex", "readiness": "ready",
+            "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+            "usage": {
+                "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                "weekly": {
+                    "used": 9_500, "resets_at_secs": now + 90_000, "window_secs": 604_800,
+                },
+            },
+        });
+        let login = serde_json::from_value(login).unwrap();
+        state.upsert_account(login).await.unwrap();
+        state.mission_memory().note(true, 0);
+        let post = |path: &str, body: &Value| {
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let answer = router(state.clone()).oneshot(request);
+            async {
+                let bytes = to_bytes(answer.await.unwrap().into_body(), 4096)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let mut ask = json!({
+            "session_id": "one", "host_id": "here", "provider": "codex", "tier": "standard",
+            "exclude_accounts": [], "allow_model_fallback": false,
+            "allow_cross_provider": false, "has_queued_images": false, "ttl_secs": 60,
+        });
+        assert_eq!(post("/v1/leases/acquire", &ask).await, Value::Null);
+        ask["use_reserve"] = true.into();
+        let lease = post("/v1/leases/acquire", &ask).await;
+        assert_eq!(lease["account_id"], "codex:a");
+        let renew = json!({"token": lease["token"], "ttl_secs": 60});
+        for on in [true, false] {
+            state.mission_memory().note(on, 0);
+            let answer = post("/v1/leases/renew", &renew).await;
+            assert_eq!(answer, json!({"renewed": true, "leave": on}));
+        }
     }
 
     #[tokio::test]
