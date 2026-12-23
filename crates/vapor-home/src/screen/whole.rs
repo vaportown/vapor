@@ -997,6 +997,40 @@ fn what_fills_a_small_pane_says_that_something_needs_the_person() {
 }
 
 // [screen.tap] [screen.letters]
+// [screen.rows]
+#[test]
+fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
+    for (cols, rows) in [(40, 24), (54, 24), (54, 40), (104, 39)] {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(cols, rows);
+        screen.daemon(all(home), 0);
+        let below = |screen: &mut Screen| {
+            let rows = screen.frame().rows.iter().filter(|row| {
+                row.region == Region::Main && !matches!(row.which, Which::Prompt | Which::Queue)
+            });
+            rows.map(|row| (row.y, row.key.clone())).collect::<Vec<_>>()
+        };
+        press(&mut screen, Code::Down, 1_000);
+        let before = below(&mut screen);
+        let sent = press(&mut screen, Code::Enter, 2_000);
+        let answer = |effect: &Effect| matches!(effect, Effect::Ask(_, HomeRequest::Answer { .. }));
+        assert!(sent.iter().any(answer), "{cols}x{rows}");
+        assert!(text(&mut screen).contains("✓ All clear"), "{cols}x{rows}");
+        assert_eq!(
+            screen.focus,
+            Which::Prompt,
+            "nothing there is for the keyboard"
+        );
+        assert_eq!(below(&mut screen), before, "{cols}x{rows}");
+        screen.clock(sample::NOW + 2, 0);
+        assert!(!text(&mut screen).contains("All clear"), "{cols}x{rows}");
+        assert!(below(&mut screen)[0].0 <= before[0].0, "{cols}x{rows}");
+    }
+}
+
 #[test]
 fn tapping_either_line_of_the_stopped_paste_notice_restores_enter() {
     for cols in [40, 60, 80] {

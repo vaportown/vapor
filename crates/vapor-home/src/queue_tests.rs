@@ -403,15 +403,87 @@ fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     let redis = answer("store", Given::One("0".into()));
     let keys = [Code::Tab, Code::Tab, Code::Left, Code::Left, Code::Enter];
     assert_eq!(press(&mut queue, &all, &keys), redis);
-    assert!(queue.lines(&all, &cx(WIDE)).is_empty());
+    assert_eq!(heading(&queue, &all, WIDE), "✓ All clear");
+    assert_eq!(queue.changes_at(NOW), Some(NOW + CLEAR));
 
     // An answer that got lost must not hide its item for good. Nobody may press a key by then,
     // so the loop has to know when to draw it again.
     let mut after = cx(WIDE);
     after.now += HIDE;
-    assert!(!queue.lines(&all, &after).is_empty());
-    assert_eq!(queue.changes_at(NOW), Some(after.now));
+    assert!(queue.lines(&all, &after).iter().any(|line| line.asks));
+    assert_eq!(queue.changes_at(NOW + CLEAR), Some(after.now));
     assert_eq!(queue.changes_at(after.now), None);
+}
+
+#[test]
+fn all_clear_stands_for_a_moment_after_the_last_answer_from_here() {
+    let mut all = home([keys()]);
+    all.sessions = sample::busy().sessions;
+    let working = |count| {
+        let mut home = all.clone();
+        let states = (0..).map(|n| match n < count {
+            true => SessionState::Working,
+            false => SessionState::Done,
+        });
+        for (session, state) in home.sessions.iter_mut().zip(states) {
+            session.state = state;
+        }
+        home
+    };
+    let mut queue = entered(&all);
+    let rows = queue.lines(&all, &cx(WIDE)).len();
+    assert!(matches!(
+        press(&mut queue, &all, &[Code::Enter]),
+        Did::And(Then::Ask(_))
+    ));
+    let clear = [
+        (0, "✓ All clear"),
+        (1, "✓ All clear · 1 session working"),
+        (4, "✓ All clear · 4 sessions working"),
+    ];
+    for (count, words) in clear {
+        assert_eq!(heading(&queue, &working(count), WIDE), words);
+    }
+    let at = |seconds| Cx {
+        now: NOW + seconds,
+        ..cx(WIDE)
+    };
+    // The daemon takes the item away meanwhile.
+    let empty = home([]);
+    queue.changed(&empty, &at(0));
+    for seconds in [0, 1] {
+        let left = queue.lines(&empty, &at(seconds));
+        assert_eq!(left.len(), rows, "what stands below stays where it is");
+        assert!(left.iter().all(|line| line.text().trim().is_empty()));
+    }
+    // The clock of the machine can be set back, too.
+    for at in [at(CLEAR), Cx { now: 1, ..at(0) }] {
+        assert!(queue.lines(&empty, &at).is_empty());
+        assert!(queue.head(&empty, &at).is_none());
+    }
+
+    // Another request has the heading at once.
+    let other = home([store()]);
+    queue.changed(&other, &at(0));
+    assert!(heading(&queue, &other, WIDE).starts_with("! Needs you · 1"));
+
+    // Someone answers in the pane, or the daemon refuses.
+    let mut queue = entered(&all);
+    queue.changed(&empty, &at(0));
+    assert!(queue.head(&empty, &at(0)).is_none());
+    let mut queue = entered(&all);
+    press(&mut queue, &all, &[Code::Enter]);
+    let refused = HomeReply::Refused {
+        why: Refusal::Gone,
+        say: "It's gone.".into(),
+    };
+    let request = HomeRequest::Answer {
+        need: "keys".into(),
+        seen: all.needs[0].seen.clone(),
+        given: Given::One("allow_once".into()),
+    };
+    queue.reply_to(&request, refused, &empty, &at(0));
+    assert!(queue.head(&empty, &at(0)).is_none());
 }
 
 #[test]
@@ -722,9 +794,10 @@ fn the_highlight_opens_each_item_on_its_way() {
     home.needs.splice(0..0, new);
     queue.changed(&home, &cx);
     let drawn = drawn(queue.lines(&home, &cx));
-    let above = " ? New · May I? |Cdx · 4m\n";
-    let at = format!("{above}{above}>! Rotate the signing keys |Cdx · 4m\n");
-    assert!(drawn.starts_with(&at), "{drawn}");
+    let at = " ? New · May I? |Cdx · 4m\n>! Rotate the signing keys |Cdx · 4m\n";
+    assert!(drawn.starts_with(at), "{drawn}");
+    let next = "\n ? Add rate limits · Which store should hold the counters? |Cdx · 4m";
+    assert!(drawn.ends_with(next), "{drawn}");
 }
 
 #[test]
@@ -1062,6 +1135,37 @@ fn a_risky_request_has_no_answer_one_key_away() {
     read(&mut queue, &long, &cx(WIDE));
     assert_eq!(press(&mut queue, &long, &[Code::Enter]), say(CHOOSE));
     assert_eq!(press(&mut queue, &long, &[Code::Right, Code::Enter]), allow);
+}
+
+#[test]
+fn a_long_title_goes_on_in_a_second_row_unless_the_preview_has_it() {
+    let long = |from: &str| Need {
+        from: from.into(),
+        ..store()
+    };
+    let begins = |need: Need, cx: &Cx, rows| {
+        let home = home([need]);
+        let queue = entered(&home);
+        drawn(queue.lines(&home, cx).into_iter().take(rows).collect())
+    };
+    let limits = "Add rate limits to every endpoint of the public API";
+    let phone = "\
+>? Add rate limits to every |4m
+   endpoint of the public API";
+    assert_eq!(begins(long(limits), &cx(PHONE), 2), phone);
+    let words = "Add rate limits to every endpoint of the public API, then write down \
+        what each of them allows, and tell the teams that call it";
+    let two = "\
+>? Add rate limits to every endpoint of the |Cdx · 4m
+   public API, then write down what each of them allows,…";
+    assert_eq!(begins(long(words), &cx(56), 2), two);
+    let one = ">? Add rate limits to every endpoint of the p… |Cdx · 4m";
+    assert_eq!(begins(long(words), &column(20), 1), one);
+    // One word without a break, and one letter.
+    let word = "x".repeat(60);
+    let broken = begins(long(&word), &cx(PHONE), 2);
+    assert_eq!(broken.matches('x').count(), 60, "{broken}");
+    assert_eq!(begins(long("a"), &cx(PHONE), 1), ">? a |Cdx · 4m");
 }
 
 #[test]

@@ -13,8 +13,8 @@ use crate::cursor::{Field, Typed};
 use crate::fit::{self, Token};
 use crate::tiles;
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, Form, From, Ground, Head, Key, Line, Part, Piece, Stick, Tap,
-    Then, Tone, Which, age, cut, wrap,
+    CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Key, Line, Part, Piece, Stick,
+    Tap, Then, Tone, Which, age, cut, wrap,
 };
 use serde_json::Value;
 use std::borrow::Cow;
@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
     Answer, Client, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal,
-    Reply, Secs,
+    Reply, Secs, Session, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -52,6 +52,8 @@ const WRITTEN: u16 = 4;
 /// An answer that went out hides its item for this many seconds at most. The daemon takes the
 /// item away long before, and an item must never stay hidden when it still waits.
 const HIDE: Secs = 10;
+/// "All clear" stands for one second and what was left of the one before.
+const CLEAR: Secs = 2;
 /// After an answer that opened a window. Without it, the item looks as if nothing had happened.
 const GOES_ON: &str = "The item goes away when it's done.";
 /// For an item that no single key may answer.
@@ -89,6 +91,9 @@ pub struct Queue {
     later: Vec<(String, String)>,
     /// When the askers stop waiting that have an end.
     ends: Vec<Secs>,
+    /// The last item was answered here. Until this time the heading says so, above as many
+    /// empty rows as the item had.
+    clear: Option<(Secs, usize)>,
 }
 
 /// The place in an answer survives even if the next program cannot read the old feed.
@@ -149,11 +154,11 @@ impl Shown<'_> {
     }
 
     /// Its rows in the queue, without what the person types.
-    fn height(&self, cx: &Cx) -> usize {
+    fn height(&self, home: &Home, cx: &Cx) -> usize {
         let text = self.text.len();
         let text = if self.cut { text.min(START + 1) } else { text };
         let answers = pills(self.need, &self.choices, None, &[], cx).len();
-        1 + held(self.need, cx).len() + text + answers
+        open_title(self.need, home, cx, 2).len() + held(self.need, cx).len() + text + answers
     }
 }
 
@@ -528,14 +533,28 @@ fn title(need: &Need, words: Vec<Token>, who: Token, cx: &Cx) -> Line {
     }
 }
 
-/// The title of the open item.
-fn open_title(need: &Need, home: &Home, cx: &Cx) -> Line {
+/// The title of the open item, in one row or two. The preview has all of a long one.
+fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     let least = need.from.width().min(TITLE);
     let words = Token::title(Tone::Title, &need.from, least).gap(" ");
-    Line {
+    let mut lines = vec![Line {
         asks: true,
         ..title(need, vec![words], who(need, home), cx)
+    }];
+    let cut = lines[0].left.iter_mut().find_map(|piece| match piece {
+        Piece::Text { text, tone, .. } if *tone == Tone::Title => Some(text),
+        _ => None,
+    });
+    let cut = cut.filter(|text| text.width() < need.from.width());
+    if let Some(first) = cut.filter(|_| most > 1 && cx.beside.is_none())
+        && let Some(begin) = wrap(&need.from, first.width(), 0).into_iter().next()
+        && let Some(rest) = need.from.strip_prefix(&*begin)
+        && let Some(rest) = tiles::start(rest.trim_start(), cx.width.into(), 1).pop()
+    {
+        *first = begin;
+        lines.push(row(need, Piece::new(Tone::Title, rest)));
     }
+    lines
 }
 
 /// An item that isn't open: its title, and its first words where there is room.
@@ -679,6 +698,13 @@ impl Queue {
         self.finished.front_mut().map(|(_, field)| field)
     }
 
+    /// The empty rows under "All clear", while it stands.
+    fn clear(&self, cx: &Cx) -> Option<usize> {
+        let (until, rows) = self.clear?;
+        // The clock of the machine can be set back.
+        (cx.now < until && cx.now + CLEAR >= until).then_some(rows)
+    }
+
     /// Whether the daemon has an answer to this item that `opens` a window, or one that doesn't.
     fn is_sent(&self, need: &Need, opens: bool, cx: &Cx) -> bool {
         let mut sent = self.sent.iter();
@@ -739,7 +765,7 @@ impl Queue {
             let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
                 shown.cut = true;
-            } else if long > SHORT || shown.height(cx) > cx.rows.into() {
+            } else if long > SHORT || shown.height(home, cx) > cx.rows.into() {
                 shown.cut = true;
                 shown.choices = choices(need, Some(long));
             }
@@ -766,7 +792,9 @@ impl Queue {
             .room
             .map_or(0, |room| usize::from(room).saturating_sub(rows));
         let most = 1 + free.saturating_sub(cx.tall.into()).max(few);
-        let end = count.min(most).max(at + 1);
+        // The one after it stays in view, as long as there is one.
+        let last = at + 1 + usize::from(most > 1);
+        let end = count.min(last.max(most));
         end.saturating_sub(most)..end
     }
 
@@ -812,6 +840,10 @@ impl Queue {
         }
         let version = version(need);
         self.refused.remove(&version);
+        let rows = match self.open || self.page.is_some() {
+            true => 0,
+            false => self.full(shown, true, home, cx).len(),
+        };
         self.sent.push(Sent {
             version,
             from: need.from.clone(),
@@ -821,6 +853,8 @@ impl Queue {
             field: None,
         });
         if !opens {
+            let last = self.items(home, cx).is_empty();
+            self.clear = last.then_some((cx.now + CLEAR, rows));
             self.stand(self.index, home, cx);
         }
         ask(HomeRequest::Answer {
@@ -844,7 +878,7 @@ impl Queue {
                     choices: choices(need, None),
                     on: None,
                 };
-                let fits = all.height(cx) <= usize::from(cx.rows);
+                let fits = all.height(home, cx) <= usize::from(cx.rows);
                 self.page = Some((if fits { shown.text.len() } else { 0 }, cx.width));
                 self.on = None;
             }
@@ -959,10 +993,8 @@ impl Queue {
     /// The open item, with its choices. `here` is whether it has the highlight.
     fn full(&self, shown: &Shown<'_>, here: bool, home: &Home, cx: &Cx) -> Vec<Line> {
         let need = shown.need;
-        let mut lines = vec![Line {
-            marked: here,
-            ..open_title(need, home, cx)
-        }];
+        let mut lines = open_title(need, home, cx, 2);
+        lines[0].marked = here;
         lines.extend(held(need, cx));
         let all = shown.text.len();
         let alone = matches!(shown.choices[0], Choice::ShowAll(_));
@@ -1012,10 +1044,8 @@ impl Queue {
     fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
         let shown = self.shown(need, home, cx);
         let at = self.reads(&shown, cx).unwrap_or(0);
-        let mut lines = vec![Line {
-            stick: Stick::Top,
-            ..open_title(need, home, cx)
-        }];
+        let mut lines = open_title(need, home, cx, 1);
+        lines[0].stick = Stick::Top;
         let name = rows(need, cx);
         lines.extend(held(need, cx).into_iter().map(|line| Line {
             key: format!("{name} held"),
@@ -1095,7 +1125,13 @@ impl Part for Queue {
         let items = self.items(home, cx);
         let at = self.current(&items);
         let Some(need) = items.get(at) else {
-            return Vec::new();
+            // What stands below moves up only once, together with these words.
+            let row = Line {
+                key: HEAD.into(),
+                form: Form::Title,
+                ..Line::blank()
+            };
+            return vec![row; self.clear(cx).unwrap_or(0)];
         };
         if self.page.is_some() {
             return self.alone(need, home, cx);
@@ -1126,8 +1162,21 @@ impl Part for Queue {
         // An answer to an earlier question is still there, and closes before anything else.
         let ended = self.finished().is_some();
         if items.is_empty() {
-            let own = ended || self.waiting(home).is_some();
-            return own.then_some(head);
+            if ended || self.waiting(home).is_some() {
+                return Some(head);
+            }
+            self.clear(cx)?;
+            let working = |session: &&Session| session.state == SessionState::Working;
+            let working = home.sessions.iter().filter(working).count();
+            let words = |words| Token::new(Tone::Dim, format!("{working} {words}"));
+            let working = match working {
+                0 => Token::none(),
+                1 => words("session working"),
+                _ => words("sessions working"),
+            };
+            let clear = Token::new(Tone::Good, "All clear");
+            let sign = Piece::new(Tone::Good, "✓");
+            return Some(Head::about(sign, vec![clear, working.or(1, "")]));
         }
         let count = Token::new(Tone::Name, items.len().to_string());
         let kinds = |short, most| kinds(&items, short, most);
@@ -1560,7 +1609,8 @@ impl Part for Queue {
             0..60 => now + 1,
             left => now + left % 60 + 1,
         });
-        back.chain(ends).filter(|at| *at > now).min()
+        let clear = self.clear.map(|(until, _)| until);
+        back.chain(ends).chain(clear).filter(|at| *at > now).min()
     }
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
@@ -1585,6 +1635,7 @@ impl Part for Queue {
             }
             return Did::Done;
         };
+        self.clear = None;
         // A refusal belongs to the version we sent, even if its ID has been reused.
         let say = if let Some(index) = sent {
             let sent = self.sent.remove(index);
