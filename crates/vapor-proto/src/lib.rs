@@ -15,7 +15,6 @@ pub mod pool_governor;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
-pub mod session_views;
 
 pub use messaging_shepherd::{
     ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,

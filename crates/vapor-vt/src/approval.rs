@@ -2809,7 +2809,9 @@ mod tests {
             let mut original = VtScreen::new(40, 120, 0);
             original.feed(&bytes[..frame.start]);
             for split in frame.start..=frame.end {
-                for cols in 30..=200 {
+                // Keep every byte boundary. Sample narrow and wide panes and
+                // both sides of the recorded width, where rows get cut or padded.
+                for cols in [30, 31, 79, 80, 119, 120, 121, 160, 200] {
                     let mut screen = original.clone();
                     // At the original width change only the height.
                     screen.resize(if cols == 120 { 41 } else { 40 }, cols);

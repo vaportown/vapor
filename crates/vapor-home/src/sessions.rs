@@ -533,12 +533,27 @@ impl Sessions {
     fn session(&self, draw: &Draw, session: &Session, edges: (bool, bool), rows: &mut Vec<Row>) {
         let id = &*session.id;
         let tap = Some(Tap(format!("open {id}")));
+        let right = self.right(draw, session);
+        let mut under = match draw.each {
+            Some(1) => Vec::new(),
+            _ => self.under(draw, session),
+        };
         let mut title = vec![Piece::state(session.state), Piece::new(Tone::Text, " ")];
-        title.extend(
-            self.searched(Marked::default(), session, &session.title, Text::Title)
-                .pieces(Tone::Title, usize::MAX),
-        );
-        let mut line = Line::new(id, title).right(self.right(draw, session));
+        if draw.each == Some(2) && under.is_empty() {
+            // As in a tile, a long title goes on where nothing else stands.
+            let used = right.iter().map(Piece::width).sum::<usize>() + 4;
+            let room = usize::from(draw.cx.width).saturating_sub(used).max(8);
+            let rows = tiles::start(&session.title, room, 2).into_iter();
+            let mut rows = rows.map(|row| Piece::new(Tone::Title, row));
+            title.extend(rows.next());
+            under.extend(rows);
+        } else {
+            title.extend(
+                self.searched(Marked::default(), session, &session.title, Text::Title)
+                    .pieces(Tone::Title, usize::MAX),
+            );
+        }
+        let mut line = Line::new(id, title).right(right);
         line.tap = tap.clone();
         line.edge = match edges {
             (false, false) => None,
@@ -552,11 +567,7 @@ impl Sessions {
             self.chapter_rows(draw, session, edge, rows);
             return;
         }
-        let under = match draw.each {
-            Some(1) => return,
-            _ => self.under(draw, session),
-        };
-        if draw.each.is_some() || !under.is_empty() {
+        if draw.each == Some(2) || !under.is_empty() {
             let mut line = Line::new(id, under);
             (line.indent, line.tap, line.edge) = (2, tap, edge);
             rows.push((None, line));
@@ -693,7 +704,10 @@ impl Sessions {
         let off = wrap(OFF, width.saturating_sub(YES.len()), 0);
         let mut lines: Vec<_> = off.into_iter().map(say).collect();
         if self.at == Item::Offer && self.explains() {
-            lines.extend(wrap(&means(home), width, 0).into_iter().map(say));
+            lines.extend(wrap(&means(home), width, 0).into_iter().map(|text| Line {
+                asks: true,
+                ..say(text)
+            }));
             lines.push(line(Piece::new(Tone::On, YES)));
         } else {
             lines[0].right = vec![Piece::new(Tone::Text, YES.trim())];
@@ -736,6 +750,10 @@ impl Sessions {
     /// pane only the loop knows what stands there, so it does this.
     fn settle(&mut self, by_key: bool, home: &Home, cx: &Cx) {
         if cx.tiles {
+            // Until the loop finds another tile, Enter must have nothing to open.
+            if !self.stands(home) {
+                self.at = Item::Count;
+            }
             return;
         }
         let items = self.items(home, cx);
@@ -746,6 +764,18 @@ impl Sessions {
             None => self.index,
         };
         self.go(to, &items);
+    }
+
+    /// Whether there is a tile for what has the highlight.
+    fn stands(&self, home: &Home) -> bool {
+        let sections = self.sections(home);
+        let mut sessions = sections.iter().flat_map(|section| &section.sessions);
+        match &self.at {
+            Item::Count => true,
+            Item::Head(head) => sections.iter().any(|section| section.head == *head),
+            Item::Session(id) | Item::Chapter(id, _) => sessions.any(|session| session.id == *id),
+            Item::Offer => self.offers(home),
+        }
     }
 
     /// Searches every session again.
@@ -869,9 +899,11 @@ impl Sessions {
             return self.write(key, home, cx);
         }
         let items = self.items(home, cx);
-        // In a wide pane the highlight has no number, and the pane may have been one.
-        if let Some(here) = items.iter().position(|item| *item == self.at) {
-            self.index = here;
+        // The pane may have been a wide one, where the highlight has no number, and could be on
+        // a session that the list doesn't show.
+        match items.iter().position(|item| *item == self.at) {
+            Some(here) => self.index = here,
+            None => self.at = Item::Count,
         }
         // Most sessions take two rows.
         let page = usize::from(cx.rows / 2).max(1);
@@ -1005,7 +1037,7 @@ impl Part for Sessions {
         if self.open {
             self.look(home);
         }
-        if self.open || cx.room.is_some() {
+        if self.open || cx.tiles || cx.room.is_some() {
             self.settle(false, home, cx);
         }
     }
