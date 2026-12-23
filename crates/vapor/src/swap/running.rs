@@ -13,7 +13,8 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Effort, Family};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::claude_running::Running;
-use vapor_providers::{codex_running, manager_turn, model_cache};
+use vapor_providers::model_cache::{self, Lists};
+use vapor_providers::{codex_running, manager_turn};
 
 /// How much of a record one look reads while the client runs. A record can be hundreds
 /// of megabytes, and the terminal must not wait for it.
@@ -59,6 +60,10 @@ pub(crate) struct Kept {
     model: Option<String>,
     effort: Option<String>,
     ultracode: Option<bool>,
+    /// What runs in their place on a login that lacks the release or the level. The session
+    /// has its own again on the next login that offers them.
+    older: Option<String>,
+    lower: Option<String>,
 }
 
 /// Reads one conversation's record as the client adds to it.
@@ -194,17 +199,17 @@ impl Kept {
     }
 
     pub(crate) fn model(&self) -> Option<&str> {
-        self.model.as_deref()
+        self.older.as_deref().or(self.model.as_deref())
     }
 
     pub(crate) fn effort(&self) -> Option<&str> {
-        self.effort.as_deref()
+        self.lower.as_deref().or(self.effort.as_deref())
     }
 
     /// Takes what is newer over what was known. What it doesn't say stays.
     pub(super) fn over(&mut self, newer: &Self) {
-        self.model = newer.model.clone().or(self.model.take());
-        self.effort = newer.effort.clone().or(self.effort.take());
+        self.model = newer.model().map(str::to_owned).or(self.model.take());
+        self.effort = newer.effort().map(str::to_owned).or(self.effort.take());
     }
 
     /// Fills in from a record what isn't known otherwise.
@@ -223,10 +228,17 @@ impl Kept {
         self.ultracode == Some(true)
     }
 
-    /// Takes what a record says over what was known. What it doesn't say stays.
+    /// Takes what a record says over what was known. What it doesn't say stays. What runs
+    /// only because the login has no more is nobody's choice.
     pub(super) fn take_in(&mut self, found: &Running) {
-        self.model = found.model.clone().or(self.model.take());
-        self.effort = found.effort.clone().or(self.effort.take());
+        let take = |found: &Option<String>, own: &mut Option<String>, less: &mut Option<String>| {
+            if found.is_some() && *found != *own && *found != *less {
+                own.clone_from(found);
+                *less = None;
+            }
+        };
+        take(&found.model, &mut self.model, &mut self.older);
+        take(&found.effort, &mut self.effort, &mut self.lower);
         self.ultracode = found.ultracode.or(self.ultracode);
     }
 
@@ -247,21 +259,74 @@ impl Kept {
         Some(Started { family, effort })
     }
 
-    /// Drops a level that the model the client is about to run doesn't have.
-    pub(super) fn within(&mut self, levels: &[Effort]) {
-        let has = |word: &String| levels.iter().any(|level| level.name() == word);
-        self.effort = self
-            .effort
-            .take()
-            .filter(|word| word == AUTO || levels.is_empty() || has(word));
+    /// An exact release from the conversation takes precedence over a newer release
+    /// that would lower the effort.
+    pub(super) fn fits(&self, login: &AccountId, lists: &Lists, wanted: &Started) -> bool {
+        self.model.as_deref().is_some_and(|model| {
+            vapor_core::choice::release(model).is_some()
+                && !lists.lacks(login, model)
+                && wanted.effort.is_none_or(|level| {
+                    lists
+                        .offer(login, wanted.family)
+                        .is_some_and(|o| o.efforts.contains(&level))
+                })
+        })
+    }
+
+    /// Remember a shortfall even before the first reply, which will name only what ran.
+    pub(super) fn first_fallback(
+        wanted: &Started,
+        login: &AccountRecord,
+        lists: &Lists,
+    ) -> Option<Self> {
+        // Antigravity encodes effort in the model ID and has no record to follow.
+        if login.provider == ProviderKind::Antigravity {
+            return None;
+        }
+        let mut first = Self {
+            model: Some(lists.newest(wanted.family)?.release.clone()),
+            effort: wanted.effort.map(|level| level.name().to_owned()),
+            ..Self::default()
+        };
+        first.fit(login.provider, &login.id, lists);
+        (first.older.is_some() || first.lower.is_some()).then_some(first)
+    }
+
+    pub(super) fn fallback(&self) -> Option<String> {
+        match (self.older.as_deref(), self.lower.as_deref()) {
+            (Some(model), Some(level)) => Some(format!("{model} at {level} effort")),
+            (Some(model), None) => Some(model.to_owned()),
+            (None, Some(level)) => Some(format!("{level} effort")),
+            (None, None) => None,
+        }
+    }
+
+    /// Looks up what this login has in place of a release or a level that it lacks.
+    pub(super) fn fit(&mut self, kind: ProviderKind, login: &AccountId, lists: &Lists) {
+        (self.older, self.lower) = (None, None);
+        let Some(own) = self.started(kind) else {
+            return;
+        };
+        let Some(offer) = lists.offer(login, own.family) else {
+            return;
+        };
+        let has = Self::of(kind, &offer.args(own.effort));
+        if let Some(model) = &self.model
+            && lists.lacks(login, model)
+        {
+            self.older = has.model;
+        }
+        if own.effort.is_some() && has.effort != self.effort {
+            self.lower = Some(has.effort.unwrap_or_else(|| AUTO.into()));
+        }
     }
 
     /// Leaves out what the person's own options already set.
     pub(super) fn unless_set_by(mut self, kind: ProviderKind, args: &[String]) -> Self {
         for (_, _, is_model) in settings(kind, args) {
             match is_model {
-                true => self.model = None,
-                false => (self.effort, self.ultracode) = (None, None),
+                true => (self.model, self.older) = (None, None),
+                false => (self.effort, self.lower, self.ultracode) = (None, None, None),
             }
         }
         self
@@ -270,15 +335,15 @@ impl Kept {
     /// Puts these settings in `args`, in place of any that are there.
     pub(super) fn apply(&self, kind: ProviderKind, args: &mut Vec<String>) {
         // A word from the record goes on a command line only if the client has that level.
-        let effort = self.effort.as_deref().filter(|word| match kind {
+        let effort = self.effort().filter(|word| match kind {
             ProviderKind::Claude => {
                 [AUTO, "low", "medium", "high", "xhigh", "max", "ultracode"].contains(word)
             }
-            _ => Effort::ALL.iter().any(|level| level.name() == *word),
+            _ => *word == AUTO || Effort::ALL.iter().any(|level| level.name() == *word),
         });
         for (start, words, is_model) in settings(kind, args).into_iter().rev() {
             let kept = if is_model {
-                self.model.is_some()
+                self.model().is_some()
             } else {
                 effort.is_some()
             };
@@ -287,8 +352,8 @@ impl Kept {
             }
         }
         let mut new = Vec::new();
-        if let Some(model) = &self.model {
-            new.extend(["--model".to_owned(), model.clone()]);
+        if let Some(model) = self.model() {
+            new.extend(["--model".to_owned(), model.to_owned()]);
         }
         if let Some(effort) = effort.filter(|word| *word != AUTO) {
             match kind {
@@ -386,7 +451,7 @@ mod tests {
         Kept {
             model: Some(model.into()),
             effort: Some(effort.into()),
-            ultracode: None,
+            ..Kept::default()
         }
     }
 
@@ -434,6 +499,55 @@ mod tests {
             assert_eq!(args, words("--effort max --settings {\"ultracode\":true}"));
             kept = Kept::of(ProviderKind::Claude, &args);
         }
+    }
+
+    // [prompt.newest]
+    #[test]
+    fn a_login_that_has_less_changes_nothing_for_the_next_one() {
+        let answer = |release: &str, efforts: &[&str]| {
+            serde_json::json!({
+                "folder": "", "program": "", "asked": 1, "read": 1, "offers": [
+                    {"login": "", "family": "opus", "release": release, "efforts": efforts}
+                ]
+            })
+        };
+        let lists: Lists = serde_json::from_value(serde_json::json!({
+            "claude:less": answer("claude-opus-5-5", &["low", "high"]),
+            "claude:fixed": answer("claude-opus-5-6", &[]),
+            "claude:all": answer("claude-opus-5-6", &["low", "high", "max"]),
+        }))
+        .unwrap();
+        let launch = |kept: &mut Kept, login: &str| {
+            let mut args = Vec::new();
+            kept.fit(ProviderKind::Claude, &AccountId(login.into()), &lists);
+            kept.apply(ProviderKind::Claude, &mut args);
+            args.join(" ")
+        };
+        let says = |model: &str, effort: &str| Running {
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+            ultracode: None,
+        };
+        let (all, less) = (
+            "--model claude-opus-5-6 --effort max",
+            "--model claude-opus-5-5 --effort high",
+        );
+        let mut own = kept("claude-opus-5-6", "max");
+        assert_eq!(launch(&mut own, "claude:fixed"), "--model claude-opus-5-6");
+        assert_eq!(launch(&mut own, "claude:all"), all);
+        for _ in 0..2 {
+            assert_eq!(launch(&mut own, "claude:less"), less);
+            own.take_in(&says("claude-opus-5-5", "high"));
+            assert_eq!(launch(&mut own, "claude:all"), all);
+        }
+        // The same words are a choice when the person comes back to them.
+        launch(&mut own, "claude:less");
+        own.take_in(&says("claude-fable-5-5", "low"));
+        own.take_in(&says("claude-opus-5-5", "high"));
+        assert_eq!(launch(&mut own, "claude:all"), less);
+        // Claude chooses the level after `/effort auto`, on every login.
+        let mut auto = kept("claude-opus-5-6", AUTO);
+        assert_eq!(launch(&mut auto, "claude:less"), "--model claude-opus-5-5");
     }
 
     #[test]
@@ -490,9 +604,6 @@ mod tests {
         let mut args = words("--effort high");
         kept("claude-opus-5-6", "enormous").apply(ProviderKind::Claude, &mut args);
         assert_eq!(args, words("--effort high --model claude-opus-5-6"));
-        let mut low = kept("claude-opus-5-6", "max");
-        low.within(&[Effort::Low]);
-        assert_eq!(low.effort(), None);
         let said = |text: &str| {
             effort_auto(&format!(
                 "{{\"type\":\"user\",\"message\":{{\"content\":\"<local-command-stdout>{text}\"}}}}"
@@ -514,9 +625,8 @@ mod tests {
             kept("claude-fable-5-5", "high")
                 .unless_set_by(ProviderKind::Claude, &words("--model opus")),
             Kept {
-                model: None,
                 effort: Some("high".into()),
-                ultracode: None
+                ..Kept::default()
             }
         );
         assert_eq!(

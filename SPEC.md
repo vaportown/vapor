@@ -25,7 +25,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - One Enter starts one session, even when the reply is lost. `[prompt.start-once]`
 - Tab opens a board of every client, model, and effort level, and a wide window shows beside it what the chosen model has left. `[prompt.board]`
 - A known name after `@` selects a client, model, effort, folder, or mission, and unknown names stay in the prompt. `[prompt.names]`
-- A model's name means its newest release, and a start that gets an older one or a lower effort says so. `[prompt.newest]`
+- A model's name means its newest release. Vapor tries logins with that release and the chosen effort first, and tells you if it starts with an older release or lower effort. `[prompt.newest]`
 - Until you save a default, it is Claude's Opus, or the first model of a client that you have. `[prompt.default]`
 - Vapor runs the model you picked, and never chooses one from the words in the prompt. `[prompt.your-model]`
 - Enter on a model that is used up says when it returns and starts nothing. `[prompt.used-up]`
@@ -66,7 +66,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - One start opens one pane, even after a crash. `[missions.start-once]`
 - A mission's workers can run on any client. Its manager needs a login of Claude Code, Codex, or Antigravity. `[missions.any-client]`
 - While a mission is active, the last login with room keeps 10% for managers until an hour before its reset, and a session uses that only after you press Enter in it. `[missions.reserve]`
-- When every login is empty, missions wait and go on at the first reset. `[missions.wait]`
+- When every login is empty, missions wait and go on at the first reset, and one item in the queue says so when that takes hours. `[missions.wait]`
 - A paused or archived mission starts nothing. `[missions.stop]`
 
 ## Usage
@@ -75,7 +75,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - The forecast counts only resets that are scheduled or that Vapor claims by itself. `[usage.forecast]`
 - Logins are grouped by client with the soonest reset first, and Vapor uses them in that order. One with at most a tenth of its five-hour limit left comes last. `[usage.order]`
 - Each login shows what is left, when it resets, and its speed over three hours, or why it can't be used. `[usage.login]`
-- Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. `[usage.actions]`
+- Opening a login shows the actions available for it, such as signing in, setting or lifting a hold, claiming a reset, switching logins, or removing it. One that was full when it was put on hold asks to come off hold once it has room. `[usage.actions]`
 - With no login set up, the steps to add one take the place of these rows, and the prompt keeps its text. `[usage.first-run]`
 
 ## Behind the screen

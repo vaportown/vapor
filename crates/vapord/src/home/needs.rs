@@ -45,6 +45,14 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         return Vec::new();
     };
     let mut rows = db.needs_you().unwrap_or_default();
+    // While no login has room, sessions wait and go on by themselves. One item speaks for all of
+    // them when that takes hours.
+    let waits = |row: &NotificationRow| {
+        row.content.need == Asks::Limit && row.content.refs.session.is_some()
+    };
+    if rows.iter().any(waits) && super::usage::all_empty(state) {
+        rows.retain(|row| !waits(row));
+    }
     let priority = |row: &NotificationRow| {
         (
             row.life.snoozed_until,

@@ -353,6 +353,7 @@ mod tests {
         account.usage.as_mut().unwrap().weekly = Some(window(10_000, Some(90_000)));
         account.readiness = AccountReadiness::Ready;
         assert!(account_limit(&account, 100));
+        assert!(!limit_is_a_guess(&account, 100), "it is in no pause");
         assert!(!account_limit(&account, 90_000));
         assert_eq!(lifts_at(&account.readiness), None);
         assert_eq!(

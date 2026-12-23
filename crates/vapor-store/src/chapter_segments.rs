@@ -1,9 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A session can change its conversation: another client goes on with the work, the client
-//! makes a copy for another login, or the person clears it. This keeps which conversations it
-//! had before, so that the screen can show the chapters of all of them. It keeps only their ids.
+//! A session can switch clients, copy a conversation to another login, or start fresh.
+//! Keep the earlier conversation IDs so the screen can show their chapters. The Trail
+//! reader checks each source and its history exclusions when someone requests it.
 
 use crate::{SqliteConn, VaporStore, get_task_locked, history::chapter_binding_from};
 use serde::{Deserialize, Serialize};
