@@ -87,7 +87,7 @@ fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<N
     let mut need = Need {
         id: row.id.clone(),
         kind: kind(content.need),
-        from: from(db, content, task.as_ref(), mission.as_deref()),
+        from: from(state, db, content, task.as_ref(), mission.as_deref()),
         client: task.as_ref().map(client),
         session: refs.session.clone(),
         mission,
@@ -129,6 +129,7 @@ fn kind(need: Option<Asks>) -> NeedKind {
 }
 
 fn from(
+    state: &DaemonState,
     db: &VaporStore,
     content: &Content,
     task: Option<&TaskRecord>,
@@ -139,7 +140,7 @@ fn from(
         let id = content.refs.harness.as_deref()?;
         Some(id.split_once(':').map_or(id, |(_, name)| name).to_owned())
     };
-    task.map(|task| task.title.clone())
+    task.map(|task| super::sessions::title(state, task))
         .or_else(mission)
         .or_else(login)
         .unwrap_or_else(|| "Vapor".into())

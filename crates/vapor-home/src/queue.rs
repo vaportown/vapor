@@ -94,13 +94,9 @@ fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 
-/// The session that an item is about, or the chat of its mission.
-fn session<'a>(need: &'a Need, home: &'a Home) -> Option<&'a str> {
-    need.session.as_deref().or_else(|| {
-        let mission = need.mission.as_deref()?;
-        let mission = home.missions.iter().find(|m| m.id == mission)?;
-        mission.chat.as_deref()
-    })
+/// What to open for an item. The ID of a mission opens its chat.
+fn session(need: &Need) -> Option<&String> {
+    need.session.as_ref().or(need.mission.as_ref())
 }
 
 /// The whole request.
@@ -113,7 +109,7 @@ fn request(need: &Need, cx: &Cx) -> Vec<String> {
     rows
 }
 
-fn choices(need: &Need, home: &Home, whole: bool) -> Vec<Choice> {
+fn choices(need: &Need, whole: bool) -> Vec<Choice> {
     let mut choices = match &need.reply {
         _ if !whole => vec![Choice::ShowAll],
         Reply::Pane => Vec::new(),
@@ -130,7 +126,7 @@ fn choices(need: &Need, home: &Home, whole: bool) -> Vec<Choice> {
         choices.push(Choice::Send);
     }
     choices.push(Choice::Later);
-    choices.extend(session(need, home).map(|_| Choice::Open));
+    choices.extend(session(need).map(|_| Choice::Open));
     choices
 }
 
@@ -294,12 +290,12 @@ impl Queue {
         self.ticked.clear();
     }
 
-    fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
+    fn shown<'a>(&self, need: &'a Need, cx: &Cx) -> Shown<'a> {
         let mut shown = Shown {
             need,
             text: request(need, cx),
             whole: true,
-            choices: choices(need, home, true),
+            choices: choices(need, true),
             on: 0,
         };
         // The list has a heading and a blank row.
@@ -307,7 +303,7 @@ impl Queue {
         let rows = 1 + shown.text.len() + pills(&shown, None, &[], cx).len();
         if self.page.is_none() && (shown.text.len() > SHORT || rows > room) {
             shown.whole = false;
-            shown.choices = choices(need, home, false);
+            shown.choices = choices(need, false);
         }
         let last = shown.choices.len() - 1;
         let first = if need.reply == Reply::Pane { last } else { 0 };
@@ -350,7 +346,7 @@ impl Queue {
         let need = shown.need;
         match shown.choice() {
             Choice::ShowAll => {
-                let all = choices(need, home, true);
+                let all = choices(need, true);
                 let whole = Shown {
                     choices: all,
                     text: Vec::new(),
@@ -397,9 +393,9 @@ impl Queue {
                 return ask(HomeRequest::Later { need });
             }
             Choice::Open => {
-                if let Some(session) = session(need, home) {
+                if let Some(session) = session(need) {
                     return ask(HomeRequest::Open {
-                        session: session.into(),
+                        session: session.clone(),
                         from: None,
                     });
                 }
@@ -434,8 +430,8 @@ impl Queue {
     }
 
     /// An item in the queue, with its choices.
-    fn full(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
-        let mut shown = self.shown(need, home, cx);
+    fn full(&self, need: &Need, cx: &Cx) -> Vec<Line> {
+        let mut shown = self.shown(need, cx);
         let here = cx.focused && !self.rest;
         let mut title = title(need, cx);
         title.marked = here;
@@ -456,8 +452,8 @@ impl Queue {
 
     /// An item by itself, with all of its request. The loop shows rows with the same key
     /// together, so each page has a key of its own.
-    fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
-        let shown = self.shown(need, home, cx);
+    fn alone(&self, need: &Need, cx: &Cx) -> Vec<Line> {
+        let shown = self.shown(need, cx);
         let row = self.reads(&shown, cx).unwrap_or(0);
         let mut title = title(need, cx);
         title.stick = Stick::Top;
@@ -491,14 +487,14 @@ impl Part for Queue {
             return Vec::new();
         };
         if self.page.is_some() {
-            return self.alone(need, home, cx);
+            return self.alone(need, cx);
         }
         let count = |words: String| Line {
             tap: Some(Tap("rest".into())),
             ..Line::new("rest", vec![Piece::new(Tone::Text, words)])
         };
         if !self.open {
-            let mut lines = self.full(need, home, cx);
+            let mut lines = self.full(need, cx);
             if items.len() > 1 {
                 let mut rest = count(needs_you(items.len() - 1, "more "));
                 rest.marked = cx.focused && self.rest;
@@ -512,13 +508,13 @@ impl Part for Queue {
         for (n, need) in items.iter().enumerate() {
             lines.push(Line::blank());
             if n == current {
-                lines.extend(self.full(need, home, cx));
+                lines.extend(self.full(need, cx));
                 continue;
             }
             let first = need.text.lines().next().unwrap_or_default();
             let mut text = Line::new(&need.id, vec![Piece::new(Tone::Text, first)]);
             text.tap = Some(item(need));
-            if need.reply == Reply::Pane && session(need, home).is_some() {
+            if need.reply == Reply::Pane && session(need).is_some() {
                 text.right.push(pill(Choice::Open, need, "Open", false));
             }
             lines.extend([title(need, cx), text]);
@@ -552,7 +548,7 @@ impl Part for Queue {
             }
             return Did::Done;
         }
-        let shown = self.shown(need, home, cx);
+        let shown = self.shown(need, cx);
         let chooses = self.can_choose(&shown, cx);
         if chooses && shown.choice() == Choice::Write {
             // Someone who moved to "Other…" and types means the answer.
@@ -621,7 +617,7 @@ impl Part for Queue {
             return Did::Done;
         }
         for (index, need) in items.iter().enumerate() {
-            let shown = self.shown(need, home, cx);
+            let shown = self.shown(need, cx);
             let hit = |choice: &Choice| target(*choice, need) == tap.0;
             let Some(on) = shown.choices.iter().position(hit) else {
                 continue;
@@ -652,7 +648,7 @@ impl Part for Queue {
                 ..*cx
             };
             if field.tap(tap, cell, &drawn) {
-                let choices = self.shown(need, home, cx).choices;
+                let choices = self.shown(need, cx).choices;
                 self.on = choices.iter().position(|c| *c == Choice::Write);
                 self.writing = true;
                 return Did::Done;
@@ -666,7 +662,7 @@ impl Part for Queue {
         let Some(need) = items.get(self.current(&items)) else {
             return Did::Pass;
         };
-        let shown = self.shown(need, home, cx);
+        let shown = self.shown(need, cx);
         let on = shown.choice() == Choice::Write && self.can_choose(&shown, cx);
         let takes = self.writing || need.reply != Reply::Text;
         if self.rest || !on || !takes {
