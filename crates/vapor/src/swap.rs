@@ -202,19 +202,17 @@ impl PromptDelivery {
             }
             Self::PersonTook { typed: false } => (
                 AttentionKind::Question,
-                "you took over before the handoff was typed. Resume from its file in the terminal scrollback",
+                "you took over before Vapor typed its message. Continue in the terminal",
             ),
             Self::PersonTook { typed: true } => (
                 AttentionKind::Question,
-                "you took over the editor. Review the handoff in the terminal",
+                "you took over the editor. Check the draft before you send it",
             ),
             Self::Refused(refused) => {
                 return Some(BlockedHandoff {
                     since: Instant::now(),
                     kind: AttentionKind::Error,
-                    message: format!(
-                        "Continued on {label}: {refused}. Resume from the handoff file in the terminal scrollback"
-                    ),
+                    message: format!("Continued on {label}: {refused}. Continue in the terminal"),
                 });
             }
             Self::Limited { reason, .. } => {
@@ -1248,6 +1246,9 @@ struct LivePty {
     reported: Option<ReportedStatuses>,
     /// A full reset withdrew screen-based questions since the last supervision pass.
     screen_reset: bool,
+    /// Set while nobody has asked this client for anything since it opened a conversation:
+    /// the number of the person's Enters when it came on the screen. Until then a refusal in
+    /// the conversation is an old one.
     opening_history: Option<u64>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
@@ -1465,7 +1466,7 @@ impl LivePty {
         // Drop the slave handle in the parent so master reads receive EOF when child exits.
         drop(pair.slave);
 
-        Self::assemble(
+        let mut pty = Self::assemble(
             spec,
             account,
             provider,
@@ -1480,7 +1481,10 @@ impl LivePty {
                 collect,
                 index_metadata,
             },
-        )
+        )?;
+        let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
+        pty.opening_history = opens.then_some(0);
+        Ok(pty)
     }
 
     /// Takes over the client a previous copy of this program in this process started, as
@@ -1514,6 +1518,7 @@ impl LivePty {
         pty.review_route = carry.review_route.into();
         pty.resumed = carry.resumed.clone();
         pty.forks = carry.forks;
+        pty.opening_history = carry.only_opened.then_some(0);
         Ok(pty)
     }
 
@@ -1535,7 +1540,13 @@ impl LivePty {
             review_route: self.review_route.into(),
             resumed: self.resumed.clone(),
             forks: self.forks,
+            only_opened: self.only_opened(),
         }
+    }
+
+    /// Whether this client opened a conversation, and nobody has asked it for anything yet.
+    fn only_opened(&self) -> bool {
+        self.opening_history.is_some() && self.enters_written.get() == 0
     }
 
     fn assemble(
@@ -2472,8 +2483,9 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if self.opening_history == Some(self.screen.screen_epoch())
+        if self.only_opened()
             && state == ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+            && vapor_vt::claude_limit_in_history(&self.screen.visible_lines())
         {
             return ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
         }
@@ -4202,6 +4214,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut approver,
                     );
                     context.titles.feed(&chunk);
+                    // The person has asked for something, so a refusal counts from here on.
+                    active
+                        .opening_history
+                        .take_if(|enters| *enters != router.enters());
 
                     view = ScreenView::read(&active);
                     grace_reread_at = None;
@@ -4241,6 +4257,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.drawn_since_resize()
                     {
                         active.skip_handoff = false;
+                        active.opening_history = None;
                         last_work_input = before_selection.generation;
                         if let Some(pending) = &mut pending_handoff {
                             pending.submission = Submission::Submitted;
@@ -5260,6 +5277,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && completed.is_none()
                             && !agy_answer
                     }),
+                    waiting: &window.as_ref().map(|w| w.waiting()).unwrap_or_default(),
                     agy_snapshot: agy_snapshot.as_ref(),
                     forward: prior,
                     checkpoint: limit.checkpoint.as_ref(),
@@ -6951,6 +6969,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|_| active.provider == ProviderKind::Claude)
             .and_then(|path| path.file_stem()?.to_str())
             .filter(|id| claude::is_conversation_id(id))
+            // The client has not written its copy yet. It opened this one.
+            .or(active.resumed.as_deref().filter(|_| !active.forks))
             .map(|id| ResumeConversation {
                 id: id.to_string(),
                 account: active.account.id.clone(),
@@ -6959,6 +6979,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
         let mut anew = false;
+        // Whether the replacement opens the same conversation, which needs no file to read.
+        let mut goes_on = false;
         let input = evidence.input_at_detection;
         let withdraw = |rotation: &mut InPlaceRotation| {
             // No pending lease belongs to the reducer while selection is in flight.
@@ -7221,8 +7243,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // A session that has nothing to do stays with its conversation.
                     let work = !stage::is_recap_prompt(&handoff.continuation_prompt)
                         || !rotation.queued_prompts().is_empty()
+                        || !evidence.waiting.is_empty()
                         || active.keeper.as_ref().is_some_and(|k| k.waits());
-                    let falls_back = work && matches!(next, NextConversation::Running(_));
+                    goes_on = matches!(next, NextConversation::Running(_));
+                    let falls_back = work && goes_on;
                     unopened.retain(|id| *id != lease.account_id);
                     self.next_conversation.replace(next);
                     staged = Some(handoff);
@@ -7420,10 +7444,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::CommitInPlaceSwap {
                     new_epoch,
                     new_lease,
-                    deliver_prompts,
+                    mut deliver_prompts,
                     banner: _,
                 } => {
                     let from_account = active.account.id.clone();
+                    if let Some(bundle) = staged.take_if(|_| goes_on) {
+                        let dir = &self.config.handoff_dir;
+                        let _ =
+                            std::fs::remove_file(stage::handoff_json_path(dir, &bundle.handoff_id));
+                        let text = recap::go_on(&bundle);
+                        deliver_prompts.retain_mut(|prompt| {
+                            let word_to_go_on = prompt.id.starts_with("continuation:");
+                            if word_to_go_on && let Some(text) = &text {
+                                prompt.text.clone_from(text);
+                            }
+                            !word_to_go_on || text.is_some()
+                        });
+                    }
+                    deliver_prompts.extend(recap::waiting(evidence.waiting, goes_on));
                     // Keep a second refusal from bouncing back to the picker.
                     // This exclusion belongs to this wrapper only, after commit.
                     if evidence.warning {
@@ -7444,22 +7482,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         retargeted_at.unwrap_or_else(Instant::now),
                         host_out,
                     )?;
+                    active.opening_history = active.opening_history.map(|_| router.enters());
 
+                    let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
+                    // The client's own report came while it was hidden, so it won't repeat it.
+                    let status = match prompts.peek() {
+                        Some(_) => ProgramStatus::Working,
+                        None => ProgramStatus::Idle,
+                    };
                     emit_osc_force(
                         host_out,
-                        ProgramStatus::Working,
+                        status,
                         &format!("Continued on {}", active.account.label),
                         last_osc_status,
                     )?;
 
-                    let mut prompts = deliver_prompts.into_iter().chain(waiting);
                     if let Some(prompt) = prompts.next() {
-                        let mut keep = keeper::Keeper::new(
-                            keeper::Kind::Handoff,
-                            &prompt.text,
-                            generation,
-                            Instant::now(),
-                        );
+                        let now = Instant::now();
+                        let mut keep = if prompt.id.starts_with("continuation:") {
+                            let kind = keeper::Kind::Handoff;
+                            keeper::Keeper::new(kind, &prompt.text, generation, now)
+                        } else {
+                            keeper::Keeper::message(prompt.clone(), generation, now)
+                        };
                         keep.rest = prompts.collect();
                         let enters = active.enters_written.get();
                         let delivery = active.deliver_prompt(
@@ -7506,8 +7551,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if !stopped {
                             active.keeper = Some(Box::new(keep));
                         }
-                        if stopped && let Some(id) = prompt.id.strip_prefix("continuation:") {
-                            let path = stage::handoff_json_path(&self.config.handoff_dir, id);
+                        if stopped && let Some(bundle) = &staged {
+                            let dir = &self.config.handoff_dir;
+                            let path = stage::handoff_json_path(dir, &bundle.handoff_id);
                             writeln!(
                                 host_out,
                                 "\r\n[vapor] Resume from the handoff file at {}\r",
@@ -9270,6 +9316,8 @@ impl BeforeSwap {
 struct WalkEvidence<'a> {
     use_reserve: bool,
     launch_request: Option<&'a str>,
+    /// The messages that the client had not given to its agent.
+    waiting: &'a [claude::Waiting],
     agy_snapshot: Option<&'a AntigravityLimitSnapshot>,
     forward: Option<&'a HandoffBundle>,
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
@@ -14600,6 +14648,7 @@ mod tests {
                 &router,
                 WalkEvidence {
                     launch_request: None,
+                    waiting: &[],
                     agy_snapshot: None,
                     forward: None,
                     checkpoint: None,
@@ -14855,6 +14904,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         launch_request: None,
+                        waiting: &[],
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -15088,6 +15138,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         launch_request: None,
+                        waiting: &[],
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -15492,6 +15543,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         launch_request: None,
+                        waiting: &[],
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -15781,7 +15833,7 @@ mod tests {
         assert!(!blocked.message.contains("private prompt") && !blocked.message.contains('\n'));
         assert!(
             blocked.message.contains(TypedTextRefused::Control.reason())
-                && blocked.message.contains("handoff file"),
+                && blocked.message.contains("Continue in the terminal"),
             "{}",
             blocked.message
         );

@@ -4,9 +4,51 @@
 //! Decide which request and answer can survive a switch or a second refusal.
 
 use super::{
-    CompletedTurn, FailureKind, FailureReader, HandoffBundle, PendingHandoff, Submission, stage,
-    typed_input, unix_ms,
+    CONTINUE_PROMPT, CompletedTurn, FailureKind, FailureReader, HandoffBundle, PendingHandoff,
+    QueuedPrompt, Submission, claude, now_secs, stage, typed_input, unix_ms,
 };
+
+/// What is typed into a client that has opened the same conversation. It finds the request
+/// there. It only has to hear that the turn was cut off, and which background work ended with
+/// the previous client. A session that had finished gets nothing.
+pub(super) fn go_on(bundle: &HandoffBundle) -> Option<String> {
+    let finished = stage::is_recap_prompt(&bundle.continuation_prompt);
+    let start = if finished { "Vapor:" } else { CONTINUE_PROMPT };
+    let note = bundle.background_note.as_deref().unwrap_or_default();
+    let first = note.split_inclusive(". ").next().unwrap_or_default();
+    [note, first]
+        .into_iter()
+        .filter(|note| !note.is_empty())
+        .map(|note| format!("{start} {}", note.trim_end()))
+        .find(|line| line.len() <= typed_input::MAX_CANONICAL_TEXT_BYTES)
+        .or_else(|| (!finished).then(|| start.to_owned()))
+}
+
+/// The messages that waited in the previous client, to be typed one after the other. The
+/// person's stay in their words. Typed text counts as the person's, so the words of a job or
+/// another agent say that they are not. A handoff file holds those already.
+pub(super) fn waiting(
+    messages: &[claude::Waiting],
+    same_conversation: bool,
+) -> impl Iterator<Item = QueuedPrompt> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(move |(_, message)| message.typed || same_conversation)
+        .map(|(n, message)| QueuedPrompt {
+            id: format!("waiting-{n}"),
+            text: if message.typed {
+                message.text.clone()
+            } else {
+                format!(
+                    "Vapor: this waited in the previous client. The person did not write it. {}",
+                    message.text
+                )
+            },
+            has_images: false,
+            queued_at_secs: now_secs(),
+        })
+}
 
 /// A client can refuse the first turn before writing even the user message.
 /// Keep the request in the file only. Never invent a transcript row or send

@@ -129,6 +129,17 @@ pub fn picks_model(args: &[String]) -> bool {
         .any(|a| a == "--model" || a.starts_with("--model="))
 }
 
+/// Whether a Claude command line opens a conversation that has already begun.
+pub fn opens_conversation(args: &[String]) -> bool {
+    options(args).iter().any(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        matches!(
+            name,
+            "-c" | "--continue" | "-r" | "--resume" | "--from-pr" | "--teleport"
+        )
+    })
+}
+
 /// The conversation a Claude command line resumes by id (`--resume <id>`, `-r <id>` or
 /// `--resume=<id>` before `--`), with the index of the argument that holds the id. `None`
 /// for `--fork-session`, which continues under a new id, and for a resume without an id.
@@ -1312,7 +1323,9 @@ impl PublicHistoryTracker {
 
     fn finish(mut self) -> (HandoffHistory, bool) {
         self.end_message();
-        for message in std::mem::take(&mut self.inbox).unanswered() {
+        // The next client gets what the person typed as messages of their own.
+        let unanswered = std::mem::take(&mut self.inbox).unanswered();
+        for message in unanswered.into_iter().filter(|message| !message.typed) {
             self.asked(message.text);
         }
         let pending = self.forms.pending();
@@ -3518,9 +3531,9 @@ mod tests {
                 notice("a"),
             ),
             (
-                "words that still wait",
+                "words that still wait, which follow as a message of their own",
                 vec![test.clone(), queued("enqueue", "And a note."), tool.clone()],
-                both("And a note."),
+                "Add a test.".into(),
             ),
             (
                 "words that were taken back",
