@@ -4,7 +4,7 @@ Run Claude Code, Codex, Antigravity, and OpenCode from one prompt. Vapor starts 
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/images/screen-light.png">
-  <img alt="Vapor in a wide Rex pane. At the left, the prompt, two requests, missions, and the usage of each login. In the middle, one permission request in full, with its answers. At the right, all sessions." src="docs/images/screen.png">
+  <img alt="Vapor in a wide Rex pane. At the left, the prompt, four requests, the sessions, missions, and the usage of nine logins. One session is highlighted. At the right, its chapters and last steps, with the lines of code it changed." src="docs/images/screen.png">
 </picture>
 
 Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex group. If it's already open, Vapor brings it forward. Use `vapor --here` to open the screen in the current terminal.
@@ -15,7 +15,7 @@ Run `vapor` in any terminal on macOS or Linux to open the screen in its own Rex 
 - **Missions.** A [mission](docs/missions.md) goes on until you stop it. Its manager starts sessions, checks their work, and tries another way when one fails.
 - **Usage.** The heading says for each client when you'll run out, such as `Codex ~Sat 11am`, or how much is left. Where the pane has room, a curve shows the days ahead, and a line beside it says if a part of your weekly allowance will expire unused. For example, `21% expires Thu 3pm` means 21% of the full week across your logins. Each row shows what's left, how long that lasts, and when it resets. It names a login by three letters, and the last row of the screen shows the whole address and the speeds behind the estimate, such as `4%/h for 5h, then 2%/h`.
 
-At 92 columns, a preview opens on the right for the request or session you point at. It shows what the session is doing, its chapters, and its last steps. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
+At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
 
 ## Install
 
@@ -58,7 +58,7 @@ vapor doctor
 
 ## Start a session
 
-Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The heading above the prompt names the client, model, and effort that Enter will use, and the login that takes the session with what it has left.
+Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. The heading above the prompt names the client, model, and effort that Enter will use, and the login that takes the session with what it has left. While your default has no room, the heading names an equal model that has, and the prompt says why.
 
 Type `@` to see available names. If the list includes Sol, max, and the folder `api`, this prompt selects all three. Unknown names stay in the prompt.
 

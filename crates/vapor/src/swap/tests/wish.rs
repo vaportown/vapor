@@ -958,6 +958,8 @@ impl Walk {
             "claude:old",
             "codex:one",
             "codex:two",
+            "agy:one",
+            "agy:two",
         ] {
             let (kind, own) = stop(name);
             let login = login(Path::new(&config.cwd), kind, own);
@@ -1001,7 +1003,9 @@ impl Walk {
             if again.is_some() {
                 self.opens_again(&login);
             }
-            let spec = self.runner.build_spawn_spec(&login, again.is_some());
+            // Vapor looks for the file of an Antigravity conversation in the real home folder.
+            let first = again.is_some() && kind != ProviderKind::Antigravity;
+            let spec = self.runner.build_spawn_spec(&login, first);
             let mut argv = spec.unwrap().argv;
             assert_eq!(given(kind, &argv), *expected, "stop {at}: {name}");
             let profile = PathBuf::from(login.config_dir.as_deref().unwrap());
@@ -1010,8 +1014,11 @@ impl Walk {
                 ProviderKind::Claude => {
                     vapor_providers::claude::conversation_path(&profile, &cwd, CONVERSATION)
                 }
-                _ => profile.join(format!(
+                ProviderKind::Codex => profile.join(format!(
                     "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
+                )),
+                ProviderKind::Antigravity => profile.join(format!(
+                    "brain/{CONVERSATION}/.system_generated/logs/transcript.jsonl"
                 )),
             };
             fs::create_dir_all(record.parent().unwrap()).unwrap();
@@ -1085,6 +1092,19 @@ fn rows(kind: ProviderKind, line: &str) -> Vec<serde_json::Value> {
         (ProviderKind::Codex, ["picks", model, effort]) => vec![json!({"type": "event_msg",
             "payload": {"type": "thread_settings_applied", "thread_id": CONVERSATION,
                 "thread_settings": {"model": model, "reasoning_effort": effort}}})],
+        // Vapor's own words have an Opus answer them once.
+        (ProviderKind::Antigravity, [how @ ("runs" | "once"), model]) => {
+            let words = if *how == "once" {
+                CONTINUE_PROMPT
+            } else {
+                "Go on."
+            };
+            let content = format!("<USER_REQUEST>\n{words}\n</USER_REQUEST>");
+            vec![
+                json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": content}),
+                json!({"type": "PLANNER_RESPONSE", "source": "MODEL", "model": model}),
+            ]
+        }
         (ProviderKind::Claude, ["runs", model, effort]) => vec![json!({"type": "assistant",
             "effort": effort, "message": {"role": "assistant", "model": model}})],
         (ProviderKind::Claude, ["/effort", "ultracode"]) => command(
@@ -1323,6 +1343,76 @@ fn a_model_by_name_goes_up_and_an_exact_release_stays() {
     let mut typed = start(Family::Opus, Effort::Max, false);
     typed.release = Some("claude-opus-5-5".into());
     Walk::starts(ProviderKind::Claude, typed).goes(&[exact, old, exact]);
+}
+
+/// In Antigravity each level is a model of its own, and only the answers name it.
+#[test]
+fn what_the_person_picks_in_antigravity_goes_along() {
+    use vapor_proto::home::{Effort, Family};
+    let neon = "gemini-4-neon-xhigh xhigh";
+    for stops in [
+        &[
+            ("agy:one", neon, "runs gemini-4-neon-xhigh"),
+            ("agy:two", neon, "runs gemini-4-neon-medium"),
+            ("again agy:two", "gemini-4-neon-medium medium", ""),
+            ("claude:one", "claude-opus-5-6 medium without", ""),
+            ("agy:one", "gemini-4-neon-medium medium", ""),
+        ][..],
+        &[
+            (
+                "agy:one",
+                neon,
+                "runs gemini-4-neon-xhigh; runs claude-opus-5-5-high",
+            ),
+            (
+                "agy:two",
+                "claude-opus-5-5-high high",
+                "runs claude-opus-5-5-high",
+            ),
+            ("again agy:two", "claude-opus-5-5-high high", ""),
+        ],
+        // Nobody chose what Vapor runs once.
+        &[
+            (
+                "agy:one",
+                neon,
+                "runs gemini-4-neon-xhigh; once claude-opus-5-5-high",
+            ),
+            ("again agy:one", neon, "once claude-opus-5-5-high"),
+            ("agy:two", neon, "runs gemini-4-neon-xhigh"),
+            // The deepest level of each.
+            ("claude:one", "claude-opus-5-6 max without", ""),
+        ],
+    ] {
+        let start = start(Family::Neon, Effort::Xhigh, false);
+        Walk::starts(ProviderKind::Antigravity, start).goes(stops);
+    }
+    // Away from home, another level keeps the model, and another model is the new home.
+    let opus = || start(Family::Opus, Effort::Xhigh, false);
+    let claude = (
+        "claude:one",
+        "claude-opus-5-6 xhigh without",
+        "runs claude-opus-5-6 xhigh",
+    );
+    Walk::starts(ProviderKind::Claude, opus()).goes(&[
+        claude,
+        (
+            "agy:one",
+            neon,
+            "runs gemini-4-neon-xhigh; once claude-opus-5-5-high",
+        ),
+        claude,
+        (
+            "agy:one",
+            neon,
+            "runs gemini-4-neon-xhigh; runs gemini-4-neon-high",
+        ),
+        ("claude:two", "claude-opus-5-6 high without", ""),
+    ]);
+    Walk::by_hand(ProviderKind::Antigravity, "").goes(&[
+        ("agy:one", "? ?", "runs gemini-4-hydrogen-tiered-xhigh"),
+        ("again agy:one", "gemini-4-hydrogen-tiered-xhigh xhigh", ""),
+    ]);
 }
 
 /// Nobody knows what a login has that never answered. The client says it in its first turn.
