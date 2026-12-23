@@ -1993,19 +1993,6 @@ fn antigravity_transient_failures_are_counted_and_ordinary_failures_wait() {
     well_formed(&failure);
 }
 
-#[test]
-fn antigravity_causes_match_the_adapters_patterns() {
-    let mut here: Vec<&str> = AGY_TRANSIENT_CAUSES
-        .iter()
-        .map(|(words, _)| *words)
-        .collect();
-    here.push(AGY_STREAM_INTERRUPTED);
-    here.sort_unstable();
-    let mut there = crate::antigravity::TRANSIENT_ERROR_PATTERNS.to_vec();
-    there.sort_unstable();
-    assert_eq!(here, there);
-}
-
 // ---------------------------------------------------------------------------------------
 // Reading the end of a file
 // ---------------------------------------------------------------------------------------

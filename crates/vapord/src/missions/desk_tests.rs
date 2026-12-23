@@ -671,6 +671,87 @@ fn a_turn_that_the_daemon_left_behind_runs_again_from_the_start() {
 
 // [missions.stop]
 #[test]
+fn a_saved_message_is_checked_again_before_it_leaves_the_daemon() {
+    for act in [MissionAct::Pause, MissionAct::Archive] {
+        let mut bed = Bed::new();
+        let id = bed.works("Uploads");
+        let worker = bed.worker(&id).session.unwrap();
+        bed.stand
+            .change(&worker, |task| task.state = TaskState::Idle);
+        let tell = Act::Tell {
+            session: "w1".into(),
+            text: "Check the download.".into(),
+        };
+        crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell).unwrap();
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let typing = |task: &&Task| {
+            matches!(
+                task,
+                Task::Do {
+                    what: Do::Type { .. },
+                    ..
+                }
+            )
+        };
+        let pending = tasks.iter().find(typing).expect("a saved instruction");
+        let before = bed.stand.world().said.len();
+        let host = bed.desk.state.host_id().0.clone();
+        bed.db().set_mission(&host, &id, act, bed.now()).unwrap();
+        bed.desk.carry_out(pending, bed.clock());
+        bed.restart();
+        bed.run();
+        assert_eq!(bed.stand.world().said.len(), before);
+        if act == MissionAct::Pause {
+            bed.db()
+                .set_mission(&host, &id, MissionAct::Resume, bed.now())
+                .unwrap();
+            let tasks = bed.desk.look(bed.clock()).unwrap();
+            let again = tasks.iter().find(typing).expect("resume the instruction");
+            assert_eq!(again.key(), pending.key());
+            bed.desk.carry_out(again, bed.clock());
+            let world = bed.stand.world();
+            assert_eq!(
+                world.said[before..],
+                [(worker, "Check the download.".into())]
+            );
+        }
+    }
+}
+
+// [missions.stop]
+#[test]
+fn a_pause_stops_a_chat_retry_and_manager_turn_already_planned() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    bed.crash(&bed.mission(&id).0.chat.unwrap());
+    *lock(&bed.stand.now) += 120;
+    let tasks = bed.desk.look(bed.clock()).unwrap();
+    assert!(tasks.iter().any(|t| matches!(t, Task::Think { .. })));
+    assert!(tasks.iter().any(|t| matches!(
+        t,
+        Task::Do {
+            what: Do::OpenChat { .. },
+            ..
+        }
+    )));
+    bed.db()
+        .set_mission(
+            &bed.desk.state.host_id().0,
+            &id,
+            MissionAct::Pause,
+            bed.now(),
+        )
+        .unwrap();
+    let before = bed.stand.world().panes.len();
+    for task in tasks {
+        bed.desk.carry_out(&task, bed.clock());
+    }
+    assert_eq!(bed.stand.world().panes.len(), before);
+    assert!(bed.turns().is_empty());
+}
+
+// [missions.stop]
+#[test]
 fn a_pause_archive_or_stop_cancels_a_pending_worker() {
     for decision in [Some(MissionAct::Pause), Some(MissionAct::Archive), None] {
         let bed = Bed::new();

@@ -5,7 +5,7 @@
 """Exercise OpenCode 2.6.4 against synthetic OpenRouter and Ollama endpoints.
 
 Run in a disposable environment with a trusted binary:
-cargo run -p vapor-providers --example opencode -- /path/to/opencode
+python3 -I scripts/opencode-protocol.py /path/to/opencode
 No personal configuration or provider credentials are needed. The proxy settings
 discourage background downloads but do not constitute network isolation.
 """

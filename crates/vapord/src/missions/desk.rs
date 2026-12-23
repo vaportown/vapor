@@ -477,6 +477,18 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
+        // The person can pause, archive, or replace an instruction between
+        // planning it and running this task. Settlement and closing still run.
+        if matches!(what, Do::Type { .. } | Do::OpenChat { .. }) {
+            let managed = match self.db().and_then(|db| db.managed_mission(mission)) {
+                Ok(Some(managed)) if managed.mission.status == Status::Active => managed,
+                Ok(_) => return News::Nothing,
+                Err(_) => return News::Again,
+            };
+            if !self.know(managed, clock).view(clock).todo().contains(what) {
+                return News::Nothing;
+            }
+        }
         let news = |key: &str, pane| News::Pane {
             mission: mission.into(),
             key: key.into(),
@@ -648,6 +660,9 @@ impl Desk {
             Ok(managed) => managed?,
             Err(why) => return Some(Outcome::Failed(why)),
         };
+        if managed.mission.status != Status::Active || stopped() {
+            return None;
+        }
         let known = self.know(managed, clock);
         let turn = known.manager.turn.clone().filter(|t| t.id == turn)?;
         let dir = folder_of(&self.state).join("turns");
