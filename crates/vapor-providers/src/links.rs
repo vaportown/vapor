@@ -110,6 +110,71 @@ mod tests {
     use vapor_os::update::symlink;
     use vapor_proto::ApprovalActionKind::{Command, Edit, Tool};
 
+    /// A login that shares the files of another one has links to them in its own folder.
+    #[test]
+    fn a_link_to_settings_is_for_the_person_like_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        // A home folder can be a link itself.
+        let home = dir.path().join("home");
+        fs::create_dir(dir.path().join("moved")).unwrap();
+        symlink(Path::new("moved"), &home).unwrap();
+        let at = |path: &str| home.join(path);
+        for folder in [
+            ".claude/hooks",
+            ".codex",
+            ".claude-work",
+            ".codex-work",
+            "work",
+        ] {
+            fs::create_dir_all(at(folder)).unwrap();
+        }
+        for (folder, name) in [
+            ("claude", "settings.json"),
+            ("claude", "CLAUDE.md"),
+            ("claude", "hooks"),
+            ("codex", "config.toml"),
+        ] {
+            let place = format!("../.{folder}/{name}");
+            let link = at(&format!(".{folder}-work/{name}"));
+            symlink(Path::new(&place), &link).unwrap();
+        }
+        for file in ["settings.json", "CLAUDE.md"] {
+            fs::write(at(".claude").join(file), "").unwrap();
+        }
+        let disk = Disk::with(None);
+        let cwd = at("work");
+        let facts = FloorFacts {
+            cwd: cwd.to_str().unwrap(),
+            home: home.to_str(),
+            branch: None,
+            links: Some(&disk),
+        };
+        for (kind, request) in [
+            (Edit, "Edit file: ~/.claude-work/settings.json"),
+            (Edit, "Edit file: ../.claude-work/CLAUDE.md"),
+            (Edit, "Edit file: ~/.claude-work/hooks/new.sh"),
+            (Edit, "Edit file: ~/.codex-work/config.toml"),
+            (Command, "echo hi | tee ~/.claude-work/settings.json"),
+            (Command, "echo hi >> ~/.claude-work/CLAUDE.md"),
+            (Command, "cp new.sh ~/.claude-work/hooks/"),
+            (Command, "sed -i s/a/b/ ~/.claude-work/settings.json"),
+            (Command, "truncate -s 0 ~/.codex-work/config.toml"),
+            (Command, "cd ~/.claude-work && echo hi > settings.json"),
+        ] {
+            assert!(
+                hard_floor_with(kind, request, &facts).is_some(),
+                "{request}"
+            );
+        }
+        for (kind, request) in [
+            (Command, "cat ~/.claude-work/CLAUDE.md"),
+            (Command, "cp ~/.claude-work/CLAUDE.md notes.md"),
+            (Edit, "Edit file: ~/.claude-work/plans/next.md"),
+        ] {
+            assert_eq!(hard_floor_with(kind, request, &facts), None, "{request}");
+        }
+    }
+
     #[test]
     fn a_link_to_a_private_place_is_as_private_as_the_place() {
         let home = tempfile::tempdir().unwrap();
