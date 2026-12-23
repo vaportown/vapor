@@ -98,10 +98,6 @@ enum Command {
     NativeResumeWrapper {
         task_id: String,
     },
-    ModelWrapper {
-        provider: ProviderKind,
-        task_id: String,
-    },
     RunProvider {
         provider: ProviderKind,
         extra_args: Vec<String>,
@@ -256,17 +252,7 @@ where
             _ => Err("A native resume wrapper requires its task ID.".into()),
         },
         "model-wrapper" => {
-            let args: Vec<_> = iter.collect();
-            let [provider, flag, task_id] = args.as_slice() else {
-                return Err("A selected-model wrapper requires a provider and a task.".into());
-            };
-            if flag != "--task" || task_id.is_empty() {
-                return Err("Missing selected-model task.".into());
-            }
-            Ok(Command::ModelWrapper {
-                provider: parse_provider(provider)?,
-                task_id: task_id.clone(),
-            })
+            Err("An older version of Vapor used this pane. You can close it.".into())
         }
         "claude" => Ok(Command::RunProvider {
             provider: ProviderKind::Claude,
@@ -1058,10 +1044,6 @@ fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
 #[tokio::main]
 pub async fn run_from_env() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    // A daemon may probe a co-installed wrapper before creating a task.
-    if args == ["model-wrapper", "--probe"] {
-        return ExitCode::SUCCESS;
-    }
     // A running session asks a newer release whether it reads its handover.
     if let [check, protocol] = args.as_slice()
         && check == crate::swap::handover::CHECK_COMMAND
@@ -2153,22 +2135,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             )
             .await
         }
-        Command::ModelWrapper { provider, task_id } => {
-            run_session_command(
-                provider,
-                Some(task_id),
-                Vec::new(),
-                SessionLaunch::SelectedModel,
-            )
-            .await
-        }
     }
 }
 
 #[derive(PartialEq, Eq)]
 enum SessionLaunch {
     Provider,
-    SelectedModel,
     NativeResume,
     Rex(Box<vapor_providers::rex_recovery::Checkpoint>),
 }
@@ -2250,43 +2222,11 @@ async fn run_provider(
     let cwd = env::current_dir().map_err(|e| format!("Resolve session directory: {e}"))?;
     let rex_env = RexEnv::detect();
     let mut config = RunnerConfig::new(provider, cwd.to_string_lossy().into_owned());
-    // A bare client command selects the first
-    // provider. Tasks and Mission passes carry their own routing instructions.
+    // A bare client command selects the first provider.
     config.pin_initial_provider = task_id.is_none();
     let mut native_resume = false;
     let mut recoverable = task_id.is_none();
-    let mission_run =
-        task_id.filter(|id| launch == SessionLaunch::Provider && crate::mission::is_run_id(id));
-    if let Some(run) = mission_run {
-        use vapor_proto::missions::MissionLaunchContext;
-        let (prompt, class, path, spare) =
-            match crate::mission_checkpoint::launch_context(&client, run).await? {
-                MissionLaunchContext::Ordinary(context) => context,
-                MissionLaunchContext::Private { private_mailbox_v1 } => {
-                    config.private_mailbox = true;
-                    private_mailbox_v1
-                }
-            };
-        if !extra_args.is_empty() || cwd.canonicalize().ok().as_ref() != Some(&path) {
-            crate::mission_checkpoint::wrapper_finished(run, false)?;
-            return Err(
-                "The launch directory or provider arguments differ from the admitted Mission pass."
-                    .into(),
-            );
-        }
-        config.launch_orders = match client.launch_orders(run, false).await {
-            Ok(orders) => orders,
-            Err(err) => {
-                crate::mission_checkpoint::wrapper_finished(run, false)?;
-                return Err(err);
-            }
-        };
-        config.mission_class = Some(class);
-        config.spare_capacity = spare;
-        config.session_id = vapor_proto::SessionId(run.to_owned());
-        config.mission_run_id = Some(run.to_owned());
-        config.initial_prompt = Some(prompt);
-    } else if let Some(tid) = task_id {
+    if let Some(tid) = task_id {
         // What makes a close final: a pane that Rex opens late, or a second
         // pane for the same session, starts no client.
         if let Some(home) = vapor_os::paths::local_client_home()
@@ -2296,42 +2236,11 @@ async fn run_provider(
             return Ok(1);
         }
         let task = client.get_task(tid).await?;
-        recoverable = !task.facets.contains_key("vapor.trigger") && !tid.starts_with("mission-");
+        recoverable = !task.facets.contains_key("vapor.trigger");
         config.pin_initial_provider =
             task.facets.get("vapor.initial_provider") == Some(&serde_json::Value::Bool(true));
         config.native_auto_review =
             task.facets.get("vapor.native_auto_review") != Some(&serde_json::Value::Bool(false));
-        if launch == SessionLaunch::SelectedModel
-            && (task.provider != provider
-                || task
-                    .facets
-                    .get("vapor.routing")
-                    .and_then(|route| route.get("choice"))
-                    .is_none())
-        {
-            return Err("The selected model could not be confirmed for this task.".into());
-        }
-        if let Some(routing) = task.facets.get("vapor.routing").filter(|routing| {
-            ["work_class", "choice", "family_order"]
-                .iter()
-                .any(|key| routing.get(key).is_some())
-        }) {
-            let class: vapor_proto::missions::WorkClass = serde_json::from_value(
-                routing
-                    .get("work_class")
-                    .cloned()
-                    .ok_or("Missing dispatched work class")?,
-            )
-            .map_err(|_| "Unknown work class in dispatched session")?;
-            if routing.get("choice").is_some() || routing.get("family_order").is_some() {
-                config.launch_orders = Some(vapor_core::mission_routing::admitted_choice(
-                    routing, class,
-                )?);
-            } else if task.facets.contains_key("vapor.settings") {
-                config.launch_orders = client.launch_orders(tid, true).await?;
-            }
-            config.mission_class = Some(class);
-        }
         if let Some(started) = vapor_proto::dispatch::Started::of(&task) {
             let home = vapor_os::paths::local_client_home()
                 .ok_or("Cannot find the home folder that lists each harness's models.")?;
@@ -2410,11 +2319,7 @@ async fn run_provider(
     if let Some(mode) = autopilot.approvals {
         approvals.mode = mode;
     }
-    let auto_review_scope = if mission_run.is_some() {
-        LaunchAutoReviewScope::Mission {
-            private_mailbox: config.private_mailbox,
-        }
-    } else if task_id.is_some() {
+    let auto_review_scope = if task_id.is_some() {
         LaunchAutoReviewScope::Task {
             opted_out: !config.native_auto_review,
         }
@@ -2443,14 +2348,10 @@ async fn run_provider(
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ToDaemon>();
     let input = Arc::new(std::sync::Mutex::new(InputPoll::default()));
     let settling = Arc::clone(&input);
-    let (finish, mut receipt) = mission_run
-        .map(|_| tokio::sync::oneshot::channel::<()>())
-        .unzip();
     let event_sender = spawn_session_task(&handle, async move {
         while let Some(message) = event_rx.recv().await {
             match message {
                 ToDaemon::Event(event, settled) => {
-                    wait_for_wrapper(&event, &mut receipt).await;
                     let _ = event_client.emit_event(&event).await;
                     if let Some(settled) = settled {
                         let _ = settled.send(());
@@ -2518,8 +2419,8 @@ async fn run_provider(
         )
         .await;
 
-    // Mission passes and remote daemons do not accept inbox messages.
-    let inbox = has_inbox(mission_run, &client).then(|| {
+    // Remote daemons do not accept inbox messages.
+    let inbox = has_inbox(&client).then(|| {
         let idle = Arc::new(AtomicBool::new(false));
         let readiness = Arc::new(AtomicU8::new(
             vapor_proto::SessionDeliveryState::HumanActive.to_u8(),
@@ -2688,36 +2589,12 @@ async fn run_provider(
     let probe_task_cb = Arc::clone(&probe_task);
     let token_client = client.clone();
     let token_session = config.session_id.0.clone();
-    let reminder = config.mission_run_id.clone().filter(|_| config.auto_continue)
-        .zip(approval_control.instance().map(str::to_owned))
-        .map(|(run, instance)| {
-            let client = client.clone();
-            let runtime = handle.clone();
-            crate::checkpoint_reminder::Reminder::new(move |after_ms,witness| {
-                let (mut tx, rx) = tokio::sync::oneshot::channel();
-                let client = client.clone();
-                let request = vapor_proto::session_approval::CheckpointReminder {
-                    run: run.clone(), instance: instance.clone(), after_ms, witness
-                };
-                spawn_session_task(&runtime, async move {
-                    tokio::select! {
-                        biased;
-                        _ = tx.closed() => {},
-                        verdict = client.checkpoint_reminder(request) => { let _ = tx.send(verdict); }
-                    }
-                });
-                rx
-            })
-        });
 
     let local_host = client.endpoint().is_some_and(|ep| ep.is_local());
     let local_access = client
         .session_access_endpoint()
         .filter(|ep| {
-            ep.is_local()
-                && !ep.is_tls()
-                && !config.private_mailbox
-                && std::env::var_os(crate::swap::SESSION_ID_ENV).is_none()
+            ep.is_local() && !ep.is_tls() && std::env::var_os(crate::swap::SESSION_ID_ENV).is_none()
         })
         .cloned();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -2759,7 +2636,6 @@ async fn run_provider(
         // Only a session a person started here by hand moves to a newer release.
         let moves = attach_task_id.is_none()
             && restore.is_none()
-            && config.mission_run_id.is_none()
             && env::var_os(crate::swap::SESSION_ID_ENV).is_none();
         let carry_client = client.clone();
         let mut runner = PtySessionRunner::new(config, client)
@@ -2767,7 +2643,6 @@ async fn run_provider(
             .with_rex_recovery(local_host && recoverable, restore, continuation)
             .with_development_health(attach_task_id.as_deref())
             .with_session_approval(approval_control)
-            .with_checkpoint_reminder(reminder)
             .with_event_callback(move |event| {
                 // Before the first child starts, allow the host time to enroll
                 // this wrapper, including a report retry. During rotation only
@@ -2888,19 +2763,9 @@ async fn run_provider(
             let _ = poller.await;
         }
     }
-    let recorded = mission_run.map(|run| {
-        crate::mission_checkpoint::wrapper_finished(
-            run,
-            outcome.as_ref().is_ok_and(|s| s.exit_code == 0),
-        )
-    });
-    if let Some(finish) = finish {
-        let _ = finish.send(());
-    }
 
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
-    recorded.transpose()?;
     Ok(outcome?.exit_code)
 }
 
@@ -2944,20 +2809,6 @@ fn names_a_session(args: &[String]) -> Option<&str> {
         })
 }
 
-// SessionEnded wakes Mission recovery. Let the wrapper finish publishing its
-// receipt first. A failed write or cancellation must also release the event.
-// The daemon checks the receipt itself before it settles the pass.
-async fn wait_for_wrapper(
-    event: &vapor_proto::PoolEvent,
-    receipt: &mut Option<tokio::sync::oneshot::Receiver<()>>,
-) {
-    if matches!(event, vapor_proto::PoolEvent::SessionEnded { .. })
-        && let Some(ready) = receipt.take()
-    {
-        let _ = ready.await;
-    }
-}
-
 /// One thing a running session tells the daemon.
 enum ToDaemon {
     Event(
@@ -2985,27 +2836,24 @@ fn inbox_poll_delay(failures: u32) -> std::time::Duration {
         .min(INBOX_POLL_MAX)
 }
 
-/// Whether this session asks the daemon for messages to type: not a Mission pass, and
-/// only a daemon on this machine, which is the only kind that serves an inbox.
-fn has_inbox(mission_run: Option<&str>, client: &VaporClient) -> bool {
-    mission_run.is_none()
-        && client
-            .endpoint()
-            .is_some_and(crate::client::DaemonEndpoint::is_local)
+/// Whether this session asks the daemon for messages to type: only a daemon on this machine,
+/// which is the only kind that serves an inbox.
+fn has_inbox(client: &VaporClient) -> bool {
+    client
+        .endpoint()
+        .is_some_and(crate::client::DaemonEndpoint::is_local)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchAutoReviewScope {
     Interactive,
-    Mission { private_mailbox: bool },
     Task { opted_out: bool },
 }
 
 /// Whether a launch enables the provider's native automatic permission review flags.
 ///
-/// Private-mailbox Mission passes keep every permission decision with the person.
-/// Non-Mission tasks that explicitly opted out via `vapor.native_auto_review = false`
-/// stay off unless the caller overrides `--approvals`.
+/// Tasks that explicitly opted out via `vapor.native_auto_review = false` stay off unless
+/// the caller overrides `--approvals`.
 fn resolve_native_auto_review(
     scope: LaunchAutoReviewScope,
     approvals_override: bool,
@@ -3013,7 +2861,6 @@ fn resolve_native_auto_review(
 ) -> bool {
     let permitted = match scope {
         LaunchAutoReviewScope::Interactive => true,
-        LaunchAutoReviewScope::Mission { private_mailbox } => !private_mailbox,
         LaunchAutoReviewScope::Task { opted_out } => !opted_out || approvals_override,
     };
     permitted && mode == crate::approvals::ApprovalMode::Auto
@@ -3272,49 +3119,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn only_mission_exit_waits_for_the_wrapper_receipt() {
-        use futures_util::FutureExt;
-        use vapor_proto::{AccountId, PoolEvent, SessionId};
-        let started = PoolEvent::SessionStarted {
-            session_id: SessionId("session".into()),
-            account_id: AccountId("account".into()),
-            provider: ProviderKind::Claude,
-            cwd: "/work".into(),
-            started_at_secs: 0,
-        };
-        let ended = PoolEvent::SessionEnded {
-            session_id: SessionId("session".into()),
-            account_id: AccountId("account".into()),
-            provider: ProviderKind::Claude,
-            cwd: "/work".into(),
-            exit_code: 1,
-            transcript_path: None,
-            duration_secs: 1,
-        };
-        assert!(wait_for_wrapper(&ended, &mut None).now_or_never().is_some());
-        for cancelled in [false, true] {
-            let (finish, rx) = tokio::sync::oneshot::channel();
-            let mut receipt = Some(rx);
-            assert!(
-                wait_for_wrapper(&started, &mut receipt)
-                    .now_or_never()
-                    .is_some()
-            );
-            let mut exit = std::pin::pin!(wait_for_wrapper(&ended, &mut receipt));
-            assert!(
-                futures_util::poll!(&mut exit).is_pending(),
-                "exit raced the receipt"
-            );
-            if cancelled {
-                drop(finish);
-            } else {
-                finish.send(()).unwrap();
-            }
-            assert!(futures_util::poll!(&mut exit).is_ready());
-        }
-    }
-
     #[test]
     fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 40, u32::MAX]
@@ -3530,18 +3334,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_session_with_a_daemon_on_this_machine_and_no_mission_has_an_inbox() {
+    fn only_a_session_with_a_daemon_on_this_machine_has_an_inbox() {
         let local = VaporClient::new("http://127.0.0.1:7845", None).unwrap();
         let socket = VaporClient::new("unix:///tmp/vapord.sock", None).unwrap();
         let remote = VaporClient::new("https://relay.example.test", None).unwrap();
         let standalone = VaporClient::standalone(crate::client::LocalPoolStore::in_memory());
-        assert!(has_inbox(None, &local));
-        assert!(has_inbox(None, &socket));
-        assert!(!has_inbox(None, &remote));
-        assert!(!has_inbox(None, &standalone));
-        let run = "mission-1234567890abcdef1234567890abcdef";
-        assert!(!has_inbox(Some(run), &local));
-        assert!(!has_inbox(Some(run), &socket));
+        assert!(has_inbox(&local));
+        assert!(has_inbox(&socket));
+        assert!(!has_inbox(&remote));
+        assert!(!has_inbox(&standalone));
     }
 
     #[test]
@@ -5039,44 +4840,8 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_mission_passes_enable_native_auto_review_except_private_mailbox() {
+    fn a_task_that_opted_out_gets_no_native_auto_review() {
         use crate::approvals::ApprovalMode;
-
-        // Ordinary Mission passes inherit Auto approval mode for native provider auto-review.
-        assert!(resolve_native_auto_review(
-            LaunchAutoReviewScope::Mission {
-                private_mailbox: false
-            },
-            false,
-            ApprovalMode::Auto,
-        ));
-        assert!(!resolve_native_auto_review(
-            LaunchAutoReviewScope::Mission {
-                private_mailbox: false
-            },
-            false,
-            ApprovalMode::Review,
-        ));
-        assert!(!resolve_native_auto_review(
-            LaunchAutoReviewScope::Mission {
-                private_mailbox: false
-            },
-            false,
-            ApprovalMode::Off,
-        ));
-
-        // Private-mailbox Mission passes never enable native auto-review, even with an override.
-        for override_flag in [false, true] {
-            for mode in [ApprovalMode::Auto, ApprovalMode::Review, ApprovalMode::Off] {
-                assert!(!resolve_native_auto_review(
-                    LaunchAutoReviewScope::Mission {
-                        private_mailbox: true
-                    },
-                    override_flag,
-                    mode,
-                ));
-            }
-        }
 
         // Bare interactive sessions and dispatched tasks preserve prior opt-out rules.
         assert!(resolve_native_auto_review(

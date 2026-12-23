@@ -760,13 +760,6 @@ mod tests {
         world.draw(Screen::OtherDialog);
         world.pass(Glitch::None);
         assert_eq!(world.offer(), None);
-
-        // A mission's private reply can be part of the request.
-        let mut world = World::new(ApprovalMode::Off, 0);
-        world.facts.private_mailbox = true;
-        world.draw(asks(whole));
-        world.finish();
-        assert_eq!(world.offer(), None);
     }
 
     #[test]

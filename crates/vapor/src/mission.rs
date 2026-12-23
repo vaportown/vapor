@@ -508,15 +508,16 @@ fn entry(entry: &Entry, mission: &str, now: Secs) -> String {
     format!("{head}{}", text.collect::<String>())
 }
 
-// ---- For the old screen, and for passes that started before 0.8. They go with those. ----
-
-pub fn is_run_id(id: &str) -> bool {
+/// Whether this names a pass of a mission from before 0.8. A pane can still ask for one.
+pub(crate) fn is_run_id(id: &str) -> bool {
     id.strip_prefix("mission-").is_some_and(|v| {
         v.len() == 32
             && v.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
+
+// ---- For the old screen. This goes with it. ----
 
 pub fn request_id() -> Result<String, String> {
     Ok(crate::shared::request_id())
