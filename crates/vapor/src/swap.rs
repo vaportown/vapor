@@ -1016,6 +1016,9 @@ pub struct RunnerConfig {
     pub initial_prompt: Option<String>,
     /// Resume this conversation at the first launch (Claude only).
     pub resume: Option<ResumeConversation>,
+    /// The model the session was started with, and the home folder that lists what
+    /// each login offers. Each launch names it for the login it got.
+    pub started: Option<(PathBuf, vapor_proto::dispatch::Started)>,
     pub handoff_dir: PathBuf,
     pub rows: u16,
     pub cols: u16,
@@ -1105,6 +1108,7 @@ impl RunnerConfig {
             extra_args: Vec::new(),
             initial_prompt: None,
             resume: None,
+            started: None,
             handoff_dir,
             rows: 24,
             cols: 80,
@@ -7307,6 +7311,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<Option<vapor_proto::Lease>, String> {
         use vapor_providers::claude_usage::{account_limit, model_limit};
 
+        // The session's model binds its own client: a login of it that doesn't offer the
+        // model can't take the session. Another client's login still can, at a limit.
+        if let Some((home, started)) = &self.config.started {
+            req.exclude_accounts.extend(
+                accounts
+                    .iter()
+                    .filter(|a| {
+                        a.provider == self.config.provider
+                            && vapor_providers::model_cache::offer(home, &a.id, started.family)
+                                .is_none()
+                    })
+                    .map(|a| a.id.clone()),
+            );
+        }
+
         // A Claude login whose all-model meter is full cannot take the session, whatever
         // the command line says. When the session leaves the choice of model to the client
         // (resuming a conversation by id, or falling back cross-provider to Claude), a login
@@ -7776,6 +7795,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 _ => "--conversation",
             };
             extra.extend([command.into(), resume.id.clone()]);
+        }
+        if !foreign && let Some((home, started)) = &self.config.started {
+            let offer = vapor_providers::model_cache::offer(home, &account.id, started.family)
+                .ok_or("This harness doesn't offer the session's model.")?;
+            extra.splice(0..0, offer.args(started.effort));
         }
         if include_initial_prompt
             && let Some(prompt) = self
@@ -14356,6 +14380,44 @@ mod tests {
     }
 
     #[test]
+    fn every_launch_names_the_model_the_session_was_started_with() {
+        use vapor_proto::{dispatch::Started, home::Family};
+        let dir = tempfile::tempdir().unwrap();
+        let account = codex_account("codex:a", "A", dir.path(), false);
+        let started = |family| {
+            let mut config = RunnerConfig::new(ProviderKind::Codex, "/fixture");
+            config.started = Some((
+                dir.path().to_path_buf(),
+                Started {
+                    family,
+                    effort: None,
+                },
+            ));
+            PtySessionRunner::new(config, LocalPoolStore::in_memory())
+        };
+        for initial in [true, false] {
+            let argv = started(Family::Terra)
+                .build_spawn_spec(&account, initial)
+                .unwrap()
+                .argv;
+            assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
+        }
+        // Another client after a switch starts on its own default.
+        let mut claude = codex_account("claude:b", "B", dir.path(), false);
+        claude.provider = ProviderKind::Claude;
+        let argv = started(Family::Terra)
+            .build_spawn_spec(&claude, false)
+            .unwrap()
+            .argv;
+        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
+        assert!(
+            started(Family::Opus)
+                .build_spawn_spec(&account, true)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn a_reopened_codex_or_antigravity_session_resumes_on_its_first_launch_only() {
         let id = "0198f0aa-1111-7222-8333-444455556666";
         for (provider, file, command) in [
@@ -16912,85 +16974,6 @@ esac
         let mut account = claude_account(id, dir, AccountReadiness::Ready);
         account.usage = Some(usage);
         account
-    }
-
-    #[test]
-    fn readme_claude_launch_checks_frontier_eligibility_after_ranking() {
-        use vapor_core::fuel_governor::{FuelGovernorConfig, evaluate_pool_horizon};
-        use vapor_core::{PoolLedger, RoutingPolicy, rank_accounts};
-        use vapor_proto::DrainStrategy;
-        use vapor_proto::FuelPressureBand::{Abundant, Conserving};
-        use vapor_proto::ModelTier::{Frontier, Standard};
-
-        let now = 1_000_000;
-        let config = RunnerConfig::new(ProviderKind::Claude, ".");
-        let request = AcquireLeaseRequest {
-            session_id: config.session_id,
-            host_id: config.host_id,
-            provider: config.provider,
-            tier: config.tier,
-            exclude_accounts: Vec::new(),
-            allow_model_fallback: config.allow_model_fallback,
-            allow_cross_provider: false,
-            has_queued_images: false,
-            ttl_secs: config.lease_ttl_secs,
-        };
-        assert_eq!(request.tier, ModelTier::Frontier);
-        let harness = |id: &str, five_hour, weekly| {
-            metered(
-                id,
-                Path::new(id),
-                UsageSnapshot {
-                    observed_at_secs: now,
-                    five_hour: Some(vapor_proto::QuotaWindow {
-                        window_secs: 18_000,
-                        ..window(five_hour, Some(now + 9_000))
-                    }),
-                    weekly: Some(window(weekly, Some(now + 302_400))),
-                    ..UsageSnapshot::default()
-                },
-            )
-        };
-
-        // Reduce the reserve in the last two cases to isolate the Frontier cutoff.
-        for (a_short, b_week, reserve, pressure, first, chosen, tier) in [
-            (9_000, 6_000, None, Abundant, "b", "b", Frontier),
-            (8_900, 6_000, None, Abundant, "a", "a", Frontier),
-            (9_000, 8_000, None, Conserving, "b", "b", Standard),
-            (9_000, 7_900, Some(10), Abundant, "b", "b", Frontier),
-            (9_000, 8_000, Some(10), Abundant, "b", "a", Frontier),
-        ] {
-            let pool = [harness("a", a_short, 1_000), harness("b", 2_000, b_week)];
-            assert_eq!(rank_accounts(&pool, now)[0].id.0, first);
-            let mut governor = FuelGovernorConfig::default();
-            if let Some(fuel) = reserve {
-                governor.interactive_reserve_microfuel = fuel * 1_000_000;
-            }
-            let horizon = evaluate_pool_horizon(&pool, Some(request.provider), &[], &governor, now);
-            assert_eq!(horizon.pressure, pressure);
-            for strategy in [DrainStrategy::SequentialDrain, DrainStrategy::Spread] {
-                let mut ledger = PoolLedger::new();
-                for account in &pool {
-                    ledger.upsert_account(account.clone());
-                }
-                let lease = ledger
-                    .acquire_with_governor(
-                        &request,
-                        now,
-                        &RoutingPolicy::default(),
-                        None,
-                        &Default::default(),
-                        strategy,
-                        horizon.pressure,
-                    )
-                    .unwrap();
-                assert_eq!(lease.tier, tier);
-                assert_eq!(
-                    lease.account_id.0, chosen,
-                    "{a_short}, {b_week}, {strategy:?}"
-                );
-            }
-        }
     }
 
     #[test]

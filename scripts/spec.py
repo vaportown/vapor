@@ -7,8 +7,8 @@
   python3 scripts/spec.py            list them
   python3 scripts/spec.py --strict   also fail when there are any
 
-A test names a sentence in a comment, `// [queue.answer-once]`, or in its own name,
-`queue_answer_once_after_a_lost_reply`.
+A test names a sentence in a comment, `// [queue.answer-once]`, or starts its own name with
+it, `queue_answer_once_after_a_lost_reply`.
 """
 import re
 import sys
