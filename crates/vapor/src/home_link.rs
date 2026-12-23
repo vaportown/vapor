@@ -43,6 +43,7 @@ pub(crate) fn run() -> Result<(), String> {
     let release = crate::update_cli::hold_release();
     let options = Options {
         saved: vapor_os::paths::state_dir().map(|dir| dir.join("home-screen.json")),
+        setup: crate::onboarding::computer::this_computer(managed),
         ..Options::from_env()
     };
     match vapor_home::run::run(Box::new(daemon), options).map_err(|e| e.to_string())? {

@@ -653,7 +653,11 @@ pub fn start_daemon() -> Result<(), String> {
     start(true)
 }
 
+/// Starts the service without a word. The caller shows why it didn't start.
 pub(crate) fn start_for_setup() -> Result<(), String> {
+    if !crate::doctor::service_file(&resolve_home_dir()?).is_file() {
+        return Err("Vapor's service isn't installed. Run `vapor daemon install`.".into());
+    }
     start(false)
 }
 
