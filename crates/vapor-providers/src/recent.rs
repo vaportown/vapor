@@ -1,0 +1,271 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What a conversation did last, from the end of its client's own record.
+//!
+//! A record can be gigabytes. A first look reads its end, and each later one reads what is
+//! new. The words stay in memory, so nothing here may put one into a log or an error.
+
+mod antigravity;
+mod claude;
+mod codex;
+mod tail;
+
+use crate::claude_usage::strip_ansi;
+use crate::manager_turn::transcript;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::io;
+use std::path::{Path, PathBuf};
+use tail::{Tail, Take};
+use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
+use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
+use vapor_proto::{AccountRecord, ProviderKind};
+
+/// The most characters of a text, and of a line that came back or changed.
+const TEXT: usize = 4_000;
+const WIDTH: usize = 200;
+/// An output keeps its last lines, and an edit its first ones.
+const OUTPUT: usize = 12;
+const CHANGED: usize = 24;
+/// The most bytes of words that one conversation keeps.
+const WORDS: usize = 48 << 10;
+/// What says best what a tool was used for, among all that it was given.
+const TELLING: &str = "subject summary description query pattern url title skill reason message \
+                       Message path file_path Role prompt Prompt Action";
+
+/// The record of one conversation. OpenCode's isn't here: it is a database.
+pub struct Record {
+    tail: Tail,
+    take: Take,
+    shelf: Shelf,
+}
+
+impl Record {
+    /// Finds the conversation `id` that a login's client had in `cwd`.
+    pub fn find(login: &AccountRecord, home: &Path, cwd: &str, id: &str) -> Option<Self> {
+        let mut path = transcript(login, home, cwd, id)?;
+        let take: Take = match login.provider {
+            ProviderKind::Claude => claude::take,
+            ProviderKind::Codex => codex::take,
+            ProviderKind::Antigravity => {
+                // The usual file shortens long texts. The one beside it doesn't.
+                let full = path.with_file_name("transcript_full.jsonl");
+                if full.is_file() {
+                    path = full;
+                }
+                antigravity::take
+            }
+        };
+        let shelf = Shelf {
+            cwd: cwd.into(),
+            home: home.into(),
+            ..Shelf::default()
+        };
+        let tail = Tail::new(path);
+        Some(Self { tail, take, shelf })
+    }
+
+    /// Reads what is new, and says whether a moment came or changed.
+    pub fn read(&mut self) -> io::Result<bool> {
+        let read = self.tail.read(&mut self.shelf, self.take);
+        self.shelf.trim();
+        read.map(|()| std::mem::take(&mut self.shelf.changed))
+    }
+
+    /// The newest moments, oldest first.
+    pub fn moments(&self) -> Vec<Moment> {
+        let done = self.shelf.entries.iter().filter(|entry| !entry.open);
+        done.map(|entry| entry.moment.clone()).collect()
+    }
+}
+
+/// The moments of a conversation while its record is read.
+#[derive(Default)]
+struct Shelf {
+    entries: VecDeque<Entry>,
+    /// When the row was written that is being read.
+    now: Secs,
+    changed: bool,
+    cwd: PathBuf,
+    home: PathBuf,
+}
+
+struct Entry {
+    /// The call behind the moment. Its result names the same one.
+    call: String,
+    /// The client hasn't said that it happened. The person may still refuse it.
+    open: bool,
+    moment: Moment,
+}
+
+impl Shelf {
+    fn at(&self, call: &str) -> Option<usize> {
+        let same = |entry: &Entry| !call.is_empty() && entry.call == call;
+        self.entries.iter().rposition(same)
+    }
+
+    fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
+        self.changed = true;
+        self.entries.push_back(Entry {
+            call: call.to_owned(),
+            open: false,
+            moment: Moment {
+                at: self.now,
+                kind,
+                text: clean(text, TEXT),
+                lines: Vec::new(),
+                added: None,
+                removed: None,
+            },
+        });
+        let last = self.entries.len() - 1;
+        &mut self.entries[last]
+    }
+
+    /// The moment whose result came.
+    fn result(&mut self, call: &str) -> Option<&mut Moment> {
+        let at = self.at(call)?;
+        self.changed = true;
+        self.entries[at].open = false;
+        Some(&mut self.entries[at].moment)
+    }
+
+    /// What the person or the agent wrote. Vapor types into sessions, too, and that is neither.
+    fn words(&mut self, kind: MomentKind, text: &str) {
+        let vapor = is_vapor_automated_prompt(text) || is_question_reply(text);
+        if !text.trim().is_empty() && (kind != MomentKind::Asked || !vapor) {
+            self.add("", kind, text);
+        }
+    }
+
+    /// A tool that has no kind of its own.
+    fn used(&mut self, call: &str, name: &str, given: &Value) -> &mut Entry {
+        let mut text = name.trim_start_matches("mcp__").replace("__", " ");
+        let question = given["questions"][0]["question"].as_str();
+        let telling = TELLING.split(' ').find_map(|key| given[key].as_str());
+        if let Some(telling) = question.or(telling) {
+            text = format!("{text} {telling}");
+        }
+        self.add(call, MomentKind::Used, &text)
+    }
+
+    /// A path as a person names it from the session's folder.
+    fn file(&self, path: &str) -> String {
+        let inside = |folder: &Path| {
+            let rest = Path::new(path).strip_prefix(folder).ok()?.to_str()?;
+            (!rest.is_empty()).then(|| rest.to_owned())
+        };
+        let own = inside(&self.cwd).or_else(|| Some(format!("~/{}", inside(&self.home)?)));
+        own.unwrap_or_else(|| path.to_owned())
+    }
+
+    /// Keeps the newest moments that fit.
+    fn trim(&mut self) {
+        let mut room = WORDS;
+        let fits = |entry: &&Entry| {
+            let lines = entry.moment.lines.iter().map(|line| line.text.len());
+            let words = entry.moment.text.len() + lines.sum::<usize>();
+            let fits = words <= room;
+            room = room.saturating_sub(words);
+            fits
+        };
+        let newest = self.entries.iter().rev().take(MOMENTS);
+        let kept = newest.take_while(fits).count();
+        self.entries.drain(..self.entries.len() - kept);
+    }
+}
+
+/// Puts the last lines of what came back under a moment.
+fn came_back(moment: &mut Moment, text: &str, kind: LineKind) {
+    let lines = text.rsplit('\n').map(|line| clean(line, WIDTH));
+    let lines = lines.filter(|line| !line.is_empty()).take(OUTPUT);
+    moment.lines = lines.map(|text| MomentLine { kind, text }).collect();
+    moment.lines.reverse();
+}
+
+/// Puts what a command printed under a moment. Some fail without a word.
+fn printed(moment: &mut Moment, text: &str, code: i64) {
+    if code == 0 {
+        return came_back(moment, text, LineKind::Plain);
+    }
+    came_back(moment, text, LineKind::Failed);
+    if moment.lines.is_empty() {
+        came_back(moment, &format!("Exit code {code}"), LineKind::Failed);
+    }
+}
+
+/// Counts the lines that an edit changed, and puts the first ones under a moment.
+fn edited<'a>(moment: &mut Moment, lines: impl IntoIterator<Item = (LineKind, &'a str)>) {
+    let (mut added, mut removed) = (0, 0);
+    moment.lines.clear();
+    for (kind, text) in lines {
+        match kind {
+            LineKind::Added => added += 1,
+            _ => removed += 1,
+        }
+        if moment.lines.len() < CHANGED {
+            let text = clean(text, WIDTH);
+            moment.lines.push(MomentLine { kind, text });
+        }
+    }
+    (moment.added, moment.removed) = (Some(added), Some(removed));
+}
+
+/// All lines of a text that came or went as a whole.
+fn whole(kind: LineKind, text: &Value) -> impl Iterator<Item = (LineKind, &str)> {
+    let lines = text.as_str().unwrap_or_default().lines();
+    lines.map(move |line| (kind, line))
+}
+
+/// The changed lines of a patch. What stands before the first `@@` has the same signs.
+fn unified(patch: &str) -> impl Iterator<Item = (LineKind, &str)> {
+    let lines = patch.lines().skip_while(|line| !line.starts_with("@@"));
+    lines.filter_map(signed)
+}
+
+fn signed(line: &str) -> Option<(LineKind, &str)> {
+    let kind = match line.as_bytes().first()? {
+        b'+' => LineKind::Added,
+        b'-' => LineKind::Removed,
+        _ => return None,
+    };
+    Some((kind, &line[1..]))
+}
+
+/// A text as it stands on a terminal, in at most `most` characters. Of everything that acts on
+/// a terminal, only line breaks stay.
+fn clean(text: &str, most: usize) -> String {
+    let mut out = String::new();
+    for line in text.split('\n').skip_while(|line| line.trim().is_empty()) {
+        // No character takes more than four bytes, so this is enough.
+        if out.len() > most * 4 {
+            break;
+        }
+        // A progress bar writes over its own line, and only what it wrote last stays.
+        let line = line.trim_end_matches('\r').rsplit('\r').next();
+        let line = line.unwrap_or_default();
+        // Nobody sees more of a line than this, and it can be megabytes.
+        let near = line.char_indices().nth(most * 4);
+        let near = strip_ansi(near.map_or(line, |(end, _)| &line[..end]));
+        out.extend(near.replace('\t', "    ").chars().filter(|c| !acts(*c)));
+        out.push('\n');
+    }
+    out.truncate(out.trim_end().len());
+    if let Some((end, _)) = out.char_indices().nth(most) {
+        out.truncate(end);
+        out.push('…');
+    }
+    // What was cut would stay in memory.
+    out.shrink_to_fit();
+    out
+}
+
+/// Whether a character does something to the ones around it, such as turning their order.
+fn acts(c: char) -> bool {
+    let turns = ['\u{61c}', '\u{200e}', '\u{200f}'].contains(&c);
+    turns || c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+}
+
+#[cfg(test)]
+mod tests;

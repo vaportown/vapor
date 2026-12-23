@@ -1,0 +1,121 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! Follows a file that its writer only adds lines to.
+
+use super::Shelf;
+use crate::antigravity::parse_rfc3339_to_unix_secs;
+use serde_json::Value;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::time::SystemTime;
+use vapor_os::private_file::{file_identity, open_regular};
+
+/// How far back a first look goes, and how far when it finds fewer moments than [`ENOUGH`].
+const BACK: [u64; 2] = [1 << 20, 8 << 20];
+const ENOUGH: usize = 20;
+/// A longer line holds a picture or a whole file. Nobody reads that in a tile.
+const LINE: u64 = 4 << 20;
+/// How many bytes tell that the file is the one of the last look.
+const MARK: u64 = 256;
+
+/// Puts what a row says on the shelf.
+pub(super) type Take = fn(&mut Shelf, &Value);
+
+/// What a file was at a look: which one, how long, and from when.
+type Stamp = (Option<(u64, u64)>, u64, Option<SystemTime>);
+
+#[derive(Default)]
+pub(super) struct Tail {
+    path: PathBuf,
+    seen: Option<Stamp>,
+    /// Everything before this byte was read.
+    at: u64,
+    /// The bytes before `at`. Where others stand, somebody wrote the file anew.
+    mark: Vec<u8>,
+    /// Whether `at` is inside a line that is passed over.
+    inside: bool,
+}
+
+impl Tail {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            ..Self::default()
+        }
+    }
+
+    /// Reads the lines that came since the last time. A file that isn't the same any more
+    /// starts over.
+    pub(super) fn read(&mut self, shelf: &mut Shelf, take: Take) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(&self.path)?;
+        let seen = Some((file_identity(&meta), meta.len(), meta.modified().ok()));
+        if self.seen == seen {
+            return Ok(());
+        }
+        let mut file = open_regular(&self.path)?;
+        let len = file.metadata()?.len();
+        if self.seen.is_some() && self.at <= len && self.before(&mut file)? == self.mark {
+            self.lines(&mut file, |line| row(line, shelf, take))?;
+        } else {
+            for back in BACK {
+                shelf.changed |= !shelf.entries.is_empty();
+                shelf.entries.clear();
+                // One byte more shows whether a line begins there.
+                self.at = len.saturating_sub(back + 1);
+                self.inside = self.at > 0;
+                self.lines(&mut file, |line| row(line, shelf, take))?;
+                if shelf.entries.len() >= ENOUGH || back >= len {
+                    break;
+                }
+            }
+        }
+        self.mark = self.before(&mut file)?;
+        self.seen = seen;
+        Ok(())
+    }
+
+    fn before(&self, file: &mut File) -> io::Result<Vec<u8>> {
+        let from = self.at.saturating_sub(MARK);
+        file.seek(SeekFrom::Start(from))?;
+        let mut mark = Vec::new();
+        file.take(self.at - from).read_to_end(&mut mark)?;
+        Ok(mark)
+    }
+
+    fn lines(&mut self, file: &mut File, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+        file.seek(SeekFrom::Start(self.at))?;
+        let mut input = BufReader::with_capacity(1 << 16, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = input.by_ref().take(LINE).read_until(b'\n', &mut line)? as u64;
+            let whole = line.ends_with(b"\n");
+            // The writer is still at this line. It comes again with its end.
+            if !whole && read < LINE {
+                return Ok(());
+            }
+            self.at += read;
+            if whole && !self.inside {
+                each(&line);
+            }
+            self.inside = !whole;
+        }
+    }
+}
+
+fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
+    // Claude Code keeps whole requests in its record. They are most of its bytes.
+    if line.starts_with(br#"{"type":"api-request"#) {
+        return;
+    }
+    let Ok(row) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    let time = row["timestamp"].as_str().or(row["created_at"].as_str());
+    if let Some(time) = time.and_then(parse_rfc3339_to_unix_secs) {
+        shelf.now = time;
+    }
+    take(shelf, &row);
+}

@@ -35,6 +35,7 @@ pub mod onboarding;
 pub mod opencode;
 pub mod primer;
 mod questions;
+pub mod recent;
 pub mod rex_recovery;
 pub mod stage;
 pub mod trail;
