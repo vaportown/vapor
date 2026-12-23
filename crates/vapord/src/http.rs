@@ -238,6 +238,7 @@ fn scoped_router(
             .route("/v1/tasks/{id}/focus-pane", post(focus_pane))
             .route("/v1/tasks/{id}/launch-failed", post(task_launch_failed))
             .route("/v1/sessions/recover-rex", post(recover_rex))
+            .route("/v1/search", get(crate::prompt_history::search))
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/accounts/{id}/activate", post(activate_account_slot))
             .route("/v1/trail/advice", get(trail_advice))

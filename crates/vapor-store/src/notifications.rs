@@ -841,7 +841,7 @@ impl VaporStore {
                 if ended
                     && !from_reports
                     && let Some(mission) = &row.content.refs.mission
-                    && crate::missions::is_open(conn, mission)?
+                    && crate::missions::keeps_questions(conn, mission)?
                 {
                     continue;
                 }
