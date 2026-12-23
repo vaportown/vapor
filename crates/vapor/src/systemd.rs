@@ -207,9 +207,7 @@ pub(crate) fn start_for_setup() -> Result<(), String> {
 }
 
 pub fn restart() -> Result<(), String> {
-    systemctl_ok(&["restart", UNIT])?;
-    println!("Restarted `{UNIT}`.");
-    Ok(())
+    systemctl_ok(&["restart", UNIT])
 }
 
 pub fn stop() -> Result<(), String> {
