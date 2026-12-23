@@ -430,8 +430,11 @@ fn running(landing: &Value) -> bool {
     !matches!(landing["phase"].as_str(), Some("merged" | "abandoned"))
 }
 
-/// The id of the one running landing a `--cancel` names.
-fn pick(list: &[Value], target: Option<&(String, u64, String)>) -> Result<String, String> {
+/// The one running landing a `--cancel` names.
+fn pick<'a>(
+    list: &'a [Value],
+    target: Option<&(String, u64, String)>,
+) -> Result<&'a Value, String> {
     let found: Vec<&Value> = list
         .iter()
         .filter(|l| running(l))
@@ -446,10 +449,7 @@ fn pick(list: &[Value], target: Option<&(String, u64, String)>) -> Result<String
         })
         .collect();
     match found.as_slice() {
-        [one] => one["id"]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| "The daemon listed a landing without an id.".to_owned()),
+        [one] => Ok(one),
         [] => Err(match target {
             Some(_) => {
                 "No landing is running for that pull request. `vapor land --list` shows them."
@@ -463,6 +463,19 @@ fn pick(list: &[Value], target: Option<&(String, u64, String)>) -> Result<String
             many.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n")
         )),
     }
+}
+
+fn cancel_path(landing: &Value) -> Result<(&str, String), String> {
+    let id = landing["id"]
+        .as_str()
+        .ok_or("The daemon listed a landing without an id.")?;
+    let url = landing["url"]
+        .as_str()
+        .ok_or("The daemon listed a landing without a URL.")?;
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("url", url)
+        .finish();
+    Ok((id, format!("/v1/landings/{id}?{query}")))
 }
 
 /// A slow call to GitHub or the reads around a withdrawal can take longer
@@ -822,13 +835,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             let client = VaporClient::from_env()?;
             let (_, list) = exchange(&client, "GET", &list, None).await?;
             let list = list.as_array().map_or(&[][..], Vec::as_slice);
-            let id = pick(list, target.as_ref())?;
-            let merging = list
-                .iter()
-                .any(|l| l["id"] == id.as_str() && l["phase"] == "merging");
-            let path = format!("/v1/landings/{id}");
+            let landing = pick(list, target.as_ref())?;
+            let (id, path) = cancel_path(landing)?;
+            let merging = landing["phase"] == "merging";
             let (_, left) = exchange(&client, "DELETE", &path, None).await?;
-            let left = ended(&client, &id, left).await;
+            let left = ended(&client, id, left).await;
             println!("{}", cancelled(&left, merging));
         }
         Plan::Land {
@@ -1356,11 +1367,11 @@ mod tests {
             landing("l-2", "a/b", 2, "checking"),
             landing("l-3", "c/d", 2, "failed"),
         ];
-        assert_eq!(pick(&list[..2], None).unwrap(), "l-2");
+        assert_eq!(pick(&list[..2], None).unwrap()["id"], "l-2");
         assert!(pick(&list, None).unwrap_err().starts_with("2 landings"));
         let active = parse_any_url("https://github.com/C/D/pull/2").unwrap();
         let merged = parse_any_url("https://github.com/a/b/pull/1").unwrap();
-        assert_eq!(pick(&list, Some(&active)).unwrap(), "l-3");
+        assert_eq!(pick(&list, Some(&active)).unwrap()["id"], "l-3");
         assert!(pick(&list, Some(&merged)).is_err());
         assert!(pick(&[], None).is_err());
     }
@@ -1376,7 +1387,11 @@ mod tests {
             .unwrap();
         assert!(pick(&list, Some(&public)).is_err());
         let enterprise = parse_any_url("https://Git.Example/Team/API/pull/7/files").unwrap();
-        assert_eq!(pick(&list, Some(&enterprise)).unwrap(), "enterprise");
+        assert_eq!(pick(&list, Some(&enterprise)).unwrap()["id"], "enterprise");
+        assert_eq!(
+            cancel_path(&list[0]).unwrap().1,
+            "/v1/landings/enterprise?url=https%3A%2F%2Fgit.example%2Fteam%2Fapi%2Fpull%2F7"
+        );
         assert!(line(&list[0]).contains("git.example"));
         for url in [
             "https://github.com/team/api/pull/7",
