@@ -392,43 +392,6 @@
       ]
     },
     {
-      "guarantee": "atomic",
-      "name": "forum",
-      "producer": "The record engine, from Forum's declarations",
-      "types": [
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.post.added"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.post.changed"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.post.removed"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.relation.added"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.relation.removed"
-        },
-        {
-          "class": "fact",
-          "emitted": false,
-          "name": "forum.space.changed"
-        }
-      ]
-    },
-    {
       "guarantee": "after",
       "name": "plugin",
       "producer": "The plugin registry",
