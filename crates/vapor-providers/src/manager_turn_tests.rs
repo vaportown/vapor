@@ -462,6 +462,60 @@ fn every_client_gets_the_persons_unread_words_in_full_and_in_order() {
     }
 }
 
+/// A turn runs on any login with room, so what a worker saw can go to another company. What the
+/// person and the chat wrote stays whole, because the manager passes it on.
+#[test]
+fn a_manager_reads_no_password_that_a_worker_saw() {
+    const SEEN: &str = "It runs with DB_PASSWORD=hunter2.";
+    const TOLD: &str = "Log in with PASSWORD=theirs.";
+    let mut bench = Bench::new();
+    bench.mission.brief = TOLD.into();
+    bench.manager.workers[0].brief = TOLD.into();
+    bench.manager.trouble.failed = 1;
+    bench.manager.trouble.why = SEEN.into();
+    let worker = bench.seen.sessions.get_mut("m-1-w1").unwrap();
+    worker.turn = Some(("t1".into(), SEEN.into()));
+    bench.log[2].text = SEEN.into();
+    let by = |author, text: &str| Entry {
+        author,
+        text: text.into(),
+        ..bench.log[2].clone()
+    };
+    let more = [
+        by(Author::Vapor, SEEN),
+        by(Author::Mission("m-2".into()), SEEN),
+        by(Author::Chat, TOLD),
+        by(Author::Person, TOLD),
+    ];
+    bench.log.extend(more);
+    let dir = test_dir();
+    let mut leaks = Vec::new();
+    for model in [Family::Opus, Family::Sol, Family::Neon] {
+        bench.manager.turn.as_mut().unwrap().model = model;
+        let prompt = bench.with(|facts| {
+            let mut missions = facts.missions.to_vec();
+            missions[1].title = SEEN.into();
+            missions[1].status = SEEN.into();
+            let facts = Facts {
+                missions: &missions,
+                ..*facts
+            };
+            facts.write(&dir).unwrap()
+        });
+        // The brief, that of the worker, and what the chat and the person wrote.
+        assert_eq!(prompt.matches(TOLD).count(), 4, "{prompt}");
+        let mut look = |place: &str, text: &str| {
+            let lines = text.lines().filter(|line| line.contains("hunter2"));
+            leaks.extend(lines.map(|line| format!("{}, {place}: {line}", model.name())));
+        };
+        look("the prompt", &prompt);
+        for name in ["workers.md", "log.md", "others.md"] {
+            look(name, &std::fs::read_to_string(dir.join(name)).unwrap());
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
 /// Every action that the prompt explains is one that Vapor reads, and the shape allows it.
 #[test]
 fn the_prompt_the_shape_and_the_types_agree() {

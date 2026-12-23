@@ -808,8 +808,12 @@ mod tests {
     fn a_manager_reads_what_each_worker_changed() {
         let (_dir, app, state) = bench();
         let work = copy(&state, &app, "m-1", "w1").unwrap().folder;
-        std::fs::write(work.join("b.txt"), "new\n").unwrap();
-        commit(&work, "Add b");
+        // A line ends after 300 characters, and the filter wouldn't know half of this key.
+        let key = "Kf8sQz2LmX9vTb4R";
+        let long = format!("{} {key}", "x".repeat(290));
+        let new = format!("new\nDB_PASSWORD=hunter2\n{long}\n");
+        std::fs::write(work.join("b.txt"), new).unwrap();
+        commit(&work, "Add b with TOKEN=hunter2");
         std::fs::write(work.join("c.txt"), "more\n").unwrap();
         let place = |at: &Path| at.to_string_lossy().into_owned();
         let places = [("w1", &work), ("w2", &app)].map(|(name, at)| (name.into(), place(at)));
@@ -824,9 +828,14 @@ mod tests {
             // Not every client can open a file, so the text has what matters.
             "It holds web.",
             "+new",
+            "+DB_PASSWORD=[redacted]",
         ] {
             assert!(text.contains(words), "{words:?} is missing in:\n{text}");
         }
+        assert!(
+            !text.contains("hunter2") && !text.contains(&key[..6]),
+            "{text}"
+        );
         // The random name of the temporary folder is in the text too.
         assert!(!text.contains("w2, "), "{text}");
     }
