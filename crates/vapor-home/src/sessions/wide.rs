@@ -116,13 +116,12 @@ impl Sessions {
     /// A session with the line in which the search found it.
     fn result(&self, session: &Session, home: &Home, cx: &Cx) -> Vec<Line> {
         let title = self.marks(session, &session.title, Text::Title, Tone::Title);
-        let line = self.match_in(&self.chapters_of(session, home), session);
-        let line = line.unwrap_or_else(|| {
-            let doing = tiles::doing(session, home, cx);
-            Marked::default().plain(&doing)
-        });
         let width = usize::from(cx.width).saturating_sub(2);
-        tiles::low(session, title, line.rows(Tone::Dim, width, 2), cx)
+        let about = match self.match_in(&self.chapters_of(session, home), session) {
+            Some(line) => line.rows(Tone::Dim, width, 2),
+            None => tiles::subtitle(session, home, cx, 2, Tone::Dim),
+        };
+        tiles::low(session, title, about, cx)
     }
 
     /// A text of a session, with the letters that the search found.

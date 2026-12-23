@@ -134,13 +134,16 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
             rows[4..].iter().all(|row| row.ground == ground),
             "{state:?}"
         );
-        // Before its words come, a tile already has its ground, so nothing moves.
-        let empty = tile(&session, None, &busy(), &cx(49, 12));
         let grounds = |rows: &[Line]| rows.iter().filter(|r| r.ground == ground).count();
         if ground != Ground::None {
             assert_eq!((rows.len(), grounds(&rows)), (12, 8), "{state:?}");
-            assert_eq!(grounds(&empty), 8, "{state:?}");
         }
+        // A session that needs someone is red without a word of it, too. Any other ground would
+        // be an empty field.
+        let empty = tile(&session, None, &busy(), &cx(49, 12));
+        let red = usize::from(ground == Ground::Alarm) * 8;
+        let colored = empty.iter().filter(|row| row.ground != Ground::None);
+        assert_eq!(colored.count(), red, "{state:?}");
         // With many sessions there is no room for words, and the title gets the ground. Tiles
         // of two rows stand directly under each other, so theirs would run together.
         let low = |rows| tile(&session, None, &busy(), &cx(49, rows));
@@ -202,6 +205,52 @@ fn a_tile_says_what_a_session_waits_for() {
     assert_eq!(words("s0", waits), "No usage left.");
     let summary = home.session("s5").unwrap().summary.clone();
     assert_eq!(words("s5", SessionState::Done), summary);
+}
+
+#[test]
+fn a_command_under_a_title_keeps_its_lines() {
+    let mut home = busy();
+    let session = session(SessionState::NeedsYou);
+    let mut need = home.needs[0].clone();
+    need.session = Some(session.id.clone());
+    need.kind = NeedKind::Permission;
+    need.text = "set -eu\nscripts/backup.sh --to /Volumes/Backup --verify".into();
+    home.needs = vec![need];
+    let under = |home: &Home, rows| {
+        let rows = text(&tile(&session, None, home, &cx(40, rows)));
+        rows[1..].to_vec()
+    };
+    let start = ["set -eu", "scripts/backup.sh --to /Volumes/Backu…"];
+    assert_eq!(under(&home, 3), start);
+    let shown = text(&preview(&session, None, &[], &home, &cx(40, 30)));
+    let command = [
+        "set -eu",
+        "scripts/backup.sh --to /Volumes/Backup",
+        "    --verify",
+    ];
+    assert!(shown.windows(3).any(|rows| rows == command), "{shown:?}");
+    // A question is a text like any other.
+    home.needs[0].kind = NeedKind::Question;
+    home.needs[0].text = "Which of the two backups may go, the one from March or April?".into();
+    let question = [
+        "Which of the two backups may go, the",
+        "one from March or April?",
+    ];
+    assert_eq!(under(&home, 3), question);
+}
+
+#[test]
+fn the_title_of_a_closed_session_is_dim_in_a_list_only() {
+    let title = |state, rows| {
+        let tile = tile(&session(state), None, &busy(), &cx(49, rows));
+        let Piece::Text { tone, .. } = tile[0].left[2] else {
+            panic!("the title is a text");
+        };
+        tone
+    };
+    assert_eq!(title(SessionState::Closed, 1), Tone::Dim);
+    assert_eq!(title(SessionState::Closed, 3), Tone::Title);
+    assert_eq!(title(SessionState::Done, 1), Tone::Title);
 }
 
 #[test]
@@ -298,6 +347,9 @@ fn a_record_that_is_too_long_starts_with_whole_steps_and_a_row_for_each_one_befo
     let fewer = rows(12);
     let said = "The retry starts before the lock is released, so two jobs write the same part.";
     assert_eq!(fewer, [&["", said, ""][..], &newest].concat());
+    // A row that nothing fits into stands above, so the newest step stays at the end.
+    let blank = rows(11);
+    assert_eq!(blank, [&["", ""][..], &newest].concat());
 }
 
 #[test]
@@ -348,7 +400,9 @@ fn the_signs_of_markdown_go_and_everything_else_stays() {
             "handlers[0](event) and [a](b c)",
             "handlers[0](event) and [a](b c)",
         ),
-        ("| a | b |\n|---|:-:|\n| 1 | 2 |", "| a | b |\n| 1 | 2 |"),
+        ("| a | b |\n|---|:-:|\n| 1 | 2 |", "a   b\n1   2"),
+        ("| a | |\n|x| x + 1", "a\n|x| x + 1"),
+        ("```\n| a | b |\n```", "| a | b |"),
         ("One\n\n---\n\nTwo -- three", "One\n\nTwo -- three"),
     ] {
         assert_eq!(plain(text), shown, "{text}");
@@ -514,6 +568,31 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
     };
     let same = preview(&new, Some(&silent), &[], &busy(), &cx(60, 40));
     assert_eq!(text(&same), rows);
+}
+
+#[test]
+fn what_is_cut_leaves_the_edge_of_its_ground_free() {
+    let mut recent = upload();
+    let long = "cargo test -p upload --test retry ".repeat(4);
+    let mut ran = moment(MomentKind::Ran, &long);
+    let line = |kind| MomentLine {
+        kind,
+        text: long.clone(),
+    };
+    ran.lines = vec![line(LineKind::Plain), line(LineKind::Failed)];
+    recent.moments = vec![ran];
+    let home = busy();
+    let session = session(SessionState::Working);
+    let ends = |rows: Vec<Line>| {
+        let rows = rows.into_iter().filter(|row| row.ground == Ground::Soft);
+        let cut = rows.filter(|row| row.text().ends_with('…'));
+        let ends = cut.map(|row| usize::from(row.indent) + row.text().width());
+        ends.collect::<Vec<_>>()
+    };
+    let tile = tile(&session, Some(&recent), &home, &cx(49, 12));
+    assert_eq!(ends(tile), [48, 48]);
+    let preview = preview(&session, Some(&recent), &[], &home, &cx(60, 40));
+    assert_eq!(ends(preview), [58, 58]);
 }
 
 #[test]
