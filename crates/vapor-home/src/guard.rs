@@ -246,13 +246,18 @@ fn edit_in(folder: tempfile::TempDir, editor: &str, text: &str) -> io::Result<St
     let status = command
         .status()
         .map_err(|e| io::Error::other(format!("Vapor couldn't start {program}: {e}")))?;
-    if !status.success() {
-        return Err(io::Error::other(
+    let saved = if status.success() {
+        read_edit(&path)
+    } else {
+        Err(io::Error::other(
             "The editor reported an error, so the prompt is as it was.",
-        ));
-    }
-    read_edit(&path).map_err(|error| {
-        if !path.is_file() {
+        ))
+    };
+    saved.map_err(|error| {
+        // An editor can save and still report an error. The Mac's own vi does so after one
+        // mistyped command.
+        let as_it_was = || std::fs::read(&path).is_ok_and(|now| now == text.as_bytes());
+        if !path.is_file() || as_it_was() {
             return error;
         }
         let _ = folder.keep();
@@ -497,9 +502,21 @@ mod tests {
     }
 
     #[test]
+    fn what_an_editor_saved_outlives_its_error() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir_in(root.path()).unwrap();
+        let path = folder.path().join("prompt.md");
+        let editor = r#"sh -c 'echo "a long prompt" > "$1"; exit 1' editor"#;
+        let error = edit_in(folder, editor, "original").unwrap_err().to_string();
+        assert!(error.contains("as it was"), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "a long prompt\n");
+    }
+
+    #[test]
     fn an_editor_that_fails_changes_nothing() {
         for (editor, words) in [
-            ("sh -c 'echo x > \"$1\"; exit 1' editor", "as it was"),
+            ("false", "as it was"),
             ("/no/such/editor", "/no/such/editor"),
             ("'open quote", ""),
         ] {

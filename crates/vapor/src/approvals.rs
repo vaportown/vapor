@@ -529,10 +529,10 @@ impl Approver {
     }
 
     const fn effective_mode(&self) -> ApprovalMode {
-        if matches!(self.session_enabled, Some(true)) {
-            self.mode
-        } else {
+        if matches!(self.session_enabled, Some(false)) {
             ApprovalMode::Off
+        } else {
+            self.mode
         }
     }
 
@@ -1200,9 +1200,11 @@ impl Approver {
             step.records.extend(self.finish(End::Replaced, now_secs));
             // During startup or a restart, keep tracking the menu and its input.
             // Only a fresh, visible frame can open a review after reconnection.
+            // A menu that isn't reviewed here gets its record at once: Claude Code's
+            // hook waits for the daemon, which must learn of an answer given meanwhile.
             if self.session_enabled.is_none()
                 && self.mode != ApprovalMode::Off
-                && self.route != ReviewRoute::Person
+                && self.route == ReviewRoute::Terminal
             {
                 return step;
             }
@@ -5860,6 +5862,33 @@ mod tests {
         assert!(rig.approver.waiting_on_person().is_some());
         let retry = rig.at(900, Some(&req), None);
         assert!(retry.judge.is_none() && retry.keys.is_none());
+    }
+
+    // [queue.answer-once]
+    #[test]
+    fn an_answer_to_a_hooks_menu_is_recorded_while_the_daemon_is_away() {
+        let menu = request("make check", 0);
+        for back_before_the_answer in [false, true] {
+            let mut rig = Rig::new(ApprovalMode::Auto);
+            rig.approver.set_hook_owned(true);
+            rig.approver.apply_session_policy(None, true, 1000);
+            let asked = rig.at(0, Some(&menu), None);
+            assert!(asked.judge.is_none() && asked.keys.is_none());
+            let open = asked.records.last().expect("the request has a record");
+            assert_eq!(open.state, ApprovalState::Escalated);
+            let why = open.rationale.as_deref().unwrap_or_default();
+            assert!(why.contains("native approval hook"), "{why}");
+            if back_before_the_answer {
+                rig.approver.apply_session_policy(true, false, 1001);
+                let same = rig.at(200, Some(&menu), None);
+                assert_eq!(same, ApproverStep::default());
+            }
+            rig.prompt = true;
+            let settled = rig.at(500, None, Some(50)).records;
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].approval_id, open.approval_id);
+            assert_eq!(settled[0].state, ApprovalState::Answered);
+        }
     }
 
     #[test]

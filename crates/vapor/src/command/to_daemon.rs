@@ -290,7 +290,8 @@ pub(super) async fn tell(
     let mut check = tokio::time::interval_at(Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let due = [activity.as_mut(), title.as_mut(), approvals.next()]
+        // Answers go first. After a restart, a hook that waited is about to get its review.
+        let due = [approvals.next(), activity.as_mut(), title.as_mut()]
             .into_iter()
             .flatten()
             .filter_map(|report| Some((report.retry?, report)))
@@ -346,9 +347,14 @@ pub(super) async fn tell(
                     binding = register(&client, last.registration, AGAIN).await;
                 }
                 let now = Instant::now();
-                for report in [&mut activity, &mut title, &mut approvals.current]
-                    .into_iter()
-                    .flatten()
+                for report in [
+                    &mut activity,
+                    &mut title,
+                    &mut approvals.closing,
+                    &mut approvals.current,
+                ]
+                .into_iter()
+                .flatten()
                 {
                     // The persistent log can remember an ID even if the session
                     // table lost that change. This is a fresh report of current state.
@@ -645,6 +651,29 @@ mod tests {
         assert_eq!(reported(&listener, 204).await, waiting);
         client.daemon_restarted().notify_one();
         assert_eq!(reported(&listener, 204).await, waiting);
+        drop(says);
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_given_during_an_outage_arrives_first_after_a_restart() {
+        let (listener, says, telling, client) = wrapper();
+        let (idle, answered) = (
+            activity(SessionActivity::Idle),
+            approval(1, ApprovalState::Answered),
+        );
+        let began = Instant::now();
+        while_daemon_is_away(&listener, async {
+            offer(&says, approval(1, ApprovalState::Escalated)).await;
+            offer(&says, answered.clone()).await;
+            offer(&says, idle.clone()).await;
+        })
+        .await;
+        client.daemon_restarted().notify_one();
+        answer(&listener, "GET /v2/meta ", 404).await;
+        assert_eq!(reported(&listener, 204).await, answered);
+        assert!(began.elapsed() < REPORT_AGAIN, "it waited for the next try");
+        assert_eq!(reported(&listener, 204).await, idle);
         drop(says);
         telling.await.unwrap();
     }
