@@ -4206,7 +4206,7 @@ impl DaemonState {
                 }
                 // Slow or unavailable Rex must never hold up lease expiry.
                 if recovering.as_ref().is_none_or(|job| job.is_finished()) {
-                    recovering = state.recover_lost_tabs();
+                    recovering = state.recover_lost_sessions();
                 }
             }
         })

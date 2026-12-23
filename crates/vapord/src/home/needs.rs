@@ -11,7 +11,7 @@ mod menus;
 
 pub(crate) use menus::{MAX_BODY as MENU_BODY, Menus, report};
 
-use super::{No, Reply, sessions, touch};
+use super::{No, Reply, actions, sessions, touch};
 use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::{Delivery, Shown};
@@ -19,12 +19,12 @@ use serde_json::json;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
 use vapor_notify::{
-    AnswerPath, Content, How, Need as Asks, Reason, Refusal as Refused, Request, Resolution,
+    AnswerPath, Content, How, Need as Asks, Reason, Refs, Refusal as Refused, Request, Resolution,
     pause_key, record,
 };
+use vapor_proto::TaskRecord;
 use vapor_proto::home::{self as wire, Answer, Given, HomeReply, Need, NeedKind, Refusal};
 use vapor_proto::missions::mission_of;
-use vapor_proto::{TaskRecord, TaskState};
 use vapor_store::VaporStore;
 use vapor_store::notifications::{NotificationRow, Step};
 
@@ -34,6 +34,7 @@ const ALLOW: &str = "allow_once";
 const REJECT: &str = "reject_once";
 
 const CHANGED: &str = "It changed. Open the session.";
+const CLOSED: &str = "The session is closed.";
 const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
 
 /// In the order to answer them: what stops an agent, then what waited longest. What the person
@@ -63,11 +64,24 @@ fn stops_an_agent(content: &Content) -> bool {
         && !matches!(content.need, Asks::Review | Asks::Pending)
 }
 
-/// `None` for a prompt that Vapor has just answered. The record goes when the session says that
-/// it works again.
+/// Whether the pane of the session that asked is closed. A mission's question outlives the
+/// session. The record stays until the client has ended too, because Rex can bring a pane back.
+fn closed(state: &DaemonState, refs: &Refs) -> bool {
+    let session = refs.session.as_deref().filter(|_| refs.mission.is_none());
+    session.is_some_and(|id| {
+        let task = state.get_task(id);
+        task.is_none_or(|task| actions::ended(&task).is_some())
+    })
+}
+
+/// `None` for an item of a closed session, and for a prompt that Vapor has just answered, whose
+/// record goes when the session says that it works again.
 fn need(state: &DaemonState, db: &VaporStore, row: &NotificationRow) -> Option<Need> {
     let content = &row.content;
     let refs = &content.refs;
+    if closed(state, refs) {
+        return None;
+    }
     let task = refs.session.as_deref().and_then(|id| state.get_task(id));
     let member = task.as_ref().and_then(mission_of).map(|(id, _)| id.into());
     let mission = refs.mission.clone().or(member);
@@ -302,6 +316,7 @@ async fn find(state: &DaemonState, need: String) -> Result<NotificationRow, No> 
     match row.await {
         Ok(Some(Some(row))) => match &row.life.resolution {
             Some(resolution) => Err(ended(state, resolution, &row.content)),
+            None if closed(state, &row.content.refs) => Err(No::new(Refusal::Gone, CLOSED)),
             None => Ok(row),
         },
         Ok(Some(None)) => Err(No::new(Refusal::Gone, "It was taken back.")),
@@ -338,17 +353,12 @@ fn failed() -> No {
 
 /// Why an item has no answer to give any more.
 fn ended(state: &DaemonState, resolution: &Resolution, content: &Content) -> No {
-    let session = content.refs.session.as_deref();
-    let closed = |id| {
-        let task = state.get_task(id);
-        task.is_none_or(|task| matches!(task.state, TaskState::Exited | TaskState::Failed))
-    };
     let words = match resolution.reason {
         Reason::Answered => "Already answered.",
-        Reason::Cleared if session.is_some() => "Answered in the session.",
+        Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",
-        Reason::Withdrawn if session.is_some_and(closed) => "The session is closed.",
+        Reason::Withdrawn if closed(state, &content.refs) => CLOSED,
         Reason::Withdrawn | Reason::Superseded => "It was taken back.",
     };
     No::new(Refusal::Gone, words)

@@ -38,7 +38,6 @@ VAPORD_LONG_RUN=(
   probe::tests::probes_native_claude_and_codex_with_json_fallback
   probe::tests::refresh_reads_the_sign_in_of_a_claude_harness_with_no_profile_directory
   probe::tests::refresh_respects_native_claude_signout_and_profile_scope
-  rex_client::tests::a_recovery_tab_is_asked_for_again_only_after_a_lost_answer
   rex_client::tests::a_rex_query_that_never_answers_is_stopped_at_the_deadline
   rex_client::tests::focus_is_one_rex_call
   rex_client::tests::focus_reports_an_app_that_did_not_switch_and_a_closed_session
