@@ -8527,7 +8527,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &b,
             &if recover {
                 format!(
-                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: > second-input\ndd bs=1 count=1 of=second-input 2>/dev/null\nexit 17\n"
+                    "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n: > second-input\nprintf Starting\n\
+                     dd bs=1 count=1 of=second-input 2>/dev/null\nexit 17\n"
                 )
             } else {
                 format!(
@@ -9693,13 +9694,14 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
                 refusal = frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
             RolloutLimit::TypedDuringAdmission => {
-                // B cannot present its editor until A has received the draft.
-                // A stays alive on retired.fifo through the last routing decision.
+                // B cannot present its editor until A has received the draft. The draft ends
+                // B's start, so A must not wait for B to read. A stays alive on retired.fifo
+                // through the last routing decision.
                 drop(signal_fifo(&dir.join("typed.fifo")));
                 format!(
                     "stty raw -echo\ncat '{}'\n\
                      dd bs=1 count=5 of=person-input 2>/dev/null\n\
-                     printf 'typed\\n' > typed.fifo",
+                     exec 7<>typed.fifo\nprintf 'typed\\n' >&7",
                     frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
                 )
             }
