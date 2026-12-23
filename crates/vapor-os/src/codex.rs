@@ -3,13 +3,7 @@
 
 //! Private local transport for the Codex terminal.
 
-mod rollout;
-pub use rollout::{Rollout, Writer, active_rollout};
-
 use std::{io, path::Path};
-
-/// A missing process inspection interface cannot corroborate a tool count.
-pub const ACTIVE_ROLLOUT_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "linux"));
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
