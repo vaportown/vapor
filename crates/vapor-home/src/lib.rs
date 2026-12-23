@@ -17,6 +17,8 @@ pub mod screen;
 pub mod targets;
 
 // The terminal and the loop.
+#[cfg(unix)]
+pub mod block;
 pub mod guard;
 pub mod keys;
 pub mod run;

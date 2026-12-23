@@ -98,6 +98,8 @@ enum Command {
     Home {
         here: bool,
     },
+    /// The same screen as blocks of Rex, which starts this as a plugin.
+    HomeBlocks,
     Tui {
         override_graphics: Option<bool>,
         first_run: bool,
@@ -215,8 +217,10 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
-        "--here" | "home" => match iter.next() {
+        "--here" | "home" => match iter.next().as_deref() {
             None => Ok(Command::Home { here: true }),
+            // An experiment that only Rex starts, so the help doesn't name it.
+            Some("--block") if first == "home" => Ok(Command::HomeBlocks),
             Some(_) => Err("Usage: vapor --here".into()),
         },
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
@@ -1302,6 +1306,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::Home { here } => crate::home_link::run(here).await.map(|()| 0),
+        Command::HomeBlocks => crate::home_link::run_blocks().map(|()| 0),
         Command::RexOpen => crate::home_link::open_in_rex().await.map(|()| 0),
         Command::RexKey => crate::rex::settings::print_key().map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
@@ -3445,6 +3450,8 @@ mod tests {
             assert_eq!(screen(words), Ok(Command::Home { here: true }));
         }
         assert!(screen(&["--here", "now"]).is_err());
+        assert_eq!(screen(&["home", "--block"]), Ok(Command::HomeBlocks));
+        assert!(screen(&["--here", "--block"]).is_err());
         assert_eq!(screen(&["rex", "open"]), Ok(Command::RexOpen));
         assert_eq!(screen(&["rex", "key"]), Ok(Command::RexKey));
     }

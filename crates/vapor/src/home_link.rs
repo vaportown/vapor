@@ -54,6 +54,31 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
     }
 }
 
+/// `vapor home --block`, which Rex starts as a plugin: the same screen as a block of Rex.
+pub(crate) fn run_blocks() -> Result<(), String> {
+    let daemon = Daemon::local()?;
+    let _release = crate::update_cli::hold_release();
+    let options = Options {
+        depth: vapor_home::theme::Depth::Full,
+        pictures: true,
+        terminal: "rex block".into(),
+        setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
+        ..Options::from_env()
+    };
+    #[cfg(unix)]
+    let ended = vapor_home::block::run(Arc::new(daemon), options);
+    #[cfg(not(unix))]
+    let ended: std::io::Result<Exit> = {
+        drop(options);
+        Err(std::io::ErrorKind::Unsupported.into())
+    };
+    match ended.map_err(|e| e.to_string())? {
+        Exit::Quit => Ok(()),
+        // Rex leaves a program off that ends without an error, and starts any other again.
+        Exit::Restart => Err("Vapor was updated, so Rex starts this program again.".into()),
+    }
+}
+
 /// `vapor rex open`, for a key in Rex: makes sure that the screen is open in Rex, and prints
 /// the ID of its group. The key itself goes there.
 pub(crate) async fn open_in_rex() -> Result<(), String> {
