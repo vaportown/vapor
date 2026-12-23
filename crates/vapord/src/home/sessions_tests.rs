@@ -459,7 +459,7 @@ async fn a_session_keeps_its_chapters_when_it_moves_to_another_client() {
     book.write(&first, 1, "Find the race", None);
     book.write(&first, 2, "Fix it", Some("Found the race"));
     let shown = || {
-        let (_, sessions, _) = open(state, None);
+        let (_, sessions, ..) = open(state, None);
         (book.chapters(), sessions[0].summary.clone())
     };
     let chapter = |number, title: &str| ("a".to_owned(), number, title.to_owned());

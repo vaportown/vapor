@@ -5,7 +5,7 @@ use super::*;
 use crate::sample::{NOW, busy, rough};
 use crate::view::{Part, Then};
 use proptest::prelude::*;
-use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
+use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState, Summaries};
 
 const FIND: Key = Key {
     ctrl: true,
