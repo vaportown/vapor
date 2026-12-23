@@ -5,16 +5,23 @@
 //!
 //! The list follows Rex: its groups, its tabs, and its order. [`Sessions::rows`] makes every
 //! row. Both drawing and moving use it, so the highlight can't reach a row that isn't shown.
+//!
+//! In a wide pane the same sessions stand in columns of their own. See [`wide`].
+
+mod wide;
 
 use crate::cursor::{Field, Typed};
 use crate::find::{Chapters, Marked};
-use crate::view::{Code, Cx, Did, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, cut, wrap};
+use crate::tiles::{self, model};
+use crate::view::{
+    Code, Cx, Did, Key, Line, Part, Piece, Stick, Tap, Then, Tiles, Tone, age, cut, wrap,
+};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use unicode_width::UnicodeWidthStr;
 use vapor_core::find::{At, CLOSED, Found, How, Query, Text};
-use vapor_core::usage_outlook::{day, when};
+use vapor_core::usage_outlook::day;
 use vapor_proto::home::{
     Chapter, Client, Home, HomeReply, HomeRequest, Place, SUMMARY_FUEL, Session, SessionState,
     Summaries,
@@ -25,6 +32,9 @@ const OUTSIDE: &str = "outside";
 const GONE: &str = "closed";
 /// With less room than this, the model leaves its place to the title.
 const WIDE: u16 = 64;
+/// The offer to write chapter summaries.
+const OFF: &str = "Chapter summaries are off, so a search finds only titles.";
+const YES: &str = " Turn on ";
 
 /// Something that can have the highlight.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +58,8 @@ enum Show {
     Working,
     Done,
     Closed,
+    /// Those that run in another terminal. Tab doesn't lead here.
+    Outside,
 }
 
 /// A row, and the item whose first row it is.
@@ -71,6 +83,7 @@ struct Draw<'a> {
 
 #[derive(Debug, Default)]
 pub struct Sessions {
+    /// The list is there, or in a wide pane the search.
     open: bool,
     show: Show,
     /// Sorted by the last update, and not as Rex shows them.
@@ -91,6 +104,8 @@ pub struct Sessions {
     closed: Vec<Session>,
     closed_chapters: Vec<Chapter>,
     asked: Option<String>,
+    /// The daemon was away when it was asked.
+    unanswered: bool,
     /// The sessions that were open a moment ago.
     known: HashSet<String>,
 }
@@ -175,14 +190,6 @@ fn place<'a>(home: &Home, session: &'a Session) -> (usize, bool, u32, &'a str, &
     )
 }
 
-fn model(session: &Session) -> String {
-    match (session.family, session.effort) {
-        (Some(family), Some(effort)) => format!("{} {}", family.name(), effort.name()),
-        (Some(family), None) => family.name().into(),
-        (None, _) => session.client.name().into(),
-    }
-}
-
 fn pad(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(width.saturating_sub(text.width())))
 }
@@ -222,6 +229,7 @@ impl Sessions {
             Show::Working => session.state.counts_as_working(),
             Show::Done => session.state == SessionState::Done,
             Show::Closed => session.state == SessionState::Closed,
+            Show::Outside => session.place == Place::Elsewhere,
         };
         fits && (!self.searches() || self.found.contains_key(&session.id))
     }
@@ -273,9 +281,10 @@ impl Sessions {
                 }),
             }
         }
-        let gone = if self.show == Show::Closed { "" } else { GONE };
-        for (head, name, mut sessions) in
-            [(OUTSIDE, "Outside Rex", outside), (gone, "Closed", closed)]
+        // The count above them says it already.
+        let head = |show, head| if self.show == show { "" } else { head };
+        let (far, gone) = (head(Show::Outside, OUTSIDE), head(Show::Closed, GONE));
+        for (head, name, mut sessions) in [(far, "Outside Rex", outside), (gone, "Closed", closed)]
         {
             if !sessions.is_empty() {
                 self.sort(&mut sessions);
@@ -306,7 +315,8 @@ impl Sessions {
         };
         for (item, line) in &mut rows {
             if let Some(item) = item {
-                line.marked = cx.focused && *item == self.at;
+                // In a wide pane, a moment ago, the highlight may have been on a session.
+                line.marked = cx.focused && (*item == self.at || !self.open);
             }
         }
         rows
@@ -404,6 +414,10 @@ impl Sessions {
                 };
                 return format!("{which}{closed} closed");
             }
+            Show::Outside => {
+                let outside = self.all(home).filter(|session| self.shows(session));
+                return format!("{} outside Rex", outside.count());
+            }
         };
         if self.searches() {
             let found = open_in_rex(home).filter(|session| self.shows(session));
@@ -412,7 +426,7 @@ impl Sessions {
         match self.show {
             Show::Working => format!("{working} working"),
             Show::Done => format!("{done} done"),
-            Show::All | Show::Closed => {
+            Show::All | Show::Closed | Show::Outside => {
                 count_open(home).unwrap_or_else(|| "No open sessions".into())
             }
         }
@@ -500,48 +514,38 @@ impl Sessions {
 
     /// The second row of a session: the line that the search found, or what it does.
     fn under(&self, draw: &Draw, session: &Session) -> Vec<Piece> {
-        let chapters = draw.chapters.get(&session.id);
+        let line = self.match_in(draw.chapters.get(&session.id), session);
+        let line = line.unwrap_or_else(|| Marked::default().plain(&self.doing(draw, session)));
+        line.pieces(Tone::Dim, usize::from(draw.cx.width).saturating_sub(2))
+    }
+
+    /// The line that the search found, unless that is the title.
+    fn match_in(&self, chapters: &[&Chapter], session: &Session) -> Option<Marked> {
         let line = Marked::default();
-        let line = match self.found.get(&session.id).map(|found| found.at) {
-            Some(At::Chapter(n)) if n < chapters.len() => {
-                let (chapter, of) = (chapters[n], chapters[0].number);
+        match self.found.get(&session.id)?.at {
+            At::Chapter(n) => {
+                let (chapter, of) = (chapters.get(n)?, chapters[0].number);
                 let mut line = line.plain(&format!("Chapter {} of {of}", chapter.number));
                 if !chapter.title.is_empty() {
                     line = line.plain(", ");
                     line = self.searched(line, session, &chapter.title, Text::Title);
                 }
                 let line = line.plain(". ");
-                self.searched(line, session, &chapter.summary, Text::Summary)
+                Some(self.searched(line, session, &chapter.summary, Text::Summary))
             }
-            Some(At::Summary) => self.searched(line, session, &session.summary, Text::Summary),
-            _ => line.plain(&self.doing(draw, session)),
-        };
-        line.pieces(Tone::Dim, usize::from(draw.cx.width).saturating_sub(2))
+            At::Summary => Some(self.searched(line, session, &session.summary, Text::Summary)),
+            At::Title => None,
+        }
     }
 
     /// What a session does. One that is done says so only while it has the highlight.
     fn doing(&self, draw: &Draw, session: &Session) -> String {
-        let cx = draw.cx;
         let here = matches!(&self.at, Item::Session(id) if *id == session.id);
         match session.state {
-            SessionState::NeedsYou => {
-                let mut needs = draw.home.needs.iter();
-                let need = needs.find(|need| need.session.as_ref() == Some(&session.id));
-                let text = need.map_or(&*session.summary, |need| &need.text);
-                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            SessionState::Done | SessionState::Closed if !(here && draw.cx.focused) => {
+                String::new()
             }
-            SessionState::WaitingForUsage { until } => match until.filter(|at| *at > cx.now) {
-                Some(at) => {
-                    let at = when(at, cx.now, cx.utc_offset);
-                    format!("No usage left. It returns {at}.")
-                }
-                None => "No usage left.".into(),
-            },
-            SessionState::Working => session.summary.clone(),
-            SessionState::Done | SessionState::Closed if here && cx.focused => {
-                session.summary.clone()
-            }
-            SessionState::Done | SessionState::Closed => String::new(),
+            _ => tiles::doing(session, draw.home, draw.cx),
         }
     }
 
@@ -601,27 +605,16 @@ impl Sessions {
 
     /// The offer to write summaries. It says what a yes means before anyone can say yes.
     fn offer(&self, home: &Home, cx: &Cx, rows: &mut Vec<Row>) {
-        const YES: &str = " Turn on ";
         let width = usize::from(cx.width);
         let line = |piece| Line {
             tap: Some(Tap("offer".into())),
             ..Line::new("offer", vec![piece])
         };
         let say = |text| line(Piece::new(Tone::Dim, text));
-        let off = "Chapter summaries are off, so a search finds only titles.";
-        let off = wrap(off, width.saturating_sub(YES.len()), 0);
+        let off = wrap(OFF, width.saturating_sub(YES.len()), 0);
         let mut lines: Vec<_> = off.into_iter().map(say).collect();
         if self.at == Item::Offer {
-            let logins = home.usage.logins.iter();
-            let logins = match logins.filter(|l| l.client == Client::Claude).count() {
-                0 | 1 => "your Claude login pays",
-                _ => "your Claude logins pay",
-            };
-            let means = format!(
-                "Vapor can write them for new sessions. It sends text from the sessions of every \
-                 client to Claude, and {logins}: at most {SUMMARY_FUEL} cents a day at API prices."
-            );
-            lines.extend(wrap(&means, width, 0).into_iter().map(say));
+            lines.extend(wrap(&means(home), width, 0).into_iter().map(say));
             lines.push(line(Piece::new(Tone::On, YES)));
         } else {
             lines[0].right = vec![Piece::new(Tone::Text, YES.trim())];
@@ -631,6 +624,19 @@ impl Sessions {
         rows.extend(lines.into_iter().map(|line| (None, line)));
         rows[first].0 = Some(Item::Offer);
     }
+}
+
+/// What a yes to summaries means.
+fn means(home: &Home) -> String {
+    let logins = home.usage.logins.iter();
+    let logins = match logins.filter(|l| l.client == Client::Claude).count() {
+        0 | 1 => "your Claude login pays",
+        _ => "your Claude logins pay",
+    };
+    format!(
+        "Vapor can write them for new sessions. It sends text from the sessions of every client to \
+         Claude, and {logins}: at most {SUMMARY_FUEL} cents a day at API prices."
+    )
 }
 
 // ---- What the person does ----
@@ -647,8 +653,12 @@ impl Sessions {
     }
 
     /// Finds the highlighted item again. When it is gone, the highlight goes to what took its
-    /// place after a change of the daemon's, and to the first session after a key.
+    /// place after a change of the daemon's, and to the first session after a key. In a wide
+    /// pane only the loop knows what stands there, so it does this.
     fn settle(&mut self, by_key: bool, home: &Home, cx: &Cx) {
+        if cx.tiles {
+            return;
+        }
         let items = self.items(home, cx);
         let is_session = |item: &Item| matches!(item, Item::Session(_));
         let to = match items.iter().position(|item| *item == self.at) {
@@ -674,22 +684,16 @@ impl Sessions {
     /// The person changed the search. Its best match gets the highlight.
     fn typed(&mut self, home: &Home, cx: &Cx) {
         self.look(home);
-        if self.searches() {
-            self.go(0, &self.items(home, cx));
-        } else {
+        if !self.searches() {
             self.settle(true, home, cx);
+        } else if cx.tiles {
+            let sections = self.sections(home).into_iter();
+            let best = sections.flat_map(|section| section.sessions).next();
+            let best = best.map(|session| session.id.clone());
+            self.at = best.map_or(Item::Count, Item::Session);
+        } else {
+            self.go(0, &self.items(home, cx));
         }
-    }
-
-    /// Asks for the closed sessions that fit the search, once for the same words.
-    fn ask(&mut self) -> Did {
-        let words = self.field.text().trim();
-        if !self.open || self.asked.as_deref() == Some(words) {
-            return Did::Done;
-        }
-        let words = words.to_owned();
-        self.asked = Some(words.clone());
-        Did::And(Then::Ask(HomeRequest::FindClosed { words }))
     }
 
     /// Compares the open sessions with those that were open before. After one closed, the
@@ -706,6 +710,7 @@ impl Sessions {
         self.known = open;
     }
 
+    /// Opens the list, or the search in a wide pane.
     fn start(&mut self, home: &Home, cx: &Cx) {
         self.open = true;
         self.field = Field::one_line();
@@ -714,11 +719,15 @@ impl Sessions {
         self.settle(true, home, cx);
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, cx: &Cx) {
         self.open = false;
         self.show = Show::All;
         self.told.clear();
-        (self.at, self.index) = (Item::Count, 0);
+        self.field.take();
+        (self.query, self.found) = Default::default();
+        if !cx.tiles {
+            (self.at, self.index) = (Item::Count, 0);
+        }
     }
 
     /// The next filter that shows something.
@@ -742,6 +751,9 @@ impl Sessions {
     }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        if cx.tiles {
+            return self.press_wide(key, home, cx);
+        }
         let plain = key == Key::plain(key.code);
         if key.code == Code::Char('f') && key.ctrl && !key.alt {
             if !self.open {
@@ -766,6 +778,10 @@ impl Sessions {
             return self.write(key, home, cx);
         }
         let items = self.items(home, cx);
+        // In a wide pane the highlight has no number, and the pane may have been one.
+        if let Some(here) = items.iter().position(|item| *item == self.at) {
+            self.index = here;
+        }
         // Most sessions take two rows.
         let page = usize::from(cx.rows / 2).max(1);
         match (key.code, self.at.clone()) {
@@ -781,7 +797,7 @@ impl Sessions {
                 self.show = self.next(home);
                 self.settle(true, home, cx);
             }
-            (Code::Esc, _) if self.field.is_empty() => self.close(),
+            (Code::Esc, _) if self.field.is_empty() => self.close(cx),
             (Code::Esc, _) => {
                 self.field.take();
                 self.typed(home, cx);
@@ -817,14 +833,6 @@ impl Sessions {
         }
         Did::Done
     }
-
-    /// Whatever the person did may call for other closed sessions.
-    fn then(&mut self, did: Did) -> Did {
-        match did {
-            Did::Done => self.ask(),
-            did => did,
-        }
-    }
 }
 
 fn turn_on() -> Did {
@@ -838,8 +846,7 @@ impl Part for Sessions {
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        let did = self.press(key, home, cx);
-        self.then(did)
+        self.press(key, home, cx)
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
@@ -850,9 +857,10 @@ impl Part for Sessions {
         let was = self.at.clone();
         let mut did = Did::Done;
         match tap.0.split_once(' ').unwrap_or((&tap.0, "")) {
-            ("list", _) => self.start(home, cx),
-            ("show", _) => self.show = self.next(home),
+            ("list" | "find", _) => self.start(home, cx),
+            ("show", _) => self.filter(self.next(home), home, cx),
             ("sort", _) => self.by_time = !self.by_time,
+            ("head", head) if cx.tiles => self.only(head, home, cx),
             ("head", head) => {
                 self.at = Item::Head(head.into());
                 self.turn(head);
@@ -862,14 +870,15 @@ impl Part for Sessions {
                 did = open(home, id);
             }
             // The first tap shows what a yes means, and the second one says yes.
-            ("offer", _) if was == Item::Offer => did = turn_on(),
+            ("offer", _) if was == Item::Offer && !cx.tiles => did = turn_on(),
             ("offer", _) => self.at = Item::Offer,
+            ("yes", _) => did = turn_on(),
             _ => {
                 self.field.tap(tap, cell, cx);
             }
         }
         self.settle(true, home, cx);
-        self.then(did)
+        did
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
@@ -878,7 +887,7 @@ impl Part for Sessions {
         }
         self.field.paste(text);
         self.typed(home, cx);
-        self.ask()
+        Did::Done
     }
 
     fn open(&self) -> bool {
@@ -886,23 +895,64 @@ impl Part for Sessions {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        self.note(home);
+        if std::mem::take(&mut self.unanswered) {
+            self.asked = None;
+        }
         if self.open {
-            self.note(home);
             self.look(home);
             self.settle(false, home, cx);
         }
     }
 
-    fn reply(&mut self, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
-        match reply {
-            HomeReply::Found { sessions, chapters } if self.open => {
+    /// The closed sessions that fit the search, once for the same words.
+    fn wants(&mut self, _home: &Home, cx: &Cx) -> Option<HomeRequest> {
+        let words = self.field.text().trim();
+        let shows = self.open || cx.tiles || cx.room.is_some();
+        if !shows || self.asked.as_deref() == Some(words) {
+            return None;
+        }
+        let words = words.to_owned();
+        self.asked = Some(words.clone());
+        Some(HomeRequest::FindClosed { words })
+    }
+
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        match (to, reply) {
+            (_, HomeReply::Found { sessions, chapters }) => {
                 (self.closed, self.closed_chapters) = (sessions, chapters);
                 self.changed(home, cx);
                 Did::Done
             }
-            HomeReply::Refused { say, .. } => Did::And(Then::Say(say)),
+            // Nobody pressed a key for this one. It is asked again once the daemon is back.
+            (HomeRequest::FindClosed { .. }, HomeReply::Refused { .. }) => {
+                self.unanswered = true;
+                Did::Done
+            }
+            (_, HomeReply::Refused { say, .. }) => Did::And(Then::Say(say)),
             _ => Did::Done,
         }
+    }
+
+    fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        self.more(key, home, cx)
+    }
+
+    fn looks_at(&self, key: &str, home: &Home) -> Vec<String> {
+        let session = self.session_of(key, home);
+        session.map(|s| s.id.clone()).into_iter().collect()
+    }
+
+    fn tiles(&self, home: &Home, cx: &Cx) -> Tiles {
+        self.wall(home, cx)
+    }
+
+    fn tile(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        self.one(key, home, cx)
+    }
+
+    fn go_to(&mut self, key: &str, _home: &Home, _cx: &Cx) {
+        self.stand_at(key);
     }
 
     fn save(&self) -> Value {

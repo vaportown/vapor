@@ -173,11 +173,9 @@ pub(crate) fn pending_install(path: &Path) -> Option<PathBuf> {
     if !marker.symlink_metadata().ok()?.is_file() {
         return None;
     }
-    let unit = fs::File::open(path).ok()?;
-    let original = fs::File::open(&marker).ok()?;
-    vapor_os::object_dir::same_file(&unit, &original)
-        .ok()?
-        .then_some(marker)
+    let identity =
+        |file: &Path| vapor_os::private_file::file_identity(&file.symlink_metadata().ok()?);
+    (identity(path)? == identity(&marker)?).then_some(marker)
 }
 
 pub(crate) fn install_for_setup(unit_path: &Path, unit: &str) -> Result<(), String> {
@@ -207,9 +205,7 @@ pub(crate) fn start_for_setup() -> Result<(), String> {
 }
 
 pub fn restart() -> Result<(), String> {
-    systemctl_ok(&["restart", UNIT])?;
-    println!("Restarted `{UNIT}`.");
-    Ok(())
+    systemctl_ok(&["restart", UNIT])
 }
 
 pub fn stop() -> Result<(), String> {

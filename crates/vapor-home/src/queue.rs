@@ -14,6 +14,7 @@ use crate::view::{
     Code, Cx, Did, From, Ground, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap,
 };
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use unicode_width::UnicodeWidthStr;
@@ -390,17 +391,17 @@ fn row(need: &Need, text: Piece, cx: &Cx) -> Line {
 
 /// An item in the preview: everything that stands above its answers, what happened before it, and
 /// whether the answers fit under all of it.
-fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], bool) {
+fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
     let width = usize::from(cx.width);
     let mut lines = vec![Line {
         stick: Stick::Top,
         ..title(need, true, cx)
     }];
-    let mut before: &[Moment] = &[];
+    let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
         lines.extend(tiles::facts(session, home, width));
-        before = tiles::past(session, home.recent(&session.id));
+        past = tiles::past(session, home.recent(&session.id));
     }
     lines.push(Line::blank());
     let words = |text: String| row(need, Piece::new(Tone::Text, text), cx);
@@ -421,9 +422,10 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], 
     let request: Vec<_> = request.collect();
     let used = lines.len() + why.len() + request.len() + answers;
     let free = usize::from(cx.rows).checked_sub(used);
+    let mut before = Cow::Borrowed(past);
     // What the agent said last can arrive after its request, so it only takes what is left.
     if let Some(free @ 2..) = free.filter(|_| why.is_empty()) {
-        (why, before) = tiles::last_words(before, width, WHY.min(free - 1));
+        (why, before) = tiles::last_words(past, width, WHY.min(free - 1));
         if !why.is_empty() {
             why.push(Line::blank());
         }
@@ -862,7 +864,9 @@ impl Part for Queue {
         }
         lines.extend(answers);
         let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
-        let record = tiles::record(before, cx.width + INDENT, left);
+        let recent = need.session.as_ref().and_then(|id| home.recent(id));
+        let more = recent.is_some_and(|recent| recent.more);
+        let record = tiles::record(&before, cx.width + INDENT, left, more);
         if !record.is_empty() {
             lines.push(Line::blank());
             lines.extend(record);

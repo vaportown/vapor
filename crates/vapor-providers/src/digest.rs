@@ -26,7 +26,7 @@ pub struct Input<'a> {
     pub response: &'a str,
 }
 
-use vapor_proto::missions::DigestOutcome as Outcome;
+use vapor_proto::chapters::DigestOutcome as Outcome;
 
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]

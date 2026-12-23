@@ -8,7 +8,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The daemon's unit tests that wait on script runtimes, timeouts, polls on processes, or a
 # second run of their own binary. The guard in crates/vapord/src/long_run.rs checks that
-# this list is exactly the ignored unit tests (but one needing a Rex install).
+# this list is exactly the ignored unit tests (but two that are run by hand).
 VAPORD_LONG_RUN=(
   approvals::tests::a_trail_without_record_approvals_is_detected
   auto_claim::tests::login_display_keeps_distinct_unix_profile_names_separate

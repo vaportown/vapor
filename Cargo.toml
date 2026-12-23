@@ -8,7 +8,6 @@ members = [
     "crates/vapor-vt",
     "crates/vapor-providers",
     "crates/vapor-store",
-    "crates/vapor-files",
     "crates/vapor-search",
     "crates/vapor-home",
     "crates/vapord",
@@ -37,7 +36,6 @@ vapor-core = { version = "0.8.0", path = "crates/vapor-core" }
 vapor-vt = { version = "0.8.0", path = "crates/vapor-vt" }
 vapor-providers = { version = "0.8.0", path = "crates/vapor-providers" }
 vapor-store = { version = "0.8.0", path = "crates/vapor-store" }
-vapor-files = { version = "0.8.0", path = "crates/vapor-files" }
 vapor-search = { version = "0.8.0", path = "crates/vapor-search" }
 vapor-home = { version = "0.8.0", path = "crates/vapor-home" }
 vapor-os = { version = "0.8.0", path = "crates/vapor-os" }
@@ -103,9 +101,9 @@ opt-level = 2
 opt-level = 2
 
 # Post-quantum lattice math (ML-KEM-768, ML-DSA-65), SHA-2/SHA-3 digests, provider
-# transcript property parsers, and trigram/vector search indexing are pure CPU work across
-# vapord, vapor-store, vapor-files, vapor-providers, and vapor-search tests. Debug
-# assertions and overflow checks remain enabled.
+# transcript property parsers, and the search index are pure CPU work across the tests of
+# vapord, vapor-store, vapor-providers, and vapor-search. Debug assertions and overflow
+# checks remain enabled.
 [profile.dev.package.fips203]
 opt-level = 2
 
@@ -163,9 +161,6 @@ opt-level = 1
 
 [profile.test.package.vapor-os]
 opt-level = 1
-
-[profile.test.package.regex-automata]
-opt-level = 2
 
 [profile.release]
 # Keep the I/O code small. Optimize routing and approval checks for speed.
