@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! Observe the native CLI's view of a local Claude profile. Its credential store
-//! may include environment tokens or the OS keychain.
+//! may be the OS keychain. A key or token in the environment is no login, and no
+//! session runs on one ([`crate::claude_payer`]).
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -129,6 +130,10 @@ fn ask(
         Some(name) => cmd.env(FOLDER, name),
         None => cmd.env_remove(FOLDER),
     };
+    // With a key in the environment, it answers for the key.
+    for (name, _) in crate::claude_payer::left_out(|name| std::env::var_os(name)) {
+        cmd.env_remove(name);
+    }
     let (exit, bytes) = crate::native_output::read(cmd, timeout, 65536).ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     if let Some(folder) = folder

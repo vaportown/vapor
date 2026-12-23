@@ -126,7 +126,7 @@ impl Setting {
                 "Pushes and deploys go through. Money, secrets, and big deletions need you."
             }
             Self::ContinueTurns => {
-                "After errors, limits, or early stops. An early stop leaves requested work undone."
+                "After errors, limits, or missed work. Not when you stop it yourself."
             }
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
             Self::OtherClients => {
