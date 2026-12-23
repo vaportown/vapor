@@ -767,6 +767,10 @@ mod tests {
         let later = login("codex:later", 5_000, 300_000);
         let free = ManagerRoom::Free(later.id.clone());
         assert_eq!(room(&[full.clone(), later], &[]), free);
+        // On the other client, too, the last tenth is for managers.
+        let last = login("codex:last", 900, 300_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&[full.clone(), last], &[]), reserve);
         let until = Some(NOW + 200_000);
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }
