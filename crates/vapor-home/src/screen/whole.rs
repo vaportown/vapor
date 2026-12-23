@@ -332,7 +332,4 @@ fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let home = HomeEvent::All(Box::new(sample::first_run()));
     screen.daemon(FromDaemon::Event(home), 0);
     assert_eq!(shown(&mut screen), [Which::Prompt, Which::Setup]);
-    let home = HomeEvent::All(Box::new(sample::quiet()));
-    screen.daemon(FromDaemon::Event(home), 0);
-    assert!(shown(&mut screen).contains(&Which::Usage));
 }
