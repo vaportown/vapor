@@ -211,3 +211,92 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
         brief = worker.brief,
     )
 }
+
+// [missions.turn]
+#[test]
+fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
+    use vapor_core::missions::{Login, Outcome};
+    use vapor_proto::AccountId;
+    use vapor_proto::home::Client;
+    use vapor_proto::missions::{EntryKind, ManagerAnswer};
+    use vapor_store::VaporStore;
+    use vapor_store::missions::{NewEntry, NewMission};
+
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let new = NewMission {
+        key: "docs".into(),
+        title: "Docs".into(),
+        brief: "Check the examples.".into(),
+        folder: "/work".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&new, 0).unwrap();
+    let now = mission.check_at.unwrap();
+    let read = || db.managed_mission(&mission.id).unwrap().unwrap();
+    let write = |at, author, kind, text: &str| {
+        let line = NewEntry {
+            author,
+            kind,
+            text: text.into(),
+            session: None,
+            key: None,
+        };
+        db.add_to_mission(&mission.id, &line, at).unwrap()
+    };
+    for _ in 0..200 {
+        write(0, Author::Worker, EntryKind::Note, "Working.");
+    }
+    let first = write(0, Author::Person, EntryKind::Answer, "Go ahead.");
+    let decide = |turn| {
+        let found = read();
+        let seen = Seen {
+            sessions: Default::default(),
+            turn,
+            room: Room::Free(Login {
+                id: AccountId("a".into()),
+                client: Client::Claude,
+            }),
+            rex: true,
+            folder: Folder::Own,
+            usual: Family::Opus,
+        };
+        let view = View {
+            mission: &found.mission,
+            manager: &Manager::read(&found.manager, 0).0,
+            unread: &found.unread,
+            seen: &seen,
+            now,
+        };
+        let answer = ManagerAnswer {
+            status: "Finished.".into(),
+            next_check: String::new(),
+            done: true,
+            actions: Vec::new(),
+        };
+        let step = match turn {
+            None => view.look(),
+            Some(id) => view.ended(id, Outcome::Answer(answer, now + 600)),
+        }
+        .unwrap();
+        stored(&found.mission, step)
+    };
+    let start = decide(None);
+    assert!(db.step_mission("host", &start, now).unwrap());
+    let turn = Manager::read(&read().manager, 0).0.turn.unwrap();
+    let log = db.mission_turn_log(&read(), turn.read, 40).unwrap();
+    assert_eq!(log.last().unwrap().seq, first);
+    let stale = decide(Some(turn.id));
+    assert!(stale.done);
+    assert_eq!(stale.read_to, 200);
+    let late = write(now, Author::Person, EntryKind::Answer, "Wait.");
+    assert!(!db.step_mission("host", &stale, now).unwrap());
+
+    // The daemon retries the same result against the new revision.
+    let retry = decide(Some(turn.id));
+    assert!(db.step_mission("host", &retry, now).unwrap());
+    let after = read();
+    assert!(!after.mission.done);
+    assert_eq!(after.mission.read_to, 0);
+    assert_eq!(after.mission.last_line, late);
+    assert_eq!(after.unread.last().unwrap().seq, late);
+}
