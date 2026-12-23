@@ -657,6 +657,19 @@ impl Approver {
         Some(pending.record.clone())
     }
 
+    /// A judge reads the name of a file and the end of the pane. If the pane is too small for
+    /// the whole change, a judge would decide on a part of it, so the person decides.
+    pub(crate) fn leave_long_edit(&mut self, step: &mut ApproverStep, now_secs: u64) {
+        let edits = |pending: &Pending| pending.request.kind == ApprovalKind::Edit;
+        if self.current.as_ref().is_some_and(edits) && step.judge.take().is_some() {
+            step.records.extend(self.leave_to_person(
+                ReviewCause::FixedRule,
+                "A judge would see only the end of this change.",
+                now_secs,
+            ));
+        }
+    }
+
     /// Whether Vapor judges requests at all. When it does, a request on screen is not
     /// reported as waiting on the person until Vapor has left it to them.
     #[must_use]
@@ -726,6 +739,14 @@ impl Approver {
         self.current.as_ref().is_some_and(|pending| {
             now.saturating_duration_since(pending.first_seen) >= self.pace.menu_ready
         })
+    }
+
+    /// Whether an answer needs the whole menu on the client's screen now.
+    pub(crate) fn answering(&self, now: Instant) -> bool {
+        let phase = self.current.as_ref().map(|pending| pending.phase);
+        self.menu_takes_keys(now)
+            && (matches!(phase, Some(Phase::Approving | Phase::Pressed(_)))
+                || self.offers.answering())
     }
 
     /// The caller wrote the keys of the last step to the client, whole. Only then does an
@@ -850,13 +871,14 @@ impl Approver {
     }
 
     /// What came of the key that [`Self::person_key`] returned. From the Enter on, the
-    /// request counts as answered by the person, as if they had used the terminal.
-    pub(crate) fn person_key_written(&mut self, written: io::Result<bool>) {
-        if self.offers.written(written)
-            && let Some(pending) = self.current.as_mut()
-        {
+    /// request counts as answered by the person, as if they had used the terminal. Returns
+    /// whether it was that Enter.
+    pub(crate) fn person_key_written(&mut self, written: io::Result<bool>) -> bool {
+        let answered = self.offers.written(written);
+        if answered && let Some(pending) = self.current.as_mut() {
             pending.phase = Phase::EscalatedAfterInput;
         }
+        answered
     }
 
     /// An unfinished redraw cannot establish either a request or an answer.
@@ -1652,6 +1674,12 @@ impl Approver {
     fn fast_policy(&self) -> Option<OversightLevel> {
         (self.mode == ApprovalMode::Auto && self.fast_allow && self.route == ReviewRoute::Terminal)
             .then_some(self.oversight)
+    }
+
+    /// A test's made-up clock can't wait for the thread that reads the fixed rules.
+    #[cfg(test)]
+    pub(crate) fn finish_checks(&mut self) {
+        self.checks.finish();
     }
 
     /// Call only on a current, complete frame after the input check. Each

@@ -55,7 +55,7 @@ def from_brief_to_archive(home):
     home.check(len([r for r in home.calls("prompt") if "Fix the screen test" in r["prompt"]]) == 1, "the worker's brief was sent more than once")
 
 
-@journey("missions.limit", limit=400, new=True)
+@journey("missions.limit", limit=400)
 def at_its_limit(home):
     """A mission comes to its limit, and the person types a higher one. Later nobody can count what it used, and the person lets it go on.
     Vapor asks once each time, and no worker starts before the answer."""
@@ -74,8 +74,9 @@ def at_its_limit(home):
     me.tap("Mission")
     me.key("enter")
     me.sees("1 active", "Keep the suite green")
-    home.client("I read it first.", 200)
+    # The manager looks at a new mission after two minutes, but at once when the person changes it.
     home.vapor("mission", "edit", "Keep the suite green", "--limit", "2")
+    home.client("I read it first.", 200)
     me.sees("of its 2 fuel", "Raise the limit, wait, or pause?", within=60)
     me.picture("asks-at-its-limit")
     finish("Fix the screen test")

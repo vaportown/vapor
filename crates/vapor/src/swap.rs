@@ -26,6 +26,7 @@ mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
 mod doubt;
+mod look;
 use delivery::{RolloutValidation, TranscriptWatch};
 mod keeper;
 mod mode;
@@ -793,6 +794,7 @@ struct LivePty {
     /// When a client shrunk by [`LivePty::force_redraw`] gets its size back.
     redraw_restore: Option<Instant>,
     doubts: doubt::Doubts,
+    looks: look::Looks,
     paid: paid::Paid,
     /// When the client's copy question was first on screen.
     copy_asked_at: Option<Instant>,
@@ -1251,6 +1253,7 @@ impl LivePty {
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
+            looks: Default::default(),
             paid: Default::default(),
             resumed: None,
             forks: false,
@@ -1289,6 +1292,7 @@ impl LivePty {
         if !self.screen.frame_complete()
             || !self.screen.drawn_since_resize()
             || !self.output_current()
+            || self.looks.awaited()
         {
             // During a synchronized update the terminal keeps showing the
             // previous frame. Preserve its age only if that grid was on
@@ -2170,8 +2174,7 @@ impl LivePty {
             }
             match self.rx.try_recv() {
                 Ok(PtyEvent::Output(chunk)) => {
-                    host.write_all(&chunk)
-                        .and_then(|()| host.flush())
+                    self.show(host, &chunk)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
                     self.absorb_observing(&chunk, answer_query, &mut |pty| {
@@ -3490,7 +3493,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             chosen = format!("You chose {name} for this session. ");
         }
         let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
-        chosen + &why
+        let paid = accounts.iter().find(|login| {
+            chosen.is_empty()
+                && ranking::per_token(login)
+                && login.readiness == AccountReadiness::Ready
+                && (login.provider == self.config.provider || !self.config.pin_initial_provider)
+        });
+        let paid = paid.map(|login| {
+            let paid = availability::left_to_the_person(login);
+            format!(" {paid} To use it, choose this login for a new session on the Vapor screen.")
+        });
+        chosen + &why + &paid.unwrap_or_default()
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -3894,6 +3907,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The host's own resize makes the client redraw; no nudge is owed.
                     active.redraw_restore = None;
                     approver.withdraw_offer();
+                    active.look_ends(last_resize_check);
                     active.resize(size);
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
@@ -3941,9 +3955,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_input = None;
                         warning_selection = None;
                     }
-                    host_out
-                        .write_all(&chunk)
-                        .and_then(|()| host_out.flush())
+                    active
+                        .show(&mut host_out, &chunk)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     client_reported = limit_turns.absorb_output(
                         &mut active,
@@ -4083,8 +4096,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let (rest, ended) = output_after_exit(&active.rx, wait);
                         output_ended = ended;
                         for chunk in rest {
-                            let _ = host_out.write_all(&chunk);
-                            let _ = host_out.flush();
+                            let _ = active.show(&mut host_out, &chunk);
                             active.absorb(&chunk, false);
                             context.titles.feed(&chunk);
                         }
@@ -4160,6 +4172,27 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .unwrap_or(1);
                     break code;
                 }
+            }
+
+            // A request that the pane has no room for is read on a larger screen.
+            let at = Instant::now();
+            let occasion = look::Occasion {
+                at,
+                size: self.size.get(),
+                answering: approver.answering(at),
+                keys: router.input_generation(),
+                input: router.selection().generation,
+                typing: router
+                    .selection()
+                    .since_last()
+                    .is_some_and(|ago| ago < look::APART),
+                person: &router.input,
+            };
+            if active
+                .look(&mut host_out, &view, occasion)
+                .map_err(|e| format!("failed to write host output: {e}"))?
+            {
+                view = ScreenView::read(&active);
             }
 
             let latest = active
@@ -5781,7 +5814,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut step,
                     );
                 }
-                let ready = approver.menu_takes_keys(now);
+                if view.remembered || active.looks.on() {
+                    approver.leave_long_edit(&mut step, stamp);
+                }
+                // A key needs the whole menu on the client's screen.
+                let ready = approver.menu_takes_keys(now) && !view.remembered;
                 let again = || approver.press_again(now, frame, active.last_output, &active.modes);
                 if let Some(key) = step.keys.or_else(again) {
                     let mode = if !ready {
@@ -5800,6 +5837,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     &mut approver,
                                 );
                             });
+                            if approver.written_answer().is_some() {
+                                active.looks.answered();
+                            }
                         }
                         Some(mode) => step.records.extend(approver.set_mode(mode, stamp)),
                         None => approver.key_deferred_for_output(),
@@ -5816,7 +5856,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && selection.current()
                             && approver.person_key_current(continuous_millis)
                     });
-                    approver.person_key_written(written);
+                    if approver.person_key_written(written) {
+                        active.looks.answered();
+                    }
                 }
                 if let Some((approval_id, prompt)) =
                     approver.dispatch_review(step.judge, visible && active.output_current())
@@ -6659,6 +6701,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
         host_tty::wait_if_ending();
+        active.look_over(&mut host_out);
         if let Some(recorder) = recovery {
             recorder.finish(&mut host_out);
         }
@@ -7778,14 +7821,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut checked: Vec<AccountId> = Vec::new();
         let lists = self.lists();
         let tried = req.exclude_accounts.clone();
-        // A worker starts on a login billed per token by its name. Every other session starts
-        // where the person starts it.
+        // A login billed per token takes a session only when somebody named it: the person, the
+        // mission of a worker, or the conversation that opens again.
+        let named = opens.is_some() || only.is_some() || self.config.worker;
+        let crosses = req.allow_cross_provider || self.config.worker;
+        // Who starts a session has no other login where only that one is signed in, or where the
+        // others are of a client that the start can't use.
+        let count = |other: &AccountRecord| {
+            (crosses || other.provider == self.config.provider)
+                && (named || !initial || other.readiness != AccountReadiness::SignedOut)
+        };
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
-            if own_login.as_ref() == Some(&login.id) {
+            let own = own_login.as_ref() == Some(&login.id);
+            if own && named {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
             }
-            self.config.worker && now.person_only(&self.config, login)
-                || self.runs_less_on(login, &lists)
+            let less = || {
+                self.runs_less_on(login, &lists)
+                    || opens.is_some() && self.opens_with_less_on(login, &lists, now)
+            };
+            now.person_only(&self.config, login, count) || !own && less()
         };
         loop {
             if !current() {
@@ -7876,22 +7931,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 return Ok(None);
             }
             // A login can join after the list was read, and the daemon has just read one that
-            // nobody had read before. Nobody presses Enter for what a worker costs, so its login
-            // is looked at again in any case.
+            // nobody had read before. That of a worker is looked at again in any case.
             let unfit = || {
                 let is_it = |login: &&AccountRecord| login.id == lease.account_id;
                 let row = before.accounts.iter().find(is_it);
                 let joined = !before.accounts.is_empty() && row.is_none();
-                let unread = !initial && row.is_some_and(ranking::unread);
-                let looks = joined || self.config.worker;
-                if !(looks || unread) {
+                if !(joined || self.config.worker || row.is_some_and(ranking::unread)) {
                     return false;
                 }
                 before.again(self.transport.as_ref()).map_or(true, |now| {
-                    now.accounts.iter().find(is_it).is_some_and(|login| {
-                        looks && not_for_it(&now, login)
-                            || unread && now.person_only(&self.config, login)
-                    })
+                    let login = now.accounts.iter().find(is_it);
+                    login.is_some_and(|login| not_for_it(&now, login))
                 })
             };
             // A new login can win between listing accounts and taking the lease.
@@ -9016,6 +9066,8 @@ struct ScreenView {
     recap_card: bool,
     /// The request for permission the client is waiting on, read structurally.
     approval: Option<ApprovalRequest>,
+    /// The screen shows only a part of that request. The rest is from a look at all of it.
+    remembered: bool,
     /// Claude Code's question about a conversation another account started.
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
@@ -9037,6 +9089,7 @@ impl Default for ScreenView {
             model_change: false,
             recap_card: false,
             approval: None,
+            remembered: false,
             account_copy: None,
             menu: false,
             at_empty_prompt: false,
@@ -9126,6 +9179,7 @@ impl ScreenView {
                 model_change: false,
                 recap_card: false,
                 approval: None,
+                remembered: false,
                 account_copy: None,
                 menu: false,
                 at_empty_prompt: false,
@@ -9154,6 +9208,8 @@ impl ScreenView {
             pty.refused.set(true);
         }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
+        let approval = vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines);
+        let whole = approval.as_ref().and_then(|menu| pty.looks.whole(menu));
         let view = Self {
             classification,
             dialog,
@@ -9162,7 +9218,8 @@ impl ScreenView {
                 && vapor_vt::codex_model_change_lines(&lines),
             recap_card: pty.provider == ProviderKind::Codex
                 && vapor_vt::codex_recap_card_lines(&lines),
-            approval: vapor_vt::approval::read_visible_approval(provider, &pty.screen, &lines),
+            remembered: whole.is_some(),
+            approval: whole.or(approval),
             account_copy: (pty.provider == ProviderKind::Claude)
                 .then(|| read_account_copy_question_lines(&lines, cols))
                 .flatten(),
@@ -11439,11 +11496,13 @@ mod tests {
     mod free_resets;
     mod inbox;
     mod limit_record;
+    mod look;
     mod matrix;
     mod renderer;
     mod reopen;
     mod replies;
     mod second_look;
+    mod second_reading;
     mod wish;
     mod worker;
 
@@ -13846,6 +13905,7 @@ mod tests {
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
+            looks: Default::default(),
             paid: Default::default(),
             resumed: None,
             forks: false,
@@ -18640,9 +18700,9 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
         );
         let store = LocalPoolStore::in_memory();
         for id in ["codex:a", "codex:b", "codex:c"] {
-            store
-                .upsert_account(codex_account(id, id, home.path(), false))
-                .unwrap();
+            let mut login = codex_account(id, id, home.path(), false);
+            login.usage.as_mut().unwrap().weekly = Some(window(0, None));
+            store.upsert_account(login).unwrap();
         }
         store
             .upsert_account(claude_account(
@@ -19462,9 +19522,10 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
         store.upsert_account(limited.clone()).unwrap();
         let mut available = limited.clone();
         available.id = AccountId("claude:b".into());
-        available.usage = None;
+        available.usage.as_mut().unwrap().groups.clear();
         store.upsert_account(available.clone()).unwrap();
-        let other = codex_account("codex:c", "C", Path::new("/fixture/c"), false);
+        let mut other = codex_account("codex:c", "C", Path::new("/fixture/c"), false);
+        other.usage.as_mut().unwrap().weekly = Some(window(0, None));
         store.upsert_account(other.clone()).unwrap();
 
         let config = RunnerConfig::new(ProviderKind::Claude, "/fixture/project");
@@ -20637,12 +20698,14 @@ esac
         );
 
         let store = LocalPoolStore::in_memory();
-        store
-            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
-            .unwrap();
-        let mut next = codex_account("codex:b", "Codex B", &cfg_b, false);
-        next.usage.as_mut().unwrap().weekly = Some(window(0, None));
-        store.upsert_account(next).unwrap();
+        for (id, label, folder) in [
+            ("codex:a", "Codex A", &cfg_a),
+            ("codex:b", "Codex B", &cfg_b),
+        ] {
+            let mut login = codex_account(id, label, folder, false);
+            login.usage.as_mut().unwrap().weekly = Some(window(0, None));
+            store.upsert_account(login).unwrap();
+        }
         store
             .upsert_account(claude_account("claude:c", &cfg_c, AccountReadiness::Ready))
             .unwrap();
