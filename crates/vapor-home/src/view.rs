@@ -520,6 +520,8 @@ pub enum Then {
     Ask(HomeRequest),
     /// Move the highlight.
     Focus(Which),
+    /// Go to that part, as if this place in it had been tapped.
+    Tap(Which, Tap),
     /// Show these words in the choice line until the next key.
     Say(String),
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].

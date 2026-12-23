@@ -7,6 +7,7 @@
 //! feed, requests, and the disk each have a thread of their own. With nothing to do it sleeps
 //! until the next minute, when the ages on screen change, or until a part has something new.
 
+use crate::files::Files;
 use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
 use crate::keys::{Input, Parser};
@@ -159,6 +160,11 @@ impl FolderReader {
             check: None,
             next: Arc::default(),
         }
+    }
+
+    /// The names of the files in this folder, read on a thread of their own.
+    pub(crate) fn files(&self, folder: &str) -> Files {
+        Files::with_wake(folder, self.wake.clone())
     }
 
     pub(crate) fn lookup(&mut self, path: String) -> Arc<OnceLock<String>> {
@@ -2145,9 +2151,10 @@ mod tests {
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 keys((10_000, "\x1b[Z")),
                 keys((11_000, "\x13")),
+                // The first request asks what goes on in the session in view.
                 (
                     11_010,
-                    Event::Daemon(0, FromDaemon::Reply(1, HomeReply::Done)),
+                    Event::Daemon(0, FromDaemon::Reply(2, HomeReply::Done)),
                 ),
             ];
             events.extend(last.iter().copied().map(keys));

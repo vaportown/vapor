@@ -66,6 +66,8 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 @sol @max @api fix the flaky upload test
 ```
 
+The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. Any other word after it goes to the client, so `/review` works as it does there.
+
 Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 
 To start Claude Code yourself, name it directly.
