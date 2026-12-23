@@ -146,8 +146,9 @@ pub const CHOICE: &str = "choice";
 
 /// One row. The loop cuts `left` with an ellipsis before it touches `right`.
 ///
-/// A row that begins with a padded piece starts one cell early, and one that ends with a
-/// padded piece ends one cell late, so that the words line up with the rows around it.
+/// A row that begins with a pill starts one cell early, and one that ends with a pill ends one
+/// cell late, so that the words line up with the rows around it. A pill is something to press,
+/// or [`Tone::On`], with a space at both ends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Line {
     pub left: Vec<Piece>,
@@ -350,6 +351,9 @@ pub struct Tiles {
     /// The key of the item with the highlight. The loop marks its tile while this part has the
     /// highlight.
     pub at: Option<String>,
+    /// Each tile has three rows, also when there is room for more of them. What a search finds
+    /// then stays in its place while someone types.
+    pub low: bool,
 }
 
 /// Items that stand together under a name.
@@ -422,6 +426,18 @@ pub trait Part {
         Vec::new()
     }
 
+    /// The sessions whose last steps the preview of this item shows. The loop asks the daemon
+    /// for them, and [`Home::recent`] has them a moment later.
+    fn looks_at(&self, _key: &str, _home: &Home) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Something that the part has to ask for by itself, once, such as what only a wide pane
+    /// shows. The loop calls this with every new frame.
+    fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
+        None
+    }
+
     /// What the part shows beside the preview in a wide pane. Its [`Part::lines`] aren't on
     /// screen then. The loop decides how many tiles stand side by side, how high they are, and
     /// what scrolls. Only sessions have tiles.
@@ -435,9 +451,9 @@ pub trait Part {
         Vec::new()
     }
 
-    /// An arrow key led to this tile, or to the name of a group. Only the loop knows what
-    /// stands beside what, so it takes these keys: the arrows, Page Up, Page Down, Home, and
-    /// End.
+    /// An arrow key led to this tile, or to the name of a group. It has the highlight from
+    /// here on. Only the loop knows what stands beside what, so it takes these keys: the
+    /// arrows, Page Up, Page Down, Home, and End.
     fn go_to(&mut self, _key: &str, _home: &Home, _cx: &Cx) {}
 
     /// The next time after `now` at which the rows change by themselves. Every full minute

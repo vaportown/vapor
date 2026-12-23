@@ -96,6 +96,16 @@ impl Grid {
         self.cells.chunks(usize::from(self.cols).max(1))
     }
 
+    /// Empties these cells of a row, on another paper.
+    pub fn fill(&mut self, cells: std::ops::Range<u16>, y: u16, look: Look) {
+        let start = usize::from(y) * usize::from(self.cols);
+        let end = usize::from(cells.end.min(self.cols));
+        let cells = start + usize::from(cells.start)..start + end;
+        if let Some(cells) = self.cells.get_mut(cells) {
+            cells.fill(Cell { look, ..BLANK });
+        }
+    }
+
     /// Writes from cell `x` of row `y`, and stops at the right edge.
     pub fn put(&mut self, x: u16, y: u16, text: &Safe, look: Look) {
         let cols = usize::from(self.cols);
