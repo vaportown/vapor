@@ -5319,6 +5319,25 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    // [approvals.off]
+    #[test]
+    fn turning_approvals_off_in_the_file_leaves_even_safe_commands_to_the_person() {
+        let file = r#"{"mode":"off"}"#;
+        let (settings, problems) = ApprovalSettings::resolve(Some(Ok(file)), None);
+        assert!(problems.is_empty());
+        assert_eq!(settings.mode, ApprovalMode::Off);
+        for command in ["cargo test -p vapor-vt", "./tools/ls"] {
+            let mut rig = Rig::new(settings.mode);
+            rig.approver = rig.approver.with_fast_allow(true);
+            let menu = request(command, 0);
+            for ms in [0, 1_200] {
+                let step = rig.at(ms, Some(&menu), None);
+                assert!(step.judge.is_none() && step.keys.is_none());
+                assert!(rig.approver.waiting_on_person().is_some());
+            }
+        }
+    }
+
     #[test]
     fn settings_come_from_the_file_then_the_environment() {
         let (s, problems) = ApprovalSettings::resolve(None, None);

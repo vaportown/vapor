@@ -96,7 +96,10 @@ async fn act(
     if let HomeRequest::Look { sessions } = &request {
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
-        state.home_signal().looks.set(screen, sessions.clone());
+        state
+            .home_signal()
+            .looks
+            .update(screen, sessions.clone(), headers.get("x-vapor-look"));
     }
     Json(carry_out(&state, request).await).into_response()
 }

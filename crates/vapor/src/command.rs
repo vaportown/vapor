@@ -4386,6 +4386,15 @@ mod tests {
         );
     }
 
+    // [approvals.off]
+    #[test]
+    fn the_approvals_flag_turns_off_review_and_stays_out_of_the_client_arguments() {
+        let mut args = vec_s(&["--approvals", "off", "--resume"]);
+        let flags = extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(flags.approvals, Some(crate::approvals::ApprovalMode::Off));
+        assert_eq!(args, vec_s(&["--resume"]));
+    }
+
     #[test]
     fn autopilot_is_on_by_default_and_switched_off_by_flag_or_environment() {
         let none = |_: &str| None;
