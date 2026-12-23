@@ -25,6 +25,13 @@ pub struct Here {
     pub clients: Vec<(Client, Found)>,
 }
 
+impl Here {
+    /// Nothing is left that the person signs in to or installs.
+    fn is_ready(&self) -> bool {
+        self.login && self.service && rex_trouble(self.rex).is_none()
+    }
+}
+
 /// Whether somebody is signed in to a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found {
@@ -44,9 +51,10 @@ pub enum Program {
 
 /// What only a program on this computer can find out or do. Each call may take a while.
 pub trait Computer: Debug + Send + Sync {
-    /// Reports what is here at least once: first without waiting for the clients, and then
-    /// with what they say.
-    fn look(&self, report: &mut dyn FnMut(Here));
+    /// Reports what is here: first without waiting for the clients, and then with what they
+    /// say. It looks again from time to time until `report` returns false, because the person
+    /// signs in and installs things elsewhere.
+    fn look(&self, report: &mut dyn FnMut(Here) -> bool);
     /// Makes the service run, and gives Vapor the sign-ins that the last look found for these
     /// clients.
     fn add(&self, clients: &[Client]) -> Result<(), String>;
@@ -82,7 +90,6 @@ enum Act {
     SignIn(Client),
     Install(Program),
     Service,
-    Look,
     Summaries(bool),
 }
 
@@ -99,11 +106,11 @@ impl Act {
             Self::Install(program) => computer.show_page(*program).map(|()| match program {
                 Program::Rex => None,
                 Program::Client(client) => Some(format!(
-                    "Install {} as its page says, then press Enter here.",
+                    "Install {} as its page says, then come back here.",
                     name(*client)
                 )),
             }),
-            Self::Look | Self::Summaries(_) => Ok(None),
+            Self::Summaries(_) => Ok(None),
         }
     }
 
@@ -116,7 +123,7 @@ impl Act {
             Self::Add(clients) => format!("Adding {}…", names(clients)),
             Self::SignIn(_) | Self::Install(_) => "Opening…".into(),
             Self::Service => "Installing the service…".into(),
-            Self::Look | Self::Summaries(_) => "Looking…".into(),
+            Self::Summaries(_) => words.into(),
         }
     }
 
@@ -152,37 +159,32 @@ struct Local {
     running: Option<Act>,
     /// What came of the last action.
     said: Option<(Tone, String)>,
-    /// The person has its page open, so the next step is to look for it.
-    page: Option<Program>,
 }
 
 impl Local {
     /// Takes in what a look found. A client that hasn't answered so far is what it was before.
     fn learn(&mut self, mut here: Here) {
-        let old = self.here.take().map(|old| old.clients).unwrap_or_default();
-        for (client, found) in &mut here.clients {
-            let before = old
-                .iter()
-                .find(|(c, _)| c == client)
-                .map(|(_, found)| *found);
-            if *found == Found::Asking {
-                *found = before
-                    .filter(|before| *before != Found::NotInstalled)
-                    .unwrap_or(Found::Asking);
+        if let Some(old) = &self.here {
+            for (client, found) in &mut here.clients {
+                let before = old.clients.iter().find(|(c, _)| c == client);
+                if let (Found::Asking, Some((_, before))) = (*found, before) {
+                    *found = *before;
+                }
+            }
+            if *old != here {
+                // The last words were about how it was before.
+                self.said = None;
             }
         }
         self.here = Some(here);
     }
 
-    fn end(&mut self, act: &Act, came: Result<Option<String>, String>) {
+    fn end(&mut self, came: Result<Option<String>, String>) {
         self.running = None;
         self.said = match came {
             Ok(words) => words.map(|words| (Tone::Text, words)),
             Err(why) => Some((Tone::Low, why)),
         };
-        if let Act::Install(program) = act {
-            self.page = Some(*program);
-        }
     }
 }
 
@@ -207,6 +209,8 @@ pub struct FirstRun {
     local: Arc<Mutex<Local>>,
     /// The highlighted button or row.
     at: usize,
+    /// The client in that row. The highlight stays with it when other rows come or go.
+    on: Option<Client>,
     /// Some login was set up at the last change.
     set_up: bool,
     /// The person said yes or no to summaries. The daemon learns it in a moment.
@@ -242,22 +246,27 @@ impl FirstRun {
         now.looks += 1;
         let number = now.looks;
         if act.is_some() {
-            (now.running, now.said, now.page) = (act.clone(), None, None);
+            (now.running, now.said) = (act.clone(), None);
         }
-        let local = self.local.clone();
+        let local = Arc::downgrade(&self.local);
         std::thread::spawn(move || {
-            let mut came = act.map(|act| (act.run(&*computer), act));
+            let mut came = act.map(|act| act.run(&*computer));
             computer.look(&mut |here| {
+                let Some(local) = local.upgrade() else {
+                    return false;
+                };
                 let mut now = lock(&local);
                 if now.looks != number {
-                    return;
+                    return false;
                 }
+                let ready = here.is_ready();
                 now.learn(here);
-                if let Some((came, act)) = came.take() {
-                    now.end(&act, came);
+                if let Some(came) = came.take() {
+                    now.end(came);
                 }
                 drop(now);
                 wake();
+                !ready
             });
         });
     }
@@ -290,15 +299,12 @@ impl FirstRun {
         if let Some((says, then)) = rex_trouble(rex) {
             page.words(Tone::Text, says);
             page.words(Tone::Dim, then);
-            page.gap();
-            match (rex, local.page) {
-                (Rex::NotInstalled, None) => {
-                    page.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
-                }
-                _ => page.buttons(&[(Act::Look, "Look again")]),
+            if rex == Rex::NotInstalled {
+                page.gap();
+                page.buttons(&[(Act::Install(Program::Rex), "Get Rex")]);
             }
         } else if let Some(here) = here.filter(|_| new) {
-            page.harnesses(here, local.page);
+            page.harnesses(here);
         } else if here.is_some_and(|here| !here.service) {
             page.words(
                 Tone::Text,
@@ -318,10 +324,18 @@ impl FirstRun {
         with(page)
     }
 
-    fn stops(&self, home: &Home, cx: &Cx) -> Vec<Act> {
+    /// What there is to press, and which one has the highlight.
+    fn stops(&self, home: &Home, cx: &Cx) -> (Vec<Stop>, usize) {
         self.page(home, cx, |page| {
-            page.stops.into_iter().map(|stop| stop.act).collect()
+            let at = self.stand(&page.stops);
+            (page.stops, at)
         })
+    }
+
+    fn stand(&self, stops: &[Stop]) -> usize {
+        let on = |stop: &Stop| stop.client.is_some() && stop.client == self.on;
+        let last = stops.len().saturating_sub(1);
+        stops.iter().position(on).unwrap_or(self.at.min(last))
     }
 }
 
@@ -329,11 +343,12 @@ fn is_set_up(home: &Home) -> bool {
     home.usage.outlook != Outlook::NotSetUp
 }
 
-/// Something to press: its row, and its piece when it is a button.
+/// Something to press: its row, and its piece when it is a button or else its client.
 struct Stop {
     act: Act,
     line: usize,
     button: Option<usize>,
+    client: Option<Client>,
 }
 
 struct Page<'a> {
@@ -375,16 +390,18 @@ impl Page<'_> {
                 }
             }
             let line = self.lines.len() - 1;
-            let button = Some(self.lines[line].left.len() - 1);
-            let act = act.clone();
-            self.stops.push(Stop { act, line, button });
+            self.stops.push(Stop {
+                act: act.clone(),
+                line,
+                button: Some(self.lines[line].left.len() - 1),
+                client: None,
+            });
         }
     }
 
     /// A client, what Vapor knows about it, and what the person can do.
-    fn client(&mut self, client: Client, found: Found, page_open: bool) {
+    fn client(&mut self, client: Client, found: Found) {
         let (state, act, word) = match found {
-            Found::NotInstalled if page_open => ("not installed", Some(Act::Look), "Look again"),
             Found::NotInstalled => {
                 let install = Act::Install(Program::Client(client));
                 ("not installed", Some(install), "Install")
@@ -405,6 +422,7 @@ impl Page<'_> {
                 act,
                 line: self.lines.len(),
                 button: None,
+                client: Some(client),
             });
         }
         self.lines.push(line);
@@ -413,7 +431,7 @@ impl Page<'_> {
         }
     }
 
-    fn harnesses(&mut self, here: &Here, page: Option<Program>) {
+    fn harnesses(&mut self, here: &Here) {
         let with = |found: Found| {
             let clients = here.clients.iter().filter(move |(_, f)| *f == found);
             clients.map(|(client, _)| *client).collect::<Vec<_>>()
@@ -432,7 +450,7 @@ impl Page<'_> {
         }
         self.gap();
         for (client, found) in &here.clients {
-            self.client(*client, *found, page == Some(Program::Client(*client)));
+            self.client(*client, *found);
         }
         if !here.service {
             self.gap();
@@ -477,7 +495,7 @@ impl Page<'_> {
 
     /// Puts the highlight on this stop, or on the first row when there is nothing to press.
     fn mark(&mut self, at: usize) {
-        let stop = self.stops.get(at.min(self.stops.len().saturating_sub(1)));
+        let stop = self.stops.get(at);
         let (row, button) = stop.map_or((0, None), |stop| (stop.line, stop.button));
         if let Some(line) = self.lines.get_mut(row) {
             line.marked = true;
@@ -492,55 +510,65 @@ impl Part for FirstRun {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         self.page(home, cx, |mut page| {
             if cx.focused {
-                page.mark(self.at);
+                page.mark(self.stand(&page.stops));
             }
             page.lines
         })
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        let mut stops = self.stops(home, cx);
+        let (mut stops, at) = self.stops(home, cx);
         let Some(last) = stops.len().checked_sub(1) else {
             return Did::Pass;
         };
-        let at = self.at.min(last);
         self.at = match key.code {
             _ if key.ctrl || key.alt => return Did::Pass,
-            Code::Enter => return self.act(stops.swap_remove(at)),
+            Code::Enter => return self.act(stops.swap_remove(at).act),
+            // Tab goes around. A single button leaves it to the prompt.
+            Code::Tab if last > 0 && key.shift => at.checked_sub(1).unwrap_or(last),
+            Code::Tab if last > 0 => (at + 1) % (last + 1),
             Code::Up | Code::Left if at > 0 => at - 1,
             Code::Down | Code::Right if at < last => at + 1,
             Code::Left | Code::Right => at,
             _ => return Did::Pass,
         };
+        self.on = stops[self.at].client;
         Did::Done
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
-        let mut stops = self.stops(home, cx);
-        match stops.iter().position(|act| act.key() == tap.0) {
+        let (mut stops, _) = self.stops(home, cx);
+        match stops.iter().position(|stop| stop.act.key() == tap.0) {
             Some(at) => {
-                self.at = at;
-                self.act(stops.swap_remove(at))
+                let stop = stops.swap_remove(at);
+                (self.at, self.on) = (at, stop.client);
+                self.act(stop.act)
             }
             None => Did::Done,
         }
     }
 
-    fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
+    fn enter(&mut self, from: From, _home: &Home, _cx: &Cx) {
+        self.on = None;
         self.at = match from {
             From::Above => 0,
             From::Below => usize::MAX,
         };
-        // Somebody may have signed in or installed something since the last look.
-        if !self.stops(home, cx).is_empty() {
+        // Whoever comes back may have signed in or installed something meanwhile.
+        let here = lock(&self.local).here.clone();
+        if here.is_some_and(|here| !here.is_ready()) {
             self.start(None);
         }
     }
 
     fn changed(&mut self, home: &Home, _cx: &Cx) {
-        // The last login is gone, so what the computer said before that is out of date.
-        if std::mem::replace(&mut self.set_up, is_set_up(home)) && !self.set_up {
-            self.start(None);
+        if std::mem::replace(&mut self.set_up, is_set_up(home)) != self.set_up {
+            // The last words were about the list of harnesses.
+            lock(&self.local).said = None;
+            if !self.set_up {
+                // What the computer said about the login that is gone is out of date.
+                self.start(None);
+            }
         }
     }
 

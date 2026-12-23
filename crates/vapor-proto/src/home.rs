@@ -360,6 +360,12 @@ pub struct Moment {
     /// The end of the output, or the lines that an edit changed. Empty while a command runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<MomentLine>,
+    /// How many lines an edit added in all. `lines` may hold fewer. Absent when the client
+    /// doesn't record it, and for anything else than an edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
