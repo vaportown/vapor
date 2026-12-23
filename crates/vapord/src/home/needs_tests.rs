@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use tower::ServiceExt;
 use vapor_events::Trust;
 use vapor_notify::menu::{self, Menu, Report, Took};
-use vapor_notify::{Kind, Origin, Refs, Urgency};
+use vapor_notify::{Origin, Refs, Urgency};
 use vapor_proto::home::{ACT, Client, HomeRequest};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttentionKind, PoolEvent, ProviderKind, SessionActivity,
@@ -72,8 +72,7 @@ fn prompts(state: &DaemonState, session: &str, words: Option<&str>) {
 /// What a program declares with `vapor ask`.
 fn content(title: &str, session: Option<&str>, request: &str) -> Content {
     Content {
-        kind: Kind::NeedsYou,
-        need: Some(Asks::Question),
+        need: Asks::Question,
         origin: Origin {
             how: How::Declared,
             signal: "agent".into(),

@@ -149,7 +149,7 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
     let row = &active[0];
-    assert_eq!(row.content.need, Some(Need::Handoff));
+    assert_eq!(row.content.need, Need::Handoff);
     assert_eq!(row.content.origin.signal, "browser");
     assert_eq!(row.content.refs.session.as_deref(), Some(task.id.as_str()));
     assert!(row.content.refs.browser_tab.is_none());
@@ -191,11 +191,11 @@ async fn one_open_only_request_reaches_live_events_and_snapshots_without_changin
     assert_eq!(list[0]["facets"]["vapor.browser"]["since_secs"], 10);
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].content.need, Some(Need::Permission));
+    assert_eq!(active[0].content.need, Need::Permission);
     status(&state, None);
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].content.need, Some(Need::Handoff));
+    assert_eq!(active[0].content.need, Need::Handoff);
 
     observe(&state, &mut poll, &[], 15);
     let list = tasks(&state).await;
@@ -250,7 +250,7 @@ async fn ordering_and_poll_failure_never_hide_an_open_terminal_request() {
     assert!(list[0]["facets"]["vapor.browser"].is_null());
     let active = rows(&state, false);
     assert_eq!(active.len(), 1);
-    assert_eq!(active[0].content.need, Some(Need::Question));
+    assert_eq!(active[0].content.need, Need::Question);
 }
 
 #[tokio::test]

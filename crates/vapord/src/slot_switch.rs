@@ -18,7 +18,7 @@ use vapor_core::health::{LONG_HEALTH_WINDOW_SECS, summarize_harness_health};
 use vapor_core::ranking::operator_hold;
 use vapor_events::Trust;
 use vapor_notify::{
-    AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
+    AnswerPath, Content, How, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta,
@@ -210,8 +210,7 @@ fn notify_switch_needed(state: &DaemonState, id: &AccountId, label: &str, reason
         id.0
     );
     let content = Content {
-        kind: Kind::NeedsYou,
-        need: Some(Need::Auth),
+        need: Need::Auth,
         origin: Origin {
             how: How::Declared,
             signal: "daemon".into(),

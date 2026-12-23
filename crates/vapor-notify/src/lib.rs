@@ -5,7 +5,7 @@
 //! passes, its lifecycle as one state machine, and the answer rules. `vapor-store` keeps
 //! the rows and `vapord` serves them under `/v2/notifications`.
 //!
-//! A notification is one record with a key, a kind, and a lifecycle. While a record
+//! A notification is one record with a key, a need, and a lifecycle. While a record
 //! is unresolved, its key names no other unresolved record, so a need reported
 //! again updates the record it opened.
 
@@ -15,7 +15,7 @@ pub mod record;
 
 pub use machine::{Command, Effect, Lifecycle, Refusal, Resolution};
 pub use record::{
-    Answer, AnswerKind, AnswerPath, BrowserTab, Content, Given, How, Kind, Need, Origin, Purpose,
+    Answer, AnswerKind, AnswerPath, BrowserTab, Content, Given, How, Need, Origin, Purpose,
     QuoteRef, Reason, Refs, Request, RequestAction, State, Urgency,
 };
 

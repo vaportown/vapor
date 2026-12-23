@@ -60,7 +60,7 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
 /// An error stops one too. Work to look at can wait.
 fn stops_an_agent(content: &Content) -> bool {
     (content.refs.session.is_some() || content.refs.mission.is_some())
-        && !matches!(content.need, Some(Asks::Review | Asks::Pending))
+        && !matches!(content.need, Asks::Review | Asks::Pending)
 }
 
 /// `None` for a prompt that Vapor has just answered. The record goes when the session says that
@@ -105,12 +105,12 @@ fn prompt(row: &NotificationRow) -> Option<&str> {
     (row.key == pause_key(session, Asks::Permission)).then_some(session)
 }
 
-fn kind(need: Option<Asks>) -> NeedKind {
+fn kind(need: Asks) -> NeedKind {
     match need {
-        Some(Asks::Question) => NeedKind::Question,
-        Some(Asks::Permission) => NeedKind::Permission,
-        Some(Asks::Auth) => NeedKind::SignIn,
-        Some(Asks::Limit) => NeedKind::Usage,
+        Asks::Question => NeedKind::Question,
+        Asks::Permission => NeedKind::Permission,
+        Asks::Auth => NeedKind::SignIn,
+        Asks::Limit => NeedKind::Usage,
         _ => NeedKind::Review,
     }
 }

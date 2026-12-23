@@ -509,8 +509,7 @@ fn list_waiting(
     }
     body.push_str("\n\nResume or archive each one in the list of missions.");
     let content = Content {
-        kind: Kind::NeedsYou,
-        need: Some(Need::Review),
+        need: Need::Review,
         origin: Origin {
             how: How::Declared,
             signal: "upgrade".into(),

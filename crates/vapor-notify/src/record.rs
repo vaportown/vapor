@@ -77,19 +77,7 @@ macro_rules! words {
 }
 
 words! {
-    /// The three kinds of notification.
-    Kind {
-        /// Something cannot continue until a person acts.
-        NeedsYou = "needs_you",
-        /// Something finished or is worth reading.
-        Report = "report",
-        /// Something failed, and continues or stopped.
-        Problem = "problem",
-    }
-}
-
-words! {
-    /// What a needs-you notification asks for.
+    /// What a notification asks for.
     Need {
         Permission = "permission",
         Question = "question",
@@ -323,9 +311,7 @@ pub struct Refs {
 /// this, unless the record is declared and the report is not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content {
-    pub kind: Kind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub need: Option<Need>,
+    pub need: Need,
     pub origin: Origin,
     pub urgency: Urgency,
     pub title: String,
@@ -345,7 +331,7 @@ pub struct Content {
 impl Content {
     /// Whether the record counts toward the needs-you count while it is open.
     pub fn counts(&self) -> bool {
-        self.kind == Kind::NeedsYou && self.urgency != Urgency::Passive
+        self.urgency != Urgency::Passive
     }
 }
 
@@ -507,18 +493,8 @@ impl Content {
             id(Some(&tab.host), "refs.browser_tab.host")?;
             id(Some(&tab.tab), "refs.browser_tab.tab")?;
         }
-        match (self.kind, self.need) {
-            (Kind::NeedsYou, None) => return Err("a needs-you notification names its need".into()),
-            (Kind::Report | Kind::Problem, Some(_)) => {
-                return Err("only a needs-you notification names a need".into());
-            }
-            _ => {}
-        }
-        if self.kind != Kind::NeedsYou && self.request.is_some() {
-            return Err("only a needs-you notification carries a request".into());
-        }
         // Follow-ups are listed and never counted or delivered.
-        if self.need == Some(Need::Followup) && self.urgency != Urgency::Passive {
+        if self.need == Need::Followup && self.urgency != Urgency::Passive {
             return Err("a followup is passive".into());
         }
         if let Some(request) = &self.request {
@@ -588,8 +564,7 @@ mod tests {
 
     pub(crate) fn asked(path: AnswerPath, actions: &[&str], answer: Option<Answer>) -> Content {
         Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "agent".into(),
@@ -627,39 +602,28 @@ mod tests {
 
     #[test]
     fn the_words_read_back_as_written() {
-        for kind in Kind::ALL {
-            assert_eq!(Kind::parse(kind.as_str()), Some(*kind));
-            assert_eq!(json!(kind), json!(kind.as_str()));
+        for need in Need::ALL {
+            assert_eq!(Need::parse(need.as_str()), Some(*need));
+            assert_eq!(json!(need), json!(need.as_str()));
         }
         for reason in Reason::ALL {
             assert_eq!(Reason::parse(reason.as_str()), Some(*reason));
         }
-        assert_eq!(Need::parse("followup"), Some(Need::Followup));
         assert_eq!(How::parse("extracted"), Some(How::Extracted));
-        assert_eq!(Kind::parse("needs-you"), None);
+        assert_eq!(Need::parse("sign-in"), None);
     }
 
     #[test]
-    fn a_record_says_what_it_is_and_only_what_its_kind_allows() {
+    fn a_record_has_a_title_of_one_line_and_a_followup_never_interrupts() {
         let ok = asked(AnswerPath::Mailbox, &["choose", "reply", "open"], choice());
         ok.check().unwrap();
-        let mut report = ok.clone();
-        report.kind = Kind::Report;
-        assert!(report.check().unwrap_err().contains("names a need"));
-        report.need = None;
-        assert!(report.check().unwrap_err().contains("carries a request"));
-        report.request = None;
-        report.check().unwrap();
-        let mut needless = ok.clone();
-        needless.need = None;
-        assert!(needless.check().is_err());
         for title in ["", " ", "a\nb", &"x".repeat(201)] {
             let mut bad = ok.clone();
             bad.title = title.into();
             assert!(bad.check().is_err(), "{title:?}");
         }
         let mut loud = ok.clone();
-        loud.need = Some(Need::Followup);
+        loud.need = Need::Followup;
         assert!(loud.check().unwrap_err().contains("passive"));
         loud.urgency = Urgency::Passive;
         loud.check().unwrap();
@@ -852,31 +816,25 @@ mod tests {
                 }
             }
 
-            // A record the checker accepts has a one-line title, a need exactly when
-            // it waits on you, and a passive follow-up; anything else is refused.
+            // A record the checker accepts has a one-line title, and a follow-up is
+            // passive; anything else is refused.
             #[test]
             fn an_accepted_record_keeps_its_rules(
                 title in ".{0,10}",
                 body in proptest::option::of(".{0,10}"),
-                kind in prop_oneof![Just(Kind::NeedsYou), Just(Kind::Report), Just(Kind::Problem)],
-                need in proptest::option::of(prop_oneof![Just(Need::Question), Just(Need::Followup)]),
+                need in prop_oneof![Just(Need::Question), Just(Need::Followup)],
                 urgency in prop_oneof![Just(Urgency::Passive), Just(Urgency::Active)],
                 group in proptest::option::of(".{0,6}"),
             ) {
                 let mut content = asked(AnswerPath::Mailbox, &["reply"], None);
                 content.title = title.clone();
                 content.body = body;
-                content.kind = kind;
                 content.need = need;
                 content.urgency = urgency;
                 content.group = group;
-                if kind != Kind::NeedsYou {
-                    content.request = None;
-                }
                 if content.check().is_ok() {
                     prop_assert!(!title.trim().is_empty() && !title.chars().any(char::is_control));
-                    prop_assert_eq!(need.is_some(), kind == Kind::NeedsYou);
-                    if need == Some(Need::Followup) {
+                    if need == Need::Followup {
                         prop_assert_eq!(urgency, Urgency::Passive);
                     }
                 }

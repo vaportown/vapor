@@ -11,7 +11,7 @@ use crate::notifications::{self, NotificationRow, Write};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 use vapor_events::{Timestamp, Trust};
 use vapor_notify::{
-    Answer, AnswerKind, AnswerPath, Content, How, Kind, Need, Origin, Reason, Refs, Request,
+    Answer, AnswerKind, AnswerPath, Content, How, Need, Origin, Reason, Refs, Request,
     RequestAction, Resolution, Urgency,
 };
 use vapor_proto::TaskRecord;
@@ -383,8 +383,7 @@ impl NewQuestion {
             AnswerKind::Choice
         };
         Content {
-            kind: Kind::NeedsYou,
-            need: Some(Need::Question),
+            need: Need::Question,
             origin: Origin {
                 how: How::Declared,
                 signal: "manager".into(),
@@ -445,7 +444,7 @@ pub(crate) fn settled(
     let (Some(id), Some(end)) = (&content.refs.mission, &question.life.resolution) else {
         return Ok(());
     };
-    if content.need != Some(Need::Question) || find(conn, id)?.is_none() {
+    if content.need != Need::Question || find(conn, id)?.is_none() {
         return Ok(());
     }
     let Some((author, kind, answer)) = ending(end) else {
