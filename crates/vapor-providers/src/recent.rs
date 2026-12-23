@@ -11,6 +11,7 @@ mod claude;
 mod codex;
 mod doing;
 mod tail;
+mod workflows;
 
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
@@ -26,8 +27,9 @@ use tail::{LINE, Tail, Take};
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
 use vapor_core::secrets::redact_secrets;
 use vapor_os::private_file::open_regular;
-use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
+use vapor_proto::home::{LineKind, Live, MOMENTS, Moment, MomentKind, MomentLine, Secs};
 use vapor_proto::{AccountRecord, ProviderKind};
+use workflows::{Runs, Told};
 
 /// The most characters of a text, and of a line that came back or changed.
 const TEXT: usize = 4_000;
@@ -47,6 +49,7 @@ pub struct Record {
     take: Take,
     shelf: Shelf,
     rollouts: Option<SystemTime>,
+    runs: Option<Runs>,
 }
 
 fn folder_changed(path: &Path) -> Option<SystemTime> {
@@ -74,12 +77,14 @@ impl Record {
         let rollouts = (login.provider == ProviderKind::Codex)
             .then(|| folder_changed(&path))
             .flatten();
+        let runs = (login.provider == ProviderKind::Claude).then(|| Runs::new(&path));
         let tail = Tail::new(path);
         Some(Self {
             tail,
             take,
             shelf,
             rollouts,
+            runs,
         })
     }
 
@@ -146,6 +151,13 @@ impl Record {
         self.shelf.calls.doing()
     }
 
+    /// How far the client's workflows are, the oldest first.
+    pub fn steps(&mut self, now: SystemTime) -> Vec<Live> {
+        let told = &mut self.shelf.told;
+        let runs = self.runs.as_mut();
+        runs.map_or_else(Vec::new, |runs| runs.steps(&self.tail.path, told, now))
+    }
+
     /// Whether the next deep look goes further back. What it finds stands before these moments.
     pub fn more(&self) -> bool {
         self.tail.more()
@@ -180,6 +192,7 @@ impl Record {
 struct Shelf {
     entries: VecDeque<Entry>,
     calls: Calls,
+    told: Told,
     /// When the row was written that is being read.
     now: Secs,
     changed: bool,

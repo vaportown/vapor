@@ -66,6 +66,28 @@ fn nothing() -> Option<Vec<Live>> {
 }
 
 #[test]
+fn a_workflow_stands_first_while_its_session_works() {
+    let mut a = Bench::new();
+    let sorts = Live::Steps {
+        name: "sort-menu".into(),
+        done: 4,
+        of: 8,
+    };
+    let facts = Facts {
+        steps: vec![sorts.clone()],
+        doing: Some(does("cargo test", 0, None)),
+        ..Facts::default()
+    };
+    a.lines.read("a", facts);
+    let mut line = |ms| a.news(ms).pop().map(|now| now.live);
+    assert_eq!(line(0), Some(vec![sorts.clone()]));
+    let tests = Live::Doing("cargo test".into());
+    assert_eq!(line(1_000), Some(vec![sorts, tests]));
+    a.lines.working.insert("a".into(), false);
+    assert_eq!(a.news(2_000).pop().map(|now| now.live), nothing());
+}
+
+#[test]
 fn what_passes_within_a_second_never_shows() {
     let mut a = Bench::new();
     // The first answer for a row travels even when there is nothing to say.

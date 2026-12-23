@@ -502,6 +502,9 @@ impl Seen {
         Facts {
             change: self.changes.read(state, session),
             pull: self.pulls.read(state, session),
+            steps: self.record.as_mut().map_or_else(Vec::new, |record| {
+                record.steps(std::time::SystemTime::now())
+            }),
             doing: self.record.as_ref().and_then(Record::doing),
         }
     }

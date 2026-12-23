@@ -12,8 +12,9 @@ use vapor_core::script;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::Secs;
 
-/// The most cells that the words take.
+/// The most cells that the words take, and a name with a count behind it.
 const CELLS: usize = 60;
+const NAME: usize = 30;
 /// The most calls that are kept open. No message has as many.
 const OPEN: usize = 100;
 const AGENT: &str = "Running an agent";
@@ -118,16 +119,24 @@ pub(super) fn server(tool: &str) -> Option<String> {
     (!server.is_empty()).then(using)
 }
 
+pub(super) fn name(text: &str) -> String {
+    fit(text, NAME)
+}
+
+fn short(text: &str) -> String {
+    fit(text, CELLS)
+}
+
 /// Text that fits and that anybody may see, whatever is in it. Wide signs take two cells, and
 /// nothing here knows which ones are, so each one that could be counts as two.
-fn short(text: &str) -> String {
+fn fit(text: &str, cells: usize) -> String {
     let wide = |c: char| 1 + usize::from(c >= '\u{1100}');
     let text = redact_secrets(text);
     let text: String = text.chars().filter(|c| !acts(*c)).collect();
-    if text.chars().map(wide).sum::<usize>() <= CELLS {
+    if text.chars().map(wide).sum::<usize>() <= cells {
         return text;
     }
-    let mut room = CELLS - wide('…');
+    let mut room = cells - wide('…');
     let fits = |c: &char| {
         let fits = wide(*c) <= room;
         room = room.saturating_sub(wide(*c));

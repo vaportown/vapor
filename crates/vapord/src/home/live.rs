@@ -30,6 +30,7 @@ const AFTER: Secs = 10;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Facts {
     pub(super) change: Option<Change>,
+    pub(super) steps: Vec<Live>,
     pub(super) pull: Option<Pull>,
     pub(super) doing: Option<Doing>,
 }
@@ -133,9 +134,13 @@ impl Line {
             self.calm = Calm::default();
             return Some(vec![change]);
         }
+        let mut live = if working {
+            facts.steps.clone()
+        } else {
+            Vec::new()
+        };
         // A pull request goes on, or ends, after the turn.
-        let pull = facts.pull.and_then(|pull| pull.live(clock));
-        let mut live = Vec::from_iter(pull);
+        live.extend(facts.pull.and_then(|pull| pull.live(clock)));
         if working {
             let doing = self.calm.show(doing, now, clock);
             live.extend(doing.map(Live::Doing));

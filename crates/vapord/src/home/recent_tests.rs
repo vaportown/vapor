@@ -779,6 +779,48 @@ async fn a_pull_request_goes_on_after_the_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_workflow_is_counted_until_it_ends() {
+    let bed = Bed::new().await;
+    let talk = format!(".claude/projects/-work-api/{TALK}");
+    let launch = json!({"type": "user", "toolUseResult": {
+        "status": "async_launched", "runId": "wf_1", "workflowName": "sort-menu", "taskId": "w1"
+    }});
+    bed.append(&format!("{talk}.jsonl"), &launch);
+    let talk = bed.home.path().join(talk);
+    let run = talk.join("subagents/workflows/wf_1");
+    std::fs::create_dir_all(&run).unwrap();
+    let journal = |rows: &[(&str, &str)]| {
+        let row = |(says, id): &(&str, &str)| {
+            format!("{{\"type\":\"{says}\",\"key\":\"0a\",\"agentId\":\"{id}\"}}\n")
+        };
+        let rows: String = rows.iter().map(row).collect();
+        std::fs::write(run.join("journal.jsonl"), rows).unwrap();
+    };
+    journal(&[("started", "a1"), ("started", "a2")]);
+    // It didn't begin just now.
+    let begin = std::time::SystemTime::now() - Duration::from_secs(5);
+    let folder = std::fs::File::open(&run).unwrap();
+    folder.set_modified(begin).unwrap();
+
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let steps = |done| Live::Steps {
+        name: "sort-menu".into(),
+        done,
+        of: 2,
+    };
+    assert_eq!(screen.home.live("a"), [steps(0)]);
+    journal(&[("started", "a1"), ("started", "a2"), ("result", "a2")]);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [steps(1)]);
+    std::fs::create_dir_all(talk.join("workflows")).unwrap();
+    std::fs::write(talk.join("workflows/wf_1.json"), "{}").unwrap();
+    assert!(screen.next().await);
+    assert!(screen.home.live.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_move_to_another_login_stands_alone_until_it_is_through() {
     let bed = Bed::new().await;
     let mut a = talks("a", "claude", TALK);

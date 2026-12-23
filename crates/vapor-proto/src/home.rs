@@ -1701,7 +1701,7 @@ mod tests {
             Live::Beside(12),
         ];
         assert_eq!(home.live("s0"), lines);
-        let moves = [Live::Changing(Changing::Login("claude:tal".into()))];
+        let moves = [Live::Changing(Changing::Login("claude:work".into()))];
         assert_eq!(home.live("s5"), moves);
         assert_eq!(home.live("s6"), [Live::Changing(Changing::Compacting)]);
         assert_eq!(home.live("s7"), [Live::Changing(Changing::Reopening)]);
