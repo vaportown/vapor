@@ -1179,8 +1179,29 @@ mod kani_proofs {
         let (r, c) = screen.cursor();
         assert!(r < rows);
         assert!(c < cols);
+        assert!(screen.margins.0 <= screen.margins.1 && screen.margins.1 < rows);
     }
 
+    /// Runs one of the listed controls. Each has a branch of its own, so that the verifier
+    /// follows one at a time.
+    macro_rules! dispatch_one {
+        ($screen:ident, $control:ident, $($byte:literal)+) => {
+            match $control {
+                $($byte => $screen.dispatch_csi($byte),)+
+                _ => kani::assume(false),
+            }
+        };
+    }
+
+    fn any_numbers(screen: &mut VtScreen) {
+        screen.csi.reset();
+        screen.csi.params[0] = kani::any();
+        screen.csi.params[1] = kani::any();
+        screen.csi.param_count = 2;
+    }
+
+    // The next two hold together for any two bytes. A parser state that is a constant keeps
+    // the verifier away from the controls that two bytes can't finish.
     // [terminal.safe]
     #[kani::proof]
     #[kani::unwind(5)]
@@ -1191,11 +1212,38 @@ mod kani_proofs {
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
         let bytes: [u8; 2] = kani::any();
+        let mut rest = &bytes[..];
         let prev_epoch = screen.screen_epoch;
-        screen.feed(&bytes);
+        screen.feed_next(&mut rest);
+        kani::assume(screen.state == ParserState::Ground);
+        screen.state = ParserState::Ground;
+        screen.feed_next(&mut rest);
         kani::cover!(
             screen.screen_epoch > prev_epoch,
             "byte input advances epoch"
+        );
+
+        assert!(rest.is_empty());
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_escaped_byte_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.feed(b"X");
+        let byte = kani::any();
+        let prev_epoch = screen.screen_epoch;
+        screen.feed(&[0x1b, byte]);
+        kani::cover!(
+            byte == b'M' && screen.grid[1][0] == 'X',
+            "escape moves the rows down"
         );
 
         assert!(screen.screen_epoch >= prev_epoch);
@@ -1211,27 +1259,43 @@ mod kani_proofs {
 
         let mut screen = VtScreen::new(rows, cols, max_scrollback);
         screen.feed_byte(b'X');
-
-        let p0: u16 = kani::any();
-        let p1: u16 = kani::any();
-        let final_idx: u8 = kani::any();
-        kani::assume(final_idx < 13);
-        let final_byte = [
-            b'A', b'B', b'C', b'D', b'E', b'F', b'G', b'd', b'H', b'f', b'J', b'K', b'm',
-        ][usize::from(final_idx)];
-
-        screen.csi.reset();
-        screen.csi.params[0] = p0;
-        screen.csi.params[1] = p1;
-        screen.csi.param_count = 2;
+        any_numbers(&mut screen);
+        let p0 = screen.csi.params[0];
+        let final_byte: u8 = kani::any();
 
         let prev_epoch = screen.screen_epoch;
-        screen.dispatch_csi(final_byte);
+        dispatch_one!(screen, final_byte, b'A' b'B' b'C' b'D' b'E' b'F' b'G' b'd' b'H' b'f' b'J' b'K' b'm');
         kani::cover!(
             final_byte == b'H' && screen.cursor() == (1, 2),
             "cursor reaches corner"
         );
         kani::cover!(final_byte == b'J' && p0 == 2, "full display erase command");
+
+        assert!(screen.screen_epoch >= prev_epoch);
+        assert_invariants(&screen, rows, cols, max_scrollback);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_csi_moved_rows_and_characters_invariants() {
+        let rows = 2;
+        let cols = 2;
+        let max_scrollback = 1;
+
+        let mut screen = VtScreen::new(rows, cols, max_scrollback);
+        screen.feed_byte(b'X');
+        screen.cursor_row = kani::any();
+        screen.cursor_col = kani::any();
+        kani::assume(screen.cursor_row < rows && screen.cursor_col < cols);
+        any_numbers(&mut screen);
+        let final_byte: u8 = kani::any();
+
+        let prev_epoch = screen.screen_epoch;
+        dispatch_one!(screen, final_byte, b'L' b'M' b'S' b'T' b'P' b'X' b'@' b'r');
+        kani::cover!(
+            final_byte == b'L' && screen.grid[1][0] == 'X',
+            "an inserted row moves the text down"
+        );
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
