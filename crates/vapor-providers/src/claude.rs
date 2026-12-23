@@ -199,6 +199,21 @@ pub fn continue_fork(args: &mut Vec<String>, id: &str) -> bool {
     true
 }
 
+/// Takes out what names a conversation in a Claude command line: `--resume`, `-r`,
+/// `--session-id`, each with its ID, and `--fork-session`.
+pub fn without_conversation(args: &mut Vec<String>) {
+    while let Some((at, _)) = resume_source(args).or_else(|| pinned_id(args)) {
+        let one_word = ["--resume=", "--session-id="]
+            .iter()
+            .any(|name| args[at].starts_with(name));
+        args.drain(if one_word { at } else { at - 1 }..=at);
+    }
+    let end = options(args).len();
+    if let Some(at) = args[..end].iter().position(|a| a == "--fork-session") {
+        args.remove(at);
+    }
+}
+
 /// The conversation a `--resume <id>` names, whether or not it is forked.
 fn resume_source(args: &[String]) -> Option<(usize, String)> {
     let options = options(args);
@@ -2349,6 +2364,27 @@ mod tests {
         assert_eq!(pin_fork(&mut plain, fork), None);
         assert!(!continue_fork(&mut plain, fork));
         assert_eq!(plain, args(&["--resume", id]));
+    }
+
+    #[test]
+    fn a_command_line_loses_the_conversation_it_names_and_nothing_else() {
+        let id = "0f8e6c1a-1111-4222-8333-444455556666";
+        let fork = "0f8e6c1a-9999-4222-8333-444455556666";
+        let one_word = [format!("--resume={id}"), format!("--session-id={id}")];
+        for named in [
+            &["--resume", id][..],
+            &["-r", id],
+            &["--session-id", id],
+            &["--resume", id, "--fork-session", "--session-id", fork],
+            &["--fork-session", "-r", id],
+            &[&one_word[0], "--fork-session"],
+            &[&one_word[1]],
+        ] {
+            let rest = ["--model", "opus", "--", "--resume", id];
+            let mut line = args(&[&rest[..2], named, &rest[2..]].concat());
+            without_conversation(&mut line);
+            assert_eq!(line, args(&rest), "{named:?}");
+        }
     }
 
     #[test]

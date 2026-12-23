@@ -492,6 +492,35 @@ fn png(picture: &Picture) -> String {
     KNOWN.with_borrow_mut(|known| known.entry(picture.clone()).or_insert_with(pack).clone())
 }
 
+/// The line that a terminal draws from edge to edge of a cell, so that the rows join.
+fn hairline(sign: char, x: f32, y: f32) -> Option<String> {
+    let (end, below) = (x + CELL.0, y + CELL.1);
+    let (cx, cy, r) = (x + CELL.0 / 2.0, y + CELL.1 / 2.0, CELL.0 / 2.0);
+    Some(match sign {
+        '─' => format!("M{x:.2} {cy:.2}H{end:.2}"),
+        '│' | '┃' => format!("M{cx:.2} {y:.2}V{below:.2}"),
+        '├' => format!("M{cx:.2} {y:.2}V{below:.2}M{cx:.2} {cy:.2}H{end:.2}"),
+        '┤' => format!("M{cx:.2} {y:.2}V{below:.2}M{x:.2} {cy:.2}H{cx:.2}"),
+        '╭' => format!(
+            "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
+            cy + r
+        ),
+        '╮' => format!(
+            "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
+            cy + r
+        ),
+        '╰' => format!(
+            "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
+            cy - r
+        ),
+        '╯' => format!(
+            "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
+            cy - r
+        ),
+        _ => return None,
+    })
+}
+
 /// A cell, in the units of the drawing. The letters of the font are 0.602 em wide.
 const CELL: (f32, f32) = (8.43, 18.0);
 const FONT: f32 = 14.0;
@@ -571,7 +600,18 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
                 "▕" => Some((0.875, 0.125)),
                 _ => None,
             };
-            if let Some((from, part)) = block {
+            let start = x + at as f32 * CELL.0;
+            let hairlines: Option<String> = (0..)
+                .zip(letters.chars())
+                .map(|(nth, sign)| hairline(sign, start + nth as f32 * CELL.0, y))
+                .collect();
+            if let Some(path) = hairlines.filter(|path| !path.is_empty()) {
+                let wide = if letters == "┃" { 2.4 } else { 1.2 };
+                let _ = writeln!(
+                    out,
+                    "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"{wide}\"/>"
+                );
+            } else if let Some((from, part)) = block {
                 let _ = writeln!(
                     out,
                     "<rect x=\"{:.2}\" y=\"{y:.2}\" width=\"{:.2}\" height=\"{}\" fill=\"{fill}\"/>",
