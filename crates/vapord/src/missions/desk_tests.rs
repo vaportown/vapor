@@ -440,10 +440,14 @@ impl Bed {
     /// Does everything that there is to do at this moment, as the daemon does.
     fn run(&self) {
         let mut done = HashSet::new();
+        let mut changes = self.desk.state.home_signal().subscribe();
         loop {
+            changes.mark_unchanged();
             let mut tasks = self.desk.look(self.clock()).unwrap();
             tasks.retain(|task| done.insert(task.key()));
-            if tasks.is_empty() {
+            // Like keep(), look again after a change even without a task.
+            // A later mission can free a folder that an earlier one needs.
+            if tasks.is_empty() && !changes.has_changed().unwrap() {
                 break;
             }
             for task in tasks {
@@ -1853,6 +1857,9 @@ fn a_worker_keeps_its_real_folder_after_a_mission_edit_and_restart() {
         bed.desk.folder(&bed.mission(&neighbor).0, bed.clock()),
         Folder::Shared { taken: true }
     );
+    // Give the waiting mission the earlier check, regardless of the random
+    // mission IDs. It will see the owner before the owner records the close.
+    bed.wait(1);
     edit(&owner, &moved);
     let third = bed.start("Web");
     edit(&third, &moved);
@@ -1871,7 +1878,12 @@ fn a_worker_keeps_its_real_folder_after_a_mission_edit_and_restart() {
     assert_eq!(bed.worker(&third).stage, Stage::Open);
     bed.close(&worker);
     bed.run();
+    assert!(!bed.worker(&owner).holds_place());
     assert_eq!(bed.worker(&neighbor).stage, Stage::Open);
+    assert_eq!(
+        bed.panes(),
+        [worker, format!("{third}-w1"), format!("{neighbor}-w1")]
+    );
 }
 
 #[test]
