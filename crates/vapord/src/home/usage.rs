@@ -19,10 +19,13 @@ use vapor_core::ranking::{
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{Change, Changed, HomeReply, Outlook, Refusal, Secs, Usage};
+use vapor_proto::missions::Status;
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind, UsageSnapshot,
 };
+use vapor_store::VaporStore;
+use vapor_store::missions::Managed;
 
 /// The history that the speeds and the forecast look at.
 const LOOK: Secs = 7 * 24 * 3_600;
@@ -31,6 +34,8 @@ const LOOK: Secs = 7 * 24 * 3_600;
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
+    /// Only writers wait here. A lease reads the reserve while holding the ledger.
+    mission_changes: Mutex<()>,
     /// When each reset that a Codex login has banked expires.
     banked: Mutex<BTreeMap<AccountId, Vec<Option<Secs>>>>,
     /// What was changed last about each login, or nothing until the event log has been read.
@@ -178,6 +183,53 @@ pub(crate) async fn set_same_client(state: &DaemonState, on: bool) -> Reply {
     }
     super::touch(state);
     Ok(HomeReply::Done)
+}
+
+/// Hold the reserve before a write can make a mission active. A failed write or a repeated
+/// request for an archived mission must not leave a reserve behind.
+pub(crate) fn change_activity<T>(
+    state: &DaemonState,
+    db: &VaporStore,
+    may_start: bool,
+    write: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = lock(&state.usage_notes().mission_changes);
+    let before = crate::missions::any_active(state);
+    let turns = crate::missions::turns(state);
+    if may_start {
+        state.mission_memory().note(true, turns);
+    }
+    let result = write();
+    if result.is_err() {
+        state.mission_memory().note(before, turns);
+    } else {
+        // If the read fails, keep protecting the reserve until the next look.
+        let _ = read_activity(state, db);
+    }
+    result
+}
+
+fn read_activity(state: &DaemonState, db: &VaporStore) -> Result<Vec<Managed>, String> {
+    let all = db.managed_missions()?;
+    let active = all.iter().any(|m| m.mission.status == Status::Active);
+    state
+        .mission_memory()
+        .note(active, crate::missions::turns(state));
+    Ok(all)
+}
+
+/// Refresh the reserve at startup and when the manager reads its missions.
+pub(crate) fn managed(state: &DaemonState, db: &VaporStore) -> Result<Vec<Managed>, String> {
+    let _guard = lock(&state.usage_notes().mission_changes);
+    read_activity(state, db)
+}
+
+/// A start or pause can commit while the manager decides which turns to run.
+pub(crate) fn note_turns(state: &DaemonState, turns: usize) {
+    let _guard = lock(&state.usage_notes().mission_changes);
+    state
+        .mission_memory()
+        .note(crate::missions::any_active(state), turns);
 }
 
 /// The logins that hold the managers' reserve on this host, or `None` while no mission is
@@ -388,15 +440,75 @@ mod tests {
         row
     }
 
+    // [missions.reserve]
+    #[test]
+    fn a_failed_activation_restores_the_reserve_and_preserves_running_turns() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let db = state.vapor_store().unwrap();
+        note_turns(&state, 2);
+        let result: Result<(), String> = change_activity(&state, &db, true, || {
+            assert!(crate::missions::any_active(&state));
+            assert_eq!(crate::missions::turns(&state), 2);
+            Err("write failed".into())
+        });
+        assert!(result.is_err());
+        assert!(!crate::missions::any_active(&state));
+        assert_eq!(crate::missions::turns(&state), 2);
+    }
+
+    // [missions.reserve]
     #[tokio::test]
-    async fn a_session_leaves_the_last_tenth_to_managers_while_a_mission_goes_on() {
+    async fn the_reserve_starts_before_the_first_chat_and_ends_with_the_last_mission() {
+        use crate::home::{missions, models};
+        use vapor_proto::home::{Family, MissionAct};
+
         let dir = crate::TempDir::new("vapord-reserve");
-        let state = start(&dir);
-        state.upsert_account(only(1_000, 0)).await.unwrap();
-        for active in [false, true, false] {
-            state.mission_memory().note(active, 0);
-            assert_eq!(gets_a_login(&state).await, !active);
-        }
+        let state = start(&dir).with_home_dir(dir.to_path_buf());
+        let mut login = only(1_000, 0);
+        login.provider = ProviderKind::Claude;
+        state.upsert_account(login).await.unwrap();
+        let folder = dir.to_string_lossy().into_owned();
+        let create = async |key: &str, brief: &str| {
+            missions::start(&state, key.into(), brief.into(), Some(folder.clone())).await
+        };
+        assert!(create("bad", "").await.is_err());
+        assert!(gets_a_login(&state).await);
+        assert!(models::launch(&state, Family::Opus).is_ok());
+
+        // No supervisor runs here. The chat itself must see the reserve.
+        let HomeReply::Started { id: first } = create("a", "First").await.unwrap() else {
+            panic!("expected a mission")
+        };
+        let db = state.vapor_store().unwrap();
+        let log = db.mission_log(&first, 2).unwrap();
+        let No(Refusal::UsedUp, why) = models::launch(&state, Family::Opus).unwrap_err() else {
+            panic!("expected the last tenth to be reserved")
+        };
+        assert!(log.iter().any(|line| line.text.contains(&why)), "{log:?}");
+        note_turns(&state, 1);
+        assert!(!gets_a_login(&state).await);
+        let HomeReply::Started { id: second } = create("b", "Second").await.unwrap() else {
+            panic!("expected a second mission")
+        };
+        let set = async |id: &str, act| missions::act(&state, id.into(), act).await.unwrap();
+        set(&first, MissionAct::Pause).await;
+        assert!(!gets_a_login(&state).await);
+        set(&second, MissionAct::Archive).await;
+        assert_eq!(crate::missions::turns(&state), 1);
+        note_turns(&state, 0);
+        assert!(gets_a_login(&state).await);
+        set(&first, MissionAct::Resume).await;
+        assert!(!gets_a_login(&state).await);
+        set(&first, MissionAct::Pause).await;
+        assert!(gets_a_login(&state).await);
+        set(&second, MissionAct::Reopen).await;
+        assert!(!gets_a_login(&state).await);
+        let restarted = start(&dir).with_home_dir(dir.to_path_buf());
+        assert!(!gets_a_login(&restarted).await);
+        missions::act(&restarted, second, MissionAct::Archive)
+            .await
+            .unwrap();
+        assert!(gets_a_login(&restarted).await);
     }
 
     #[tokio::test]
