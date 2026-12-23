@@ -15,15 +15,10 @@ pub mod missions;
 pub mod panel;
 pub mod pool_governor;
 pub mod portable_app;
-pub mod rex_grid;
-
-pub mod search;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
 pub mod session_views;
-
-pub mod surface;
 
 pub use messaging_shepherd::{
     ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
@@ -696,10 +691,6 @@ pub struct TaskRecord {
     pub facets: BTreeMap<String, serde_json::Value>,
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 impl TaskRecord {
     /// Whether the wrapper must register this resume before starting Claude.
     /// Earlier session-ID resumes used an ordinary wrapper without that step.
@@ -1270,28 +1261,6 @@ pub struct RenewSignInResponse {
     pub reason: Option<String>,
 }
 
-/// Public summary of a discovered plugin returned by `GET /v1/plugins`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginInfo {
-    pub name: String,
-    pub mode: String,
-    pub events: Vec<String>,
-    pub capabilities: Vec<String>,
-    pub command: Vec<String>,
-    pub manifest_path: String,
-    pub enabled: bool,
-    /// Ships inside the daemon rather than living in the plugins folder. A built-in steps
-    /// aside (`enabled` is false) while a plugin from the folder declares its capability.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub builtin: bool,
-    /// Why the plugin's most recent run failed; absent after a run that succeeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    /// When the plugin last ran, in seconds since the Unix epoch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_run_secs: Option<u64>,
-}
-
 /// Request payload for `POST /v1/events/emit` (used by `vapor` CLI to publish
 /// session lifecycle events like `session_started`, `session_ended`, and `limit_hit`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1383,225 +1352,6 @@ pub struct AcquireLeaseRequest {
     pub ttl_secs: u64,
 }
 
-/// A discoverable page from an active, locally granted workspace plugin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspacePage {
-    pub id: String,
-    pub title: String,
-    pub plugin_id: String,
-}
-
-/// True when a page identifier is one portable HTTP path component on all clients.
-pub fn valid_workspace_page_id(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && !matches!(id, "." | "..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
-/// Responsive layout breakpoint shared across `Vapor.app`, `VaporIOS`, and `vapor-tui`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ViewportClass {
-    Compact,
-    Regular,
-}
-
-impl ViewportClass {
-    /// Classifies terminal column width (`< 100 cols` -> `Compact`, `>= 100 cols` -> `Regular`).
-    #[must_use]
-    pub const fn from_terminal_cols(cols: u16) -> Self {
-        if cols < surface::REGULAR_MIN_COLUMNS {
-            Self::Compact
-        } else {
-            Self::Regular
-        }
-    }
-}
-
-/// Named semantic UI slot exposed by Vapor surfaces for plugin advice lenses.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct UiSlotId(pub String);
-
-impl UiSlotId {
-    #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
-        Self(id.into())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Layout axis for [`ViewNode::Stack`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StackAxis {
-    Horizontal,
-    Vertical,
-}
-
-/// Deterministic 2D vector draw command inside [`ViewNode::Canvas2D`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum DrawCmd {
-    Clear {
-        color_hex: String,
-    },
-    FillRect {
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        #[serde(default)]
-        radius: f32,
-        color_hex: String,
-    },
-    StrokeRect {
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        #[serde(default)]
-        radius: f32,
-        width: f32,
-        color_hex: String,
-    },
-    Circle {
-        cx: f32,
-        cy: f32,
-        r: f32,
-        color_hex: String,
-    },
-    Line {
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-        width: f32,
-        color_hex: String,
-    },
-}
-
-/// Row item inside a [`ViewSection`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ViewListItem {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subtitle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accent_hex: Option<String>,
-}
-
-/// Section inside [`ViewNode::SectionList`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ViewSection {
-    pub id: String,
-    pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-    #[serde(default)]
-    pub items: Vec<ViewListItem>,
-}
-
-/// Inclusive position in a Forum thread, with a UTF-8 byte offset into the displayed post.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ForumPageCursor {
-    pub post: String,
-    #[serde(default)]
-    pub offset: usize,
-}
-
-/// Post node inside [`ViewNode::ThreadView`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ThreadPostNode {
-    pub id: String,
-    pub author: String,
-    pub body: String,
-    pub created_at_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
-}
-
-/// Declarative cross-surface presentation node returned by UI slot lenses and plugin pages.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ViewNode {
-    DefaultSlot,
-    IconTile {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        icon_sha256: Option<String>,
-        fallback_glyph: String,
-        accent_hex: String,
-        #[serde(default = "default_icon_tile_size")]
-        size_pt: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        child: Option<Box<ViewNode>>,
-    },
-    BadgePill {
-        label: String,
-        accent_hex: String,
-    },
-    Stack {
-        axis: StackAxis,
-        #[serde(default)]
-        gap_pt: u16,
-        children: Vec<ViewNode>,
-    },
-    SectionList {
-        sections: Vec<ViewSection>,
-    },
-    ThreadView {
-        thread_id: String,
-        title: String,
-        status: String,
-        posts: Vec<ThreadPostNode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        start: Option<ForumPageCursor>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next: Option<ForumPageCursor>,
-    },
-    KeyValueCard {
-        title: String,
-        rows: Vec<(String, String)>,
-    },
-    StatusBanner {
-        tone: String,
-        message: String,
-    },
-    ActionButton {
-        id: String,
-        label: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        shortcut: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        accent_hex: Option<String>,
-    },
-    IsolatedWebSurface {
-        #[serde(default)]
-        plugin_id: String,
-        title: String,
-        html: String,
-        height_pt: u16,
-    },
-    Canvas2D {
-        width: u32,
-        height: u32,
-        commands: Vec<DrawCmd>,
-    },
-}
-
-fn default_icon_tile_size() -> u16 {
-    18
-}
-
 /// Fixed-width lexicographic Hybrid Logical Clock stamp: `<ms:13><counter:4>-<device:16hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1632,16 +1382,6 @@ impl HlcStamp {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-}
-
-/// Whether an identifier can be addressed as one Forum post path segment.
-#[must_use]
-pub fn valid_forum_post_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 #[cfg(test)]
@@ -1801,7 +1541,6 @@ mod tests {
         focus_task_response: FocusTaskResponse,
         project_info: ProjectInfo,
         pool_events: BTreeMap<String, PoolEvent>,
-        plugin_infos: Vec<PluginInfo>,
     }
 
     fn build_golden_fixtures_v1() -> GoldenFixturesV1 {
@@ -2121,33 +1860,6 @@ mod tests {
             focus_task_response,
             project_info,
             pool_events,
-            plugin_infos: vec![
-                PluginInfo {
-                    name: "builtin:session-namer".to_string(),
-                    mode: "builtin".to_string(),
-                    events: Vec::new(),
-                    capabilities: vec!["name_task".to_string()],
-                    command: Vec::new(),
-                    manifest_path: String::new(),
-                    enabled: true,
-                    builtin: true,
-                    last_error: None,
-                    last_run_secs: None,
-                },
-                PluginInfo {
-                    name: "notify".to_string(),
-                    mode: "hook".to_string(),
-                    events: vec!["task_lifecycle".to_string()],
-                    capabilities: Vec::new(),
-                    command: vec!["./notify.sh".to_string()],
-                    manifest_path: "/Users/dev/.config/vapor/plugins/notify/plugin.toml"
-                        .to_string(),
-                    enabled: true,
-                    builtin: false,
-                    last_error: Some("plugin 'notify' exited with exit status: 1".to_string()),
-                    last_run_secs: Some(1_765_000_130),
-                },
-            ],
         }
     }
 
@@ -2361,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn facets_and_drawn_nodes_round_trip() {
+    fn facets_round_trip() {
         let mut task = build_golden_fixtures_v1().task_record;
         task.facets.insert(
             "session-art".to_string(),
@@ -2376,25 +2088,5 @@ mod tests {
         let decoded_task: TaskRecord = serde_json::from_str(&encoded_task).unwrap();
         assert_eq!(decoded_task, task);
         assert_eq!(task.landing(), None);
-
-        assert_eq!(
-            ViewportClass::from_terminal_cols(99),
-            ViewportClass::Compact
-        );
-        assert_eq!(
-            ViewportClass::from_terminal_cols(100),
-            ViewportClass::Regular
-        );
-
-        let node = ViewNode::IconTile {
-            icon_sha256: Some("abc".to_string()),
-            fallback_glyph: "󰚩".to_string(),
-            accent_hex: surface::ACCENT.hex.into(),
-            size_pt: 18,
-            child: Some(Box::new(ViewNode::DefaultSlot)),
-        };
-        let node_json = serde_json::to_string(&node).unwrap();
-        let decoded_node: ViewNode = serde_json::from_str(&node_json).unwrap();
-        assert_eq!(decoded_node, node);
     }
 }
