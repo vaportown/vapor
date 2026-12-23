@@ -1309,7 +1309,7 @@ impl VtScreen {
         let mut changes = u64::from(self.drop_marks(row, &cells) | halves);
         let (line, state) = (&mut self.grid[row], &mut self.states[row]);
         state.mixed |= text.len() > 1;
-        for (at, &ch) in cells.clone().zip(text) {
+        for (at, &ch) in (cells.start..).zip(text) {
             let was_dim = state.ink(line, at, self.dim);
             let old = std::mem::replace(&mut line[at], ch);
             // The same letter in ordinary ink: a person can have taken over the client's own words.
