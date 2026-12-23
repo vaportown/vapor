@@ -17,7 +17,7 @@ without one it works for three seconds and says "Done.".
 `Home.tell` replaces the steps while it runs.
 
 Who is signed in and how much is used comes from trial.json in the login's own folder."""
-import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
+import base64, codecs, contextlib, datetime, fcntl, json, os, random, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
 HOME = os.environ["HOME"]
@@ -434,6 +434,7 @@ class Client:
         self.code, self.size = None, None
         self.hook, self.unheard, self.slow = None, [], 0
         self.refusal, self.closed, self.drawn = "", 0, (None, 0)
+        self.late, self.pasted, self.stirs, self.wrote = None, [], 0, 0
         self.whole, self.marked, self.above, self.last, self.at, self.top, self.split = None, None, "", None, 0, 0, 0
         self.columns, self.moves, self.framed = [], True, False
         if NAME == "claude" and not self.old:
@@ -482,6 +483,8 @@ class Client:
 
     def write(self, who, text, final=True, limit=False, called=False):
         """`final` is false for words in the middle of a turn: a tool call and its result follow them."""
+        if self.late is not None:
+            return self.late.append((who, text, final, limit, called))
         path = self.record()
         new = not os.path.exists(path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -728,7 +731,7 @@ class Client:
 
     def asks(self, head, choices, safe, hint, chosen):
         """The pointer begins on the safe answer, and Esc gives it."""
-        self.question, self.pointer = (head, choices, safe, hint, chosen), safe
+        self.question, self.pointer, self.stirs = (head, choices, safe, hint, chosen), safe, 5
         self.go("question")
 
     def take_screen(self):
@@ -943,9 +946,18 @@ class Client:
         title = self.title if len(self.title) <= w - 3 else self.title[:w - 4] + "…"
         return f"{'─' * (w - len(title) - 3)} {title} ─" if title else "─" * w
 
+    def draft(self):
+        """A long paste is only a label in the real clients. Nobody has measured how long it has to be in Antigravity."""
+        text = self.typed
+        for n, paste in enumerate(self.pasted, 1):
+            more = f" +{paste.count(chr(10))} lines" if "\n" in paste else ""
+            text = text.replace(paste, {"claude": f"[Pasted text #{n}{more}]", "codex": f"[Pasted Content {len(paste)} chars]",
+                                        "agy": f"[Pasted text #{n} {len(paste)} chars]"}[NAME], 1)
+        return text
+
     def box(self, w):
         """The draft. A long one goes on in the next line, as in the real clients: Vapor compares what the box shows with its message."""
-        first, *more = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.typed.split("\n")), [])
+        first, *more = sum((textwrap.wrap(t, max(10, w - 3), break_on_hyphens=False, drop_whitespace=False) or [""] for t in self.draft().split("\n")), [])
         mark = {"claude": "❯ ", "codex": "› ", "agy": ("> " if first else ">")}[NAME]
         return [mark + (first or ("Ask Codex to do anything" if NAME == "codex" else ""))] + ["  " + t for t in more]
 
@@ -1024,7 +1036,7 @@ class Client:
         return panel if len(panel) <= room else [*body[len(body) - keep:], f" ↑ {len(body) - keep} more lines", *panel[-foot:]]
 
     def put(self, text):
-        data = text.encode()
+        data, self.wrote = text.encode(), time.time()
         while data:
             data = data[os.write(1, data):]
 
@@ -1117,15 +1129,21 @@ class Client:
         note("prompt", prompt=prompt, conversation=self.id)
         self.first = self.first or prompt
         self.said.append(("user", prompt))
-        self.write("user", prompt)
         # Somebody may have signed in or claimed a reset since this client came up.
         login = read(f"{CFG}/trial.json", {})
         full = [(login[key + "_resets"], key) for key in ("five", "week") if login.get(key, 0) >= 100 and login.get(key + "_resets", 0) > time.time()]
+        self.save_late(full)
+        self.write("user", prompt)
         if full:
             return self.refuse(*max(full))
         plans = read(f"{X}/plan.json", {})
         self.steps = next((list(steps) for key, steps in plans.items() if key in prompt), [["work", 3], ["say", "Done."]])
         self.next()
+
+    def save_late(self, refused):
+        """Claude's classic screen shows a refusal before the request and the refusal are in its file."""
+        if refused and NAME == "claude" and self.whole is False:
+            self.late = self.late or []
 
     def refuse(self, until, key):
         """The login is used up. Claude Code waits by itself for a reset within 90 minutes, and it asks when the reset is days away.
@@ -1137,6 +1155,7 @@ class Client:
             words = f"You've hit your {'weekly' if key == 'week' else '5-hour'} limit · resets {claude_words(until)} (UTC)" + " · out of usage credits" * bool(LOGIN.get("out_of_credits"))
             self.said.append(("note", words))
             self.refusal, self.closed = words, 0
+        self.save_late(True)
         self.write("assistant", words, limit=True)
         self.go("limit")
 
@@ -1336,7 +1355,10 @@ class Client:
         elif k == "ctrl+d" and not self.typed:
             self.code = 0
         elif len(k) == 1 or k.startswith("paste:"):
-            self.typed += k[6:] if k.startswith("paste:") else k
+            text = k[6:] if k.startswith("paste:") else k
+            if len(text) > (800 if NAME == "claude" else 1000):
+                self.pasted.append(text)
+            self.typed += text
 
     def input(self, data):
         self.keys += self.decode.decode(data)
@@ -1431,18 +1453,28 @@ class Client:
                     asked = True
                     self.ask_terminal()
                 self.report()
+                if self.late:
+                    time.sleep(random.uniform(0.07, 0.1))
+                    late, self.late = self.late, None
+                    for row in late:
+                        self.write(*row)
                 wait = 1 - time.time() % 1
                 # Claude Code goes on by itself a little more than a minute after the reset.
                 until = self.limited + 71 if self.limited and self.pointer < 0 else self.until
                 if self.marked and time.time() >= self.marked:
                     self.unmark(good=True)
                 due = [at for at in (self.since + 0.6, self.closed + 0.1) if self.refusal and at > time.time()]  # The next report.
-                for at in (self.marked, *due, *(ends for ends, _, _ in self.helpers[:1])):
+                # The real one writes something in the very moment of a key. Vapor's comes after a fifth of a second of quiet.
+                stir = self.question and self.stirs and self.wrote + random.uniform(0.2, 0.21)
+                for at in (self.marked, stir, *due, *(ends for ends, _, _ in self.helpers[:1])):
                     until = min(until or at, at) if at else until
                 if until:
                     wait = min(wait, max(0, until - time.time()))
                 ready, _, _ = select.select([0, wake_r, s] + ([self.child.stdout] if self.child else []) + (
                     [self.hook.stdout] if self.hook else []), [], [], wait)
+                if stir and time.time() >= stir:
+                    self.stirs -= 1
+                    self.put("\x1b[0m")
                 if wake_r in ready:
                     os.read(wake_r, 64)
                     self.last = self.last and ((0, 0), self.last[1])

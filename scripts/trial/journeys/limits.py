@@ -191,7 +191,8 @@ def five_to_codex(home):
                  **{name: [["work", 1], ["say", f"{name}: the first half is done."], *helps.get(name, []), ["work", 900]] for name in names}})
     me = home.screen()
     for name in names:
-        home.start_session(name, "opus", "max")
+        # Codex draws a text of more than 1,000 letters as a label. With this folder two of the five get such a one.
+        home.start_session(name, "opus", "max", folder="work/a-folder-with-a-long-name/inside-another-folder-with-a-long-name/and-one-more")
     until(lambda: len([r for r in home.calls("step") if r["step"] == "say"]) == 5, "not all five are at work")
     time.sleep(3)
     old = {c["session"]: c for c in home.clients()}
