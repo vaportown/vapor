@@ -100,6 +100,20 @@ impl Canvas {
                     self.grid.put(spot.x + x, y, &text, look);
                 }
             }
+            (What::Curve(slice), art) => {
+                if let Some(colors) = art.filter(|_| spot.width > 0) {
+                    let (slice, ink) = (slice.clone(), colors.ink);
+                    show(spot.x, Picture::Curve { slice, ink });
+                } else {
+                    for (x, text, look) in slice.cells(paper) {
+                        self.grid.put(spot.x + x, y, &text, look);
+                    }
+                }
+                if let Some((x, words)) = slice.label() {
+                    let look = paper.look(Tone::Text);
+                    self.grid.put(spot.x + x, y, &Safe::new(&words), look);
+                }
+            }
             (What::Mark(client), Some(colors)) => {
                 let color = colors.ink;
                 show(

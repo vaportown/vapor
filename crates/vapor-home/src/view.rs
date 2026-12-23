@@ -15,6 +15,7 @@
 //! - It ignores a second Enter, and a tap on a row that has only just appeared or moved.
 //! - It cuts what doesn't fit and drops control characters, so any text is safe in a piece.
 
+use crate::curve::Slice;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
@@ -84,6 +85,8 @@ pub enum Piece {
         /// Marks the percentage that an even pace would leave, for a limit that has a reset.
         pace: Option<u8>,
     },
+    /// One row of a curve, which `curve.rs` makes.
+    Curve(Slice),
     /// A client's mark, [`MARK`] cells wide.
     Mark(Client),
 }
@@ -125,6 +128,7 @@ impl Piece {
         match self {
             Self::Text { text, .. } => text.width(),
             Self::Bar { cells, .. } => usize::from(*cells),
+            Self::Curve(slice) => usize::from(slice.cells),
             Self::Mark(_) => MARK,
         }
     }
@@ -210,6 +214,7 @@ impl Line {
                 .map(|p| match p {
                     Piece::Text { text, .. } => text.clone(),
                     Piece::Bar { left, .. } => format!("[{left}%]"),
+                    Piece::Curve(slice) => slice.text(),
                     Piece::Mark(client) => format!("({})", client.name()),
                 })
                 .collect()
