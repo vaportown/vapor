@@ -233,6 +233,8 @@ fn settings() -> Settings {
             fixed: None,
             best: "Opus and Astra max, Neon xhigh".into(),
             balanced: "Opus, Astra, and Neon at medium".into(),
+            saved: None,
+            note: None,
         }),
     }
 }

@@ -1208,7 +1208,7 @@ mod tests {
         assert_eq!(pending.quality.unwrap().value, Quality::Best);
         assert_eq!(home::carry_out(&state, change).await, HomeReply::Done);
         let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.model_quality, Some(Quality::Balanced));
+        assert_eq!(saved.model_quality, Some(Word::Known(Quality::Balanced)));
         assert_eq!(saved.claim_resets, Some(false));
         assert!(saved.confirmed.is_some());
     }
