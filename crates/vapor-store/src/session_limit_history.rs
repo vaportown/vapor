@@ -144,7 +144,9 @@ impl VaporStore {
                     return Ok(());
                 }
                 self.lock().conn.with_tx(|db| {
-                    if progress.is_some() {
+                    if let Some(progress) = progress {
+                        // An older wrapper only names the second. Accept that
+                        // when it identifies exactly one limit for the session.
                         db.execute(
                             "UPDATE session_limit_history SET
                                action = CASE WHEN ?3 AND action = 'nothing' THEN 'waited' ELSE action END,
@@ -159,7 +161,11 @@ impl VaporStore {
                                next_account_id = CASE WHEN ?5 IS NULL THEN next_account_id ELSE coalesce(next_account_id, account_id) END,
                                next_model = CASE WHEN ?5 IS NULL THEN next_model ELSE coalesce(?6, next_model) END,
                                next_effort = CASE WHEN ?5 IS NULL THEN next_effort ELSE coalesce(?7, next_effort) END
-                             WHERE session_id = ?1 AND seen_at_secs = ?2 AND outcome IS NULL",
+                             WHERE session_id = ?1 AND seen_at_secs = ?2 AND outcome IS NULL
+                               AND (account_id = ?9 OR (?9 IS NULL AND 1 = (
+                                   SELECT count(*) FROM session_limit_history
+                                   WHERE session_id = ?1 AND seen_at_secs = ?2
+                               )))",
                             &[
                                 session_id.0.as_str().into(),
                                 seen.into(),
@@ -169,6 +175,7 @@ impl VaporStore {
                                 model().map_or(SqlVal::Null, SqlVal::from),
                                 effort().map_or(SqlVal::Null, |e| e.name().into()),
                                 LimitProgress::ANSWER_WAIT_SECS.into(),
+                                progress.from_account.as_ref().map_or(SqlVal::Null, login_id),
                             ],
                         )?;
                     }
@@ -304,6 +311,7 @@ mod tests {
     fn refused(store: &VaporStore, session: &SessionId, reset: bool) -> LimitProgress {
         let facts = LimitProgress {
             seen_at_secs: NOW,
+            from_account: Some(AccountId("codex:first".into())),
             model: Some("gpt-6.3-astra".into()),
             effort: Some(Effort::Persistent),
             kind: Some(LimitKind::Session),
@@ -326,6 +334,10 @@ mod tests {
     }
 
     fn moved(store: &VaporStore, session: &SessionId) -> LimitProgress {
+        moved_at(store, session, NOW + 10)
+    }
+
+    fn moved_at(store: &VaporStore, session: &SessionId, at: u64) -> LimitProgress {
         let mut facts = refused(store, session, false);
         facts.model = Some("claude-opus-5-6".into());
         facts.effort = Some(Effort::Max);
@@ -335,13 +347,51 @@ mod tests {
             from_account: AccountId("codex:first".into()),
             to_account: AccountId("claude:second".into()),
             to_provider: ProviderKind::Claude,
-            committed_at_secs: NOW + 10,
+            committed_at_secs: at,
             reason: None,
         });
         store
-            .observe_session_limit(&event, Some(&facts), NOW + 10)
+            .observe_session_limit(&event, Some(&facts), at)
             .unwrap();
         facts
+    }
+
+    #[test]
+    fn one_answer_cannot_settle_two_logins_that_hit_limits_in_the_same_second() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let mut facts = moved_at(&store, &session, NOW);
+        let mut second = limit(&session, NOW);
+        second.account = AccountId("claude:second".into());
+        second.provider = ProviderKind::Claude;
+        store.record_session_limit_at(&second, NOW).unwrap();
+
+        facts.first_answer_at_secs = Some(NOW + 1);
+        // An older wrapper can't say which of the two answered.
+        facts.from_account = None;
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 1)
+            .unwrap();
+        assert_eq!(
+            store
+                .session_limits(None, NOW, NOW + 1)
+                .unwrap()
+                .went_on_without_you,
+            0
+        );
+
+        facts.from_account = Some(second.account.clone());
+        store
+            .observe_session_limit(&report(&session), Some(&facts), NOW + 1)
+            .unwrap();
+        let answered = store
+            .session_limits(Some(&second.account), NOW, NOW + 1)
+            .unwrap();
+        assert_eq!(answered.went_on_without_you, 1);
+        assert_eq!(store.expire_session_limits(NOW + 600).unwrap(), 1);
+        let all = store.session_limits(None, NOW, NOW + 600).unwrap();
+        assert_eq!((all.total, all.went_on_without_you), (2, 1));
+        assert_eq!(all.exceptions[0].outcome, LimitOutcome::Stood);
     }
 
     #[test]

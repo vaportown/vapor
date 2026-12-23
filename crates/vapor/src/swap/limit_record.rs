@@ -139,6 +139,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut current = Current {
             facts: LimitProgress {
                 seen_at_secs: since_ms / 1000,
+                from_account: Some(active.account.id.clone()),
                 kind: kind(active),
                 ..Default::default()
             },

@@ -339,6 +339,9 @@ pub struct PoolSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitProgress {
     pub seen_at_secs: u64,
+    /// The login that hit this limit, even after a move to another login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_account: Option<AccountId>,
     pub kind: Option<LimitKind>,
     pub model: Option<String>,
     pub effort: Option<home::Effort>,
