@@ -13,6 +13,7 @@ use vapor_notify::{Content, Given, How, Need, Reason, Refs, State, Urgency};
 
 use super::VaporStore;
 use crate::events::insert;
+use crate::landings::{InboxPut, Queued};
 use crate::sqlite_ffi::{SqlRow, SqlVal, SqliteConn};
 
 /// The one kind of record. 0.7.84 also kept reports and problems in this table. Their rows stay,
@@ -585,6 +586,15 @@ pub(crate) fn clear_in(conn: &SqliteConn, w: &Write<'_>, key: &str) -> Result<()
     Ok(())
 }
 
+/// A session's dismissal and an answer for a conversation that was reset
+/// must not start a turn through either the inbox or a Mission's log.
+pub(crate) fn caller_only(session: Option<&str>, key: &str, action: Option<&str>) -> bool {
+    session.is_some_and(|session| {
+        key.starts_with(&format!("session/{session}/waiting/"))
+            || (action == Some("dismiss") && key.starts_with(&format!("session/{session}/ask/")))
+    })
+}
+
 /// Applies one step to a record in the caller's transaction.
 #[inline(never)]
 fn step_in(
@@ -608,12 +618,21 @@ fn step_in(
     if effect != Effect::Nothing {
         write(conn, &row, false, w.now)?;
         record(conn, &row, effect.events(), w)?;
+        let session = row.content.refs.session.as_deref();
+        let action = row
+            .life
+            .resolution
+            .as_ref()
+            .and_then(|r| r.action.as_deref());
+        if caller_only(session, &row.key, action) {
+            return Ok((row, effect));
+        }
         crate::missions::settled(conn, &row, w.now)?;
         // Save the delivery with the answer, including for questions opened
         // by 0.7.85. A restart before the inbox write must not lose it.
         if effect == Effect::Answered
             && row.content.need == Need::Question
-            && let Some(session) = &row.content.refs.session
+            && let Some(session) = session
             && row.key.starts_with(&format!("session/{session}/ask/"))
         {
             conn.execute(
@@ -784,6 +803,60 @@ impl VaporStore {
         })))
     }
 
+    /// A reset ends the conversation, but a process may still be waiting by ID.
+    /// Give that question a separate key so a new ask cannot join it and its
+    /// answer cannot create a delivery for the new conversation.
+    pub fn reset_session_asks(
+        &self,
+        w: Write<'_>,
+        session: &str,
+        waiting: &std::collections::BTreeSet<String>,
+    ) -> Result<(), String> {
+        self.lock().conn.with_tx(|conn| {
+            conn.execute(
+                "DELETE FROM notification_deliveries WHERE surface='session_inbox' AND firing='answer'
+                 AND notification IN (SELECT id FROM notifications WHERE session=?1)",
+                &[session.into()],
+            )?;
+            let prefix = format!("session/{session}/ask/");
+            for candidate in conn.query(
+                &format!("SELECT {COLUMNS} FROM notifications WHERE session=?1
+                    AND state<>'resolved' AND kind='needs_you' AND need='question'"),
+                &[session.into()],
+            )? {
+                let row = decode(&candidate)?;
+                if !row.key.starts_with(&prefix) {
+                    continue;
+                }
+                if waiting.contains(&row.id) {
+                    conn.execute(
+                        "UPDATE notifications SET key='session/'||session||'/waiting/'||id WHERE id=?1",
+                        &[row.id.into()],
+                    )?;
+                } else {
+                    step_in(conn, &w, row, &Step::Resolve(Reason::Withdrawn))?
+                        .map_err(|_| "an open question refused withdrawal".to_owned())?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// After a reset, the last reader can disappear on a disconnect or restart.
+    pub fn asks_waiting_after_reset(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .lock()
+            .conn
+            .query(
+                "SELECT id FROM notifications WHERE state<>'resolved'
+             AND key='session/'||session||'/waiting/'||id",
+                &[],
+            )?
+            .iter()
+            .map(|row| row.get_string(0))
+            .collect())
+    }
+
     /// Answers not yet returned to their waiting process or queued in its inbox.
     pub fn pending_ask_answers(&self, through: u64) -> Result<Vec<NotificationRow>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -803,14 +876,41 @@ impl VaporStore {
             .collect()
     }
 
+    /// The clock may have read the answer before a reset or an HTTP receipt.
+    /// Transfer a still-pending answer and retire its delivery in one transaction.
+    pub fn enqueue_ask_answer(&self, put: &InboxPut<'_>, now: u64) -> Result<Queued, String> {
+        let id = put.id.strip_prefix("ask/").ok_or("invalid answer key")?;
+        self.lock().conn.with_tx(|conn| {
+            let added = conn.execute(
+                "INSERT OR IGNORE INTO session_inbox(id,session,wrapper_session,text,source,state,created)
+                 SELECT ?1,?2,?3,?4,'ask','queued',?5 FROM notification_deliveries d
+                 JOIN notifications n ON n.id=d.notification
+                 WHERE d.notification=?6 AND d.surface='session_inbox' AND d.firing='answer'
+                   AND n.session=?2 AND n.title<>''",
+                &[put.id.into(), put.session.into(), put.wrapper_session.into(), put.text.into(),
+                  now.into(), id.into()],
+            )?;
+            if added == 0 && conn.query_cached(
+                "SELECT 1 FROM session_inbox WHERE id=?1 AND session=?2 AND source='ask'",
+                &[put.id.into(), put.session.into()],
+            )?.is_empty() {
+                return Ok(Queued::NoSession);
+            }
+            forget_answer(conn, id)?;
+            Ok(if added > 0 { Queued::Queued } else { Queued::AlreadyQueued })
+        })
+    }
+
+    /// A direct read can also beat the wrapper to a message already in the inbox.
     pub fn finish_ask_answer(&self, id: &str) -> Result<(), String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.execute(
-            "DELETE FROM notification_deliveries WHERE notification=?1 \
-             AND surface='session_inbox' AND firing='answer'",
-            &[id.into()],
-        )?;
-        Ok(())
+        self.lock().conn.with_tx(|conn| {
+            forget_answer(conn, id)?;
+            conn.execute(
+                "DELETE FROM session_inbox WHERE id='ask/'||?1 AND source='ask' AND state='queued'",
+                &[id.into()],
+            )?;
+            Ok(())
+        })
     }
 
     /// The unresolved record with `key`, if there is one.
@@ -1027,6 +1127,15 @@ impl VaporStore {
             Ok(cleared + forgotten)
         })
     }
+}
+
+fn forget_answer(conn: &SqliteConn, id: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM notification_deliveries WHERE notification=?1
+         AND surface='session_inbox' AND firing='answer'",
+        &[id.into()],
+    )?;
+    Ok(())
 }
 
 /// A new record id: `ntf_` and 16 random hex digits.
