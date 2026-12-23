@@ -1373,6 +1373,100 @@ fn a_late_refusal_waits_until_the_person_leaves_the_next_field() {
     assert!(draw(&queue, &now, WIDE).contains("Pages"));
 }
 
+/// A wide pane may already show the next request in the preview.
+fn in_queue(frame: &Frame, words: &str) -> Option<(u16, u16)> {
+    let mut rows = frame
+        .rows
+        .iter()
+        .filter(|row| row.which == Which::Queue && row.region == crate::layout::Region::Main);
+    rows.find_map(|row| {
+        let spot = row.spots.iter().find(
+            |spot| matches!(&spot.what, What::Words(text, _) if text.as_str().contains(words)),
+        )?;
+        Some((spot.x, row.y))
+    })
+}
+
+/// The person writes an answer, and its question goes away. A command waits after it.
+fn a_question_went_away(size: (u16, u16)) -> Screen {
+    let mut screen = at_the_queue(size, feed([name(), keys()]));
+    screen.input(pressed(Code::Char('a')), 2_100);
+    screen.daemon(feed([keys()]), 3_000);
+    let frame = screen.frame();
+    assert!(in_queue(frame, "Name the new page").is_some());
+    assert!(in_queue(frame, "Allow once").is_none());
+    screen
+}
+
+// A phone may have no Esc, and nothing else shows the requests that wait.
+// [screen.tap] [queue.first]
+#[test]
+fn a_question_that_went_away_closes_with_a_tap() {
+    for cols in [40, 60, 80, 220] {
+        // Try each part separately, including both ends of a wrapped notice.
+        for words in ["Name the new page", "It no longer", "this.", "1 needs you"] {
+            let mut screen = a_question_went_away((cols, 30));
+            let (col, row) = place(screen.frame(), "a").unwrap();
+            screen.input(Input::Tap { col, row }, 4_000);
+            let frame = screen.frame();
+            assert!(place(frame, "a").is_some());
+            let (col, row) = in_queue(frame, words).unwrap();
+            screen.input(Input::Tap { col, row }, 5_000);
+            let frame = screen.frame();
+            assert!(
+                in_queue(frame, "Name the new page").is_none(),
+                "{cols} {words}"
+            );
+            assert!(in_queue(frame, "Allow once").is_some(), "{cols} {words}");
+            assert!(
+                !asked(&mut screen)
+                    .iter()
+                    .any(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }))
+            );
+        }
+    }
+}
+
+// [queue.first]
+#[test]
+fn esc_closes_a_question_that_went_away_from_the_prompt_too() {
+    let mut screen = a_question_went_away((80, 30));
+    let mut rows = screen.frame().rows.iter();
+    let prompt = rows
+        .find(|row| row.which == Which::Prompt && !row.spots.is_empty())
+        .unwrap();
+    let (col, row) = (prompt.spots[0].x, prompt.y);
+    screen.input(Input::Tap { col, row }, 4_000);
+    let frame = screen.frame();
+    let writes = |row: &crate::layout::Row| row.which == Which::Prompt && row.cursor.is_some();
+    assert!(frame.rows.iter().any(writes));
+    assert!(
+        on_screen(frame).contains("Esc"),
+        "it says that Esc closes it"
+    );
+    assert_eq!(answered(&mut screen, pressed(Code::Esc), 5_000), NONE);
+    assert!(screen.frame().rows.iter().any(writes));
+    assert!(place(screen.frame(), "Allow once").is_some());
+}
+
+// [queue.changed]
+#[test]
+fn esc_from_the_prompt_does_not_open_the_next_answer_field() {
+    let mut queue = entered(&home([name()]));
+    let next = home([need("tab", "Name the tab", "What name?", Reply::Text)]);
+    queue.changed(&next, &cx(WIDE));
+    queue.leave();
+    let prompt = Cx {
+        focused: false,
+        ..cx(WIDE)
+    };
+    assert!(queue.open());
+    assert_eq!(queue.key(Key::plain(Code::Esc), &next, &prompt), Did::Done);
+    assert!(!queue.open());
+    queue.changed(&home([]), &prompt);
+    assert!(queue.lines(&home([]), &prompt).is_empty());
+}
+
 // [screen.guard]
 #[test]
 fn a_new_item_ignores_enter_and_taps_for_a_moment() {

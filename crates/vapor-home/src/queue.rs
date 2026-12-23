@@ -37,6 +37,7 @@ const INDENT: u16 = 2;
 const WAIT: usize = 8;
 /// What an empty field for an answer says.
 const HINT: &str = "Write an answer";
+const CLOSE_FINISHED: &str = "close-finished";
 /// Rows of a written answer that show at once.
 const WRITTEN: u16 = 4;
 /// An answer that went out hides its item for this many seconds at most. The daemon takes the
@@ -816,10 +817,14 @@ impl Part for Queue {
         let cx = &under(cx);
         if let Some((from, field)) = self.finished() {
             let name = "finished";
-            let mut lines = vec![Line::new(name, vec![Piece::new(Tone::Title, from)])];
+            let close = |key: &str, piece| Line {
+                tap: Some(Tap(CLOSE_FINISHED.into())),
+                ..Line::new(key, vec![piece])
+            };
+            let mut lines = vec![close(name, Piece::new(Tone::Title, from))];
             let notice = "It no longer waits for an answer. Esc closes this.";
             for text in wrap(notice, cx.width.into(), 0) {
-                lines.push(Line::new(name, vec![Piece::new(Tone::Dim, text)]));
+                lines.push(close(name, Piece::new(Tone::Dim, text)));
             }
             lines.extend(field.lines(
                 name,
@@ -835,7 +840,7 @@ impl Part for Queue {
             let waiting = self.items(home, cx).len();
             if waiting > 0 {
                 let count = Piece::new(Tone::Text, needs_you(waiting, ""));
-                lines.extend([Line::blank(), Line::new("rest", vec![count])]);
+                lines.extend([Line::blank(), close("rest", count)]);
             }
             return lines;
         }
@@ -940,6 +945,8 @@ impl Part for Queue {
                 self.finished.pop_front();
                 if self.finished.is_empty() {
                     self.stand(self.next(cx), home, cx);
+                    // Esc from the prompt leaves the cursor there.
+                    self.writing &= cx.focused;
                 }
             } else {
                 field.key(
@@ -1039,6 +1046,9 @@ impl Part for Queue {
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         if self.finished().is_some() {
+            if tap.0 == CLOSE_FINISHED {
+                return self.key(Key::plain(Code::Esc), home, cx);
+            }
             return Did::Done;
         }
         let cx = &under(cx);
@@ -1087,8 +1097,10 @@ impl Part for Queue {
             ..under(cx)
         };
         if let Some(field) = self.finished_field() {
-            field.tap(tap, cell, &drawn);
-            return Did::Done;
+            if field.tap(tap, cell, &drawn) {
+                return Did::Done;
+            }
+            return self.tap(tap, home, cx);
         }
         for (index, need) in self.items(home, cx).into_iter().enumerate() {
             let own = format!(" {}", key(need));
@@ -1150,7 +1162,7 @@ impl Part for Queue {
     }
 
     fn open(&self) -> bool {
-        self.open || self.page.is_some()
+        self.open || self.page.is_some() || self.finished().is_some()
     }
 
     fn was_in_view(&mut self, key: &str, nth: usize) {
