@@ -367,7 +367,24 @@ fn file(state: &DaemonState) -> Option<PathBuf> {
 
 fn saved(state: &DaemonState) -> Saved {
     let bytes = file(state).and_then(|file| std::fs::read(file).ok());
-    serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default()
+    let mut saved: Saved = serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default();
+    // Older screens could save a paid model. A mission can also use the first
+    // per-client default, so keep paid choices only in the recent list.
+    saved
+        .choices
+        .models
+        .retain(|&family| !paid(Target::Model(family)));
+    let target = saved.choices.default.target;
+    // Changing quality can leave the old client behind. OpenCode has no automatic model.
+    if paid(target) || (!saved.chosen && target == Target::Model(Family::Local)) {
+        saved.chosen = false;
+        saved.choices.default = Home::empty().choices.default;
+    }
+    saved
+}
+
+fn paid(target: Target) -> bool {
+    matches!(target, Target::Model(family) if Cost::for_family(family) == Cost::PerRequest)
 }
 
 fn change(state: &DaemonState, change: impl FnOnce(&mut Saved)) -> io::Result<()> {
@@ -463,9 +480,21 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
         chosen,
         mut choices,
     } = current(state);
-    if let Target::Model(preferred) = choices.default.target {
-        let own = rows.iter().find(|row| row.client == preferred.client());
-        let row = own.or_else(|| rows.first());
+    // OpenCode's own default and recent models order its row. They never choose
+    // what Enter starts. Keep the local-only setup and an explicit local default.
+    let local = Target::Model(Family::Local);
+    let only_local =
+        matches!(rows, [row] if row.models.len() == 1 && row.models[0].family == Family::Local);
+    if choices.default.target == local || (!chosen && only_local) {
+        choices.default.target = local;
+        choices.default.effort = None;
+        choices.default.ultra = false;
+    } else if let Target::Model(preferred) = choices.default.target {
+        let mut subscriptions = rows.iter().filter(|row| row.client != Client::OpenCode);
+        let own = subscriptions
+            .clone()
+            .find(|row| row.client == preferred.client());
+        let row = own.or_else(|| subscriptions.next());
         let client = row.map_or(preferred.client(), |row| row.client);
         // The saved model, the one saved for this client, and then the strongest that is there.
         // Fable comes only when the person saved it, or when nothing else is there.
@@ -531,6 +560,12 @@ pub(crate) fn last_folder(state: &DaemonState) -> String {
 }
 
 pub(crate) async fn set_default(state: &DaemonState, choice: Choice) -> Reply {
+    if paid(choice.target) {
+        return Err(No::new(
+            Refusal::Failed,
+            "You pay per request for this model. Choose it for each prompt.",
+        ));
+    }
     let writer = state.clone();
     let saved = crate::blocking::run(move || {
         change(&writer, |saved| {
@@ -563,6 +598,84 @@ pub(crate) fn typed_in(state: &DaemonState, folder: String) {
     if change(state, |saved| saved.choices.typed = typed).is_ok() {
         super::touch(state);
     }
+}
+
+// [prompt.default]
+#[tokio::test]
+async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = || {
+        DaemonState::new(
+            Default::default(),
+            Some(home.path().join("pool.json")),
+            None,
+        )
+        .with_home_dir(home.path().to_owned())
+    };
+    let state = daemon();
+    let own = home.path().join(".local/share/vapor-opencode");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
+    let mut rows = read(&state);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].models.len(), 3);
+    let opus = Target::Model(Family::Opus);
+    assert_eq!(choices(&state).default.target, opus);
+
+    let mut usual = Home::empty().choices.default;
+    usual.effort = Some(Effort::High);
+    set_default(&state, usual.clone()).await.unwrap();
+    let before = std::fs::read(file(&state).unwrap()).unwrap();
+    for _ in 0..3 {
+        rows[0].models.rotate_left(1);
+        let family = rows[0].models[0].family;
+        launch(&state, family).unwrap();
+        let paid = Choice {
+            target: Target::Model(family),
+            effort: None,
+            ultra: false,
+            folder: None,
+        };
+        assert!(set_default(&state, paid).await.is_err());
+        assert_eq!(std::fs::read(file(&state).unwrap()).unwrap(), before);
+        assert_eq!(choices_for(&state, &rows).default, usual);
+    }
+    assert!(launch(&state, Family::Opus).is_err());
+
+    // A paid choice saved by an older daemon can still be picked from the recent list.
+    let paid = Choice {
+        target: Target::Model(Family::Kimi),
+        effort: None,
+        ..usual
+    };
+    change(&state, |old| {
+        choice::make_default(&mut old.choices, &paid);
+        choice::remember(&mut old.choices, &paid);
+    })
+    .unwrap();
+    let again = daemon();
+    assert!(saved_start(&again).is_none());
+    let restored = choices(&again);
+    assert_eq!(restored.default.target, opus);
+    assert!(!restored.models.contains(&Family::Kimi));
+    assert_eq!(restored.recent, [paid]);
+
+    // Adding or losing local weights must never turn a local choice into a paid one.
+    let installed = home.path().join(".ollama/models/manifests/one");
+    std::fs::create_dir_all(&installed).unwrap();
+    assert_eq!(choices(&again).default.target, opus);
+    let local = Choice {
+        target: Target::Model(Family::Local),
+        effort: None,
+        ..restored.default
+    };
+    set_default(&again, local.clone()).await.unwrap();
+    assert_eq!(choices(&again).default, local);
+    std::fs::remove_dir(installed).unwrap();
+    assert_eq!(choices(&again).default, local);
+    assert!(launch(&again, Family::Local).is_err());
+    forget_levels(&again).unwrap();
+    assert_eq!(choices(&again).default.target, opus);
 }
 
 #[test]
