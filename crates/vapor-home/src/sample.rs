@@ -619,6 +619,11 @@ fn missions() -> Vec<Mission> {
                     ]
                 },
                 updated,
+                code: String::new(),
+                fuel: None,
+                limit: None,
+                models: Vec::new(),
+                every: None,
             }
         })
         .collect()
