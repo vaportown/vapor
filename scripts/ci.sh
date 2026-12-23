@@ -15,7 +15,13 @@ restore() { # part
       | select(.workflow_run | .head_branch == "main" and .head_repository_id == .repository_id)]
     | sort_by(.created_at) | last | .id // empty')
   [[ -n "$id" ]] || { echo "There is no saved build. This run compiles everything."; return 0; }
-  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/build.zip"
+  # A download that stalls for 30 seconds starts again once.
+  if ! curl -fsSL --retry 1 --retry-all-errors --speed-limit 1000000 --speed-time 30 --config - \
+    -o "$RUNNER_TEMP/build.zip" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+    <<< "header = \"Authorization: Bearer $GH_TOKEN\""; then
+    rm -f "$RUNNER_TEMP/build.zip"
+    echo "The saved build didn't arrive. This run compiles everything."; return 0
+  fi
   unzip -p "$RUNNER_TEMP/build.zip" build.tar.zst | zstd -dc | tar -xf - -C "$HOME"
   rm "$RUNNER_TEMP/build.zip"
   # Cargo compiles a file again when it is newer than its last build. Make every file old,
