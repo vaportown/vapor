@@ -444,6 +444,47 @@ fn antigravity_tells_a_refused_command_from_a_stopped_one() {
     );
 }
 
+#[test]
+fn antigravity_keeps_only_the_last_error_line_and_hides_refusal_instructions() {
+    let edit = json!({"name": "edit_file", "args": {
+        "Path": "/work/app/src/parse.rs", "Target": "old", "Replacement": "new"
+    }});
+    let run = json!({"name": "run_command", "args": {"CommandLine": "make test"}});
+    let error = |step: u64, text: &str| {
+        json!({"type": "GENERIC", "step_index": step, "status": "ERROR",
+               "content": format!("Created At: 2026-12-22T10:00:00Z\n{text}\n")})
+    };
+    let mut bench = Bench::new(ProviderKind::Antigravity);
+    bench.add(&lines(&[
+        json!({"type": "PLANNER_RESPONSE", "step_index": 1, "status": "DONE",
+               "tool_calls": [edit, run, run, edit]}),
+        error(
+            2,
+            "Encountered error in step execution: target content not found in file",
+        ),
+        error(
+            3,
+            "Command output:\nEncountered error in step execution: command timed out",
+        ),
+        error(
+            4,
+            "Encountered error in step execution: permission check failed for command \
+                  \"make test\": user denied permission to run command:\nmake test\n\
+                  Do not attempt to circumvent this denial",
+        ),
+        error(5, "Encountered error in step execution: "),
+    ]));
+    assert_eq!(
+        bench.read(),
+        [
+            "Used Edit src/parse.rs\n!target content not found in file",
+            "Used Command make test\n!command timed out",
+            "Used Command make test\n!refused",
+            "Used Edit src/parse.rs\n!failed",
+        ]
+    );
+}
+
 /// Claude Code 2.1.357 begins its answer to a call that was stopped like its answer to a refused
 /// one. Only what follows says that the call ran.
 #[test]
