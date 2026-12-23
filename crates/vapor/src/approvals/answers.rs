@@ -10,6 +10,9 @@
 //! - A menu is offered only while all of it is on screen and nobody has used it there.
 //! - Every key needs that same menu on screen, whole, at the time of the key. Enter needs
 //!   the pointer on the chosen answer too.
+//! - To allow takes one key, so a menu is offered only while its pointer is on that answer.
+//! - To reject takes several. Once the pointer has moved, the rest follow however slow the
+//!   client is, because half-way the pointer may be on an answer that lasts.
 //! - A menu gets one attempt. When that fails, the request stays in the terminal.
 
 use std::io;
@@ -20,7 +23,7 @@ use tokio::sync::watch;
 use vapor_notify::menu::{Answer, MAX_TEXT, Menu, Took};
 use vapor_vt::{ApprovalRequest, FolderStep};
 
-/// How long the loop tries to press an answer. The person waits for it, and the daemon
+/// How long the loop tries to begin with an answer. The person waits for it, and the daemon
 /// waits a little longer.
 const PRESS_FOR: Duration = Duration::from_secs(3);
 
@@ -183,6 +186,10 @@ impl Offers {
             menu.reject()
         };
         let distance = menu.selected.abs_diff(choice);
+        if press.answer.allow && distance > 0 {
+            self.close(false);
+            return None;
+        }
         if press.moved_from.is_some_and(|before| distance >= before) {
             return None;
         }
@@ -196,11 +203,12 @@ impl Offers {
             return false;
         };
         let exchange = self.answers.0.borrow();
+        let begun = press.moved_from.is_some();
         press.answer.id == *id
             && exchange.last_id == *id
-            && exchange
-                .answer
-                .is_some_and(|pending| pending.choice == press.answer && now() < pending.deadline)
+            && exchange.answer.is_some_and(|pending| {
+                pending.choice == press.answer && (begun || now() < pending.deadline)
+            })
     }
 
     /// What came of the key that [`Self::step`] returned. `true` once the answer itself was
@@ -244,7 +252,9 @@ impl Offers {
         self.spent = None;
         let Some(shown) = menu.shown.as_ref().filter(|shown| {
             let detail = shown.detail.as_deref().map_or(0, str::len);
-            menu.choice_count > 1 && shown.text.len() + detail <= MAX_TEXT
+            menu.choice_count > 1
+                && menu.selected == menu.approve_once
+                && shown.text.len() + detail <= MAX_TEXT
         }) else {
             return;
         };
@@ -500,6 +510,10 @@ mod tests {
             assert_eq!(unpointed(menu), self.offered[&id], "seed {seed}");
             assert!(!self.used, "seed {seed}: the person used this menu");
             assert_eq!(self.sent, None, "seed {seed}: the last key isn't drawn yet");
+            assert!(
+                key == ENTER || !allow,
+                "seed {seed}: to allow takes one key"
+            );
             if key == ENTER {
                 let choice = if allow { 0 } else { menu.choice_count - 1 };
                 assert_eq!(menu.selected, choice, "seed {seed}");
@@ -708,16 +722,8 @@ mod tests {
     // [queue.answer-once]
     #[test]
     fn an_answer_is_pressed_once_on_the_choice_it_names() {
-        for (allow, at, keys) in [
-            (true, 0, vec![ENTER]),
-            (true, 2, vec![UP, UP, ENTER]),
-            (false, 0, vec![DOWN, DOWN, ENTER]),
-        ] {
-            let asked = ApprovalRequest {
-                selected: at,
-                ..menu("cargo test", None, 3)
-            };
-            let mut world = World::asking(ApprovalMode::Off, asked);
+        for (allow, keys) in [(true, vec![ENTER]), (false, vec![DOWN, DOWN, ENTER])] {
+            let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
             let id = world.offer().unwrap();
             assert!(world.finish().is_empty(), "nobody has answered yet");
             world.answer(id, allow);
@@ -744,6 +750,12 @@ mod tests {
         // A single choice can't be both.
         let alone = menu("cargo test", None, 1);
         assert_eq!(World::asking(ApprovalMode::Off, alone).offer(), None);
+        // On the way back to the first choice, the pointer would pass one that lasts.
+        let moved = ApprovalRequest {
+            selected: 2,
+            ..whole.clone()
+        };
+        assert_eq!(World::asking(ApprovalMode::Off, moved).offer(), None);
 
         let mut world = World::asking(ApprovalMode::Off, whole.clone());
         let first = world.offer();
@@ -875,6 +887,25 @@ mod tests {
         assert_eq!(world.heard.get(&id), Some(&false));
     }
 
+    // Half-way, the pointer is on an answer that would allow the command from then on.
+    #[test]
+    fn a_reject_that_has_begun_goes_on_however_slow_the_client_is() {
+        let mut world = World::asking(ApprovalMode::Off, menu("cargo test", None, 3));
+        let id = world.offer().unwrap();
+        world.answer(id, false);
+        let mut keys = Vec::new();
+        for pass in 1..=800 {
+            world.pass(Glitch::None);
+            // The client takes four seconds for each key.
+            if pass % 200 == 0 {
+                keys.extend(world.sent);
+                world.take_key(Screen::Working);
+            }
+        }
+        assert_eq!(keys, [DOWN, DOWN, ENTER]);
+        assert_eq!(world.heard, BTreeMap::from([(id, true)]));
+    }
+
     #[test]
     fn an_answer_gets_one_attempt() {
         // The write fails.
@@ -892,12 +923,14 @@ mod tests {
         world.answer(id, false);
         world.pass(Glitch::None);
         assert_eq!(world.sent.take(), Some(DOWN));
-        while world.heard.is_empty() {
+        for _ in 0..500 {
             world.pass(Glitch::None);
             assert_eq!(world.sent, None, "a second arrow could overshoot");
-            assert!(world.ms < 10_000);
         }
+        world.type_in_terminal();
+        world.pass(Glitch::None);
         assert_eq!(world.heard, BTreeMap::from([(id, false)]));
+        assert!(world.finish().is_empty());
         assert_eq!(world.offer(), None);
     }
 }

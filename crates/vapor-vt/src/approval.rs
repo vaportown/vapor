@@ -101,13 +101,15 @@ pub struct ApprovalRequest {
     pub shown: Option<Shown>,
 }
 
-/// A request as a person reads it away from the client. Together, the two hold every row
-/// that the client drew between the request's title and its question.
+/// A request as a person reads it away from the client. Together, the two hold everything
+/// that the client drew between the request's title and its question, except its own labels.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Shown {
-    /// What the client wants to do, such as `Run cargo test`.
+    /// All of what the client wants to do, such as `Run cargo test`, every row of a longer
+    /// command, or a file and its change.
     pub text: String,
-    /// The rows that `text` leaves out, as the client drew them.
+    /// What the client says about it, such as why it asks. No part of the request itself is
+    /// here, because a screen may draw this less brightly.
     pub detail: Option<String>,
 }
 
@@ -344,20 +346,39 @@ fn read_every_way(
     (summary, readings)
 }
 
-/// What a request says in its first line, and the rows of the dialog that this line tells.
-type Told<'a> = (String, Vec<&'a str>);
+/// What a client asks for, from the rows of its dialog.
+struct Told<'a> {
+    /// What it wants to do, such as `Fetch <address>`. Empty when the rows say all of it.
+    first: String,
+    /// The rows of the request that the first line leaves out.
+    rows: Vec<&'a str>,
+    /// What the client says about the request.
+    about: Vec<String>,
+}
 
-/// Most rows of a command that the first line of a request holds.
-const TOLD_ROWS: usize = 3;
+/// A command of one row is the first line. A longer one keeps its rows as the client drew
+/// them, because it isn't certain where a line of it ends.
+fn told_command(rows: Vec<&str>, about: Vec<String>) -> Told<'_> {
+    let (first, rows) = match rows.as_slice() {
+        [one] => (format!("Run {}", one.trim()), Vec::new()),
+        _ => (String::new(), rows),
+    };
+    Told { first, rows, about }
+}
 
-/// A short command is the request's first line. The rows of a longer one follow it instead.
-/// `drawn` are the dialog's rows that hold `command`.
-fn told_command<'a>(command: &[&str], drawn: &[&'a str]) -> Told<'a> {
-    if command.len() > TOLD_ROWS {
-        return ("Run a long command".into(), Vec::new());
-    }
-    let command: Vec<&str> = command.iter().map(|row| row.trim()).collect();
-    (format!("Run {}", command.join("\n")), drawn.to_vec())
+/// A row without the line that Claude Code draws at the left of some rows.
+fn bare(row: &str) -> &str {
+    row.trim_start().strip_prefix('│').unwrap_or(row)
+}
+
+fn bare_rows<'a>(rows: &[&'a str]) -> Vec<&'a str> {
+    rows.iter().map(|row| bare(row)).collect()
+}
+
+/// Rows of prose as one line, with all of their words.
+fn prose(rows: &[&str]) -> String {
+    let rows: Vec<&str> = rows.iter().map(|row| bare(row).trim()).collect();
+    rows.join(" ")
 }
 
 /// Whether the client may have left out the end of `row`, or drew it in place of rows that
@@ -370,30 +391,23 @@ fn cut_short(row: &str, cols: usize) -> bool {
         || (text.ends_with("...") && reach(row) + WRAP_SLACK >= cols)
 }
 
-/// A request for a person: what `told` says of it, then the rest of its `rows` as drawn,
-/// without the margin that the indented ones share.
-fn shown((text, told): Told, rows: &[&str], cols: usize) -> Option<Shown> {
-    let bare = |row: &str| match row.trim_start().strip_prefix('│') {
-        Some(framed) => framed.to_string(),
-        None => row.to_string(),
-    };
-    if rows.iter().any(|row| cut_short(&bare(row), cols)) {
+/// A request for a person, without the margin that its indented rows share. `None` when the
+/// client left something out of `drawn`, the rows of its dialog.
+fn shown(told: Told, drawn: &[&str], cols: usize) -> Option<Shown> {
+    if drawn.iter().any(|row| cut_short(bare(row), cols)) {
         return None;
     }
-    let rest: Vec<String> = rows
-        .iter()
-        .filter(|row| !told.contains(row))
-        .map(|row| bare(row))
-        .collect();
-    let indents = rest.iter().map(|row| indent(row));
+    let indents = told.rows.iter().map(|row| indent(row));
     let margin = indents.filter(|at| *at > 0).min().unwrap_or(0);
-    let rest: Vec<&str> = rest
-        .iter()
-        .map(|row| &row[indent(row).min(margin)..])
-        .collect();
+    let rows = told.rows.iter();
+    let rows = rows.map(|row| &row[indent(row).min(margin)..]);
+    let first = Some(told.first.as_str()).filter(|first| !first.is_empty());
+    let text: Vec<&str> = first.into_iter().chain(rows).collect();
+    let mut about = told.about;
+    about.retain(|row| !row.is_empty());
     Some(Shown {
-        text,
-        detail: (!rest.is_empty()).then(|| rest.join("\n")),
+        text: text.join("\n"),
+        detail: (!about.is_empty()).then(|| about.join("\n")),
     })
 }
 
@@ -664,12 +678,7 @@ fn claude_cut_mark(row: &str) -> bool {
 /// Rows without the frame Claude Code draws down the left of some boxed text.
 fn unframe(rows: &[&str]) -> Vec<String> {
     rows.iter()
-        .map(|row| {
-            let row = row.trim();
-            row.strip_prefix('│')
-                .map_or(row, str::trim_start)
-                .to_string()
-        })
+        .map(|row| bare(row).trim().to_string())
         .collect()
 }
 
@@ -867,9 +876,13 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         .filter(|(_, row)| is_rule(row, '╌'))
         .map(|(i, _)| i)
         .collect();
-    let (before_box, boxed) = match dashed.as_slice() {
-        [open, close, ..] if close > open => (&rest[..*open], Some(&rest[open + 1..*close])),
-        _ => (rest, None),
+    let (before_box, boxed, after_box) = match dashed.as_slice() {
+        [open, close, ..] if close > open => (
+            &rest[..*open],
+            Some(&rest[open + 1..*close]),
+            &rest[close + 1..],
+        ),
+        _ => (rest, None, &[][..]),
     };
 
     if !CLAUDE_TITLES
@@ -878,6 +891,16 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     {
         unclear = unclear.or(Some("Vapor does not know this kind of request."));
     }
+    // A title can name the subagent that asks: `Fetch · from the web-fetch agent`.
+    let asker = title.split_once(" · ").map(|(_, asker)| asker);
+    // What it says about the request: `above` the box, and in the rows after it.
+    let about = |above: &[&str]| -> Vec<String> {
+        let mut about: Vec<String> = asker.map(str::to_string).into_iter().collect();
+        about.push(prose(above));
+        about.extend(unframe(after_box));
+        about.retain(|row| !eq_norm_words(row, "/permissions to update rules"));
+        about
+    };
     let mut readings = Vec::new();
     let (kind, summary, reason, told) = if starts_with_ci(title, "Bash command") {
         let drawn = boxed?;
@@ -892,12 +915,12 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             unclear = Some(CUT_SHORT);
             joined(&command, cols)
         });
-        let told = told_command(&command, drawn);
+        let told = told_command(bare_rows(drawn), about(before_box));
         (ApprovalKind::Command, summary, reason, Some(told))
     } else if starts_with_ci(title, "Fetch") {
         // The URL is boxed as `url: …`, and may run onto rows of its own before the
         // framed prompt.
-        let url_rows: Option<Vec<&str>> = boxed.and_then(|rows| {
+        let url_rows = boxed.and_then(|rows| {
             let start = rows
                 .iter()
                 .position(|row| starts_with_ci(row.trim(), "url:"))?;
@@ -908,16 +931,21 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
                     !row.starts_with('│') && !starts_with_ci(row, "prompt:")
                 })
                 .count();
-            Some(rows[start..=start + more].to_vec())
+            let (url, after) = rows[start..].split_at(more + 1);
+            Some((url.to_vec(), [&rows[..start], after].concat()))
         });
         let host = before_box.first().map(|row| row.trim().to_string());
-        let (raw, mut texts) = match &url_rows {
-            Some(rows) => (rows.clone(), unframe(rows)),
-            None => (before_box.get(..1)?.to_vec(), unframe(before_box.get(..1)?)),
+        let in_box = url_rows.is_some();
+        let (raw, more, above) = match url_rows {
+            Some((url, more)) => (url, more, before_box),
+            None => (
+                before_box.get(..1)?.to_vec(),
+                boxed.unwrap_or_default().to_vec(),
+                &before_box[1..],
+            ),
         };
-        if url_rows.is_some()
-            && let Some(rest) = strip_prefix_ci(&texts[0], "url:")
-        {
+        let mut texts = unframe(&raw);
+        if in_box && let Some(rest) = strip_prefix_ci(&texts[0], "url:") {
             texts[0] = rest.trim().to_string();
         }
         let url = spread(&raw, &texts, cols);
@@ -926,7 +954,11 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         }
         let (summary, others) = read_every_way(&url.lines, &url.readings, str::to_string);
         readings = others;
-        let told = (format!("Fetch {summary}"), raw);
+        let told = Told {
+            first: format!("Fetch {summary}"),
+            rows: bare_rows(&more),
+            about: about(above),
+        };
         (ApprovalKind::Fetch, summary, host, Some(told))
     } else if starts_with_ci(title, "Network request") {
         // The host a sandboxed command wants to reach, boxed as `Host: name`.
@@ -938,12 +970,13 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         if rows.len() > 1 || near_edge(rows[at], cols) {
             unclear = unclear.or(Some(SPREAD));
         }
-        (
-            ApprovalKind::Fetch,
-            host.to_string(),
-            Some(title.to_string()),
-            Some((format!("{title}: {host}"), rows.to_vec())),
-        )
+        let told = Told {
+            first: format!("{title}: {host}"),
+            rows: Vec::new(),
+            about: about(if boxed.is_some() { before_box } else { &[] }),
+        };
+        let reason = Some(title.to_string());
+        (ApprovalKind::Fetch, host.to_string(), reason, Some(told))
     } else if starts_with_ci(title, "Read") {
         // Reading changes nothing; the floor still keeps secret files to the person. The
         // path is above the box, or in it as `Read(path)`.
@@ -974,7 +1007,11 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
             )
         });
         readings = others;
-        let told = (summary.clone(), rows.to_vec());
+        let told = Told {
+            first: summary.clone(),
+            rows: bare_rows(boxed.filter(|_| !in_box).unwrap_or_default()),
+            about: about(&[]),
+        };
         (ApprovalKind::Tool, summary, None, Some(told))
     } else if ends_with_ci(title, " file")
         || starts_with_ci(title, "Edit")
@@ -1013,9 +1050,12 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         // Claude Code numbers the lines of a change, and draws `…` for what it leaves out
         // or hasn't loaded.
         let numbered = |row: &&str| row.trim_start().starts_with(|c: char| c.is_ascii_digit());
-        let told = boxed
-            .is_some_and(|change| change.first().is_some_and(numbered))
-            .then(|| (summary.clone(), rows));
+        let change = boxed.filter(|change| change.first().is_some_and(numbered));
+        let told = change.map(|change| Told {
+            first: summary.clone(),
+            rows: bare_rows(change),
+            about: about(&before_box[1..]),
+        });
         (
             ApprovalKind::Edit,
             summary,
@@ -1037,11 +1077,8 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         }
         // Rows outside the arguments' box: the rest of the title block, and the rows after
         // the box, where the client draws its rule row.
-        let after_box: &[&str] = match dashed.as_slice() {
-            [open, close, ..] if close > open => &rest[close + 1..],
-            _ => &[],
-        };
-        let outside: Vec<String> = unframe(before_box.get(1..).unwrap_or_default())
+        let above = before_box.get(1..).unwrap_or_default();
+        let outside: Vec<String> = unframe(above)
             .into_iter()
             .chain(unframe(after_box))
             .collect();
@@ -1084,26 +1121,22 @@ fn claude(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         };
         readings = others;
         let reason = (before_box.len() > 1).then(|| joined(&before_box[1..], cols));
-        let told = match strip_suffix_ci(detail, "(MCP)") {
+        let first = match strip_suffix_ci(detail, "(MCP)") {
             Some(tool) => format!("Use {}", tool.trim_end().trim_end_matches(':')),
             None if detail.is_empty() => title.to_string(),
             None => detail.to_string(),
         };
-        let told = (told, before_box.get(..1).unwrap_or_default().to_vec());
+        let told = Told {
+            first,
+            rows: bare_rows(arg_rows),
+            about: about(above),
+        };
         (ApprovalKind::Tool, summary, reason, Some(told))
     };
     if summary.trim().is_empty() || title.is_empty() {
         return None;
     }
-    // A title can name the subagent that asks: `Fetch · from the web-fetch agent`.
-    let asker = title.split_once(" · ").map(|(_, asker)| asker);
-    let drawn: Vec<&str> = asker
-        .into_iter()
-        .chain(rest.iter().copied())
-        .filter(|row| {
-            !is_rule(row, '╌') && !eq_norm_words(row.trim(), "/permissions to update rules")
-        })
-        .collect();
+    let drawn: Vec<&str> = asker.into_iter().chain(rest.iter().copied()).collect();
     Some(ApprovalRequest {
         provider: ProviderKind::ClaudeCode,
         codex_context: None,
@@ -1545,36 +1578,39 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
     if summary.is_empty() {
         return None;
     }
-    let command_row = details
-        .iter()
-        .position(|row| row.trim().starts_with("$ "))
-        .unwrap_or(details.len());
-    // However the client pads its own labels, they read the same.
-    let drawn: Vec<String> = details
-        .iter()
-        .enumerate()
-        .map(|(at, row)| match field_label(row.trim()) {
-            Some((label @ ("Thread" | "Environment"), value)) if at < command_row => {
-                format!("{label}: {value}")
-            }
-            _ => row.to_string(),
-        })
-        .collect();
-    let drawn: Vec<&str> = drawn.iter().map(String::as_str).collect();
-    let told = match kind {
-        ApprovalKind::Command => match fields.iter().find(|(label, _)| label == "$") {
-            Some((_, command)) => Some(told_command(command, &details[command_row..])),
-            None => strip_prefix_ci(question, "Would you like to send input to ").map(|target| {
-                (
-                    format!("Send input to {}", target.trim_end_matches('?')),
-                    vec![],
-                )
-            }),
-        },
-        ApprovalKind::Fetch => Some((format!("Network access to {summary}"), Vec::new())),
-        ApprovalKind::Tool => Some((summary.clone(), Vec::new())),
+    let first = match kind {
+        ApprovalKind::Command => strip_prefix_ci(question, "Would you like to send input to ")
+            .map(|target| format!("Send input to {}", target.trim_end_matches('?'))),
+        ApprovalKind::Fetch => Some(format!("Network access to {summary}")),
+        ApprovalKind::Tool => Some(summary.clone()),
         // Codex draws the change itself above the request, in the conversation.
         ApprovalKind::Edit => None,
+    };
+    let (mut rows, mut command): (Vec<&str>, Vec<&str>) = Default::default();
+    let mut about = Vec::new();
+    let mut drawn = details;
+    for (label, values) in &fields {
+        // Every row of the details belongs to one of the fields.
+        let (field, others) = drawn.split_at(values.len().min(drawn.len()));
+        drawn = others;
+        match label.as_str() {
+            "Reason" => about.push(prose(values)),
+            "Thread" | "Environment" => about.push(format!("{label}: {}", prose(values))),
+            // The first line tells it.
+            "Permission rule" if kind == ApprovalKind::Tool => {}
+            "$" if kind == ApprovalKind::Command => command.extend(field),
+            _ => rows.extend(field),
+        }
+    }
+    let told = if command.is_empty() {
+        first.map(|first| Told { first, rows, about })
+    } else {
+        if rows.is_empty() {
+            // The next rows of a command stand under this sign.
+            let top = command[0].trim();
+            command[0] = top.strip_prefix("$ ").unwrap_or(top);
+        }
+        Some(told_command([rows, command].concat(), about))
     };
     let codex_context =
         (thread.is_some() || environment.is_some() || input_question.is_some() || open_thread)
@@ -1596,7 +1632,7 @@ fn codex(rows: &[&str], after_blank: &[bool], cols: usize) -> Option<ApprovalReq
         unclear,
         readings,
         shortcut: None,
-        shown: told.and_then(|told| shown(told, &drawn, cols)),
+        shown: told.and_then(|told| shown(told, details, cols)),
     })
 }
 
@@ -1709,7 +1745,11 @@ fn codex_tool(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     let call = strip_prefix_ci(&question, "Allow the ")
         .and_then(|rest| split_once_norm(rest, " MCP server to run tool \""))
         .and_then(|(server, tool)| Some((server, strip_suffix_norm(tool, "\"?")?)));
-    let told = call.map(|(server, tool)| (format!("Use {server} - {tool}"), Vec::new()));
+    let told = call.map(|(server, tool)| Told {
+        first: format!("Use {server} - {tool}"),
+        rows: argument_rows.to_vec(),
+        about: Vec::new(),
+    });
     let summary = match call {
         Some((server, tool)) => format!("{server} - {tool}({})", arguments.join(", ")),
         None => {
@@ -2017,16 +2057,32 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
     if summary.trim().is_empty() {
         return None;
     }
-    let told = match kind {
+    let first = match kind {
         ApprovalKind::Fetch => Some(format!("Fetch {summary}")),
         ApprovalKind::Edit if !whole_change(target[0], body) => None,
         _ => Some(summary.clone()),
     };
-    let drawn: Vec<&str> = body
-        .iter()
-        .copied()
-        .filter(|row| !is_asking(row) && !starts_with_ci(row.trim(), "shift+tab to"))
-        .collect();
+    // A reason above "Requesting permission for:" may take several rows. Any other is one row.
+    let why = body.iter().position(|row| is_reason(row));
+    let why = why.map_or(0..0, |start| {
+        start..asking.filter(|at| *at > start).unwrap_or(start + 1)
+    });
+    let mut about = prose(&body[why.clone()]);
+    if let Some(words) = strip_prefix_ci(&about, "Reason:") {
+        about = words.trim().to_string();
+    }
+    let mut rows = Vec::new();
+    for (at, row) in body.iter().enumerate() {
+        let hint = starts_with_ci(row.trim(), "shift+tab to");
+        if !(why.contains(&at) || is_asking(row) || target.contains(row) || hint) {
+            rows.push(*row);
+        }
+    }
+    let told = first.map(|first| Told {
+        first,
+        rows,
+        about: vec![about],
+    });
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
         codex_context: None,
@@ -2039,7 +2095,7 @@ fn antigravity_menu(rows: &[&str], cols: usize) -> Option<ApprovalRequest> {
         unclear,
         readings,
         shortcut: None,
-        shown: told.and_then(|told| shown((told, target), &drawn, cols)),
+        shown: told.and_then(|told| shown(told, body, cols)),
     })
 }
 
@@ -2612,15 +2668,23 @@ fn antigravity_command(
     if summary.trim().is_empty() {
         return None;
     }
-    // The label over the command, and the command: the full one when there are two.
-    let (label, command) = match full_positions.first() {
-        None => (asking, after_asking),
-        Some(full) => (asking + 1 + full, &after_asking[full + 1..]),
-    };
-    let mut told = told_command(command, command);
-    if !told.1.is_empty() {
-        told.1.push(dialog[label]);
+    // The reason starts the dialog. A row above it would be one that Vapor doesn't know.
+    let top = reason_start.unwrap_or(asking);
+    let mut why = prose(&dialog[top..asking]);
+    if let Some(words) = strip_prefix_ci(&why, "Reason: ") {
+        why = words.to_string();
     }
+    let mut about = vec![why];
+    // When there are two commands, the first is the part of the full one that needs permission.
+    let command = match full_positions.first() {
+        None => after_asking,
+        Some(full) => {
+            let part = dialog[asking..=asking + full].iter();
+            about.extend(part.map(|row| row.trim().to_string()));
+            &after_asking[full + 1..]
+        }
+    };
+    let told = (rule.is_some() && top == 0).then(|| told_command(command.to_vec(), about));
     Some(ApprovalRequest {
         provider: ProviderKind::Antigravity,
         codex_context: None,
@@ -2634,7 +2698,7 @@ fn antigravity_command(
         readings,
         shortcut: None,
         // With no rule above it, the dialog may have scrolled off the top.
-        shown: rule.and_then(|_| shown(told, dialog, cols)),
+        shown: told.and_then(|told| shown(told, dialog, cols)),
     })
 }
 

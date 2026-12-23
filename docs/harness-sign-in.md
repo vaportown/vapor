@@ -30,7 +30,15 @@ On a Mac running [Vapor Browser](https://vapor.town/docs/vapor-browser), you can
 vapor harness renew claude:work
 ```
 
-Replace `claude:work` with your ID. If you want to handle the sign-in yourself, use `/login` in Claude Code on that profile. On another operating system, use Claude Code’s own sign-in flow.
+Replace `claude:work` with your ID. To sign in yourself, on macOS or Linux, run this command. It starts Claude Code’s own sign-in for that login.
+
+```sh
+vapor harness login claude:work
+```
+
+Vapor says that the login is signed in after Claude Code names the account. If the login was on hold because of its sign-in, the hold ends.
+
+`vapor harness renew` works in these steps:
 
 1. Vapor looks for Vapor Browser. For an automatic renewal it also checks that the named browser profile exists.
 2. It starts `claude auth login --claudeai --email <email>` for the harness using the email Claude Code reported.
@@ -38,7 +46,7 @@ Replace `claude:work` with your ID. If you want to handle the sign-in yourself, 
 4. On the authorization page, Vapor checks the displayed email. When it matches, Vapor brings the window forward, clicks **Authorize** once, and hides the window. It leaves the controls for declining, switching logins, and billing alone.
 5. Vapor reads Claude Code’s status again. The email and organization must match. The expiry must be more than three days away and later than the previous expiry if one was available.
 
-An organization change deserves attention even when the email matches. Claude chooses the organization on this page. If the notification reports a different organization, check the active profile and use `/login` to select the intended sign-in before resuming work.
+An organization change deserves attention even when the email matches. Claude chooses the organization on this page. If the notification reports a different organization, run `vapor harness login` for that login and choose the intended organization before resuming work.
 
 The sign-in address contains a one-time code. Keep it private. Vapor stores it in a restricted temporary directory and removes that directory when renewal ends. It omits the address and browser error text that could include it from notifications and command output. If the daemon shuts down during renewal, it closes the tab and hides the window.
 
@@ -49,7 +57,8 @@ The sign-in address contains a one-time code. Keep it private. Vapor stores it i
 | A different email in Vapor Browser | Open the browser profile named for that harness. Vapor won’t authorize the other email. |
 | A sign-in screen | A manual request lets you finish the sign-in and choose **Authorize**. An automatic request closes the tab and opens a notification. |
 | No authorization or no completion | Check that Vapor Browser is running and can load the page. The button can stay disabled for up to 15 seconds. Claude Code has up to ten minutes to complete the login. |
-| The date didn’t advance or is within three days | Check the profile in Claude Code and renew there. Inspect the organization as well as the email. |
+| The date didn’t advance or is within three days | Run `vapor harness login <harness-id>`. Inspect the organization as well as the email. |
+| Claude asks for a verification code | Open the link in the newest email from Claude to see the code. A code from an older email is refused. |
 
 Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** retries the login. **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. A fresh reading more than three days out or removal of the harness clears the request.
 

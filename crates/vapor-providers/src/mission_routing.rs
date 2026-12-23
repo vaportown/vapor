@@ -7,13 +7,11 @@ use crate::{adapter_for, antigravity, claude_usage, codex_rpc, trail};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
-use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_core::mission_routing::ModelFamily;
-use vapor_os::private_file::{self, Create};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, ProviderKind};
 
 pub(crate) const EFFORTS: [&str; 8] = [
@@ -394,94 +392,6 @@ fn probe(
         }
     };
     Ok((offers, claude_meter))
-}
-
-/// A provider installation maintained by its own update command. Package manager
-/// installations and executable overrides retain their separate release channel.
-fn managed(home: &Path, bin: &Path, kind: ProviderKind) -> bool {
-    let Ok(target) = bin.canonicalize() else {
-        return false;
-    };
-    let Ok(home) = home.canonicalize() else {
-        return false;
-    };
-    match kind {
-        ProviderKind::Claude => target.starts_with(home.join(".local/share/claude/versions")),
-        ProviderKind::Codex => target.starts_with(home.join(".codex/packages/standalone")),
-        ProviderKind::Antigravity => target == home.join(".local/bin/agy") && !bin.is_symlink(),
-    }
-}
-
-/// Check a managed provider every six hours after success, or retry a failed update after a minute.
-/// The native updater decides whether a release is available and handles installation.
-pub fn refresh(home: &Path, bin: &Path, kind: ProviderKind) -> Result<(), String> {
-    if !managed(home, bin, kind) {
-        return Ok(());
-    }
-    let dir = home.join(".cache/vapor/cli-refresh");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut stamp = private_file::open(&dir.join(kind.as_str()), Create::OpenOrCreate)
-        .map_err(|e| e.to_string())?;
-    stamp
-        .try_lock()
-        .map_err(|_| "Another program is checking for a provider update")?;
-    let result = refresh_locked(home, bin, &mut stamp);
-    // Other threads can fork while this descriptor is open. End the lock here
-    // even if a child briefly holds an inherited copy before executing.
-    let unlock = stamp.unlock().map_err(|e| e.to_string());
-    result.and(unlock)
-}
-
-fn refresh_locked(home: &Path, bin: &Path, stamp: &mut File) -> Result<(), String> {
-    let mut last = String::new();
-    (&*stamp)
-        .take(32)
-        .read_to_string(&mut last)
-        .map_err(|e| e.to_string())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    if let Ok(t) = last.trim().parse::<u64>()
-        && t <= now
-        && now - t < 21600
-    {
-        return Ok(());
-    }
-    if let Some(started) = last
-        .trim()
-        .strip_prefix("retry ")
-        .and_then(|s| s.parse::<u64>().ok())
-        && started <= now
-        && now - started < 60
-    {
-        return Err("Waiting to retry the provider update".into());
-    }
-    write_refresh_stamp(stamp, &format!("retry {now}"))?;
-    let cmd = |arg: &str| {
-        let mut c = Command::new(bin);
-        c.arg(arg).current_dir(home);
-        c
-    };
-    let version_arg = "--version";
-    capture(&mut cmd(version_arg), None, Instant::now() + PROBE_TIMEOUT)?;
-    capture(
-        &mut cmd("update"),
-        None,
-        Instant::now() + Duration::from_secs(45),
-    )?;
-    capture(&mut cmd(version_arg), None, Instant::now() + PROBE_TIMEOUT)?;
-    write_refresh_stamp(stamp, &now.to_string())
-}
-
-fn write_refresh_stamp(stamp: &mut File, value: &str) -> Result<(), String> {
-    use std::io::Seek;
-    stamp
-        .rewind()
-        .and_then(|_| stamp.set_len(0))
-        .and_then(|_| writeln!(stamp, "{value}"))
-        .and_then(|_| stamp.sync_all())
-        .map_err(|e| e.to_string())
 }
 
 /// Only a read-only picker can reuse the recent preview. A save and the

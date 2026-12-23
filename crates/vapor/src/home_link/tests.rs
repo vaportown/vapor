@@ -109,7 +109,10 @@ fn vapor_goes_to_the_screen_in_rex_only_from_a_pane_of_rex() {
     }
 
     let (listener, at) = listener();
-    let asked = std::thread::spawn(move || link(at).show(Some("b".into())));
+    let asked = std::thread::spawn(move || {
+        let shown = async { link(at).show(Some("b".into())).await };
+        runtime().unwrap().block_on(shown)
+    });
     let (mut socket, head, body) = accept(&listener);
     is_from_this_screen(&head);
     let request: HomeRequest = serde_json::from_slice(&body).unwrap();
