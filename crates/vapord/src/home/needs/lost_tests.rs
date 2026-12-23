@@ -11,6 +11,10 @@ use vapor_proto::{NATIVE_SESSION_FACET, SessionId, TaskState};
 
 /// Adds a session whose wrapper `began` then, said one thing, and vanished later.
 fn lose(state: &DaemonState, id: &str, block: &str, began: u64) {
+    lose_during(state, id, block, began, TaskState::Working);
+}
+
+fn lose_during(state: &DaemonState, id: &str, block: &str, began: u64, before: TaskState) {
     let session = SessionId::new(1234, began);
     let task = json!({
         "id": id, "prompt": "Fix the build", "title": id, "provider": "codex", "cwd": "/",
@@ -23,7 +27,16 @@ fn lose(state: &DaemonState, id: &str, block: &str, began: u64) {
         }},
     });
     let mut tasks = state.hold_tasks();
-    tasks.upsert(serde_json::from_value(task).unwrap());
+    let mut task: TaskRecord = serde_json::from_value(task).unwrap();
+    task.state = before;
+    if before == TaskState::Waiting {
+        task.attention = Some(vapor_proto::TaskAttention {
+            kind: vapor_proto::AttentionKind::Question,
+            message: "Which folder?".into(),
+            since_secs: began + 1,
+        });
+    }
+    tasks.upsert(task);
     tasks.session_lost(&session, began + 3600).unwrap();
 }
 
@@ -98,7 +111,7 @@ async fn one_item_counts_the_sessions_that_ended_with_rex_and_leaves_with_the_la
     let _rex = serve(&fake);
     until(&state, Rex::Connected).await;
     look(&state).await;
-    let words = "2 sessions ended with Rex. Reopen them, Dismiss";
+    let words = "2 sessions ended with Rex, 2 of them in the middle of work. Reopen them, Dismiss";
     assert_eq!(shown(&state), [words]);
     let item = needs::read(&state).remove(0);
     look(&state).await;
@@ -108,7 +121,7 @@ async fn one_item_counts_the_sessions_that_ended_with_rex_and_leaves_with_the_la
         .await
         .unwrap();
     look(&state).await;
-    let words = "1 session ended with Rex. Reopen it, Dismiss";
+    let words = "1 session ended with Rex in the middle of work. Reopen it, Dismiss";
     assert_eq!(shown(&state), [words]);
 
     // Another session goes on with the conversation of the last one.
@@ -119,6 +132,90 @@ async fn one_item_counts_the_sessions_that_ended_with_rex_and_leaves_with_the_la
     state.hold_tasks().upsert(other);
     look(&state).await;
     assert!(shown(&state).is_empty());
+}
+
+// [sessions.reopen]
+#[tokio::test]
+async fn reopening_keeps_interrupted_turns_and_questions_visible_without_sending_anything() {
+    use vapor_proto::{PoolEvent, RESUME_FACET, SessionActivity};
+
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    lose(&state, "one", "b-1", STARTED - 30);
+    lose_during(&state, "two", "b-2", STARTED - 20, TaskState::Waiting);
+    lose_during(&state, "three", "b-3", STARTED - 10, TaskState::Idle);
+    let _rex = serve(&fake);
+    until(&state, Rex::Connected).await;
+    look(&state).await;
+    assert_eq!(
+        shown(&state),
+        ["3 sessions ended with Rex, 2 of them in the middle of work. Reopen them, Dismiss"]
+    );
+    let item = needs::read(&state).remove(0);
+    press(&state, &item, REOPEN).await.unwrap();
+    settled(&state).await;
+    let marked = || {
+        let rows = crate::home::sessions::read(&state, &[]).1;
+        let mut ids: Vec<_> = rows
+            .into_iter()
+            .filter(|s| s.cut_off)
+            .map(|s| s.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(marked(), ["one", "two"]);
+    for id in ["one", "two", "three"] {
+        let task = state.get_task(id).unwrap();
+        assert!(task.facets[RESUME_FACET].get("prompt").is_none());
+    }
+    let request = vapor_proto::AttachTaskRequest {
+        session_id: SessionId::new(4567, STARTED + 10),
+        pid: 4567,
+        host_id: Some(state.host_id().clone()),
+        account_id: vapor_proto::AccountId("codex:a".into()),
+        native_session_id: Some("conversation two".into()),
+        rex_block: Some("b-2".into()),
+    };
+    state
+        .hold_tasks()
+        .attach("two", &request, Some(state.host_id()), None, STARTED + 10)
+        .unwrap();
+    let report = |activity, detail| {
+        let status = PoolEvent::SessionStatus {
+            session_id: request.session_id.clone(),
+            activity,
+            attention: None,
+            detail,
+        };
+        state.hold_tasks().apply_pool_event(&status, STARTED + 11);
+    };
+    report(SessionActivity::Idle, None);
+    assert_eq!(marked(), ["one", "two"]);
+    report(
+        SessionActivity::Working,
+        Some(vapor_proto::AWAITING_CLIENT.into()),
+    );
+    assert_eq!(marked(), ["one", "two"]);
+    report(SessionActivity::Working, None);
+    report(SessionActivity::Idle, None);
+    assert_eq!(marked(), ["one"]);
+    assert!(actions::open(&state, "one".into(), None).await.is_err());
+    assert_eq!(marked(), ["one"], "a missing pane was never seen");
+    change(&state, "one", |task| task.rex_block = Some("b-1".into()));
+    // Rex acknowledges focus but doesn't confirm a switch from Home to Work.
+    let open_from = |block: &str| actions::open(&state, "one".into(), Some(block.into()));
+    assert!(open_from("b-3").await.is_err());
+    assert_eq!(marked(), ["one"], "the app stayed in the other group");
+    assert_eq!(open_from("b-2").await.unwrap(), HomeReply::Done);
+    assert!(marked().is_empty());
+    let saved = state
+        .vapor_store()
+        .unwrap()
+        .get_task("one")
+        .unwrap()
+        .unwrap();
+    assert!(!crate::tasks::cut_off(&saved));
 }
 
 #[tokio::test]
@@ -186,7 +283,7 @@ async fn a_session_that_comes_back_by_itself_is_not_offered() {
     let _rex = serve(&fake);
     until(&state, Rex::Connected).await;
     look(&state).await;
-    let words = "1 session ended with Rex. Reopen it, Dismiss";
+    let words = "1 session ended with Rex in the middle of work. Reopen it, Dismiss";
     assert_eq!(shown(&state), [words]);
 
     let files = Recovery::new(&state.effective_home_dir());
@@ -208,7 +305,7 @@ async fn a_session_that_the_person_closed_is_not_offered() {
     let _rex = serve(&fake);
     until(&state, Rex::Connected).await;
     look(&state).await;
-    let words = "1 session ended with Rex. Reopen it, Dismiss";
+    let words = "1 session ended with Rex in the middle of work. Reopen it, Dismiss";
     assert_eq!(shown(&state), [words]);
 
     // The person closes the shell that Rex put in the place of the other one.

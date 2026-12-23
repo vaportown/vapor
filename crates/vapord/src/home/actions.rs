@@ -194,6 +194,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
         });
     }
     rex_link::ready(state).await?;
+    let cut_off = crate::tasks::cut_off(&task);
     let block = if !reopening {
         let layout = rex_link::layout(state).unwrap_or_default();
         match task.rex_block {
@@ -220,6 +221,11 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             no.1 = format!("{BACKGROUND} {}", no.1);
         }
         return Err(no);
+    }
+    if cut_off {
+        state
+            .change_session(&task.id, |task| crate::tasks::seen(task, &block))
+            .await;
     }
     Ok(HomeReply::Done)
 }
@@ -941,10 +947,10 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>, run: Opt
         }
         resume
     });
+    crate::tasks::back_in_rex(task);
     for facet in [
         RESUME_FACET,
         ENDED,
-        LOST_FACET,
         MISSION_KEY,
         vapor_proto::dispatch::Launched::FACET,
     ] {
