@@ -2589,12 +2589,6 @@ impl DaemonState {
                     // The meter already excludes the refused model.
                     return;
                 }
-                // A model's reset is never the deadline for the whole login.
-                if row.provider == ProviderKind::Claude
-                    && let Some(usage) = &mut row.usage
-                {
-                    usage.groups.clear();
-                }
                 let until = vapor_core::ranking::limit_seen_until(&row, now);
                 (ledger.note_account_limit(account_id, until, now), false)
             }
