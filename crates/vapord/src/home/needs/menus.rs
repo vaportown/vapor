@@ -522,6 +522,47 @@ mod tests {
         );
     }
 
+    // [queue.answer-once] [queue.changed]
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_to_an_earlier_request_never_blocks_one_to_the_request_there_now() {
+        for collected in [false, true] {
+            let menus = Menus::default();
+            let (number, _) = menus.take("t", 7, says(menu(1, "Run rm -rf build"), None));
+            let began = Instant::now();
+            let early = menus.press("t", &shown_id(&menus), true);
+            let late = async {
+                tokio::task::yield_now().await;
+                if collected {
+                    // It got lost on its way, so the wrapper never says what came of it.
+                    assert!(answer(menus.reply("t", number)).is_some());
+                }
+                let (number, _) = menus.take("t", 7, says(menu(2, "Run rm -rf /srv"), None));
+                assert_eq!(
+                    menus.reply("t", number),
+                    None,
+                    "that yes was for the other one"
+                );
+                let seen = shown_id(&menus);
+                let wrapper = async {
+                    tokio::task::yield_now().await;
+                    let sent = answer(menus.reply("t", number)).unwrap();
+                    assert_eq!((sent.id, sent.allow), (2, false));
+                    menus.take("t", 7, says(None, Some((2, true))));
+                };
+                let (delivered, ()) = tokio::join!(menus.press("t", &seen, false), wrapper);
+                assert_eq!(delivered, Delivery::Pressed, "collected: {collected}");
+            };
+            let (early, ()) = tokio::join!(early, late);
+            if collected {
+                assert_eq!(early, Delivery::Unknown);
+            } else {
+                // Nobody waits for the refusal, and it can't come in the middle of the next one.
+                assert_eq!(early, Delivery::NotPressed);
+                assert_eq!(began.elapsed(), Duration::ZERO);
+            }
+        }
+    }
+
     // The person reads that nothing was pressed, so nothing may be pressed after that.
     #[tokio::test(start_paused = true)]
     async fn an_answer_that_no_wrapper_took_in_time_is_void() {
