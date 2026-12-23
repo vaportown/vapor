@@ -3318,8 +3318,9 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                 "#!/bin/sh\n{WATCHDOG}\nexec 3>>'{}'\ncat '{refusal}'\n\
                  IFS= read -r ack < reset.fifo || exit 2\n\
                  head -c 30 '{refusal}'\nsleep 0.1\ntail -c +31 '{refusal}'\nsleep 0.1\n\
+                 IFS= read -r continued || exit 5\ncase \"$continued\" in Continue*) ;; *) exit 6 ;; esac\n\
                  cat '{idle}'\nprintf 'WAITING'\nIFS= read -r line || exit 3\ncat '{refusal}'\n\
-                 IFS= read -r ack < reset.fifo || exit 4\n\
+                 IFS= read -r ack < reset.fifo || exit 4\nIFS= read -r continued || exit 7\n\
                  printf '\\033[2J\\033[HDONE\\r\\n'\nexit 0\n",
                 rollout.display()
             ),

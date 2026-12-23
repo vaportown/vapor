@@ -623,6 +623,13 @@ fn times_are_short_and_on_the_readers_clock() {
     assert_eq!(when(NOW + 4 * HOUR, NOW, india), "Fri 12:30am");
     assert_eq!(when(NOW + 3 * HOUR, NOW, india), "11:30pm");
     assert_eq!(day_and_time(NOW + 4 * HOUR + 30 * MINUTE, 0), "Thu 7:30pm");
+    let returns = |at| back(at, NOW, 0);
+    assert_eq!(returns(NOW - 5), "back now");
+    assert_eq!(returns(NOW + 13 * MINUTE), "back at 3:13pm");
+    assert_eq!(returns(NOW + 3 * HOUR), "back at 6pm");
+    assert_eq!(returns(dec(18, 1) + 15 * MINUTE), "back Fri 1:15am");
+    assert_eq!(returns(dec(34, 9)), "back 3 Jan");
+    assert_eq!(back(NOW + 4 * HOUR, NOW, india), "back Fri 12:30am");
     assert_eq!(day(1_835_395_200, 0), "29 Feb", "a leap year");
     assert_eq!(day(1_835_395_200, -3_600), "28 Feb");
 }

@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-use super::{Input, ModelRoute, exchange::Helper, reply};
+use super::{Input, ModelRoute, exchange::Helper, forget, reply};
 use crate::claude_usage::PrivateTempDir;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -22,8 +22,10 @@ const INPUT: Input<'static> = Input {
 };
 
 fn kickoff(work: &Path, name: &str) -> Value {
-    json!({"event":"init","conversation_id":ID,"init":{"cwd":work,"agent":name,
-        "model":MODEL,"permission_mode":"strict","tools":[]}})
+    let mut frame: Value = serde_json::from_str(include_str!("init.jsonl")).unwrap();
+    frame["init"]["cwd"] = json!(work);
+    frame["init"]["agent"] = json!(name);
+    frame
 }
 
 fn sample() -> String {
@@ -125,11 +127,15 @@ fn fixture(home: &Path, change: impl FnOnce(&mut Value), before: &str, after: &s
     let helper = Helper::new(home, &path, MODEL).unwrap();
     let mut init = kickoff(&helper.work, &helper.name);
     change(&mut init);
-    let output = encode(&frames(&sample()));
+    fs::write(home.join("reply"), encode(&frames(&sample()))).unwrap();
     let script = format!(
         r#"#!/bin/sh
 set -eu
 test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+if [ "$1" = conversations ]; then
+    printf '%s\n' "$*" >> "$HOME/removed"
+    exit 0
+fi
 test "$5" = '{}'
 test "$7" = '{}'
 test -f ".agents/agents/$5.md"
@@ -139,13 +145,161 @@ printf '%s\n' '{init}'
 IFS= read -r packet || exit 0
 printf '%s\n' "$packet" >> "$HOME/dispatched"
 if IFS= read -r second; then exit 13; fi
-printf '%s' '{output}'
+cat "$HOME/reply"
 {after}
 "#,
         helper.name, MODEL
     );
     vapor_test_support::write_executable(path, script, 0o700);
     helper
+}
+
+#[test]
+fn antigravity_1_6_3_lists_the_programs_tools_even_for_an_agent_without_tools() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let helper = fixture(home, |_| {}, "", "");
+    fs::write(home.join("reply"), include_str!("turn.jsonl")).unwrap();
+    let attempt = helper.execute(Some(&INPUT), || true).unwrap().unwrap();
+    // The recorded probe answered a question about tools, so only its usage counts.
+    assert!(attempt.digest.is_none());
+    let usage = attempt.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (576, 140));
+}
+
+#[test]
+fn a_tool_step_stops_the_group_before_the_last_line_and_discards_the_answer() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let mut messages = frames(&sample());
+    let result = messages.pop().unwrap();
+    messages.push(
+        json!({"event":"step_update","step_update":{"conversation_id":ID,
+        "step_index":4,"state":"ACTIVE","step_type":"run_command"}}),
+    );
+    // Fill the pipe before the last line, within the reply limit. A reader
+    // that waits for EOF lets the stand-in reach the marker.
+    let last = format!(
+        r#"touch "$HOME/finished"
+printf '%s\n' '{result}'"#
+    );
+    let helper = fixture(home, |_| {}, "", &last);
+    let prefix = encode(&messages);
+    let padding = " ".repeat(192 * 1024);
+    fs::write(home.join("reply"), format!("{prefix}{padding}")).unwrap();
+    assert!(helper.execute(Some(&INPUT), || true).is_none());
+    assert!(home.join("dispatched").exists());
+    assert!(!home.join("finished").exists());
+
+    let reply = format!("{prefix}{result}\n");
+    let mut rest = reply.as_bytes();
+    assert!(reply::parse(&mut rest, ID, &INPUT).is_none());
+    assert_eq!(rest, &reply.as_bytes()[prefix.len()..]);
+}
+
+const OWN: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+fn saved_turn(home: &Path, after: &str) -> Helper {
+    let helper = fixture(
+        home,
+        |init| init["conversation_id"] = json!(OWN),
+        &format!(
+            r#"mkdir -p "$HOME/.gemini/antigravity-cli/brain/{OWN}" "$HOME/.gemini/antigravity-cli/brain/{OTHER}""#
+        ),
+        after,
+    );
+    fs::write(
+        home.join("reply"),
+        encode(&frames(&sample())).replace(ID, OWN),
+    )
+    .unwrap();
+    helper
+}
+
+#[test]
+fn successful_and_failed_summaries_return_while_cleanup_waits_in_one_queue() {
+    use std::sync::mpsc;
+    let (release, wait) = mpsc::channel();
+    let (began, started) = mpsc::channel();
+    forget::enqueue(move || {
+        began.send(std::thread::current().id()).unwrap();
+        let _ = wait.recv();
+    });
+    let worker = started.recv().unwrap();
+    assert_ne!(worker, std::thread::current().id());
+
+    let success = PrivateTempDir::create().unwrap();
+    let failure = PrivateTempDir::create().unwrap();
+    let mismatched = PrivateTempDir::create().unwrap();
+    let good = saved_turn(success.path(), "");
+    assert!(
+        good.execute(Some(&INPUT), || true)
+            .unwrap()
+            .unwrap()
+            .digest
+            .is_some()
+    );
+    let bad = saved_turn(failure.path(), "exit 12");
+    assert!(bad.execute(Some(&INPUT), || true).is_none());
+    let changed = saved_turn(mismatched.path(), "");
+    fs::write(
+        mismatched.path().join("reply"),
+        encode(&frames(&sample())).replace(ID, OTHER),
+    )
+    .unwrap();
+    assert!(changed.execute(Some(&INPUT), || true).is_none());
+
+    let replaced = PrivateTempDir::create().unwrap();
+    let moved = saved_turn(replaced.path(), "");
+    assert!(moved.execute(Some(&INPUT), || true).is_some());
+    let original = replaced
+        .path()
+        .join(".gemini/antigravity-cli/brain")
+        .join(OWN);
+    fs::rename(&original, replaced.path().join("moved")).unwrap();
+    fs::create_dir(&original).unwrap();
+
+    let homes = [success.path(), failure.path(), mismatched.path()];
+    for home in homes {
+        assert!(!home.join("removed").exists());
+        assert!(
+            home.join(".gemini/antigravity-cli/brain")
+                .join(OWN)
+                .exists()
+        );
+    }
+    release.send(()).unwrap();
+    let (done, finished) = mpsc::channel();
+    forget::enqueue(move || done.send(std::thread::current().id()).unwrap());
+    assert_eq!(finished.recv().unwrap(), worker);
+    assert!(original.is_dir());
+    assert!(!replaced.path().join("removed").exists());
+    for home in homes {
+        let brain = home.join(".gemini/antigravity-cli/brain");
+        assert!(!brain.join(OWN).exists());
+        assert!(brain.join(OTHER).is_dir());
+        assert_eq!(
+            fs::read_to_string(home.join("removed")).unwrap(),
+            format!("conversations clean --yes {OWN}\n")
+        );
+    }
+}
+
+#[test]
+fn a_conversation_older_than_the_summary_stays_in_the_list_and_on_disk() {
+    let dir = PrivateTempDir::create().unwrap();
+    let home = dir.path();
+    let _helper = saved_turn(home, "");
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let old = brain.join(OWN);
+    fs::create_dir_all(&old).unwrap();
+    let began = old.metadata().unwrap().modified().unwrap() + std::time::Duration::from_secs(60);
+    let mut command = super::exchange::command(home, &home.join("agy"), home);
+    command.args(["conversations", "clean", "--yes"]);
+    forget::run(command, &brain, OWN, began);
+    assert!(old.is_dir());
+    assert!(!home.join("removed").exists());
 }
 
 #[test]
@@ -163,13 +317,6 @@ fn withdrawal_during_live_agent_startup_prevents_the_user_event() {
     assert!(asked && result.is_none());
     assert_eq!(fs::read_to_string(marker).unwrap(), "revoked");
     assert!(!home.join("dispatched").exists());
-    let bad = fixture(home, |init| init["init"]["tools"] = json!(["read"]), "", "");
-    assert!(
-        bad.execute(Some(&INPUT), || {
-            panic!("an agent with tools cannot request a reservation")
-        })
-        .is_none()
-    );
 }
 
 #[test]
@@ -226,7 +373,6 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
     let dir = PrivateTempDir::create().unwrap();
     let home = dir.path();
     for (key, value) in [
-        ("tools", json!(["read_file"])),
         ("tools", Value::Null),
         ("model", json!("gemini-4-hydrogen-high")),
         ("cwd", json!("/somewhere")),
@@ -234,7 +380,12 @@ fn capability_changes_and_warnings_prevent_dispatch_and_late_failure_never_retri
         ("permission_mode", json!("always-proceed")),
     ] {
         let bad = fixture(home, |init| init["init"][key] = value, "", "");
-        assert!(bad.execute(Some(&INPUT), || true).is_none());
+        assert!(
+            bad.execute(Some(&INPUT), || panic!(
+                "invalid {key} reached authorization"
+            ))
+            .is_none()
+        );
     }
     let warning = fixture(home, |_| {}, "echo 'warning' >&2", "");
     assert!(warning.execute(Some(&INPUT), || true).is_none());
@@ -346,7 +497,7 @@ IFS= read -r kind < "$HOME/mode"
 model="$7"
 tools='[]'
 case "$kind" in
-    tool) tools='["command"]' ;;
+    malformed) tools=null ;;
     model) model=gemini-4-hydrogen-high ;;
 esac
 printf '{"event":"init","conversation_id":"conversation-one","init":{"cwd":"%s","agent":"%s","model":"%s","permission_mode":"strict","tools":%s}}\n' "$PWD" "$5" "$model" "$tools"
@@ -442,7 +593,7 @@ fn check_dispatch(home: &Path) {
     assert!(!eligible(&a, &route, 100));
     fs::remove_dir(plugins).unwrap();
     assert!(!starts.exists());
-    for kind in ["tool", "model"] {
+    for kind in ["malformed", "model"] {
         mode(kind);
         assert!(!eligible(&a, &route, 100));
         mode("valid");
