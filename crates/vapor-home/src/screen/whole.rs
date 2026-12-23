@@ -497,7 +497,7 @@ fn the_way_from_the_prompt_to_setup_ends_on_a_line_in_view() {
     }
 }
 
-// [usage.first-run]
+// [settings.first-run]
 #[test]
 fn someone_without_a_login_sees_only_the_prompt_and_the_setup() {
     let here = Here {
@@ -1300,7 +1300,7 @@ fn a_mission_has_a_row_where_headings_just_got_tall() {
     }
 }
 
-// [screen.wide]
+// [screen.fast]
 #[test]
 fn a_low_tile_asks_what_goes_on_and_a_high_one_for_the_words_too() {
     let asks = |cols, rows| {
