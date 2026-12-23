@@ -48,7 +48,7 @@ pub enum Tone {
     Quiet,
     /// A line that an edit added.
     Added,
-    /// A line that an edit removed, or that a command printed when it failed. It asks for
+    /// A line that an edit removed, or the word on a step that failed. It asks for
     /// nothing, so its red is softer than that of `NeedsYou`.
     Removed,
 }
