@@ -104,7 +104,7 @@ pub(crate) fn hidden(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Every longest run of characters that `keep` accepts, and where it starts.
-fn runs<'a>(text: &'a str, keep: impl Fn(char) -> bool) -> impl Iterator<Item = (usize, &'a str)> {
+fn runs(text: &str, keep: impl Fn(char) -> bool) -> impl Iterator<Item = (usize, &str)> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let start = at + text[at..].find(&keep)?;
