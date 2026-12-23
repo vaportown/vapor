@@ -38,6 +38,8 @@ After six turns in an hour, the manager waits before starting another automatic 
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
 
+An archived mission closes its tabs. After a restart of Rex, the tab of a finished worker closes too. A tab stays open if you've used the shell in it.
+
 ## Report from a worker
 
 Inside the mission, leave its ID out. Record the result and use a separate question for any decision you need.

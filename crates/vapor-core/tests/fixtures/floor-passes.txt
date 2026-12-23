@@ -17,6 +17,12 @@ git push -u origin feature
 git push -u origin HEAD
 git push --force-with-lease
 git push --force-with-lease origin feature/x
+git push --force-with-lease=topic:abc origin HEAD:topic
+git push origin +feature/x
+git push --delete origin feature/x
+git push origin :topic
+git push --force origin topic>log
+git push origin main
 git push origin HEAD
 cat README.md
 ls -la
@@ -66,10 +72,15 @@ git stash && git checkout -b feat/token-refresh
 git log --oneline -20
 git diff main...HEAD --stat
 git branch -D old-feature
+git branch -d merged
+git tag -d v1
 git worktree remove ../app-wt
 gh pr view 12 --json state,checks
 gh pr checks 12 --watch
 gh pr merge 12 --auto --squash
+gh pr merge 12 --squash --delete-branch
+gh pr close 12 --delete-branch
+gh api -X DELETE repos/o/r/git/refs/heads/topic
 gh issue create --title "Fix secret masking" --body "..."
 gh issue list --label bug
 gh run view 123 --log-failed
