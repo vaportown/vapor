@@ -45,6 +45,8 @@ pub(super) struct Fold {
     /// The parts of the newest message.
     newest: Vec<Kept>,
     newest_id: Option<String>,
+    /// The calls in it, and their results. A tool can end before the message does.
+    calls: Vec<Kept>,
     /// The next row can still belong to the newest message.
     open: bool,
     speaks: bool,
@@ -116,6 +118,7 @@ impl KeptRows for Fold {
         });
         // Where one row is kept twice, the later copy is the fuller one.
         let rows: BTreeMap<u64, &str> = (held.iter().chain(&self.last).chain(&self.work))
+            .chain(&self.calls)
             .chain(self.waiting.iter().map(|(row, _)| row))
             .chain(self.prior.iter().flatten())
             .chain(&self.requests)
@@ -170,7 +173,11 @@ impl Fold {
         } else {
             self.keep(row, true)
         };
-        if !(self.open && same_answer(self.newest_id.as_deref(), row)) {
+        let same = same_answer(self.newest_id.as_deref(), row);
+        if !same {
+            self.calls.clear();
+        }
+        if !(self.open && same) {
             self.newest.clear();
             self.newest_id = row["message"]["id"].as_str().map(str::to_owned);
             self.speaks = false;
@@ -179,6 +186,9 @@ impl Fold {
         self.last = None;
         self.waiting.clear();
         self.newest.push(kept.clone());
+        if calls(row).next().is_some() {
+            self.calls.push(kept.clone());
+        }
 
         if let Some(ids) = question_ids(row) {
             self.asked.extend(ids);
@@ -212,6 +222,9 @@ impl Fold {
         if results.iter().any(|id| self.asked.contains(*id)) {
             let whole = self.keep_whole(line);
             self.forms.push(whole);
+        }
+        if !results.is_empty() {
+            self.calls.push(self.keep(row, false));
         }
         if !main_record(row) {
             // The client's note to the agent, or its summary of the conversation so far.
@@ -319,15 +332,43 @@ fn is_note(row: &Value) -> bool {
     }
 }
 
+fn calls(row: &Value) -> impl Iterator<Item = &Value> {
+    (row["message"]["content"].as_array().into_iter().flatten())
+        .filter(|block| block["type"] == "tool_use")
+}
+
+/// When the newest answer began, by the client's own clock, and the model that gives it.
+/// Nothing while a tool works for it. A helper agent isn't one: it costs what answers cost.
+pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
+    let (mut newest, mut open) = (None, HashSet::new());
+    for row in (rows.lines()).filter_map(|line| serde_json::from_str::<Value>(line).ok()) {
+        let message = &row["message"];
+        if row["type"] == "assistant" && main_record(&row) && !claude_failed(&row) {
+            let id = message["id"].as_str().map(str::to_owned);
+            if newest.as_ref().is_none_or(|(known, _)| *known != id) {
+                open.clear();
+                let model = message["model"].as_str().unwrap_or_default().to_owned();
+                newest = Some((id, record_ms(&row["timestamp"]).map(|at| (at, model))));
+            }
+            let tools = calls(&row).filter(|call| !matches!(call["name"].as_str(), Some("Agent" | "Task")));
+            open.extend(tools.filter_map(|call| call["id"].as_str()).map(str::to_owned));
+        } else if row["type"] == "user" {
+            for block in message["content"].as_array().into_iter().flatten() {
+                open.remove(block["tool_use_id"].as_str().unwrap_or_default());
+            }
+        }
+    }
+    newest.filter(|_| open.is_empty())?.1
+}
+
 /// The calls in this row that ask the person something, if there are any.
 fn question_ids(row: &Value) -> Option<Vec<String>> {
-    let calls: Vec<_> = (row["message"]["content"].as_array().into_iter().flatten())
-        .filter(|block| {
-            block["type"] == "tool_use"
-                && matches!(
-                    block["name"].as_str(),
-                    Some("AskUserQuestion" | "ExitPlanMode")
-                )
+    let calls: Vec<_> = calls(row)
+        .filter(|call| {
+            matches!(
+                call["name"].as_str(),
+                Some("AskUserQuestion" | "ExitPlanMode")
+            )
         })
         .collect();
     (!calls.is_empty()).then(|| {
@@ -381,7 +422,7 @@ fn slim(row: &Value, words: bool) -> Value {
                     "text" | "input_text" | "output_text" if words => {
                         Some(pick(block, &["type", "text"]))
                     }
-                    "tool_use" => Some(pick(block, &["type", "id"])),
+                    "tool_use" => Some(pick(block, &["type", "id", "name"])),
                     "tool_result" => Some(pick(block, &["type", "tool_use_id"])),
                     _ => None,
                 })
