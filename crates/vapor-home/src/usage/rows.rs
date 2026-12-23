@@ -404,5 +404,5 @@ pub(super) fn list(
         ));
         of.push(n);
     }
-    of.into_iter().zip(fit::table(&rows, width)).collect()
+    of.into_iter().zip(fit::table(rows, width)).collect()
 }

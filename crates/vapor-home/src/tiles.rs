@@ -838,9 +838,9 @@ pub(crate) fn model(session: &Session) -> String {
 
 fn at_level(model: &str, session: &Session) -> String {
     let (level, ultra) = level(session);
-    let level = level.map_or(String::new(), |level| format!(" {level}"));
+    let (space, level) = level.map_or(("", ""), |level| (" ", level));
     let ultra = if ultra { " with Ultra" } else { "" };
-    format!("{model}{level}{ultra}")
+    [model, space, level, ultra].concat()
 }
 
 /// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
@@ -920,7 +920,7 @@ pub(crate) fn account(client: Client, login: Option<&Login>, cx: &Cx) -> [Token;
         (Some(mark), Some(code)) => [mark.or(3, ""), word(code).or(6, "")],
         (Some(mark), None) => [mark.or(6, ""), Token::none()],
         (None, Some(code)) => {
-            let word = word(format!("{}·{code}", brief(client)));
+            let word = word([brief(client), "·", &code].concat());
             [Token::none(), word.or(3, code).or(6, "")]
         }
         (None, None) => [Token::none(), word(brief(client).into()).or(6, "")],

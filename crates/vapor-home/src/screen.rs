@@ -1513,7 +1513,7 @@ impl Screen {
     /// For a host that shows each change immediately.
     pub fn input(&mut self, input: Input, ms: u64) {
         self.catch_up();
-        self.shown_at.get_or_insert(ms);
+        self.shown(ms);
         self.input_at(input, ms, ms);
         self.shown(ms);
     }
@@ -1668,6 +1668,17 @@ impl Screen {
         let quitting = std::mem::take(&mut self.quitting);
         let ctrl = |c| key.ctrl && !key.alt && key.code == Code::Char(c);
         let which = if ctrl('c') {
+            let speaks =
+                self.focus == Which::Prompt && self.parts[Which::Prompt as usize].is_busy();
+            if !speaks && self.parts[Which::Queue as usize].interrupt(key) {
+                if self.focus != Which::Queue {
+                    self.say(
+                        "Your answer stays where it is. Vapor didn't send it.".into(),
+                        None,
+                    );
+                }
+                return;
+            }
             Which::Prompt
         } else if ctrl('f') {
             Which::Sessions
