@@ -506,7 +506,10 @@ fn an_old_daemon_ends_its_work_first_unless_the_person_presses_enter() {
             drop(second);
             fs::remove_file(busy).unwrap();
         }
-        first.until(|text| text.contains("Add a harness"));
+        // Its first screen may have left these words behind. The new one also clears the question.
+        first.until(|text| {
+            text.contains("Add a harness") && !text.contains("A mission or a pull request")
+        });
         assert_eq!(daemon.restarts(), 1);
     }
 }
