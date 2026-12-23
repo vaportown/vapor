@@ -90,6 +90,10 @@ case "$*" in
 *" server.status") echo '{"api_revision":26}' ;;
 *" config check") echo "path: $HOME/.config/rex/init.lua" ;;
 *" config reload") ;;
+*" keymap --json")
+    bind='^rex.bind("cmd+j", "vapor")'
+    ! grep -q "$bind" "$HOME/.config/rex/init.lua" 2> /dev/null || key='{"keys":["cmd+j"],"action":"vapor"}'
+    echo "{\"bindings\":[$key]}" ;;
 *) exit 9 ;;
 esac
 "#;

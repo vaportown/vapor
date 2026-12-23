@@ -2414,6 +2414,16 @@ impl DaemonState {
         provider: ProviderKind,
         reason: &str,
     ) -> io::Result<()> {
+        // After a sign-in outside Vapor, an older session still leases the parked login. Nobody
+        // knows which of the two accounts it ran on, so its report counts for neither.
+        if provider == ProviderKind::Antigravity
+            && self.account(account_id).await.is_some_and(|row| {
+                vapor_proto::ExclusiveSlotMeta::from_record(&row)
+                    .is_some_and(|slot| slot.state == vapor_proto::ExclusiveSlotState::Parked)
+            })
+        {
+            return Ok(());
+        }
         let held = vapor_providers::interrupted::provider_hold(provider, reason);
         if held || expired_sign_in(provider, reason) {
             let mut ledger = self.inner.ledger.write().await;
@@ -2468,9 +2478,10 @@ impl DaemonState {
             && reason == "Antigravity third-party usage limit reached"
         {
             self.record_third_party_limit(session_id, account_id).await;
-        } else {
-            self.note_refusal(account_id, Some((session_id, provider, reason)), None)
-                .await;
+        } else if self
+            .note_refusal(account_id, Some((session_id, provider, reason)), None)
+            .await
+        {
             self.record_limit_reached(account_id, provider).await;
         }
         Ok(())
@@ -2543,28 +2554,40 @@ impl DaemonState {
         self.note_refusal(account_id, None, None).await;
     }
 
+    /// Whether this report should enter the quota history.
     async fn note_refusal(
         &self,
         account_id: &AccountId,
         report: Option<(&vapor_proto::SessionId, ProviderKind, &str)>,
         manager_model: Option<vapor_proto::home::Family>,
-    ) {
+    ) -> bool {
         use vapor_providers::claude_usage;
-        let now = Self::now_secs();
         let (updated, model_only) = {
             let mut ledger = self.inner.ledger.write().await;
+            let now = Self::now_secs();
             if let Some((session, provider, _)) = report
                 && !Self::holds_login(&ledger, session, account_id, provider, now)
             {
-                return;
+                return false;
             }
             let Some(mut row) = ledger.get_account(account_id).cloned() else {
-                return;
+                return false;
             };
+            if row.provider == ProviderKind::Codex
+                && manager_model.is_none()
+                && self.resets().covers_codex_report(
+                    &ledger,
+                    &row,
+                    report.map(|(session, _, _)| session),
+                    now,
+                )
+            {
+                return false;
+            }
             let named = if let Some(model) = manager_model {
                 // A manager runs a specific model, even when another model is already full.
                 if !vapor_providers::model_cache::note_refusal(&mut row, model, now) {
-                    return;
+                    return true;
                 }
                 true
             } else {
@@ -2580,13 +2603,7 @@ impl DaemonState {
             } else {
                 if report.is_some() && claude_usage::only_model_limit(&row, now) {
                     // The meter already excludes the refused model.
-                    return;
-                }
-                // A model's reset is never the deadline for the whole login.
-                if row.provider == ProviderKind::Claude
-                    && let Some(usage) = &mut row.usage
-                {
-                    usage.groups.clear();
+                    return true;
                 }
                 let until = vapor_core::ranking::limit_seen_until(&row, now);
                 (ledger.note_account_limit(account_id, until, now), false)
@@ -2603,6 +2620,7 @@ impl DaemonState {
                 self.reset_at_limit(account_id);
             }
         }
+        true
     }
 
     /// Keeps usage resets and reached limits in the harness's quota history, and
@@ -3168,8 +3186,15 @@ impl DaemonState {
                 }
             },
         );
+        // A client that is signed out, or too slow, names nobody. Its reading then counts for
+        // nobody, and the screen has to say why the last one is old.
+        let nameless = active
+            .filter(|row| check.is_none() && crate::agy_login::registered(row).is_some())
+            .map(|_| "Antigravity didn't say who is signed in".to_owned());
         let check = check.filter(|_| stamp == crate::agy_login::SignInStamp::read(home_dir));
-        let native_trouble = active.and_then(|row| pass.trouble.remove(&row.id));
+        let mut native_trouble = active
+            .and_then(|row| pass.trouble.remove(&row.id))
+            .or(nameless);
         let (mut updated, logins) = (pass.observations, pass.logins);
         let mut native_codex = Vec::new();
         let mut bindings = HashMap::new();
@@ -3178,9 +3203,9 @@ impl DaemonState {
         let mut needs_seat_comparison = false;
         let mut quota_marks = Vec::new();
         let staging = check.as_ref().is_some_and(crate::agy_login::Check::changed);
+        let mut owner_read = false;
         if !updated.is_empty() || check.is_some() {
             let mut saved = false;
-            let mut may_switch = false;
             let mut outside_sign_in = None;
             let stored_accounts = {
                 let (writing, mut live) = self.lock_native_login(staging).await;
@@ -3194,7 +3219,9 @@ impl DaemonState {
                 let ledger = next.as_mut().unwrap_or(&mut live);
                 let mut stored = Vec::with_capacity(updated.len());
                 if let Some(c) = &check {
-                    if let (Some(owner), Some(why)) = (&c.owner, native_trouble) {
+                    if let Some(owner) = &c.owner
+                        && let Some(why) = native_trouble.take()
+                    {
                         pass.trouble.insert(owner.clone(), why);
                     }
                     if c.changed()
@@ -3284,7 +3311,9 @@ impl DaemonState {
                     // ownership were checked above. A cache or an empty reply
                     // cannot show that the provider is serving it again.
                     let agy_restored = native_agy
-                        && vapor_providers::interrupted::account_held(current)
+                        && (vapor_providers::interrupted::account_held(current)
+                            || *vapor_core::lease::provider_readiness(current)
+                                == AccountReadiness::SignedOut)
                         && account.usage.as_ref().is_some_and(|usage| {
                             usage.five_hour.is_some() || usage.weekly.is_some()
                         });
@@ -3394,11 +3423,9 @@ impl DaemonState {
                             }
                         }
                     }
-                    may_switch = stored.iter().any(|(row, _, fresh, ..)| {
-                        *fresh
-                            && Some(&row.id) == c.owner.as_ref()
-                            && !vapor_core::ranking::operator_hold(&row.readiness)
-                    });
+                    owner_read = stored
+                        .iter()
+                        .any(|(row, _, fresh, ..)| *fresh && Some(&row.id) == c.owner.as_ref());
                     if !stored.is_empty()
                         && let (Some(writer), Some(next)) = (writing, next)
                     {
@@ -3449,21 +3476,23 @@ impl DaemonState {
                 self.publish_meter(&stored, revision, source, |event| self.emit_event(event))
                     .await;
             }
-            if rotation.is_none() && may_switch {
-                self.maybe_auto_switch_exclusive_slot(now).await;
+        }
+        if let Some(active) = active {
+            if self.has_unmatched_login() {
+                pass.trouble.insert(
+                    active.id.clone(),
+                    crate::slot_switch::UNMATCHED_LOGIN.into(),
+                );
+            } else if let Some(why) = native_trouble
+                && Some(self.inner.runtime.native_login.read().await.generation) == generation
+            {
+                pass.trouble.insert(active.id.clone(), why);
             }
         }
-        if let Some(active) = active
-            && self.has_unmatched_login()
-            && !active.id.0.contains('@')
-        {
-            // Trouble::note logs both the ID and the message.
-            pass.trouble.insert(
-                active.id.clone(),
-                crate::slot_switch::UNMATCHED_LOGIN.into(),
-            );
-        }
         self.usage_trouble().note(pass.trouble, rotation);
+        if rotation.is_none() {
+            self.maybe_auto_switch_exclusive_slot(now, owner_read).await;
+        }
         crate::home::touch(self);
 
         crate::signins::replace(
@@ -3984,6 +4013,7 @@ impl DaemonState {
                 .expect("enrolled harness");
             let now = Self::now_secs();
             let previous_limit = vapor_core::lease::account_quota_deadline(&updated, now);
+            let codex_reading = account.provider == ProviderKind::Codex && usage.is_some();
             let mut claimed = Vec::new();
             if let Some(usage) = usage {
                 claimed = vapor_core::quota_history::detect_resets(
@@ -4006,8 +4036,14 @@ impl DaemonState {
                 previous_limit,
                 now,
             );
-            let committed = ledger.account_revision(&account.id);
-            (committed.expect("enrolled harness"), recheck, claimed)
+            let committed = ledger
+                .account_revision(&account.id)
+                .expect("enrolled harness");
+            if codex_reading {
+                self.resets()
+                    .codex_restored(&ledger, &account.id, committed, now);
+            }
+            (committed, recheck, claimed)
         };
 
         self.record_quota_marks(&claimed);
@@ -4293,7 +4329,7 @@ impl DaemonState {
             if lease.provider.concurrency_mode()
                 == vapor_proto::ProviderConcurrency::ExclusiveHostSlot
             {
-                self.maybe_auto_switch_exclusive_slot(Self::now_secs())
+                self.maybe_auto_switch_exclusive_slot(Self::now_secs(), true)
                     .await;
             }
             Ok(true)

@@ -47,13 +47,14 @@ pub fn first_model(choices: &Choices, client: Client) -> Family {
     first.copied().unwrap_or(Family::DeepSeek)
 }
 
-/// The same model or mission at the same level, with the same switch. The folder doesn't count.
+/// The same model or mission at the same level, with the same switch, on the same login. The
+/// folder doesn't count.
 pub fn same(a: &Choice, b: &Choice) -> bool {
-    a.target == b.target && a.effort == b.effort && a.ultra == b.ultra
+    a.target == b.target && a.effort == b.effort && a.ultra == b.ultra && a.login == b.login
 }
 
 /// Makes a choice the default: its client, its model for that client, and its effort for
-/// that model. The folder stays the one used last.
+/// that model. The folder stays the one used last, and Vapor goes on choosing the login.
 pub fn make_default(choices: &mut Choices, choice: &Choice) {
     // The effort of the old default belongs to its model from here on.
     if let (Target::Model(family), Some(effort)) = (choices.default.target, choices.default.effort)
@@ -70,6 +71,7 @@ pub fn make_default(choices: &mut Choices, choice: &Choice) {
     }
     choices.default = Choice {
         folder: None,
+        login: None,
         ..choice.clone()
     };
 }
@@ -130,6 +132,7 @@ mod tests {
             effort: Some(effort),
             ultra: false,
             folder: None,
+            login: None,
         }
     }
 
@@ -190,6 +193,7 @@ mod tests {
                 effort: None,
                 ultra: false,
                 folder: Some("/src/api".into()),
+                login: None,
             },
         );
         assert_eq!(choices.default.target, Target::Mission);
@@ -199,6 +203,22 @@ mod tests {
         );
         assert_eq!(usual(&choices, Family::Opus), Effort::High);
         assert_eq!(first_model(&choices, Client::Claude), Family::Opus);
+    }
+
+    #[test]
+    fn a_chosen_login_is_another_choice_and_never_the_default() {
+        let mut choices = Home::empty().choices;
+        let opus = model(Family::Opus, Effort::High);
+        let on_b = Choice {
+            login: Some("claude:b".into()),
+            ..opus.clone()
+        };
+        assert!(!same(&opus, &on_b));
+        remember(&mut choices, &opus);
+        remember(&mut choices, &on_b);
+        assert_eq!(choices.recent, [on_b.clone(), opus.clone()]);
+        make_default(&mut choices, &on_b);
+        assert_eq!(choices.default, opus);
     }
 
     #[test]
