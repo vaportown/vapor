@@ -66,20 +66,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
-/// Whether the person left nothing in the editor. Claude's menu hides the editor and takes
-/// every key, so only what was typed before the menu came can stand there.
+/// Whether the person left nothing in the editor, and no draft beside it. Claude's menu hides
+/// the editor and takes every key, so only what was typed before the menu came can stand there.
 pub(super) fn nothing_typed(
     active: &LivePty,
     view: &ScreenView,
     router: &InputRouter,
     first: Option<LimitInput>,
 ) -> bool {
-    match view.classification {
-        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
-            !router.has_draft() || first.is_some_and(|first| !first.drafted)
+    !active.draft_aside
+        && match view.classification {
+            ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
+                !router.has_draft() || first.is_some_and(|first| !first.drafted)
+            }
+            _ => active.editor_is_free(view),
         }
-        _ => active.editor_is_free(view),
-    }
 }
 
 /// The keys up to `generation` don't leave the limit to the person any more.

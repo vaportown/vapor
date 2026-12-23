@@ -19,10 +19,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// The command in `scripts/long-tests.sh` that runs the list, as the whole line. Every
-/// library is selected, as in the timed run, so nothing is built again; the exact names
-/// keep the other libraries' ignored tests out.
-const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" --workspace --lib --quiet -- --ignored --exact \"${VAPORD_LONG_RUN[@]}\"";
+/// The command in `scripts/long-tests.sh` that runs the list, as the whole line. It selects
+/// the libraries of the run before it, so nothing is built again; the exact names keep the
+/// other libraries' ignored tests out.
+const RUN_LINE: &str = "cargo test --manifest-path \"$ROOT_DIR/Cargo.toml\" \"${tested[@]}\" --lib --quiet -- --ignored --exact \"${VAPORD_LONG_RUN[@]}\"";
 
 /// Ignored for another reason and left out of the list: one needs a Rex install and one a
 /// signed-in client, which CI does not have. They are run by hand.

@@ -27,6 +27,9 @@ const EVERYWHERE: &[Does] = &[
     ("?", "?", "show these keys"),
 ];
 
+/// Where a text can also be spoken. The page has it only on a machine that can listen.
+const SPEAK: Does = ("F2", "F2", "speak");
+
 /// They work in one part.
 const PARTS: [(Which, &[Does]); 5] = [
     (
@@ -39,6 +42,7 @@ const PARTS: [(Which, &[Does]); 5] = [
             ("↑", "↑", "earlier prompts"),
             ("/", "/", "commands"),
             ("@", "@", "names and files"),
+            SPEAK,
             ("^S", "Ctrl+S", "keep as the default"),
             ("^G", "Ctrl+G", "write in your editor"),
             ("^C", "Ctrl+C", "clear, then quit"),
@@ -49,6 +53,7 @@ const PARTS: [(Which, &[Does]); 5] = [
         &[
             ("← →", "← →", "choose an answer"),
             ("L", "L", "decide later"),
+            SPEAK,
         ],
     ),
     (
@@ -108,7 +113,7 @@ impl Form {
     }
 }
 
-fn page(width: u16, rows: u16, tall: bool) -> Stack {
+fn page(width: u16, rows: u16, tall: bool, hears: bool) -> Stack {
     let sign = Piece::new(Tone::Title, "?");
     let head = Head::about(sign, vec![Token::new(Tone::Name, "Keys")]).rows(width, tall, true);
     let room = usize::from(rows).saturating_sub(head.len());
@@ -124,7 +129,8 @@ fn page(width: u16, rows: u16, tall: bool) -> Stack {
             // The name of a group stays while its keys scroll by.
             line.stick = Stick::Heading;
         }
-        lines.extend(form.rows(does));
+        let does = does.iter().filter(|does| hears || **does != SPEAK);
+        lines.extend(form.rows(&does.copied().collect::<Vec<_>>()));
         lines
     });
     let all = lines.len() + groups.iter().map(|rows| 1 + rows.len()).sum::<usize>();
@@ -161,7 +167,8 @@ impl Screen {
             return false;
         };
         let main = self.columns.main;
-        self.frame = page(main.width, high, self.tall).place_in(main, high, scroll);
+        let hears = self.parts[Which::Prompt as usize].hears();
+        self.frame = page(main.width, high, self.tall, hears).place_in(main, high, scroll);
         self.frame.cols = self.cols;
         true
     }
@@ -236,7 +243,7 @@ mod tests {
 
     fn drawn(cols: u16, rows: u16, scroll: &mut Scroll) -> (String, bool) {
         let main = Columns::one(cols).main;
-        let frame = page(main.width, rows, rows >= 38).place_in(main, rows, scroll);
+        let frame = page(main.width, rows, rows >= 38, true).place_in(main, rows, scroll);
         let text = Canvas::new(&frame, rows, &Theme::default()).grid.text();
         (text, frame.thumbs.is_empty())
     }
@@ -262,6 +269,15 @@ mod tests {
                 assert!(text.contains(does), "{cols}x{rows} {does}\n{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_machine_that_cannot_listen_has_no_key_to_speak() {
+        let keys = |hears| {
+            let lines = page(50, 80, true, hears).board;
+            lines.iter().filter(|l| l.text().contains("speak")).count()
+        };
+        assert_eq!((keys(true), keys(false)), (2, 0));
     }
 
     #[test]
