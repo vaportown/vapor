@@ -167,7 +167,8 @@ case "$1" in
     step build-client cargo test "${which[@]}" --no-run --message-format=short
     complete
     step tests-client cargo test "${which[@]}" --no-fail-fast || failed=1
-    long tests-long-client cargo test "${which[@]}" --test e2e_pty_rotation -- --ignored || failed=1
+    long tests-long-client cargo test "${which[@]}" --no-fail-fast --test e2e_pty_rotation --test first_session -- --ignored || failed=1
+    long tests-long-providers bash scripts/long-tests.sh providers || failed=1
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     # The tests have built this program already, with the same features as everything else.
     step look target/debug/examples/look --all "$RUNNER_TEMP/look" || failed=1

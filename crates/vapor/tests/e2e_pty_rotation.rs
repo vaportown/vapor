@@ -16,8 +16,8 @@
 //! rejects any other option with exit status 101, and prints libtest's summary line.
 //!
 //! A new test is a plain `fn real_pty_...()` in `unix_e2e`, named in `trials!` in
-//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends about 0.7 s or
-//! more waiting (the slowest trials, by the time they spend waiting). Do not mark it `#[test]`: this harness would never run it, so the harness
+//! `unix_e2e::TRIALS`, or in `unix_e2e::LONG_RUN` for a test that spends over half a second
+//! waiting (the slowest trials, by the time they spend waiting). Do not mark it `#[test]`: this harness would never run it, so the harness
 //! refuses to start while this file holds a test attribute, an unlisted `real_pty_`
 //! function, or a test named in both lists.
 //!
@@ -10073,19 +10073,13 @@ perl -0777 -e '
         real_pty_types_nothing_when_auto_continue_is_off,
         real_pty_rotates_in_place_on_usage_limit_and_delivers_handoff,
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
-        real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_rotation_sends_no_key_into_a_paid_usage_menu,
         real_pty_rotation_leaves_a_new_question_alone_before_first_enter,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_redeems_one_reset_when_the_refusal_is_redrawn_in_pieces,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
-        real_pty_approves_a_harmless_command_with_one_enter,
-        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
-        real_pty_answers_the_launch_folder_question_for_its_own_folder,
-        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
         real_pty_rotation_retains_an_untyped_handoff_if_the_admitted_editor_changes,
-        real_pty_a_server_outlives_the_session_that_started_it,
         real_pty_named_command_never_starts_another_provider,
         real_pty_rejudges_an_approval_after_the_quota_dialog,
         real_pty_refuses_a_fork_named_by_something_else_than_a_session_id,
@@ -10104,6 +10098,12 @@ perl -0777 -e '
         real_pty_a_release_that_fails_to_take_over_restores_the_terminal,
         real_pty_a_release_that_cannot_read_the_session_restores_the_terminal,
         real_pty_a_release_takes_no_session_before_it_can_list_the_logins,
+        real_pty_answers_the_launch_folder_question_for_its_own_folder,
+        real_pty_a_server_outlives_the_session_that_started_it,
+        real_pty_a_named_model_moves_to_codex_when_no_claude_harness_has_room,
+        real_pty_approves_a_harmless_command_with_one_enter,
+        real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you,
+        real_pty_inbox_reports_a_message_in_hand_when_the_terminal_closes,
         real_pty_codex_warning_keeps_the_answer_when_working_precedes_a_refusal,
         real_pty_codex_warning_after_a_fast_answer_keeps_the_newer_result,
         real_pty_codex_warning_keeps_the_answer_through_claudes_paid_limit_menu,
