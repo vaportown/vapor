@@ -330,6 +330,7 @@ fn arrow(last: u8, mods: u16) -> Option<Input> {
         b'D' => Code::Left,
         b'H' => Code::Home,
         b'F' => Code::End,
+        b'Q' => Code::F2,
         _ => return None,
     };
     key(code, mods)
@@ -388,6 +389,7 @@ fn csi(rest: &[u8]) -> Step {
             Some(3) => key(Code::Delete, mods & 0x3f),
             Some(5) => key(Code::PageUp, mods & 0x3f),
             Some(6) => key(Code::PageDown, mods & 0x3f),
+            Some(12) => key(Code::F2, mods & 0x3f),
             // Another way to send a key with its modifiers.
             Some(27) => named(field(2, 0).unwrap_or(0), None, None, mods & 0x3f),
             _ => None,
@@ -526,6 +528,8 @@ mod tests {
             (b"\x1b[1;5D", b"\x1b[57417;5u", Left, CTRL),
             (b"\x1b[H", b"\x1b[7~", Home, 0),
             (b"\x1b[5~", b"\x1b[57421u", PageUp, 0),
+            (b"\x1bOQ", b"\x1b[12~", F2, 0),
+            (b"\x1b[Q", b"\x1b[1;1:1Q", F2, 0),
             (b"@", b"\x1b[50:64;2u", Char('@'), 0),
             // Num Lock and Caps Lock are not part of a key.
             (b"\x1b[B", b"\x1b[1;193B", Down, 0),
