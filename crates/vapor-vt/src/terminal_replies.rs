@@ -47,6 +47,13 @@ fn csi_reply(body: &[u8]) -> bool {
                     count <= 32
                 }
         }
+        // Window position, pixel size, cell size and rows/columns.
+        [b'3' | b'4' | b'6' | b'8' | b'9', b';', coords @ .., b't'] => {
+            let mut fields = coords.split(|byte| *byte == b';');
+            fields.next().and_then(decimal).is_some()
+                && fields.next().and_then(decimal).is_some()
+                && fields.next().is_none()
+        }
         [coords @ .., b'R'] => {
             let mut fields = coords.split(|byte| *byte == b';');
             matches!(fields.next().and_then(decimal), Some(2..=65535))

@@ -46,9 +46,15 @@ lines, failures = [], []
 if target.startswith("x86_64-"):
     spec = budgets["static_perf_budgets_ms"]
     assert spec.get("runner") == "linux-static", spec
-    start = time.monotonic()
-    subprocess.run([perf_bin, "--nocapture"], check=True)
-    wall_ms = round((time.monotonic() - start) * 1000)
+    # The workload writes to the disk, and a shared runner's disk can stall for seconds. A
+    # regression is slow every time, so only a workload that is slow twice breaks the budget.
+    for attempt in (1, 2):
+        start = time.monotonic()
+        subprocess.run([perf_bin, "--nocapture"], check=True)
+        wall_ms = round((time.monotonic() - start) * 1000)
+        if wall_ms <= spec["max"]:
+            break
+        lines.append(f"Static performance workload, attempt {attempt}: {wall_ms} ms is over the budget")
     peak_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024
     lines.append(f"Static performance workload: {wall_ms} ms (budget {spec['max']} ms), peak resident memory {peak_mib:.1f} MiB")
     if wall_ms > spec["max"]:

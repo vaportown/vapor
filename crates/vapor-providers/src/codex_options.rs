@@ -12,15 +12,120 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use vapor_core::SpawnSpec;
 use vapor_os::{command_output::capture, private_file, process::program_version};
 
 type Answers = BTreeMap<String, bool>;
 static CACHE: Mutex<BTreeMap<String, Answers>> = Mutex::new(BTreeMap::new());
 
+/// The adapter and primer prepend their options. Among the remaining words,
+/// check only Vapor's review defaults and the effort a session can restore.
+pub fn session(spec: &mut SpawnSpec, extra: &[String], review: &[&str]) -> Result<(), String> {
+    let program = Path::new(&spec.program);
+    if !program.ends_with("codex") || !spec.argv.ends_with(extra) {
+        return Ok(());
+    }
+    let prefix = spec.argv.len() - extra.len();
+    adapt(program, &mut spec.argv, |index, value| {
+        index + 1 < prefix
+            || review.windows(2).any(|pair| pair == ["-c", value])
+            || value
+                .strip_prefix("model_reasoning_effort=")
+                .is_some_and(|level| {
+                    let level = level.trim_matches('"');
+                    level == "none" || crate::mission_routing::supported_effort(level)
+                })
+    })
+}
+
+/// Vapor supplies the entire command line for a background helper.
+pub(crate) fn helper(program: &Path, args: &mut Vec<String>) -> Result<(), String> {
+    adapt(program, args, |_, _| true)
+}
+
+fn adapt(
+    program: &Path,
+    args: &mut Vec<String>,
+    ours: impl Fn(usize, &str) -> bool,
+) -> Result<(), String> {
+    let options: Vec<_> = args
+        .windows(2)
+        .enumerate()
+        .take_while(|(_, pair)| pair[0] != "--")
+        .filter(|(i, pair)| pair[0] == "-c" && ours(*i, &pair[1]))
+        .map(|(i, pair)| (i, pair[1].as_str()))
+        .collect();
+    if options.is_empty() {
+        return Ok(());
+    }
+    let settings: Vec<_> = options.iter().map(|&(_, value)| value).collect();
+    let accepted = known(program, &settings);
+    let mut omit = None;
+    for (index, value) in options {
+        if accepted.contains(&value) {
+            continue;
+        }
+        // Only suppressing the update question is optional. New settings
+        // must keep their protection until someone reviews them.
+        if value == crate::codex::NO_UPDATE_QUESTION[1] {
+            omit = Some(index);
+            continue;
+        }
+        let name = value.split_once('=').map_or(value, |(key, _)| key);
+        let release = version(program).unwrap_or_else(|| "(version unknown)".into());
+        return Err(format!(
+            "{REFUSED}{name}` with Codex {release}, so run `vapor update` or install an older Codex."
+        ));
+    }
+    if let Some(i) = omit {
+        args.drain(i..i + 2);
+    }
+    Ok(())
+}
+
+pub(crate) const REFUSED: &str = "Vapor can't set `";
+
+fn version(program: &Path) -> Option<String> {
+    let bin = executable(program.to_str()?)?;
+    let dir = PrivateTempDir::create().ok()?;
+    let start = Instant::now();
+    let out = capture(probe(&bin, &dir).arg("--version"), 4096, || {
+        start.elapsed() >= Duration::from_secs(2)
+    })
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    // Never echo arbitrary client output into an error or the usage row.
+    let text = std::str::from_utf8(&out.stdout).ok()?;
+    let word = text
+        .split_whitespace()
+        .find(|s| s.as_bytes()[0].is_ascii_digit())?;
+    let number = word.split_once('-').map_or(word, |(base, _)| base);
+    (number.len() <= 32
+        && number.split('.').count() == 3
+        && number.split('.').all(|part| part.parse::<u32>().is_ok()))
+    .then(|| number.to_owned())
+}
+
+fn probe(bin: &Path, dir: &PrivateTempDir) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path())
+        .env("CODEX_HOME", dir.path())
+        .current_dir(dir.path());
+    cmd
+}
+
 /// Return Vapor's `key=value` overrides in order, keeping everything if Codex
 /// cannot answer. Only field names and their answers go into the cache.
 pub fn known<'a>(program: &Path, settings: &[&'a str]) -> Vec<&'a str> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = if cfg!(test) {
+        None
+    } else {
+        std::env::var_os("HOME").map(PathBuf::from)
+    };
     let deadline = Instant::now() + Duration::from_secs(2);
     checked(program, settings, home.as_deref(), deadline).unwrap_or_else(|| settings.to_vec())
 }
@@ -84,13 +189,8 @@ fn ask(bin: &Path, mut pending: BTreeMap<&str, &str>, deadline: Instant) -> Opti
         if Instant::now() >= deadline {
             return None;
         }
-        let mut cmd = Command::new(bin);
-        cmd.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir.path())
-            .env("CODEX_HOME", dir.path())
-            .current_dir(dir.path())
-            .args(pending.values().flat_map(|&value| ["-c", value]))
+        let mut cmd = probe(bin, &dir);
+        cmd.args(pending.values().flat_map(|&value| ["-c", value]))
             .args(["features", "list"]);
         let out = capture(&mut cmd, 256 * 1024, || Instant::now() >= deadline).ok()?;
         if out.status.success() {
