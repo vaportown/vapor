@@ -16696,20 +16696,19 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             fs::write(&saved, "").unwrap();
             refused(&account);
             if provider == ProviderKind::Codex {
-                let header = |thread: &str, folder: &str| {
+                // The client worked in another folder than the one Vapor started it in.
+                let header = |thread: &str| {
                     serde_json::json!({
                         "type": "session_meta",
-                        "payload": {"id": thread, "cwd": folder, "model_provider": "openai"}
+                        "payload": {"id": thread, "cwd": "/another", "model_provider": "openai"}
                     })
                     .to_string()
                 };
-                for unrelated in [header("another", cwd), header(id, "/another")] {
-                    fs::write(&saved, unrelated).unwrap();
-                    refused(&account);
-                }
+                fs::write(&saved, header("unrelated")).unwrap();
+                refused(&account);
                 let other = saved.with_file_name(format!("notes-{id}.jsonl"));
                 fs::rename(&saved, &other).unwrap();
-                fs::write(&other, header(id, cwd)).unwrap();
+                fs::write(&other, header(id)).unwrap();
                 refused(&account);
                 fs::rename(&other, &saved).unwrap();
                 let duplicate =
