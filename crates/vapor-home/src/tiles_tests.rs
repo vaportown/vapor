@@ -141,6 +141,11 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
             assert_eq!((rows.len(), grounds(&rows)), (12, 8), "{state:?}");
             assert_eq!(grounds(&empty), 8, "{state:?}");
         }
+        // With many sessions there is no room for words, and the title gets the ground. Tiles
+        // of two rows stand directly under each other, so theirs would run together.
+        let low = |rows| tile(&session, None, &busy(), &cx(49, rows));
+        assert_eq!(grounds(&low(3)), 3, "{state:?}");
+        assert!(low(2).iter().all(|row| row.ground == Ground::None));
     }
 }
 
