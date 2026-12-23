@@ -20,7 +20,7 @@ use vapor_proto::missions::{Author, Entry, EntryKind, MissionRecord, short_name}
 /// can't. The first lines of a file matter most.
 const SHOWN: usize = 12_000;
 const ALL: usize = 4 * SHOWN;
-/// How much of a text that the manager hasn't read goes into a file.
+/// How much of each report goes into a file.
 const NEW: usize = 8_000;
 const OLD: usize = 1_200;
 
@@ -29,7 +29,7 @@ pub struct Facts<'a> {
     pub mission: &'a MissionRecord,
     pub manager: &'a Manager,
     pub seen: &'a Seen,
-    /// The newest entries of the log, the oldest first.
+    /// Earlier context and the turn's unread entries, in log order.
     pub log: &'a [Entry],
     /// The questions that wait for the person.
     pub open: &'a [Question],
@@ -53,10 +53,11 @@ pub struct Facts<'a> {
 impl Facts<'_> {
     /// Writes the turn's folder and returns the prompt.
     pub fn write(&self, dir: &Path) -> io::Result<String> {
+        let most = if self.reads() { SHOWN } else { ALL };
         let files = [
             ("brief.md", self.mission.brief.clone()),
             ("workers.md", self.workers()),
-            ("log.md", self.log()),
+            ("log.md", self.log(usize::MAX)),
             ("repository.md", self.repository.to_owned()),
             ("others.md", self.others()),
             ("usage.md", self.usage()),
@@ -64,12 +65,11 @@ impl Facts<'_> {
         let mut prompt = self.question(dir);
         for (name, text) in files {
             std::fs::write(dir.join(name), &text)?;
-            let most = match name {
-                "brief.md" => text.len(),
-                _ if self.reads() => SHOWN,
-                _ => ALL,
+            let text = match name {
+                "log.md" if text.len() > most => self.log(most),
+                "brief.md" | "log.md" => text,
+                _ => cut(&text, most),
             };
-            let text = cut(&text, most);
             let _ = write!(prompt, "\n===== {name} =====\n\n{text}\n");
         }
         Ok(prompt)
@@ -364,24 +364,70 @@ Your answer is one JSON object and nothing else:
         words.into()
     }
 
-    fn log(&self) -> String {
-        let mut text = String::from("The newest entries first. NEW marks what you haven't read.\n");
-        for entry in self.log.iter().rev() {
-            let new = entry.seq > self.mission.read_to;
+    /// The read position can advance past the whole page. Show every unread entry
+    /// in order, and never charge the person's unread words against the limit.
+    fn log(&self, mut room: usize) -> String {
+        // Keep at least a few words even on pages with many extra chat entries.
+        const MIN_REPORT: usize = 16;
+        let start = self.log.partition_point(|e| e.seq <= self.mission.read_to);
+        let (old, unread) = self.log.split_at(start);
+        let mut left = unread.iter().filter(|e| e.author != Author::Person).count();
+        let mut text = String::from(
+            "NEW marks unread entries, oldest first. Earlier context follows, newest first.\n",
+        );
+        room = room.saturating_sub(text.len());
+        let mut shortened = 0;
+        for (i, entry) in unread.iter().chain(old.iter().rev()).enumerate() {
+            let new = i < unread.len();
+            let mark = if new { "NEW " } else { "" };
+            let seq = entry.seq;
+            let at = (self.clock)(entry.at);
+            let by = self.author(entry);
+            let kind = word(&entry.kind);
+            let mut header = format!("\n{mark}{seq}, {at}, {by}, {kind}:\n");
+            if new && entry.author == Author::Person {
+                let _ = writeln!(text, "{header}{}", entry.text);
+                continue;
+            }
             let words = match entry.kind {
-                // The whole brief is in its own file.
-                EntryKind::Brief => "(a new brief)".into(),
-                _ => cut(&entry.text, if new { NEW } else { OLD }),
+                EntryKind::Brief => "(a new brief)",
+                _ => entry.text.trim(),
             };
-            let _ = write!(
-                text,
-                "\n{}{}, {}, {}, {}:\n{words}\n",
-                if new { "NEW " } else { "" },
-                entry.seq,
-                (self.clock)(entry.at),
-                self.author(entry),
-                word(&entry.kind),
-            );
+            let limit = if new {
+                let share = room / left;
+                left -= 1;
+                // On a crowded page leave out the timestamp before cutting into the report.
+                if share < header.len() + 1 + words.len().min(MIN_REPORT) {
+                    header = format!("\nNEW {seq}, {by}, {kind}:\n");
+                }
+                share
+                    .saturating_sub(header.len() + 1)
+                    .clamp(MIN_REPORT, NEW)
+            } else {
+                OLD
+            };
+            if !new && header.len() + words.len().min(limit) + 1 > room {
+                let omitted = self.log.len() - i;
+                let noun = if omitted == 1 { "entry" } else { "entries" };
+                let _ = writeln!(text, "\nVapor left out {omitted} earlier log {noun}.");
+                break;
+            }
+            let before = text.len();
+            text.push_str(&header);
+            if words.len() > limit {
+                shortened += 1;
+                let end = words.floor_char_boundary(limit - '…'.len_utf8());
+                text.push_str(&words[..end]);
+                text.push('…');
+            } else {
+                text.push_str(words);
+            }
+            text.push('\n');
+            room = room.saturating_sub(text.len() - before);
+        }
+        if shortened > 0 {
+            let noun = if shortened == 1 { "entry" } else { "entries" };
+            let _ = writeln!(text, "\nVapor shortened {shortened} log {noun}.");
         }
         text
     }

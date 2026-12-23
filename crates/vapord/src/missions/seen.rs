@@ -221,9 +221,17 @@ fn opencode(task: &TaskRecord) -> bool {
 }
 
 fn doing(task: &TaskRecord, since: Secs, opencode: bool) -> Doing {
+    let reason = |fallback: &str| match task.headline.trim().trim_end_matches('.') {
+        "" => fallback.to_owned(),
+        why => why.to_owned(),
+    };
     let how = match (ended(task), task.state) {
         (Some(Ended::Closed), _) => How::Person,
         (Some(Ended::GroupClosed), _) => How::Group,
+        // A failed resume keeps the lost marker so the conversation can be reopened.
+        (_, TaskState::Failed) if task.session_id.is_none() => {
+            How::LaunchFailed(reason("its client didn't start"))
+        }
         (Some(Ended::Lost), _) => How::Lost,
         // TaskStore keeps the exit status in the headline. OpenCode reports an interrupt
         // when the person cancels setup. Leave the worker closed, but don't archive a
@@ -234,13 +242,7 @@ fn doing(task: &TaskRecord, since: Secs, opencode: bool) -> Doing {
                 _ => How::Person,
             }
         }
-        (_, TaskState::Failed) => {
-            let why = task.headline.trim().trim_end_matches('.');
-            How::Crashed(match why {
-                "" => "its client ended with an error".into(),
-                why => why.into(),
-            })
-        }
+        (_, TaskState::Failed) => How::Crashed(reason("its client ended with an error")),
         (Some(Ended::Exited), _) | (None, TaskState::Exited) => How::Quit,
         (None, state) => {
             return match (task.attention.as_ref().map(|a| a.kind), state) {
@@ -283,6 +285,30 @@ mod tests {
     use std::fs;
     use vapor_proto::AccountReadiness;
     use vapor_providers::claude::slug_for_cwd;
+
+    #[test]
+    fn a_failed_start_or_resume_is_distinct_from_losing_a_running_session() {
+        use vapor_proto::{LOST_FACET, RESUME_FACET, SessionId};
+
+        let mut task = task("m-1-w1");
+        task.state = TaskState::Failed;
+        task.headline = "No client started.".into();
+        let failed = Doing::Closed(How::LaunchFailed("No client started".into()));
+        assert_eq!(doing(&task, 0, false), failed);
+        assert_eq!(doing(&task, 0, true), failed);
+
+        task.facets
+            .insert(RESUME_FACET.into(), json!({"id": "old"}));
+        task.facets.insert(LOST_FACET.into(), json!({"at": 1}));
+        assert_eq!(ended(&task), Some(Ended::Lost));
+        assert_eq!(doing(&task, 0, false), failed);
+
+        task.session_id = Some(SessionId("attached".into()));
+        assert_eq!(doing(&task, 0, false), Doing::Closed(How::Lost));
+        task.facets.remove(LOST_FACET);
+        let crash = doing(&task, 0, false);
+        assert!(matches!(crash, Doing::Closed(How::Crashed(_))));
+    }
 
     #[test]
     fn canceling_opencode_setup_stops_the_worker_without_credit_or_retry() {

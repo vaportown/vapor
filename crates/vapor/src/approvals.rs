@@ -37,7 +37,7 @@ use vapor_proto::{
 };
 pub use vapor_providers::judge::{ApprovalMode, ApprovalSettings, DEFAULT_MODE};
 use vapor_providers::judge::{ReviewFailure, ReviewResult};
-use vapor_store::local_health::{ReviewCause, UnreadableReason};
+use vapor_vt::approval::DisplayLimit;
 use vapor_vt::{ApprovalKind, ApprovalRequest, FolderStep};
 
 use crate::autopilot::{Pace, TermModes};
@@ -245,6 +245,22 @@ impl std::fmt::Debug for DeferredPrompt {
     }
 }
 
+/// Why a request waits for the person. It chooses the sentence the person reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewCause {
+    Disabled,
+    ReviewOnly,
+    FixedRule,
+    Unreadable,
+    JudgeAsked,
+    JudgeUnavailable,
+    JudgeTimeout,
+    DeliveryFailed,
+    ClientIgnored,
+    RepeatedRequest,
+    PersonTookOver,
+}
+
 #[derive(Debug)]
 struct Pending {
     request: ApprovalRequest,
@@ -268,7 +284,6 @@ struct Pending {
     checking: Option<readings::Flight>,
     deferred: Option<DeferredPrompt>,
     confirmation: Confirmation,
-    answer_expired: bool,
 }
 
 /// A clipped frame or a different set of choices cannot prove that the
@@ -572,7 +587,7 @@ impl Approver {
         self.mode
     }
 
-    pub(crate) const fn effective_mode(&self) -> ApprovalMode {
+    const fn effective_mode(&self) -> ApprovalMode {
         if self.session_enabled {
             self.mode
         } else {
@@ -604,12 +619,6 @@ impl Approver {
                     .saturating_sub(visible_for)
                     <= self.pace.answer_grace
             })
-    }
-
-    pub(crate) fn answer_expired(&self, id: &str) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|pending| pending.record.approval_id == id && pending.answer_expired)
     }
 
     /// Apply the person's current master switch without widening the launch policy.
@@ -1015,19 +1024,12 @@ impl Approver {
         self.menu.input_at_start
     }
 
-    // A fixed observation can travel to local Health without copying the
-    // request, rationale, or judge. Never attribute it to the next request.
+    #[cfg(test)]
     pub(crate) fn review_cause(&self, id: &str) -> Option<ReviewCause> {
         self.current
             .as_ref()
             .filter(|p| p.record.approval_id == id)
             .and_then(|p| p.cause)
-    }
-
-    pub(crate) fn unreadable_reason(&self, id: &str) -> Option<UnreadableReason> {
-        let pending = self.current.as_ref()?;
-        (pending.record.approval_id == id && pending.cause == Some(ReviewCause::Unreadable))
-            .then(|| pending.unreadable_reason())
     }
 
     /// One observation. `reading` is the request on screen now, `at_prompt` whether the
@@ -1579,7 +1581,6 @@ impl Approver {
             checking: None,
             deferred: None,
             confirmation: Confirmation::NotOffered,
-            answer_expired: false,
         };
         let mut judge = None;
         if phase == Phase::Checking && !readings::large(&pending.request) {
@@ -1652,27 +1653,16 @@ impl Approver {
 }
 
 impl Pending {
-    fn unreadable_reason(&self) -> UnreadableReason {
-        use vapor_vt::approval::DisplayLimit;
-        match self.request.display_limit() {
-            Some(DisplayLimit::WrappedCommand) => UnreadableReason::WrapLimit,
-            Some(DisplayLimit::HiddenLines) => UnreadableReason::HiddenLines,
-            None => UnreadableReason::Other,
-        }
-    }
-
     fn notice(&self) -> &'static str {
         match self.cause {
-            Some(ReviewCause::Unreadable) => match self.unreadable_reason() {
-                UnreadableReason::WrapLimit => {
+            Some(ReviewCause::Unreadable) => match self.request.display_limit() {
+                Some(DisplayLimit::WrappedCommand) => {
                     "Line breaks could change the command. Review it in the session."
                 }
-                UnreadableReason::HiddenLines => {
+                Some(DisplayLimit::HiddenLines) => {
                     "Codex hid part of the request. Review it in the session."
                 }
-                UnreadableReason::Other | UnreadableReason::Unmeasured => {
-                    "Vapor could not verify the request. Review it in the session."
-                }
+                None => "Vapor could not verify the request. Review it in the session.",
             },
             Some(ReviewCause::JudgeTimeout) => "Review timed out. Decide in the session.",
             Some(ReviewCause::JudgeUnavailable) => "Review unavailable. Decide in the session.",
@@ -1777,7 +1767,6 @@ impl Pending {
             }
             _ => return None,
         };
-        self.answer_expired = self.phase == Phase::Approving;
         self.cause = Some(cause);
         self.stop_review();
         self.phase = if matches!(self.phase, Phase::PersonTook(_)) {
@@ -2763,11 +2752,6 @@ mod tests {
             let pending = rig.approver.current.as_mut().unwrap();
             pending.cause = Some(cause);
             pending.record.rationale = Some("private-review".into());
-            let id = &step.records.last().unwrap().approval_id;
-            assert_eq!(
-                rig.approver.unreadable_reason(id),
-                (cause == ReviewCause::Unreadable).then_some(UnreadableReason::Other)
-            );
             assert_eq!(rig.approver.waiting_on_person().as_deref(), Some(expected));
         }
     }
@@ -2790,15 +2774,13 @@ mod tests {
             .map(|i| format!("  {}{i}", "word".repeat(22)))
             .collect::<Vec<_>>()
             .join("\n");
-        for (details, reason, expected) in [
+        for (details, expected) in [
             (
                 wrapped.as_str(),
-                UnreadableReason::WrapLimit,
                 "Line breaks could change the command. Review it in the session.",
             ),
             (
                 "  [… 21 lines] ⌃g view all",
-                UnreadableReason::HiddenLines,
                 "Codex hid part of the request. Review it in the session.",
             ),
         ] {
@@ -2809,14 +2791,10 @@ mod tests {
             assert!(step.judge.is_none() && step.keys.is_none());
             assert_eq!(step.records.last().unwrap().state, ApprovalState::Escalated);
             assert_eq!(rig.approver.waiting_on_person().as_deref(), Some(expected));
-            let id = &step.records.last().unwrap().approval_id;
-            assert_eq!(rig.approver.unreadable_reason(id), Some(reason));
-            assert_eq!(rig.approver.unreadable_reason("other"), None);
             rig.prompt = true;
             let end = rig.at(200, None, None);
             assert_eq!(end.records.last().unwrap().state, ApprovalState::Withdrawn);
             assert!(rig.approver.waiting_on_person().is_none());
-            assert_eq!(rig.approver.unreadable_reason(id), None);
         }
     }
 
@@ -3067,7 +3045,6 @@ mod tests {
             let end = offered + Duration::from_secs(3);
             let handoff = rig.approver.incomplete(end, 1_003).unwrap();
             assert_eq!(handoff.state, ApprovalState::Escalated);
-            assert_eq!(rig.approver.answer_expired(&handoff.approval_id), !written);
             assert_eq!(
                 rig.approver.review_cause(&handoff.approval_id),
                 Some(ReviewCause::DeliveryFailed)
@@ -3125,7 +3102,6 @@ mod tests {
             rig.approver.review_cause(&id),
             Some(ReviewCause::JudgeTimeout)
         );
-        assert!(!rig.approver.answer_expired(&id));
         assert!(rig.at(5_100, Some(&r), None).keys.is_none());
     }
 
@@ -3948,7 +3924,6 @@ mod tests {
         let due = rig.frame(3_020, Some(&menu), 0);
         assert!(due.keys.is_none());
         assert_eq!(due.records.len(), 1);
-        assert!(rig.approver.answer_expired(&due.records[0].approval_id));
         assert!(rig.approver.waiting_on_person().is_some());
     }
 
@@ -4576,8 +4551,6 @@ mod tests {
         // Past the grace it is left to the person, as an Enter the client ignored would be.
         assert!(rig.approver.written_answer().is_none());
         let escalated = rig.at(3_400, Some(&r), None).records;
-        assert!(rig.approver.answer_expired(&escalated[0].approval_id));
-        assert!(!rig.approver.answer_expired("different"));
         assert_eq!(escalated.len(), 1);
         assert_eq!(escalated[0].state, ApprovalState::Escalated);
         assert_eq!(
@@ -5332,7 +5305,6 @@ mod tests {
         let (written_id, _) = rig.approver.written_answer().unwrap();
         assert_eq!(written_id, id);
         let stuck = rig.at(400 + 3_500, Some(&r), None);
-        assert!(!rig.approver.answer_expired(&id));
         assert_eq!(stuck.records[0].state, ApprovalState::Escalated);
         assert_eq!(
             rig.approver.review_cause(&id),

@@ -169,6 +169,68 @@ fn a_step_worked_out_before_somebody_wrote_changes_nothing() {
 }
 
 #[test]
+fn a_turn_gets_the_oldest_unread_entries_and_every_decision_in_its_snapshot() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let add = |author, kind, text| {
+        db.add_to_mission(&id, &line(author, kind, text), NOW)
+            .unwrap()
+    };
+    let words = "Keep this. ".repeat(1000) + "Stop here.";
+    add(Author::Person, EntryKind::Note, &words);
+    for _ in 0..200 {
+        add(Author::Worker, EntryKind::Note, "Working.");
+    }
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW).unwrap();
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW).unwrap();
+    db.set_mission(HOST, &id, MissionAct::Reopen, NOW).unwrap();
+    let through = add(Author::Person, EntryKind::Answer, "Wait.");
+    let late = add(Author::Person, EntryKind::Answer, "Go ahead.");
+    let seen = db.managed_missions().unwrap().pop().unwrap();
+    assert_eq!(seen.unread.last().unwrap().seq, late);
+    let log = db.mission_turn_log(&seen, through, 40).unwrap();
+    assert_eq!(log[1].text, words);
+    let numbers: Vec<_> = log.iter().map(|e| e.seq).collect();
+    assert_eq!(numbers, (1..=200).chain(203..=through).collect::<Vec<_>>());
+    assert_eq!(db.mission_log(&id, 1).unwrap()[0].seq, late);
+}
+
+#[test]
+fn a_workers_latest_result_is_visible_even_beyond_the_unread_page() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let mut result = line(Author::Worker, EntryKind::Result, "Done.");
+    result.session = Some("worker".into());
+    for _ in 0..200 {
+        db.add_to_mission(&id, &line(Author::Worker, EntryKind::Note, "Working."), NOW)
+            .unwrap();
+    }
+    let through = db.add_to_mission(&id, &result, NOW).unwrap();
+    let latest = db.add_to_mission(&id, &result, NOW).unwrap();
+    let seen = db.managed_mission(&id).unwrap().unwrap();
+    assert_eq!(seen.unread.len(), 201);
+    assert_eq!(seen.unread[199].seq, 200);
+    assert_eq!(seen.unread[200].seq, latest);
+    let log = db.mission_turn_log(&seen, through, 40).unwrap();
+    assert_eq!(log.last().unwrap().seq, through);
+}
+
+#[test]
+fn later_writes_cannot_displace_entries_from_a_turn() {
+    let db = store();
+    let mission = start(&db, "a");
+    assert!(db.step_mission(HOST, &step(&mission), NOW).unwrap());
+    let id = &mission.id;
+    let note = line(Author::Worker, EntryKind::Note, "Working.");
+    let through = db.add_to_mission(id, &note, NOW).unwrap();
+    db.add_to_mission(id, &note, NOW).unwrap();
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    db.add_to_mission(id, &note, NOW).unwrap();
+    let log = db.mission_turn_log(&seen, through, 2).unwrap();
+    assert_eq!(log.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+}
+
+#[test]
 fn a_step_is_stored_whole_or_not_at_all() {
     let db = store();
     let (one, two) = (start(&db, "a"), start(&db, "b"));
@@ -372,6 +434,180 @@ fn the_manager_reads_its_open_questions_as_it_asked_them() {
 }
 
 #[test]
+fn an_unknown_log_entry_stops_only_its_mission_until_it_can_be_read() {
+    for column in ["author", "kind"] {
+        let db = store();
+        let bad = start(&db, "a");
+        let good = start(&db, "b");
+        let id = bad.id.as_str();
+        let note = line(Author::Person, EntryKind::Note, "Wait for my decision.");
+        db.add_to_mission(id, &note, NOW).unwrap();
+        db.add_to_mission(id, &line(Author::Vapor, EntryKind::Note, "Later."), NOW)
+            .unwrap();
+        let before = db.managed_mission(id).unwrap().unwrap();
+        let change = |value: &str| {
+            db.write_missions(|conn| {
+                conn.execute(
+                    &format!("UPDATE mission_log SET {column}=?2 WHERE mission_id=?1 AND seq=2"),
+                    &[id.into(), value.into()],
+                )
+            })
+            .unwrap();
+        };
+        change("unknown");
+        let managed = db.managed_missions().unwrap();
+        assert_eq!(managed.len(), 1);
+        assert_eq!(managed[0].mission, good);
+        assert!(db.step_mission(HOST, &step(&good), NOW).unwrap());
+        assert!(db.managed_mission(id).is_err());
+        assert!(db.step_mission(HOST, &step(&before.mission), NOW).is_err());
+
+        // The bad entry is older than the preview, even when no log was requested.
+        for lines in [0, 1, 12] {
+            let list = db.list_missions(None, lines).unwrap();
+            assert_eq!(list.len(), 2);
+            let stuck = list.iter().find(|m| m.mission.id == id).unwrap();
+            assert_eq!(stuck.mission.status, Status::Paused);
+            assert_eq!(stuck.mission.check_at, None);
+            assert!(stuck.mission.status_line.contains("log entry 2"));
+            let other = list.iter().find(|m| m.mission.id == good.id).unwrap();
+            assert_eq!(other.mission.status, Status::Active);
+        }
+        let log = db.mission_log(id, 3).unwrap();
+        assert_eq!(log[1].text, note.text);
+        assert_eq!(log[1].author, Author::Vapor);
+        assert_eq!(log[1].kind, EntryKind::Note);
+        change(if column == "author" { "person" } else { "note" });
+        assert_eq!(db.managed_mission(id).unwrap().unwrap(), before);
+        assert_eq!(db.managed_missions().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn a_broken_log_cannot_hide_a_decision_or_keep_the_manager_rereading_it() {
+    let db = store();
+    let bad = start(&db, "a");
+    let good = start(&db, "b");
+    assert!(db.step_mission(HOST, &step(&bad), NOW).unwrap());
+    let answer = line(Author::Person, EntryKind::Answer, "Wait.");
+    db.add_to_mission(&bad.id, &answer, NOW).unwrap();
+    let before = db.managed_mission(&bad.id).unwrap().unwrap();
+    let mut ahead = step(&before.mission);
+    ahead.read_to += 1;
+    assert!(db.step_mission(HOST, &ahead, NOW).is_err());
+    let change = |sql: &str| {
+        db.write_missions(|conn| conn.execute(sql, &[bad.id.as_str().into()]))
+            .unwrap();
+    };
+    for (damage, repair) in [
+        (
+            "UPDATE mission_log SET seq=3 WHERE mission_id=?1 AND seq=2",
+            "UPDATE mission_log SET seq=2 WHERE mission_id=?1 AND seq=3",
+        ),
+        (
+            "UPDATE mission_log SET text=x'FF' WHERE mission_id=?1 AND seq=2",
+            "UPDATE mission_log SET text='Wait.' WHERE mission_id=?1 AND seq=2",
+        ),
+        (
+            "UPDATE missions SET read_to=3 WHERE id=?1",
+            "UPDATE missions SET read_to=1 WHERE id=?1",
+        ),
+        (
+            "UPDATE missions SET read_to='unknown' WHERE id=?1",
+            "UPDATE missions SET read_to=1 WHERE id=?1",
+        ),
+    ] {
+        change(damage);
+        let managed = db.managed_missions().unwrap();
+        assert_eq!(managed.len(), 1, "{damage}");
+        assert_eq!(managed[0].mission, good);
+        assert!(db.step_mission(HOST, &step(&before.mission), NOW).is_err());
+        let shown = db.list_missions(Some(&bad.id), 1).unwrap();
+        assert_eq!(shown[0].mission.status, Status::Paused);
+        assert!(shown[0].mission.status_line.contains("log"));
+        change(repair);
+        assert_eq!(db.managed_mission(&bad.id).unwrap().unwrap(), before);
+    }
+}
+
+#[test]
+fn a_worker_still_counts_in_its_folder_when_its_mission_is_blocked() {
+    let db = store();
+    let owner = start(&db, "owner");
+    let neighbor = start(&db, "neighbor");
+    let mut working = step(&owner);
+    working.busy = true;
+    working.manager = r#"{"workers":[{"session":"m-w1"}]}"#.into();
+    assert!(db.step_mission(HOST, &working, NOW).unwrap());
+    db.set_mission(HOST, &owner.id, MissionAct::Pause, NOW)
+        .unwrap();
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE mission_log SET kind='unknown' WHERE mission_id=?1 AND seq=2",
+            &[owner.id.as_str().into()],
+        )
+    })
+    .unwrap();
+
+    assert!(db.managed_mission(&owner.id).is_err());
+    assert_eq!(
+        db.other_mission_managers(&neighbor).unwrap(),
+        [working.manager]
+    );
+    let elsewhere = Edit {
+        folder: Some("/src/elsewhere".into()),
+        ..Edit::default()
+    };
+    let moved = db
+        .edit_mission(&neighbor.id, &elsewhere, Author::Person, None, NOW)
+        .unwrap();
+    assert!(db.other_mission_managers(&moved).unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_mission_row_does_not_hide_its_neighbors() {
+    let db = store();
+    let bad = start(&db, "a");
+    let good = start(&db, "b");
+    let newer = start(&db, "c");
+    // The CHECK requires a time, but SQLite accepts nonnumeric text here.
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE missions SET check_at='unknown' WHERE id=?1",
+            &[bad.id.as_str().into()],
+        )?;
+        // Simulate a newer schema that permits another status.
+        conn.exec_batch("PRAGMA ignore_check_constraints=ON")?;
+        conn.execute(
+            "UPDATE missions SET status='unknown',busy=1 WHERE id=?1",
+            &[newer.id.as_str().into()],
+        )?;
+        conn.exec_batch("PRAGMA ignore_check_constraints=OFF")
+    })
+    .unwrap();
+    let managed = db.managed_missions().unwrap();
+    assert_eq!(managed.len(), 1);
+    assert_eq!(managed[0].mission, good);
+    assert_eq!(db.other_mission_managers(&good).unwrap().len(), 2);
+    let list = db.list_missions(None, 12).unwrap();
+    assert_eq!(list.len(), 3);
+    let stuck = list.iter().find(|m| m.mission.id == bad.id).unwrap();
+    assert_eq!(stuck.mission.status, Status::Paused);
+    assert!(stuck.mission.status_line.contains("next check"));
+    let unknown = list.iter().find(|m| m.mission.id == newer.id).unwrap();
+    assert_eq!(unknown.mission.status, Status::Paused);
+    assert!(unknown.mission.status_line.contains("status"));
+    assert_eq!(db.mission_records().unwrap().len(), 3);
+    let mut next = step(&good);
+    next.messages.push((newer.id, "Please test it.".into()));
+    assert!(db.step_mission(HOST, &next, NOW).unwrap());
+    assert_eq!(
+        db.mission_log(&good.id, 1).unwrap()[0].kind,
+        EntryKind::Problem
+    );
+}
+
+#[test]
 fn the_list_has_the_newest_lines_of_each_log() {
     let db = store();
     let (one, two) = (start(&db, "a"), start(&db, "b"));
@@ -400,6 +636,48 @@ fn answer(db: &VaporStore, row: &NotificationRow, action: &str, said: Option<&st
     db.notification_step(by_vapor(HOST, NOW + 9), &row.id, &answer)
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn only_a_choice_on_this_missions_question_carries_a_control_key() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let mut ask = question("manager");
+    ask.choices = vec!["Try again now".into(), "Pause the mission".into()];
+    let own = question_key(id, &ask.key);
+    let other = question_key("other", &ask.key);
+    let cases = [
+        (own.as_str(), "reply"),
+        (other.as_str(), "choose"),
+        ("session/w1/ask/manager", "choose"),
+        (own.as_str(), "choose"),
+    ];
+    for (i, (key, action)) in cases.into_iter().enumerate() {
+        db.open_notification(
+            by_vapor(HOST, NOW),
+            &format!("ntf_{i}"),
+            key,
+            ask.content(id),
+        )
+        .unwrap()
+        .unwrap();
+        let row = db.unresolved_notification(key).unwrap().unwrap();
+        answer(&db, &row, action, Some("Pause the mission"));
+    }
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    let answers = &seen.unread[1..];
+    assert_eq!(answers.len(), 4);
+    assert!(answers.iter().all(|e| e.text == answers[0].text));
+    assert!(answers[..3].iter().all(|e| e.key.is_none()));
+    assert_eq!(
+        answers[3].key.as_deref(),
+        Some(r#"["manager","Pause the mission"]"#)
+    );
+    assert_eq!(
+        db.mission_log(id, 1).unwrap()[0].key.as_deref(),
+        Some("ntf_3")
+    );
 }
 
 #[test]
@@ -442,6 +720,48 @@ fn an_answer_is_kept_when_there_is_no_mission_to_tell() {
         answer(&db, &row, "choose", Some("SQLite"));
     }
     assert!(open_questions(&db).is_empty());
+}
+
+#[test]
+fn an_unreadable_schedule_does_not_block_a_workers_question_or_its_answer() {
+    let db = store();
+    let mission = start(&db, "a");
+    let id = &mission.id;
+    let worker = "m-w1";
+    db.upsert_task(&session(id, Role::Worker, worker)).unwrap();
+    let mut content = question("db").content(id);
+    content.refs.session = Some(worker.into());
+    let key = "session/m-w1/ask/db";
+    db.open_notification(by_vapor(HOST, NOW), "ntf_worker", key, content)
+        .unwrap()
+        .unwrap();
+
+    let set_check = |at: SqlVal| {
+        db.write_missions(|conn| {
+            conn.execute(
+                "UPDATE missions SET check_at=?2 WHERE id=?1",
+                &[id.as_str().into(), at],
+            )
+        })
+        .unwrap();
+    };
+    set_check("unknown".into());
+    assert!(db.managed_mission(id).is_err());
+    db.sync_session_needs(by_vapor(HOST, NOW), worker, None, true)
+        .unwrap();
+    let row = db.unresolved_notification(key).unwrap().unwrap();
+    answer(&db, &row, "choose", Some("SQLite"));
+    assert!(open_questions(&db).is_empty());
+    assert!(db.managed_mission(id).is_err());
+
+    set_check(mission.check_at.unwrap().into());
+    let seen = db.managed_mission(id).unwrap().unwrap();
+    let [_, answer] = seen.unread.as_slice() else {
+        panic!("expected the brief and one answer");
+    };
+    assert_eq!(answer.kind, EntryKind::Answer);
+    assert_eq!(answer.text, "Which database?\n\nAnswer: SQLite");
+    assert_eq!(answer.session.as_deref(), Some(worker));
 }
 
 #[test]

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 //! What telemetry remembers between runs on this machine, in
-//! `<state>/telemetry/state.json`: the last day each app counted as active, the user
-//! id already linked with `$identify`, and vapor.town's last `/t/config` answer.
+//! `<state>/telemetry/state.json`: the last day each app counted as active, and
+//! vapor.town's last `/t/config` answer.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,30 +25,14 @@ pub struct RemoteConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LocalState {
-    /// The install id `daily` and `identified` belong to; a new id starts them over.
+    /// The install id `daily` belongs to; a new id starts it over.
     #[serde(default)]
     pub install_id: Option<String>,
     /// App name to the last UTC day it recorded `app_daily_active`.
     #[serde(default)]
     pub daily: BTreeMap<String, String>,
-    /// The vapor.town user id `$identify` was sent for.
-    #[serde(default)]
-    pub identified: Option<String>,
     #[serde(default)]
     pub remote: Option<RemoteConfig>,
-    /// The device credential vapor.town rejected (revoked, or the account deleted).
-    /// While `cloud.json` still holds it, events stay anonymous. Kept across install
-    /// ids.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rejected: Option<Rejected>,
-}
-
-/// A rejected device credential: the user id it named and a digest of its token (the
-/// token itself is never stored).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rejected {
-    pub user: String,
-    pub token_sha256: String,
 }
 
 fn path(dir: &Path) -> PathBuf {
@@ -56,8 +40,8 @@ fn path(dir: &Path) -> PathBuf {
 }
 
 impl LocalState {
-    /// The state for `install_id`; another install id's day marks and identity are
-    /// dropped, the remote answer kept.
+    /// The state for `install_id`; another install id's day marks are dropped, the
+    /// remote answer kept.
     pub fn load(dir: &Path, install_id: &str) -> Self {
         let mut state: Self = std::fs::read(path(dir))
             .ok()
@@ -65,7 +49,6 @@ impl LocalState {
             .unwrap_or_default();
         if state.install_id.as_deref() != Some(install_id) {
             state.daily.clear();
-            state.identified = None;
             state.install_id = Some(install_id.to_owned());
         }
         state
@@ -77,14 +60,6 @@ impl LocalState {
             .ok()
             .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
             .and_then(|s| s.remote)
-    }
-
-    /// The rejected credential alone, whatever install it was stored under.
-    pub fn load_rejected(dir: &Path) -> Option<Rejected> {
-        std::fs::read(path(dir))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
-            .and_then(|s| s.rejected)
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
@@ -144,13 +119,12 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        let mut s = LocalState::load(&dir, "a");
-        s.daily.insert("vapord".into(), "2026-12-09".into());
-        s.identified = Some("u1".into());
-        s.save(&dir).unwrap();
+        // Version 0.7.84 also kept who was signed in to vapor.town.
+        let old = br#"{"install_id":"a","daily":{"vapord":"2026-12-09"},"identified":"u1",
+            "remote":null,"rejected":{"user":"u0","token_sha256":"00"}}"#;
+        fsutil::write_private_atomic(&path(&dir), old).unwrap();
         assert_eq!(LocalState::load(&dir, "a").daily.len(), 1);
-        let other = LocalState::load(&dir, "b");
-        assert!(other.daily.is_empty() && other.identified.is_none());
+        assert!(LocalState::load(&dir, "b").daily.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
