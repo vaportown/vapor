@@ -216,8 +216,11 @@ fn a_session_in_the_queue_waits_for_the_person() {
             mission: None,
             text: String::new(),
             detail: None,
+            held: None,
+            care: false,
             reply: vapor_proto::home::Reply::Text,
             since,
+            until: None,
             seen: String::new(),
         };
         let mut sessions = [shown("a")];
@@ -379,10 +382,7 @@ async fn a_changed_status_line_keeps_the_start_of_the_current_state_on_disk() {
 fn a_registration_shows_what_ran_without_changing_the_request() {
     use vapor_proto::dispatch::Launched;
     let mut task = task("one");
-    let wanted = Started {
-        family: Family::Opus,
-        effort: Some(Effort::Max),
-    };
+    let wanted = Started::new(Family::Opus, Some(Effort::Max));
     task.facets.insert(Started::FACET.into(), json!(wanted));
     let mut store = crate::tasks::TaskStore::new();
     store.upsert(task);
@@ -455,7 +455,7 @@ fn a_session_names_the_model_it_runs() {
         let session = session(&task, &Panes::of(None));
         (session.client, session.family, session.effort)
     };
-    let choice = |family, effort| serde_json::to_value(Started { family, effort }).unwrap();
+    let choice = |family, effort| serde_json::to_value(Started::new(family, effort)).unwrap();
     let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
     assert_eq!(
         runs(claude, "claude-opus-5-6", Value::Null),
