@@ -5023,6 +5023,41 @@ perl -0777 -e '
         );
     }
 
+    // [limit.wait] The replacement draws the pasted text as a label, and no word of it.
+    fn real_pty_rotation_sends_a_handoff_that_the_replacement_folds() {
+        let dir = unique_temp_dir("rotation-fold");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
+        write_executable_script(
+            &dir.join("mock_claude_b.sh"),
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  print $idle;
+  {PASTED_LINE}
+  $idle =~ s/❯ /❯ [Pasted text #1]/;
+  print $idle;
+  {SEPARATE_ENTER}
+  print $working, "\r\nFOLD_SENT";
+' '{idle}' '{working}'
+"#
+            ),
+        );
+        let (events, sink) = event_log();
+        let captured = run_blocked_handoff(&dir, ProviderKind::Claude, QUICK_STEP, None, sink);
+        assert!(captured.contains("FOLD_SENT"), "{captured}");
+        assert!(
+            !handoff_statuses(&events.lock().unwrap())
+                .iter()
+                .any(|(activity, _)| *activity == SessionActivity::NeedsYou)
+        );
+    }
+
     fn real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing() {
         let dir = unique_temp_dir("rotation-redraw");
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
@@ -9925,7 +9960,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         check_cross_provider_rotation(false, CodexStartup::Erased);
     }
 
-    fn real_pty_codex_paste_count_matching_the_handoff_gets_no_enter() {
+    fn real_pty_codex_paste_count_matching_the_handoff_gets_its_enter() {
         check_cross_provider_rotation(false, CodexStartup::PasteCount);
     }
 
@@ -10166,13 +10201,15 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                     )
                 }
                 CodexStartup::Erased | CodexStartup::PasteCount => {
-                    let draft = if startup == CodexStartup::PasteCount {
-                        r#"my $label = "[Pasted Content " . length($line) . " chars]";
-                           print "\033[2J\033[H› $label\r\n\r\n  GPT-6.3-Astra persistent · ~/src/demo\r\n";"#
+                    let (draft, keys) = if startup == CodexStartup::PasteCount {
+                        let draft = r#"my $label = "[Pasted Content " . length($line) . " chars]";
+                           print "\033[2J\033[H› $label\r\n\r\n  GPT-6.3-Astra persistent · ~/src/demo\r\n";"#;
+                        (draft, 1)
                     } else {
-                        r#"print "\033[2J\033[H>_ OpenAI Codex (v0.178.0)";
+                        let draft = r#"print "\033[2J\033[H>_ OpenAI Codex (v0.178.0)";
                            select undef, undef, undef, 0.20;
-                           print $empty;"#
+                           print $empty;"#;
+                        (draft, 0)
                     };
                     format!(
                         r#"perl -0777 -e '
@@ -10183,7 +10220,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                             {PASTED_LINE}
                             {draft}
                             my $read = sysread(STDIN, my $key, 1);
-                            exit 5 unless defined $read && $read == 0;
+                            exit 5 unless defined $read && $read == {keys};
+                            exit 6 unless !{keys} || $key eq "\r";
                         ' '{idle}' '{painted}' || exit $?"#
                     )
                 }
@@ -15573,7 +15611,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_codex_animated_logo_allows_one_paste_and_enter,
         real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
-        real_pty_codex_paste_count_matching_the_handoff_gets_no_enter,
+        real_pty_codex_paste_count_matching_the_handoff_gets_its_enter,
         real_pty_rebuilds_a_handoff_if_the_writer_opens_during_admission,
         real_pty_codex_refusal_yields_to_a_turn_in_the_reopened_log,
         real_pty_codex_warning_yields_to_a_turn_in_the_reopened_log,
@@ -15601,6 +15639,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
+        real_pty_rotation_sends_a_handoff_that_the_replacement_folds,
         real_pty_rotation_withholds_enter_while_the_replacement_is_redrawing,
         real_pty_claude_startup_redraw_waits_for_the_pasted_handoff,
         real_pty_antigravity_banner_redraw_waits_for_the_pasted_handoff,
