@@ -1270,6 +1270,109 @@ fn an_empty_other_field_stays_when_the_choices_disappear() {
     assert!(!draw(&queue, &now, WIDE).contains("still here"));
 }
 
+// [queue.changed] [queue.answer-once]
+#[test]
+fn an_answer_that_crosses_a_new_question_keeps_the_persons_words() {
+    let words = "What the old site called it";
+    for refusal_first in [false, true] {
+        let mut now = home([name()]);
+        let mut queue = entered(&now);
+        queue.paste(words, &now, &cx(WIDE));
+        let Did::And(Then::Ask(to)) = press(&mut queue, &now, &[Code::Enter]) else {
+            panic!("no answer went out");
+        };
+        let refuse = |queue: &mut Queue, now: &Home| {
+            let refused = HomeReply::Refused {
+                why: Refusal::Changed,
+                say: "It changed. Read it again.".into(),
+            };
+            let said = say("Name the new page: It changed. Read it again.");
+            assert_eq!(queue.reply_to(&to, refused, now, &cx(WIDE)), said);
+        };
+        if refusal_first {
+            refuse(&mut queue, &now);
+            assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+        }
+        now.needs[0].seen = "2".into();
+        now.needs[0].from = "Name the tab".into();
+        now.needs[0].text = "What should the tab be called?".into();
+        queue.changed(&now, &cx(WIDE));
+        if !refusal_first {
+            refuse(&mut queue, &now);
+        }
+        let shown = draw(&queue, &now, WIDE);
+        assert!(shown.contains(words), "{shown}");
+        assert!(shown.contains("Name the new page") && shown.contains("Esc closes this."));
+        assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+        assert!(!queue.save().to_string().contains(words));
+        press(&mut queue, &now, &[Code::Esc]);
+        let shown = draw(&queue, &now, WIDE);
+        assert!(
+            shown.contains("Name the tab") && !shown.contains(words),
+            "{shown}"
+        );
+        assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+    }
+}
+
+// [queue.changed]
+#[test]
+fn a_late_refusal_never_replaces_another_finished_answer() {
+    let mut now = home([name()]);
+    let mut queue = entered(&now);
+    let send = |queue: &mut Queue, now: &Home, words| {
+        queue.paste(words, now, &cx(WIDE));
+        let Did::And(Then::Ask(to)) = press(queue, now, &[Code::Enter]) else {
+            panic!("no answer went out");
+        };
+        to
+    };
+    let page = send(&mut queue, &now, "Pages");
+    now.needs[0].seen = "2".into();
+    now.needs[0].from = "Name the tab".into();
+    queue.changed(&now, &cx(WIDE));
+    queue.enter(From::Above, &now, &cx(WIDE));
+    let tab = send(&mut queue, &now, "Tabs");
+    now.needs.clear();
+    queue.changed(&now, &cx(WIDE));
+
+    let refused = HomeReply::Refused {
+        why: Refusal::Changed,
+        say: "It changed.".into(),
+    };
+    queue.reply_to(&tab, refused.clone(), &now, &cx(WIDE));
+    queue.reply_to(&page, refused, &now, &cx(WIDE));
+    for (title, words) in [("Name the tab", "Tabs"), ("Name the new page", "Pages")] {
+        let shown = draw(&queue, &now, WIDE);
+        assert!(shown.contains(title) && shown.contains(words), "{shown}");
+        assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
+        press(&mut queue, &now, &[Code::Esc]);
+    }
+    assert!(draw(&queue, &now, WIDE).is_empty());
+}
+
+// [queue.person-answers] [queue.changed]
+#[test]
+fn a_late_refusal_waits_until_the_person_leaves_the_next_field() {
+    let next = need("tab", "Name the tab", "What name?", Reply::Text);
+    let now = home([name(), next]);
+    let mut queue = entered(&now);
+    queue.paste("Pages", &now, &cx(WIDE));
+    let Did::And(Then::Ask(to)) = press(&mut queue, &now, &[Code::Enter]) else {
+        panic!("no answer went out");
+    };
+    queue.paste("Ta", &now, &cx(WIDE));
+    let refused = HomeReply::Refused {
+        why: Refusal::Changed,
+        say: "It changed.".into(),
+    };
+    queue.reply_to(&to, refused, &now, &cx(WIDE));
+    queue.paste("bs", &now, &cx(WIDE));
+    assert!(draw(&queue, &now, WIDE).contains("_Tabs"));
+    queue.leave();
+    assert!(draw(&queue, &now, WIDE).contains("Pages"));
+}
+
 // [screen.guard]
 #[test]
 fn a_new_item_ignores_enter_and_taps_for_a_moment() {
