@@ -19,8 +19,8 @@ use vapor_proto::{AccountRecord, HandoffBundle, ProviderKind, PublicTurn, Sessio
 mod branches;
 mod inbox;
 pub use branches::{GoesOn, copied_for_login, goes_on};
-pub use inbox::Waiting;
 pub(crate) use inbox::{Inbox, arrived};
+pub use inbox::{WAITED, Waiting};
 
 const MAX_RECENT_TURNS: usize = 20;
 
@@ -875,6 +875,16 @@ pub struct BackgroundWork {
     pub run_id: Option<String>,
 }
 
+impl BackgroundWork {
+    /// Another agent, or a script that starts agents. Its result belongs to what was asked.
+    pub(crate) fn is_agent(&self) -> bool {
+        matches!(
+            self.kind,
+            BackgroundWorkKind::Agent | BackgroundWorkKind::Workflow
+        )
+    }
+}
+
 /// The most background work a handoff names.
 const MAX_BACKGROUND: usize = 20;
 
@@ -1025,13 +1035,23 @@ impl BackgroundTracker {
             }
             return;
         }
-        let (note, stopped) = (&record["attachment"], &record["toolUseResult"]);
+        let (note, result) = (&record["attachment"], &record["toolUseResult"]);
         // Some work ends without a notice of its own: the agent stopped it, or the client
         // lists it as done after it compacted the conversation.
-        if let Some(id) = stopped["task_id"].as_str()
-            && !stopped["task_type"].is_null()
+        if let Some(id) = result["task_id"].as_str()
+            && !result["task_type"].is_null()
         {
             self.end(id);
+        }
+        // A message wakes an agent up that had ended.
+        if let Some(id) = result["resumedAgentId"].as_str() {
+            self.ended.remove(id);
+            self.start(BackgroundWork {
+                kind: BackgroundWorkKind::Agent,
+                id: id.to_owned(),
+                name: None,
+                run_id: None,
+            });
         }
         if let Some(id) = note["taskId"].as_str()
             && has_ended(note["status"].as_str())
@@ -1062,7 +1082,6 @@ impl BackgroundTracker {
                     }
                 }
                 Some("tool_result") => {
-                    let result = &record["toolUseResult"];
                     let Some(kind) = block["tool_use_id"]
                         .as_str()
                         .and_then(|call| self.asked.remove(call))
@@ -1110,13 +1129,15 @@ impl BackgroundTracker {
                         .and_then(|(_, rest)| rest.split_once(&format!("</{tag}>")))
                         .map(|(value, _)| value.trim())
                 };
-                let Some(id) = field("task-id") else {
-                    continue;
-                };
                 let monitor_expired =
                     field("event").is_some_and(|event| event.contains("Monitor expired"));
                 if has_ended(field("status")) || monitor_expired {
-                    self.end(id);
+                    // A client that opens a conversation again names all the shells that ended
+                    // with the earlier one in a single notice.
+                    let ids = note.split("<status>").next().unwrap_or_default();
+                    for id in ids.split("<task-id>").skip(1) {
+                        self.end(id.split('<').next().unwrap_or_default().trim());
+                    }
                 }
             }
         }
@@ -1960,8 +1981,7 @@ impl ClaudeAdapter {
                 background = scanned.background;
                 staged_transcript_path = copy.map(|copy| copy.to_string_lossy().into_owned());
             } else {
-                let same_client = target_account.provider == ProviderKind::Claude;
-                background = Some(source.unread(same_client, &mut history));
+                background = Some(source.unread(&mut history));
             }
         }
 
@@ -3641,7 +3661,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_that_nobody_can_read_goes_on_only_in_the_client_that_wrote_it() {
+    fn a_handoff_that_nobody_could_fill_leaves_the_next_step_to_the_person() {
         let dir = test_dir();
         let gone = dir.join("gone.jsonl");
         let first = dir.join("first.jsonl");
@@ -3649,25 +3669,17 @@ mod tests {
         let row =
             serde_json::json!({"type": "user", "message": {"role": "user", "content": request}});
         fs::write(&first, format!("{row}\n")).unwrap();
-        let claude = claude_account("claude:dst", None);
-        let earlier = handoff_after(&first, &claude);
-        let mut codex = claude.clone();
-        codex.provider = ProviderKind::Codex;
-        for (target, waits) in [(claude, false), (codex, true)] {
-            // What an earlier handoff named is still known, also when nobody can read on.
-            for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
-                let bundle = second_handoff(&gone, &target, previous);
-                assert_eq!(bundle.active_prompt.as_deref(), known);
-                let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
-                assert!(turns.eq(known), "{:?}", bundle.recent_turns);
-                assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
-                assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
-                assert_eq!(
-                    crate::stage::is_recap_prompt(&bundle.continuation_prompt),
-                    waits
-                );
-                assert_eq!(crate::stage::left_unread(&bundle), waits);
-            }
+        let target = claude_account("claude:dst", None);
+        let earlier = handoff_after(&first, &target);
+        // What an earlier handoff named is still known, also when nobody can read on.
+        for (previous, known) in [(None, None), (Some(&earlier), Some(request))] {
+            let bundle = second_handoff(&gone, &target, previous);
+            assert_eq!(bundle.active_prompt.as_deref(), known);
+            let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+            assert!(turns.eq(known), "{:?}", bundle.recent_turns);
+            assert!(bundle.staged_transcript_path.is_none() && bundle.watermark.is_none());
+            assert!(bundle.continuation_prompt.contains(crate::stage::UNREAD));
+            assert!(crate::stage::left_unread(&bundle));
         }
     }
 

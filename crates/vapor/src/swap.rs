@@ -4521,7 +4521,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     Some(Err(_)) => 4,
                     _ => 0,
                 };
-                if active.provider == ProviderKind::Claude
+                if active.provider != ProviderKind::Codex
                     && looks > 0
                     && (misses < looks || transcript_failure_id.is_some())
                 {
@@ -4587,8 +4587,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             antigravity_limit_still_current(&tail, agy_limit.seen_ms)
                         })
                 {
-                    // After a late writer or a missing preview, only a complete
-                    // original step predating the refusal can justify a switch.
+                    // After a late writer or a missing preview, a step that is newer
+                    // than the refusal shows that the original went on by itself.
                     agy_limit.generation = None;
                     continue;
                 }
@@ -4618,8 +4618,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !agy_answer
                 });
                 // Nothing was cut off after an answer, even one from before this client. Only
-                // the request that this client was started with can still be missing in its file.
-                let finished = completed.is_some() || (was_answered && launch_request.is_none());
+                // the request that this client was started with can still be missing in its file,
+                // and the agents that the answer waits for end with their client.
+                let finished = (completed.is_some() || (was_answered && launch_request.is_none()))
+                    && !window.as_ref().is_some_and(|w| w.waits_for_agents());
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit
@@ -4713,13 +4715,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Only the original, still pending decision goes to the reviewer.
                     completed = Some(source);
                     stage::HandoffAction::Recap
-                } else if advisory_only
-                    || agy_answer
-                    || finished
-                    || !self.config.auto_continue
-                    || (active.provider == ProviderKind::Antigravity
-                        && pending.is_some_and(|p| p.action == stage::HandoffAction::Recap))
-                {
+                } else if advisory_only || agy_answer || finished || !self.config.auto_continue {
                     stage::HandoffAction::Recap
                 } else {
                     stage::HandoffAction::Resume
@@ -6017,20 +6013,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             };
             match next_action {
                 ContinueAction::Type(bytes) => {
-                    if !active.allows(&mut pending_output, |s| s.continue_turns)
-                        || !matches!(
-                            self.approval_control
-                                .if_current(policy, || active.send_turn(
-                                    &bytes,
-                                    &router,
-                                    input_at_detection
-                                )),
-                            Some(Ok(true))
-                        )
-                    {
-                        continuation.withheld();
-                    } else if bytes == b"\r" {
-                        continuation.submitted(seen);
+                    let sent = if active.allows(&mut pending_output, |s| s.continue_turns) {
+                        self.approval_control.if_current(policy, || {
+                            active.send_turn(&bytes, &router, input_at_detection)
+                        })
+                    } else {
+                        None
+                    };
+                    match sent {
+                        Some(Ok(true)) if bytes == b"\r" => continuation.submitted(seen),
+                        Some(Ok(true)) => {}
+                        Some(Ok(false)) | None => continuation.refused(),
+                        // Part of the text can be in the editor.
+                        Some(Err(_)) => continuation.withheld(),
                     }
                 }
                 ContinueAction::GaveUp(summary) => tracker.set_hold(Some(Status::needs_you(
@@ -6392,30 +6387,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 link.receive(&mut inbox);
                             }
                         }
-                        if inbox.holding()
-                            || !matches!(
-                                self.approval_control.if_current(policy, || {
-                                    active.send_turn_if(&bytes, || {
-                                        !router.has_draft() && followup_typing.current()
-                                    })
-                                }),
-                                Some(Ok(true))
-                            )
-                        {
+                        if inbox.holding() {
                             followup.withheld();
+                        } else {
+                            followup.written(self.approval_control.if_current(policy, || {
+                                active.send_turn_if(&bytes, || {
+                                    !router.has_draft() && followup_typing.current()
+                                })
+                            }));
                         }
                     }
                     FollowupAction::Enter => {
-                        if !matches!(
-                            self.approval_control.if_current(policy, || {
-                                active.send_turn_if(b"\r", || {
-                                    !router.has_draft() && followup_typing.current()
-                                })
-                            }),
-                            Some(Ok(true))
-                        ) {
-                            followup.withheld();
-                        }
+                        followup.written(self.approval_control.if_current(policy, || {
+                            active.send_turn_if(b"\r", || {
+                                !router.has_draft() && followup_typing.current()
+                            })
+                        }));
                     }
                 }
             }
@@ -7060,13 +7047,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Some(running) => NextConversation::Running(running.clone()),
                         None => NextConversation::AsNamed,
                     };
+                    // A handoff leaves to the person what nobody could read. A client that opens
+                    // the conversation itself knows it, and goes on.
+                    let unread = evidence.source.action == stage::HandoffAction::Resume
+                        && stage::left_unread(&handoff);
                     // A session that has nothing to do stays with its conversation.
-                    let work = !stage::is_recap_prompt(&handoff.continuation_prompt)
+                    let work = unread
+                        || !stage::is_recap_prompt(&handoff.continuation_prompt)
                         || !rotation.queued_prompts().is_empty()
                         || !evidence.waiting.is_empty()
                         || active.keeper.as_ref().is_some_and(|k| k.waits());
                     let same = matches!(next, NextConversation::Running(_));
-                    goes_on = same && evidence.source.previous.is_none();
+                    goes_on = same && (unread || evidence.source.previous.is_none());
                     let falls_back = work && same;
                     unopened.retain(|id| *id != lease.account_id);
                     self.next_conversation.replace(next);
@@ -7289,7 +7281,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         let dir = &self.config.handoff_dir;
                         let _ =
                             std::fs::remove_file(stage::handoff_json_path(dir, &bundle.handoff_id));
-                        let text = recap::go_on(&bundle);
+                        let text = recap::go_on(&bundle, evidence.source.action);
                         deliver_prompts.retain_mut(|prompt| {
                             let word_to_go_on = prompt.id.starts_with("continuation:");
                             if word_to_go_on && let Some(text) = &text {
@@ -13142,7 +13134,10 @@ mod tests {
             submission: Submission::Submitted,
         };
         let carry = || {
-            let window = read_limit_tail(reader.provider, &reader.active_path().unwrap()).unwrap();
+            let path = reader.active_path().unwrap();
+            // The first read of a long file happens on a thread, unless somebody waits for it.
+            let _ = vapor_providers::completed_turn::read_completed_turn(reader.provider, &path);
+            let window = read_limit_tail(reader.provider, &path).unwrap();
             pending.carry(&reader, true, window.for_automation())
         };
         // The client refused before it wrote the handoff down. The work still goes on.
@@ -13157,24 +13152,33 @@ mod tests {
             carry().is_none(),
             "do not replay the previous client's work"
         );
-        // Work that is longer than the part that was read is still work.
         let row = |mut step: serde_json::Value| {
             step["status"] = "DONE".into();
             step["created_at"] = "2026-01-01T00:00:00Z".into();
             format!("{step}\n")
         };
-        let mut log = row(serde_json::json!({
+        // The client puts a frame around what was typed.
+        let handoff = row(serde_json::json!({
             "type": "USER_INPUT", "source": "USER_EXPLICIT",
-            "content": typed_input::join_lines(&pending.bundle.continuation_prompt),
+            "content": format!(
+                "<USER_REQUEST>\n{}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe time.\n</ADDITIONAL_METADATA>",
+                typed_input::join_lines(&pending.bundle.continuation_prompt),
+            ),
         }));
+        let refused = row(serde_json::json!({
+            "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "quota exceeded",
+        }));
+        fs::write(&path, format!("{handoff}{refused}")).unwrap();
+        assert!(
+            matches!(carry(), Some((stage::HandoffAction::Resume, None))),
+            "the client did none of the work"
+        );
+        // Work that is longer than the part that was read is still work.
         let step = row(serde_json::json!({
             "type": "GENERIC", "source": "MODEL", "content": "made-up output ".repeat(400),
         }));
-        log.push_str(&step.repeat(5 * 1024 * 1024 / step.len()));
-        log.push_str(&row(serde_json::json!({
-            "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "quota exceeded",
-        })));
-        fs::write(&path, log).unwrap();
+        let work = step.repeat(5 * 1024 * 1024 / step.len());
+        fs::write(&path, format!("{handoff}{work}{refused}")).unwrap();
         assert!(carry().is_none(), "do not start the long work again");
         // Only a client without a file did nothing.
         assert!(pending.carry(&reader, true, None).is_none());

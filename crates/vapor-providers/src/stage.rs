@@ -656,14 +656,12 @@ pub struct HandoffSource<'a> {
 pub const UNREAD: &str = "Vapor could not read the earlier conversation. Only the last lines of its screen are in redacted_screen_tail.";
 
 impl HandoffSource<'_> {
-    /// The conversation can't be read. The client that wrote it knows it and goes on. Any other
-    /// one could only guess at the work, so it says what it sees and leaves the rest to the
-    /// person. The line that an earlier handoff typed into the conversation is still known, and
-    /// with it what the work was. Returns what the next agent is told about it.
-    pub(crate) fn unread(&mut self, same_client: bool, history: &mut HandoffHistory) -> String {
-        if !same_client {
-            self.action = HandoffAction::Recap;
-        }
+    /// The conversation can't be read. Who only gets the handoff could no more than guess at the
+    /// work, so it says what it sees and leaves the rest to the person. The line that an earlier
+    /// handoff typed into the conversation is still known, and with it what the work was. Returns
+    /// what the next agent is told about it.
+    pub(crate) fn unread(&mut self, history: &mut HandoffHistory) -> String {
+        self.action = HandoffAction::Recap;
         if let Some(previous) = self.previous {
             let text = vapor_core::typed_input::join_lines(&previous.continuation_prompt);
             let role = "user".into();
@@ -673,8 +671,8 @@ impl HandoffSource<'_> {
     }
 }
 
-/// Whether the work that was cut off waits for the person, because nobody could read what it
-/// was. See [`HandoffSource::unread`].
+/// Whether the handoff leaves the next step to the person, because nobody could read what the
+/// work was. A client that opens the conversation itself knows it, and goes on.
 #[must_use]
 pub fn left_unread(bundle: &HandoffBundle) -> bool {
     is_recap_prompt(&bundle.continuation_prompt)
