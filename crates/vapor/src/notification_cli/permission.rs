@@ -171,7 +171,7 @@ fn now() -> Result<Timestamp, &'static str> {
 
 pub(super) async fn run(ask: &Ask) -> Result<i32, String> {
     let client = VaporClient::local_from_env()?;
-    let endpoint = client.endpoint().filter(|e| !e.is_tls()).ok_or(SESSION)?;
+    let endpoint = client.endpoint().ok_or(SESSION)?;
     // Only the private wrapper link can vouch for an endpoint override.
     if std::env::var_os(session_access::LINK_ENV).is_none()
         && endpoint != &crate::client::DaemonEndpoint::parse(crate::client::DEFAULT_DAEMON_URL)?

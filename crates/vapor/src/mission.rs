@@ -491,31 +491,6 @@ fn entry(entry: &Entry, mission: &str, now: Secs) -> String {
     format!("{head}{}", text.collect::<String>())
 }
 
-// ---- For the old screen. This goes with it. ----
-
-pub fn request_id() -> Result<String, String> {
-    Ok(crate::shared::request_id())
-}
-
-pub async fn setup_session(_client: &VaporClient, _routing: bool) -> Result<String, String> {
-    Err("Choose Mission beside the prompt to start one.".into())
-}
-
-pub(crate) async fn chat(
-    _client: &VaporClient,
-    _question: &vapor_tui::app::mission_chat::Question,
-) -> vapor_tui::app::mission_chat::Delivery {
-    vapor_tui::app::mission_chat::Delivery::Rejected
-}
-
-pub(crate) mod edit {
-    use vapor_proto::missions::edit::{Reply, Request};
-
-    pub(crate) async fn send(_client: &crate::VaporClient, _request: &Request) -> Option<Reply> {
-        None
-    }
-}
-
 #[cfg(test)]
 #[path = "mission_tests.rs"]
 mod tests;

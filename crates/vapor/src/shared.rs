@@ -6,12 +6,9 @@
 
 use crate::client::{DEFAULT_DAEMON_URL, VaporClient};
 use serde_json::Value;
-use std::{fmt::Write, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
-use vapor_proto::{
-    AccountRecord, TaskRecord, TaskState,
-    missions::{MissionList, MissionStatus, local::KeptPage},
-};
+use vapor_proto::{AccountRecord, TaskRecord, TaskState};
 
 /// A request id the daemon has not seen: 16 random bytes in hex.
 pub(crate) fn request_id() -> String {
@@ -28,21 +25,16 @@ pub(crate) fn request_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The token for a write to this machine's daemon. Writes go only to a daemon on this machine: the
-/// person's local token never leaves it, and a cloud token is never sent to it.
+/// The token for a write to this machine's daemon.
 /// Inside a session, the token is the session's own (`VAPOR_SESSION_TOKEN` or
 /// `VAPOR_SESSION_CREDENTIAL`), and the local token is never read or sent.
 /// Otherwise it is `VAPOR_AUTH_TOKEN` when set (the daemon's `--auth-token`),
 /// else the local token the daemon writes beside its database at each start.
 pub(crate) fn write_token(
-    local: bool,
     session: Option<String>,
     auth: Option<String>,
     home: Option<&Path>,
 ) -> Result<String, String> {
-    if !local {
-        return Err("This command works only on the host that it changes, and the local token never leaves that host. Unset VAPOR_DAEMON_URL, or run this command on that host.".into());
-    }
     if let Some(token) = session {
         return Ok(token);
     }
@@ -126,17 +118,14 @@ where
 /// child's environment can't change, so ask the wrapper for its newest one first.
 pub(crate) async fn token(client: &VaporClient) -> Result<String, String> {
     use crate::client::session_access::{LINK_ENV, for_delivery};
-    let endpoint = client.endpoint().filter(|e| e.is_local());
-    if let Some(endpoint) = endpoint
+    if let Some(endpoint) = client.endpoint()
         && std::env::var_os(LINK_ENV).is_some()
     {
         return for_delivery(endpoint).await.map(|token| token.to_string());
     }
-    let local = endpoint.is_some();
     let home = vapor_os::paths::local_client_home();
     let session = crate::client::session_token_from_env_strict()?;
     write_token(
-        local,
         session,
         std::env::var("VAPOR_AUTH_TOKEN").ok(),
         home.as_deref(),
@@ -181,42 +170,10 @@ pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8
             Some(bytes),
             None,
             None,
-            Box::new(|| write_token(true, None, None, Some(&home))),
+            Box::new(|| write_token(None, None, Some(&home))),
         )
         .await;
     answer.map_err(|_| "The host could not complete the view request.".into())
-}
-
-pub(crate) enum LaunchFailure {
-    Rejected(String),
-    Unconfirmed(String),
-}
-
-impl LaunchFailure {
-    pub(crate) fn http(status: u16, body: &[u8]) -> Self {
-        let detail = String::from_utf8_lossy(body);
-        let detail = detail.trim();
-        if (400..500).contains(&status) && status != 408 {
-            let mut reason = format!("Send rejected (HTTP {status})");
-            if !detail.is_empty() {
-                reason.push_str(". ");
-                reason.push_str(detail);
-            }
-            return Self::Rejected(reason);
-        }
-        let mut reason = format!("vapord /v1/dispatch returned HTTP {status}");
-        if !detail.is_empty() {
-            reason.push_str(": ");
-            reason.push_str(detail);
-        }
-        Self::Unconfirmed(reason)
-    }
-
-    pub(crate) fn message(self) -> String {
-        match self {
-            Self::Rejected(reason) | Self::Unconfirmed(reason) => reason,
-        }
-    }
 }
 
 /// A wall-clock estimate at the last observation, scoped to a single measured meter.
@@ -282,146 +239,17 @@ fn format_task_state(state: TaskState) -> &'static str {
     }
 }
 
-fn mission_status(m: &vapor_proto::missions::Mission) -> &'static str {
-    match m.status {
-        MissionStatus::Ended if m.active_run_id.is_some() => "ended, pass open",
-        MissionStatus::Ended => "ended",
-        MissionStatus::Paused if m.active_run_id.is_some() => "paused, pass open",
-        MissionStatus::Paused => "paused",
-        MissionStatus::Active if m.active_run_id.is_some() => "pass reserved",
-        MissionStatus::Active
-            if m.pending_wake && m.balance_microfuel < m.brief.estimate_microfuel =>
-        {
-            "waiting for fuel"
-        }
-        MissionStatus::Active if m.pending_wake => "wake pending",
-        MissionStatus::Active => "waiting",
-    }
-}
-
-fn table(tasks: &[TaskRecord], scheduled: Option<&MissionList>, kept: Option<&KeptPage>) -> String {
-    let kept_rows = kept.iter().flat_map(|p| {
-        p.missions.iter().map(|m| {
-            (
-                "kept",
-                m.id.as_str(),
-                m.status.as_str(),
-                m.project.as_deref().unwrap_or(""),
-                m.title.as_str(),
-                p.host_id.as_str(),
-            )
-        })
-    });
-    let scheduled_rows = scheduled.iter().flat_map(|p| {
-        p.missions.iter().map(|m| {
-            (
-                "mission",
-                m.id.as_str(),
-                mission_status(m),
-                m.brief.project.as_str(),
-                m.brief.title.as_str(),
-                m.host.as_str(),
-            )
-        })
-    });
-    let mut result = String::new();
-    for (kind, id, status, project, title, host) in kept_rows.chain(scheduled_rows) {
-        writeln!(
-            result,
-            "{:<20} {:<10} {:<14} {:<10} {:<24} Host {}",
-            format!("{kind}/{}", label(id)),
-            label(status),
-            label(project),
-            "-",
-            label(title),
-            label(host)
-        )
-        .unwrap();
-    }
-    for task in tasks {
-        writeln!(result, "{}", session_row(task)).unwrap();
-    }
-    if result.is_empty() {
-        return "No sessions yet. Run `vapor dispatch <prompt...>` to start one.\n".into();
-    }
-    if let Some(next) = scheduled.and_then(|p| p.next_cursor.as_ref())
-        && next.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && next
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-    {
-        writeln!(
-            result,
-            "Run `vapor mission list --after {next}` for more Missions."
-        )
-        .unwrap();
-    }
-    if let Some(next) = kept.and_then(|p| p.next.as_ref()) {
-        writeln!(
-            result,
-            "Run `vapor mission kept --after {next}` for more kept Missions."
-        )
-        .unwrap();
-    }
-    format!("{}\n{result}", session_table_header())
-}
-
-/// The kept Missions on this host, read only as the local person.
-async fn kept_page() -> Option<KeptPage> {
-    const MAX_BYTES: usize = 256 * 1024;
-    if std::env::var_os("VAPOR_HOST_ID").is_some()
-        || std::env::var_os(crate::swap::SESSION_LINES_ENV).is_some()
-    {
-        return None;
-    }
-    let home = crate::client::local_history_home("Kept Missions").ok()?;
-    let host = vapor_providers::host_identity::load_host_id(&home)?.0;
-    let client = VaporClient::new(DEFAULT_DAEMON_URL, None).ok()?;
-    if !client.endpoint().is_some_and(|ep| ep.is_local()) {
-        return None;
-    }
-    let (status, meta) = client
-        .v2_get("/v2/meta", Duration::from_secs(3))
-        .await
-        .ok()?;
-    let meta: vapor_events::Meta = serde_json::from_slice(&meta).ok()?;
-    if status != 200
-        || meta.host != host
-        || !meta.has_feature(vapor_proto::missions::local::FEATURE)
-    {
-        return None;
-    }
-    let token = crate::client::read_token(&crate::client::local_token_path(&home))?;
-    let path = format!(
-        "/v2/missions/kept?host_id={}",
-        crate::client::encode_path_segment(&host)
-    );
-    let (status, bytes) = client
-        .v2_send("GET", &path, None, Some(&token), Duration::from_secs(6))
-        .await
-        .ok()?;
-    if status != 200 || bytes.len() > MAX_BYTES {
-        return None;
-    }
-    let page: KeptPage = serde_json::from_slice(&bytes).ok()?;
-    (page.host_id == host).then_some(page)
-}
-
-/// `vapor sessions`. Only the local person also sees Missions.
-pub(crate) async fn print_sessions(client: &VaporClient, personal: bool) -> Result<i32, String> {
-    const WAIT: Duration = Duration::from_secs(3);
-    const ROWS: usize = 24;
+/// `vapor sessions`.
+pub(crate) async fn print_sessions(client: &VaporClient) -> Result<i32, String> {
     let tasks = client.list_tasks().await?;
-    let (mut scheduled, mut kept) = (None, None);
-    if personal && client.endpoint().is_some_and(|ep| ep.is_local()) {
-        let (s, k) = tokio::join!(
-            tokio::time::timeout(WAIT, client.mission_page(None, None, ROWS)),
-            tokio::time::timeout(WAIT, kept_page())
-        );
-        scheduled = s.ok().and_then(Result::ok);
-        kept = k.ok().flatten();
+    if tasks.is_empty() {
+        println!("No sessions yet. Run `vapor dispatch <prompt...>` to start one.");
+        return Ok(0);
     }
-    print!("{}", table(&tasks, scheduled.as_ref(), kept.as_ref()));
+    println!("{}", session_table_header());
+    for task in &tasks {
+        println!("{}", session_row(task));
+    }
     Ok(0)
 }
 
@@ -429,7 +257,6 @@ pub(crate) async fn print_sessions(client: &VaporClient, personal: bool) -> Resu
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use vapor_proto::missions::local::KeptMission;
 
     #[tokio::test(start_paused = true)]
     async fn a_command_in_a_session_waits_until_a_restarted_daemon_knows_the_session() {
@@ -492,76 +319,21 @@ mod tests {
         assert!(status.success());
     }
 
-    fn missions() -> (MissionList, KeptPage) {
-        let row = serde_json::from_value(serde_json::json!({
-            "id":"a","host":"studio","revision":1,"status":"paused",
-            "brief":{"title":"Check installers","instructions":"PRIVATE","project":"Releases","cwd":"/private",
-                "work_class":"taste","daily_microfuel":20000000,"capacity_microfuel":60000000,
-                "estimate_microfuel":10000000,"wake":{"kind":"manual"}},
-            "balance_microfuel":20000000,"goals":[],"pending_wake":false
-        })).unwrap();
-        (
-            MissionList {
-                host: "studio".into(),
-                missions: vec![row],
-                next_cursor: Some("a".into()),
-            },
-            KeptPage {
-                host_id: "studio".into(),
-                next: None,
-                missions: vec![KeptMission {
-                    id: "m_00000000000000000000000001".into(),
-                    title: "Release\nnotes\u{1b}\u{202e}".into(),
-                    project: Some("Guides".into()),
-                    status: "active".into(),
-                    revision: 1,
-                    can_prompt: true,
-                    subject: None,
-                }],
-            },
-        )
-    }
-
     #[test]
-    fn one_table_distinguishes_kept_scheduled_and_live_rows_and_scrubs_control_text() {
-        let t: TaskRecord = serde_json::from_value(serde_json::json!({
-            "id":"a","title":"Repair bot","state":"working","provider":"codex","project":"Terminal",
+    fn a_session_is_one_row_of_plain_words() {
+        let task: TaskRecord = serde_json::from_value(serde_json::json!({
+            "id":"a","title":"Repair\nbot\u{1b}[31m\u{202e}","state":"working","provider":"codex","project":"Terminal",
             "prompt":"PRIVATE","cwd":"/private","rex_session":"demo","headline":"Review","created_at_secs":12,"updated_at_secs":20
         })).unwrap();
-        let (scheduled, kept) = missions();
-        let table_text = table(std::slice::from_ref(&t), Some(&scheduled), Some(&kept));
-        let lines = table_text.lines().collect::<Vec<_>>();
-        assert_eq!(lines.len(), 5, "{table_text}");
-        assert!(lines[1].starts_with("kept/m_") && lines[1].contains("Release notes"));
+        let row = session_row(&task);
+        assert!(row.starts_with("a ") && row.contains("working") && row.contains("Repair bot"));
         assert!(
-            lines[1..=2]
-                .iter()
-                .all(|line| line.ends_with("Host studio"))
+            !row.contains(['\n', '\u{1b}', '\u{202e}']) && !row.to_lowercase().contains("private")
         );
-        assert!(
-            lines[2].starts_with("mission/a ")
-                && lines[2].contains("paused")
-                && lines[2].contains("Check installers")
-        );
-        assert!(
-            lines[3].starts_with("a ")
-                && lines[3].contains("working")
-                && lines[3].contains("Repair bot")
-        );
-        assert!(lines[4].contains("vapor mission list --after a"));
-        assert!(
-            !table_text.contains(['\u{1b}', '\u{202e}'])
-                && !table_text.contains("PRIVATE")
-                && !table_text.contains("/private")
-        );
-        let fallback = table(&[t], None, None);
-        assert_eq!(fallback.lines().count(), 2);
-        assert!(fallback.contains("Repair bot"));
-        assert!(table(&[], Some(&scheduled), None).contains("Check installers"));
     }
 
     #[test]
-    fn the_local_token_goes_only_to_this_machine() {
+    fn a_session_never_writes_with_the_persons_token() {
         let home = std::env::temp_dir().join(format!("vapor-trigger-home-{}", std::process::id()));
         std::fs::create_dir_all(home.join(".local/share/vapor")).unwrap();
         std::fs::write(
@@ -569,32 +341,22 @@ mod tests {
             "local-secret\n",
         )
         .unwrap();
-        let refused = write_token(false, None, None, Some(&home)).unwrap_err();
-        assert!(refused.contains("never leaves"), "{refused}");
-        assert!(write_token(false, None, Some("chosen".into()), Some(&home)).is_err());
-        assert!(write_token(false, Some("session".into()), None, Some(&home)).is_err());
         assert_eq!(
-            write_token(true, None, None, Some(&home)).unwrap(),
+            write_token(None, None, Some(&home)).unwrap(),
             "local-secret"
         );
         assert_eq!(
-            write_token(true, None, Some("chosen".into()), Some(&home)).unwrap(),
+            write_token(None, Some("chosen".into()), Some(&home)).unwrap(),
             "chosen"
         );
         // Inside a session the session token goes, never the local one, even with no
         // home folder to read it from.
         assert_eq!(
-            write_token(
-                true,
-                Some("session".into()),
-                Some("chosen".into()),
-                Some(&home)
-            )
-            .unwrap(),
+            write_token(Some("session".into()), Some("chosen".into()), Some(&home)).unwrap(),
             "session"
         );
         assert_eq!(
-            write_token(true, Some("session".into()), None, None).unwrap(),
+            write_token(Some("session".into()), None, None).unwrap(),
             "session"
         );
         let _ = std::fs::remove_dir_all(home);

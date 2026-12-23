@@ -14,7 +14,6 @@ USAGE:
   vapor [--here]                          Open Vapor's screen
       In Rex it has a group of its own, and `vapor` goes there from every pane. With
       --here it opens in this pane.
-  vapor tui [--no-graphics | --graphics]  Launch the interactive TUI with a graphics override
   vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
   vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
@@ -72,7 +71,7 @@ USAGE:
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
-  vapor sessions                          List sessions and local Missions
+  vapor sessions                          List sessions
   vapor sessions approve --help                  Read or change Vapor Approve for one session
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
       Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they

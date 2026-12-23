@@ -748,36 +748,6 @@ async fn exchange_and_launch_keep_the_upstream_grant_out_of_the_environment() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
-// Use the real workspace and a private terminal without connecting to the
-// person's service. The driver supplies an unresolved, signed-out hold.
-#[test]
-#[ignore = "Needs the pinned OpenCode executable and the onboarding PTY driver"]
-fn standalone_workspace() {
-    use vapor_tui::{TuiConfig, TuiExit, onboarding::Step};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let config = TuiConfig {
-        first_run: Some(|_| Ok(std::thread::spawn(|| Step::Install))),
-        ..Default::default()
-    };
-    let mut child = None;
-    let exit = vapor_tui::run_tui_with_chooser(
-        config,
-        Some(|| {
-            child = runtime.block_on(super::super::prepare_tui());
-            child.is_some()
-        }),
-        |_, _| {},
-        |_| {},
-        || None,
-    )
-    .unwrap();
-    assert_eq!(exit, TuiExit::OpenCode);
-    runtime.block_on(super::super::finish(child)).unwrap();
-}
-
 // scripts/opencode-onboarding.py supplies a private home, PATH with the
 // pinned executable, terminal input, and assertions on the synthetic receipt.
 // The production executable has no fixture mode or override for OpenRouter.
