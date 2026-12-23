@@ -154,6 +154,9 @@ impl Session {
             );
             self.approver.finish_checks();
         }
+        if view.remembered || self.pty.looks.on() {
+            self.approver.leave_long_edit(&mut step, 1_000);
+        }
         let ready = self.approver.menu_takes_keys(at) && !view.remembered;
         if let Some(key) = step.keys {
             if ready {
@@ -276,6 +279,42 @@ fn a_judge_reads_all_of_a_long_request_and_its_key_waits_for_the_whole_menu() {
         session.waits(400);
         assert_eq!(session.keys(), "\r");
     }
+}
+
+// A judge gets the name of the file and the end of the pane.
+#[test]
+fn a_judge_never_decides_on_a_change_that_is_longer_than_its_pane() {
+    let drawn = |(rows, cols): (u16, u16)| -> &'static [u8] {
+        let [full, dashed] = ["─", "╌"].map(|sign| sign.repeat(cols.into()));
+        let above = [full, " Create file".into(), " notes.txt".into()];
+        let change = (1..=60).map(|line| format!(" {line:>2} row {line} of a page"));
+        let below = " Do you want to create notes.txt?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend";
+        let mut all: Vec<String> = above.into_iter().chain([dashed.clone()]).collect();
+        all.extend(change.chain([dashed]));
+        all.extend(below.lines().map(str::to_owned));
+        let seen = &all[all.len().saturating_sub(rows.into())..];
+        let top = usize::from(rows) - seen.len() + 1;
+        let text = format!("\x1b[2J\x1b[{top};1H{}", seen.join("\r\n"));
+        text.into_bytes().leak()
+    };
+    let recorded = Recorded {
+        provider: ProviderKind::Claude,
+        small: drawn(SMALL),
+        large: drawn(LARGE),
+        ends: ["row 1 of a page", "row 60 of a page"],
+    };
+    let mut session = Session::new(&recorded, ApprovalMode::Auto);
+    session.waits(20);
+    session.redraws(recorded.large, LARGE);
+    session.redraws(recorded.small, SMALL);
+    session.waits(1_000);
+    assert!(session.judged.is_empty(), "{:?}", session.judged);
+    let (_, text) = session.offered().expect("the person can answer it");
+    assert!(has_all(&text, recorded.ends), "{text}");
 }
 
 // [queue.unsure]
