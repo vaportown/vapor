@@ -68,7 +68,11 @@ impl Bed {
         let given = Given::One(answer.unwrap().id);
         let done = needs::answer(&self.state, need.id, need.seen, given).await;
         done.ok().unwrap();
-        // The clock stands still, so this ends when nothing else is left to do.
+        self.settle().await;
+    }
+
+    /// The clock stands still, so this ends when nothing else is left to do.
+    async fn settle(&self) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
@@ -94,7 +98,10 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
         ("skills/review/SKILL.md", "Work."),
         ("skills/plan/SKILL.md", "Work."),
     ];
+    let notes = "projects/-work/memory/MEMORY.md";
     bed.add("claude:work", Some("work"), own).await;
+    bed.add("claude:work", Some("work"), &[(notes, "Work.")])
+        .await;
     for _ in 0..2 {
         look(&bed.state).await;
         let asked = bed.asked();
@@ -102,7 +109,9 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
         let question = "Claude work has its own instructions. Use those of Claude first?\n\
                         A session that moves there works by other rules. Claude work has its own \
                         CLAUDE.md and 2 skills. With “Use them”, Vapor puts these aside in the \
-                        folder before-sharing and deletes nothing.";
+                        folder before-sharing and deletes nothing. What Claude learned there about \
+                        your projects is added to what it knows on Claude first. The change waits \
+                        until no session runs there.";
         assert_eq!(asked[0], question);
         assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
         assert_eq!(bed.uses("claude:work").await, "undecided");
@@ -114,33 +123,13 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
     for (file, text) in own {
         assert_eq!(bed.read(&format!("work/before-sharing/{file}")), *text);
     }
+    for folder in ["work", ".claude"] {
+        assert_eq!(bed.read(&format!("{folder}/{notes}")), "Work.");
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn nobody_is_asked_about_a_login_with_notes_that_no_other_login_has() {
-    const NOTES: &str = "projects/-work/memory/MEMORY.md";
-    let bed = Bed::new(RULES).await;
-    bed.add(
-        "claude:work",
-        Some("work"),
-        &[("CLAUDE.md", "Work."), (NOTES, "Learned.")],
-    )
-    .await;
-    look(&bed.state).await;
-    assert!(bed.asked().is_empty());
-    decide(&bed.state, ProviderKind::Claude, true).await;
-    assert_eq!(bed.uses("claude:work").await, "undecided");
-    assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
-
-    let first = bed.home.path().join(".claude").join(NOTES);
-    fs::create_dir_all(first.parent().unwrap()).unwrap();
-    fs::write(first, "Learned.").unwrap();
-    look(&bed.state).await;
-    assert_eq!(bed.asked().len(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn nothing_changes_for_a_login_while_a_session_runs_there() {
+async fn the_files_of_a_login_change_once_no_session_runs_there() {
     let bed = Bed::new(RULES).await;
     let made = ".config/vapor/profiles/claude/1";
     bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
@@ -160,18 +149,21 @@ async fn nothing_changes_for_a_login_while_a_session_runs_there() {
         leases.push(lease.unwrap().token);
     }
     look(&bed.state).await;
+    bed.press("Use them").await;
+    // The person has decided, so nobody asks again.
     assert!(bed.asked().is_empty());
-    decide(&bed.state, ProviderKind::Claude, true).await;
+    for id in ["claude:work", "claude:made"] {
+        assert_eq!(bed.uses(id).await, ".claude");
+    }
     assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
-    assert_eq!(bed.uses("claude:made").await, "undecided");
     assert!(!bed.home.path().join(made).join("CLAUDE.md").exists());
 
-    for lease in leases {
+    for (lease, folder) in leases.into_iter().zip(["work", made]) {
         bed.state.release_lease(lease).await.unwrap();
+        bed.settle().await;
+        assert_eq!(bed.read(&format!("{folder}/CLAUDE.md")), "First.");
     }
-    look(&bed.state).await;
-    assert_eq!(bed.asked().len(), 1);
-    assert_eq!(bed.read(&format!("{made}/CLAUDE.md")), "First.");
+    assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
 }
 
 #[tokio::test(start_paused = true)]
@@ -262,6 +254,26 @@ async fn a_login_from_vapor_with_nothing_of_its_own_shares_without_a_question() 
     assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
 }
 
+/// An older version of Vapor forgets the answer when it saves a login, and leaves the links.
+#[tokio::test(start_paused = true)]
+async fn a_login_with_links_shares_although_the_answer_is_gone() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[("CLAUDE.md", "Work.")])
+        .await;
+    look(&bed.state).await;
+    bed.press("Use them").await;
+    let mut saved = bed.state.account(&AccountId("claude:work".into())).await;
+    let saved = saved.as_mut().unwrap();
+    saved.facets.clear();
+    bed.state.remove_account(&saved.id, true).await.unwrap();
+    bed.state.upsert_account(saved.clone()).await.unwrap();
+    assert_eq!(bed.uses("claude:work").await, "undecided");
+    look(&bed.state).await;
+    assert!(bed.asked().is_empty());
+    assert_eq!(bed.uses("claude:work").await, ".claude");
+    assert_eq!(bed.read("work/before-sharing/CLAUDE.md"), "Work.");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_new_logins_links_come_with_the_next_look() {
     let bed = Bed::new(RULES).await;
@@ -282,19 +294,17 @@ async fn a_failure_changes_nothing_and_says_why() {
     look(&bed.state).await;
     bed.press("Use them").await;
     assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
-    assert_eq!(bed.uses("claude:work").await, "undecided");
     let asked = bed.asked();
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    let why = asked.iter().find(|text| text.contains("changed nothing"));
-    let why = why.unwrap();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let why = "Claude work keeps its own instructions\n\
+               Vapor couldn't replace them and will try again: ";
+    assert!(asked[0].starts_with(why), "{asked:?}");
     assert!(
-        why.starts_with("Claude work keeps its own instructions\n"),
-        "{why}"
+        asked[0].ends_with("settings.json can't be read"),
+        "{asked:?}"
     );
-    assert!(why.ends_with("settings.json can't be read"), "{why}");
 
     fs::write(bed.home.path().join(".claude/settings.json"), "{}").unwrap();
-    decide(&bed.state, ProviderKind::Claude, true).await;
     look(&bed.state).await;
     assert!(bed.asked().is_empty());
     assert_eq!(bed.read("work/CLAUDE.md"), "First.");

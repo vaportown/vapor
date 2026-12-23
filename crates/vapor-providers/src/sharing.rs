@@ -25,6 +25,7 @@ use vapor_proto::{AccountRecord, ProviderKind, Sharing};
 use crate::claude_auth::same_folder;
 
 mod launch;
+mod notes;
 #[cfg(test)]
 mod tests;
 
@@ -170,8 +171,9 @@ pub fn is_shared(folder: &Path) -> bool {
     is_folder(&folder.join(BEFORE))
 }
 
-/// Makes the login in `folder` use the instructions and tools of the one in `from`. What it has
-/// of its own goes aside first. After a failure it has its own things back.
+/// Makes the login in `folder` use the instructions and tools of the one in `from`. What Claude
+/// Code learned in it is added there, and what else it has of its own goes aside first. After a
+/// failure it has its own things back.
 pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()> {
     let login = Login::new(client, folder, from);
     if login.is_same() {
@@ -180,9 +182,12 @@ pub fn share(client: ProviderKind, folder: &Path, from: &Path) -> io::Result<()>
     fs::read_dir(from)?;
     let _lock = login.lock()?;
     let made = make_folder(&folder.join(BEFORE));
-    made.and_then(|()| login.link_all(true)).inspect_err(|_| {
-        let _ = login.give_back();
-    })
+    let brought = made.and_then(|()| notes::bring(folder, from));
+    brought
+        .and_then(|()| login.link_all(true))
+        .inspect_err(|_| {
+            let _ = login.give_back();
+        })
 }
 
 /// Links what the first login got since the last time. What the other login has of its own
@@ -221,7 +226,7 @@ pub fn own(client: ProviderKind, folder: &Path, from: &Path) -> Own {
         return Own::default();
     }
     let mut own = Own {
-        memory: client == ProviderKind::Claude && login.has_memory(),
+        memory: notes::any(folder, from),
         ..Own::default()
     };
     for place in login.places() {
@@ -457,16 +462,6 @@ impl<'a> Login<'a> {
         !is_covered(&here, &self.from.join(place), DEEPEST)
             && !(is_settings(place)
                 && fs::read_to_string(&here).is_ok_and(|text| says_nothing(self.client, &text)))
-    }
-
-    /// Whether this login has a note of Claude Code about some project that the first one lacks
-    /// or has in other words.
-    fn has_memory(&self) -> bool {
-        let mut projects = names(&self.folder.join("projects")).into_iter();
-        projects.any(|project| {
-            let place = Path::new("projects").join(project).join("memory");
-            !is_covered(&self.folder.join(&place), &self.from.join(&place), DEEPEST)
-        })
     }
 
     /// Moves what is at `place` to the first free name, so that nothing is overwritten.

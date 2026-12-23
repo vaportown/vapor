@@ -408,6 +408,78 @@ fn settings_that_nobody_can_read_change_nothing() {
 }
 
 #[test]
+fn what_claude_code_learned_in_a_login_goes_along() {
+    let two = Two::claude(
+        &[
+            (
+                "projects/-work/memory/MEMORY.md",
+                "# Notes\n- [Plan](plan.md): ship it\n- [House](house.md): old",
+            ),
+            ("projects/-work/memory/plan.md", "Ship on Monday."),
+            ("projects/-work/memory/house.md", "It has two floors."),
+        ],
+        &[
+            (
+                "projects/-work/memory/MEMORY.md",
+                "# Notes\n\n- [Plan](plan.md): ship it\n- [House](house.md): two floors\n\
+                 - [Garden](garden.md): roses\n  and a tree\nNever ask twice.\n",
+            ),
+            ("projects/-work/memory/plan.md", "Ship on Friday."),
+            ("projects/-work/memory/house.md", "It has two floors."),
+            ("projects/-work/memory/garden.md", "Roses."),
+            ("projects/-work/memory/more/tree.md", "An oak."),
+            ("projects/-work/memory/.consolidate-lock", "1"),
+            ("projects/-other/memory/MEMORY.md", "Other.\n"),
+        ],
+    );
+    let garden = "projects/-work/memory/garden.md";
+    let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let note = File::options().write(true).open(two.second.join(garden));
+    note.unwrap().set_modified(long_ago).unwrap();
+    let before = files(&two.second);
+    assert!(two.own().memory);
+
+    // The second time the login has its own notes again, and all of them are there.
+    for _ in 0..2 {
+        two.share().unwrap();
+        let there = files(&two.first);
+        let there: Vec<_> = there.iter().map(|(at, text)| (&**at, &**text)).collect();
+        let expected = [
+            ("projects/-other/memory/MEMORY.md", "Other.\n"),
+            (
+                "projects/-work/memory/MEMORY.md",
+                "# Notes\n- [Plan](plan.md): ship it\n- [House](house.md): old\n\
+                 - [Plan](plan-2.md): ship it\n- [Garden](garden.md): roses\n  and a tree\n\
+                 Never ask twice.\n",
+            ),
+            ("projects/-work/memory/garden.md", "Roses."),
+            ("projects/-work/memory/house.md", "It has two floors."),
+            ("projects/-work/memory/more/tree.md", "An oak."),
+            ("projects/-work/memory/plan-2.md", "Ship on Friday."),
+            ("projects/-work/memory/plan.md", "Ship on Monday."),
+        ];
+        assert_eq!(there, expected);
+        let written = two.first.join(garden).metadata().unwrap().modified();
+        assert_eq!(written.unwrap(), long_ago);
+        two.undo();
+        assert_eq!(files(&two.second), before);
+    }
+}
+
+#[test]
+fn a_login_keeps_its_own_things_when_its_notes_cannot_go_along() {
+    // A file is where the folder with the notes would be.
+    let first = [("CLAUDE.md", "Never push."), ("projects/-work/memory", "x")];
+    let two = Two::claude(
+        &first,
+        &[("CLAUDE.md", "Push often."), (MEMORY, "Learned.")],
+    );
+    let before = files(&two.second);
+    two.share().unwrap_err();
+    assert_eq!(files(&two.second), before);
+}
+
+#[test]
 fn starts_at_the_same_time_move_a_file_once() {
     for _ in 0..20 {
         let two = Two::claude(&[("settings.json", "{}")], &[("CLAUDE.md", "Push often.")]);

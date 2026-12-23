@@ -23,9 +23,7 @@ const ASKED: &str = "login-files:";
 const FAILED: &str = "login-files-failed:";
 const CLIENTS: [ProviderKind; 2] = [ProviderKind::Claude, ProviderKind::Codex];
 
-/// The logins of a client that nobody has decided about. One is left out while a session runs
-/// there, whose settings would change in the middle of its work, or while Claude Code knows
-/// something there that no other login would read.
+/// The logins of a client that nobody has decided about.
 #[derive(Default)]
 struct Open {
     /// The folder whose files they could use.
@@ -47,10 +45,17 @@ pub(super) async fn look(state: &DaemonState) {
         let (home, logins) = known(&here)?;
         let mut decided = Vec::new();
         for client in CLIENTS {
-            mend(&logins, client);
             let open = open(&logins, client, &home);
+            for login in &logins {
+                if let Sharing::With(from) = login.sharing()
+                    && login.provider == client
+                {
+                    link(&here, login, Path::new(from), &logins);
+                }
+            }
             for login in &open.alike {
-                decided.extend(share(&here, login, &open.from, &logins));
+                link(&here, login, &open.from, &logins);
+                decided.push((login.id.clone(), Some(open.from.clone())));
             }
             let key = format!("{ASKED}{}", client.as_str());
             match question(&open, &logins, &home) {
@@ -84,14 +89,9 @@ async fn decide(state: &DaemonState, client: ProviderKind, yes: bool) {
     let decided = blocking::run(move || {
         let (home, logins) = known(&here)?;
         let open = open(&logins, client, &home);
-        let asked = open.ask.iter().map(|(login, _)| login);
-        let decided: Vec<Decided> = match yes {
-            true => asked
-                .filter_map(|login| share(&here, login, &open.from, &logins))
-                .collect(),
-            false => asked.map(|login| (login.id.clone(), None)).collect(),
-        };
-        Some(decided)
+        let from = yes.then_some(open.from);
+        let decided = open.ask.into_iter();
+        Some(decided.map(|(login, _)| (login.id, from.clone())).collect())
     });
     write_down(state, decided.await.ok().flatten()).await;
     drop(turn);
@@ -116,50 +116,27 @@ async fn write_down(state: &DaemonState, decided: Option<Vec<Decided>>) {
     }
 }
 
-/// The files first. If Vapor stops before it writes that down, it finds nothing of the login's
-/// own there the next time.
-fn share(
-    state: &DaemonState,
-    login: &AccountRecord,
-    from: &Path,
-    logins: &[AccountRecord],
-) -> Option<Decided> {
+/// Makes the links of a login that doesn't have them yet. That waits until no session runs there,
+/// because its permission rules and hooks would change in the middle of its work.
+fn link(state: &DaemonState, login: &AccountRecord, from: &Path, logins: &[AccountRecord]) {
+    let folder = login.config_dir.as_deref().map(Path::new);
+    let Some(folder) = folder.filter(|folder| folder.is_dir() && from.is_dir()) else {
+        return;
+    };
+    if login.active_sessions > 0 || sharing::is_shared(folder) {
+        return;
+    }
     let failure = format!("{FAILED}{}", login.id.0);
-    let folder = Path::new(login.config_dir.as_deref()?);
     match sharing::share(login.provider, folder, from) {
-        Ok(()) => {
-            settle(state, &failure);
-            Some((login.id.clone(), Some(from.to_owned())))
-        }
-        Err(error) => {
-            tell(state, &failure, failed(login, logins, &error));
-            None
-        }
+        Ok(()) => settle(state, &failure),
+        Err(error) => tell(state, &failure, failed(login, logins, &error)),
     }
 }
 
 fn failed(login: &AccountRecord, logins: &[AccountRecord], error: &io::Error) -> Content {
     let title = format!("{} keeps its own instructions", name(login, logins));
-    let body = format!("Vapor couldn't replace them, and changed nothing: {error}");
+    let body = format!("Vapor couldn't replace them and will try again: {error}");
     item(Some(&login.id), title, body, None)
-}
-
-/// A login shares from the moment it is added, and its links can come later.
-fn mend(logins: &[AccountRecord], client: ProviderKind) {
-    let idle = |login: &&AccountRecord| login.provider == client && login.active_sessions == 0;
-    for login in logins.iter().filter(idle) {
-        let (Sharing::With(from), Some(folder)) = (login.sharing(), &login.config_dir) else {
-            continue;
-        };
-        let (from, folder) = (Path::new(from), Path::new(folder));
-        if folder.is_dir()
-            && from.is_dir()
-            && !sharing::is_shared(folder)
-            && let Err(error) = sharing::share(client, folder, from)
-        {
-            eprintln!("vapord: {} has no shared files: {error}", login.id.0);
-        }
-    }
 }
 
 fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
@@ -170,28 +147,23 @@ fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
         from,
         ..Open::default()
     };
-    let undecided = |login: &&AccountRecord| {
-        login.provider == client
-            && login.sharing() == Sharing::Undecided
-            && login.active_sessions == 0
-    };
+    let undecided =
+        |login: &&AccountRecord| login.provider == client && login.sharing() == Sharing::Undecided;
     for login in logins.iter().filter(undecided) {
         let folder = sharing::folder(login, home).filter(|folder| folder.is_dir());
         let Some(folder) = folder.filter(|folder| !same_folder(folder, &open.from)) else {
             continue;
         };
         let own = sharing::own(client, &folder, &open.from);
-        if own.memory {
-            continue;
-        }
-        if own.is_empty() && sharing::made_by_vapor(&folder, home) {
+        // An older version forgets the answer when it saves a login, and leaves the links.
+        if sharing::is_shared(&folder) || own.is_empty() && sharing::made_by_vapor(&folder, home) {
             open.alike.push(login.clone());
         } else if !sharing::own(client, &open.from, &folder).is_empty() {
             open.ask.push((login.clone(), own));
         }
     }
     // One question at a time, and the one about instructions first.
-    let weight = |own: &Own| (own.instructions, !own.is_empty());
+    let weight = |own: &Own| (own.instructions, !own.names.is_empty());
     let most = open.ask.iter().map(|(_, own)| weight(own)).max();
     open.ask.retain(|(_, own)| Some(weight(own)) == most);
     open
@@ -221,7 +193,7 @@ fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Conten
         true => ("has", "its"),
         false => ("have", "their"),
     };
-    let (title, moved) = match (own.instructions, own.is_empty()) {
+    let (title, moved) = match (own.instructions, own.names.is_empty()) {
         (true, _) => (
             format!("{who} {has} {its} own instructions. Use those of {giver}?"),
             "A session that moves there works by other rules.",
@@ -250,6 +222,12 @@ fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Conten
              nothing.",
         );
     }
+    if open.ask.iter().any(|(_, own)| own.memory) {
+        body.push_str(&format!(
+            " What {client} learned there about your projects is added to what it knows on {giver}.",
+        ));
+    }
+    body.push_str(" The change waits until no session runs there.");
     let login = one.then_some(&first.id);
     let mut content = item(login, title, body, Some("Use them"));
     if let Some(request) = &mut content.request
