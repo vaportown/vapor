@@ -22,6 +22,7 @@ use vapor_core::missions::{
     Step, Turn, View, Worker, group,
 };
 use vapor_core::naming::title_from_intent;
+use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
 use vapor_proto::missions::{Author, EntryKind, MissionRecord, Status};
 use vapor_proto::{AccountId, TaskRecord, TaskState};

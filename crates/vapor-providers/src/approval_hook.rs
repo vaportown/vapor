@@ -499,7 +499,7 @@ mod tests {
         for on in [true, false] {
             let own = json!({ "ultracode": on }).to_string();
             assert!(is_vapor_claude_settings(&own), "without the hook");
-            let mut s = spec(ProviderKind::Claude, &["--settings", &own]);
+            let mut s = spec("claude", &["--settings", &own]);
             let applied = apply(
                 ProviderKind::Claude,
                 &mut s,
