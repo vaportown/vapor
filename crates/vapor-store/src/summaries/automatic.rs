@@ -150,6 +150,9 @@ pub enum SummaryResult {
     Published,
     Model,
     Capacity,
+    Login,
+    Price,
+    Meter,
     Unavailable,
 }
 
@@ -173,6 +176,19 @@ fn installed(db: &SqliteConn) -> Result<bool, String> {
 }
 fn has_options(db: &SqliteConn) -> Result<bool, String> {
     table(db, "automatic_summary_options")
+}
+
+pub(crate) fn migrate_queue(db: &SqliteConn) -> Result<(), String> {
+    let columns = db.query("PRAGMA table_info(automatic_summary_queue)", &[])?;
+    if !columns.is_empty() && !columns.iter().any(|c| c.text(1) == "queued") {
+        // A retry changes due. The event gives the last known wake-up instead.
+        db.exec_batch(
+            "ALTER TABLE automatic_summary_queue ADD COLUMN queued INTEGER NOT NULL DEFAULT 0;
+             UPDATE automatic_summary_queue SET queued=coalesce(
+                 (SELECT received/1000 FROM events WHERE seq=automatic_summary_queue.seq),due);",
+        )?;
+    }
+    Ok(())
 }
 
 fn used(db: &SqliteConn, host: &str, now: u64) -> Result<(u64, u64, bool), String> {
@@ -298,6 +314,39 @@ impl Approval {
 }
 
 impl VaporStore {
+    /// Read the switch and any delay from the same queue without taking work.
+    pub fn summary_setting(
+        &self,
+        host: &str,
+        now: u64,
+    ) -> Result<(Option<bool>, Option<String>), String> {
+        let inner = self.lock();
+        let db = &inner.conn;
+        let p = policy(db, host, now)?;
+        let on = (p.revision() != 0).then_some(p.enabled);
+        let Some(cutoff) = now.checked_sub(3600) else {
+            return Ok((on, None));
+        };
+        if !p.enabled
+            || p.since.max(p.last_generated_at_secs) > cutoff
+            || db
+                .query_cached(
+                    "SELECT 1 FROM automatic_summary_queue WHERE host=?1 AND queued<=?2 LIMIT 1",
+                    &[host.into(), cutoff.into()],
+                )?
+                .is_empty()
+        {
+            return Ok((on, None));
+        }
+        // The allowance can stop the worker before it records an attempt.
+        let issue = if p.covers_turn() {
+            p.last_issue
+        } else {
+            "budget".into()
+        };
+        Ok((on, Some(issue)))
+    }
+
     pub fn auto_summary_status(&self, host: &str, now: u64) -> Result<Policy, String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         policy(&inner.conn, host, now)
@@ -414,6 +463,9 @@ impl VaporStore {
             SummaryResult::Published => "",
             SummaryResult::Model => "model",
             SummaryResult::Capacity => "capacity",
+            SummaryResult::Login => "login",
+            SummaryResult::Price => "price",
+            SummaryResult::Meter => "meter",
             SummaryResult::Unavailable => "unavailable",
         };
         inner.conn.with_tx(|db| {
@@ -478,7 +530,7 @@ impl VaporStore {
                     continue;
                 };
                 db.execute_cached(
-                    "INSERT INTO automatic_summary_queue(host,task,seq,due) VALUES(?1,?2,?3,?4)
+                    "INSERT INTO automatic_summary_queue(host,task,seq,due,queued) VALUES(?1,?2,?3,?4,?4)
                     ON CONFLICT(host,task) DO UPDATE SET seq=excluded.seq,due=excluded.due,attempts=0",
                     &[host.into(), task.into(), row.get_u64(0).into(), now.into()],
                 )?;
@@ -740,6 +792,71 @@ fn session_event(store: &VaporStore, host: &str, kind: &str, state: &str, at: u6
             &[kind.into(), (at * 1000).into(), state.into(), host.into()],
         )
         .unwrap();
+}
+
+#[test]
+fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
+    let dir = crate::TestDir::new("summary-delay");
+    let open = || VaporStore::open(&dir.join("vapor.db"), "fixture").unwrap();
+    let db = open();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
+    assert_eq!(db.summary_setting(host, 5000).unwrap(), (Some(true), None));
+    session_event(&db, host, "session.updated", "idle", 5000);
+    let job = db.next_summary(host, 5000).unwrap().unwrap();
+    db.note_summary(&job, SummaryResult::Price, 5000).unwrap();
+    db.finish_summary(&job, Progress::Capacity, 5000).unwrap();
+    // New turns wake the writer without starting the hour over.
+    session_event(&db, host, "session.activity.changed", "working", 8500);
+    let job = db.next_summary(host, 8500).unwrap().unwrap();
+    db.finish_summary(&job, Progress::Capacity, 8500).unwrap();
+    drop(db);
+    let db = open();
+    let delay = |now| db.summary_setting(host, now).unwrap().1;
+    assert_eq!(delay(8599), None);
+    assert_eq!(delay(8600).as_deref(), Some("price"));
+    let job = db.next_summary(host, 8600).unwrap().unwrap();
+    db.note_summary(&job, SummaryResult::Published, 8601)
+        .unwrap();
+    db.note_summary(&job, SummaryResult::Meter, 8602).unwrap();
+    assert_eq!(delay(12200), None);
+    assert_eq!(delay(12201).as_deref(), Some("meter"));
+    db.finish_summary(&job, Progress::Done, 12202).unwrap();
+    assert_eq!(delay(12202), None);
+    db.set_auto_summary(host, "off", 0, 0, 12203).unwrap();
+    assert_eq!(
+        db.summary_setting(host, 16000).unwrap(),
+        (Some(false), None)
+    );
+}
+
+#[test]
+fn an_old_queue_keeps_its_wait_and_checks_the_allowance_again_at_midnight() {
+    let dir = crate::TestDir::new("summary-wait-upgrade");
+    let open = || VaporStore::open(&dir.join("vapor.db"), "fixture").unwrap();
+    let db = open();
+    let host = "fixture";
+    db.set_auto_summary(host, "all", 20, 2, 1).unwrap();
+    session_event(&db, host, "session.updated", "idle", 80000);
+    let job = db.next_summary(host, 80000).unwrap().unwrap();
+    db.note_summary(&job, SummaryResult::Capacity, 80000)
+        .unwrap();
+    db.finish_summary(&job, Progress::Capacity, 80000).unwrap();
+    db.lock()
+        .conn
+        .exec_batch(
+            "ALTER TABLE automatic_summary_queue DROP COLUMN queued;
+         INSERT INTO mission_digest_calls(identity,host,mission,effect,model,begun,reserved,amount)
+         VALUES('today','fixture','automatic-summaries','a','model',80001,19000000,19000000);",
+        )
+        .unwrap();
+    drop(db);
+    let db = open();
+    let issue = |now| db.summary_setting(host, now).unwrap().1;
+    assert_eq!(issue(83599), None);
+    assert_eq!(issue(83600).as_deref(), Some("budget"));
+    assert_eq!(issue(86400).as_deref(), Some("capacity"));
+    assert!(db.next_summary(host, 86400).unwrap().is_some());
 }
 
 #[test]

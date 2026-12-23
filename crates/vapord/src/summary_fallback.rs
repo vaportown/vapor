@@ -50,7 +50,7 @@ impl Job<'_> {
         // An absent subscription can be skipped. An enrolled account that is
         // temporarily busy can still qualify when its capacity returns.
         let mut deferred = Vec::new();
-        if matches!(blocked, "capacity" | "model") {
+        if matches!(blocked, "login" | "capacity" | "model" | "meter" | "price") {
             deferred.push(ProviderKind::Claude);
         }
         for &destination in self.fallbacks() {
@@ -86,7 +86,7 @@ impl Job<'_> {
                 Ok(seat) => seat,
                 // A later missing subscription cannot make an earlier
                 // rejected price look like a wait for a free login.
-                Err(reason @ ("capacity" | "model")) => {
+                Err(reason @ ("capacity" | "model" | "meter" | "price")) => {
                     deferred.push(family.provider());
                     blocked = deferral(blocked, reason);
                     continue;
@@ -260,8 +260,10 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
+        ("price", _) | (_, "price") => "price",
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
+        ("meter", _) | (_, "meter") => "meter",
         (_, "capacity") => "capacity",
         _ => previous,
     }
@@ -732,6 +734,8 @@ mod tests {
         use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
 
         for other in [QUOTE_EXCEEDED, "capacity", "model"] {
+            assert_eq!(deferral("price", other), "price");
+            assert_eq!(deferral(other, "price"), "price");
             for attempts in [[QUOTE_UNAVAILABLE, other], [other, QUOTE_UNAVAILABLE]] {
                 let result = attempts.into_iter().fold("capacity", deferral);
                 assert_eq!(result, QUOTE_UNAVAILABLE);

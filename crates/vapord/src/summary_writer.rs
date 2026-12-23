@@ -371,7 +371,7 @@ pub(crate) async fn qualified_helper(
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
     if !fallback && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
-        return Err("capacity");
+        return Err("login");
     }
     let mut candidates = Vec::new();
     for account in mission_routing::local_catalogs(
@@ -425,7 +425,7 @@ pub(crate) async fn qualified_helper(
             .iter()
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
-    let mut eligible = false;
+    let mut blocked = None;
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -434,7 +434,7 @@ pub(crate) async fn qualified_helper(
             }
             route.effort.clone_from(&choice.effort);
         }
-        eligible = true;
+        blocked.get_or_insert("capacity");
         let Some(account) = accounts
             .iter()
             .find(|a| a.id == route.account_id && route.matches_account(a))
@@ -446,10 +446,8 @@ pub(crate) async fn qualified_helper(
         if !crate::trail::local_enrollment(account, state.host_id()) {
             continue;
         }
-        if headroom(state, db, account, &route, max_microfuel, None)
-            .await
-            .is_none()
-        {
+        if let Err(why) = headroom(state, db, account, &route, max_microfuel, None).await {
+            blocked = Some(why);
             continue;
         }
         if fallback && !fallback::preflight(account, &route, max_microfuel).await {
@@ -477,15 +475,15 @@ pub(crate) async fn qualified_helper(
         let Some(lease) = state.acquire_lease(req).await.ok().flatten() else {
             continue;
         };
-        if lease.account_id == account.id
-            && let Some(available) =
-                headroom(state, db, account, &route, max_microfuel, Some(lease.token)).await
-        {
-            return Ok((route, account.clone(), lease, available));
+        if lease.account_id == account.id {
+            match headroom(state, db, account, &route, max_microfuel, Some(lease.token)).await {
+                Ok(available) => return Ok((route, account.clone(), lease, available)),
+                Err(why) => blocked = Some(why),
+            }
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err(if eligible { "capacity" } else { waiting })
+    Err(blocked.unwrap_or(waiting))
 }
 
 pub(crate) struct Headroom {
@@ -501,30 +499,37 @@ async fn headroom(
     route: &ModelRoute,
     max: u64,
     token: Option<vapor_proto::LeaseToken>,
-) -> Option<Headroom> {
-    let meter = state.helper_capacity_binding(&account.id, token).await?;
+) -> Result<Headroom, &'static str> {
+    let meter = state
+        .helper_capacity_binding(&account.id, token)
+        .await
+        .ok_or("meter")?;
     let observed = meter.at;
     if account.provider == ProviderKind::Claude {
         if !route.matches_meter(&meter.identity.key, meter.identity.plan.as_deref()) {
-            return None;
+            return Err("meter");
         }
     } else if !fallback::can_meter(account, &meter) {
-        return None;
+        return Err("meter");
     }
     let limit = SummaryLimit {
-        usage: account.usage.as_ref()?,
+        usage: account.usage.as_ref().ok_or("meter")?,
         windows: meter.windows,
         max,
     };
-    let path = crate::trail::executable()?;
+    let path = crate::trail::executable().ok_or("meter")?;
     let db = db.clone();
     let host = state.host_id().0.clone();
     let quote = crate::blocking::run(move || db.summary_capacity(&host, observed))
         .await
-        .ok()?
-        .ok()?;
+        .map_err(|_| "meter")?
+        .map_err(|_| "meter")?;
     // Leave at least the same allowance for interactive work after this call.
-    let fuel = max.checked_mul(2)?.checked_add(quote.charged_since)? as f64 / 1_000_000.0;
+    let fuel = max
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(quote.charged_since))
+        .ok_or("capacity")? as f64
+        / 1_000_000.0;
     let (reference, fit) = pricing::forecast(
         &path,
         &meter.identity.key,
@@ -550,6 +555,7 @@ async fn headroom(
         quote,
         reference,
     })
+    .ok_or("capacity")
 }
 
 struct SummaryLimit<'a> {
@@ -960,7 +966,7 @@ impl Job<'_> {
                 DaemonState::now_secs(),
             )
         {
-            return Err("capacity");
+            return Err("login");
         }
         let selected = source(self, false).await?;
         let (prompt, answer, labels) = Self::selection(selected)?;
@@ -1319,6 +1325,9 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
+        "login" => Some(SummaryResult::Login),
+        "price" => Some(SummaryResult::Price),
+        "meter" => Some(SummaryResult::Meter),
         "usage" | "unqualified" | automatic::QUOTE_UNAVAILABLE | automatic::QUOTE_EXCEEDED => {
             Some(SummaryResult::Unavailable)
         }
@@ -1627,13 +1636,13 @@ async fn admission_rechecks_login_after_reading_the_turn() {
     let admit = || qualified(&state, &db, &grant, SessionId("fixture".into()), &choice);
     let until = Some(DaemonState::now_secs() + 3600);
     for (after_read, expected) in [
-        (AccountReadiness::SignedOut, "capacity"),
+        (AccountReadiness::SignedOut, "login"),
         (
             AccountReadiness::Limited {
                 resets_at_secs: until,
                 reason: "Limit".into(),
             },
-            "capacity",
+            "login",
         ),
         (
             vapor_core::ranking::hold_readiness("Paused".into(), None),

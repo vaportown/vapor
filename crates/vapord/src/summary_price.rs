@@ -90,9 +90,9 @@ pub(super) async fn forecast(
     provider: ProviderKind,
     native: &str,
     cache: Option<PathBuf>,
-) -> Option<(Reference, Value)> {
-    let exact = mission_routing::forecast_model(provider, native)?;
-    let (family, _) = ModelFamily::release(exact)?;
+) -> Result<(Reference, Value), &'static str> {
+    let exact = mission_routing::forecast_model(provider, native).ok_or("model")?;
+    let (family, _) = ModelFamily::release(exact).ok_or("model")?;
     let provider = vapor_providers::trail::provider(provider);
     // Share the existing background forecast deadline across all attempts.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -106,9 +106,9 @@ pub(super) async fn forecast(
         )
         .await
     };
-    let report = ask(exact).await?;
-    if report["has_reference_price"].as_bool()? {
-        return Some((
+    let report = ask(exact).await.ok_or("meter")?;
+    if report["has_reference_price"].as_bool().ok_or("meter")? {
+        return Ok((
             Reference {
                 provider,
                 model: exact.to_owned(),
@@ -119,14 +119,14 @@ pub(super) async fn forecast(
     let id = exact.to_owned();
     let releases = crate::blocking::run(move || candidates(cache, family, &id))
         .await
-        .ok()?;
+        .map_err(|_| "meter")?;
     for model in releases {
-        let report = ask(&model).await?;
-        if report["has_reference_price"].as_bool()? {
-            return Some((Reference { provider, model }, report));
+        let report = ask(&model).await.ok_or("meter")?;
+        if report["has_reference_price"].as_bool().ok_or("meter")? {
+            return Ok((Reference { provider, model }, report));
         }
     }
-    None
+    Err("price")
 }
 
 impl Reference {
@@ -211,7 +211,7 @@ printf '{"account":"login","has_reference_price":%s,"fit":"no"}\n' "$priced"
                 Some(cache.clone()),
             )
         };
-        assert!(check().await.is_none());
+        assert_eq!(check().await.err(), Some("price"));
         let asked = dir.path().join("trail.asked");
         assert_eq!(
             std::fs::read_to_string(&asked).unwrap(),
