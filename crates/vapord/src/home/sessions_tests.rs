@@ -298,6 +298,82 @@ async fn a_restart_of_the_daemon_does_not_make_a_resting_session_new() {
     assert_eq!(shown, [rests("one"), rests("two")]);
 }
 
+/// A lease runs out while the computer sleeps, and the wrapper takes a new one for the same login.
+/// The next update of Vapor starts the daemon again.
+#[tokio::test]
+async fn a_night_does_not_make_a_resting_session_new_at_the_next_restart() {
+    let book = Book::new();
+    let (state, login) = (&book.state, AccountId("claude:one".into()));
+    let account = json!({
+        "id": login, "provider": "claude", "label": "One", "readiness": "ready",
+        "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+        "usage": {"observed_at_secs": DaemonState::now_secs(), "groups": [],
+            "earned_reset_available": false},
+    });
+    let account = serde_json::from_value(account).unwrap();
+    state.upsert_account(account).await.unwrap();
+    let mut rests = task("one");
+    (rests.state, rests.headline) = (TaskState::Idle, "Ready".into());
+    (rests.account_id, rests.pid) = (Some(login.clone()), Some(std::process::id()));
+    rests.host_id = Some(state.host_id().clone());
+    rests.session_id = Some(SessionId("one".into()));
+    put(state, &rests);
+    assert_eq!(open(state, None).1[0].updated, 20);
+
+    let morning = vapor_proto::AcquireLeaseRequest {
+        session_id: SessionId("one".into()),
+        host_id: state.host_id().clone(),
+        provider: ProviderKind::Claude,
+        tier: vapor_proto::ModelTier::Standard,
+        exclude_accounts: Vec::new(),
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 300,
+    };
+    let lease = state.acquire_lease(morning).await.unwrap().unwrap();
+    assert_eq!(lease.account_id, login);
+    // Automatic summaries need proof that this task holds the new lease.
+    assert!(state.get_task("one").unwrap().updated_at_secs >= lease.acquired_at_secs);
+    // This daemon knows since when the session rests.
+    assert_eq!(open(state, None).1[0].updated, 20);
+
+    state.persist_tasks().await.unwrap();
+    let next = state.restarted();
+    next.reload_tasks();
+    let shown = &open(&next, None).1[0];
+    assert_eq!((shown.state, shown.updated), (SessionState::Done, 20));
+    assert!(next.get_task("one").unwrap().updated_at_secs >= lease.acquired_at_secs);
+}
+
+#[tokio::test]
+async fn a_changed_status_line_keeps_the_start_of_the_current_state_on_disk() {
+    use vapor_proto::SessionActivity;
+    let book = Book::new();
+    let state = &book.state;
+    let mut row = task("one");
+    row.session_id = Some(SessionId("one".into()));
+    put(state, &row);
+    let report = |activity, text: &str, at| {
+        let event = PoolEvent::SessionStatus {
+            session_id: SessionId("one".into()),
+            activity,
+            attention: None,
+            detail: Some(text.into()),
+        };
+        state.hold_tasks().apply_pool_event(&event, at).unwrap();
+    };
+    report(SessionActivity::Working, "Checking", 40);
+    report(SessionActivity::Idle, "Checked", 60);
+    report(SessionActivity::Idle, "Ready", 80);
+    report(SessionActivity::Idle, "Ready for work", 100);
+    state.persist_tasks().await.unwrap();
+    let next = state.restarted();
+    next.reload_tasks();
+    assert_eq!(open(&next, None).1[0].updated, 60);
+    assert_eq!(next.get_task("one").unwrap().updated_at_secs, 100);
+}
+
 // [prompt.newest]
 #[test]
 fn a_registration_shows_what_ran_without_changing_the_request() {

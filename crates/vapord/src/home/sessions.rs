@@ -425,7 +425,7 @@ pub(crate) fn note(state: &DaemonState, task: &TaskRecord) {
             lock(&kept.since).remove(&task.id);
         }
         now => {
-            kept.since(&task.id, now, task.updated_at_secs);
+            kept.since(&task.id, now, crate::tasks::state_since(task));
         }
     }
 }
@@ -925,7 +925,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             _ => panes.place(task),
         },
         started: task.created_at_secs,
-        updated: task.updated_at_secs,
+        updated: if state == SessionState::Closed {
+            task.updated_at_secs
+        } else {
+            crate::tasks::state_since(task)
+        },
         summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
