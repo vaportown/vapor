@@ -33,6 +33,8 @@ struct Account {
     resets: u64,
     /// When set, use Vapor Browser's HTTP client to find the profile.
     browser: Option<std::net::SocketAddr>,
+    /// The only profile in Vapor Browser that is signed in.
+    profile: &'static str,
     /// The rows of the list that have a button.
     offers: Vec<String>,
     /// A press is lost.
@@ -60,12 +62,12 @@ impl BrowserTransport for Browser {
     }
 
     fn list_connected_profiles(&self, until: Instant) -> Result<Vec<String>, String> {
-        let browser = {
+        let (browser, profile) = {
             let account = lock(&self.account);
             if account.offline {
                 return Err("Browser disconnected".into());
             }
-            account.browser
+            (account.browser, account.profile)
         };
         if let Some(address) = browser {
             let client = vapor_providers::browser::HttpBrowserClient::new(
@@ -74,7 +76,7 @@ impl BrowserTransport for Browser {
             );
             return client.list_connected_profiles(until);
         }
-        Ok(vec!["claude:work".into()])
+        Ok(vec![profile.into()])
     }
 
     fn open_tab(&self, url: &str, _: &str, _: Instant) -> Result<String, String> {
@@ -156,6 +158,7 @@ impl Scene {
             used: BasisPoints(used),
             resets: ends + 2 * DAY,
             browser: None,
+            profile: "claude:work",
             offers: vec![row(ends)],
             ignores: false,
             confirms: false,
@@ -831,6 +834,23 @@ async fn a_login_that_vapor_cant_look_at_is_said_at_the_limit() {
     assert!(items[0].0.contains("claude.ai"), "{items:?}");
 }
 
+// Each member of an organization has limits and resets of their own.
+#[tokio::test(start_paused = true)]
+async fn the_profile_of_another_login_never_claims_for_this_one() {
+    let scene = Scene::new(9_900).await;
+    let mut colleague = scene.state.account(&scene.id).await.unwrap();
+    colleague.id = AccountId("claude:colleague".into());
+    let mut ledger = scene.state.ledger().write().await;
+    ledger.upsert_account(colleague);
+    drop(ledger);
+    scene.change(|account| account.profile = "claude:colleague");
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!(scene.presses(), 0);
+    let words = &scene.items()[0].0;
+    assert!(words.contains("isn't signed in to this login"), "{words}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_known_offer_needs_the_person_until_the_browser_returns() {
     let scene = Scene::new(9_800).await;
@@ -1401,4 +1421,46 @@ async fn a_person_claims_when_they_like() {
     let none = claim().await.unwrap();
     assert_eq!(none.status, ClaimResetStatus::Unavailable);
     assert_eq!(none.reason.as_deref(), Some("Vapor Browser isn't running."));
+}
+
+// [limit.wait] A session hears which reset Vapor may claim, and since when a claim runs. It
+// hears of one until the numbers are in, or until nothing came of it.
+#[tokio::test(start_paused = true)]
+async fn sessions_hear_of_a_free_reset_and_of_its_claim() {
+    use vapor_core::order::FreeReset;
+    let scene = Scene::new(9_800).await;
+    let hears = async || {
+        let row = scene.state.local_snapshot().await.accounts.remove(0);
+        vapor_providers::at_limit::Notes::of(&row).reset
+    };
+    assert_eq!(hears().await, None, "Vapor hasn't looked for offers yet");
+    scene.pass().await;
+    let offer = FreeReset {
+        ends: Some(scene.ends),
+        claimed_at: None,
+    };
+    assert_eq!(hears().await, Some(offer));
+
+    // Claude may take a while to count the press, or never do.
+    scene.change(|account| (account.used, account.ignores) = (BasisPoints(9_900), true));
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let claimed = scene
+        .state
+        .claim_claude_reset(row, ClaimRequester::Unattended, TURN_WITHIN);
+    assert_eq!(claimed.await.status, ClaimResetStatus::Submitted);
+    let runs = hears().await.expect("the claim is under way");
+    let since = runs.claimed_at.unwrap();
+    assert!(since <= DaemonState::now_secs());
+    // A second claim doesn't end the first one's wait.
+    drop(scene.state.claiming(&scene.id));
+    assert_eq!(hears().await, Some(runs));
+    scene.rest().await;
+    assert_eq!(scene.presses(), 1);
+    assert_eq!(hears().await, None, "the only offer is used up");
+
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.turn_off_claims().await;
+    let row = scene.state.local_snapshot().await.accounts.remove(0);
+    assert_eq!(vapor_providers::at_limit::Notes::of(&row).reset, None);
 }

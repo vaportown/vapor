@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
-use vapor_proto::home::Role;
+use vapor_proto::home::{Client, Role};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, ProviderKind, TaskRecord,
@@ -85,7 +85,7 @@ enum Command {
     PoolAdd {
         id: Option<String>,
         provider: ProviderKind,
-        label: String,
+        label: Option<String>,
         config_dir: Option<String>,
         host: Option<String>,
         email: Option<String>,
@@ -138,6 +138,8 @@ enum Command {
     RexKey,
     RexRecovery(Option<bool>),
     RexRestore(String),
+    /// In a tab that the daemon opened for what the person typed in another terminal.
+    RexTyped(PathBuf),
     RoutedDispatch {
         request: vapor_proto::dispatch::RoutedDispatchRequest,
         person_prompt: bool,
@@ -152,7 +154,7 @@ enum Command {
         prompt: String,
     },
     Tasks,
-    /// Resume lost sessions: `ids`, every one with `all`, or with neither, list them.
+    /// Reopen named sessions. Without IDs, list lost Claude sessions or reopen them all.
     SessionResume {
         ids: Vec<String>,
         all: bool,
@@ -542,13 +544,10 @@ where
             let provider = provider.ok_or_else(|| {
                 "missing required flag `--provider <claude|codex|agy>`".to_string()
             })?;
-            let label = label.or_else(|| email.clone()).ok_or_else(|| {
+            let address = email.as_deref().or(label.as_deref()).ok_or_else(|| {
                 "missing required flag `--label <label>` (or pass `--email <email>`)".to_string()
             })?;
-            if id.is_none()
-                && vapor_providers::import::slugify_email(email.as_deref().unwrap_or(&label))
-                    .is_none()
-            {
+            if id.is_none() && vapor_providers::import::slugify_email(address).is_none() {
                 let msg = if email.is_some() {
                     "cannot derive a harness id from `--email`: pass a valid email or specify `--id <id>`"
                 } else {
@@ -632,8 +631,7 @@ where
     }
 }
 
-/// `vapor sessions resume [<session-id>... | <conversation-id>... | --all]`; with neither,
-/// list what can be resumed.
+/// Only the list and `--all` are limited to lost Claude sessions.
 fn parse_session_resume_args<I>(iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
@@ -673,6 +671,7 @@ where
         ["restore", id] if vapor_providers::trail::uuid(id) => {
             Ok(Command::RexRestore((*id).into()))
         }
+        ["typed", file] => Ok(Command::RexTyped(file.into())),
         ["-h" | "--help"] | ["recovery", "--help"] => Ok(Command::Help),
         _ => Err(
             "Usage: vapor rex key | open | status | recovery on [--continue] | recovery off".into(),
@@ -962,6 +961,8 @@ fn extract_autopilot_flags(
             "--no-auto-continue" if !passthrough => autopilot.continue_turns = false,
             "--no-auto-followup" if !passthrough => autopilot.followup_turns = false,
             "--no-primer" if !passthrough => autopilot.primer = false,
+            // It said where the session runs, and the session runs there.
+            "--here" if !passthrough => {}
             _ => kept.push(arg),
         }
     }
@@ -1073,7 +1074,7 @@ pub async fn run_from_env() -> ExitCode {
         };
     }
     let telemetry = crate::telemetry::begin(&args);
-    let cmd = match parse_args(args) {
+    let cmd = match parse_args(args.clone()) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
@@ -1081,6 +1082,12 @@ pub async fn run_from_env() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if handed.is_none()
+        && let Some(client) = cmd.session()
+        && let Some(opened) = crate::rex::typed::start(client, &args[1..]).await
+    {
+        return finish(telemetry, opened.map(|()| 0));
+    }
 
     if !telemetry.is_trail_wait_report()
         && handed.is_none()
@@ -1095,6 +1102,7 @@ pub async fn run_from_env() -> ExitCode {
                 | Command::CodexDoctor { .. }
                 | Command::SessionApproval(_)
                 | Command::SessionInput(_)
+                | Command::RexTyped(_)
         )
     {
         crate::update_cli::daily_notice();
@@ -1114,6 +1122,21 @@ pub async fn run_from_env() -> ExitCode {
         _ => run_command(cmd).await,
     };
     finish(telemetry, result)
+}
+
+impl Command {
+    /// The client whose session this command starts.
+    fn session(&self) -> Option<Client> {
+        match self {
+            Self::RunProvider { provider, .. } => {
+                Some(vapor_providers::model_cache::client(*provider))
+            }
+            Self::OpenCode(opencode::Action::Start(_) | opencode::Action::Local(_)) => {
+                Some(Client::OpenCode)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Says what went wrong, and gives the program its exit code.
@@ -1334,6 +1357,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Home { here } => crate::home_link::run(here).await.map(|()| 0),
         Command::RexOpen => crate::home_link::open_in_rex().await.map(|()| 0),
         Command::RexKey => crate::rex::settings::print_key().map(|()| 0),
+        Command::RexTyped(file) => crate::rex::typed::run_in_tab(&file).map(|()| 0),
         Command::Telemetry(args) => crate::telemetry::run(&args),
         Command::Completions(crate::completions::Action::Generate(shell)) => {
             print!("{}", crate::embedded_text::completion(shell)?);
@@ -1399,18 +1423,22 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         } => {
             let client = VaporClient::from_env()?;
             let automatic = id.is_none();
+            let relabel = label.is_some();
+            let name = label
+                .or_else(|| email.clone())
+                .expect("validated label or email");
             let resolved_id = match id {
                 Some(explicit) => AccountId(explicit),
                 None => vapor_providers::import::default_harness_id(
                     provider,
-                    email.as_deref().unwrap_or(&label),
+                    email.as_deref().unwrap_or(&name),
                 )
                 .ok_or("Pass a valid email or specify --id.")?,
             };
             let mut record = AccountRecord {
                 facets: Default::default(),
                 id: resolved_id,
-                label,
+                label: name,
                 provider,
                 host_id: None,
                 pinned_host: host.map(HostId),
@@ -1459,16 +1487,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 }
                 .apply_to_record(&mut record);
             }
-            let stored = if automatic {
-                client.add_harness(&record).await?
+            let (stored, added) = client.add_from_command(&record, automatic, relabel).await?;
+            let action = if added {
+                "Added harness"
             } else {
-                client.upsert_account(&record).await?
+                "Vapor already has login"
             };
             println!(
-                "Added harness `{}` ({}, label: {})",
-                stored.id.0,
+                "{action} `{}` ({}, label: {})",
+                crate::shared::label(&stored.id.0),
                 stored.provider.as_str(),
-                stored.label
+                crate::shared::label(&stored.label)
             );
             Ok(0)
         }
@@ -1816,8 +1845,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::SessionResume { ids, all } => {
-            const SESSION_ID: &str = "This command resumes Claude conversations. Only lost sessions accept a Vapor session ID.";
-            const CODEX: &str = "For Codex, exit the client first. Run `codex resume <conversation-id>` in the original Codex profile with the ID from Codex.";
+            const BY_ID: &str = "You can reopen a closed session from any client if it has a saved conversation.\nFind the ID with `vapor sessions`, then run `vapor sessions resume <session-id>`.";
             let client = VaporClient::from_env()?;
             // The daemon checks each named session on the resume request.
             let lost: Vec<_> = if !ids.is_empty() {
@@ -1826,23 +1854,24 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 client
                     .list_tasks()
                     .await
-                    .map_err(|err| format!("{err}\n{SESSION_ID}\n{CODEX}"))?
+                    .map_err(|err| format!("{err}\n{BY_ID}"))?
                     .into_iter()
                     .filter(|t| t.resumable_conversation().is_some())
                     .collect()
             };
             if ids.is_empty() && !all {
                 if lost.is_empty() {
-                    println!("No lost Claude sessions to resume.\n{CODEX}");
-                    return Ok(0);
+                    println!("No lost Claude sessions to resume.");
+                } else {
+                    println!("{}", session_table_header());
+                    for task in &lost {
+                        println!("{}", session_row(task));
+                    }
+                    println!(
+                        "Run `vapor sessions resume --all` to reopen all the lost Claude sessions listed here."
+                    );
                 }
-                println!("{}", session_table_header());
-                for task in &lost {
-                    println!("{}", session_row(task));
-                }
-                println!(
-                    "\nResume one lost Claude session with `vapor sessions resume <session-id>`, or all with `--all`.\n{CODEX}"
-                );
+                println!("{BY_ID}");
                 return Ok(0);
             }
             let targets: Vec<String> = if all {
@@ -1855,13 +1884,23 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for id in targets {
                 match client.resume_task(&id).await {
                     Ok(task) => {
-                        // Only a conversation from outside Vapor gets a new ID.
+                        // A conversation ID can also name an existing Vapor session.
                         let new = (task.id != id).then(|| format!(" as `{}`", task.id));
                         let new = new.unwrap_or_default();
                         println!(
                             "{}",
                             label(&format!("Resumed `{id}`{new} ({})", task.title))
                         );
+                        let known = task.facets.get(vapor_proto::NATIVE_SESSION_FACET);
+                        let open = known.and_then(|known| known["id"].as_str());
+                        if let Some(open) = open.filter(|open| *open != id)
+                            && vapor_proto::is_conversation_id(&id)
+                        {
+                            println!(
+                                "The conversation went on as `{}`, which has the newest message, so Vapor opened that one.",
+                                terminal_safe(open)
+                            );
+                        }
                     }
                     Err(err) => {
                         failed += 1;
@@ -2351,6 +2390,7 @@ async fn run_provider(
         None => (None, None),
     };
     let register_tx = event_tx.clone();
+    let sight_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
     let reset_client = client.clone();
@@ -2438,7 +2478,9 @@ async fn run_provider(
             recoverable,
         });
         let carry_client = client.clone();
+        let turns = config.handoff_dir.with_file_name("next-client.lock");
         let mut runner = PtySessionRunner::new(config, client)
+            .with_turns(turns)
             .with_handover(handover)
             .with_rex_recovery(recoverable, restore, continuation)
             .with_session_approval(approval_control)
@@ -2487,6 +2529,9 @@ async fn run_provider(
                 {
                     let _ = received.recv_timeout(wait);
                 }
+            })
+            .with_sight_callback(move |sight| {
+                let _ = sight_tx.send(ToDaemon::Sight(sight));
             })
             .with_claim_reset_callback(move |account| {
                 reset_handle
@@ -2592,6 +2637,8 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
         said == Some(value)
     };
     config.pin_initial_provider = says("vapor.initial_provider", true);
+    let login = task.facets.get(vapor_proto::FIRST_LOGIN);
+    config.first_login = login.and_then(|id| Some(AccountId(id.as_str()?.to_owned())));
     config.native_auto_review = !says("vapor.native_auto_review", false);
     // The manager of a mission says what its sessions do next. A follow-up from somebody else
     // would come between.
@@ -2977,6 +3024,25 @@ mod tests {
     }
 
     #[test]
+    fn a_record_can_name_the_login_that_its_session_starts_on() {
+        let first = |facets: serde_json::Value| {
+            let task: vapor_proto::TaskRecord = serde_json::from_value(serde_json::json!({
+                "id": "t", "title": "t", "prompt": "p", "cwd": "/w", "provider": "claude",
+                "project": "w", "rex_session": "w", "headline": "",
+                "state": "launching", "created_at_secs": 1, "updated_at_secs": 1,
+                "facets": facets,
+            }))
+            .unwrap();
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
+            follow_record(&mut config, &task);
+            config.first_login.map(|login| login.0)
+        };
+        assert_eq!(first(serde_json::json!({})), None);
+        let named = serde_json::json!({ vapor_proto::FIRST_LOGIN: "claude:b" });
+        assert_eq!(first(named).as_deref(), Some("claude:b"));
+    }
+
+    #[test]
     fn a_failing_daemon_is_asked_for_its_inbox_less_and_less_often() {
         let secs: Vec<u64> = [0, 1, 2, 3, 4, 5, 40, u32::MAX]
             .into_iter()
@@ -3215,6 +3281,47 @@ mod tests {
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
+    // Rex runs these words in the tab, and `vapor` finds its way back to the same session.
+    #[test]
+    fn every_client_starts_here_and_never_sees_the_flag() {
+        for client in Client::ALL {
+            let name = client.name().to_lowercase();
+            let command = parse_args(vec_s(&[&name, "--here", "--model", "a/b"])).unwrap();
+            assert_eq!(command.session(), Some(client));
+            let mut args = match command {
+                Command::RunProvider { extra_args, .. } => extra_args,
+                // It takes only words that it knows.
+                command => {
+                    let start = opencode::Action::Start(Some("a/b".into()));
+                    assert_eq!(command, Command::OpenCode(start));
+                    continue;
+                }
+            };
+            extract_autopilot_flags(&mut args, |_| None).unwrap();
+            assert_eq!(args, vec_s(&["--model", "a/b"]));
+        }
+        // After a bare `--` it is the client's own.
+        let mut args = vec_s(&["--", "--here"]);
+        extract_autopilot_flags(&mut args, |_| None).unwrap();
+        assert_eq!(args, vec_s(&["--", "--here"]));
+        for other in [
+            &["claude-cli"][..],
+            &["rex", "status"],
+            &["opencode", "login"],
+            &[],
+        ] {
+            let session = parse_args(vec_s(other))
+                .ok()
+                .and_then(|other| other.session());
+            assert_eq!(session, None, "{other:?}");
+        }
+        let typed = Command::RexTyped("/tmp/typed".into());
+        assert_eq!(
+            parse_args(vec_s(&["rex", "typed", "/tmp/typed"])),
+            Ok(typed)
+        );
+    }
+
     #[test]
     fn a_lost_response_cannot_release_input_held_by_the_terminal() {
         let mut poll = InputPoll::default();
@@ -3337,6 +3444,7 @@ mod tests {
             vec!["login", "--answer"],
             vec!["--model", "a/b", "--auto"],
             vec!["--prompt", "hello"],
+            vec!["login", "--here"],
         ] {
             assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
         }
@@ -3500,7 +3608,7 @@ mod tests {
             Command::PoolAdd {
                 id: Some("claude:work".to_string()),
                 provider: ProviderKind::Claude,
-                label: "Work".to_string(),
+                label: Some("Work".to_string()),
                 config_dir: Some("/tmp/work".to_string()),
                 host: Some("mac-1".to_string()),
                 email: None,
@@ -3559,7 +3667,7 @@ mod tests {
             Command::PoolAdd {
                 id: Some("antigravity:two".to_string()),
                 provider: ProviderKind::Antigravity,
-                label: "Work AGY".to_string(),
+                label: Some("Work AGY".to_string()),
                 config_dir: None,
                 host: None,
                 email: Some("two@example.com".to_string()),
@@ -3580,7 +3688,7 @@ mod tests {
             Command::PoolAdd {
                 id: None,
                 provider: ProviderKind::Antigravity,
-                label: "two@example.com".to_string(),
+                label: None,
                 config_dir: None,
                 host: None,
                 email: Some("two@example.com".to_string()),
@@ -4392,7 +4500,7 @@ mod tests {
         for current in [
             "vapor harness ls",
             "vapor harness import",
-            "vapor claude [--session <session-id>]",
+            "vapor claude [--here] [--session <session-id>]",
             "<harness-id>",
         ] {
             assert!(help.contains(current), "help lacks `{current}`");

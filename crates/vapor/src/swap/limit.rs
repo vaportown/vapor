@@ -65,6 +65,41 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
+/// Whether the person left nothing in the editor. Claude's menu hides the editor and takes
+/// every key, so only what was typed before the menu came can stand there.
+pub(super) fn nothing_typed(
+    active: &LivePty,
+    view: &ScreenView,
+    router: &InputRouter,
+    first: Option<LimitInput>,
+) -> bool {
+    match view.classification {
+        ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
+            !router.has_draft() || first.is_some_and(|first| !first.drafted)
+        }
+        _ => active.editor_is_free(view),
+    }
+}
+
+/// The keys up to `generation` don't leave the limit to the person any more.
+pub(super) fn set_aside_keys(
+    generation: u64,
+    provider: ProviderKind,
+    first: &mut Option<LimitInput>,
+    limit: &mut LimitLatch,
+    agy: &mut AntigravityLimit,
+) {
+    if let Some(first) = first {
+        first.selection = generation;
+    }
+    if let Some(first) = &mut limit.codex_limit {
+        first.generation = generation;
+    }
+    if provider == ProviderKind::Antigravity {
+        agy.generation = Some(generation);
+    }
+}
+
 impl Park {
     // Enter on a picker, including Claude's offer of paid usage, belongs to the client.
     fn can_offer(view: &ScreenView, active: &LivePty) -> bool {
@@ -163,7 +198,8 @@ impl LimitLatch {
         out: &mut impl Write,
     ) -> Result<(), String> {
         self.set_walked(enters, warning);
-        tracker.set_hold(Some(Status::needs_you(AttentionKind::Limit, notice)));
+        // Room on a login doesn't end this wait, so it isn't one for usage.
+        tracker.set_hold(Some(Status::needs_you(AttentionKind::Error, notice)));
         write!(out, "\r\n[vapor] {notice}\r\n")
             .and_then(|()| out.flush())
             .map_err(|e| format!("failed to write wait notice: {e}"))
@@ -243,7 +279,7 @@ impl FailureReader {
 
     fn parse_session_failure(&self, tail: &str) -> Option<TurnFailure> {
         let session = match self.provider {
-            ProviderKind::Claude => Some(self.claude_session()?.0),
+            ProviderKind::Claude => Some(self.claude_session()?.id),
             _ => None,
         };
         let failure = session_failure(self.provider, tail, session.as_deref())?;

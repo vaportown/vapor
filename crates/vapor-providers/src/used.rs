@@ -16,6 +16,11 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use vapor_proto::ProviderKind;
+
+mod files;
+
+pub use files::{Helpers, Reader};
 
 /// The tokens of one answer. None of them is in two of these.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +47,8 @@ pub struct Answer {
 }
 
 /// Who wrote a file, and what for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Writer {
     /// A conversation of Claude Code, or one of its subagents.
     Claude,
@@ -58,7 +64,8 @@ pub struct Memory {
     /// The calls that wait for their answer: the row that an answer names, and the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     calls: Vec<(u64, String)>,
-    /// Codex has said what an answer in this file used.
+    /// A running total of Codex says nothing new here. Either the record of an answer came
+    /// before it, or this is a helper, which starts with its parent's total.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     says: bool,
 }
@@ -74,9 +81,6 @@ pub struct Place {
     at: u64,
     /// Stands for the bytes before `at`. When it is another one, somebody wrote the file anew.
     mark: u64,
-    /// Whether `at` is inside a line that is passed over.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    inside: bool,
     #[serde(default)]
     memory: Memory,
 }
@@ -100,7 +104,7 @@ impl Place {
         limit: u64,
     ) -> io::Result<(Vec<Answer>, bool)> {
         let len = file.metadata()?.len();
-        if self.at > len || self.before(file)? != self.mark {
+        if self.before(file)? != self.mark {
             *self = Self::default();
         }
         file.seek(SeekFrom::Start(self.at))?;
@@ -115,10 +119,10 @@ impl Place {
                 break;
             }
             self.at += read;
-            if whole && !self.inside {
+            // The end of a line that is too long isn't one, so nobody can read it.
+            if whole {
                 answers.extend(writer.read(&line, own, &mut self.memory));
             }
-            self.inside = !whole;
         }
         let more = self.at < len && self.at - from >= limit;
         self.mark = self.before(file)?;
@@ -135,6 +139,15 @@ impl Place {
 }
 
 impl Writer {
+    /// The client, as the sums name it.
+    pub const fn client(self) -> &'static str {
+        match self {
+            Self::Claude | Self::ClaudeCalls => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
     /// The answer that a line tells of. `own` is the ID of the conversation in this file.
     pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Option<Answer> {
         // Most of a file is what people, tools, and models said. That needs no parsing.
@@ -143,7 +156,7 @@ impl Writer {
         match self {
             Self::Claude if may(&["\"usage\"", "compact_boundary"]) => claude(text),
             Self::ClaudeCalls => claude_call(text, memory),
-            Self::Codex if may(&["token_usage_record", "last_token_usage"]) => {
+            Self::Codex if may(&["token_usage_record", "last_token_usage", "session_meta"]) => {
                 codex(text, own, memory)
             }
             Self::Antigravity if may(&["_tokens\""]) => antigravity(text, own),
@@ -153,7 +166,7 @@ impl Writer {
 }
 
 /// Eight bytes tell answers apart: among a million, two are the same once in 40 million times.
-fn id(client: &str, name: &str) -> u64 {
+pub fn id(client: &str, name: &str) -> u64 {
     short(format!("{client}:{name}").as_bytes())
 }
 
@@ -174,9 +187,6 @@ struct ClaudeRow<'a> {
     timestamp: Cow<'a, str>,
     #[serde(rename = "requestId", borrow)]
     request: Option<Cow<'a, str>>,
-    /// A fork marks what it copied from the conversation before it.
-    #[serde(rename = "forkedFrom")]
-    forked: Option<IgnoredAny>,
     #[serde(borrow)]
     message: Option<ClaudeMessage<'a>>,
 }
@@ -223,9 +233,6 @@ impl From<ClaudeUsage> for Tokens {
 
 fn claude(line: &str) -> Option<Answer> {
     let row: ClaudeRow = serde_json::from_str(line).ok()?;
-    if row.forked.is_some() {
-        return None;
-    }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.subtype == "compact_boundary" {
         // An older Claude Code doesn't write down the call that shortened the conversation.
@@ -334,6 +341,7 @@ struct CodexRow<'a> {
 struct CodexPayload<'a> {
     #[serde(rename = "type", borrow, default)]
     kind: Cow<'a, str>,
+    parent_thread_id: Option<IgnoredAny>,
     #[serde(borrow, default)]
     thread_id: Cow<'a, str>,
     #[serde(borrow, default)]
@@ -358,37 +366,44 @@ struct CodexUsage {
     output_tokens: Option<u64>,
 }
 
+impl From<CodexUsage> for Tokens {
+    fn from(usage: CodexUsage) -> Self {
+        let all = usage.input_tokens.unwrap_or(0);
+        let read = usage.cached_input_tokens.unwrap_or(0).min(all);
+        let write = usage.cache_write_input_tokens.unwrap_or(0).min(all - read);
+        Self {
+            input: all - read - write,
+            cache_read: read,
+            cache_write: write,
+            cache_write_hour: 0,
+            output: usage.output_tokens.unwrap_or(0),
+        }
+    }
+}
+
 /// Codex also writes running totals. They start with the parent's in a forked conversation and
 /// leave out the calls that shorten one, so only the record of each answer counts.
 fn codex(line: &str, own: &str, memory: &mut Memory) -> Option<Answer> {
     let row: CodexRow = serde_json::from_str(line).ok()?;
     let payload = row.payload?;
+    if row.kind == "session_meta" {
+        memory.says |= payload.parent_thread_id.is_some();
+        return None;
+    }
     let at = parse_rfc3339_to_unix_secs(&row.timestamp)?;
     if row.kind == "token_usage_record" {
         if payload.thread_id != own || payload.response_id.is_empty() {
             return None;
         }
         memory.says = true;
-        let tokens = payload.usage.map(|usage| {
-            let all = usage.input_tokens.unwrap_or(0);
-            let read = usage.cached_input_tokens.unwrap_or(0).min(all);
-            let write = usage.cache_write_input_tokens.unwrap_or(0).min(all - read);
-            Tokens {
-                input: all - read - write,
-                cache_read: read,
-                cache_write: write,
-                cache_write_hour: 0,
-                output: usage.output_tokens.unwrap_or(0),
-            }
-        });
         return Some(Answer {
             id: id("codex", &payload.response_id),
             at,
             model: payload.model.into(),
-            tokens,
+            tokens: payload.usage.map(Tokens::from),
         });
     }
-    // A Codex from before these records only has the totals.
+    // A Codex that writes no such records only has the totals.
     let answered = payload.kind == "token_count"
         && payload
             .info
@@ -431,6 +446,59 @@ fn antigravity(line: &str, own: &str) -> Option<Answer> {
         model: row.model.unwrap_or_default().into(),
         tokens: Some(tokens),
     })
+}
+
+/// What each model used in a run that keeps no conversation, from the frame that ends it.
+/// `None` when the frame doesn't say.
+pub fn of_run(
+    client: ProviderKind,
+    model: &str,
+    frame: &serde_json::Value,
+) -> Option<Vec<(String, Tokens)>> {
+    let one = |tokens| Some(vec![(model.to_owned(), tokens)]);
+    match client {
+        ProviderKind::Claude => {
+            let sum = ClaudeUsage::deserialize(&frame["usage"]).ok();
+            let sum = sum.map(Tokens::from);
+            let Some(models) = frame["modelUsage"].as_object() else {
+                return one(sum?);
+            };
+            // Only the sum tells how long the cache stays.
+            let mut hour = sum.unwrap_or_default().cache_write_hour;
+            let each = models.iter().map(|(model, its)| {
+                let count = |key: &str| its[key].as_u64().unwrap_or(0);
+                let written = count("cacheCreationInputTokens");
+                let long = hour.min(written);
+                hour -= long;
+                let tokens = Tokens {
+                    input: count("inputTokens"),
+                    cache_read: count("cacheReadInputTokens"),
+                    cache_write: written - long,
+                    cache_write_hour: long,
+                    output: count("outputTokens"),
+                };
+                (model.clone(), tokens)
+            });
+            Some(each.collect())
+        }
+        ProviderKind::Codex => {
+            let usage = CodexUsage::deserialize(&frame["usage"]).ok()?;
+            usage.input_tokens?;
+            one(usage.into())
+        }
+        ProviderKind::Antigravity => {
+            let usage = &frame["result"]["usage"];
+            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+            // Unlike its conversations, this counts the cached tokens as input too.
+            let (all, read) = (usage["input_tokens"].as_u64()?, count("cache_read_tokens"));
+            one(Tokens {
+                input: all.saturating_sub(read),
+                cache_read: read.min(all),
+                output: count("output_tokens"),
+                ..Tokens::default()
+            })
+        }
+    }
 }
 
 #[cfg(test)]

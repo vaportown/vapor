@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, Session, SessionState};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,6 +40,9 @@ pub enum Tone {
     Caution,
     /// A choice that differs from the default. Amber as well.
     Changed,
+    /// The seconds of a time that is almost up. Amber, too. They change all the time, so they
+    /// are no reason to read the row again.
+    Soon,
     /// The highlighted answer, model, or effort: dark words on orange. Give every answer one
     /// space on each side, highlighted or not: the padding is part of the pill, and the words
     /// never move.
@@ -77,6 +80,9 @@ pub enum Ground {
     Alarm,
 }
 
+/// The sign before a text field, and before nothing else.
+pub const FIELD: char = '❯';
+
 /// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
 /// and never needs to know it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,8 +113,8 @@ pub enum Piece {
     Bar {
         left: u8,
         cells: u16,
-        /// Marks the percentage that an even pace would leave, for a limit that has a reset.
-        pace: Option<u8>,
+        /// The color of what is left.
+        tone: Tone,
     },
     /// One row of a curve, which `curve.rs` makes.
     Curve(Slice),
@@ -136,15 +142,7 @@ impl Piece {
         }
     }
 
-    pub fn session(session: &Session) -> Self {
-        if session.cut_off && session.state != SessionState::NeedsYou {
-            Self::new(Tone::NeedsYou, "Cut off ")
-        } else {
-            Self::state(session.state)
-        }
-    }
-
-    /// The mark before the title of a session. A mission uses the same ones.
+    /// The mark of a question or a mission.
     pub fn state(state: SessionState) -> Self {
         let (tone, mark) = match state {
             SessionState::Working => (Tone::Working, "●"),
@@ -200,8 +198,8 @@ pub struct Line {
     pub right: Vec<Piece>,
     /// Cells of space before `left`.
     pub indent: u16,
-    /// This row has the highlight. The loop draws the orange mark before it, or `▸` while
-    /// another row has the text cursor.
+    /// This row has the highlight. The loop draws `▸` before it, and a shade behind every row
+    /// with the same key.
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,
@@ -378,7 +376,8 @@ impl Head {
 }
 
 /// The last row of the screen, which all parts share. The one with the highlight says what
-/// stands there. While it says nothing, the prompt's words do.
+/// stands there. Where it says nothing, the screen writes the title of the highlighted row, and
+/// `↵ open`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Foot {
     /// What the highlighted row had to shorten, written out: the whole address of a login, the
@@ -396,13 +395,13 @@ pub struct Cx {
     /// Rows on screen for this part, which is also how far Page Down goes. The prompt keeps
     /// its text within them. Any other part may return more rows, and the loop scrolls.
     pub rows: u16,
-    /// Rows that this part may take while it is closed, when the pane has more of them than
-    /// the short form needs. The part returns its fullest form that fits. A small screen has
-    /// no such number, and then every part is as short as it can be.
+    /// Rows that this part may take under its heading while it is closed. It returns its
+    /// fullest form that fits. Without a number, the screen asks how short it can be, and a
+    /// list with a heading needs no row at all.
     pub room: Option<u16>,
-    /// The pane has 38 rows or more, so headings take three of them. A part can then give a
-    /// row of its own to what stands in the [`Foot`] otherwise, such as the folder and the
-    /// keys under the prompt. Only the height of the pane decides this.
+    /// Headings take three rows, because the pane is so high that all lists still have theirs.
+    /// A part can then give a row of its own to what stands in the [`Foot`] otherwise, such as
+    /// the folder and the keys under the prompt. A request that comes or goes never changes it.
     pub tall: bool,
     /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
     pub tiles: bool,
@@ -500,6 +499,8 @@ pub enum Then {
     Ask(HomeRequest),
     /// Move the highlight.
     Focus(Which),
+    /// Go to that part, as if this place in it had been tapped.
+    Tap(Which, Tap),
     /// Show these words in the choice line until the next key.
     Say(String),
     /// Open this text in the person's editor. The result comes back in [`Part::edited`].

@@ -10,10 +10,16 @@ use super::*;
 const MAX_RECAP_ESCAPES: u8 = 3;
 /// Time for the client to redraw after an Escape before sending another.
 const RECAP_ESCAPE_GAP: Duration = Duration::from_secs(1);
+/// How long a new client may draw nothing. A computer that is busy with other sessions and
+/// their builds needs that long to start one.
+const SLOWEST_START: Duration = Duration::from_secs(45);
+/// How long after its end the last words of a client can come.
+const LAST_WORDS: Duration = Duration::from_millis(250);
 
 pub(super) enum AdmissionResult {
     Admitted,
-    SwitchingOff,
+    /// The person typed in the old client, or switched off moving to another login.
+    Unwanted,
     /// Nobody sees this terminal, and the answer is the person's.
     Asks(StartQuestion),
     Limited(String),
@@ -57,16 +63,20 @@ impl StartQuestion {
     }
 }
 
-/// Waits for a replacement client to reach an empty prompt. It is not attached to the host
-/// terminal yet, so nothing but this loop can answer its capability query or the folder
-/// question it asks at launch.
+/// Waits for a replacement client to reach an empty prompt, for `timeout` from its first
+/// words and as long as it is `wanted`. It is not attached to the host terminal yet, so
+/// nothing but this loop can answer its capability query or the folder question it asks at
+/// launch.
 pub(super) fn wait_for_replacement_admission(
     rep: &mut LivePty,
     timeout: Duration,
     gate: &SessionApproval,
     mut answerer: FolderAnswerer,
+    mut wanted: impl FnMut() -> bool,
 ) -> AdmissionResult {
-    let mut deadline = Instant::now() + timeout;
+    let begun = Instant::now();
+    let mut looked_up = Duration::ZERO;
+    let (mut drew, mut ended) = (None, None);
     let mut view = ScreenView::default();
     let mut last = Instant::now();
     let admitted_policy = gate.current();
@@ -77,20 +87,31 @@ pub(super) fn wait_for_replacement_admission(
     let mut last_recap_escape: Option<Instant> = None;
 
     loop {
+        if !wanted() {
+            return AdmissionResult::Unwanted;
+        }
         let now = Instant::now();
         if let Some(reader) = &rep.settings
             && switching
                 .poll(reader, now)
                 .is_some_and(|s| !s.switch_logins)
         {
-            return AdmissionResult::SwitchingOff;
+            return AdmissionResult::Unwanted;
         }
         // The time spent looking up the login the copy question may be answered for is
         // not the client's: the deadline moves by it. The lookup ends on its own timeout.
         if rep.copier.awaits_login() {
-            deadline += now.saturating_duration_since(last);
+            looked_up += now.saturating_duration_since(last);
         }
         last = now;
+        if drew.is_none() && rep.has_text() {
+            drew = Some(now);
+        }
+        if ended.is_none() && !matches!(rep.child.try_wait(), Ok(None)) {
+            ended = Some(now);
+        }
+        let ready_by = drew.map_or(begun + SLOWEST_START, |at| at + timeout) + looked_up;
+        let deadline = ended.map_or(ready_by, |at| ready_by.min(at + LAST_WORDS));
         if now >= deadline {
             let recognized = view.folder_question.is_some() || view.account_copy.is_some();
             return if !recognized && rep.native_activity() == SessionActivity::NeedsYou {
@@ -107,11 +128,6 @@ pub(super) fn wait_for_replacement_admission(
         {
             Ok(PtyEvent::Output(chunk)) => {
                 rep.absorb(&chunk, true);
-                // Only this startup frame can contain the previous login's
-                // refusal. A live limit menu or status still blocks admission.
-                rep.opening_history = (rep.provider == ProviderKind::Claude
-                    && vapor_vt::claude_limit_in_history(&rep.screen.visible_lines()))
-                .then(|| rep.screen.screen_epoch());
                 view = ScreenView::read(rep);
                 // A later clear must not turn an earlier choice, draft or
                 // working client into an interrupted startup.

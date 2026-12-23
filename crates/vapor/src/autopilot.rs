@@ -20,7 +20,9 @@
 //! under the same rules as [`Continuation`].
 
 use crate::approvals::ApprovalNotice;
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
@@ -93,6 +95,9 @@ pub struct Pace {
     /// painted, and a busy machine can need seconds for that. Background work says the same for
     /// as long as it runs, and never paints over the refusal.
     pub limit_background_grace: Duration,
+    /// After this long without a key, the person has left the pane. Until then a limit is
+    /// theirs to answer, and their session waits for no other one.
+    pub person_left: Duration,
 }
 
 impl Default for Pace {
@@ -116,6 +121,7 @@ impl Default for Pace {
             rewalk_unknown: Duration::from_secs(30 * 60),
             rewalk_ceiling: Duration::from_secs(6 * 3600),
             limit_background_grace: Duration::from_secs(5),
+            person_left: Duration::from_secs(60),
         }
     }
 }
@@ -160,6 +166,7 @@ impl Pace {
             rewalk_unknown: self.rewalk_unknown / factor,
             rewalk_ceiling: self.rewalk_ceiling / factor,
             limit_background_grace: self.limit_background_grace / factor,
+            person_left: self.person_left / factor,
         }
     }
 }
@@ -476,8 +483,9 @@ pub enum LeftToPerson {
     Typed,
     /// The person turned off automatic answers while this question stood.
     Disabled,
-    /// The question names a folder other than the one the session was started in, or an
-    /// account other than the one the profile is signed in to.
+    /// The question names a folder other than the one the session was started in, a
+    /// repository that the session may not answer for, or an account other than the one the
+    /// profile is signed in to.
     OtherFolder,
     /// The pointer never reached the accepting choice.
     Stuck,
@@ -488,9 +496,10 @@ pub enum LeftToPerson {
 pub trait LaunchQuestion: Clone + PartialEq {
     /// The next key toward the accepting choice.
     fn next_step(&self) -> FolderStep;
-    /// Whether the question is only about what `allowed` names. `None` when the question
-    /// names nothing to check, which leaves it unverified.
-    fn names_only(&self, allowed: &[String]) -> Option<bool>;
+    /// Whether the question is only about what `allowed` names, and at most a repository
+    /// whose root is one of `repositories`. `None` when the question names nothing to check,
+    /// which leaves it unverified.
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool>;
     /// Whether the same question shows the one move the client was asked to make.
     /// A reader that cannot check the pointer must leave the next key to the person.
     fn follows_arrow(&self, _previous: &Self) -> bool {
@@ -507,13 +516,14 @@ impl LaunchQuestion for FolderQuestion {
         FolderQuestion::next_step(self)
     }
 
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
-        FolderQuestion::names_only(self, allowed)
+    fn names_only(&self, allowed: &[String], repositories: &[String]) -> Option<bool> {
+        FolderQuestion::names_only(self, allowed, repositories)
     }
 
     fn follows_arrow(&self, previous: &Self) -> bool {
         self.provider == previous.provider
-            && self.folders == previous.folders
+            && self.folder == previous.folder
+            && self.repository == previous.repository
             && self.choice_count == previous.choice_count
             && self.accept == previous.accept
             && one_row_closer(previous.selected, self.selected, self.accept)
@@ -527,7 +537,7 @@ impl LaunchQuestion for AccountCopyQuestion {
 
     /// `allowed` holds the account the profile is signed in to. With none known the copy is
     /// never confirmed.
-    fn names_only(&self, allowed: &[String]) -> Option<bool> {
+    fn names_only(&self, allowed: &[String], _repositories: &[String]) -> Option<bool> {
         Some(allowed.iter().any(|login| self.copies_to(login)))
     }
 
@@ -551,6 +561,10 @@ pub struct LaunchAnswerer<Q> {
     answered: bool,
     last_sent: Option<Instant>,
     allowed_folders: Vec<String>,
+    /// Roots of repositories around the session's folder that an answer may cover.
+    repositories: Vec<String>,
+    /// More such roots, from a thread that is still reading what the person trusts.
+    trusted: Option<Receiver<Vec<String>>>,
     started: Instant,
     enabled: bool,
     moves: u32,
@@ -573,6 +587,8 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             enabled,
             pace,
             allowed_folders,
+            repositories: Vec::new(),
+            trusted: None,
             started,
             first_seen: None,
             reading: None,
@@ -583,6 +599,21 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             answered: false,
             left: None,
         }
+    }
+
+    /// Lets an answer cover the repositories with these roots.
+    #[must_use]
+    pub(crate) fn for_repositories(mut self, roots: Vec<String>) -> Self {
+        self.repositories = roots;
+        self
+    }
+
+    /// Lets an answer also cover the roots that `trusted` brings. A question that nothing
+    /// else allows waits for them.
+    #[must_use]
+    pub(crate) fn for_trusted(mut self, trusted: Option<Receiver<Vec<String>>>) -> Self {
+        self.trusted = trusted;
+        self
     }
 
     /// An answerer that never answers: for a child that is past its launch.
@@ -657,7 +688,19 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
             self.left = Some(LeftToPerson::Stuck);
             return None;
         }
-        if question.names_only(&self.allowed_folders) != Some(true) {
+        let allowed =
+            |own: &Self| question.names_only(&own.allowed_folders, &own.repositories) == Some(true);
+        if !allowed(self)
+            && let Some(trusted) = &self.trusted
+        {
+            match trusted.try_recv() {
+                Ok(roots) => self.repositories.extend(roots),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => {}
+            }
+            self.trusted = None;
+        }
+        if !allowed(self) {
             self.left = Some(LeftToPerson::OtherFolder);
             return None;
         }
@@ -1083,12 +1126,19 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
             continue;
         }
         label = label[marker.len_utf8()..].trim_start();
-        if label.starts_with("Thinking…")
-            || label.starts_with("Thinking...")
-            || label.starts_with("Thinking (")
-            || label == "Thinking"
-        {
+        // A sentence of the agent can begin with the same words, and goes on.
+        let says = |words: &str| {
+            let rest = label.strip_prefix(words);
+            rest.is_some_and(|rest| {
+                rest.is_empty() || ["…", "...", " ("].iter().any(|end| rest.starts_with(end))
+            })
+        };
+        if says("Thinking") {
             return LiveActivity::Thinking;
+        }
+        // Codex shortens its context, and the others their conversation.
+        if says("Compacting conversation") || says("Compacting context") {
+            return LiveActivity::Compacting;
         }
         if label.starts_with("Running ") || label.starts_with("Running…") {
             return LiveActivity::RunningCommands;
@@ -1115,21 +1165,21 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
 }
 
 /// A menu read off the screen. An answer is never an authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
-    Permission(&'static str),
+    Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
-    pub(crate) fn kind(self) -> AttentionKind {
+    pub(crate) fn kind(&self) -> AttentionKind {
         match self {
             Self::Answer => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
 
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => "Answer the question in the terminal.",
             Self::Permission(message) => message,
@@ -1147,6 +1197,9 @@ pub struct StatusTracker {
     /// Something only the wrapper knows that outranks `base`: no account left to switch
     /// to, a question it declined to answer, a failure it stopped retrying.
     hold: Option<Status>,
+    /// Shown while the client has nothing to do. Unlike `hold`, it leaves the session open to
+    /// messages and follow-ups.
+    notice: Option<Status>,
     /// Only a wait published for the client's panel belongs to its redraw.
     panel_question: bool,
     /// When true, `hold` is already confirmed (for example a settled approval escalation)
@@ -1169,6 +1222,7 @@ impl StatusTracker {
             needs_you_hold: pace.needs_you_hold,
             base: None,
             hold: None,
+            notice: None,
             panel_question: false,
             hold_immediate: false,
             last_approval: None,
@@ -1181,6 +1235,10 @@ impl StatusTracker {
 
     pub fn set_base(&mut self, status: Status) {
         self.base = Some(status);
+    }
+
+    pub(crate) fn notice(&mut self) -> &mut Option<Status> {
+        &mut self.notice
     }
 
     /// A full reset invalidated the observed screen. A wrapper-owned hold still applies.
@@ -1297,7 +1355,8 @@ impl StatusTracker {
     /// The event to send now, if the status changed. `answering` is true while the
     /// wrapper is itself answering what is on screen.
     pub fn poll(&mut self, now: Instant, now_secs: u64, answering: bool) -> Option<PoolEvent> {
-        let desired = self.hold.as_ref().or(self.base.as_ref());
+        let notice = self.notice.as_ref().filter(|_| self.is_idle());
+        let desired = (self.hold.as_ref()).or(notice).or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
             self.desired_since = now;
@@ -2276,7 +2335,8 @@ mod tests {
     fn question(selected: usize, accept: usize) -> FolderQuestion {
         FolderQuestion {
             provider: VtProvider::ClaudeCode,
-            folders: vec!["/work/app".to_string()],
+            folder: Some("/work/app".to_string()),
+            repository: None,
             selected,
             accept,
             choice_count: 2,
@@ -2822,6 +2882,55 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_is_answered_for_only_with_its_root_allowed_or_trusted() {
+        let start = Instant::now();
+        let modes = TermModes::default();
+        let later = start + Duration::from_secs(1);
+        let mut asked = question(0, 0);
+        asked.folder = None;
+        asked.repository = Some("/work".to_string());
+        let look = |answerer: &mut FolderAnswerer, at: Instant| {
+            answerer.observe(at, Some(&asked), QUIET, false, &modes)
+        };
+
+        // The folder alone says nothing about the repository around it.
+        let mut folder = answerer(start);
+        assert_eq!(look(&mut folder, later), None);
+        assert_eq!(folder.left_to_person(), Some(LeftToPerson::OtherFolder));
+
+        // The session worked in this folder before.
+        let mut worked = answerer(start).for_repositories(vec!["/work".to_string()]);
+        assert_eq!(look(&mut worked, later), None);
+        assert_eq!(
+            look(&mut worked, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // What the person trusts elsewhere is still being read: no key, and nobody is asked.
+        let (send, roots) = std::sync::mpsc::channel();
+        let mut waits = answerer(start).for_trusted(Some(roots));
+        assert_eq!(look(&mut waits, later), None);
+        assert!(waits.engaged());
+        send.send(vec!["/work".to_string()]).unwrap();
+        assert_eq!(
+            look(&mut waits, later + Duration::from_secs(1)),
+            Some(&b"\r"[..])
+        );
+
+        // Another root, or nothing at all, leaves the question to the person.
+        for found in [Some(vec!["/work/other".to_string()]), None] {
+            let (send, roots) = std::sync::mpsc::channel();
+            if let Some(found) = found {
+                send.send(found).unwrap();
+            }
+            drop(send);
+            let mut left = answerer(start).for_trusted(Some(roots));
+            assert_eq!(look(&mut left, later), None);
+            assert_eq!(left.left_to_person(), Some(LeftToPerson::OtherFolder));
+        }
+    }
+
+    #[test]
     fn nothing_is_sent_while_drawing_after_typing_or_for_another_folder() {
         let start = Instant::now();
         let modes = TermModes::default();
@@ -2850,7 +2959,7 @@ mod tests {
 
         let mut elsewhere = answerer(start);
         let mut other = question(0, 0);
-        other.folders = vec!["/work/other".to_string()];
+        other.folder = Some("/work/other".to_string());
         assert_eq!(
             elsewhere.observe(later, Some(&other), QUIET, false, &modes),
             None
@@ -2859,7 +2968,7 @@ mod tests {
 
         let mut unnamed = answerer(start);
         let mut nameless = question(0, 0);
-        nameless.folders.clear();
+        nameless.folder = None;
         assert_eq!(
             unnamed.observe(later, Some(&nameless), QUIET, false, &modes),
             None
@@ -2911,8 +3020,28 @@ mod tests {
             (Antigravity, "✦ Searching for example", "Searching"),
             (
                 Claude,
+                "✻ Compacting conversation… (12s · esc to interrupt)",
+                "Compacting the conversation",
+            ),
+            (
+                Claude,
+                "⏺ Compacting conversation logs saves room.",
+                "Working",
+            ),
+            (
+                Codex,
+                "• Compacting context (54s • esc to interrupt)",
+                "Compacting the conversation",
+            ),
+            (
+                Claude,
                 "⏺ mcp__server__action(private argument)",
                 "Calling tools",
+            ),
+            (
+                Antigravity,
+                "⣾ Compacting conversation...",
+                "Compacting the conversation",
             ),
             (
                 Codex,
@@ -3222,7 +3351,7 @@ mod tests {
         assert_eq!(attention.unwrap().message, "Review timed out");
         assert!(tracker.poll(start, 2, false).is_none());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3310,7 +3439,7 @@ mod tests {
         let mut tracker = StatusTracker::new(SessionId("s".into()), start, Pace::default());
         tracker.set_base(Status::idle());
         tracker.sync_permission(
-            Some(ScreenQuestion::Permission("Folder question")),
+            Some(ScreenQuestion::Permission("Folder question".into())),
             None,
             true,
         );
@@ -3385,6 +3514,42 @@ mod tests {
         let (activity, attention) = status_event(tracker.poll(later, 7, false)).unwrap();
         assert_eq!(activity, SessionActivity::NeedsYou);
         assert_eq!(attention.unwrap().kind, AttentionKind::Permission);
+    }
+
+    #[test]
+    fn a_notice_stands_whenever_the_client_is_idle_and_keeps_the_session_open_to_messages() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        let lost = Status::needs_you(AttentionKind::Error, "Tell the new client what to do next.");
+        *tracker.notice() = Some(lost);
+        let shown = |tracker: &mut StatusTracker, s| {
+            assert!(tracker.hold_kind().is_none());
+            assert!(tracker.poll(at(s), s, false).is_none_or(|event| {
+                status_event(Some(event)).unwrap().0 != SessionActivity::NeedsYou
+            }));
+            status_event(tracker.poll(at(s + 1), s + 1, false))
+        };
+        // The recap itself, then the wait for the person.
+        tracker.set_base(Status::working());
+        assert_eq!(shown(&mut tracker, 0), None);
+        tracker.set_base(Status::idle());
+        let (_, Some(first)) = shown(&mut tracker, 2).unwrap() else {
+            panic!("expected the notice")
+        };
+        assert_eq!(first.kind, AttentionKind::Error);
+        assert!(tracker.is_idle());
+        // A message from Vapor or another session answers nothing.
+        tracker.set_base(Status::working());
+        assert_eq!(shown(&mut tracker, 4), None);
+        tracker.set_base(Status::idle());
+        assert!(shown(&mut tracker, 6).unwrap().1.is_some());
+        // The person does.
+        *tracker.notice() = None;
+        assert_eq!(
+            status_event(tracker.poll(at(8), 8, false)),
+            Some((SessionActivity::Idle, None))
+        );
     }
 
     #[test]

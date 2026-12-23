@@ -6,7 +6,9 @@
 //! `recent` finds the facts. Here they become a line that a person can read in peace. The words
 //! go to the screen that asks and nowhere else, so never log or store one.
 
+mod change;
 mod pull;
+mod sights;
 
 use super::recent::View;
 use std::collections::HashMap;
@@ -15,7 +17,10 @@ use tokio::time::Instant;
 use vapor_proto::home::{Live, Now, Secs, Session, SessionState};
 use vapor_providers::recent::Doing;
 
+pub(super) use change::{Change, Changes};
 pub(super) use pull::{Pull, Pulls};
+pub(super) use sights::Sights;
+pub(crate) use sights::sight;
 
 /// What passes sooner than this never shows.
 const STANDS: Duration = Duration::from_secs(1);
@@ -27,8 +32,11 @@ const AFTER: Secs = 10;
 /// Everything that was read for one line.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Facts {
+    pub(super) change: Option<Change>,
+    pub(super) steps: Vec<Live>,
     pub(super) pull: Option<Pull>,
     pub(super) doing: Option<Doing>,
+    pub(super) beside: u32,
 }
 
 /// The lines of what one screen shows.
@@ -122,15 +130,29 @@ impl Lines {
 
 impl Line {
     fn live(&mut self, working: bool, now: Instant, clock: Secs) -> Option<Vec<Live>> {
-        let facts = self.facts.as_ref()?;
-        // A pull request goes on, or ends, after the turn.
-        let pull = facts.pull.and_then(|pull| pull.live(clock));
-        let mut live = Vec::from_iter(pull);
-        if working {
-            let doing = self.calm.show(facts.doing.as_ref(), now, clock);
-            live.extend(doing.map(Live::Doing));
+        let facts = self.facts.as_mut()?;
+        let doing = facts.doing.as_ref();
+        let change = facts.change.as_ref();
+        if let Some(change) = change.and_then(|change| change.live(doing, clock)) {
+            // Nothing else goes on until it is through.
+            self.calm = Calm::default();
+            return Some(vec![change]);
+        }
+        let mut live = if working {
+            facts.steps.clone()
         } else {
-            // It waits, for a prompt or for an answer. The next turn begins anew.
+            Vec::new()
+        };
+        // A pull request goes on, or ends, after the turn.
+        live.extend(facts.pull.and_then(|pull| pull.live(clock)));
+        if working {
+            let doing = self.calm.show(doing, now, clock);
+            live.extend(doing.map(Live::Doing));
+            live.extend((facts.beside > 0).then_some(Live::Beside(facts.beside)));
+        } else {
+            // It waits, for a prompt or for an answer. The next turn begins anew, and with what
+            // is read then: a client that died leaves its last call open in the record.
+            facts.doing = None;
             self.calm = Calm::default();
         }
         Some(live)

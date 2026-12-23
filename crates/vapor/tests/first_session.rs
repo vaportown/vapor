@@ -267,6 +267,7 @@ impl Daemon {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         };
         state.sessions = self.started.lock().unwrap().iter().map(session).collect();
@@ -293,7 +294,7 @@ impl Daemon {
         }
         if asked.what == format!("POST {}", wire::ACT) {
             let reply = match serde_json::from_slice(&asked.body).unwrap() {
-                HomeRequest::Show { from, folder } => {
+                HomeRequest::Show { from, folder, .. } => {
                     // Rex's own key names no pane.
                     if let Some(pane) = from {
                         assert_eq!(pane, SHELL);

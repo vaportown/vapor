@@ -1,0 +1,748 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What the person chose for a session outlives every client that runs it.
+
+use super::*;
+use vapor_providers::mode::Mode;
+
+const CONVERSATION: &str = "01a29d9f-6a00-7222-8333-444455556666";
+
+/// Whether a client that starts with `argv` leaves the files alone: its options say so, or
+/// they name no mode and it opens its own conversation again, which brings the mode back.
+fn only_plans(argv: &[String], same_client: bool) -> bool {
+    let mut mode = None;
+    for (index, arg) in argv.iter().enumerate() {
+        let (name, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+        if [
+            "--permission-mode",
+            "--sandbox",
+            "-s",
+            "sandbox_mode",
+            "default_permissions",
+        ]
+        .contains(&name)
+        {
+            mode = value.or(argv.get(index + 1).map(String::as_str));
+        }
+    }
+    match mode {
+        Some(mode) => ["plan", "read-only"].contains(&mode.trim_matches(['"', ':'])),
+        None => same_client && argv.iter().any(|arg| arg == CONVERSATION),
+    }
+}
+
+/// The person lets a session only plan or read: with an option at the start, or inside the
+/// client. No process that Vapor starts for it later may change files. Claude Code opens a
+/// conversation again in plan mode, and Codex with the permissions of its last turn, unless
+/// an option names others. Vapor's own `auto` is such an option.
+#[test]
+fn a_session_that_only_plans_never_gets_a_client_that_edits() {
+    let dir = unique_temp_dir("only-plans");
+    let cwd = dir.to_string_lossy().into_owned();
+    // The rows that Claude Code 2.1.357 writes for a prompt in plan mode.
+    let claude_rows = [
+        serde_json::json!({"type":"permission-mode","permissionMode":"plan",
+            "sessionId":CONVERSATION}),
+        serde_json::json!({"type":"user","sessionId":CONVERSATION,"cwd":cwd,
+            "permissionMode":"plan","message":{"role":"user","content":"Plan the change."}}),
+        serde_json::json!({"type":"assistant","sessionId":CONVERSATION,"cwd":cwd,"effort":"max",
+            "message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-6",
+                "stop_reason":"end_turn","content":[{"type":"text","text":"The plan."}]}}),
+    ];
+    let codex_rows = [
+        serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
+            "payload":{"id":CONVERSATION,"cwd":cwd,"source":"cli","model_provider":"openai"}}),
+        serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
+            "payload":{"cwd":cwd,"approval_policy":"on-request",
+                "permission_profile":{"type":"managed","network":"restricted",
+                    "file_system":{"type":"restricted","entries":[{"access":"read",
+                        "path":{"type":"special","value":{"kind":"root"}}}]}},
+                "active_permission_profile":{"id":":read-only"},
+                "model":"gpt-6.3-astra","effort":"max"}}),
+    ];
+    let mut edits = Vec::new();
+    for (client, other, option, rows) in [
+        (
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ["--permission-mode", "plan"],
+            &claude_rows[..],
+        ),
+        (
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ["--sandbox", "read-only"],
+            &codex_rows[..],
+        ),
+    ] {
+        let login = |name: &str, provider| {
+            let name = format!("{client:?}-{name}");
+            let mut login = codex_account(&name, &name, &dir.join(&name), false);
+            login.provider = provider;
+            login
+        };
+        let logins = [
+            ("opened again", login("own", client), true),
+            ("on the next login", login("next", client), false),
+            ("in another client", login("other", other), false),
+        ];
+        let home = PathBuf::from(logins[0].1.config_dir.as_deref().unwrap());
+        let record = match client {
+            ProviderKind::Claude => {
+                vapor_providers::claude::conversation_path(&home, &cwd, CONVERSATION)
+            }
+            _ => home.join(format!(
+                "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
+            )),
+        };
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&record, rows).unwrap();
+        for (said, typed) in [
+            ("with an option", &option[..]),
+            ("inside the client", &option[..0]),
+        ] {
+            let store = LocalPoolStore::in_memory();
+            for (_, login, _) in &logins {
+                store.upsert_account(login.clone()).unwrap();
+            }
+            let mut config = RunnerConfig::new(client, cwd.as_str());
+            config.primer = false;
+            config.native_auto_review = true;
+            config.approvals.mode = ApprovalMode::Auto;
+            config.extra_args = typed.iter().map(|arg| (*arg).to_owned()).collect();
+            config.resume = Some(ResumeConversation {
+                id: CONVERSATION.into(),
+                account: logins[0].1.id.clone(),
+            });
+            let mut runner = PtySessionRunner::new(config, store);
+            runner.remember_what_it_resumes();
+            for (what, login, first) in &logins {
+                if login.provider != client {
+                    // The handoff takes the conversation there, as for a session that was
+                    // never opened again.
+                    runner.config.resume = None;
+                }
+                let argv = runner.build_spawn_spec(login, *first).unwrap().argv;
+                if !only_plans(&argv, login.provider == client) {
+                    edits.push(format!("{client:?}, said {said}, {what}: {argv:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        edits.is_empty(),
+        "these clients may change files:\n{}",
+        edits.join("\n")
+    );
+}
+
+/// A session, and the options of each client that it starts.
+#[derive(Default)]
+struct Session {
+    held: super::mode::Held,
+    named: Option<Mode>,
+}
+
+impl Session {
+    fn next(&mut self, kind: ProviderKind, own: bool, args: &str) -> String {
+        let mut args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        let reviewed = vapor_providers::mode::left_open(kind, &args);
+        let start = super::mode::Start {
+            kind,
+            own,
+            typed: &[],
+            named: self.named,
+            reviewed,
+        };
+        self.held.settle(&start, &mut args);
+        args.join(" ")
+    }
+
+    fn starts(&mut self, kind: ProviderKind, own: bool, args: &str) -> String {
+        let args = self.next(kind, own, args);
+        let argv: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        self.held.starts(kind, &argv);
+        args
+    }
+}
+
+const CLAUDE_AUTO: &str = "--permission-mode auto";
+const CLAUDE_PLAN: &str = "--permission-mode plan";
+const CODEX_AUTO: &str = r#"-c sandbox_mode="workspace-write" --ask-for-approval on-request -c approvals_reviewer="auto_review""#;
+const CODEX_READS: &str =
+    r#"-c sandbox_mode="read-only" --ask-for-approval on-request -c approvals_reviewer="user""#;
+
+/// The person switches with Shift+Tab, and the session goes from one client to the next.
+#[test]
+fn the_mode_that_the_person_picks_inside_a_client_goes_along() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session::default();
+    // A new session gets Vapor's own mode, and so does the other client.
+    assert_eq!(session.starts(Claude, true, ""), CLAUDE_AUTO);
+    session.held.shown(Mode::Auto);
+    assert_eq!(session.next(Codex, false, ""), CODEX_AUTO);
+    // The conversation brings its mode back by itself.
+    assert_eq!(session.next(Claude, true, "--resume x"), "--resume x");
+    assert!(!session.held.only_reads());
+
+    session.held.shown(Mode::Plan);
+    assert!(session.held.only_reads());
+    let resumed = format!("{CLAUDE_PLAN} --resume x");
+    assert_eq!(session.next(Claude, true, "--resume x"), resumed);
+    assert_eq!(session.starts(Codex, false, ""), CODEX_READS);
+    // Codex says in its own words what it was given. That is no choice.
+    session.held.shown(Mode::Read);
+    assert_eq!(session.starts(Claude, true, "--resume x"), resumed);
+    session.held.shown(Mode::Plan);
+
+    // The plan is approved.
+    session.held.shown(Mode::Edit);
+    assert!(!session.held.only_reads());
+    assert_eq!(
+        session.next(Claude, true, "--resume x"),
+        "--permission-mode acceptEdits --resume x"
+    );
+    assert_eq!(
+        session.next(Codex, false, ""),
+        CODEX_AUTO.replace("auto_review", "user")
+    );
+}
+
+/// What was typed at the start is the person's word until they pick something else.
+#[test]
+fn a_later_choice_replaces_the_mode_that_the_session_was_started_with() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session::default();
+    let typed = "--dangerously-skip-permissions --verbose";
+    assert_eq!(session.starts(Claude, true, typed), typed);
+    session.held.shown(Mode::Free);
+    assert_eq!(session.next(Claude, true, typed), typed);
+    // Seen in 2.1.357: `--dangerously-skip-permissions` beats a mode that stands beside it.
+    session.held.shown(Mode::Plan);
+    assert_eq!(
+        session.next(Claude, true, typed),
+        format!("{CLAUDE_PLAN} --allow-dangerously-skip-permissions --verbose")
+    );
+
+    let mut session = Session::default();
+    let typed = "--sandbox read-only -c model_reasoning_effort=high";
+    assert_eq!(session.starts(Codex, true, typed), typed);
+    session.held.shown(Mode::Read);
+    session.held.shown(Mode::Auto);
+    assert_eq!(
+        session.next(Codex, true, typed),
+        format!("{CODEX_AUTO} -c model_reasoning_effort=high")
+    );
+    // Codex brings back every detail of its own conversation.
+    assert_eq!(
+        session.next(Codex, true, &format!("{typed} resume x")),
+        "-c model_reasoning_effort=high resume x"
+    );
+}
+
+/// Claude Code shows manual mode on a login that may not use automatic mode.
+#[test]
+fn a_login_without_automatic_mode_does_not_end_it_for_the_next_one() {
+    let mut session = Session::default();
+    session.starts(ProviderKind::Claude, true, "");
+    session.held.shown(Mode::Ask);
+    let next = format!("{CLAUDE_AUTO} --resume x");
+    assert_eq!(session.next(ProviderKind::Claude, true, "--resume x"), next);
+    // The same mode is a choice when the person comes back to it.
+    session.held.shown(Mode::Plan);
+    session.held.shown(Mode::Ask);
+    assert_eq!(
+        session.next(ProviderKind::Claude, true, "--resume x"),
+        "--permission-mode default --resume x"
+    );
+}
+
+/// Seen in 2.1.357: a fork of a conversation in plan mode starts in automatic mode.
+#[test]
+fn a_fork_of_a_plan_plans() {
+    let mut session = Session::default();
+    session
+        .held
+        .recorded(ProviderKind::Claude, Some(Mode::Plan), None);
+    let args = "--resume x --fork-session";
+    assert_eq!(
+        session.next(ProviderKind::Claude, true, args),
+        format!("{CLAUDE_PLAN} {args}")
+    );
+    assert_eq!(
+        session.next(ProviderKind::Codex, true, "fork x"),
+        format!("{CODEX_READS} fork x")
+    );
+    assert_eq!(
+        session.next(ProviderKind::Codex, true, "resume x"),
+        "resume x"
+    );
+}
+
+/// The rows at the foot of Claude Code 2.1.357.
+#[test]
+fn the_foot_of_the_screen_names_the_mode() {
+    let rule = "\u{2500}".repeat(40);
+    let screen = |foot: &str| {
+        [
+            "\u{23f8} plan mode on",
+            &rule,
+            "\u{276f} Type here",
+            &rule,
+            foot,
+        ]
+        .map(str::to_owned)
+    };
+    let read = |kind, foot: &str| super::mode::on_screen(kind, &screen(foot));
+    use ProviderKind::{Antigravity, Claude};
+    for (foot, mode) in [
+        (
+            "  \u{23f8} plan mode on (shift+tab to cycle) \u{b7} \u{2190} for agents",
+            Some(Mode::Plan),
+        ),
+        (
+            "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)",
+            Some(Mode::Auto),
+        ),
+        (
+            "  \u{23f5}\u{23f5} accept edits on (shift+tab to cycle)",
+            Some(Mode::Edit),
+        ),
+        (
+            "  \u{23f8} manual mode on \u{b7} ? for shortcuts",
+            Some(Mode::Ask),
+        ),
+        (
+            "  \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)",
+            Some(Mode::Free),
+        ),
+        ("  plan mode on", None),
+        ("  Press Ctrl-C again to exit", None),
+    ] {
+        assert_eq!(read(Claude, foot), mode, "{foot}");
+    }
+    let foot = "? for shortcuts      plan \u{b7} Gemini 4 Carbon \u{b7} medium";
+    assert_eq!(read(Antigravity, foot), Some(Mode::Plan));
+    assert_eq!(read(Antigravity, "note \u{b7} Gemini 4"), None);
+    // A dialog hides the prompt.
+    let dialog = ["\u{276f} 1. Yes", "  2. No", "\u{23f8} plan mode on"].map(str::to_owned);
+    assert_eq!(super::mode::on_screen(Claude, &dialog), None);
+}
+
+/// The first login has no room, or the client goes before it has said a word.
+#[test]
+fn a_move_before_the_first_word_keeps_what_was_typed() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session {
+        named: Some(Mode::Plan),
+        ..Session::default()
+    };
+    assert_eq!(session.next(Codex, false, ""), CODEX_READS);
+    let mut session = Session::default();
+    assert_eq!(session.starts(Claude, true, CLAUDE_PLAN), CLAUDE_PLAN);
+    assert!(session.held.only_reads());
+    assert_eq!(session.next(Codex, false, ""), CODEX_READS);
+}
+
+/// Codex has no manual mode. The nearest only reads, and the session isn't in that one.
+#[test]
+fn a_mode_that_one_client_lacks_comes_back_in_the_next() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let mut session = Session::default();
+    session.starts(Claude, true, "");
+    session.held.shown(Mode::Auto);
+    session.held.shown(Mode::Ask);
+    assert_eq!(session.starts(Codex, false, ""), CODEX_READS);
+    session.held.recorded(Codex, Some(Mode::Read), None);
+    assert!(!session.held.only_reads());
+    assert_eq!(session.next(Claude, true, ""), "--permission-mode default");
+    assert_eq!(session.next(Antigravity, false, ""), "");
+}
+
+/// The record names the mode of the last turn. The screen names the one that the person has
+/// switched to since.
+#[test]
+fn the_screen_outranks_the_record_of_claude_code() {
+    use ProviderKind::{Claude, Codex};
+    let mut session = Session::default();
+    session.starts(Claude, true, "--resume x");
+    session.held.recorded(Claude, Some(Mode::Auto), None);
+    session.held.shown(Mode::Auto);
+    session.held.shown(Mode::Plan);
+    session.held.recorded(Claude, None, Some(Mode::Auto));
+    assert!(session.held.only_reads());
+    // A mode that was typed for a conversation outranks what the conversation had before.
+    let mut session = Session::default();
+    session.starts(Codex, true, "--sandbox read-only resume x");
+    session.held.recorded(Codex, Some(Mode::Auto), None);
+    assert!(session.held.only_reads());
+    // In a new conversation the first row can already be the person's choice.
+    let mut session = Session::default();
+    session.starts(Codex, true, "");
+    session.held.recorded(Codex, Some(Mode::Read), None);
+    assert_eq!(session.next(Claude, false, ""), CLAUDE_PLAN);
+}
+
+/// `vapor claude --session <id> --permission-mode plan`
+#[test]
+fn a_mode_typed_beside_a_session_that_opens_again_replaces_the_saved_one() {
+    let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
+    config.resume = Some(ResumeConversation {
+        id: "12345678-aaaa-4bbb-8ccc-0123456789ab".into(),
+        account: AccountId("claude:one".into()),
+    });
+    config.extra_args = words("--permission-mode plan --model opus");
+    config.use_saved_args(words("--model sonnet --permission-mode auto --effort high"));
+    assert_eq!(
+        config.extra_args,
+        words("--effort high --model opus --permission-mode plan")
+    );
+}
+
+fn words(line: &str) -> Vec<String> {
+    line.split(' ').map(str::to_owned).collect()
+}
+
+/// The model, the level, and Ultra that a client was started with.
+fn given(kind: ProviderKind, argv: &[String]) -> String {
+    let runs = super::running::Kept::of(kind, argv);
+    let ultra = match argv.concat() {
+        args if args.contains(r#""ultracode":true"#) => " with ultracode",
+        args if args.contains(r#""ultracode":false"#) => " without",
+        _ => "",
+    };
+    let word = |word: Option<&str>| word.unwrap_or("?").to_owned();
+    format!("{} {}{ultra}", word(runs.model()), word(runs.effort()))
+}
+
+/// A login of each client, `claude:one` and so on.
+fn login(dir: &Path, kind: ProviderKind, name: &str) -> AccountRecord {
+    let client = format!("{kind:?}").to_lowercase();
+    let id = format!("{client}:{name}");
+    let mut login = codex_account(&id, name, &dir.join(id.replace(':', "-")), false);
+    login.provider = kind;
+    login
+}
+
+/// The person's model, level, and Ultra go along to every client, and the way back leads to
+/// the same ones. It makes no difference whether they were typed or picked in the client.
+#[test]
+fn a_session_is_the_same_in_another_client_and_back_home() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let dir = tempfile::tempdir().unwrap();
+    let astra =
+        |level: &str| format!("--model gpt-6.3-astra -c model_reasoning_effort=\"{level}\"");
+    let ultracode = r#"--model claude-opus-5-6 --effort max --settings {"ultracode":true}"#;
+    let without = r#"--model claude-opus-5-6 --effort max --settings {"ultracode":false}"#;
+    for (home, chose, runs) in [
+        (
+            Claude,
+            ultracode.to_owned(),
+            [
+                "claude-opus-5-6 max with ultracode",
+                "gpt-6.3-astra ultra",
+                "gemini-4-neon-xhigh xhigh",
+            ],
+        ),
+        (
+            Claude,
+            without.to_owned(),
+            [
+                "claude-opus-5-6 max without",
+                "gpt-6.3-astra max",
+                "gemini-4-neon-xhigh xhigh",
+            ],
+        ),
+        (
+            Claude,
+            "--model claude-haiku-5-5 --effort low".into(),
+            [
+                "claude-haiku-5-5 low",
+                "gpt-6.3-astra medium",
+                "gemini-4-neon-medium medium",
+            ],
+        ),
+        (
+            Codex,
+            astra("ultra"),
+            [
+                "opus max with ultracode",
+                "gpt-6.3-astra ultra",
+                "gemini-4-neon-xhigh xhigh",
+            ],
+        ),
+        // Codex names no switch beside a level, so the session is without it elsewhere.
+        (
+            Codex,
+            astra("high"),
+            [
+                "opus high without",
+                "gpt-6.3-astra high",
+                "gemini-4-neon-high high",
+            ],
+        ),
+    ] {
+        for picked in [false, true] {
+            let mut config = RunnerConfig::new(home, dir.path().to_string_lossy());
+            config.primer = false;
+            if !picked {
+                config.extra_args = words(&chose);
+            }
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            if picked {
+                let kept = super::running::Kept::of(home, &words(&chose));
+                runner.kept.borrow_mut().insert(home, kept);
+            }
+            for kind in [Codex, Antigravity, Claude, Codex, Claude, Antigravity, home] {
+                let argv = runner.build_spawn_spec(&login(dir.path(), kind, "one"), false);
+                let at = [Claude, Codex, Antigravity].iter().position(|k| *k == kind);
+                assert_eq!(
+                    given(kind, &argv.unwrap().argv),
+                    runs[at.unwrap()],
+                    "{home:?} with {chose}, picked: {picked}, in {kind:?}"
+                );
+            }
+        }
+    }
+    // Nobody said what this session runs, so each client starts as its login has it.
+    let mut config = RunnerConfig::new(Claude, dir.path().to_string_lossy());
+    config.primer = false;
+    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    let argv = runner.build_spawn_spec(&login(dir.path(), Codex, "one"), false);
+    assert_eq!(given(Codex, &argv.unwrap().argv), "? ?");
+}
+
+/// A login on the way has less than the session needs. It runs the strongest that it has, the
+/// pane says which, and the next login gets the session as it was.
+#[test]
+fn a_weaker_login_in_another_client_changes_nothing_for_the_next_one() {
+    use ProviderKind::{Claude, Codex};
+    use vapor_proto::{dispatch::Started, home::Effort, home::Family};
+    let dir = tempfile::tempdir().unwrap();
+    let all = &["low", "high", "max", "ultra"];
+    offers(
+        dir.path(),
+        &[
+            ("codex:less", "sol", "gpt-6.2-sol", &["low", "high"]),
+            ("codex:all", "astra", "gpt-6.3-astra", all),
+        ],
+    );
+    let mut config = RunnerConfig::new(Claude, dir.path().to_string_lossy());
+    config.primer = false;
+    config.started = Some((
+        dir.path().to_owned(),
+        Started {
+            ultra: Some(true),
+            ..Started::new(Family::Opus, Some(Effort::Max))
+        },
+    ));
+    let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+    let start = |kind, name: &str| {
+        let argv = runner.build_spawn_spec(&login(dir.path(), kind, name), false);
+        given(kind, &argv.unwrap().argv)
+    };
+    let says = |model: &str, effort: &str| {
+        let ran = vapor_providers::claude_running::Running {
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+            ..Default::default()
+        };
+        let mut kept = runner.kept.borrow_mut();
+        let kept = kept.entry(Codex).or_default();
+        kept.fill(&ran);
+        kept.take_in(&ran);
+    };
+    assert_eq!(start(Codex, "less"), "gpt-6.2-sol high");
+    let line = runner.continued_on(Claude, &login(dir.path(), Codex, "less"));
+    assert!(line.contains("gpt-6.2-sol at high"), "{line}");
+    says("gpt-6.2-sol", "high");
+    assert_eq!(start(Codex, "all"), "gpt-6.3-astra ultra");
+    says("gpt-6.3-astra", "ultra");
+    assert_eq!(start(Claude, "one"), "opus max with ultracode");
+    // What the person picks in Codex goes on there.
+    assert_eq!(start(Codex, "all"), "gpt-6.3-astra ultra");
+    says("gpt-6.3-astra", "low");
+    assert_eq!(start(Codex, "all"), "gpt-6.3-astra low");
+}
+
+/// An update takes a running session over from the release before, whose message doesn't say
+/// what the client runs with. The client's own record does.
+#[test]
+fn a_session_that_an_update_takes_over_keeps_the_model_and_level_it_runs_with() {
+    use ProviderKind::{Claude, Codex};
+    let dir = unique_temp_dir("taken-over");
+    let cwd = dir.to_string_lossy().into_owned();
+    let claude = [
+        serde_json::json!({"type":"user","permissionMode":"auto",
+            "message":{"role":"user","content":"Change it."}}),
+        serde_json::json!({"type":"attachment",
+            "attachment":{"type":"ultra_effort_enter","reminderType":"full"}}),
+        serde_json::json!({"type":"assistant","effort":"max",
+            "message":{"role":"assistant","model":"claude-opus-5-6"}}),
+    ];
+    let codex = [serde_json::json!({"type":"turn_context",
+        "payload":{"cwd":cwd,"model":"gpt-6.3-astra","effort":"max"}})];
+    for (home, rows, typed, runs) in [
+        (
+            Claude,
+            &claude[..],
+            "--model sonnet --effort high",
+            ["claude-opus-5-6 max with ultracode", "gpt-6.3-astra ultra"],
+        ),
+        (
+            Codex,
+            &codex[..],
+            "--model gpt-6.2-sol",
+            ["opus max without", "gpt-6.3-astra max"],
+        ),
+    ] {
+        let running = login(&dir, home, "one");
+        let profile = PathBuf::from(running.config_dir.as_deref().unwrap());
+        let record = match home {
+            Claude => vapor_providers::claude::conversation_path(&profile, &cwd, CONVERSATION),
+            _ => profile.join(format!(
+                "sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl"
+            )),
+        };
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let rows: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&record, rows).unwrap();
+        let mut config = RunnerConfig::new(home, cwd.as_str());
+        config.primer = false;
+        config.extra_args = words(typed);
+        // The message had no more than this about what runs.
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        runner.follow(&running, CONVERSATION, super::running::STEP);
+        for (kind, runs) in [Claude, Codex].into_iter().zip(runs) {
+            let argv = runner.build_spawn_spec(&login(&dir, kind, "two"), false);
+            assert_eq!(given(kind, &argv.unwrap().argv), runs, "{home:?}, {kind:?}");
+        }
+    }
+}
+
+/// Claude Code prefers each of these to the login in its folder, and the level in the shell to
+/// the one that its options name. The commands that the agent runs have all of them.
+#[test]
+fn a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it() {
+    const TEST: &str =
+        "swap::tests::wish::a_key_in_the_shell_does_not_pay_and_the_agents_commands_have_it";
+    const OPTIONS: &str = "VAPOR_TEST_SHELL_KEYS";
+    const SAY: &str = r#"printf '%s:%s,%s,%s,%s,%s;\r\n' "$1" "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-none}" "${CLAUDE_CODE_OAUTH_TOKEN-none}" "${CLAUDE_CODE_EFFORT_LEVEL-none}" "${FROM_OWN-none}""#;
+    let Some(options) = std::env::var_os(OPTIONS) else {
+        const LOGIN: &str = "none,none,none,none,none";
+        for (service, options, client, says_so) in [
+            ("https://api.anthropic.com", "--effort max", LOGIN, true),
+            // A program can read what this one prints.
+            ("", "--effort max -p hello", LOGIN, false),
+            // The person chose who pays, so everything stays as it is.
+            (
+                "https://gateway.example",
+                "--effort max",
+                "key,token,login,none,none",
+                false,
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let own = home.path().join("own.sh");
+            fs::write(&own, "export FROM_OWN=yes\n").unwrap();
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(OPTIONS, options)
+                .env("PATH", format!("{}:/usr/bin:/bin", home.path().display()))
+                .env("HOME", home.path())
+                .env("ANTHROPIC_API_KEY", "key")
+                .env("ANTHROPIC_AUTH_TOKEN", "token")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "login")
+                .env("ANTHROPIC_BASE_URL", service)
+                .env("CLAUDE_CODE_EFFORT_LEVEL", "low")
+                .env("CLAUDE_ENV_FILE", &own)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            assert!(ended.status.success(), "{said}");
+            assert!(said.contains(&format!("CLIENT:{client};")), "{said}");
+            assert!(said.contains("COMMAND:key,token,login,none,yes;"), "{said}");
+            let told = said.contains(vapor_providers::claude_payer::NOTICE);
+            assert_eq!(told, says_so, "{said}");
+        }
+        return;
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    write_script(
+        &home.join("claude"),
+        &format!(
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+    echo '{{"loggedIn":true,"authMethod":"claude.ai","email":"ann@example.com"}}'
+    exit 0
+fi
+say() {{ {SAY}; }}
+say CLIENT
+. "$CLAUDE_ENV_FILE"
+say COMMAND
+"#
+        ),
+    );
+    let store = LocalPoolStore::in_memory();
+    store
+        .upsert_account(login(&home, ProviderKind::Claude, "one"))
+        .unwrap();
+    let mut config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+    config.extra_args = words(options.to_str().unwrap());
+    let out = BufWriter::default();
+    PtySessionRunner::new(config, store)
+        .run_with_writer(out.clone(), None)
+        .unwrap();
+    println!("{}", out.text());
+}
+
+/// `--continue` opens the last conversation of the folder as it ran, whichever login has it.
+#[test]
+fn the_last_conversation_goes_on_as_it_ran_whichever_login_has_it() {
+    use ProviderKind::Claude;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap();
+    let [one, two] = ["one", "two"].map(|name| login(dir.path(), Claude, name));
+    let store = LocalPoolStore::in_memory();
+    let older = "01a29d9f-6a00-7222-8333-000000000000";
+    for (login, id, age, effort, ultra) in [
+        (&one, older, 60, "medium", "ultra_effort_exit"),
+        (&two, CONVERSATION, 0, "max", "ultra_effort_enter"),
+    ] {
+        store.upsert_account(login.clone()).unwrap();
+        let folder = Path::new(login.config_dir.as_deref().unwrap());
+        let path = claude::conversation_path(folder, cwd, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let rows = [
+            json!({"type": "user", "message": {"role": "user", "content": "Paint the door."}}),
+            json!({"type": "attachment", "attachment": {"type": ultra}}),
+            json!({"type": "assistant", "effort": effort, "message": {"model": "claude-opus-5-6"}}),
+        ];
+        let rows = rows.map(|mut row| {
+            row["sessionId"] = id.into();
+            row["cwd"] = cwd.into();
+            format!("{row}\n")
+        });
+        fs::write(&path, rows.concat()).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    }
+    let mut config = RunnerConfig::new(Claude, cwd);
+    config.primer = false;
+    config.extra_args = words("--continue");
+    let mut runner = PtySessionRunner::new(config, store);
+    runner.name_what_continues();
+    runner.remember_what_it_resumes();
+    let argv = runner.build_spawn_spec(&one, true).unwrap().argv;
+    assert_eq!(given(Claude, &argv), "claude-opus-5-6 max with ultracode");
+    let resumes = ["--resume", CONVERSATION];
+    assert!(argv.windows(2).any(|two| two == resumes), "{argv:?}");
+}

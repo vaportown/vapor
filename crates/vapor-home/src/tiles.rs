@@ -11,6 +11,8 @@
 //! without colors. A lower tile first loses what the session did, then what it said, and then
 //! its summary.
 
+use crate::doing;
+use crate::fit::Token;
 use crate::picker::short;
 use crate::view::{CellWidth, Cx, Ground, Line, Piece, Tap, Tone, age, cut, wrap};
 use std::borrow::Cow;
@@ -18,8 +20,8 @@ use std::path::Path;
 use vapor_core::find::Text;
 use vapor_core::usage_outlook::{day, when};
 use vapor_proto::home::{
-    Chapter, Family, Home, LineKind, Moment, MomentKind, Need, NeedKind, Recent, Secs, Session,
-    SessionState,
+    Chapter, Client, Effort, Family, Home, LineKind, Login, Moment, MomentKind, Need, NeedKind,
+    Recent, Secs, Session, SessionState,
 };
 
 /// Rows of a tile above what its session said: the title, two rows of summary, and a blank one.
@@ -49,35 +51,42 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
         _ => Tone::Title,
     };
     let room = height.saturating_sub(1).min(2);
-    let mut name = session.title.clone();
-    let mut about = subtitle(session, home, cx, room, Tone::Dim);
-    if room > 0
-        && let Some(words) = launch_line(session, home)
-    {
-        let at = about.len().min(room - 1);
-        about.truncate(at);
-        about.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
+    let launch = launch_line(session, home).filter(|_| room > 0);
+    let now = match room > usize::from(launch.is_some()) {
+        true => doing::above(session, home, cx.width.saturating_sub(2)),
+        false => None,
+    };
+    let room = room - usize::from(now.is_some());
+    let mut below = subtitle(session, home, cx, room, Tone::Dim);
+    if let Some(words) = launch {
+        below.truncate(room - 1);
+        below.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
     }
     // A new session has no summary yet, so a long title can go on there.
-    if about.is_empty() && room > 0 {
+    let mut name = session.title.clone();
+    let mut more = Vec::new();
+    if below.is_empty() && room > 0 {
         let width = under(cx).saturating_sub(AGE);
         let mut rows = start(&name, width, room + 1).into_iter();
         name = rows.next().unwrap_or_default();
-        about = rows.map(|row| vec![Piece::new(tone, row)]).collect();
+        more.extend(rows.map(|row| vec![Piece::new(tone, row)]));
     }
+    let now = now.map(|line| Line { indent: 2, ..line });
+    let about = more.into_iter().map(row).chain(now);
+    let about = about.chain(below.into_iter().map(row)).collect();
     let name = vec![Piece::new(tone, name)];
     if height < LOWEST {
-        return low(session, name, about, cx);
+        return low(session, name, about, home, cx);
     }
-    let mut rows = head(session, name, about, cx);
+    let mut rows = head(session, name, about, home, cx);
     rows.resize(HEAD, Line::blank());
     rows.extend(body(session, past(session, recent), cx, height - HEAD));
     whole(session, rows, height)
 }
 
-fn head(session: &Session, name: Vec<Piece>, about: Vec<Vec<Piece>>, cx: &Cx) -> Vec<Line> {
-    let mut rows = vec![title(session, name, cx)];
-    rows.extend(about.into_iter().map(row));
+fn head(session: &Session, name: Vec<Piece>, about: Vec<Line>, home: &Home, cx: &Cx) -> Vec<Line> {
+    let mut rows = vec![title(session, name, home, cx)];
+    rows.extend(about);
     rows
 }
 
@@ -85,11 +94,12 @@ fn head(session: &Session, name: Vec<Piece>, about: Vec<Vec<Piece>>, cx: &Cx) ->
 pub(crate) fn low(
     session: &Session,
     name: Vec<Piece>,
-    about: Vec<Vec<Piece>>,
+    about: Vec<Line>,
+    home: &Home,
     cx: &Cx,
 ) -> Vec<Line> {
     let height = usize::from(cx.rows);
-    let mut rows = head(session, name, about, cx);
+    let mut rows = head(session, name, about, home, cx);
     if height > 2 {
         rows.resize(height, Line::blank());
         rows = on(ground(session), 0, under(cx), rows);
@@ -159,7 +169,7 @@ pub(crate) fn found(
     // In the list a long title is cut, so here is the place to read it.
     let name = start(&session.title, under(cx).saturating_sub(AGE), 3);
     let mut name = name.iter().map(|row| mark(row, Text::Title, Tone::Title));
-    let mut title = title(session, name.next().unwrap_or_default(), cx);
+    let mut title = title(session, name.next().unwrap_or_default(), home, cx);
     title.tap = Some(open(session));
     let mut rows = vec![title];
     rows.extend(name.map(row));
@@ -299,12 +309,34 @@ fn open(session: &Session) -> Tap {
     Tap(format!("open {}", session.id))
 }
 
-fn title(session: &Session, name: Vec<Piece>, cx: &Cx) -> Line {
+/// The sign before a session, the same in every list. The last row of the screen writes it out.
+pub(crate) fn sign(session: &Session, home: &Home) -> Piece {
+    let (tone, sign) = match session.state {
+        SessionState::NeedsYou => (Tone::NeedsYou, "!"),
+        // As a closed one, it goes on where it was.
+        _ if session.cut_off => (Tone::Low, "↺"),
+        SessionState::Closed => (Tone::Dim, "↺"),
+        SessionState::Working => (Tone::Working, "●"),
+        SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
+        SessionState::Done if unseen(session, home) => (Tone::Good, "✓"),
+        SessionState::Done => (Tone::Done, "○"),
+    };
+    Piece::new(tone, sign)
+}
+
+/// Its work is finished, and nobody has looked at it so far.
+fn unseen(session: &Session, home: &Home) -> bool {
+    let review =
+        |need: &Need| need.kind == NeedKind::Review && need.session.as_ref() == Some(&session.id);
+    home.needs.iter().any(review)
+}
+
+fn title(session: &Session, name: Vec<Piece>, home: &Home, cx: &Cx) -> Line {
     let updated = match session.state {
         SessionState::Closed => time(session.updated, cx.now, cx.utc_offset),
         _ => age(cx.now, session.updated),
     };
-    let mut left = vec![Piece::session(session), Piece::new(Tone::Text, " ")];
+    let mut left = vec![sign(session, home), Piece::new(Tone::Text, " ")];
     left.extend(name);
     Line::new("", left).right(vec![Piece::new(Tone::Dim, updated)])
 }
@@ -315,7 +347,7 @@ fn under(cx: &Cx) -> usize {
 }
 
 /// A row under the title. It starts where the title does.
-fn row(pieces: Vec<Piece>) -> Line {
+pub(crate) fn row(pieces: Vec<Piece>) -> Line {
     Line {
         indent: 2,
         ..Line::new("", pieces)
@@ -718,6 +750,101 @@ pub(crate) fn model(session: &Session) -> String {
         (Some(family), None) => family.name().into(),
         (None, _) => session.client.name().into(),
     }
+}
+
+/// The same with the release that runs, such as `Opus 5.6 max`, where somebody has said it.
+fn release(session: &Session, home: &Home) -> String {
+    let ran = session.launch.as_ref().map(|ran| &*ran.model);
+    let Some(ran) = ran.filter(|id| !id.is_empty()) else {
+        return model(session);
+    };
+    let mut models = home.models.iter().flat_map(|row| &row.models);
+    let known = models.find(|model| model.release.as_deref() == Some(ran));
+    let name = known.and_then(|model| model.name.as_deref()).unwrap_or(ran);
+    match session.effort {
+        Some(effort) => format!("{name} {}", effort.name()),
+        None => name.into(),
+    }
+}
+
+/// The model and its level, in the forms that a row has room for. A level is never one letter,
+/// because `m` could be medium and max. Ultra stays longest, as nothing else costs as much.
+pub(crate) fn model_word(session: &Session) -> Token {
+    let family = session.family.map(Family::name);
+    let family = family.unwrap_or(session.client.name());
+    let word = Token::new(Tone::Dim, model(session));
+    match session.effort {
+        Some(Effort::Ultra) => word.or(2, format!("{family}·u")).or(6, ""),
+        _ => word.or(2, family).or(4, ""),
+    }
+}
+
+/// A client in three letters, for rows that have room for no more.
+pub(crate) const fn brief(client: Client) -> &'static str {
+    match client {
+        Client::Claude => "Cld",
+        Client::Codex => "Cdx",
+        Client::Antigravity => "Agy",
+        Client::OpenCode => "Opn",
+    }
+}
+
+fn login_of<'a>(session: &Session, home: &'a Home) -> Option<&'a Login> {
+    let mut logins = home.usage.logins.iter();
+    logins.find(|login| session.login.as_ref() == Some(&login.id))
+}
+
+/// The client and the login in a few letters, such as `Cld·ann`.
+pub(crate) fn login(session: &Session, home: &Home) -> Token {
+    let client = brief(session.client);
+    // An earlier daemon sends no code.
+    let code = login_of(session, home).map(|login| match &*login.code {
+        "" => cut(login.name.split('@').next().unwrap_or_default(), 6),
+        code => code.to_owned(),
+    });
+    match code {
+        Some(code) => {
+            let word = Token::new(Tone::Dim, format!("{client}·{code}"));
+            word.or(3, code).or(5, "")
+        }
+        None => Token::new(Tone::Dim, client).or(5, ""),
+    }
+}
+
+/// Everything that the row of a session shortens, written out for the last row of the screen.
+pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
+    let at = |at: Secs| when(at, cx.now, cx.utc_offset);
+    let state = match session.state {
+        SessionState::NeedsYou => "needs you".into(),
+        _ if session.cut_off => "interrupted".into(),
+        SessionState::Working => "working".into(),
+        SessionState::WaitingForUsage { until } => match until.filter(|until| *until > cx.now) {
+            Some(until) => format!("waits for usage until {}", at(until)),
+            None => "waits for usage".into(),
+        },
+        SessionState::Done if unseen(session, home) => "done, not looked at".into(),
+        SessionState::Done => "done".into(),
+        SessionState::Closed => {
+            format!("closed {}", time(session.updated, cx.now, cx.utc_offset))
+        }
+    };
+    let changed = session.launch.as_ref().is_some_and(|launch| launch.changed);
+    // The words name the model and the login that the session got instead of its own.
+    let who = match launch_line(session, home).filter(|_| changed) {
+        Some(words) => vec![Token::new(Tone::Dim, words)],
+        None => {
+            let login = login_of(session, home);
+            let login = login.map(|login| Token::new(Tone::Dim, &*login.name).or(4, ""));
+            let model = Token::new(Tone::Dim, release(session, home));
+            login.into_iter().chain([model]).collect()
+        }
+    };
+    let state = Token::new(Tone::Dim, state).or(2, "");
+    let place = Token::new(Tone::Dim, folder(&session.folder)).or(1, "");
+    let mut words = vec![state];
+    words.extend(who);
+    words.push(place);
+    words
 }
 
 /// A folder as a person writes it, with `~` for their own.

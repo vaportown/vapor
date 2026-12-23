@@ -8,7 +8,7 @@ pub mod chapters;
 pub mod dispatch;
 pub mod home;
 mod login;
-pub use login::{NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
+pub use login::{FIRST_LOGIN, NATIVE_LOGIN, SHARING, Sharing, login_address, login_plan_code};
 pub mod messaging_shepherd;
 pub mod missions;
 pub mod pool_governor;
@@ -342,6 +342,10 @@ pub struct LimitProgress {
     /// The login that hit this limit, even after a move to another login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_account: Option<AccountId>,
+    /// That login's client, from the report of the limit on. The daemon can miss that report,
+    /// and then takes the limit from a later one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
     pub kind: Option<LimitKind>,
     pub model: Option<String>,
     pub effort: Option<home::Effort>,
@@ -665,6 +669,17 @@ pub struct TaskAttention {
     pub since_secs: u64,
 }
 
+/// What a session at its limit says last when it stays there until the person acts.
+pub const KEPT_BY_TEXT: &str = "Vapor keeps this login, because you typed in the session.";
+
+impl TaskAttention {
+    /// Whether the session waits for usage and then goes on by itself.
+    #[must_use]
+    pub fn waits_for_usage(&self) -> bool {
+        self.kind == AttentionKind::Limit && !self.message.ends_with(KEPT_BY_TEXT)
+    }
+}
+
 /// A request closed without a new report from the client. The session
 /// remains active, but this does not establish work or a successful switch.
 pub const AWAITING_CLIENT: &str = "Waiting for client status";
@@ -691,6 +706,7 @@ pub enum LiveActivity {
     RunningCommands,
     Searching,
     CallingTools,
+    Compacting,
 }
 
 impl LiveActivity {
@@ -703,6 +719,7 @@ impl LiveActivity {
             Self::RunningCommands => "Running commands",
             Self::Searching => "Searching",
             Self::CallingTools => "Calling tools",
+            Self::Compacting => "Compacting the conversation",
         }
     }
 }

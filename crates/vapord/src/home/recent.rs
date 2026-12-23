@@ -7,7 +7,7 @@
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
-use super::live::{Facts, Lines, Pulls};
+use super::live::{Changes, Facts, Lines, Pulls, Sights};
 use crate::http::Peer;
 use crate::state::DaemonState;
 use futures_util::future::BoxFuture;
@@ -468,6 +468,7 @@ pub(super) fn is_unused(state: &DaemonState, session: &str) -> bool {
 struct Seen {
     place: Option<Place>,
     record: Option<Record>,
+    changes: Changes,
     pulls: Pulls,
     /// Whether the screen had room for its words at the last reading.
     tile: bool,
@@ -483,6 +484,7 @@ impl Seen {
         Self {
             place: None,
             record: None,
+            changes: Changes::default(),
             pulls: Pulls::default(),
             tile: false,
             last: now,
@@ -497,9 +499,18 @@ impl Seen {
     }
 
     fn facts(&mut self, state: &DaemonState, session: &str) -> Facts {
+        let (beside, runs) = Sights::read(state, session);
+        // Each client says it in one of the two places.
+        let recorded = self.record.as_mut().map_or(0, Record::beside);
         Facts {
+            change: self.changes.read(state, session),
             pull: self.pulls.read(state, session),
-            doing: self.record.as_ref().and_then(Record::doing),
+            steps: self.record.as_mut().map_or_else(Vec::new, |record| {
+                record.steps(std::time::SystemTime::now())
+            }),
+            // What a terminal says goes on right now. A record can know only what has ended.
+            doing: runs.or_else(|| self.record.as_ref()?.doing()),
+            beside: beside.max(recorded),
         }
     }
 
@@ -524,7 +535,7 @@ impl Seen {
         let record = self.record.as_mut()?;
         record.follow_rollout(|| self.place.as_ref()?.find(state));
         let moments = match record.read(tile && !opened) {
-            Ok(new) if tile && (new || opened) => record.moments().collect(),
+            Ok(new) if tile && (new || opened) => record.moments(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 self.record = None;
                 Vec::new()

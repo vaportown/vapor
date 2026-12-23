@@ -102,8 +102,8 @@ fn a_tile_says_what_a_session_does_what_it_said_and_what_it_did_since() {
         text(&rows),
         [
             "● Fix the flaky upload test  2m",
-            "Found the race: the retry starts before the",
-            "lock is released.",
+            "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
+            "Found the race: the retry starts before the…",
             "",
             "",
             "The retry starts before the lock is released,",
@@ -153,13 +153,24 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         "Ran ",
         "Edited",
     ];
-    for (rows, shown) in [(11, 5), (10, 4), (9, 3), (7, 3), (6, 2), (2, 2), (1, 1)] {
+    for (rows, shown) in [
+        (11, 5),
+        (10, 4),
+        (9, 3),
+        (7, 3),
+        (6, 2),
+        (3, 2),
+        (2, 1),
+        (1, 1),
+    ] {
         for (i, words) in all.iter().enumerate() {
             assert_eq!(has(rows, words), i < shown, "{words} with {rows} rows");
         }
     }
     let last = |rows| text(&upload_tile(rows)).pop().unwrap();
-    assert_eq!(last(2), "Found the race: the retry starts before the…");
+    assert_eq!(last(3), "Found the race: the retry starts before the…");
+    // What goes on right now stays longest.
+    assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
     assert_eq!(
         text(&upload_tile(7))[5],
         "The retry starts before the lock is released,…"
@@ -385,8 +396,8 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
     let rows = |height| text(&tile(new, None, &home, &cx(49, height)));
     let title = [
         "● Find out why the nightly export of the  2m",
-        "customer list stops after the first",
-        "thousand rows, and add a test that…",
+        "customer list stops after the first…",
+        "flaky-upload 4/8 · Editing upload_test.rs  3 bg",
     ];
     assert_eq!(rows(3), title);
     assert_eq!(rows(12)[..3], title);
@@ -396,7 +407,7 @@ fn a_long_title_goes_on_where_a_summary_is_missing() {
         ..session(SessionState::Working)
     };
     let rows = text(&tile(&short, None, &home, &cx(49, 3)));
-    assert_eq!(rows, ["● Fix the flaky upload test  2m", "", ""]);
+    assert_eq!(rows, ["● Fix the flaky upload test  2m", title[2], ""]);
 }
 
 #[test]
@@ -422,8 +433,8 @@ fn a_closed_session_says_when_it_ended() {
         };
         text(&tile(&closed, None, &busy(), &cx(49, 1))).remove(0)
     };
-    assert_eq!(ended(11 * 60), "  Fix the flaky upload test  3:09pm");
-    assert_eq!(ended(2 * 86_400), "  Fix the flaky upload test  Tue");
+    assert_eq!(ended(11 * 60), "↺ Fix the flaky upload test  3:09pm");
+    assert_eq!(ended(2 * 86_400), "↺ Fix the flaky upload test  Tue");
 }
 
 #[test]
@@ -921,7 +932,7 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
         for rows in [1, 2, 3, 7, 15] {
             let tile = tile(session, recent, &home, &cx(49, rows));
             assert!(tile.len() <= usize::from(rows), "{}", session.title);
-            assert!(tile[0].text().starts_with(['●', '◆', '◇', '○', ' ']));
+            assert!(tile[0].text().starts_with(['●', '!', '%', '○', '↺']));
         }
         let rows = preview(session, recent, &[], &home, &cx(81, 80));
         let blank = |row: &Line| row.text().trim().is_empty() && row.ground == Ground::None;

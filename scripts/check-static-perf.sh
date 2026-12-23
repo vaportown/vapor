@@ -16,9 +16,13 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 
 # A failure doesn't stop the rest, so one run shows them all.
 failed=0
+# The two tests that draw thousands of days at random are for CI, where a new find is a bug to fix. In a
+# tag's build it would only stop a release whose commit passed them before.
+walks=()
+if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then walks=(--skip thousands_of); fi
 # With one thread nothing runs beside a measurement. All threads share the lock of musl's allocator.
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
-  -p vapor-home --no-fail-fast -- --ignored --nocapture --test-threads=1 |
+  -p vapor-home --no-fail-fast -- --ignored --nocapture --test-threads=1 ${walks[@]+"${walks[@]}"} |
   python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95 || failed=1
 
 for features in "" test-template; do

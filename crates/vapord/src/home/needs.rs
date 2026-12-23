@@ -93,7 +93,11 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     // While no login has room, sessions wait and go on by themselves. One item speaks for all of
     // them when that takes hours.
     let waits = |row: &NotificationRow| {
-        row.content.need == Asks::Limit && row.content.refs.session.is_some()
+        let content = &row.content;
+        let kept = |words: &String| words.ends_with(vapor_proto::KEPT_BY_TEXT);
+        content.need == Asks::Limit
+            && content.refs.session.is_some()
+            && !content.body.as_ref().is_some_and(kept)
     };
     if rows.iter().any(waits) && super::usage::all_empty(state) {
         rows.retain(|row| !waits(row));
@@ -175,6 +179,7 @@ fn need(
         detail: None,
         held: None,
         care: false,
+        failed: content.need == Asks::Error,
         reply: reply(content),
         since: row.life.opened.millis() / 1000,
         until: content

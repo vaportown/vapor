@@ -115,20 +115,25 @@ impl Setting {
         }
     }
 
-    /// What Vapor does while it is on.
+    /// What Vapor does while it is on. The first sentence is enough by itself, because the
+    /// screen has room for only that one beside the name.
     pub const fn says(self) -> &'static str {
         match self {
-            Self::ClaimResets => "Free ones only, never paid ones.",
+            Self::ClaimResets => {
+                "Free ones only, never paid ones. Claimed at a limit, or before they expire."
+            }
             Self::ApprovePermissions => {
-                "Including pushes and deploys. Money, secrets, and large deletions need you."
+                "Pushes and deploys go through. Money, secrets, and big deletions need you."
             }
             Self::ContinueTurns => {
-                "After an error, a limit, or an answer that leaves requested work undone."
+                "After errors, limits, or missed work. Not when you stop it yourself."
             }
             Self::SwitchLogins => "The conversation goes along to another of your logins.",
-            Self::OtherClients => "When no login of the session's own client has room.",
+            Self::OtherClients => {
+                "When one client's logins are used up. The next one gets recent turns and output."
+            }
             Self::RenewSignIns => {
-                "For Claude in Vapor Browser, at least a week before the latest end date."
+                "For Claude, with Vapor Browser. Signs in again before a sign-in ends."
             }
             Self::SummarizeSessions => SummaryReaders::Claude.notice(),
             Self::SummarizeWithClaudeCodexAntigravity => {
@@ -285,6 +290,9 @@ pub struct Saved {
     pub continue_turns: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub switch_logins: Option<bool>,
+    /// A copy of the pool choice because 0.7.85 drops the policy when it saves a login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_clients: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renew_sign_ins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

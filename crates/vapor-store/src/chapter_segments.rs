@@ -221,12 +221,9 @@ impl VaporStore {
         Ok(stamp.earlier)
     }
 
-    /// The sessions that had this conversation before the one they have now.
-    pub fn sessions_past_chapter_source(
-        &self,
-        host: &str,
-        sid: &str,
-    ) -> Result<Vec<String>, String> {
+    /// The sessions that had this conversation until they went on in another client. What came
+    /// before `/clear` or `/new` is complete, so a session that only did that isn't one.
+    pub fn sessions_that_left(&self, host: &str, sid: &str) -> Result<Vec<String>, String> {
         let guard = self.inner.lock().map_err(|_| "chapter store unavailable")?;
         let db = &guard.conn;
         if !valid_trail_id(sid) || !has_table(db)? {
@@ -236,13 +233,19 @@ impl VaporStore {
             "SELECT task FROM _vapor_chapter_sources WHERE host=?1 AND instr(receipt,?2)>0",
             &[host.into(), sid.into()],
         )?;
-        let mut past = Vec::new();
+        let client = |id: &str| id.split_once(':').map(|(client, _)| client.to_owned());
+        let mut left = Vec::new();
         for task in rows.iter().map(|row| row.get_string(0)) {
-            if receipt(db, host, &task)?.is_some_and(|r| r.earlier.iter().any(|id| id == sid)) {
-                past.push(task);
+            let Some(stamp) = receipt(db, host, &task)? else {
+                continue;
+            };
+            let all = stamp.earlier.iter().chain([&stamp.trail]);
+            let mut since = all.skip_while(|id| *id != sid);
+            if since.any(|id| client(id) != client(sid)) {
+                left.push(task);
             }
         }
-        Ok(past)
+        Ok(left)
     }
 }
 

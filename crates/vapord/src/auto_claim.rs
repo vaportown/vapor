@@ -8,7 +8,7 @@
 //! this probe pass, and an attempt that may have spent a credit is never retried here.
 
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind};
-use vapor_providers::codex_rpc::ClaimRequester;
+use vapor_providers::codex_rpc::{ClaimRequester, automatic_claim_blocked};
 
 use crate::state::DaemonState;
 
@@ -58,6 +58,7 @@ impl DaemonState {
         if self.state_path().is_none() {
             return;
         }
+        self.ask_about_codex_resets(observed).await;
         let journal = self.state_dir().join("codex-resets.json");
         for (id, revision) in observed {
             let now = Self::now_secs();
@@ -67,7 +68,9 @@ impl DaemonState {
             if !self.claims_resets() {
                 return;
             }
-            if vapor_providers::codex_rpc::automatic_claim_blocked(&journal, &id.0, now)
+            // A count alone names no credit to claim.
+            if self.usage_notes().offer(id, now).is_none()
+                || automatic_claim_blocked(&journal, &id.0, now)
                 || !self.begin_auto_claim(id, *revision, now).await
             {
                 continue;
@@ -86,6 +89,10 @@ impl DaemonState {
                     "vapord: automatic reset claim for {} failed: {err}",
                     crate::probe::log_id(id)
                 ),
+            }
+            // The journal names each claim that may have reached Codex.
+            if !automatic_claim_blocked(&journal, &id.0, now) {
+                self.wait_to_claim(id, now + crate::resets::TRY_AGAIN).await;
             }
         }
     }

@@ -210,6 +210,7 @@ impl Scene {
         Visit {
             browser,
             login: "claude:a",
+            others: &[],
             org: ORG,
             seats: &self.seats,
             now,

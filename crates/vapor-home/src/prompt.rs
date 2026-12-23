@@ -1,16 +1,21 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! The prompt, the choice line under it, and the board that Tab opens.
+//! The prompt with its folder and keys, and the list of models that Tab opens.
 //!
-//! The choice line always says what Enter will do. Enter starts the session in the background
+//! The heading above it always says what Enter will do. Enter starts the session in the background
 //! and leaves the person in the prompt, and a prompt that didn't start comes back.
 
+use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
-use crate::names::{self, Word};
-use crate::picker::{self, Board, Folders, Hit, Pick, around};
+use crate::ends::{self, Enter};
+use crate::files::{Files, Found};
+use crate::fit::Token;
+use crate::history::History;
+use crate::names::{self, Command, Word};
+use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
-    CHOICE, CellWidth, Code, Cx, Did, Key, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
+    Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -18,7 +23,8 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
-use vapor_proto::home::{Choice, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
+use vapor_core::choice;
+use vapor_proto::home::{Choice, Effort, Home, HomeReply, HomeRequest, Secs, Target, TypedIn};
 
 const HINT: &str = "Describe the work";
 const TOO_LONG: &str = "A prompt holds 1 MB. Save this as a file and name the file.";
@@ -27,6 +33,8 @@ const CUT_OFF: &str = "Vapor closed before an answer came. Enter won't start thi
 #[derive(Debug, Clone)]
 pub struct Prompt {
     field: Field,
+    /// The prompts that were sent, which Up brings back.
+    history: History,
     pick: Pick,
     from: Option<String>,
     origins: Origins,
@@ -34,23 +42,43 @@ pub struct Prompt {
     /// In the order they go out. The first is on its way, and the next one waits for its
     /// reply, so a reply always belongs to the first.
     asks: VecDeque<Ask>,
-    /// What Enter opens while the prompt is empty, and the words for it.
-    started: Option<(String, String)>,
+    /// What Enter opens while the prompt is empty.
+    started: Option<Started>,
     /// Prompts that didn't start, each with the reason. They come back one by one.
     unsent: Vec<(Start, String)>,
     /// The prompt that came back. Sent again as it was, it keeps its key, so a start whose
     /// answer got lost never runs twice.
     again: Option<Start>,
     said: Option<Said>,
+    /// The choices before each letter that may still be the start of a sentence.
+    taken: Vec<Pick>,
     /// Where a name begins that Esc made ordinary text.
     kept: Option<usize>,
     /// The person's own folder, which reads as `~`.
     me: Option<String>,
     /// Only a running terminal looks up paths on disk.
     pub(crate) reader: Option<crate::run::FolderReader>,
+    files: Option<Indexed>,
+    /// When the last key came.
+    now: Secs,
     /// The last shell in which they typed `vapor`, so that each time counts once.
     came_from: Option<TypedIn>,
 }
+
+/// The names of the files in the chosen folder, from the first `@` until the prompt is sent.
+#[derive(Debug, Clone)]
+struct Indexed {
+    folder: String,
+    files: Files,
+    since: Secs,
+    /// Nobody has looked at them since the last ones were read.
+    fresh: bool,
+}
+
+/// Work goes on in the folder, so names that are older than this are read again.
+const STALE: Secs = 60;
+/// The most files that one word finds.
+const FILES: usize = 12;
 
 /// The field remembers the words. Only crossing an empty prompt can change
 /// which session they belong to. A new request has no session, even if it
@@ -61,29 +89,40 @@ struct Origins {
     redo: VecDeque<Option<String>>,
 }
 
-/// What shows under the choice line.
+/// The list under the folder and the keys.
 #[derive(Debug, Clone, Default)]
 enum Under {
     #[default]
     Nothing,
-    Board(Board),
-    /// The names that fit the letters after an `@`, and the highlighted one. `moved` says
-    /// that an arrow chose it.
+    Models(Chooser),
+    /// The names that fit the letters after an `@` or a `/`, and the highlighted one. `moved`
+    /// says that an arrow chose it. The files stand after the names.
     Names {
         at: usize,
         moved: bool,
+        files: Vec<Found>,
     },
-    /// The folders, and the board to go back to.
-    Folders(Folders, Option<Board>),
+    /// The folders, and the models to go back to.
+    Folders(Folders, Option<Chooser>),
 }
 
 impl Under {
-    fn back_to(board: Option<Board>) -> Self {
-        board.map_or(Self::Nothing, Self::Board)
+    fn back_to(models: Option<Chooser>) -> Self {
+        models.map_or(Self::Nothing, Self::Models)
     }
 }
 
-/// Words in the place of the choice line. The next key takes them away, but not before
+/// Something that runs now.
+#[derive(Debug, Clone)]
+struct Started {
+    /// A session or a mission.
+    id: String,
+    choice: Choice,
+    /// Why it got less than usual.
+    less: Option<String>,
+}
+
+/// Words in the place of the folder and the keys. The next key takes them away, but not before
 /// `until`: what a reply brought may have come while the person was typing.
 #[derive(Debug, Clone)]
 struct Said {
@@ -106,8 +145,9 @@ struct Start {
     choice: Choice,
     /// The text field as it was, with its folded pastes.
     field: Value,
-    /// What to say once it has started.
-    words: String,
+    /// Why it gets less than usual.
+    #[serde(default)]
+    less: Option<String>,
 }
 
 impl Start {
@@ -181,15 +221,19 @@ impl Default for Prompt {
             pick: Pick::default(),
             from: None,
             origins: Origins::default(),
+            history: History::default(),
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
             unsent: Vec::new(),
             again: None,
             said: None,
+            taken: Vec::new(),
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
+            files: None,
+            now: 0,
             came_from: None,
         }
     }
@@ -214,30 +258,30 @@ fn named(choice: &Choice) -> String {
     }
 }
 
-/// Names what a start used when it wasn't the default, or was less than that. That matters
-/// most on a phone, where the choice was typed and not seen.
-fn started(pick: &Pick, home: &Home, me: Option<&str>) -> String {
-    let (choice, less) = (pick.choice(home), picker::less(pick, home));
-    if less.is_none() && choice == Pick::default().choice(home) {
-        return "Started.".into();
-    }
-    let mut words = match choice.target {
-        Target::Mission => "Started a mission".into(),
-        Target::Model(family) => {
-            let client = family.client().name();
-            format!("Started with {client} {}", picker::name(family, home))
-        }
+/// `Opus max on alx`, from what the daemon says about the session as soon as it does.
+fn runs(started: &Started, home: &Home) -> String {
+    let wished = ends::said(&started.choice, home);
+    let Some(session) = home.session(&started.id) else {
+        return wished;
     };
-    if let Some(effort) = choice.effort {
-        words += &format!(" {}", effort.name());
+    let mut words = match &session.launch {
+        Some(ran) if ran.changed => {
+            let family = choice::release(&ran.model).map(|(family, _)| family.name());
+            let level = ran.effort.map_or("", Effort::name);
+            let ran = format!("{} {level}", family.unwrap_or(&ran.model));
+            format!("{}, not {wished},", ran.trim_end())
+        }
+        _ => wished,
+    };
+    let logins = &home.usage.logins;
+    let login = session.login.as_ref();
+    if let Some(login) = login.and_then(|id| logins.iter().find(|login| login.id == *id)) {
+        let code = [&login.code, &login.name]
+            .into_iter()
+            .find(|n| !n.is_empty());
+        words += &format!(" on {}", code.unwrap_or(&login.id));
     }
-    if choice.ultra {
-        words += " with Ultra";
-    }
-    if let Some(folder) = &choice.folder {
-        words += &format!(" in {}", names::last(&picker::short(folder, me)));
-    }
-    less.map_or_else(|| format!("{words}."), |why| format!("{words}. {why}"))
+    words
 }
 
 impl Prompt {
@@ -257,7 +301,7 @@ impl Prompt {
         }
         self.came_from = Some(shell.clone());
         if self.field.is_empty() && !matches!(self.under, Under::Folders(..)) {
-            // The choice line shows the folder, so nothing else may stand in its place.
+            // The folder has to show, so nothing else may stand in its place.
             self.leave();
             self.pick.folder = Some(shell.folder.clone());
         }
@@ -274,50 +318,44 @@ impl Prompt {
         self.said.take_if(|said| cx.now >= said.until);
     }
 
-    /// What stands in the place of the choice line, if anything does.
-    fn news(&self, home: &Home, cx: &Cx) -> Option<Vec<Line>> {
-        let width = cx.width.into();
+    /// What the prompt says about a start or a choice, if anything.
+    fn news(&self, home: &Home, cx: &Cx) -> Option<News> {
         if let Some(said) = &self.said {
-            let mut rows = wrap(&said.words, width, 0);
-            if rows.len() > ROWS {
-                rows.truncate(ROWS);
-                let last = &mut rows[ROWS - 1];
-                *last = cut(&format!("{last}…"), width);
-            }
-            let line = |row: String| Line::new("said", vec![Piece::new(said.tone, row)]);
-            let mut lines: Vec<_> = rows.into_iter().map(line).collect();
-            // The loop hides the choice line when another part is open, but never these
-            // words. It takes the rows after the choice line for the board.
-            if !matches!(self.under, Under::Nothing)
-                && let Some(last) = lines.last_mut()
-            {
-                last.key = CHOICE.into();
-            }
-            return Some(lines);
+            return Some(News {
+                sign: None,
+                tone: said.tone,
+                words: said.words.clone(),
+                opens: false,
+            });
         }
-        if self.starting().is_some_and(|start| self.quiet_since(start)) {
-            let mark = Piece::new(Tone::Working, "●");
-            let words = Piece::new(Tone::Dim, " Starting");
-            return Some(vec![Line::new(CHOICE, vec![mark, words])]);
+        if let Some(start) = self.starting().filter(|start| self.quiet_since(start)) {
+            return Some(News {
+                sign: Some(Piece::new(Tone::Working, "●")),
+                tone: Tone::Dim,
+                words: format!("Starting {}", ends::said(&start.choice, home)),
+                opens: false,
+            });
         }
         // Enter opens it only here. Above an open list, it would read as part of the hint.
-        let (id, words) = self.started.as_ref().filter(|_| cx.focused)?;
-        let actual = home
-            .session(id)
-            .and_then(|s| s.launch.as_ref())
-            .filter(|ran| ran.changed)
-            .map(|ran| format!("{}.", ran.line()));
-        let words = actual.as_deref().unwrap_or(words);
-        let opens = format!("{words} Enter opens it.");
-        let words = if opens.width() <= width {
-            opens
-        } else {
-            cut(words, width)
-        };
-        Some(vec![Line {
-            tap: Some(Tap(Hit::Open.tap())),
-            ..Line::new(CHOICE, vec![Piece::new(Tone::Done, words)])
-        }])
+        let started = self.started.as_ref().filter(|_| cx.focused)?;
+        let mut words = format!("Started {}", runs(started, home));
+        if let Some(why) = &started.less {
+            words = format!("{words}. {why}");
+        }
+        Some(News {
+            sign: Some(Piece::new(Tone::Good, "✓")),
+            tone: Tone::Dim,
+            words,
+            opens: true,
+        })
+    }
+
+    /// A low pane says it in its last row while the prompt has the cursor, so that nothing
+    /// moves. Longer words, and words for somebody who went on to another part, stand under
+    /// the text.
+    fn news_in_foot(&self, home: &Home, cx: &Cx) -> Option<News> {
+        self.news(home, cx)
+            .filter(|news| !cx.tall && cx.focused && news.rows(cx).len() == 1)
     }
 
     /// Nothing is written or open.
@@ -340,71 +378,188 @@ impl Prompt {
 
     // ---- Names ----
 
-    /// The letters after the `@` at the cursor.
-    fn letters(&self) -> &str {
-        names::typing(&self.field).map_or("", |word| &self.field.text()[word.start + 1..word.end])
+    /// The name or the command at the cursor, with its sign.
+    fn word(&self) -> &str {
+        names::typing(&self.field).map_or("", |word| &self.field.text()[word])
     }
 
-    /// The names that fit what is being typed, and the highlighted one.
-    fn names(&self, home: &Home) -> (Vec<Word>, usize) {
-        let Under::Names { at, .. } = self.under else {
-            return (Vec::new(), 0);
+    /// What fits the word that is being typed, and the highlighted one. Letters that only
+    /// stand somewhere in a path highlight nothing, so that Enter sends them as they are.
+    fn names(&self, home: &Home) -> (Vec<Word>, Option<usize>) {
+        let Under::Names { at, moved, files } = &self.under else {
+            return (Vec::new(), None);
         };
-        let names = names::matches(self.letters(), home);
-        let at = at.min(names.len().saturating_sub(1));
-        (names, at)
+        let word = self.word();
+        let mut names = names::matches(word, home);
+        let file = at.checked_sub(names.len()).and_then(|at| files.get(at));
+        let sure = file.is_none_or(|file| names::begin_a_part(names::letters(word), file));
+        names.extend(files.iter().map(|file| Word::File(file.path.clone())));
+        let at = names.len().checked_sub(1).map(|last| last.min(*at));
+        (names, at.filter(|_| *moved || sure))
+    }
+
+    /// What the highlight is on.
+    fn lit(&self, home: &Home) -> Option<Word> {
+        let (mut names, at) = self.names(home);
+        at.map(|at| names.swap_remove(at))
     }
 
     /// The choice with the highlighted name in it. That is what Enter starts.
     fn shown(&self, home: &Home) -> Pick {
         let mut pick = self.pick.clone();
-        let (names, at) = self.names(home);
-        if let Some(name) = names.get(at) {
-            pick.take(name, home);
+        if let Some(name) = self.lit(home) {
+            pick.take(&name, home);
         }
         pick
     }
 
-    /// Takes the highlighted name, because the choice line already shows it.
+    /// Takes the highlighted name, because the heading already shows it.
     fn accept(&mut self, home: &Home) {
-        let (names, at) = self.names(home);
-        if let Some(name) = names.get(at) {
-            self.choose(name, home);
+        let choice = |name: &Word| !matches!(name, Word::File(_) | Word::Command(_));
+        if let Some(name) = self.lit(home).filter(choice) {
+            self.choose(&name, home);
         }
     }
 
-    /// Picks what a word stands for. A name that was being typed leaves the prompt.
-    fn choose(&mut self, word: &Word, home: &Home) {
-        if let Under::Names { .. } = self.under {
-            self.under = Under::Nothing;
-            if let Some(mut typed) = names::typing(&self.field) {
-                // The space that set it apart goes too, unless a folded paste holds it.
-                let after = &self.field.text()[typed.end..];
-                if after.starts_with(' ') && !self.field.folded(typed.end) {
-                    typed.end += 1;
-                }
-                self.field.replace(typed, "");
-                self.track_request(false, None);
-            }
-        }
-        if *word == Word::Folders {
-            self.open_folders();
+    /// Takes the word that is being typed out of the prompt.
+    fn drop_typed(&mut self) {
+        let Under::Names { .. } = self.under else {
             return;
+        };
+        self.under = Under::Nothing;
+        if let Some(mut typed) = names::typing(&self.field) {
+            // The space that set it apart goes too, unless a folded paste holds it.
+            let after = &self.field.text()[typed.end..];
+            if after.starts_with(' ') && !self.field.folded(typed.end) {
+                typed.end += 1;
+            }
+            self.field.replace(typed, "");
+            self.history.edited();
+            self.track_request(false, None);
+        }
+    }
+
+    /// Picks what a word stands for. A name that was being typed leaves the prompt, and a file
+    /// stays in it.
+    fn choose(&mut self, word: &Word, home: &Home) -> Did {
+        if let Word::File(path) = word {
+            self.mention(path, home);
+            return Did::Done;
+        }
+        self.drop_typed();
+        match word {
+            Word::Folders => {
+                self.open_folders();
+                return Did::Done;
+            }
+            Word::Command(command) => return self.run(*command, home),
+            _ => {}
         }
         self.pick.take(word, home);
         match &mut self.under {
-            Under::Board(board) => board.follow(&self.pick, home),
-            Under::Folders(_, board) => self.under = Under::back_to(board.take()),
+            Under::Models(models) => models.follow(&self.pick, home),
+            Under::Folders(_, models) => self.under = Under::back_to(models.take()),
             _ => {}
+        }
+        Did::Done
+    }
+
+    /// Writes the whole path in the place of the letters. In a folder, the list goes on with
+    /// what is in it.
+    fn mention(&mut self, path: &str, home: &Home) {
+        let Some(typed) = names::typing(&self.field) else {
+            return;
+        };
+        let quoted = path.contains(char::is_whitespace);
+        let open = path.ends_with('/') && !quoted;
+        let apart = self.field.text()[typed.end..].starts_with(char::is_whitespace);
+        let (quote, gap) = (
+            if quoted { "\"" } else { "" },
+            if open || apart { "" } else { " " },
+        );
+        self.field
+            .replace(typed, &format!("@{quote}{path}{quote}{gap}"));
+        self.history.edited();
+        self.typed(home);
+    }
+
+    /// Does what a command says. Each of them has a key or a place to tap too.
+    fn run(&mut self, command: Command, home: &Home) -> Did {
+        match command {
+            Command::Model => self.open_models(home),
+            Command::Effort => {
+                self.open_models(home);
+                if let Under::Models(models) = &mut self.under {
+                    models.go_to_levels(&self.pick, home);
+                }
+            }
+            Command::Mission => self.pick.take(&Word::Target(Target::Mission), home),
+            Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
+            Command::Default if !self.pick.differs(home) => {
+                let words = format!("{} is the default.", named(&self.pick.choice(home)));
+                self.say(Tone::Done, words, 0);
+            }
+            Command::Default => return self.make_default(home),
+            Command::Resume => {
+                return Did::And(Then::Tap(Which::Sessions, Tap("head closed".into())));
+            }
+            Command::Clear => {
+                // The folder is where the person is, and not a choice for one prompt.
+                let folder = self.pick.folder.take();
+                self.pick = Pick::default();
+                self.pick.folder = folder;
+                self.clear();
+            }
+        }
+        Did::Done
+    }
+
+    /// The files of the chosen folder whose paths have these letters. The first `@` starts to
+    /// read them, so that they are there with the first letter after it.
+    fn found(&mut self, home: &Home, now: Secs) -> Vec<Found> {
+        let word = self.word();
+        let Some(letters) = word.strip_prefix('@').map(str::to_owned) else {
+            return Vec::new();
+        };
+        let Some(folder) = self.pick.choice(home).folder else {
+            return Vec::new();
+        };
+        let old = |files: &Indexed| {
+            files.folder != folder || letters.is_empty() && files.since + STALE <= now
+        };
+        if self.files.as_ref().is_none_or(old)
+            && let Some(reader) = &self.reader
+        {
+            self.files = Some(Indexed {
+                files: reader.files(&folder),
+                folder,
+                since: now,
+                fresh: true,
+            });
+        }
+        match &self.files {
+            // The names come first, and there are more of them than rows.
+            Some(all) if !letters.is_empty() => {
+                let mut found = all.files.find(&letters, FILES);
+                // Somebody who wrote a whole folder sees what is in it.
+                found.retain(|file| !(letters.ends_with('/') && file.path == letters));
+                found
+            }
+            _ => Vec::new(),
         }
     }
 
     fn open_folders(&mut self) {
         self.under = match mem::take(&mut self.under) {
-            Under::Board(board) => Under::Folders(Folders::open(), Some(board)),
-            Under::Folders(folders, board) => Under::Folders(folders, board),
+            Under::Models(models) => Under::Folders(Folders::open(), Some(models)),
+            Under::Folders(folders, models) => Under::Folders(folders, models),
             _ => Under::Folders(Folders::open(), None),
         };
+    }
+
+    fn open_models(&mut self, home: &Home) {
+        self.taken.clear();
+        self.under = Under::Models(Chooser::open(&self.pick, home));
     }
 
     fn blank(&self) -> bool {
@@ -440,18 +595,51 @@ impl Prompt {
         }
     }
 
-    /// The text changed. Letters close the board and keep the choice.
+    /// The text changed. Letters close the list and keep the choice.
     fn typed(&mut self, home: &Home) {
         self.under = Under::Nothing;
         let text = self.field.text();
-        let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with('@'));
+        let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with(['@', '/']));
         self.kept = self.kept.filter(name);
+        self.offer(home);
+    }
+
+    /// Lists what fits the word at the cursor, unless it is ordinary text.
+    fn offer(&mut self, home: &Home) {
         let word = names::typing(&self.field).filter(|w| self.kept != Some(w.start));
-        if word.is_some() && !names::matches(self.letters(), home).is_empty() {
+        if word.is_none() || !ready(home) {
+            return;
+        }
+        let files = self.found(home, self.now);
+        if !files.is_empty() || !names::matches(self.word(), home).is_empty() {
             self.under = Under::Names {
                 at: 0,
                 moved: false,
+                files,
             };
+        }
+    }
+
+    /// The last file was read, so the list may lack some. The highlight stays on its name.
+    fn look_again(&mut self, home: &Home) {
+        let done = |files: &mut Indexed| {
+            files.fresh && !files.files.is_reading() && {
+                files.fresh = false;
+                true
+            }
+        };
+        if !self.files.as_mut().is_some_and(done)
+            || !matches!(self.under, Under::Nothing | Under::Names { .. })
+        {
+            return;
+        }
+        let moved = matches!(self.under, Under::Names { moved: true, .. });
+        let before = self.lit(home).filter(|_| moved);
+        self.offer(home);
+        let (names, _) = self.names(home);
+        let place = before.and_then(|name| names.iter().position(|n| *n == name));
+        if let (Some(place), Under::Names { at, moved, .. }) = (place, &mut self.under) {
+            (*at, *moved) = (place, true);
         }
     }
 
@@ -465,12 +653,14 @@ impl Prompt {
         // A name at the edge of a fragment may be in the middle of the paste.
         if !whole {
             let fits = self.field.paste(text);
+            self.history.edited();
             return self.pasted(&[], fits, home);
         }
         let (before, after) = self.field.text().split_at(self.field.at());
         let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
         let (names, rest) = names::split(text, home, start, end);
         let fits = self.field.paste(rest);
+        self.history.edited();
         self.pasted(&names, fits, home)
     }
 
@@ -523,22 +713,24 @@ impl Prompt {
                 from,
                 key: new_key(),
                 prompt: prompt.into(),
-                words: started(&self.pick, home, self.me.as_deref()),
+                less: picker::less(&self.pick, home),
                 choice,
                 field: self.field.save(),
             },
         };
         self.field.take();
+        self.history.edited();
         self.track_request(false, None);
         self.pick = Pick::after(&start.choice);
         self.under = Under::Nothing;
         (self.said, self.started, self.kept) = (None, None, None);
+        self.files = None;
         self.bring_back(0);
         self.ask(Ask::Start(start))
     }
 
     fn open_started(&mut self, home: &Home) -> Did {
-        let Some((id, _)) = self.started.clone() else {
+        let Some(Started { id, .. }) = self.started.clone() else {
             return Did::Done;
         };
         match home.missions.iter().find(|m| m.id == id) {
@@ -566,6 +758,7 @@ impl Prompt {
         }
         let (start, why) = self.unsent.remove(0);
         self.field.restore(start.field.clone());
+        self.history.edited();
         self.origins = Origins::default();
         self.pick = Pick::of(&start.choice);
         self.from.clone_from(&start.from);
@@ -593,17 +786,16 @@ impl Prompt {
             Code::Tab | Code::Enter if plain && !ready(home) => {
                 return Did::And(Then::Focus(Which::Setup));
             }
+            Code::Enter if plain && self.new_row() => self.typed(home),
             Code::Enter if plain => return self.start(home, cx),
-            Code::Tab if plain => match &mut self.under {
-                Under::Board(board) => {
-                    self.pick.turn(home);
-                    board.follow(&self.pick, home);
-                }
-                _ => self.under = Under::Board(Board::open(&self.pick, home)),
+            Code::Tab if plain => match &self.under {
+                Under::Models(_) => self.under = Under::Nothing,
+                _ => self.open_models(home),
             },
             Code::Tab => self.pick.raise(home),
             Code::Esc => match mem::take(&mut self.under) {
-                Under::Board(board) => self.pick = board.before,
+                Under::Models(models) => self.pick = models.before,
+                _ if self.field.is_empty() && self.pick.login.is_some() => self.pick.login = None,
                 _ => return Did::Pass,
             },
             // Nothing stands to the right of an empty prompt but the tiles.
@@ -611,19 +803,23 @@ impl Prompt {
             _ if ctrl('s') => return self.make_default(home),
             _ if ctrl('g') => return Did::And(Then::Edit(self.field.text().into())),
             _ => {
-                if plain
-                    && let Under::Board(board) = &mut self.under
-                    && board.step(key.code, &mut self.pick, home)
-                {
-                    return Did::Done;
+                if let Some(did) = self.press_in_models(key, home) {
+                    return did;
                 }
                 let tracking = self.from.is_some()
                     || !self.origins.undo.is_empty()
                     || !self.origins.redo.is_empty();
                 let was_blank = tracking && self.blank();
+                let at = self.field.at();
+                if (at == 0 || at == self.field.text().len())
+                    && let Some(did) = self.recall(key)
+                {
+                    return did;
+                }
                 match self.field.key(key, cx) {
-                    Typed::Pass => return Did::Pass,
+                    Typed::Pass => return self.recall(key).unwrap_or(Did::Pass),
                     Typed::Changed => {
+                        self.history.edited();
                         if tracking {
                             self.track_request(was_blank, Some(key));
                         }
@@ -640,19 +836,87 @@ impl Prompt {
         Did::Done
     }
 
+    /// A `\` before Enter begins a new row, as in the clients.
+    fn new_row(&mut self) -> bool {
+        let at = self.field.at();
+        let escaped = self.field.text()[..at].ends_with('\\') && !self.field.folded(at - 1);
+        escaped && {
+            self.history.edited();
+            self.field.replace(at - 1..at, "\n")
+        }
+    }
+
+    /// Up on an empty prompt brings back the prompts that were sent, the newest first. Down
+    /// leads to the newer ones and to the empty prompt again. With the cursor inside of a
+    /// prompt, both move it there first.
+    fn recall(&mut self, key: Key) -> Option<Did> {
+        if key != Key::plain(key.code) {
+            return None;
+        }
+        let browsing = self.history.browsing();
+        let text = self.field.text();
+        let found = match key.code {
+            Code::Up if browsing || text.trim().is_empty() => self.history.older(text),
+            Code::Down if browsing => self.history.newer(),
+            _ => return None,
+        };
+        let Some(found) = found.map(str::to_owned) else {
+            // Nothing is older than the oldest one, and it stays.
+            return browsing.then_some(Did::Done);
+        };
+        let was_blank = self.blank();
+        self.field.recall(&found);
+        self.track_request(was_blank, None);
+        // A name at its end was text when it was sent.
+        self.kept = names::typing(&self.field).map(|word| word.start);
+        Some(Did::Done)
+    }
+
+    /// Nothing when the list has no use for the key. A digit takes an earlier choice and `U`
+    /// switches Ultra, unless more letters follow and it was a sentence.
+    fn press_in_models(&mut self, key: Key, home: &Home) -> Option<Did> {
+        let Under::Models(models) = &mut self.under else {
+            return None;
+        };
+        if key == Key::plain(key.code) && models.step(key.code, &mut self.pick, home) {
+            return Some(Did::Done);
+        }
+        let before = self.pick.clone();
+        match key.letter()? {
+            'u' | 'U' => {
+                self.pick.switch_ultra(home);
+                if self.pick.choice(home).ultra == before.choice(home).ultra {
+                    self.pick = before;
+                    return None;
+                }
+            }
+            digit @ '1'..='9' => {
+                let at = digit as usize - '1' as usize;
+                let choice = picker::recent(home).into_iter().nth(at)?;
+                self.pick.take(&Word::Again(choice), home);
+            }
+            _ => return None,
+        }
+        models.follow(&self.pick, home);
+        self.taken.push(before);
+        Some(Did::Letter(None))
+    }
+
     /// Nothing when the names have no use for the key, or when they took it as a yes to the
     /// highlighted one and it does its own work too.
     fn press_in_names(&mut self, key: Key, home: &Home) -> Option<Did> {
-        let Under::Names { moved, .. } = self.under else {
+        let (mut names, lit) = self.names(home);
+        let Under::Names { at, moved, .. } = &mut self.under else {
             return None;
         };
-        let (names, at) = self.names(home);
-        let name = names.get(at)?;
         let plain = key == Key::plain(key.code);
+        let down = key.code == Code::Down;
         match key.code {
             Code::Up | Code::Down if plain => {
-                let at = around(at, names.len(), key.code == Code::Down);
-                self.under = Under::Names { at, moved: true };
+                let last = names.len().saturating_sub(1);
+                let first = if down { 0 } else { last };
+                *at = lit.map_or(first, |at| around(at, names.len(), down));
+                *moved = true;
                 return Some(Did::Done);
             }
             Code::Esc => {
@@ -660,31 +924,57 @@ impl Prompt {
                 self.under = Under::Nothing;
                 return Some(Did::Done);
             }
-            // Space takes only a whole name, so "@me " in a sentence stays text.
-            Code::Char(' ') if plain && (moved || name.is(self.letters())) => {
-                self.choose(name, home);
-                return Some(Did::Done);
+            // Nothing else has to be highlighted for it.
+            Code::Tab if plain && !names.is_empty() => {
+                let name = names.swap_remove(lit.unwrap_or(0));
+                return Some(self.choose(&name, home));
             }
-            Code::Tab if plain => {
-                self.choose(name, home);
-                return Some(Did::Done);
-            }
-            Code::Enter if plain => self.choose(name, home),
-            Code::Tab => self.choose(name, home),
-            Code::Char('s') if key.ctrl => self.choose(name, home),
-            _ => return None,
+            _ => {}
         }
+        let (name, moved) = (names.swap_remove(lit?), *moved);
+        let letters = names::letters(self.word());
+        let whole = match &name {
+            Word::File(path) => path == letters,
+            name => name.is(letters),
+        };
+        match (&name, key.code) {
+            // `/model opus` goes on with the name.
+            (Word::Command(command), Code::Char(' '))
+                if plain && (moved || whole) && command.takes_a_name() =>
+            {
+                let typed = names::typing(&self.field)?;
+                self.field.replace(typed, &format!("{} ", name.typed()));
+                self.history.edited();
+                self.typed(home);
+                return Some(Did::Done);
+            }
+            // Space takes only a whole name, so "@me " in a sentence stays text.
+            (Word::File(_), Code::Char(' ')) if plain && !moved => return None,
+            (_, Code::Char(' ')) if plain && (moved || whole) => {
+                return Some(self.choose(&name, home));
+            }
+            // The prompt already says which file.
+            (Word::File(_), Code::Enter) if whole => return None,
+            (Word::File(_) | Word::Command(_), Code::Enter) if plain => {
+                return Some(self.choose(&name, home));
+            }
+            (Word::File(_) | Word::Command(_), _) => return None,
+            (_, Code::Enter) if plain => self.choose(&name, home),
+            (_, Code::Tab) => self.choose(&name, home),
+            (_, Code::Char('s')) if key.ctrl => self.choose(&name, home),
+            _ => return None,
+        };
         // The name was "folder", which opens the list.
         matches!(self.under, Under::Folders(..)).then_some(Did::Done)
     }
 
     fn press_in_folders(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
-        let Under::Folders(folders, board) = &mut self.under else {
+        let Under::Folders(folders, models) = &mut self.under else {
             return Did::Pass;
         };
         let me = self.me.as_deref();
         match key.code {
-            Code::Esc => self.under = Under::back_to(board.take()),
+            Code::Esc => self.under = Under::back_to(models.take()),
             Code::Tab
                 if key == Key::plain(Code::Tab) && folders.complete(me, self.reader.as_mut()) => {}
             Code::Enter | Code::Tab => {
@@ -699,17 +989,18 @@ impl Prompt {
         Did::Done
     }
 
-    /// Ctrl+C closes the list of folders, then clears the text, then closes the board, and
+    /// Ctrl+C closes the list of folders, then clears the text, then closes the models, and
     /// then quits.
     fn clear(&mut self) -> Did {
         match mem::take(&mut self.under) {
-            Under::Folders(_, board) => self.under = Under::back_to(board),
+            Under::Folders(_, models) => self.under = Under::back_to(models),
             under if !self.field.is_empty() => {
                 let was_blank = self.blank();
                 self.field.take();
+                self.history.edited();
                 self.track_request(was_blank, None);
                 self.kept = None;
-                if let Under::Board(_) = under {
+                if let Under::Models(_) = under {
                     self.under = under;
                 }
                 self.bring_back(0);
@@ -721,57 +1012,170 @@ impl Prompt {
     }
 }
 
+/// What stands in the place of the folder and the keys until the next key.
+struct News {
+    sign: Option<Piece>,
+    tone: Tone,
+    words: String,
+    /// Enter opens the session that was started.
+    opens: bool,
+}
+
+impl News {
+    fn keys(&self) -> Vec<Piece> {
+        let keys: &[_] = if self.opens {
+            &[("↵ open", Hit::Open)]
+        } else {
+            &[]
+        };
+        ends::keys(keys)
+    }
+
+    /// The words, broken where the pane ends.
+    fn rows(&self, cx: &Cx) -> Vec<String> {
+        let keys = picker::width(&self.keys());
+        let sign = usize::from(self.sign.is_some()) * 2;
+        let gap = if keys > 0 { 2 } else { 0 };
+        let room = usize::from(cx.width).saturating_sub(sign + gap + keys);
+        let mut rows = wrap(&self.words, room, 0);
+        if rows.len() > ROWS {
+            rows.truncate(ROWS);
+            let last = &mut rows[ROWS - 1];
+            *last = cut(&format!("{last}…"), room);
+        }
+        rows
+    }
+
+    fn lines(&self, cx: &Cx) -> Vec<Line> {
+        let line = |(i, row): (usize, String)| {
+            let sign = self.sign.iter().flat_map(|sign| match i {
+                0 => [sign.clone(), Piece::new(Tone::Dim, " ")],
+                _ => [Piece::new(Tone::Dim, " "), Piece::new(Tone::Dim, " ")],
+            });
+            let left = sign.chain([Piece::new(self.tone, row)]).collect();
+            Line {
+                tap: self.opens.then(|| Tap(Hit::Open.tap())),
+                right: if i == 0 { self.keys() } else { Vec::new() },
+                ..Line::new("said", left)
+            }
+        };
+        self.rows(cx).into_iter().enumerate().map(line).collect()
+    }
+
+    fn foot(self) -> Foot {
+        let right = self.keys().into_iter().map(Token::of).collect();
+        let words = Token::new(self.tone, self.words);
+        let left = match self.sign {
+            Some(sign) => vec![Token::of(sign), words.gap(" ")],
+            None => vec![words],
+        };
+        Foot { left, right }
+    }
+}
+
 impl Part for Prompt {
+    fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
+        ready(home).then(|| ends::head(&self.shown(home), home, cx))
+    }
+
+    fn foot(&self, home: &Home, cx: &Cx) -> Foot {
+        if !ready(home) {
+            return Foot::default();
+        }
+        // The name that is being typed goes away, so it is no prompt yet.
+        let text = self.field.text();
+        let typing = matches!(self.under, Under::Names { .. });
+        let open = !matches!(self.under, Under::Nothing);
+        let name = names::typing(&self.field).filter(|_| typing);
+        let name = name.unwrap_or(0..0);
+        let letters = names::letters(&text[name.clone()]);
+        let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
+        let enter = match self.lit(home) {
+            Some(Word::Command(_)) => Enter::Run,
+            Some(Word::File(path)) if path != letters => Enter::Choose,
+            Some(Word::File(_)) => Enter::Start,
+            None if typing => Enter::Start,
+            _ if open && blank => Enter::Choose,
+            _ => Enter::Start,
+        };
+        // The heading of the names says what Esc does.
+        let open = open && !typing;
+        if let Some(news) = self.news_in_foot(home, cx) {
+            let mut foot = news.foot();
+            if self.said.is_some() {
+                foot.right = ends::keys_of(cx, enter, open);
+            }
+            return foot;
+        }
+        if let Some(started) = self.started.as_ref()
+            && self.news(home, cx).is_some_and(|news| news.opens)
+        {
+            return ends::foot_of_started(&started.choice, &started.id, home, cx);
+        }
+        let pick = self.shown(home);
+        match &self.under {
+            Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
+            Under::Nothing if !cx.tall => ends::low_foot(&pick, home, cx, self.me.as_deref()),
+            _ => ends::foot(&pick, home, cx, enter, open),
+        }
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let me = self.me.as_deref();
-        let in_folders = matches!(self.under, Under::Folders(..));
+        // The text cursor stands where the keys go, and in the list of models they move the
+        // highlight.
+        let typing = matches!(self.under, Under::Nothing | Under::Names { .. });
         let field = Cx {
-            focused: cx.focused && !in_folders,
+            focused: cx.focused && typing,
             ..*cx
         };
         let mut lines = self.field.lines("prompt", HINT, &field);
+        let news = self.news(home, cx).map(|news| news.lines(cx));
         if !ready(home) {
+            // Setup says everything else.
             if let Under::Folders(folders, _) = &self.under {
-                // The screen puts everything after the choice in the scrollable list.
-                lines.extend(
-                    self.news(home, cx)
-                        .unwrap_or_else(|| vec![Line::new(CHOICE, vec![])]),
-                );
-                lines.push(Line::blank());
+                lines.extend(news.unwrap_or_default());
+                lines.push(Line::heading(LIST, "Folder"));
                 lines.extend(folders.field_lines(cx));
-                return lines;
+            } else if self.said.is_some() {
+                lines.extend(news.unwrap_or_default());
             }
-            if self.said.is_none() {
-                return lines;
-            }
-        }
-        // On a phone, the rows of the board need the space more.
-        if !cx.narrow() || matches!(self.under, Under::Nothing) {
-            lines.push(Line::blank());
+            return lines;
         }
         let pick = self.shown(home);
-        let board = matches!(self.under, Under::Board(_));
-        let choice = || vec![picker::choice_line(&pick, home, cx, board, me)];
-        lines.extend(self.news(home, cx).unwrap_or_else(choice));
-        let under = match &self.under {
-            Under::Nothing => return lines,
-            Under::Board(_) => {
+        match news {
+            _ if self.news_in_foot(home, cx).is_some() => {}
+            Some(news) => lines.extend(news),
+            // The headings of an open list say what the keys do.
+            None if cx.tall => {
+                let keys = matches!(self.under, Under::Nothing);
+                lines.push(ends::place(&pick, home, cx, keys, me));
+            }
+            None => {}
+        }
+        match &self.under {
+            Under::Nothing => {}
+            Under::Models(models) => {
                 let text = !self.field.text().trim().is_empty();
-                picker::board(&pick, home, cx, text, me)
+                lines.extend(models.lines(&pick, home, cx, text));
             }
-            Under::Names { .. } => {
-                let (names, at) = self.names(home);
-                picker::list(&names, at, home, cx, me)
+            Under::Names { files, .. } => {
+                let names = self.names(home);
+                let commands = matches!(names.0.first(), Some(Word::Command(_)));
+                lines.push(ends::picks(commands, cx));
+                lines.extend(picker::list(&names, files, &self.pick, home, cx, me));
             }
-            Under::Folders(folders, _) => folders.lines(home, cx, me),
-        };
-        lines.push(Line::blank());
-        lines.extend(under);
+            Under::Folders(folders, _) => {
+                lines.push(Line::heading(LIST, "Folder"));
+                lines.extend(folders.lines(home, cx, me));
+            }
+        }
         lines
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
+        self.now = cx.now;
         let did = self.press(key, home, cx);
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
@@ -780,17 +1184,24 @@ impl Part for Prompt {
         did
     }
 
+    /// The letters were the start of a sentence, so the last one never chose anything.
+    fn take_back(&mut self, _asked: Option<&HomeRequest>, _home: &Home, _cx: &Cx) {
+        if let Some(before) = self.taken.pop() {
+            self.pick = before;
+            self.under = Under::Nothing;
+        }
+    }
+
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         self.tap_at(tap, 0, home, cx)
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
+        self.now = cx.now;
         if self.field.tap(tap, cell, cx) {
             self.started = None;
-            if !matches!(self.under, Under::Board(_)) {
-                self.under = Under::Nothing;
-            }
+            self.under = Under::Nothing;
             return Did::Done;
         }
         // Without a login, the row that was tapped is gone.
@@ -802,22 +1213,24 @@ impl Part for Prompt {
         }
         self.started = None;
         if let Hit::Pick(word) = &hit {
-            self.choose(word, home);
-            return Did::Done;
+            return self.choose(word, home);
+        }
+        if hit == Hit::Undo {
+            return self.press(Key::plain(Code::Esc), home, cx);
         }
         self.accept(home);
         match hit {
-            Hit::Board => {
-                self.under = match mem::take(&mut self.under) {
-                    Under::Board(_) => Under::Nothing,
-                    Under::Folders(_, board) => Under::back_to(board),
-                    _ => Under::Board(Board::open(&self.pick, home)),
-                }
-            }
+            Hit::Models => match mem::take(&mut self.under) {
+                Under::Models(_) => {}
+                Under::Folders(_, models) => self.under = Under::back_to(models),
+                _ => self.open_models(home),
+            },
             Hit::Raise => self.pick.raise(home),
+            Hit::Ultra => self.pick.switch_ultra(home),
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
-            Hit::Open | Hit::Pick(_) => {}
+            Hit::Start => return self.start(home, cx),
+            Hit::Open | Hit::Undo | Hit::Pick(_) => {}
         }
         Did::Done
     }
@@ -839,6 +1252,7 @@ impl Part for Prompt {
         let (names, rest) = names::split(text, home, true, true);
         let was_blank = self.blank();
         let fits = self.field.set(rest);
+        self.history.edited();
         self.track_request(was_blank, None);
         self.pasted(&names, fits, home)
     }
@@ -854,10 +1268,11 @@ impl Part for Prompt {
         if let Under::Folders(folders, _) = &mut self.under {
             folders.completed();
         }
+        self.look_again(home);
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
             match &mut self.under {
-                Under::Folders(_, board) => *board = None,
+                Under::Folders(_, models) => *models = None,
                 _ => self.under = Under::Nothing,
             }
         }
@@ -867,10 +1282,10 @@ impl Part for Prompt {
         self.bring_back(cx.now + READ);
     }
 
-    /// All rows of the board are about one choice, so they share what stands beside them.
+    /// All rows of the list are about one choice, so they share what stands beside them.
     fn preview(&self, _key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
         match self.under {
-            Under::Board(_) => picker::preview(&self.shown(home), home, cx),
+            Under::Models(_) => picker::preview(&self.shown(home), home, cx),
             _ => Vec::new(),
         }
     }
@@ -908,6 +1323,7 @@ impl Part for Prompt {
             if !self.field.paste(&prompt) {
                 return Did::And(Then::Say(TOO_LONG.into()));
             }
+            self.history.edited();
             self.pick = Pick::of(&choice);
             (self.again, self.started, self.kept) = (None, None, None);
             self.say(
@@ -919,8 +1335,14 @@ impl Part for Prompt {
         }
         match (self.asks.pop_front(), reply) {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
+                // The request of a closed session has that session's limits, which Up wouldn't
+                // bring back with it.
+                if start.from.is_none() {
+                    self.history.started(&start.prompt);
+                }
                 if self.starting().is_none() && self.quiet_since(&start) {
-                    self.started = Some((id, start.words));
+                    let Start { choice, less, .. } = start;
+                    self.started = Some(Started { id, choice, less });
                 }
             }
             (Some(Ask::Start(start)), reply) => {
@@ -958,6 +1380,7 @@ impl Part for Prompt {
         json!({
             "from": self.from,
             "field": self.field.save(),
+            "history": self.history,
             "pick": self.pick,
             "unsent": self.unsent,
             "pending": pending,
@@ -974,6 +1397,7 @@ impl Part for Prompt {
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
         self.origins = Origins::default();
+        self.history = read(&saved["history"]);
         self.pick = read(&saved["pick"]);
         self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
         self.asks = pending(&saved).collect();
@@ -990,12 +1414,14 @@ impl Part for Prompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fit;
     use crate::layout::{Margins, Scroll, Stack, What};
     use crate::picker::tests::sample;
     use crate::sample::{NOW, first_run};
+    use crate::view::{CHOICE, CellWidth};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, HashSet};
-    use vapor_proto::home::{Client, Effort, Family, Refusal, Room};
+    use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
     const TEXT: &str = "Fix the flaky upload test ";
 
@@ -1112,9 +1538,28 @@ mod tests {
             self.note(self.prompt.send());
         }
 
+        /// The heading, the rows, and the last row of the screen.
+        fn lines(&self) -> Vec<Line> {
+            let cx = &self.cx;
+            let head = self.prompt.head(&self.home, cx);
+            let head = head.map_or_else(Vec::new, |head| head.rows(cx.width, false, true));
+            let rows = self.prompt.lines(&self.home, cx);
+            let foot = self.prompt.foot(&self.home, cx);
+            let foot = Line {
+                key: "foot".into(),
+                ..fit::line(foot.left, foot.right, cx.width)
+            };
+            head.into_iter().chain(rows).chain([foot]).collect()
+        }
+
+        /// The last row of the screen.
+        fn foot(&self) -> String {
+            self.lines().pop().unwrap().text()
+        }
+
         /// Taps the word that reads `text`.
         fn tap(&mut self, text: &str) {
-            let lines = self.prompt.lines(&self.home, &self.cx);
+            let lines = self.lines();
             let pieces = lines.iter().flat_map(|l| l.left.iter().chain(&l.right));
             let tap = pieces.into_iter().find_map(|p| match p {
                 Piece::Text { text: t, tap, .. } if t.trim() == text => tap.clone(),
@@ -1129,11 +1574,33 @@ mod tests {
             self.prompt.field.text()
         }
 
-        /// The choice line, or the words in its place.
+        /// What the heading says that Enter starts, and where.
+        fn head(&self) -> String {
+            let head = self.prompt.head(&self.home, &self.cx).unwrap();
+            let words = head.rows(self.cx.width, false, true).remove(0).text();
+            words.trim_start_matches("≋ ").to_owned()
+        }
+
+        /// The news of the prompt, or else its heading.
         fn line(&self) -> String {
-            let lines = self.prompt.lines(&self.home, &self.cx);
-            let line = lines.iter().filter(|l| l.key == CHOICE || l.key == "said");
-            line.map(Line::text).collect::<Vec<_>>().join(" ")
+            match self.prompt.news(&self.home, &self.cx) {
+                Some(news) => {
+                    let lines = news.lines(&self.cx);
+                    lines.iter().map(Line::text).collect::<Vec<_>>().join(" ")
+                }
+                None => self.head(),
+            }
+        }
+
+        /// The folder that stands under the prompt of a tall pane.
+        fn place(&self) -> String {
+            let cx = Cx {
+                tall: true,
+                ..self.cx
+            };
+            let lines = self.prompt.lines(&self.home, &cx);
+            let row = lines.iter().find(|line| line.key == CHOICE).unwrap();
+            Line::new("", row.left.clone()).text()
         }
 
         /// The key, the prompt, and the choice of every start.
@@ -1154,17 +1621,20 @@ mod tests {
         /// `[ ]` around what is highlighted.
         fn drawn(&self, cols: u16) -> String {
             let margins = Margins::of(cols);
-            let cx = Cx {
-                width: margins.width,
-                ..self.cx
+            let mut wide = Self {
+                prompt: self.prompt.clone(),
+                home: self.home.clone(),
+                cx: self.cx,
+                sent: Vec::new(),
             };
+            wide.cx.width = margins.width;
             let stack = Stack {
-                head: self.prompt.lines(&self.home, &cx),
+                head: wide.lines(),
                 ..Stack::default()
             };
             let frame = stack.place(cols, 60, &mut Scroll::default());
             let mut out = String::new();
-            for row in frame.rows.iter().skip(1) {
+            for row in frame.rows.iter().skip_while(|row| row.spots.is_empty()) {
                 let mut cells = vec![' '; usize::from(cols)];
                 for spot in &row.spots {
                     let What::Words(text, tone) = &spot.what else {
@@ -1178,6 +1648,10 @@ mod tests {
                         cells[usize::from(first)] = '[';
                         cells[usize::from(last)] = ']';
                     }
+                }
+                let edge = usize::from(margins.left) - 1;
+                if row.key.starts_with("name ") && row.marked {
+                    cells[edge] = '▸';
                 }
                 let row: String = cells.iter().skip(usize::from(margins.left) - 1).collect();
                 out.push_str(row.trim_end());
@@ -1201,127 +1675,130 @@ mod tests {
 
     // ---- The drawings ----
 
-    /// Astra on the board, with Antigravity away.
+    /// Astra in the list, with Antigravity away.
     fn drawing() -> Try {
         let mut t = Try::new();
+        crate::sample::name_models(&mut t.home);
         for model in &mut t.home.models[2].models {
             // It is 3:20pm.
             model.room = Room::UsedUp {
                 until: Some(NOW + 9_600),
             };
         }
-        t.press("tab down left");
+        t.press("tab down");
         t
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
-    fn the_board_looks_like_the_drawing_on_a_wide_pane() {
-        let want = " Fix the flaky upload test
-
- Codex  Astra  max                                 gpt-6.3-astra   ~/src/api
-
- Claude        Fable        Opus         Sonnet                     62% left
- Codex        [Astra]       Sol          Terra                      18% left
- Antigravity   Carbon       Neon         Helium                  back at 6pm
- OpenCode      Kimi         DeepSeek     Mistral                 pay per use
- Mission       A manager picks the models and keeps the work going
-
- Effort        low   medium   high   xhigh   persistent  [max]  Ultra
- Recent        Sol xhigh    Fable max    Terra low
- Folder        ~/src/api    ~/src/site   Other…
-
- Enter start    Tab recent    Shift+Tab effort    Esc undo    Ctrl+S default
+    fn the_models_look_like_the_drawing_on_a_wide_pane() {
+        let want = " ≋ Codex · Astra 6.3 · max                                     coa 18% ~25h
+ Fix the flaky upload test
+ Models                               arrows · Enter start · Ctrl+S default
+ Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
+ Codex       [Astra 6.3]  Sol      Terra                        coa 18% ~25h
+ Antigravity  Neon        Carbon   Helium                         back at 6pm
+ OpenCode     Kimi K2.5 $   DeepSeek V3.2 $   Mistral Large 3 $
+              Qwen3 Coder local
+ Mission      a manager picks the models
+ Effort                                                     Shift+Tab cycle
+ low  medium  high  xhigh  max                                   U  Ultra off
+ Recent       1 Sol xhigh  2 Fable max  3 Terra low
+ gpt-6.3-astra max · Codex A                           Esc undo · Enter start
 ";
         assert_eq!(drawing().drawn(80), want);
     }
 
     #[test]
-    fn the_board_looks_like_the_drawing_on_a_split_pane() {
-        let want = " Fix the flaky upload test
-
- Codex  Astra  max                             ~/src/api
-
- Claude        Fable       Opus        Sonnet
- Codex        [Astra]      Sol         Terra
- Antigravity   Carbon      Neon        Helium
- OpenCode      Kimi        DeepSeek    Mistral
- Mission       A manager picks the models
-
- Effort        low   medium   high   xhigh
-               persistent  [max]  Ultra
- Recent        Sol xhigh   Fable max   Terra low
- Folder        ~/src/api   ~/src/site  Other…
-
- Enter start   Tab recent   Shift+Tab effort   Esc undo
- Ctrl+S make this the default
+    fn the_models_look_like_the_drawing_on_a_split_pane() {
+        let want = " ≋ Codex · Astra 6.3 · max           coa 18% ~25h
+ Fix the flaky upload test
+ Models             arrows · ↵ start · ⌃S default
+ Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
+ Codex  [Astra 6.3]  Sol      Terra   coa 18% ~25h
+ Antgrv  Neon        Carbon   Helium    back at 6pm
+ OpnCde  Kimi K2.5 $   DeepSeek V3.2 $
+         Mistral Large 3 $   Qwen3 Coder local
+ Mission  a manager picks the models
+ Effort                                  ⇧⇥ cycle
+ low  med  high  xhigh  max            U  Ultra off
+ Recent  1 Sol xhigh  2 Fable max  3 Terra low
+ gpt-6.3-astra max · Codex A                ↵ start
 ";
-        assert_eq!(drawing().drawn(60), want);
+        assert_eq!(drawing().drawn(54), want);
     }
 
     #[test]
-    fn the_board_leaves_room_for_a_thumb_on_a_phone() {
-        let want = " Fix the flaky upload test
- Codex  Astra  max                 api
+    fn the_models_leave_room_for_a_thumb_on_a_phone() {
+        let want = " ≋ Astra · max       coa 18% ~25h
+ Fix the flaky upload test
+ Models      ↵ start · ⌃S default
+ Claude  Opus    Sonnet   Fable
 
- Claude      Fable   Opus      Sonnet
+ Codex  [Astra]  Sol      Terra
 
- Codex      [Astra]  Sol       Terra
+ Antgrv  Neon    Carbon   Helium
 
- Antigravity Carbon  Neon      Helium
+ OpnCde  Kimi K2.5 $
 
- OpenCode    Kimi    DeepSeek  Mistral
+         DeepSeek V3.2 $
 
- Mission     a manager picks models
+         Mistral Large 3 $
 
- Effort      low  medium  high  xhigh
-             persistent [max] Ultra
+         Qwen3 Coder local
 
- Recent      Sol xhigh  Fable max
+ Mission  a manager picks
 
- Folder      api  site  Other…
+ Effort                  ⇧⇥ cycle
+ low  med  high  xhigh  max
+
+ Ultra off
+
+ Recent  1 Sol xhigh  2 Fable max
 
  Make this the default
+ Codex A                   ↵ start
 ";
-        assert_eq!(drawing().drawn(40), want);
+        assert_eq!(drawing().drawn(36), want);
     }
 
     #[test]
-    fn no_width_from_a_small_phone_on_cuts_a_word_of_the_board() {
+    fn no_width_from_a_small_phone_on_cuts_a_word_of_the_list() {
         for cols in 30..=170 {
             let drawn = drawing().drawn(cols);
-            let cut = drawn.matches('…').count();
-            assert_eq!(cut, 1, "only \"Other…\" ends like that at {cols}\n{drawn}");
+            assert!(!drawn.contains('…'), "at {cols}\n{drawn}");
         }
     }
 
     #[test]
-    fn nothing_moves_on_the_board_while_the_choice_changes() {
-        let mut t = drawing();
-        // Astra has seven levels, Opus five, Kimi none, and a mission needs no model.
-        for keys in [
-            "up",
-            "right",
-            "down down down",
-            "up up",
-            "down",
-            "down down",
-        ] {
-            t.press(keys);
-            for (cols, rows) in [(80, 15), (60, 17), (40, 21)] {
+    fn nothing_moves_in_the_list_while_the_choice_changes() {
+        for cols in [36, 54, 80, 156] {
+            let mut t = drawing();
+            let rows = t.drawn(cols).lines().count();
+            // Astra has six levels, Opus five, Carbon three, Kimi none, and a mission needs no
+            // model. Past the last model come the levels, and then Ultra.
+            for keys in [
+                "up",
+                "right",
+                "right right right right right",
+                "space",
+                "up down down",
+                "down left",
+                "down",
+                "down",
+            ] {
+                t.press(keys);
                 let drawn = t.drawn(cols);
-                // The last row is blank when there is nothing to save.
-                let shown = drawn.lines().count();
-                assert_eq!(shown, rows, "{keys} at {cols}\n{drawn}");
+                assert_eq!(drawn.lines().count(), rows, "{keys} at {cols}\n{drawn}");
             }
         }
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
     fn preview_follows_the_highlight_without_saving_a_default() {
         let mut t = Try::new();
-        t.home.usage.logins = crate::sample::busy().usage.logins;
+        picker::tests::all_logins(&mut t.home);
         t.home.models[0].models[1].by_effort =
             vec![(Effort::Low, vec!["claude-a".into(), "claude-b".into()])];
         t.press("tab");
@@ -1335,12 +1812,12 @@ mod tests {
         assert!(t.sent.is_empty());
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
-    fn beside_the_board_stands_what_the_chosen_model_has_left() {
+    fn beside_the_list_stands_what_the_chosen_model_has_left() {
         let mut t = Try::new();
-        t.home.usage.logins = crate::sample::busy().usage.logins;
-        assert_eq!(t.beside(60), "", "the board is closed");
+        picker::tests::all_logins(&mut t.home);
+        assert_eq!(t.beside(60), "", "the list is closed");
         t.press("tab");
         let want = "Opus max                                     claude-opus-5-6
 Uses Claude B first, then Claude A.
@@ -1362,23 +1839,25 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(!fable.contains("Claude B"), "{fable}");
 
         // The only login of Antigravity waits for another one.
-        t.home.models[2].models[0].room = Room::NoLogin;
+        for model in &mut t.home.models[2].models {
+            model.room = Room::NoLogin;
+        }
         t.press("down down");
-        let carbon = "Carbon high\nNo signed-in login offers Carbon.\n";
-        assert_eq!(t.beside(60), carbon);
+        let helium = "Helium xhigh\nNo signed-in login offers Helium.\n";
+        assert_eq!(t.beside(60), helium);
         t.press("down");
-        let kimi = "Kimi\nYou pay for each use, so it has no limit.\n";
-        assert_eq!(t.beside(60), kimi);
+        let mistral = "Mistral\nYou pay for each use, so it has no limit.\n";
+        assert_eq!(t.beside(60), mistral);
         t.press("down");
         let mission = "Mission\nA manager picks the models and keeps the work going.\n";
         assert_eq!(t.beside(60), mission);
     }
 
-    // [prompt.board]
+    // [prompt.models]
     #[test]
-    fn each_login_beside_the_board_has_the_curve_of_its_week_when_there_are_rows() {
+    fn each_login_beside_the_list_has_the_curve_of_its_week_when_there_are_rows() {
         let mut t = Try::new();
-        t.home.usage.logins = crate::sample::busy().usage.logins;
+        picker::tests::all_logins(&mut t.home);
         t.press("tab");
         t.cx.rows = 20;
         let want = "Opus max                                     claude-opus-5-6
@@ -1419,12 +1898,31 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = " Fix the flaky upload test @s
+        let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
+ Fix the flaky upload test @s
+ @ Pick                                 arrows · Tab/Space apply · Esc text
+▸@sol     Codex · Sol                                           coa 18% ~25h
+ @sonnet  Claude · Sonnet                                       cla 62% lasts
+ Sol max · Codex A                                                Enter start
+";
+        assert_eq!(t.drawn(80), want);
+    }
 
- Codex  Sol  max                                                   ~/src/api
-
-[Sol]         Codex
- Sonnet       Claude
+    #[test]
+    fn the_commands_look_like_the_names() {
+        let mut t = Try::empty();
+        t.press("/");
+        let want = " ≋ Claude · Opus 5.6 · max                                    cla 62% lasts
+ /
+ / Commands                                   arrows · Enter run · Esc text
+▸/model    choose a model                                                 Tab
+ /effort   choose the effort                                        Shift+Tab
+ /mission  start a mission with this prompt
+ /editor   write the prompt in your editor                             Ctrl+G
+ /default  make this choice the default                                Ctrl+S
+ /resume   reopen a closed session
+ /clear    clear the prompt and the choice                             Ctrl+C
+ claude-opus-5-6 max · Claude A                                     Enter run
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -1450,7 +1948,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@astra space @ultra space @p enter", "Astra persistent"),
             ("tab left enter", "Fable max"),
             ("tab right enter", "Sonnet max"),
-            ("tab down enter", "Sol max"),
+            ("tab down enter", "Astra max"),
+            ("tab down right enter", "Sol max"),
+            ("tab right right right enter", "Fable max"),
+            ("tab right right right left enter", "Fable xhigh"),
+            ("tab right right right right space enter", "Fable max Ultra"),
+            ("tab u enter", "Opus max Ultra"),
             ("@s enter", "Sol max"),
             ("@n enter", "Neon xhigh"),
             ("@a enter", "Astra max"),
@@ -1461,9 +1964,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@k enter", "Kimi"),
             ("@t enter", "Terra max"),
             ("@ enter", "Sol xhigh"),
-            ("tab tab enter", "Sol xhigh"),
-            ("tab tab tab enter", "Fable max"),
-            ("tab tab tab tab tab enter", "Opus max"),
+            ("tab 1 enter", "Sol xhigh"),
+            ("tab 2 enter", "Fable max"),
+            ("tab 3 enter", "Terra low"),
+            ("tab tab enter", "Opus max"),
+            ("tab down tab enter", "Astra max"),
+            ("tab down esc enter", "Opus max"),
             ("tab up enter", "Mission"),
             ("@m enter", "Mission"),
             ("@m down enter", "Mistral"),
@@ -1486,7 +1992,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let Try {
             prompt, home, cx, ..
         } = Try::new();
-        let open = keys("tab shift+tab @ up down left right space");
+        let open = keys("tab shift+tab @ up down left right space 1 2 3 u");
         let closed = keys("tab shift+tab @");
         let letters: Vec<_> = ('a'..='z').map(|c| Key::plain(Code::Char(c))).collect();
         let mut fewest = BTreeMap::new();
@@ -1525,7 +2031,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             (
                 3,
                 "Opus low, Fable max, Sonnet max, Astra max, Sol max, Terra max, Carbon high, \
-                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission",
+                 Neon xhigh, Helium xhigh, Kimi, DeepSeek, Mission, Terra low",
             ),
             (4, "Opus medium, Opus high, Mistral"),
         ] {
@@ -1545,6 +2051,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             effort: Some(Effort::Max),
             ultra: false,
             folder: Some("/work".into()),
+            login: None,
         };
         let draft = || HomeReply::Draft {
             prompt: "Check @opus".into(),
@@ -1585,6 +2092,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                 effort: Some(Effort::High),
                 ultra: false,
                 folder: Some("/work".into()),
+                login: None,
             },
         };
         t.prompt.reply_to(&open, draft, &t.home, &t.cx);
@@ -1609,6 +2117,88 @@ Claude A   1 session                    resets Mon 7pm   71%
                 "after {clear} {keys}: {:?}",
                 t.sent
             );
+        }
+    }
+
+    proptest! {
+        /// Second look at start-fixes. Whatever the person types, deletes, undoes, pastes, or
+        /// sends, a request keeps the limits of the closed session that it came from, and no other
+        /// request gets them.
+        #[test]
+        fn second_look_any_keys_keep_a_request_with_its_session(
+            actions in proptest::collection::vec(0_usize..40, 1..90),
+        ) {
+            const KEYS: [&str; 19] = [
+                "up", "up", "down", "down",
+                "ctrl+z", "ctrl+z", "ctrl+z", "ctrl+z", "ctrl+y", "ctrl+y", "ctrl+c", "ctrl+c",
+                "back", "back back back", "ctrl+w", "ctrl+u", "space", "left", "@opus tab",
+            ];
+            let mut t = closed_request();
+            // No letter comes twice, so each one tells which session its request came from.
+            let of_old = |c| (c, Some("old".to_owned()));
+            let mut owners: BTreeMap<char, Option<String>> = "Fix".chars().map(of_old).collect();
+            let mut letters = '一'..='龥';
+            for action in actions {
+                let letter = letters.next().unwrap();
+                let word = letter.to_string();
+                let before = t.text().trim();
+                let owner = if action < 2 {
+                    Some(Some(word.clone()))
+                } else if before.is_empty() {
+                    Some(None)
+                } else {
+                    before.chars().find_map(|c| owners.get(&c).cloned())
+                };
+                owners.extend(owner.map(|owner| (letter, owner)));
+                match action {
+                    0 | 1 => {
+                        let open = HomeRequest::Open { session: word.clone(), from: None };
+                        let choice = Choice {
+                            target: Target::Model(Family::Sol),
+                            effort: None,
+                            ultra: false,
+                            folder: None,
+                            login: None,
+                        };
+                        let draft = HomeReply::Draft { prompt: word, choice };
+                        t.prompt.reply_to(&open, draft, &t.home, &t.cx);
+                    }
+                    2..=7 => { t.press(&word); }
+                    8 | 9 => t.paste(&word),
+                    10 => t.paste(" "),
+                    11 => { t.prompt.paste_fragment(&word, &t.home, &t.cx); }
+                    12 => { t.prompt.edited(word, &t.home, &t.cx); }
+                    13 => { t.prompt.edited(String::new(), &t.home, &t.cx); }
+                    14 => t.restart(None),
+                    15 | 16 => { t.press("enter"); }
+                    17 | 18 => match t.prompt.asks.front() {
+                        Some(Ask::Start(_)) if action == 17 => t.refuse("No."),
+                        Some(Ask::Start(_)) => t.reply(HomeReply::Started { id: "new".into() }),
+                        Some(_) => t.reply(HomeReply::Done),
+                        None => {}
+                    },
+                    19 => {
+                        let key = Key { ctrl: true, shift: true, ..Key::plain(Code::Char('Z')) };
+                        t.prompt.key(key, &t.home, &t.cx);
+                    }
+                    20 => { t.prompt.key(Key::plain(Code::Delete), &t.home, &t.cx); }
+                    n => { t.press(KEYS[n - 21]); }
+                }
+                let owner = |text: &str| text.chars().find_map(|c| owners.get(&c));
+                for request in t.sent.drain(..) {
+                    if let HomeRequest::Start { prompt, from, .. } = request
+                        && let Some(owner) = owner(&prompt)
+                    {
+                        prop_assert_eq!(&from, owner, "sent {}", prompt);
+                    }
+                }
+                let text = t.text();
+                if text.trim().is_empty() {
+                    prop_assert_eq!(&t.prompt.from, &None);
+                } else if let Some(owner) = owner(text) {
+                    prop_assert_eq!(&t.prompt.from, owner, "{}", text);
+                }
+            }
         }
     }
 
@@ -1659,17 +2249,15 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn enter_starts_in_the_background_and_then_opens_what_it_started() {
         let mut t = Try::new();
         t.press("shift+tab enter");
-        assert_eq!((t.text(), &*t.line()), ("", "● Starting"));
+        assert_eq!(t.text(), "");
+        assert_eq!(t.line(), "● Starting Opus max with Ultra");
         t.press("enter");
         assert_eq!(t.sent.len(), 1, "there is nothing to open yet");
         t.reply(HomeReply::Started { id: "s1".into() });
-        assert_eq!(
-            t.line(),
-            "Started with Claude Opus max with Ultra in api. Enter opens it."
-        );
-        t.cx.width = 37;
-        assert_eq!(t.line(), "Started with Claude Opus max with Ul…");
-        t.cx.width = 75;
+        for width in [37, 75] {
+            t.cx.width = width;
+            assert_eq!(t.line(), "✓ Started Opus max with Ultra  ↵ open");
+        }
         t.press("enter");
         assert_eq!(
             t.sent.last(),
@@ -1680,7 +2268,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         );
         // The choice is the default again.
         t.reply(HomeReply::Done);
-        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude · Opus 5.6 · max"),
+            "{}",
+            t.line()
+        );
     }
 
     // [prompt.newest]
@@ -1689,8 +2281,10 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.press("shift+tab enter");
         t.reply(HomeReply::Started { id: "s0".into() });
-        assert!(t.line().contains("max with Ultra"), "{}", t.line());
+        assert_eq!(t.line(), "✓ Started Opus max with Ultra  ↵ open");
         t.home.sessions = crate::sample::busy().sessions;
+        t.home.sessions[0].login = Some("claude-a".into());
+        assert_eq!(t.line(), "✓ Started Opus max with Ultra on cla  ↵ open");
         t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
             client: vapor_proto::home::Client::Claude,
             model: "claude-opus-5-6".into(),
@@ -1699,7 +2293,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         });
         assert_eq!(
             t.line(),
-            "Using Claude claude-opus-5-6 high. Enter opens it."
+            "✓ Started Opus high, not Opus max with Ultra, on cla  ↵ open"
         );
     }
 
@@ -1715,11 +2309,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         let opus = &mut t.home.models[0].models[1];
         opus.release = Some("claude-opus-5-5".into());
         opus.newest = Some("claude-opus-5-6".into());
-        assert!(t.line().starts_with("Claude  Opus 5.5  max "));
+        assert!(t.line().starts_with("Claude · Opus 5.5 · max "));
         t.press("tab");
         let beside = t.beside(60);
         assert!(beside.contains("\nUses Claude A.\nNo login with 5.6 has room.\n"));
-        let want = "Started with Claude Opus 5.5 max in api. No login with 5.6 has room.";
+        let want = "✓ Started Opus 5.5 max. No login with 5.6 has room.  ↵ open";
         assert_eq!(started(t, "enter"), want);
 
         // They saved max for Sol, and the logins with room end at high.
@@ -1731,22 +2325,22 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.efforts = vec![(Family::Sol, Effort::Max)];
         sol(&mut t, &[Effort::Low, Effort::High]);
-        let want = "Started with Codex Sol high in api. No login with room offers max.";
+        let want = "✓ Started Sol high. No login with room offers max.  ↵ open";
         assert_eq!(started(t, "@sol space enter"), want);
         // Nobody knows whether Sol has the level that they typed.
         let mut t = Try::new();
         sol(&mut t, &[Effort::Low, Effort::High]);
-        let want = "Started with Codex Sol high in api. Enter opens it.";
+        let want = "✓ Started Sol high  ↵ open";
         assert_eq!(started(t, "@sol space @max space enter"), want);
 
         let mut t = Try::new();
-        let want = "Started with Codex Sol max with Ultra in api. Enter opens it.";
+        let want = "✓ Started Sol max with Ultra  ↵ open";
         assert_eq!(started(t, "@sol space @ultra space enter"), want);
         t = Try::new();
         sol(&mut t, &[Effort::High, Effort::Max]);
-        let want = "Started with Codex Sol max in api. No login with room offers Ultra.";
+        let want = "✓ Started Sol max. No login with room offers Ultra.  ↵ open";
         assert_eq!(started(t, "@sol space @ultra space enter"), want);
-        let want = "Started with Antigravity Neon xhigh in api. Neon has no Ultra.";
+        let want = "✓ Started Neon xhigh. Neon has no Ultra.  ↵ open";
         assert_eq!(started(Try::new(), "@neon space @ultra space enter"), want);
     }
 
@@ -1756,7 +2350,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = Try::new();
             t.press("enter");
             t.reply(HomeReply::Started { id: "s1".into() });
-            assert_eq!(t.line(), "Started. Enter opens it.");
+            assert_eq!(t.line(), "✓ Started Opus max  ↵ open");
             t
         };
         let mut typed = started();
@@ -1764,16 +2358,24 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut elsewhere = started();
         elsewhere.prompt.leave();
         for t in [typed, elsewhere] {
-            assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+            assert!(
+                t.line().starts_with("Claude · Opus 5.6 · max"),
+                "{}",
+                t.line()
+            );
         }
         // An answer that comes while the person is elsewhere waits for them.
         let mut t = Try::new();
         t.press("enter");
         t.cx.focused = false;
         t.reply(HomeReply::Started { id: "s1".into() });
-        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude · Opus 5.6 · max"),
+            "{}",
+            t.line()
+        );
         t.cx.focused = true;
-        assert_eq!(t.line(), "Started. Enter opens it.");
+        assert_eq!(t.line(), "✓ Started Opus max  ↵ open");
     }
 
     #[test]
@@ -1782,7 +2384,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.home.missions = crate::sample::busy().missions;
         t.press("@m enter");
         t.reply(HomeReply::Started { id: "m0".into() });
-        assert_eq!(t.line(), "Started a mission in api. Enter opens it.");
+        assert_eq!(t.line(), "✓ Started a mission  ↵ open");
         t.home.missions[0].chat = None;
         assert_eq!(t.press("enter"), Did::And(Then::Focus(Which::Missions)));
         t.home.missions[0].chat = Some("m0-chat".into());
@@ -1798,14 +2400,14 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn a_used_up_model_says_when_it_returns_and_starts_nothing() {
         let mut t = drawing();
         t.press("@h");
-        assert!(t.line().starts_with("Antigravity  Helium  xhigh"));
+        assert!(t.line().starts_with("Antigravity · Helium · xhigh"));
         assert!(t.line().contains("back at 6pm"));
         t.press("enter");
         assert_eq!(t.line(), "No login has room for Helium. It's back at 6pm.");
         assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
         // The next key brings the choice line back, and another model starts.
         t.press("tab up");
-        assert!(t.line().starts_with("Codex  Terra"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Terra"), "{}", t.line());
         t.press("enter");
         assert_eq!(t.starts()[0].2, "Terra max");
 
@@ -1851,7 +2453,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(t.line().starts_with("Rex isn't"));
         t.cx.now += READ;
         t.press("home");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · max"), "{}", t.line());
         // Sent again as it was, it is the same start.
         t.press("enter");
         t.refuse("Rex isn't running. Open Rex and try again.");
@@ -1897,7 +2499,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter b enter c enter");
         assert_eq!(t.starts().len(), 1);
         t.reply(HomeReply::Started { id: "a".into() });
-        assert_eq!(t.line(), "● Starting");
+        assert_eq!(t.line(), "● Starting Opus max");
         t.refuse("No.");
         t.reply(HomeReply::Started { id: "c".into() });
         let prompts: Vec<_> = t.starts().iter().map(|s| s.1.to_owned()).collect();
@@ -1915,7 +2517,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.sent.len(), 2);
         assert_eq!(t.sent[1], t.sent[0]);
         assert_eq!(t.text(), "next ");
-        assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
+        assert!(
+            t.line().starts_with("Claude · Opus 5.6 · max"),
+            "{}",
+            t.line()
+        );
         t.reply(HomeReply::Started { id: "s2".into() });
         assert_eq!(t.starts()[2].1, "second");
         t.restart(None);
@@ -1941,6 +2547,174 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.prompt.send(), Did::Done);
         assert_eq!(t.text(), "kept");
         t.prompt.restore(Value::Null);
+    }
+
+    // ---- The last row ----
+
+    #[test]
+    fn the_last_row_of_a_low_pane_has_the_folder_and_the_keys() {
+        let mut t = Try::new();
+        for (cols, foot) in [
+            (80, "~/src/api · Tab models · Shift+Tab effort  Enter start"),
+            (54, "~/src/api · ⇥ models · ⇧⇥ effort  ↵ start"),
+            (36, "~/src/api · ⇥ models  ↵ start"),
+        ] {
+            t.cx.width = Margins::of(cols).width;
+            assert_eq!(t.foot(), foot);
+            // Only the text is above it.
+            assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);
+        }
+        // A tall pane has a row for them, and spells out what the heading shortens.
+        let mut t = Try::new();
+        t.cx.tall = true;
+        let lines = t.prompt.lines(&t.home, &t.cx);
+        assert_eq!(lines[1].text(), "~/src/api  Tab models · Shift+Tab effort");
+        let whole = "claude-opus-5-6 max · Claude A";
+        assert_eq!(t.foot(), format!("{whole}  Enter start"));
+        // So does a low one while a list is open.
+        t.cx.tall = false;
+        t.press("tab");
+        assert_eq!(t.foot(), format!("{whole}  Esc undo · Enter start"));
+    }
+
+    #[test]
+    fn in_a_low_pane_nothing_moves_when_something_starts() {
+        let mut t = Try::new();
+        t.cx.width = Margins::of(54).width;
+        t.press("enter");
+        let rows = |t: &Try| t.prompt.lines(&t.home, &t.cx).len();
+        assert_eq!((rows(&t), &*t.foot()), (1, "● Starting Opus max"));
+        t.reply(HomeReply::Started { id: "s0".into() });
+        let started = "✓ Started Opus max  ↵ open";
+        assert_eq!((rows(&t), &*t.foot()), (1, started));
+        // A tall pane has its row for that, and the last one spells it out.
+        t.cx.tall = true;
+        assert_eq!(rows(&t), 2);
+        assert_eq!(t.foot(), "claude-opus-5-6 max · Claude A  ↵ open");
+        t.cx.tall = false;
+        t.press("x");
+        assert_eq!((rows(&t), &t.foot()[..9]), (1, "~/src/api"));
+        // Words that need more room, and words for somebody in another part, stand under the
+        // text.
+        t.press("enter");
+        t.refuse("Rex isn't running. Open Rex, and press Enter again to start this session.");
+        assert_eq!((rows(&t), &t.foot()[..9]), (3, "~/src/api"));
+        t.press("enter");
+        t.refuse("Rex isn't running.");
+        assert_eq!((rows(&t), &*t.foot()), (1, "Rex isn't running.  ↵ start"));
+        t.cx.focused = false;
+        assert_eq!(rows(&t), 2);
+    }
+
+    #[test]
+    fn a_chosen_login_stands_in_the_heading_until_esc() {
+        let mut t = Try::empty();
+        t.prompt.pick.login = Some("claude-a".into());
+        assert!(t.head().contains("cla 62%"), "{}", t.head());
+        assert!(t.foot().contains("~/src/api"));
+        t.press("tab");
+        assert!(t.foot().contains("Claude A"), "{}", t.foot());
+        // The login goes with the models that it runs, and the list stays.
+        t.press("down");
+        assert!(!t.head().contains("cla"), "{}", t.head());
+        t.press("esc esc");
+        assert_eq!(t.prompt.pick.login, None);
+        assert_eq!(t.press("esc"), Did::Pass);
+
+        t.press("fix space it");
+        t.prompt.pick.login = Some("claude-a".into());
+        assert_eq!(t.press("esc"), Did::Pass, "the text is for this login");
+        let login = t.home.usage.logins.iter_mut().find(|l| l.id == "claude-a");
+        login.unwrap().state = LoginState::Empty;
+        assert!(t.head().ends_with("cla no room"), "{}", t.head());
+        t.press("enter");
+        assert!(t.sent.is_empty());
+        assert_eq!(t.line(), "Claude A has no room for Opus.");
+    }
+
+    // ---- Earlier prompts ----
+
+    #[test]
+    fn up_brings_earlier_prompts_back_and_down_leads_to_the_empty_one() {
+        let mut t = Try::empty();
+        assert_eq!(t.press("up"), Did::Pass, "nothing was sent yet");
+        for text in ["one", "two"] {
+            t.press(&format!("{text} enter"));
+            t.reply(HomeReply::Started { id: text.into() });
+        }
+        t.press("three enter");
+        t.refuse("Rex isn't running.");
+        assert_eq!(
+            t.press("up"),
+            Did::Pass,
+            "what didn't start is a draft again"
+        );
+        t.press("ctrl+c");
+        // A new screen knows them too.
+        t.restart(None);
+        let go = |t: &mut Try, key: &str| (t.press(key), t.text().to_owned());
+        let done = |text: &str| (Did::Done, text.to_owned());
+        for (key, text) in [
+            ("up", "two"),
+            ("up", "one"),
+            ("up", "one"),
+            ("down", "two"),
+            ("down", ""),
+        ] {
+            assert_eq!(go(&mut t, key), done(text), "{key}");
+        }
+        assert_eq!(go(&mut t, "down"), (Did::Pass, String::new()));
+        // It starts as if it had been typed, and is the newest one then.
+        t.press("up up enter");
+        assert_eq!(t.starts().last().unwrap().1, "one");
+        t.reply(HomeReply::Started { id: "s3".into() });
+        assert_eq!(go(&mut t, "up"), done("one"));
+        assert_eq!(go(&mut t, "up"), done("two"));
+    }
+
+    #[test]
+    fn an_earlier_prompt_that_was_changed_is_a_draft() {
+        let mut t = Try::empty();
+        t.press("one enter");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        t.press("two shift+enter rows enter");
+        t.reply(HomeReply::Started { id: "s2".into() });
+        // With the cursor inside of it, the arrows move the cursor first.
+        t.press("up left up");
+        assert_eq!((t.text(), t.prompt.field.at()), ("two\nrows", 3));
+        t.press("up");
+        assert_eq!(t.text(), "one");
+        t.press("s");
+        for key in ["up", "down"] {
+            assert_eq!(t.press(key), Did::Pass);
+            assert_eq!(t.text(), "ones");
+        }
+        // Ctrl+Z takes back the letter and then what Up did.
+        t.press("ctrl+z");
+        assert_eq!(t.text(), "one");
+        t.press("ctrl+z");
+        assert_eq!(t.text(), "two\nrows");
+    }
+
+    /// A name in an earlier prompt was text when it was sent.
+    #[test]
+    fn a_name_at_the_end_of_an_earlier_prompt_stays_text() {
+        let mut t = Try::empty();
+        t.press("ask space @s esc enter");
+        t.reply(HomeReply::Started { id: "s1".into() });
+        t.press("up enter");
+        let starts = t.starts();
+        assert_eq!((&*starts[1].1, &*starts[1].2), ("ask @s", "Opus max"));
+    }
+
+    #[test]
+    fn a_backslash_before_enter_begins_a_new_row() {
+        let mut t = Try::empty();
+        t.press("a\\ enter b");
+        assert_eq!(t.text(), "a\nb");
+        assert!(t.sent.is_empty());
+        t.press("enter");
+        assert_eq!(t.starts()[0].1, "a\nb");
     }
 
     // ---- The folder ----
@@ -1992,15 +2766,16 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.reply(HomeReply::Started { id: "s1".into() });
         assert_eq!(
             (&*t.line(), &*folder(&t)),
-            ("Started. Enter opens it.", API)
+            ("✓ Started Opus max  ↵ open", API)
         );
         t.typed_in(SITE, 1);
-        assert!(t.line().ends_with("~/src/site"), "{}", t.line());
+        t.prompt.leave();
+        assert_eq!(t.place(), "~/src/site");
 
         // Each time counts once, so another folder stays until the person comes again.
         t.press("@api space tab");
         t.typed_in(SITE, 1);
-        assert!(matches!(t.prompt.under, Under::Board(_)));
+        assert!(matches!(t.prompt.under, Under::Models(_)));
         assert_eq!(folder(&t), API);
         t.typed_in(SITE, 2);
         assert!(matches!(t.prompt.under, Under::Nothing));
@@ -2038,7 +2813,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn the_next_start_goes_to_the_same_folder_before_the_daemon_says_so() {
         let mut t = Try::empty();
         t.press("a space @site space enter");
-        assert_eq!(t.line(), "● Starting");
+        assert_eq!(t.line(), "● Starting Opus max");
         t.press("b enter");
         t.reply(HomeReply::Started { id: "s1".into() });
         let folders = t.sent.iter().map(|request| match request {
@@ -2059,13 +2834,14 @@ Claude A   1 session                    resets Mon 7pm   71%
             effort: Some(vapor_proto::home::Effort::Max),
             ultra: true,
             folder: None,
+            login: None,
         };
         assert_eq!(t.sent, [HomeRequest::SetDefault { choice }]);
         t.reply(HomeReply::Done);
         assert_eq!(t.line(), "Codex Sol max Ultra is the default.");
         t.prompt.leave();
         assert!(
-            t.line().starts_with("Codex  Sol  max  Ultra"),
+            t.line().starts_with("Codex · Sol · max  Ultra"),
             "{}",
             t.line()
         );
@@ -2087,13 +2863,9 @@ Claude A   1 session                    resets Mon 7pm   71%
             if !confirmed_first {
                 t.reply(HomeReply::Done);
             }
-            assert_eq!(t.line(), "● Starting");
+            assert_eq!(t.line(), "● Starting Fable max");
             t.reply(HomeReply::Started { id: "s1".into() });
-            // The folder reads as it did in the choice line.
-            assert_eq!(
-                t.line(),
-                "Started with Claude Fable max in ~. Enter opens it."
-            );
+            assert_eq!(t.line(), "✓ Started Fable max  ↵ open");
         }
     }
 
@@ -2122,7 +2894,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::empty();
         t.paste("@sol @max ask @opus about it");
         assert_eq!(t.text(), "ask @opus about it");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · max"), "{}", t.line());
 
         assert_eq!(
             t.press("ctrl+g"),
@@ -2131,27 +2903,59 @@ Claude A   1 session                    resets Mon 7pm   71%
         let edited = "ask @opus about it\nand @site too\n\n@site @low\n".to_owned();
         t.prompt.edited(edited, &t.home, &t.cx);
         assert_eq!(t.text(), "ask @opus about it\nand @site too");
-        assert!(t.line().starts_with("Codex  Sol  low"), "{}", t.line());
-        assert!(t.line().ends_with("~/src/site"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · low"), "{}", t.line());
+        assert_eq!(t.place(), "~/src/site");
 
         t.paste(&"x".repeat(1 << 20));
         assert_eq!(t.line(), TOO_LONG);
     }
 
     #[test]
-    fn letters_close_the_board_and_esc_undoes_it() {
+    fn letters_close_the_list_and_esc_undoes_it() {
+        const ASTRA: &str = "Codex · Astra 6.3 · max ";
         let mut t = Try::new();
         t.press("tab down x");
         assert!(matches!(t.prompt.under, Under::Nothing));
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with(ASTRA), "{}", t.line());
         t.press("tab right shift+tab esc");
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with(ASTRA), "{}", t.line());
         assert_eq!(t.press("esc"), Did::Pass);
         // Without a prompt, Enter keeps the choice for the next one.
         let mut t = Try::empty();
         t.press("tab down enter");
         assert!(matches!(t.prompt.under, Under::Nothing) && t.sent.is_empty());
-        assert!(t.line().starts_with("Codex  Sol  max"), "{}", t.line());
+        assert!(t.line().starts_with(ASTRA), "{}", t.line());
+    }
+
+    /// `U` switches Ultra, but "Update the docs" is a sentence. The screen takes the letter back
+    /// and then offers all of them again.
+    #[test]
+    fn letters_that_chose_something_are_taken_back() {
+        for (letters, chose) in [
+            ("u", "Opus max Ultra"),
+            ("1", "Sol xhigh"),
+            ("2u", "Fable max Ultra"),
+        ] {
+            let mut t = Try::empty();
+            t.press("tab");
+            for letter in letters.chars() {
+                assert_eq!(t.press(&letter.to_string()), Did::Letter(None), "{letters}");
+            }
+            assert_eq!(names::words(&t.prompt.pick.choice(&t.home)), chose);
+            for _ in letters.chars() {
+                t.prompt.take_back(None, &t.home, &t.cx);
+            }
+            assert_eq!(names::words(&t.prompt.pick.choice(&t.home)), "Opus max");
+            assert!(matches!(t.prompt.under, Under::Nothing), "{letters}");
+            t.press(letters);
+            assert_eq!(t.text(), letters);
+        }
+        // Kimi has no Ultra and there is no ninth earlier choice, so these are only text.
+        for (open, letter) in [("tab down down down u", "u"), ("tab 9", "9")] {
+            let mut t = Try::empty();
+            t.press(open);
+            assert_eq!(t.text(), letter, "{open}");
+        }
     }
 
     #[test]
@@ -2161,7 +2965,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tiles = true;
         assert_eq!(t.press("right"), Did::Pass);
         assert_eq!(t.press("tab right"), Did::Done);
-        assert!(t.line().starts_with("Claude  Sonnet"), "{}", t.line());
+        assert!(t.line().starts_with("Claude · Sonnet"), "{}", t.line());
         assert_eq!(t.press("esc a right"), Did::Done, "the text comes first");
     }
 
@@ -2169,12 +2973,12 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn an_effort_stays_while_models_without_it_go_by() {
         let mut t = Try::new();
         t.press("@astra space @persistent space");
-        let astra = "Codex  Astra  persistent";
+        let astra = "Codex · Astra 6.3 · persistent";
         assert!(t.line().starts_with(astra), "{}", t.line());
         t.press("tab right");
-        assert!(t.line().starts_with("Codex  Sol  xhigh"), "{}", t.line());
+        assert!(t.line().starts_with("Codex · Sol · xhigh"), "{}", t.line());
         t.press("down down");
-        assert!(t.line().starts_with("OpenCode  DeepSeek"), "{}", t.line());
+        assert!(t.line().starts_with("OpenCode · DeepSeek"), "{}", t.line());
         assert!(!t.line().contains("max"), "{}", t.line());
         assert!(t.line().contains("pay per use"), "{}", t.line());
         t.press("up up left");
@@ -2184,18 +2988,27 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn ctrl_c_clears_the_text_and_then_quits() {
         let mut t = Try::new();
+        t.cx.tall = true;
         t.press("tab down");
-        t.tap("Other…");
+        t.tap("~/src/api");
         assert_eq!(t.press("ctrl+c"), Did::Done);
-        assert!(matches!(t.prompt.under, Under::Board(_)) && t.text() == TEXT);
+        assert!(matches!(t.prompt.under, Under::Models(_)) && t.text() == TEXT);
         assert_eq!(t.press("ctrl+c"), Did::Done);
-        assert!(matches!(t.prompt.under, Under::Board(_)) && t.text().is_empty());
+        assert!(matches!(t.prompt.under, Under::Models(_)) && t.text().is_empty());
         assert_eq!(t.press("ctrl+c"), Did::Done);
         assert!(matches!(t.prompt.under, Under::Nothing));
-        assert!(t.line().starts_with("Codex  Sol"), "the choice stays");
+        assert!(t.line().starts_with("Codex · Astra"), "the choice stays");
         assert_eq!(t.press("ctrl+c"), Did::Pass);
         t.press("ctrl+z");
         assert_eq!(t.text(), TEXT, "undo brings the text back");
+    }
+
+    /// Opens the list of folders, and reads no files for the `@`, so that only this list wakes
+    /// the test.
+    fn open_folders(t: &mut Try) {
+        let reader = t.prompt.reader.take();
+        t.press("@folder enter");
+        t.prompt.reader = reader;
     }
 
     // [prompt.choice]
@@ -2218,7 +3031,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.me = Some(dir.path().to_str().unwrap().to_owned());
         t.prompt.reader = Some(crate::run::FolderReader::new(wake));
         let complete = |t: &mut Try, path: &str, expected: &str| {
-            t.press("@folder enter");
+            open_folders(t);
             t.paste(path);
             t.press("tab");
             events.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2259,7 +3072,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.reader = Some(crate::run::FolderReader::new(wake));
         let path = dir.path().join("sh");
         let path = path.to_str().unwrap();
-        t.press("@folder enter");
+        open_folders(&mut t);
         t.paste(path);
         t.press("tab enter");
         // The keys reach the prompt before the wake reaches the screen.
@@ -2268,7 +3081,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.changed(&t.home, &t.cx);
         t.press("enter");
         assert_eq!(folder(&t), format!("{path}e"));
-        t.press("@folder enter");
+        open_folders(&mut t);
         t.paste(path);
         t.press("tab");
         events.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2282,71 +3095,279 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn a_folder_is_picked_from_the_list_by_name_or_by_path() {
         let mut t = Try::new();
+        t.cx.tall = true;
         t.press("@site space");
         assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
         t.press("@fold enter si enter");
         assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");
-        t.tap("Other…");
+        t.tap("~/src/site");
         t.press("~/new/ enter");
         assert_eq!(folder(&t), "/Users/me/new");
-        assert!(matches!(t.prompt.under, Under::Board(_)));
+        assert!(matches!(t.prompt.under, Under::Models(_)));
+        t.tap("~/new");
         t.tap("~/src/api");
         assert_eq!(folder(&t), API);
         assert_eq!(t.text(), TEXT);
     }
 
     #[test]
-    fn everything_on_the_board_takes_a_tap() {
+    fn everything_that_a_key_does_takes_a_tap() {
         let mut t = Try::new();
-        t.tap("max");
-        assert!(
-            t.line().starts_with("Claude  Opus  max  Ultra"),
-            "{}",
-            t.line()
-        );
-        t.press("tab");
-        t.tap("Terra");
-        t.tap("low");
-        assert!(t.line().starts_with("Codex  Terra  low"), "{}", t.line());
-        t.tap("Antigravity");
-        assert!(t.line().starts_with("Antigravity  Neon  low"));
-        // A low level turned Ultra off, and Ultra needs a high one.
-        t.tap("Sol");
-        assert!(t.line().starts_with("Codex  Sol  low "), "{}", t.line());
-        t.tap("Ultra");
-        assert!(
-            t.line().starts_with("Codex  Sol  max  Ultra"),
-            "{}",
-            t.line()
-        );
-        t.tap("xhigh");
-        assert!(
-            t.line().starts_with("Codex  Sol  xhigh  Ultra"),
-            "{}",
-            t.line()
-        );
-        t.tap("Fable max");
-        assert!(t.line().starts_with("Claude  Fable  max"), "{}", t.line());
-        t.tap("Mission");
-        assert!(t.line().starts_with("Mission"), "{}", t.line());
+        for (tap, starts) in [
+            // The level in the heading, and the list with its rows.
+            ("max", "Claude · Opus 5.6 · max  Ultra"),
+            ("Tab models", "Claude · Opus 5.6 · max  Ultra"),
+            ("Terra", "Codex · Terra · max  Ultra"),
+            ("low", "Codex · Terra · low "),
+            ("Antigravity", "Antigravity · Neon · low"),
+            // A low level turned Ultra off, and Ultra needs a high one.
+            ("Sol", "Codex · Sol · low "),
+            ("Ultra needs xhigh", "Codex · Sol · max  Ultra"),
+            ("xhigh", "Codex · Sol · xhigh  Ultra"),
+            ("U", "Codex · Sol · xhigh "),
+            ("Ultra off", "Codex · Sol · xhigh  Ultra"),
+            ("Ultra on", "Codex · Sol · xhigh "),
+            ("Shift+Tab cycle", "Codex · Sol · max "),
+            ("2 Fable max", "Claude · Fable · max "),
+            ("Mission", "Mission"),
+        ] {
+            t.tap(tap);
+            assert!(t.line().starts_with(starts), "{tap}: {}", t.line());
+        }
         t.tap("Ctrl+S default");
         assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
-        t.press("esc");
-        // A name in the list, and the choice line while a name is typed. Esc brought back the
-        // choice from before the board, which had Ultra, so the next level is the lowest.
+        t.reply(HomeReply::Done);
+        t.tap("Esc undo");
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert!(t.head().starts_with("Claude · Opus 5.6 · max  Ultra"));
+        // A name in the list, and the heading while a name is typed.
+        t.cx.now += READ;
         t.press("@s");
-        t.tap("Sonnet");
-        assert!(
-            t.line().starts_with("Claude  Sonnet  max  Ultra"),
-            "{}",
-            t.line()
-        );
+        t.tap("@sonnet");
+        assert!(t.line().starts_with("Claude · Sonnet · max  Ultra"));
         t.press("@t");
-        t.tap("max");
-        assert!(t.line().starts_with("Codex  Terra  low "), "{}", t.line());
+        t.tap("max  Ultra");
+        assert!(t.line().starts_with("Codex · Terra · low "));
+        t.tap("Shift+Tab effort");
+        assert!(t.line().starts_with("Codex · Terra · medium "));
         assert_eq!(t.text(), TEXT);
+        t.tap("Enter start");
+        assert_eq!(t.starts()[0].2, "Terra medium");
+    }
+
+    #[test]
+    fn a_command_does_what_its_key_does() {
+        let run = |words: &str| {
+            let mut t = Try::empty();
+            let did = t.press(words);
+            (t, did)
+        };
+        for words in ["/mod enter", "/ tab", "/model tab", "/e up down enter"] {
+            let (t, did) = run(words);
+            let models = matches!(t.prompt.under, Under::Models(_));
+            assert!(did == Did::Done && models, "{words}: {:?}", t.prompt.under);
+            assert_eq!((t.text(), t.sent.len()), ("", 0), "{words}");
+        }
+        // The arrows move the level at once, and Right leads on from it.
+        let (t, _) = run("/effort enter left left");
+        assert!(t.head().starts_with("Claude · Opus 5.6 · high "));
+        for (words, starts) in [
+            ("/model space sol enter", "Codex · Sol · max "),
+            ("/ down up space fable space", "Claude · Fable · max "),
+            ("/model space codex tab", "Codex · Astra 6.3 · max "),
+            ("/effort space h enter", "Claude · Opus 5.6 · high "),
+            ("/effort space ultrac tab", "Claude · Opus 5.6 · max  Ultra"),
+            ("/mis enter", "Mission"),
+        ] {
+            let (t, _) = run(words);
+            assert!(t.head().starts_with(starts), "{words}: {}", t.head());
+            assert_eq!((t.text(), t.sent.len()), ("", 0), "{words}");
+        }
+        let (t, _) = run("/mission space fix space the space wall enter");
+        assert_eq!(t.starts()[0].1, "fix the wall");
+        assert_eq!(t.starts()[0].2, "Mission");
+
+        let (_, did) = run("/editor enter");
+        assert_eq!(did, Did::And(Then::Edit(String::new())));
+        let (_, did) = run("/res space");
+        assert_eq!(did, Did::Done, "a space in the middle of a word is text");
+        let (_, did) = run("/resume space");
+        let closed = Then::Tap(Which::Sessions, Tap("head closed".into()));
+        assert_eq!(did, Did::And(closed));
+        let (t, _) = run("/default enter");
+        assert_eq!(t.line(), "Claude Opus max is the default.");
+        assert!(t.sent.is_empty(), "nothing differs from it");
+        let (t, _) = run("@sol space /default enter");
+        assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
+        let (t, _) = run("@sol space @site space /clear enter");
+        assert!(t.head().starts_with("Claude · Opus 5.6 · max "));
+        assert_eq!(t.place(), "~/src/site", "the folder is where the person is");
+    }
+
+    #[test]
+    fn a_word_after_a_slash_that_is_no_command_goes_to_the_client() {
+        for (words, prompt) in [
+            ("/review enter", "/review"),
+            ("/review space the space diff enter", "/review the diff"),
+            ("/usr/bin space is space full enter", "/usr/bin is full"),
+            ("/clear esc enter", "/clear"),
+            ("/model esc space x enter", "/model x"),
+            ("see space /clear enter", "see /clear"),
+            ("/clear space x", ""),
+        ] {
+            let mut t = Try::empty();
+            t.press(words);
+            let started = t.starts();
+            let started = started.first().map_or("", |start| &start.1);
+            assert_eq!(started, prompt, "{words}");
+        }
+    }
+
+    /// A prompt whose folder has these files.
+    fn in_folder(paths: &[&str]) -> Try {
+        let mut t = Try::empty();
+        t.prompt.files = Some(Indexed {
+            folder: t.prompt.pick.choice(&t.home).folder.unwrap(),
+            files: Files::named(paths),
+            since: NOW,
+            fresh: false,
+        });
+        t
+    }
+
+    const PATHS: [&str; 5] = [
+        "src/prompt.rs",
+        "src/solver/mod.rs",
+        "docs/my notes.md",
+        "README.md",
+        "src/",
+    ];
+
+    #[test]
+    fn files_stand_after_the_names_and_stay_in_the_prompt() {
+        let mut t = in_folder(&PATHS);
+        t.press("see space @sol");
+        let words = |t: &Try| -> Vec<_> {
+            let (names, at) = t.prompt.names(&t.home);
+            let sign = |i| if Some(i) == at { ">" } else { "" };
+            let names = names.iter().enumerate();
+            names
+                .map(|(i, n)| format!("{}{}", sign(i), n.typed()))
+                .collect()
+        };
+        assert_eq!(words(&t), [">@sol", "@src/solver/mod.rs"]);
+        t.press("down enter");
+        assert_eq!((t.text(), t.sent.len()), ("see @src/solver/mod.rs ", 0));
+        assert!(t.head().starts_with("Claude · Opus"), "no model was chosen");
+
+        // Enter takes the file that a word begins, and starts once the whole name is there.
+        let mut t = in_folder(&PATHS);
+        t.press("see space @prom");
+        assert_eq!(
+            (words(&t), &t.foot()[t.foot().len() - 12..]),
+            (vec![">@src/prompt.rs".into()], "Enter choose")
+        );
+        t.press("enter");
+        assert_eq!((t.text(), t.sent.len()), ("see @src/prompt.rs ", 0));
+        t.press("back enter");
+        assert_eq!(t.starts()[0].1, "see @src/prompt.rs");
+
+        // Letters from its middle offer it, and Enter sends them as they are.
+        for (keys, sent) in [
+            ("@rompt enter", "@rompt"),
+            ("@rompt space enter", "@rompt"),
+            ("@rompt tab enter", "@src/prompt.rs"),
+            ("@rompt down space x enter", "@src/prompt.rs x"),
+        ] {
+            let mut t = in_folder(&PATHS);
+            t.press(keys);
+            assert_eq!(t.starts()[0].1, sent, "{keys}");
+        }
+
+        // A folder stays open with what is in it, and a name with a space has quotes.
+        let mut t = in_folder(&PATHS);
+        t.press("@src tab");
+        assert_eq!(t.text(), "@src/");
+        assert_eq!(words(&t), ["@src/prompt.rs", "@src/solver/mod.rs"]);
+        t.press("down down enter");
+        assert_eq!(t.text(), "@src/solver/mod.rs ");
+        t.press("@notes tab");
+        assert_eq!(t.text(), "@src/solver/mod.rs @\"docs/my notes.md\" ");
+        t.press("enter");
+        assert!(
+            t.prompt.files.is_none(),
+            "nobody holds the names after a start"
+        );
+    }
+
+    #[test]
+    fn a_file_is_found_as_soon_as_it_was_read() {
+        let mut t = in_folder(&[]);
+        t.press("@prom");
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        let read = |t: &mut Try| {
+            let files = t.prompt.files.as_mut().unwrap();
+            (files.files, files.fresh) = (Files::named(&PATHS), true);
+            t.prompt.changed(&t.home, &t.cx);
+        };
+        read(&mut t);
+        assert!(matches!(&t.prompt.under, Under::Names { files, .. } if files.len() == 1));
+        // What Esc made text stays text, and an update of the daemon opens nothing again.
+        t.press("esc");
+        read(&mut t);
+        assert!(matches!(t.prompt.under, Under::Nothing));
+
+        // The highlight stays on the name that an arrow chose.
+        let mut t = in_folder(&["zz/sol"]);
+        t.press("@so down down");
+        assert_eq!(t.prompt.lit(&t.home), Some(Word::File("zz/sol".into())));
+        let files = t.prompt.files.as_mut().unwrap();
+        (files.files, files.fresh) = (Files::named(&["so", "zz/sol"]), true);
+        t.prompt.changed(&t.home, &t.cx);
+        assert_eq!(t.prompt.lit(&t.home), Some(Word::File("zz/sol".into())));
+    }
+
+    #[test]
+    fn no_row_of_names_files_or_commands_is_wider_than_its_pane() {
+        let long = "crates/vapor-home/src/a_file_with_a_very_long_name_that_fits_nowhere.rs";
+        for width in [27, 30, 33, 39, 47, 48, 51, 62, 63, 75, 81, 120] {
+            for keys in [
+                "@",
+                "@s",
+                "@a",
+                "@l",
+                "@m",
+                "@fold",
+                "/",
+                "/model space",
+                "/effort space",
+            ] {
+                let mut t = in_folder(&[long, "src/main.rs", "a/b/c/d/e/lib.rs"]);
+                t.cx.width = width;
+                t.press(keys);
+                for _ in 0..t.prompt.names(&t.home).0.len() {
+                    let Under::Names { files, .. } = &t.prompt.under else {
+                        panic!("{keys} lists nothing");
+                    };
+                    let names = t.prompt.names(&t.home);
+                    let list = picker::list(&names, files, &t.prompt.pick, &t.home, &t.cx, None);
+                    for line in list.iter().filter(|line| line.key.starts_with("name")) {
+                        let gap = if line.right.is_empty() { 0 } else { 2 };
+                        let cells = picker::width(&line.left) + gap + picker::width(&line.right);
+                        let words = line.text();
+                        assert!(cells <= usize::from(width), "{width}: {words}");
+                        let path = words.contains('/') && !words.starts_with('/')
+                            || words.starts_with("@a_file");
+                        assert!(path || !words.contains('…'), "{width}: {words}");
+                    }
+                    let marked = list.iter().filter(|line| line.marked).count();
+                    assert_eq!(marked, 1, "{keys} at {width}");
+                    t.press("down");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2371,7 +3392,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             t.home = first_run();
             t.prompt.changed(&t.home, &t.cx);
             // Someone may tap a row in the moment before it goes away.
-            for late in [Hit::Board, Hit::Folders] {
+            for late in [Hit::Models, Hit::Folders] {
                 t.prompt.tap(&Tap(late.tap()), &t.home, &t.cx);
             }
             assert_eq!(t.press("up"), Did::Pass, "{open}");
@@ -2388,18 +3409,19 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn an_open_folder_field_keeps_the_cursor_when_the_shell_or_logins_change() {
         for before in ["", "/src"] {
             let mut t = Try::empty();
+            t.cx.tall = true;
             if before.is_empty() {
                 t.press("@folder enter");
             } else {
                 t.press("tab");
-                t.tap("Other…");
+                t.tap("~/src/api");
             }
             t.press(before);
             t.typed_in(SITE, 1);
             assert_eq!(folder(&t), API);
             t.home = first_run();
             t.prompt.changed(&t.home, &t.cx);
-            for late in [Hit::Board, Hit::Folders] {
+            for late in [Hit::Models, Hit::Folders] {
                 t.prompt.tap(&Tap(late.tap()), &t.home, &t.cx);
             }
             let lines = t.prompt.lines(&t.home, &t.cx);
@@ -2458,7 +3480,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     proptest! {
         // [prompt.choice]
         #[test]
-        fn enter_starts_what_the_choice_line_said(
+        fn enter_starts_what_the_heading_said(
             pressed in proptest::collection::vec((any_key(), any::<bool>()), 0..60),
             cols in proptest::sample::select(vec![40, 60, 80]),
             away in any::<bool>(),
@@ -2466,19 +3488,18 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = if away { drawing() } else { Try::new() };
             t.cx.width = Margins::of(cols).width;
             for (key, works) in pressed {
-                // After a refusal, its reason stands there, and the choice is the one before.
-                let said = t.prompt.said.is_some();
-                let line = t.line();
+                let line = t.head();
                 let did = t.prompt.key(key, &t.home, &t.cx);
                 t.note(did);
                 t.cx.now += READ;
                 match t.sent.pop() {
                     Some(HomeRequest::Start { prompt, choice, .. }) => {
                         prop_assert!(!prompt.trim().is_empty());
-                        let shown: Vec<_> = line.split_whitespace().collect();
-                        for word in names::words(&choice).split(' ').filter(|_| !said) {
-                            prop_assert!(shown.contains(&word), "{word} after {line}");
-                        }
+                        let mut cx = t.cx;
+                        cx.now -= READ;
+                        let started = ends::head(&Pick::of(&choice), &t.home, &cx);
+                        let started = started.rows(t.cx.width, false, true).remove(0).text();
+                        prop_assert_eq!(started.trim_start_matches("≋ "), &line);
                         let away = matches!(
                             choice.target,
                             Target::Model(f) if away && f.client() == Client::Antigravity

@@ -315,9 +315,7 @@ impl NativeSource {
                 continue;
             };
             let id = match self.kind {
-                ProviderKind::Codex if stem.starts_with("rollout-") => {
-                    stem.get(stem.len().saturating_sub(36)..)
-                }
+                ProviderKind::Codex => vapor_providers::codex::conversation_of(&path),
                 ProviderKind::Claude if path.parent() == Some(root.as_path()) => Some(stem),
                 ProviderKind::Antigravity if stem == "transcript" => {
                     antigravity_transcript_id(&root, &path)
@@ -723,7 +721,7 @@ const CLAUDE_BILLING_ENV: &[&str] = &[
 ];
 
 /// Strips Vapor's own launch arguments (primer, ephemeral Claude approval hook
-/// settings, and automatic reviewer flags) so subscription metering and Claude
+/// settings, and the permission mode) so subscription metering and Claude
 /// conversation-ID assignment evaluate the underlying client launch options.
 pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[String]) -> Vec<&str> {
     // A queued prompt follows "--". It can contain arbitrary prose. The primer is the
@@ -753,17 +751,12 @@ pub(crate) fn launch_options_without_vapor_flags(kind: ProviderKind, argv: &[Str
         }
         options = stripped;
     }
-    // The automatic reviewer changes permission handling, not billing. A picked model and its
-    // effort can stand before its options.
-    let reviewer: Option<&[&str]> = match kind {
-        ProviderKind::Codex => Some(&crate::approvals::CODEX_AUTO_REVIEW_ARGS),
-        ProviderKind::Claude => Some(&crate::approvals::CLAUDE_AUTO_REVIEW_ARGS),
-        ProviderKind::Antigravity => None,
-    };
-    if let Some(reviewer) = reviewer
-        && let Some(at) = options.windows(reviewer.len()).position(|w| w == reviewer)
+    // Who pays for a session doesn't depend on its permission mode.
+    for place in vapor_providers::mode::places(kind, &options)
+        .into_iter()
+        .rev()
     {
-        options.drain(at..at + reviewer.len());
+        options.drain(place);
     }
     options
 }
@@ -785,10 +778,11 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
         ],
         ProviderKind::Antigravity => return false,
     };
-    if markers
-        .iter()
-        .any(|k| std::env::var_os(k).is_some() || spec.env.iter().any(|(name, _)| name == k))
-    {
+    let pays = |k: &str| {
+        std::env::var_os(k).is_some() && !vapor_providers::claude_payer::is_left_out(k)
+            || spec.env.iter().any(|(name, _)| name == k)
+    };
+    if markers.iter().any(|k| pays(k)) {
         return false;
     }
     let options = launch_options_without_vapor_flags(kind, &spec.argv);
@@ -1040,7 +1034,7 @@ mod tests {
             (
                 ProviderKind::Codex,
                 "--codex",
-                profile.join(format!("sessions/rollout-fixture-{id}.jsonl")),
+                profile.join(format!("sessions/rollout-2026-12-22T10-00-00-{id}.jsonl")),
             ),
             (
                 ProviderKind::Claude,
@@ -1123,6 +1117,31 @@ mod tests {
             );
             assert_eq!(calls.get(), 2);
         }
+    }
+
+    /// After the person went back to an earlier prompt, the file has an ID of its own, too.
+    #[test]
+    fn a_codex_conversation_keeps_its_id_in_a_later_file() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().canonicalize().unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let own = "00000000-0000-4000-8000-000000000002";
+        let sessions = profile.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        let path = sessions.join(format!("rollout-2026-12-22T10-00-00-{id}_{own}.jsonl"));
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":"/repo","model_provider":"openai"}});
+        std::fs::write(&path, meta.to_string()).unwrap();
+        let _writer = writer_for(0, Some(path.clone()));
+        let source = NativeSource {
+            kind: ProviderKind::Codex,
+            bin: "codex".into(),
+            cwd: "/repo".into(),
+            explicit_id: None,
+            pid: 0,
+            profile_key: vapor_providers::trail::profile_key(&profile).unwrap(),
+            profile,
+        };
+        assert_eq!(source.receipt_source(), Some((id.to_owned(), path)));
     }
 
     #[test]
@@ -1251,7 +1270,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-writer-{id}"));
         let sessions = profile.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let path = sessions.join(format!("rollout-2026-12-22T10-00-00-{id}.jsonl"));
         let mut writer = std::fs::File::create(&path).unwrap();
         writeln!(
             writer,
@@ -1299,7 +1318,7 @@ mod tests {
         let profile = std::env::temp_dir().join(format!("vapor-trail-child-{id}"));
         let sessions = profile.join("sessions");
         std::fs::create_dir_all(&sessions).unwrap();
-        let path = sessions.join(format!("rollout-fixture-{id}.jsonl"));
+        let path = sessions.join(format!("rollout-2026-12-22T10-00-00-{id}.jsonl"));
         let mut client = open_rollout(&path);
         let source = NativeSource {
             kind: ProviderKind::Codex,
@@ -1382,7 +1401,7 @@ mod tests {
                 cwd: "/fixture".into(),
                 initial_prompt_via_queue: true,
             };
-            let reviewed = spec(&crate::approvals::CODEX_AUTO_REVIEW_ARGS);
+            let reviewed = spec(&vapor_providers::mode::CODEX_AUTO_REVIEW_ARGS);
             assert_eq!(
                 local_subscription(&reviewed, kind),
                 local_subscription(&spec(&[]), kind)
@@ -1409,6 +1428,8 @@ mod tests {
         let settings = r#"{"skipWorkflowUsageWarning":true}"#;
         for (plain, reviewed) in [
             (spec(&[]), spec(&["--permission-mode", "auto"])),
+            (spec(&[]), spec(&["--permission-mode", "plan"])),
+            (spec(&[]), spec(&["--dangerously-skip-permissions"])),
             (
                 spec(&[
                     "--model",

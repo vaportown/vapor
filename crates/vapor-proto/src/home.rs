@@ -187,6 +187,9 @@ pub struct Choice {
     /// An absolute path. Absent means the folder used last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The login to start on, and no other. Absent means that Vapor chooses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
 }
 
 /// Whether some login can run a model now.
@@ -360,7 +363,7 @@ pub enum SessionState {
 }
 
 impl SessionState {
-    /// The count reads "9 working / 3 done". Anything unfinished counts as working.
+    /// The count reads "9 working · 3 done". Anything unfinished counts as working.
     pub const fn counts_as_working(self) -> bool {
         matches!(
             self,
@@ -403,6 +406,9 @@ pub struct Session {
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Its client started with Ultra. Nobody reports a change that the person makes there later.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ultra: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
@@ -471,7 +477,15 @@ pub struct Now {
     pub id: String,
     /// The most important thing first. A row shows as many as fit. Empty when nothing is known,
     /// and when it only waits.
+    #[serde(deserialize_with = "known")]
     pub live: Vec<Live>,
+}
+
+/// A newer daemon can say what this screen doesn't know. That stays out, and the rest shows.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Live>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(d)?;
+    let known = |live| serde_json::from_value(live).ok();
+    Ok(all.into_iter().filter_map(known).collect())
 }
 
 /// One thing that goes on. Its words come from a client's own record or screen, so they go to a
@@ -507,6 +521,19 @@ pub enum Changing {
     Reopening,
 }
 
+/// Body of `PUT /v1/sessions/{id}/sight`: what a client says on its own terminal about its work
+/// and writes into no record. The wrapper sees it there. It is for the session's live line, and
+/// is never stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sight {
+    /// How many agents, commands, and tasks run beside the turn.
+    pub beside: u32,
+    /// The program that runs right now, such as `cargo test`, without what it was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullState {
@@ -514,6 +541,8 @@ pub enum PullState {
     /// Its checks passed, and the merge or a review is still to come.
     Ready,
     Failed,
+    /// It can't merge into its branch as it is.
+    Conflicting,
     Merged,
     ClosedUnmerged,
 }
@@ -639,6 +668,9 @@ pub struct Need {
     /// one key away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub care: bool,
+    /// It is about something that went wrong.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     pub reply: Reply,
     pub since: Secs,
     /// When the asker stops waiting. Nothing else ends by itself.
@@ -773,8 +805,8 @@ pub enum Outlook {
     OnPace {
         resets: Secs,
     },
-    /// This share of what is left expires unused, in percent.
     Spare {
+        /// The percentage of the full weekly allowance that expires unused.
         percent: u8,
         expires: Secs,
         several: bool,
@@ -913,9 +945,27 @@ pub struct Usage {
     pub outlook: Outlook,
     /// Grouped by client, the soonest reset first. That is the order Vapor uses them in.
     pub logins: Vec<Login>,
+    /// What each client's logins have together, in the same order. An earlier daemon sends
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<ClientUse>,
     /// All logins together that can take work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curve: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUse {
+    pub client: Client,
+    /// The same forecast as for all logins, from this client's alone.
+    pub outlook: Outlook,
+    /// Percent left. 100 is a full week on every login that can take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
+    /// The login that takes over once the one in use is empty. While none is in use, it's the
+    /// one that the next session gets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 // ---- The whole screen ----
@@ -1039,6 +1089,7 @@ impl Home {
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             },
             models: Vec::new(),
@@ -1048,6 +1099,7 @@ impl Home {
                     effort: Some(Effort::Max),
                     ultra: false,
                     folder: None,
+                    login: None,
                 },
                 models: Vec::new(),
                 efforts: Vec::new(),
@@ -1318,6 +1370,19 @@ pub enum HomeRequest {
         /// is none, and neither is Rex's key.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         folder: Option<String>,
+        /// The person typed `vapor` in another terminal, so the apps on this computer go to the
+        /// screen. An earlier daemon passes over it.
+        #[serde(default, skip_serializing_if = "is_false")]
+        front: bool,
+    },
+    /// Opens what the person typed in another terminal: the same command, in a tab of its own,
+    /// and the apps on this computer go there. An earlier daemon refuses it.
+    Run {
+        client: Client,
+        /// The words after the client's name.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        folder: String,
     },
 }
 
@@ -1357,7 +1422,7 @@ pub enum HomeReply {
         sessions: Vec<Session>,
         chapters: Vec<Chapter>,
     },
-    /// Vapor's screen is open in this Rex group.
+    /// Vapor's screen, or what the person typed, is open in this Rex group.
     Shown {
         group: String,
         /// Why Rex still shows another group, in words for the person.
@@ -1373,6 +1438,30 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The daemon and the screen can be of two releases for a while.
+    #[test]
+    fn an_item_reads_and_looks_as_before_without_the_newer_fields() {
+        let old = serde_json::json!({
+            "id": "n1",
+            "kind": "permission",
+            "from": "Rotate the keys",
+            "text": "Run make keys",
+            "reply": {
+                "with": "one",
+                "answers": [{"id": "allow_once", "label": "Allow once"}],
+            },
+            "since": 1,
+            "seen": "1",
+        });
+        let need: Need = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(
+            (need.held.as_ref(), need.care, need.until, need.failed),
+            (None, false, None, false)
+        );
+        assert!(matches!(&need.reply, Reply::One { answers } if !answers[0].opens));
+        assert_eq!(serde_json::to_value(&need).unwrap(), old);
+    }
 
     #[test]
     fn a_model_name_cannot_add_terminal_commands_markup_or_a_price() {
@@ -1457,6 +1546,7 @@ mod tests {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         }
     }
@@ -1528,12 +1618,13 @@ mod tests {
                 effort: None,
                 ultra: false,
                 folder: Some("/src/api".into()),
+                login: None,
             },
         };
-        assert_eq!(
-            serde_json::to_string(&start).unwrap(),
-            r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#
-        );
+        let line = r#"{"do":"start","key":"k","prompt":"Fix it","choice":{"target":{"model":"deepseek"},"folder":"/src/api"}}"#;
+        assert_eq!(serde_json::to_string(&start).unwrap(), line);
+        // An earlier version saved choices like this one, without a login.
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
         let answer = HomeRequest::Answer {
             need: "n".into(),
             seen: "s".into(),
@@ -1559,6 +1650,31 @@ mod tests {
         };
         let line = r#"{"do":"set","to":{},"quality":"balanced"}"#;
         assert_eq!(serde_json::to_string(&set).unwrap(), line);
+        let run = HomeRequest::Run {
+            client: Client::OpenCode,
+            args: vec!["--model".into(), "a/b".into()],
+            folder: "/src/api".into(),
+        };
+        let line =
+            r#"{"do":"run","client":"opencode","args":["--model","a/b"],"folder":"/src/api"}"#;
+        assert_eq!(serde_json::to_string(&run).unwrap(), line);
+        assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), run);
+        // An earlier screen names no app, and an earlier daemon sees nothing new without one.
+        let show = |front| HomeRequest::Show {
+            from: None,
+            folder: None,
+            front,
+        };
+        for (line, front) in [
+            (r#"{"do":"show"}"#, false),
+            (r#"{"do":"show","front":true}"#, true),
+        ] {
+            assert_eq!(serde_json::to_string(&show(front)).unwrap(), line);
+            assert_eq!(
+                serde_json::from_str::<HomeRequest>(line).unwrap(),
+                show(front)
+            );
+        }
         let check = HomeRequest::Mission {
             id: "m".into(),
             act: MissionAct::CheckNow,
@@ -1650,7 +1766,7 @@ mod tests {
             Live::Beside(12),
         ];
         assert_eq!(home.live("s0"), lines);
-        let moves = [Live::Changing(Changing::Login("claude:tal".into()))];
+        let moves = [Live::Changing(Changing::Login("claude:work".into()))];
         assert_eq!(home.live("s5"), moves);
         assert_eq!(home.live("s6"), [Live::Changing(Changing::Compacting)]);
         assert_eq!(home.live("s7"), [Live::Changing(Changing::Reopening)]);
@@ -1671,6 +1787,19 @@ mod tests {
         next.sessions.clear();
         home.apply(home.change_to(&next).unwrap()).unwrap();
         assert_eq!(home.live("s0"), []);
+    }
+
+    /// An open screen stays with its old program when Vapor is updated.
+    #[test]
+    fn a_screen_passes_over_what_only_a_newer_daemon_knows() {
+        let newer = serde_json::json!({"id": "s0", "live": [
+            {"changing": "sleeping"},
+            {"pull": {"number": 7, "state": "in_a_queue", "passed": 1, "checks": 2}},
+            "resting",
+            {"doing": "cargo test"},
+        ]});
+        let now: Now = serde_json::from_value(newer).unwrap();
+        assert_eq!(now.live, [Live::Doing("cargo test".into())]);
     }
 
     #[test]

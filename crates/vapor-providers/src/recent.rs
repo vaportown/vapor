@@ -11,11 +11,13 @@ mod claude;
 mod codex;
 mod doing;
 mod tail;
+mod tasks;
+mod workflows;
 
 use crate::claude_usage::strip_ansi;
 use crate::manager_turn::transcript;
 use doing::Calls;
-pub use doing::Doing;
+pub use doing::{Doing, command};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -23,10 +25,13 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tail::{LINE, Tail, Take};
+use tasks::Tasks;
 use vapor_core::followup::{is_question_reply, is_vapor_automated_prompt};
+use vapor_core::secrets::redact_secrets;
 use vapor_os::private_file::open_regular;
-use vapor_proto::home::{LineKind, MOMENTS, Moment, MomentKind, MomentLine, Secs};
+use vapor_proto::home::{LineKind, Live, MOMENTS, Moment, MomentKind, MomentLine, Secs};
 use vapor_proto::{AccountRecord, ProviderKind};
+use workflows::{Runs, Told};
 
 /// The most characters of a text, and of a line that came back or changed.
 const TEXT: usize = 4_000;
@@ -46,6 +51,8 @@ pub struct Record {
     take: Take,
     shelf: Shelf,
     rollouts: Option<SystemTime>,
+    runs: Option<Runs>,
+    antigravity: bool,
 }
 
 fn folder_changed(path: &Path) -> Option<SystemTime> {
@@ -73,12 +80,15 @@ impl Record {
         let rollouts = (login.provider == ProviderKind::Codex)
             .then(|| folder_changed(&path))
             .flatten();
+        let runs = (login.provider == ProviderKind::Claude).then(|| Runs::new(&path));
         let tail = Tail::new(path);
         Some(Self {
             tail,
             take,
             shelf,
             rollouts,
+            runs,
+            antigravity: login.provider == ProviderKind::Antigravity,
         })
     }
 
@@ -145,15 +155,37 @@ impl Record {
         self.shelf.calls.doing()
     }
 
+    /// How far the client's workflows are, the oldest first, or the agent in a list of its own.
+    pub fn steps(&mut self, now: SystemTime) -> Vec<Live> {
+        let told = &mut self.shelf.told;
+        let runs = self.runs.as_mut();
+        let mut steps = runs.map_or_else(Vec::new, |runs| runs.steps(&self.tail.path, told, now));
+        steps.extend(self.shelf.list.clone());
+        steps
+    }
+
+    /// How many commands run beside the turn, when the record says so. That is Antigravity's.
+    pub fn beside(&mut self) -> u32 {
+        if self.antigravity {
+            self.shelf.tasks.count(&self.tail.path)
+        } else {
+            0
+        }
+    }
+
     /// Whether the next deep look goes further back. What it finds stands before these moments.
     pub fn more(&self) -> bool {
         self.tail.more()
     }
 
-    /// The newest moments, oldest first.
-    pub fn moments(&self) -> impl Iterator<Item = Moment> {
-        self.shelf.entries.iter().map(|entry| {
-            let moment = &entry.moment;
+    /// The newest moments, oldest first. Anybody can look over the person's shoulder, so their
+    /// passwords and keys are replaced, once in each text.
+    pub fn moments(&mut self) -> Vec<Moment> {
+        let entries = self.shelf.entries.iter_mut().map(|entry| {
+            let moment = &mut entry.moment;
+            if !std::mem::replace(&mut entry.public, true) {
+                hide_secrets(moment);
+            }
             if !moment.open {
                 return moment.clone();
             }
@@ -165,7 +197,8 @@ impl Record {
                 removed: None,
                 ..*moment
             }
-        })
+        });
+        entries.collect()
     }
 }
 
@@ -174,6 +207,10 @@ impl Record {
 struct Shelf {
     entries: VecDeque<Entry>,
     calls: Calls,
+    told: Told,
+    /// The agent's own list of steps, and the commands that it left in the background.
+    list: Option<Live>,
+    tasks: Tasks,
     /// When the row was written that is being read.
     now: Secs,
     changed: bool,
@@ -185,6 +222,8 @@ struct Entry {
     /// The call behind the moment. Its result names the same one.
     call: String,
     moment: Moment,
+    /// Whether a screen can have it as it is. A new or changed one can hold a secret.
+    public: bool,
 }
 
 /// Keep the brief or task from a mission opening, before a long log can crowd it out.
@@ -227,6 +266,7 @@ impl Shelf {
                 added: None,
                 removed: None,
             },
+            public: false,
         });
         let last = self.entries.len() - 1;
         &mut self.entries[last]
@@ -239,7 +279,8 @@ impl Shelf {
         if entry.moment.open && !finished {
             return None;
         }
-        (self.changed, entry.moment.open) = (true, false);
+        self.changed = true;
+        (entry.moment.open, entry.public) = (false, false);
         Some(&mut entry.moment)
     }
 
@@ -292,6 +333,17 @@ impl Shelf {
         let newest = self.entries.iter().rev().take(MOMENTS);
         let kept = newest.take_while(fits).count();
         self.entries.drain(..self.entries.len() - kept);
+    }
+}
+
+/// Puts `[redacted]` in place of what looks like a secret. A private key takes several lines, so
+/// all of them are looked at together.
+fn hide_secrets(moment: &mut Moment) {
+    moment.text = redact_secrets(&moment.text);
+    let lines: Vec<_> = moment.lines.iter().map(|line| &line.text[..]).collect();
+    let lines = redact_secrets(&lines.join("\n"));
+    for (line, text) in moment.lines.iter_mut().zip(lines.split('\n')) {
+        text.clone_into(&mut line.text);
     }
 }
 
@@ -395,6 +447,10 @@ fn clean(text: &str, most: usize) -> String {
         out.push('\n');
     }
     out.truncate(out.trim_end().len());
+    if out.chars().nth(most).is_some() {
+        // Half a key is harder to recognize than a whole one.
+        out = redact_secrets(&out);
+    }
     if let Some((end, _)) = out.char_indices().nth(most) {
         out.truncate(end);
         out.push('…');

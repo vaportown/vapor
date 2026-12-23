@@ -14,26 +14,30 @@ pub fn help_text() -> String {
         .join("\n");
     format!(
         "\
-vapor {VERSION} · subscription router and in-place PTY swap wrapper
+vapor {VERSION} · coding sessions and missions in Rex
 
 USAGE:
   vapor [--here]                          Open Vapor's screen
-      In Rex it has a group of its own, and `vapor` goes there from every pane. With
-      --here it opens in this pane.
-  vapor claude [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+      Vapor opens its own group in Rex. Use --here to stay in this terminal,
+      including over SSH.
+  vapor claude [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-  vapor codex [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+  vapor codex [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
-  vapor agy [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
+  vapor agy [--here] [--session <session-id>] [--no-auto-approve] [--no-auto-continue]
         [--no-auto-followup] [--no-primer] [--approvals <auto|review|off>] [args...]
+      Start a session in this Rex pane or, from another local terminal, in a
+      new Rex tab in the same folder. Use --here to stay in this terminal or
+      to work over SSH. Commands such as `vapor claude -p` run where you type them.
       Run `vapor harness ls` to see which logins are ready. At a usage limit, Vapor
       can claim a free reset or switch logins in the same pane. With switching off,
       the session waits for its own login. With switching on, Vapor can copy a
       Claude conversation to the new login. If you type while Claude asks about
       the copy, Vapor leaves the answer to you.
-      With --approvals auto, rules or a model can allow a tool request once.
-      With --approvals review, you decide with the judge's advice. With
-      --approvals off, you decide alone. Both flags also stop follow-ups.
+      With --approvals auto, the client, a fixed rule, or a model can approve
+      a request once. With --approvals review, you decide with the judge's
+      advice. With --approvals off, you decide alone. Both review and off
+      also stop follow-ups for this session.
       Set the mode in ~/.config/vapor/approvals.json or VAPOR_APPROVALS.
       For one session, --no-auto-approve or VAPOR_AUTO_APPROVE=0 leaves permission,
       folder, and copy questions to you. It also stops follow-ups.
@@ -47,59 +51,75 @@ USAGE:
       See or change what Vapor does by itself. Run outside an agent session.
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.
-      Switches apply to open sessions too. Model quality sets the default for
-      new sessions. --json prints the whole list.
-  vapor opencode [--model <organization/model> | --local [model]]
+      Switches apply to open sessions too. A client that already runs its own
+      reviewer keeps it until it exits. Model quality sets the default for new
+      sessions. --json prints the whole list.
+  vapor opencode [--here] [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
       OpenRouter bills per request. You review tools in OpenCode.
       These sessions run outside the subscription pool.
-  vapor opencode status [--json]          Check setup, pending reviews, and defaults
+  vapor opencode status [--json]          Check installation and OpenRouter setup
   vapor opencode setup [login|credits|local]   Request setup in a separate terminal
   vapor opencode install | login | logout | models   Set up OpenCode and connect OpenRouter
   vapor opencode usage | credits | budget <USD|off> | resolve   Manage credits and weekly spending
-  vapor dispatch --choice <auto|frontier|standard|light|family> [--ultra] [--prompt-stdin] [--json] [--host <host-id>] [--request-id <id> [--check-receipt]] [--project <p>] [--cwd <dir>] [-- <prompt...>]
-  vapor dispatch --provider <claude|codex|agy> --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
-      --person-prompt marks a new prompt you wrote. Requires --host and --prompt-stdin.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor dispatch --choice <choice> [--ultra] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] (--prompt-stdin | -- <prompt...>)
+  vapor dispatch --host <host-id> --request-id <id> [--check-receipt] --prompt-stdin [--json] [--project <p>] [--cwd <dir>]
+      Start a session on this computer. Use the first form inside an agent session.
+      Outside a session, --choice takes auto, frontier, standard, light, or
+      a model name such as opus.
+      For a receipt, use the local host ID and 32 lowercase hexadecimal digits
+      for --request-id. Add --provider or --choice to select a client or model.
+      --check-receipt checks an earlier request without starting a session.
+      --person-prompt marks a new prompt you wrote. It requires --host and --prompt-stdin.
   vapor guide                             Print the reference for agents in a Vapor session
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor notification --help               Read and answer what needs you on this host
   vapor msg send|reply --help             Ask a question or reply to another session on this host
-  vapor land [<number|url>] [--no-merge] [--wait]  Watch checks. Use --no-merge to skip merging, or --wait to wait.
+  vapor land [<number|url>] [--no-merge | --merge] [--wait]
+      A new watch requests a merge by default. Use --no-merge to watch checks
+      only. Add --wait to wait for the result in this terminal.
+      After approval, use `vapor land --merge <url>` with the full pull request URL.
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
   vapor mission --help                    Keep a piece of work going until it is done
   vapor search <query> [--project <name>]  Search session titles and summaries
   vapor event ls | show | tail | types    Read what happened on this host, in order
   vapor history auto-summaries (check|status|models|off|on --source claude|all --daily-fuel N --turn-fuel N [--model MODEL] [--effort LEVEL] [--if-host ID --if-revision N [--fallbacks LIST|none]])
-    LIST is a comma-separated subset of codex,agy,opencode in that order. Use --source all --model sonnet --effort low.
-    Approved helpers can read new turns when Sonnet is busy. Subscription fuel limits are estimates. OpenCode uses local Ollama.
+      To allow backup writers, use --source all --model sonnet --effort low.
+      LIST is a comma-separated subset of codex,agy,opencode in that order.
+      These helpers can read new turns when Sonnet is unavailable. OpenCode
+      uses local Ollama. Subscription fuel limits are estimates.
   vapor history chapters --query-stdin    Read chapters for a local session
   vapor history session-summaries --query-stdin  Read the latest chapter and turn for local sessions
   vapor trail [ARGS...]                   Run Vapor Trail on this machine
   vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor sessions                          List sessions
-  vapor sessions approve --help                  Read or change Vapor Approve for one session
+  vapor sessions approve --help           Read or change automatic approvals for one session
   vapor sessions resume [<session-id>... | <conversation-id>... | --all]
-      Resume Claude sessions lost to a crash or reboot, in their own Rex panes, where they
-      stopped. With no argument, list the sessions that can be resumed.
-      A Claude conversation id opens a conversation started outside Vapor in its own Rex
-      pane: the newest copy any Claude harness profile or ~/.claude keeps, in the folder
-      its transcript last recorded. Exit any client that runs it first.
-      Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same session ID.
-      For Codex, exit the client first. Run codex resume <conversation-id> in the original
-      Codex profile with the ID from Codex.
+      Use an ID from `vapor sessions` to reopen a closed session from any client
+      in Rex. If it has no saved conversation, find it in Closed on the Vapor
+      screen to review its request before starting again.
+      With no arguments, list only lost Claude sessions with a saved conversation.
+      --all reopens just those sessions.
+      You can also use a conversation ID that Vapor recorded, or a Claude
+      conversation ID from outside Vapor. Exit any client running it first.
+      For an outside Claude conversation, Vapor checks local Claude profiles
+      and ~/.claude, then opens the newest copy in its last recorded folder.
   vapor harness ls
   vapor harness add [--id <id>] --provider <claude|codex|agy> [--label <label>] [--config-dir <dir>] [--host <host>] [--email <email>] [--browser-profile <profile>]
+      Give an email or a label. Without --id, Vapor uses the email address
+      in --email or --label to make the ID. If the login already exists,
+      --label changes its label.
   vapor harness import
   vapor harness status
   vapor harness health [--provider <claude|codex|agy>] [--json]
-      Compare per-harness reliability, latency, and 7-day fuel yield.
+      Compare recent errors, response times, and seven days of fuel use by login.
   vapor harness resets [--harness <harness-id>] [--since <days>] [--json]
-      List usage window resets and reached limits per harness for the last 30 days (up to 400),
-      with how early each reset came and the average use before it.
+      List resets and limits by login, including early resets and average use
+      before a reset. The default is 30 days. Use --since for 1 to 400 days.
   vapor harness switch <harness-id>
-      Switch a host-exclusive login harness (such as Antigravity) to <harness-id> through its
-      Vapor Browser profile after active sessions on the slot finish.
+      To switch Antigravity logins, first finish sessions using the active
+      login. Vapor uses Vapor Browser if it needs to sign in.
   vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
   vapor harness rm <harness-id> [--force]
@@ -107,36 +127,40 @@ USAGE:
   vapor harness login <claude|codex|antigravity|harness-id>
                                           Add a login, or sign in to one again
   vapor harness renew <harness-id>
-      Renew a Claude Code sign-in before it expires: Vapor runs `claude auth login`,
-      opens the authorize page in the harness's Vapor Browser profile, and clicks
-      Authorize when the page shows the harness's own email. With Renew sign-ins on,
-      Vapor tries a week before the latest end date or a day before the earliest,
-      whichever comes first. See
+      On a Mac with Vapor Browser, renew a Claude Code sign-in before it expires.
+      Vapor runs `claude auth login` and can click Authorize in the matching
+      browser profile. With Renew sign-ins on, Vapor tries a week before the
+      latest end date or a day before the earliest, whichever comes first.
+      See the sign-in checks and requirements at
       https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
   vapor daemon start | restart [--force] | stop | uninstall | status
-      macOS LaunchAgent, or a systemd user service on Linux. Restart needs --force if
-      sessions or jobs are active or the managed service cannot confirm it is idle.
+      The daemon runs as a LaunchAgent on macOS or a systemd user service on Linux.
+      Sessions keep running through a restart. If the daemon has jobs in progress
+      or can't confirm it is idle, --force restarts it anyway and can interrupt those jobs.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
-      Install the newest signed release beside this one and switch to it (alias: self-update)
+      Install a signed release. Use --check to look for updates without installing.
+      --rollback returns to a previous release and pauses automatic installs.
   vapor rex status
   vapor rex key                           Print the lines that make Cmd+J go to the screen
   vapor rex open                          Open the screen in Rex, and print its group's ID
   vapor rex recovery on [--continue]
-      Reopen saved conversations when Rex restarts. Add the printed rule to Rex's init.lua.
-      With --continue, ask a client to finish a turn interrupted while it was working.
+      Add the printed rule to Rex's init.lua and run `rex config reload`.
+      New sessions can then reopen saved conversations when Rex restarts.
+      With --continue, ask the client to finish an interrupted turn if retries are on.
   vapor rex recovery off
       Revoke saved recoveries and stop recording new ones.
   vapor doctor [--json]                   Check services, logins, and settings files
   vapor doctor codex [--json]              Check for the Codex helper without running it
   vapor telemetry [status | enable | disable | reset]
-      Usage data and crash reports, on by default in release builds after a one-time
-      notice. Off with `vapor telemetry disable`, DO_NOT_TRACK=1, or CI. See README.
+      Official releases send usage data and crash reports after a one-time notice.
+      Use `vapor telemetry disable` to turn both off. Vapor also skips them
+      when DO_NOT_TRACK=1 or CI is set.
   vapor completions <bash|zsh|fish>         Print shell completion script for bash, zsh, or fish
   vapor --help | --version
 
 ENVIRONMENT:
-  VAPOR_DAEMON_URL   vapord URL (default: http://127.0.0.1:7845, or unix:///path/to/vapord.sock)
+  VAPOR_DAEMON_URL   Local daemon URL (default: http://127.0.0.1:7845) or unix:///path/to/vapord.sock
   VAPOR_BROWSER_URL  vapor-browser URL (default: http://127.0.0.1:7846)"
     )
 }

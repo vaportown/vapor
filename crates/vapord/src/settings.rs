@@ -281,6 +281,17 @@ pub(crate) fn report(state: &DaemonState) {
     Current::new(state).report();
 }
 
+/// A refusal in either file wins, including after an interrupted save.
+pub(crate) fn restore_client_limit(state: &DaemonState) {
+    let current = Current::new(state);
+    let allowed = current
+        .saved()
+        .is_ok_and(|file| file.other_clients.unwrap_or(true));
+    if !allowed {
+        state.usage_notes().keep_same_client(true);
+    }
+}
+
 pub(crate) fn read(state: &DaemonState) -> Settings {
     list(&Current::new(state))
 }
@@ -368,6 +379,19 @@ fn prepare(
     let state = current.state;
     let mut changes = Changes::default();
     let mut fields = None;
+    // Keep a refusal inherited from an older pool even though this switch
+    // isn't on the first screen. A retry can also finish a partial save.
+    let other_clients = to
+        .get(&Setting::OtherClients)
+        .copied()
+        .or_else(|| (confirm && state.usage_notes().same_client()).then_some(false));
+    if let Some(on) = other_clients {
+        let before = current.saved().map_err(failed)?;
+        if before.other_clients.unwrap_or(true) != on {
+            let file = changes.saved.get_or_insert_with(|| before.clone());
+            file.other_clients = Some(on);
+        }
+    }
     for (setting, on) in to {
         if let Some(why) = disabled_by(setting, current.env) {
             if on {
@@ -805,6 +829,7 @@ mod tests {
             effort,
             ultra: false,
             folder: None,
+            login: None,
         };
         let sonnet = start(Target::Model(Family::Sonnet), Some(Effort::Low));
         models::set_default(&state, sonnet).await.unwrap();
@@ -940,6 +965,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_kept_when_0_7_85_rewrites_the_pool_without_policy() {
+        let dir = crate::TempDir::new("settings-rollback");
+        let mut state = daemon(&dir);
+        let pool = state.state_path().unwrap().to_owned();
+        for on in [false, true] {
+            set(&state, [(OtherClients, on)].into(), false)
+                .await
+                .unwrap();
+            drop(state);
+
+            // The old daemon writes just the snapshot when it saves a login.
+            let snapshot = crate::state::load_snapshot(&pool).unwrap();
+            save_snapshot_atomic(&pool, &snapshot).unwrap();
+            state = daemon(&dir);
+            assert_eq!(read(&state).row(OtherClients).unwrap().on, on);
+            assert_eq!(state.usage_notes().same_client(), !on);
+
+            // A running wrapper also looks in the next pool the daemon writes.
+            state.persist().await.unwrap();
+            let file: Value = serde_json::from_slice(&fs::read(&pool).unwrap()).unwrap();
+            assert_eq!(file["policy"]["allow_cross_provider"], on);
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_kept_after_retrying_an_interrupted_save() {
+        let dir = crate::TempDir::new("settings-retry-pool");
+        let state = daemon(&dir);
+        // The pool write finished before the service stopped.
+        usage::set_same_client(&state, true).await.unwrap();
+        drop(state);
+        let again = daemon(&dir);
+        assert!(!is_on(&again, OtherClients));
+        set(&again, [(OtherClients, false)].into(), false)
+            .await
+            .unwrap();
+        let pool = again.state_path().unwrap().to_owned();
+        drop(again);
+        fs::remove_file(pool).unwrap();
+        assert!(!is_on(&daemon(&dir), OtherClients));
+    }
+
+    #[tokio::test]
     async fn settings_kept_after_confirming_the_choices_from_0_7_85() {
         for mode in ["review", "off"] {
             let dir = crate::TempDir::new("settings-upgrade");
@@ -978,7 +1046,10 @@ mod tests {
             assert!(after.confirmed);
             assert_eq!(after.rows, first.rows);
             assert_eq!(fs::read_to_string(approvals).unwrap(), original);
-            assert_eq!(fs::read_to_string(pool).unwrap(), stored);
+            assert_eq!(fs::read_to_string(&pool).unwrap(), stored);
+            let snapshot = crate::state::load_snapshot(&pool).unwrap();
+            save_snapshot_atomic(&pool, &snapshot).unwrap();
+            assert!(!is_on(&daemon(&dir), OtherClients));
             let db = again.vapor_store().unwrap();
             let summary = db.auto_summary_status(&again.host_id().0, 2).unwrap();
             assert_eq!(summary.revision(), before.revision());

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use vapor_core::RoutingPolicy;
 use vapor_core::landing::Bucket::{Fail, Pass, Pending};
 use vapor_core::landing::{Bucket, Check, CommitChecks, LandingState, PrState, PrView};
+use vapor_proto::SessionId;
 use vapor_store::landings::{LandingSave, NewLanding};
 
 const URL: &str = "https://github.com/o/r/pull/7";
@@ -168,6 +169,16 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
             [Pending, Pending],
             line(Checking, 0, 2),
         ),
+        (
+            |pull| pull.conflicting = true,
+            [Pass, Pending],
+            line(Conflicting, 1, 2),
+        ),
+        (
+            |pull| pull.conflicting = false,
+            [Pass, Pending],
+            line(Checking, 1, 2),
+        ),
         (same, [Pass, Pass], line(Ready, 2, 2)),
         (
             |pull| pull.state = PrState::Closed,
@@ -210,6 +221,20 @@ fn one_that_goes_on_comes_before_one_that_ended() {
     // Vapor stopped watching it. The one that ended last says more.
     step(&state, "l2", "abandoned", r#"{"detail":"cancelled"}"#, 300);
     assert_eq!(shown(), Some((1, PullState::Merged)));
+}
+
+#[tokio::test]
+async fn a_new_conversation_leaves_the_pull_request_of_the_one_before() {
+    let state = daemon();
+    let mut a = task("a");
+    a.session_id = Some(SessionId("wrapper".into()));
+    a.facets.insert(LANDING_FACET.into(), json!({}));
+    state.hold_tasks().upsert(a);
+    lands(&state, "l1", 1, "{}", 100);
+    let mut pulls = Pulls::default();
+    assert!(pulls.read(&state, "a").is_some());
+    state.reset_session_inbox("wrapper").unwrap();
+    assert_eq!(pulls.read(&state, "a"), None);
 }
 
 #[test]

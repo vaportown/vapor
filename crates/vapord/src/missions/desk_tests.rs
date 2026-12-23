@@ -301,6 +301,7 @@ fn chat(mission: &str, key: &str) -> NewSession {
         effort: None,
         ultra: false,
         folder: "/".into(),
+        login: None,
         mission: Some((mission.into(), Role::Chat)),
     }
 }
@@ -826,6 +827,43 @@ fn a_turn_that_reaches_a_limit_runs_again_on_the_other_login() {
     let (mission, manager) = bed.mission(&id);
     assert_eq!(mission.status_line, "Looked at it.");
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));
+}
+
+#[test]
+fn what_every_turn_of_the_manager_used_counts_for_the_mission() {
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let sums = |bed: &Bed| {
+        let days = bed.db().used_days(&id).unwrap();
+        assert!(days.iter().all(|day| day.client == "claude"));
+        let tokens = days.iter().fold([0; 5], |mut all, day| {
+            all.iter_mut()
+                .zip(day.tokens)
+                .for_each(|(all, n)| *all += n);
+            all
+        });
+        (tokens, days.iter().map(|day| day.unknown).sum::<u64>())
+    };
+    let looked = |next| says("Looked at it.", next, json!([]));
+    let told = |next| {
+        let usage =
+            json!({"input_tokens": 900, "cache_read_input_tokens": 70, "output_tokens": 40});
+        let end = "\"type\":\"result\"";
+        looked(next).replace(end, &format!("\"usage\":{usage},{end}"))
+    };
+    // The first login is at its limit, so that run used nothing.
+    let limit = ends_with(&json!("You've hit your limit · resets 5pm"));
+    bed.clients([limit, told(T0 + DAY)]);
+    bed.wait(120);
+    assert_eq!(sums(&bed), ([900, 70, 0, 0, 40], 0));
+    bed.clients([told(T0 + 2 * DAY)]);
+    bed.wait(DAY);
+    assert_eq!(sums(&bed), ([1_800, 140, 0, 0, 80], 0));
+    // This one doesn't say what it used, so nobody knows.
+    bed.clients([looked(T0 + 3 * DAY)]);
+    bed.wait(DAY);
+    assert_eq!(sums(&bed), ([1_800, 140, 0, 0, 80], 1));
+    assert_eq!(bed.turns().len(), 4);
 }
 
 // [missions.turn]
@@ -2094,6 +2132,7 @@ fn a_worker_without_a_level_runs_at_the_persons_level() {
         effort: Some(Effort::Max),
         ultra: false,
         folder: None,
+        login: None,
     };
     let saved = crate::home::models::set_default(&bed.stand.state, best);
     bed.stand.tokio.block_on(saved).unwrap();
@@ -2116,6 +2155,7 @@ fn a_worker_inherits_ultra_only_from_the_mission() {
             effort: Some(Effort::Max),
             ultra: !on,
             folder: None,
+            login: None,
         };
         let save = crate::home::models::set_default(&bed.stand.state, saved);
         bed.stand.tokio.block_on(save).unwrap();

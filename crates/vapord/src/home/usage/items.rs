@@ -42,6 +42,8 @@ struct Item {
 /// Brings these items up to date after a pass over the logins, or after a change of one.
 pub(crate) fn refresh(state: &DaemonState) {
     let state = state.clone();
+    let files = state.clone();
+    crate::spawn_background(async move { super::files::look(&files).await });
     crate::spawn_background(crate::blocking::run(move || {
         if let Err(error) = look(&state, DaemonState::now_secs()) {
             eprintln!("vapord: could not bring the queue's items about usage up to date: {error}");
@@ -178,7 +180,6 @@ fn empty(state: &DaemonState, logins: &[AccountRecord], told: bool, now: Secs) -
     let Outlook::Empty { resets, to_claim } = read(state).outlook else {
         return None;
     };
-    // A manager can also run on a ready login whose first reading hasn't arrived.
     let super::ManagerRoom::Empty { until: managers } =
         super::room_for_manager(logins, state.host_id(), &[], 0, now)
     else {
@@ -266,6 +267,7 @@ pub(crate) fn sign_in_needed(state: &DaemonState, login: &AccountRecord) {
 
 /// The person answered an item.
 pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
+    super::files::answered(state, key, action);
     if action != YES {
         return;
     }
@@ -704,11 +706,14 @@ mod tests {
         look(&state, now).unwrap();
         assert!(texts(&state).iter().any(|s| s.contains("missions wait")));
 
-        let mut unread = login("codex:other", 0, 0);
-        unread.usage = None;
-        state.upsert_account(unread).await.unwrap();
-        look(&state, now).unwrap();
-        assert!(texts(&state).is_empty(), "a manager can use the new login");
+        let mut other = login("codex:other", 0, 0);
+        for (usage, waits) in [(None, true), (Some(week(now, 10, reset)), false)] {
+            other.usage = usage;
+            state.upsert_account(other.clone()).await.unwrap();
+            look(&state, now).unwrap();
+            // Until its first reading, each token of the new login may cost money.
+            assert_ne!(texts(&state).is_empty(), waits);
+        }
     }
 
     // Finding 4. [missions.wait] [missions.reserve]
@@ -752,6 +757,29 @@ mod tests {
         assert_eq!(moment(at, at - 60), "11:38am");
         assert_eq!(moment(at, at - DAY), "Wed 11:38am");
         assert_eq!(moment(at, at - 8 * DAY), "16 Dec");
+    }
+
+    /// One item speaks for the sessions that go on by themselves, and only for those.
+    #[tokio::test]
+    async fn a_session_that_keeps_its_login_stays_in_the_queue_while_no_login_has_room() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let mut row = with(week(now, 100, now + 2 * HOUR));
+        row.id.0 = "codex:a".into();
+        state.upsert_account(row).await.unwrap();
+        look(&state, now).unwrap();
+        let kept = format!("Usage limit reached. {}", vapor_proto::KEPT_BY_TEXT);
+        for (id, message) in [("waits", "Usage limit reached."), ("kept", kept.as_str())] {
+            let mut task = task(id);
+            task.attention = Some(TaskAttention {
+                kind: AttentionKind::Limit,
+                message: message.into(),
+                since_secs: 1,
+            });
+            state.hold_tasks().upsert(task.clone());
+            crate::notifications_v2::session_changed(&state, &task);
+        }
+        assert_eq!(texts(&state), [kept]);
     }
 
     // [missions.wait]

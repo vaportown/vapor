@@ -1,0 +1,169 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+//! What goes on in a session, in the row under its title.
+//!
+//! There is always something true to say, so the row never comes or goes while a session works.
+//! What it does comes first. While nobody knows that, its folder and its branch stand there. At
+//! rest it says what it did last.
+
+use crate::fit::{self, Token};
+use crate::tiles::{doing, folder};
+use crate::view::{CellWidth, Cx, Line, Tone};
+use vapor_proto::home::{Changing, Home, Live, PullState, Session, SessionState};
+
+/// Cells that words of any length keep before the others give way.
+const LEAST: usize = 24;
+
+/// Words of any length, which are cut only when nothing else can give way.
+fn words(text: &str) -> Token {
+    Token::title(Tone::Dim, text, text.width().min(LEAST))
+}
+
+/// The row in this many cells. It is quiet, so that a change in it never holds up an answer.
+pub(crate) fn line(session: &Session, home: &Home, cx: &Cx, width: u16) -> Line {
+    let live = home.live(&session.id);
+    if let Some(change) = change(live, home) {
+        return fit::line(vec![change], Vec::new(), width);
+    }
+    let (left, right) = match session.state {
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => {
+            (vec![words(&doing(session, home, cx))], Vec::new())
+        }
+        SessionState::Working => now(session, live),
+        SessionState::Done | SessionState::Closed => {
+            let mut left = pulls(live);
+            if !session.summary.is_empty() {
+                left.push(words(&session.summary));
+            }
+            (left, Vec::new())
+        }
+    };
+    let left = if left.is_empty() {
+        place(session)
+    } else {
+        left
+    };
+    fit::line(left, right, width)
+}
+
+/// The same in a tile, which has another row for the summary. So the summary keeps its place
+/// while the words above it change.
+pub(crate) fn above(session: &Session, home: &Home, width: u16) -> Option<Line> {
+    let live = home.live(&session.id);
+    if let Some(change) = change(live, home) {
+        return Some(fit::line(vec![change], Vec::new(), width));
+    }
+    let (left, right) = match session.state {
+        SessionState::Working => now(session, live),
+        SessionState::Done | SessionState::Closed => (pulls(live), Vec::new()),
+        SessionState::NeedsYou | SessionState::WaitingForUsage { .. } => return None,
+    };
+    (!left.is_empty()).then(|| fit::line(left, right, width))
+}
+
+/// A pull request goes on, or ends, after the session has stopped.
+fn pulls(live: &[Live]) -> Vec<Token> {
+    let pulls = live.iter().filter(|live| matches!(live, Live::Pull { .. }));
+    pulls.flat_map(|live| told(live, 0)).collect()
+}
+
+/// A change of the session itself stands alone, in every state. One that stopped at a limit still
+/// waits for usage while it moves to another login.
+fn change(live: &[Live], home: &Home) -> Option<Token> {
+    live.iter().find_map(|live| match live {
+        Live::Changing(change) => Some(words(&changing(change, home))),
+        _ => None,
+    })
+}
+
+/// What the client and the daemon say now.
+fn now(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
+    let mut left: Vec<Token> = Vec::new();
+    let mut right = Vec::new();
+    for live in live {
+        match live {
+            Live::Beside(0) => {}
+            Live::Beside(count) => right.push(
+                Token::new(Tone::Dim, format!("{count} in the background"))
+                    .or(2, format!("{count} bg"))
+                    .or(6, ""),
+            ),
+            live => left.extend(told(live, left.len())),
+        }
+    }
+    if left.is_empty() {
+        left = place(session);
+    } else if let Some(branch) = &session.branch {
+        left.push(Token::new(Tone::Dim, branch).or(1, ""));
+    }
+    (left, right)
+}
+
+/// One of the things that go on, as the nth word of the row. The first one stays longest.
+fn told(live: &Live, nth: usize) -> Option<Token> {
+    let gone = if nth == 0 { 9 } else { 5 };
+    match live {
+        Live::Steps { name, done, of } => {
+            let count = format!("{done}/{of}");
+            let word = Token::new(Tone::Dim, format!("{name} {count}"));
+            Some(if nth == 0 {
+                word.or(8, count)
+            } else {
+                word.or(gone, "")
+            })
+        }
+        Live::Pull {
+            number,
+            state,
+            passed,
+            checks,
+        } => {
+            let (long, short) = match state {
+                PullState::Checking if *checks == 0 => (String::new(), String::new()),
+                PullState::Checking => (
+                    format!(" checks {passed}/{checks}"),
+                    format!(" {passed}/{checks}"),
+                ),
+                PullState::Ready => (" checks passed".into(), " ✓".into()),
+                PullState::Failed => (" checks failed".into(), " ✗".into()),
+                PullState::Conflicting => (" has conflicts".into(), " ✗".into()),
+                PullState::Merged => (" merged".into(), " merged".into()),
+                PullState::ClosedUnmerged => (" closed".into(), " closed".into()),
+            };
+            // Nobody checks or merges it until somebody has resolved them.
+            let tone = match state {
+                PullState::Conflicting => Tone::Caution,
+                _ => Tone::Dim,
+            };
+            let word = Token::new(tone, format!("PR #{number}{long}"));
+            let word = word.or(3, format!("#{number}{short}"));
+            Some(if nth == 0 { word } else { word.or(7, "") })
+        }
+        Live::Doing(what) => Some(words(what)),
+        Live::Changing(_) | Live::Beside(_) => None,
+    }
+}
+
+pub(crate) fn changing(change: &Changing, home: &Home) -> String {
+    match change {
+        Changing::Login(id) => {
+            let login = home.usage.logins.iter().find(|login| login.id == *id);
+            let name = login.map(|login| &*login.name);
+            format!("Switching to {}", name.unwrap_or("another login"))
+        }
+        Changing::Compacting => "Compacting its conversation".into(),
+        Changing::Reopening => "Reopening".into(),
+    }
+}
+
+fn place(session: &Session) -> Vec<Token> {
+    let folder = words(&folder(&session.folder));
+    let branch = session.branch.iter();
+    let branch = branch.map(|branch| Token::new(Tone::Dim, branch).or(1, ""));
+    std::iter::once(folder).chain(branch).collect()
+}
+
+#[cfg(test)]
+#[path = "doing_tests.rs"]
+mod tests;

@@ -7,6 +7,7 @@
 //! feed, requests, and the disk each have a thread of their own. With nothing to do it sleeps
 //! until the next minute, when the ages on screen change, or until a part has something new.
 
+use crate::files::Files;
 use crate::first_run::{Computer, FirstRun};
 use crate::guard::Tty;
 use crate::keys::{Input, Parser};
@@ -159,6 +160,11 @@ impl FolderReader {
             check: None,
             next: Arc::default(),
         }
+    }
+
+    /// The names of the files in this folder, read on a thread of their own.
+    pub(crate) fn files(&self, folder: &str) -> Files {
+        Files::with_wake(folder, self.wake.clone())
     }
 
     pub(crate) fn lookup(&mut self, path: String) -> Arc<OnceLock<String>> {
@@ -1400,7 +1406,11 @@ mod tests {
         let third = play_with(&options, vec![(100, Event::Daemon(0, reply))], 501);
         assert_eq!(third.requests, first.requests);
         let saved = Saved::read(&path).unwrap();
-        assert!(!saved.parts["prompt"].to_string().contains("finish this"));
+        // Only Up brings it back.
+        let mut prompt = saved.parts["prompt"].clone();
+        let sent = prompt["history"].take();
+        assert!(sent.to_string().contains("finish this"));
+        assert!(!prompt.to_string().contains("finish this"));
         assert!(
             play_with(&options, vec![(500, Event::bytes(b"\r"))], 501)
                 .requests
@@ -2139,9 +2149,10 @@ mod tests {
                 (100, Event::Daemon(1, FromDaemon::Event(home))),
                 keys((10_000, "\x1b[Z")),
                 keys((11_000, "\x13")),
+                // The first request asks what goes on in the session in view.
                 (
                     11_010,
-                    Event::Daemon(0, FromDaemon::Reply(1, HomeReply::Done)),
+                    Event::Daemon(0, FromDaemon::Reply(2, HomeReply::Done)),
                 ),
             ];
             events.extend(last.iter().copied().map(keys));
@@ -2151,7 +2162,7 @@ mod tests {
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
-        assert!(shown.contains("Claude  Opus  max  Ultra"), "{shown}");
+        assert!(shown.contains("Claude · Opus 5.6 · max  Ultra"), "{shown}");
     }
 
     #[test]
@@ -2236,9 +2247,9 @@ mod tests {
                 (5_000, Event::bytes(b"\x1b[B")),
                 (6_000, Event::bytes(b"\r")),
             ];
-            play(events, until).shown.contains("3 more need you")
+            play(events, until).shown.contains("NEEDS YOU · 4")
         };
-        // Enter leaves two more at once. No reply comes, and no further key.
+        // Enter leaves three at once. No reply comes, and no further key.
         assert_eq!(
             [5_999, 6_001, 15_999, 16_001].map(shown),
             [true, false, false, true]

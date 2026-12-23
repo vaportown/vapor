@@ -487,9 +487,19 @@ impl LocalPoolStore {
 
     fn save_account(
         &self,
-        mut account: AccountRecord,
+        account: AccountRecord,
         edit: AccountEdit,
     ) -> Result<AccountRecord, String> {
+        let relabel = !matches!(edit, AccountEdit::Add);
+        self.save_login(account, edit, relabel).map(|(row, _)| row)
+    }
+
+    fn save_login(
+        &self,
+        mut account: AccountRecord,
+        edit: AccountEdit,
+        relabel: bool,
+    ) -> Result<(AccountRecord, bool), String> {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
@@ -502,7 +512,13 @@ impl LocalPoolStore {
             if let Addition::Existing(saved) =
                 prepare_add(&mut guard.ledger, &mut account, host.as_ref())
             {
-                return Ok(saved);
+                if !relabel || account.label == saved.label {
+                    return Ok((saved, false));
+                }
+                account = AccountRecord {
+                    label: account.label,
+                    ..saved
+                };
             }
         } else if matches!(edit, AccountEdit::SignIn)
             && let Some(live) = guard.ledger.get_account(&account.id)
@@ -514,9 +530,13 @@ impl LocalPoolStore {
             account.readiness.clone_from(&live.readiness);
         }
         let id = account.id.clone();
+        let added = guard.ledger.get_account(&id).is_none();
         if let Some(saved) = guard.ledger.get_account(&id)
             && saved.provider == account.provider
         {
+            if !relabel {
+                account.label.clone_from(&saved.label);
+            }
             account.keep_sharing_of(saved);
         }
         guard.ledger.upsert_account(account);
@@ -531,7 +551,7 @@ impl LocalPoolStore {
             guard.ledger = previous;
             return Err(why);
         }
-        Ok(stored)
+        Ok((stored, added))
     }
 
     /// Insert-only import of discovered accounts into the local pool.
@@ -1099,6 +1119,32 @@ impl VaporClient {
         let wait = Duration::from_secs(30);
         self.change_login("POST", "/v1/accounts/new", Some(&body), wait)
             .await
+    }
+
+    /// Only an explicit label in `harness add` renames a matching login.
+    pub(crate) async fn add_from_command(
+        &self,
+        account: &AccountRecord,
+        allocate: bool,
+        relabel: bool,
+    ) -> Result<(AccountRecord, bool), String> {
+        if let Some(pool) = self.pool_file().await {
+            let edit = if allocate {
+                AccountEdit::Add
+            } else {
+                AccountEdit::SignIn
+            };
+            return pool.save_login(account.clone(), edit, relabel);
+        }
+        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        let path = format!("/v1/accounts/add?allocate={allocate}&relabel={relabel}");
+        let (status, reply) = self
+            .send_login("POST", &path, Some(&body), Duration::from_secs(30))
+            .await?;
+        if matches!(status, 404 | 405) {
+            return Err("Vapor's service is older than this command. Restart it with `vapor daemon restart`.".into());
+        }
+        Ok((changed_login(status, &reply)?, status == 201))
     }
 
     /// Finds the logins on this computer and adds the new ones (`POST /v1/accounts/import`).
@@ -1932,6 +1978,26 @@ impl VaporClient {
         Ok(message)
     }
 
+    /// Says what the session's terminal shows of its work (`PUT /v1/sessions/{id}/sight`). An
+    /// error means that it is worth another try.
+    pub(crate) async fn tell_sight(
+        &self,
+        session: &str,
+        sight: &vapor_proto::home::Sight,
+    ) -> Result<(), String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(());
+        };
+        let path = format!("/v1/sessions/{}/sight", encode_path_segment(session));
+        let body =
+            serde_json::to_vec(sight).map_err(|e| format!("failed to serialize a sight: {e}"))?;
+        // An older daemon has no place for it and answers 404.
+        match self.req_async(ep, "PUT", &path, Some(&body)).await?.status {
+            status @ 500.. => Err(format!("vapord sight returned HTTP {status}")),
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
     /// against the local daemon's guarded endpoint, safety floor, and warm mid-tier judge.
     pub async fn evaluate_approve_hook(
@@ -2446,7 +2512,7 @@ fn local_dispatch_endpoint() -> Result<(DaemonEndpoint, String), String> {
 }
 
 /// Whether this program runs in a session: its wrapper sets some of these.
-fn in_a_session() -> bool {
+pub(crate) fn in_a_session() -> bool {
     [
         crate::swap::SESSION_ID_ENV,
         SESSION_TOKEN_ENV,

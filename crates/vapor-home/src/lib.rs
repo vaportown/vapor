@@ -36,6 +36,8 @@ pub mod theme;
 pub mod sample;
 
 // The parts, from top to bottom.
+pub mod chooser;
+pub mod ends;
 pub mod files;
 pub mod history;
 pub mod names;
@@ -45,6 +47,7 @@ pub mod voice;
 
 pub mod queue;
 
+pub mod doing;
 pub mod find;
 pub mod sessions;
 pub mod tiles;

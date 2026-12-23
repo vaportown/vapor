@@ -4,6 +4,7 @@
 //! What is left on each login, the forecast, and login maintenance.
 
 mod acts;
+mod files;
 pub(crate) mod items;
 mod rows;
 
@@ -42,7 +43,11 @@ pub(crate) struct Notes {
     pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
+    /// One look at the logins' files at a time, and none between an answer and its record.
+    files: tokio::sync::Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
+    /// Since when each claim that is under way runs.
+    claims: Mutex<BTreeMap<AccountId, Secs>>,
     /// What was changed last about each login, or nothing until the event log has been read.
     changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
@@ -80,6 +85,10 @@ impl Notes {
     /// Returns what it was before.
     pub(crate) fn keep_same_client(&self, on: bool) -> bool {
         self.same_client.swap(on, Ordering::Relaxed)
+    }
+
+    pub(crate) fn claims(&self) -> MutexGuard<'_, BTreeMap<AccountId, Secs>> {
+        lock(&self.claims)
     }
 
     /// Codex names them with each reading. Claude's come from claude.ai.
@@ -192,6 +201,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             journal,
             changed: changes(state),
             claims: state.claims_resets(),
+            switches: crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins),
             reserve: crate::missions::any_active(state),
         }
     });
@@ -206,6 +216,11 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             let mut usage = facts.read(&history.unwrap_or_default(), now);
             let said = last.as_ref().map(|last| last.usage.outlook);
             usage.outlook = steady(said, usage.outlook, now);
+            for new in &mut usage.clients {
+                let mut before = last.iter().flat_map(|last| &last.usage.clients);
+                let said = before.find(|old| old.client == new.client);
+                new.outlook = steady(said.map(|old| old.outlook), new.outlook, now);
+            }
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -229,6 +244,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             return Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
+                clients: Vec::new(),
                 curve: None,
             };
         }
@@ -361,6 +377,12 @@ pub(crate) async fn manager_room(
     room_for_manager(&rows, state.host_id(), avoid, repairs, now)
 }
 
+/// A login that is signed in and shows no limit is billed for each token.
+fn per_token(row: &AccountRecord) -> bool {
+    let limit = |usage: &UsageSnapshot| usage.five_hour.is_some() || usage.weekly.is_some();
+    row.readiness == AccountReadiness::Ready && !row.usage.as_ref().is_some_and(limit)
+}
+
 fn room_for_manager(
     rows: &[AccountRecord],
     host: &HostId,
@@ -368,22 +390,28 @@ fn room_for_manager(
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    let runs = |row: &&AccountRecord| {
+        let client = model_cache::client(row.provider);
+        crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()
+    };
+    // Nobody presses Enter for a manager's turn. So it costs money only where the person has
+    // no other login for it, not even one that is signed out.
+    let only = rows.iter().filter(runs).all(per_token);
+    let rows = || rows.iter().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
         manager_model(client, repairs)
             .map_or(Room::NoLogin, |model| model_cache::room(row, model, now))
     };
     let spare = |row: &AccountRecord| leaves_reserve(row, &[], now);
-    let first = rows
-        .iter()
+    let first = rows()
         .filter(|row| crate::trail::local_ready(row, host, now) && room(row) == Room::Ready)
         .min_by_key(|row| (avoid.contains(&row.id), !spare(row), rank_key(row, now)));
     match first {
         Some(row) if spare(row) => ManagerRoom::Free(row.id.clone()),
         Some(row) => ManagerRoom::Reserve(row.id.clone()),
         None => {
-            let first = rows
-                .iter()
+            let first = rows()
                 .filter_map(|row| room_again(row, room(row), now))
                 .min();
             let known = first.filter(|(_, is_a_guess)| !is_a_guess);
@@ -743,6 +771,37 @@ mod tests {
         assert_eq!(room(&[full], &[]), ManagerRoom::Empty { until });
     }
 
+    // [missions.wait] A login that has never shown a limit is billed for each token.
+    #[test]
+    fn a_manager_leaves_a_login_without_a_limit_to_the_person() {
+        // Claude Code says that such a login has no limits. Codex answers without any.
+        let mut silent = login("silent", 0, 0);
+        silent.usage = None;
+        let mut bare = login("bare", 0, 0);
+        bare.usage.as_mut().unwrap().weekly = None;
+        let paid = [silent, bare];
+        let with = |other| [&paid[..], &[other]].concat();
+
+        let full = login("full", 0, 500);
+        let until = Some(NOW + 500);
+        assert_eq!(room(&with(full), &[]), ManagerRoom::Empty { until });
+        let last = login("last", 900, 90_000);
+        let reserve = ManagerRoom::Reserve(last.id.clone());
+        assert_eq!(room(&with(last), &[]), reserve);
+        let mut out = login("out", 0, 0);
+        (out.usage, out.readiness) = (None, AccountReadiness::SignedOut);
+        assert_eq!(room(&with(out), &[]), ManagerRoom::Empty { until: None });
+        // Without another login that could, the mission runs on what the person has.
+        let mut other = login("other", 900, 90_000);
+        other.provider = ProviderKind::Antigravity;
+        let mut away = login("away", 900, 90_000);
+        away.host_id = Some(HostId("another Mac".into()));
+        for only in paid {
+            let free = ManagerRoom::Free(only.id.clone());
+            assert_eq!(room(&[only, other.clone(), away.clone()], &[]), free);
+        }
+    }
+
     /// A session of Claude Code that may move to another client asks for a login.
     pub(super) fn request(state: &DaemonState) -> AcquireLeaseRequest {
         AcquireLeaseRequest {
@@ -815,7 +874,7 @@ mod tests {
         };
         assert!(create("bad", "").await.is_err());
         assert!(gets_a_login(&state).await);
-        assert!(models::launch(&state, Family::Opus).is_ok());
+        assert!(models::launch(&state, Family::Opus, None).is_ok());
 
         // No supervisor runs here. The chat itself must see the reserve.
         let HomeReply::Started { id: first } = create("a", "First").await.unwrap() else {
@@ -823,7 +882,8 @@ mod tests {
         };
         let db = state.vapor_store().unwrap();
         let log = db.mission_log(&first, 2).unwrap();
-        let No(Refusal::UsedUp, why) = models::launch(&state, Family::Opus).unwrap_err() else {
+        let No(Refusal::UsedUp, why) = models::launch(&state, Family::Opus, None).unwrap_err()
+        else {
             panic!("expected the last tenth to be reserved")
         };
         assert!(log.iter().any(|line| line.text.contains(&why)), "{log:?}");

@@ -86,7 +86,8 @@ fn closed(words: &str) -> HomeRequest {
 fn every_session_stands_under_the_name_of_its_group() {
     let home = busy();
     let wall = Sessions::default().tiles(&home, &cx(0));
-    assert_eq!(text(&wall.head), ["9 working / 3 done  Find   Rex order"]);
+    let counts = "◎ Sessions · 9 working · 3 done  Rex · / find";
+    assert_eq!(text(&wall.head), [counts]);
     let groups = wall.groups.iter().map(|group| {
         let name = text(group.name.as_slice()).join("");
         (name, group.items.len(), group.list, group.last)
@@ -99,12 +100,14 @@ fn every_session_stands_under_the_name_of_its_group() {
             is("api", 4, false, false),
             is("site", 1, false, false),
             is("Outside Rex  1", 1, false, true),
-            is("Closed  2", 2, true, true),
+            // The row that leads to the closed ones.
+            is("", 1, true, true),
         ]
     );
     assert_eq!((wall.at, wall.low), (None, false));
     let mut empty = busy();
     empty.sessions.clear();
+    empty.recently_closed = 0;
     assert_eq!(Sessions::default().tiles(&empty, &cx(0)), Tiles::default());
 }
 
@@ -113,14 +116,15 @@ fn a_search_shows_where_it_found_each_session() {
     let home = busy();
     let part = searching(&home, "");
     let head = [
-        "9 working / 3 done  Rex order",
+        "◎ Sessions · 9 working · 3 done  Rex order",
         "Find in titles and chapters",
     ];
     assert_eq!(text(&part.tiles(&home, &cx(0)).head), head);
 
     let mut part = searching(&home, "lock");
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(text(&wall.head), ["2 open / 1 closed", "lock"]);
+    let counts = "◎ Sessions · 2 open · 1 closed";
+    assert_eq!(text(&wall.head), [counts, "lock"]);
     assert_eq!((wall.at.as_deref(), wall.low), (Some("s0"), true));
     let found: Vec<_> = wall.groups.iter().flat_map(|group| &group.items).collect();
     assert_eq!(found, ["s0", "s5", "s13"]);
@@ -137,7 +141,7 @@ fn a_search_shows_where_it_found_each_session() {
     assert_eq!(
         text(&part.tile("s13", &home, &cx(3))),
         [
-            "  Make uploads resumable  3 Dec",
+            "↺ Make uploads resumable  3 Dec",
             "  Chapter 5 of 5, Locking. One writer for each",
             "  file.",
         ]
@@ -148,7 +152,10 @@ fn a_search_shows_where_it_found_each_session() {
         ["lock", "lock"]
     );
 
-    // Esc ends all of it, and the highlight stays. After that it belongs to the loop.
+    // Esc empties the search and then closes it, and the highlight stays. After that it
+    // belongs to the loop.
+    assert_eq!(press(&mut part, &home, Code::Esc), Did::Done);
+    assert!(part.open() && !part.searches());
     assert_eq!(press(&mut part, &home, Code::Esc), Did::Done);
     let wall = part.tiles(&home, &cx(0));
     assert_eq!((wall.head.len(), wall.at.as_deref()), (1, Some("s0")));
@@ -188,10 +195,12 @@ fn a_filter_and_the_order_work_as_in_the_list() {
     let home = busy();
     let mut part = Sessions::default();
     let count = |part: &Sessions| text(&part.tiles(&home, &cx(0)).head)[0].clone();
+    let first = |part: &Sessions| part.tiles(&home, &cx(0)).groups[0].items.clone();
     press(&mut part, &home, Code::Tab);
-    assert_eq!(count(&part), "9 working  Rex order");
-    part.tap(&Tap("show".into()), &home, &cx(0));
-    assert_eq!(count(&part), "3 done  Rex order");
+    assert_eq!(count(&part), "◎ Sessions · 9 working · 3 done · closed");
+    assert_eq!(first(&part), ["s0", "s1", "s2", "s3", "s4"]);
+    press(&mut part, &home, Code::Tab);
+    assert_eq!(first(&part), ["s5", "s6"]);
     press(&mut part, &home, Code::Esc);
     let sorts = Key {
         shift: true,
@@ -199,7 +208,8 @@ fn a_filter_and_the_order_work_as_in_the_list() {
     };
     part.key(sorts, &home, &cx(0));
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(count(&part), "9 working / 3 done  Find   Last updated");
+    let counts = "◎ Sessions · 9 work · 3 done  newest · / find";
+    assert_eq!(count(&part), counts);
     assert_eq!(wall.groups[0].name, None);
     assert_eq!(wall.groups[0].items[..2], ["s4", "s7"]);
     // Each one names its group.
@@ -208,27 +218,37 @@ fn a_filter_and_the_order_work_as_in_the_list() {
 }
 
 #[test]
-fn a_group_without_room_can_be_shown_alone() {
+fn the_last_rows_show_the_sessions_outside_rex_and_the_closed_ones() {
     let home = busy();
-    for (key, count, ids) in [
-        ("head closed", "2 closed", &["s13", "s14"][..]),
-        ("head outside", "1 outside Rex", &["s12"][..]),
-    ] {
-        let mut part = Sessions::default();
-        part.go_to(key, &home, &cx(0));
-        assert_eq!(part.tiles(&home, &cx(0)).at.as_deref(), Some(key));
-        let mut tapped = Sessions::default();
-        tapped.tap(&Tap(key.into()), &home, &cx(0));
-        press(&mut part, &home, Code::Enter);
-        for part in [&mut part, &mut tapped] {
-            let wall = part.tiles(&home, &cx(0));
-            assert_eq!(text(&wall.head)[0], format!("{count}  Rex order"));
-            assert_eq!(wall.groups.len(), 1);
-            assert_eq!((&wall.groups[0].name, wall.groups[0].last), (&None, false));
-            assert_eq!(wall.groups[0].items, ids);
-            press(part, &home, Code::Tab);
-            assert_eq!(part.tiles(&home, &cx(0)).groups.len(), 5);
-        }
+    for tap in [false, true] {
+        let act = |key: &str| {
+            let mut part = Sessions::default();
+            part.go_to(key, &home, &cx(0));
+            assert_eq!(part.tiles(&home, &cx(0)).at.as_deref(), Some(key));
+            if tap {
+                let row = part.tile(key, &home, &cx(1)).pop();
+                let tap = row.and_then(|row| row.tap);
+                part.tap(&tap.unwrap_or(Tap(key.into())), &home, &cx(0));
+            } else {
+                press(&mut part, &home, Code::Enter);
+            }
+            part
+        };
+        // Those outside Rex unfold where they are, and the first one gets the highlight.
+        let part = act("head outside");
+        let wall = part.tiles(&home, &cx(0));
+        assert_eq!((wall.groups.len(), wall.at.as_deref()), (5, Some("s12")));
+        assert_eq!(
+            (&*wall.groups[3].items, wall.groups[3].last),
+            (&["s12".to_owned()][..], false)
+        );
+
+        let mut part = act(RECENT);
+        let wall = part.tiles(&home, &cx(0));
+        assert_eq!((wall.groups.len(), &wall.groups[0].name), (1, &None));
+        assert_eq!(wall.groups[0].items, ["s13", "s14"]);
+        press(&mut part, &home, Code::Tab);
+        assert_eq!(part.tiles(&home, &cx(0)).groups.len(), 5);
     }
 }
 
@@ -266,21 +286,36 @@ fn enter_opens_only_what_is_in_view() {
     part.changed(&home, &cx(0));
     assert_eq!(press(&mut part, &home, Code::Enter), Did::Done);
 
-    // The list folds the ones outside Rex, and a wide pane doesn't.
+    // The list folds the ones outside Rex, and a wide pane doesn't. So the first row has the
+    // highlight, and Enter does what it says.
     let home = busy();
     let mut outside = home.sessions.iter().filter(|s| s.place == Place::Elsewhere);
     let mut part = searching(&home, "");
     part.go_to(&outside.next().unwrap().id, &home, &cx(0));
+    let rows = part.lines(&home, &narrow());
+    let marked: Vec<_> = rows
+        .iter()
+        .filter(|row| row.marked && row.key != "find")
+        .collect();
+    assert_eq!(
+        marked.iter().map(|row| &*row.key).collect::<Vec<_>>(),
+        ["s0"]
+    );
     let did = part.key(Key::plain(Code::Enter), &home, &narrow());
-    assert_eq!(did, Did::Done);
+    let open = HomeRequest::Open {
+        session: "s0".into(),
+        from: None,
+    };
+    assert_eq!(did, Did::And(Then::Ask(open)));
 }
 
 #[test]
 fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
     let mut home = busy();
     let mut part = Sessions::default();
-    // A small pane that shows only the count doesn't need them.
-    assert_eq!(part.wants(&home, &narrow()), None);
+    // Nobody needs them while only their number is shown.
+    assert_eq!(part.wants(&home, &cx(0)), None);
+    part.tap(&Tap("head closed".into()), &home, &cx(0));
     assert_eq!(part.wants(&home, &cx(0)), Some(closed("")));
     assert_eq!(part.wants(&home, &cx(0)), None);
 
@@ -308,7 +343,7 @@ fn the_closed_ones_are_asked_for_once_and_again_after_a_change() {
     part.reply_to(&closed("flaky"), reply, &home, &cx(0));
     assert_eq!(part.wants(&home, &cx(0)), None);
     let wall = part.tiles(&home, &cx(0));
-    assert_eq!(text(&wall.head)[0], "1 closed");
+    assert_eq!(text(&wall.head)[0], "◎ Sessions · 1 closed");
     assert_eq!(wall.groups[0].items, ["s0"]);
 }
 
@@ -317,9 +352,8 @@ fn the_highlight_survives_another_width() {
     let home = busy();
     let mut part = Sessions::default();
     part.go_to("s5", &home, &cx(0));
-    // The small pane shows only the count, so that has the highlight.
-    let rows = part.lines(&home, &narrow());
-    assert_eq!((rows.len(), rows[0].marked), (1, true));
+    // The small pane shows only the heading, which the loop marks then.
+    assert!(part.lines(&home, &narrow()).is_empty());
     // With the search open there is the whole list, and the next key goes on from there.
     let mut part = searching(&home, "");
     part.go_to("s5", &home, &cx(0));

@@ -100,9 +100,7 @@ fn file_matches(item: &Checkpoint, root: &Path) -> bool {
         }
         ProviderKind::Codex => {
             rel.starts_with("sessions")
-                && rel.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with("rollout-") && n.ends_with(&format!("-{id}.jsonl"))
-                })
+                && vapor_providers::codex::conversation_of(rel) == Some(id)
                 && crate::trail::codex_subscription_rollout(&root.join(rel), id, &item.cwd)
         }
         ProviderKind::Antigravity => rel == &Path::new("conversations").join(format!("{id}.db")),
@@ -279,7 +277,19 @@ mod options {
         login: &AccountId,
         used: Option<&Kept>,
     ) -> Option<Options> {
-        let mut options = client_options::capture(config, kind, login, used)?;
+        // A checkpoint restores a session without the person, so it takes all of them or none.
+        let (options, all) = known(config, kind, login, used);
+        all.then_some(options)
+    }
+
+    /// The options that can be saved, and whether these are all of them.
+    pub(super) fn known(
+        config: &RunnerConfig,
+        kind: ProviderKind,
+        login: &AccountId,
+        used: Option<&Kept>,
+    ) -> (Options, bool) {
+        let (mut options, all) = client_options::known(config, kind, login, used);
         if let Some((reader, _)) = &config.settings {
             let mode = match (reader.limit, reader.permissions.fixed) {
                 (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
@@ -292,23 +302,19 @@ mod options {
                 mode.to_owned()
             };
         }
-        Some(options)
+        (options, all)
     }
 }
 
 /// The same allowlist as a checkpoint, even if Rex recovery is off. A board choice
 /// is resolved only once the lease is known. The spawn report supplies that result.
+/// An option that Vapor doesn't know never discards the mode, the model, or the person's
+/// limits on automatic help.
 pub(crate) fn for_registration(config: &RunnerConfig) -> Options {
     let mut own = config.clone();
     own.started = None;
     let login = vapor_proto::AccountId(String::new());
-    if let Some(options) = options::capture(&own, own.provider, &login, None) {
-        return options;
-    }
-    // An unknown client flag must never discard the person's limits on automatic help.
-    own.extra_args.clear();
-    own.model = None;
-    options::capture(&own, own.provider, &login, None).expect("no client arguments")
+    options::known(&own, own.provider, &login, None).0
 }
 
 /// Options belonging to one program are not arguments to another after a switch.

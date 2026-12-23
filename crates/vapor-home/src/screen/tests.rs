@@ -34,6 +34,10 @@ struct Fake {
     looks: bool,
     /// Has this heading above its items.
     head: Option<Head>,
+    /// Has a row for each of so many items, as far as there is room.
+    fills: u16,
+    /// What it hands over for the last row.
+    foot: Foot,
 }
 
 #[derive(Clone, Default)]
@@ -112,6 +116,11 @@ impl Part for FakePart {
                 item
             })
             .collect();
+        let fills = fake.fills.min(cx.room.unwrap_or_default());
+        rows.extend((0..fills).map(|n| {
+            let words = format!("{} {n}", self.name);
+            Line::new(&*words, vec![Piece::new(Tone::Text, &*words)])
+        }));
         if prompt {
             rows.push(Line::blank());
             rows.push(Line::new(
@@ -124,6 +133,10 @@ impl Part for FakePart {
 
     fn head(&self, _home: &Home, _cx: &Cx) -> Option<Head> {
         self.shared.0.borrow().head.clone()
+    }
+
+    fn foot(&self, _home: &Home, _cx: &Cx) -> Foot {
+        self.shared.0.borrow().foot.clone()
     }
 
     fn key(&mut self, key: Key, home: &Home, _cx: &Cx) -> Did {
@@ -260,7 +273,7 @@ struct Stage {
 }
 
 /// Where the preview begins in a pane with two columns.
-const BESIDE: usize = 53;
+const BESIDE: usize = 56;
 const PROMPT: usize = 0;
 const QUEUE: usize = 1;
 const SESSIONS: usize = 2;
@@ -309,6 +322,7 @@ fn need(id: &str, text: &str) -> vapor_proto::home::Need {
         detail: None,
         held: None,
         care: false,
+        failed: false,
         reply: Reply::Pane,
         since: 0,
         until: None,
@@ -471,12 +485,14 @@ impl Stage {
 #[test]
 fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
     let mut stage = Stage::new();
+    // Under the last line, the words are about what is highlighted.
     let words = |stage: &mut Stage| {
         let rows = stage.text().into_iter().map(|row| row.trim().to_owned());
-        rows.filter(|row| !row.is_empty() && !row.starts_with(['━', '─']))
+        rows.take(23)
+            .filter(|row| !row.is_empty() && !row.starts_with(['━', '─']))
             .collect::<Vec<_>>()
     };
-    let rows = ["▎ text", "Claude  Opus", "count", "missions", "one", "two"];
+    let rows = ["❯ text", "Claude  Opus", "count", "missions", "one", "two"];
     assert_eq!(words(&mut stage), rows);
     stage.needs(2, vec![need("a", "ls")], 1_000);
     assert_eq!(words(&mut stage)[1..4], ["Claude  Opus", "a", "count"]);
@@ -939,13 +955,13 @@ fn someone_new_starts_at_the_button_and_ends_at_the_prompt() {
     }
     let away = away("The daemon isn't installed.", true);
     stage.screen.daemon(away, 5);
-    let words = "▎ text   The daemon isn't installed.";
+    let words = "❯ text   The daemon isn't installed.";
     assert!(stage.text().concat().trim().starts_with(words));
 
     // The daemon never ran, but setup knows this computer and says what to do.
     stage.parts[SETUP].show(&["Add Claude Code"]);
     stage.screen.learned(10);
-    let button = "   text ▎ Add Claude Code";
+    let button = "   text ▸ Add Claude Code";
     assert_eq!(stage.text().concat(), button);
     // It works before the daemon does.
     stage.press(Code::Enter, 1_000);
@@ -994,6 +1010,28 @@ fn a_part_with_nothing_left_gives_the_highlight_back() {
 
 // [screen.rows]
 #[test]
+fn a_list_that_loses_its_heading_gives_the_highlight_back() {
+    let mut stage = Stage::new();
+    {
+        let mut fake = stage.parts[SESSIONS].0.borrow_mut();
+        (fake.items, fake.fills) = (Vec::new(), 3);
+        fake.head = Some(Head::of(Which::Sessions));
+    }
+    stage.screen.stale = true;
+    assert_eq!(stage.row("sessions 0"), 5);
+    stage.press(Code::Down, 1_000);
+    assert_eq!(stage.screen.focus, Which::Sessions);
+    // It would have a row to fill its room with, but nothing to say in its short form.
+    stage.parts[SESSIONS].0.borrow_mut().head = None;
+    stage.needs(2, Vec::new(), 2_000);
+    assert_eq!(stage.screen.focus, Which::Prompt);
+    let frame = stage.screen.frame();
+    let target = frame.target().map(|row| frame.rows[row].which);
+    assert_eq!(target, Some(Which::Prompt));
+}
+
+// [screen.rows]
+#[test]
 fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
     for cols in [40, 60, 80] {
         for part in [QUEUE, SESSIONS, MISSIONS, USAGE] {
@@ -1009,9 +1047,15 @@ fn opening_a_list_pushes_only_the_rows_below_it_down_when_everything_fits() {
             stage.parts[part].0.borrow_mut().open = true;
             stage.screen.stale = true;
             let after = stage.text();
-            assert_eq!(after[..=at], before[..=at]);
-            assert_eq!(after[at + 3..14], before[at + 1..12]);
-            assert_eq!(stage.row("last"), at as u16 + 2);
+            // Two rows are free above the missions and the logins, which stand at the bottom.
+            let (above, below, last) = match part {
+                QUEUE | SESSIONS => (at + 1, 10, at + 2),
+                MISSIONS => (8, 12, 11),
+                _ => (8, 14, 13),
+            };
+            assert_eq!(after[..above], before[..above]);
+            assert_eq!(after[below..], before[below..]);
+            assert_eq!(usize::from(stage.row("last")), last);
 
             // One row short, the list has the column. Growing it back restores the gaps.
             stage.screen.resize(cols, 15);
@@ -1045,7 +1089,7 @@ fn a_long_list_has_the_screen_under_the_prompt() {
             "   text",
             "   Claude  Opus",
             &heading,
-            " ▎ count",
+            " ▸ count",
             "   s1",
             "   s2"
         ]
@@ -1053,7 +1097,7 @@ fn a_long_list_has_the_screen_under_the_prompt() {
     // A phone has no room for the choice line, but words that matter still show.
     stage.screen.resize(40, 12);
     let heading = format!("{:━<40}", "━ ◎ SESSIONS ");
-    assert_eq!(stage.text()[1..5], ["  text", &heading, "▎ count", "  s1"]);
+    assert_eq!(stage.text()[1..5], ["  text", &heading, "▸ count", "  s1"]);
     stage.parts[SESSIONS].answer(Did::And(Then::Say("Rex isn't running.".into())));
     stage.press(Code::Enter, 2_000);
     let told = "  Rex isn't running.";
@@ -1079,7 +1123,7 @@ fn an_open_list_never_hides_the_highlight() {
     let there = Did::And(Then::Focus(Which::Setup));
     stage.parts[PROMPT].answer(there);
     stage.press(Code::Tab, 1_000);
-    assert!(stage.text().contains(&" ▎ Add a login".to_owned()));
+    assert!(stage.text().contains(&" ▸ Add a login".to_owned()));
 }
 
 fn away(words: &str, stuck: bool) -> FromDaemon {
@@ -1220,10 +1264,10 @@ fn the_wheel_moves_the_column_that_it_is_over() {
     };
     stage.point(Which::Sessions, "alpha", 1_000);
     let before = lists(&mut stage);
-    stage.screen.input(Input::Wheel { by: 3, col: 53 }, 1_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 56 }, 1_000);
     assert_eq!(stage.beside(), "alpha more 3");
     assert_eq!(lists(&mut stage), before);
-    stage.screen.input(Input::Wheel { by: 3, col: 52 }, 1_000);
+    stage.screen.input(Input::Wheel { by: 3, col: 55 }, 1_000);
     assert_eq!(stage.beside(), "alpha more 3");
     // Another item starts at its top.
     stage.point(Which::Sessions, "beta", 1_100);
@@ -1283,29 +1327,138 @@ fn enter_answers_no_request_while_the_preview_shows_something_else() {
     assert_eq!(stage.parts[PROMPT].heard(), ["Enter"]);
 }
 
-/// Where everything stands but the queue and the preview.
-fn places(stage: &mut Stage) -> Vec<(Region, u16, u16, String)> {
-    let rows = stage.screen.frame().rows.iter();
+// [screen.rows]
+#[test]
+fn the_last_row_always_has_words() {
+    let mut stage = Stage::sized(54, 24, &["s1", "s2"]);
+    let last = |stage: &mut Stage| {
+        let row = stage.text().pop().unwrap_or_default();
+        row.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(last(&mut stage), "⇥ models · ⇧⇥ effort ↵ start");
+    stage.needs(2, vec![need("a", "ls")], 1_000);
+    stage.press(Code::Down, 2_000);
+    assert_eq!(last(&mut stage), "a ↵ open");
+    stage.press(Code::Down, 3_000);
+    assert_eq!(last(&mut stage), "s1 ↵ open");
+    // The words of the part itself come first, with the sign of the key where rows are tight.
+    stage.parts[SESSIONS].0.borrow_mut().foot = Foot {
+        left: Vec::new(),
+        right: vec![Token::new(Tone::Dim, "Enter unfold")],
+    };
+    stage.screen.stale = true;
+    assert_eq!(last(&mut stage), "s1 ↵ unfold");
+    stage.screen.resize(80, 24);
+    assert_eq!(last(&mut stage), "s1 Enter unfold");
+}
+
+// [screen.rows]
+#[test]
+fn headings_take_three_rows_only_where_the_lists_keep_theirs() {
+    for (logins, from) in [(1, 38), (8, 39), (12, 43)] {
+        let mut home = home();
+        home.usage.logins = vec![home.usage.logins[0].clone(); logins];
+        let mut stage = Stage::new();
+        stage.event(HomeEvent::All(Box::new(home)), 1_000);
+        let heading = |stage: &mut Stage, rows| {
+            stage.screen.resize(54, rows);
+            let rows = stage.screen.frame().rows.iter();
+            let rows = rows.filter(|row| row.which == Which::Sessions);
+            rows.filter(|row| row.form != Form::Row).count()
+        };
+        for asked in [false, true] {
+            if asked {
+                stage.needs(2, vec![need("a", "ls")], 2_000);
+            }
+            let rows = [30, from - 1, from, 60].map(|rows| heading(&mut stage, rows));
+            assert_eq!(rows, [1, 1, 3, 3], "{logins} logins, {asked}");
+        }
+    }
+}
+
+type Place = (Region, u16, u16, String);
+
+/// Where everything stands but the queue, the preview, and the last row.
+fn places<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Place> {
     let rows = rows.filter(|row| row.which != Which::Queue && row.region != Region::Side);
-    let rows = rows.filter(|row| !row.spots.is_empty());
+    let rows = rows.filter(|row| !row.spots.is_empty() && row.form != Form::Foot);
     let place = |row: &Row| (row.region, row.margins.from, row.y, row.key.clone());
     rows.map(place).collect()
 }
 
 // [screen.rows]
 #[test]
-fn a_request_moves_nothing_in_a_large_window() {
-    for (cols, rows) in [(120, 40), (160, 50), (360, 93)] {
+fn a_request_moves_only_the_sessions_under_it() {
+    for (cols, rows) in [(54, 30), (80, 24), (120, 40), (160, 50), (360, 93)] {
         let mut stage = Stage::sized(cols, rows, &["s1", "s2", "s3"]);
-        let before = places(&mut stage);
+        let tiles = stage.screen.has_tiles();
+        let stays = |stage: &mut Stage| -> Vec<Place> {
+            let rows = stage.screen.frame().rows.iter();
+            let rows = rows.filter(|row| tiles || row.which != Which::Sessions);
+            places(rows)
+        };
+        let before = stays(&mut stage);
         assert!(before.len() > 5, "{before:?}");
-        let below = |region| before.iter().filter(move |place| place.0 == region);
-        let last = below(Region::Main).map(|place| place.2).max();
-        assert_eq!(last, Some(rows - 4), "an empty row, and the foot");
+        let main = before.iter().filter(|place| place.0 == Region::Main);
+        let last = main.map(|place| place.2).max();
+        assert_eq!(last, Some(rows - 3), "right above the line of the last row");
         stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
-        assert_eq!(places(&mut stage), before, "{cols}x{rows}");
-        assert!(stage.text().concat().contains("Allow b"));
+        assert_eq!(stays(&mut stage), before, "{cols}x{rows}");
+        let text = stage.text().concat();
+        assert!(text.contains("Allow b") && text.contains("s3"), "{text}");
     }
+}
+
+/// How many rows each list has on a day with more to show than most panes have rows for:
+/// sessions with 28 rows, missions with 6, and logins with 8. And the first row of the last two.
+fn busy(cols: u16, rows: u16, asked: bool) -> ([usize; 3], [Option<u16>; 2]) {
+    let mut stage = Stage::new();
+    let lists = [
+        (SESSIONS, Which::Sessions, 28),
+        (MISSIONS, Which::Missions, 6),
+        (USAGE, Which::Usage, 8),
+    ];
+    for (part, which, fills) in lists {
+        let mut fake = stage.parts[part].0.borrow_mut();
+        (fake.items, fake.fills) = (Vec::new(), fills);
+        fake.head = Some(Head::of(which));
+    }
+    stage.parts[QUEUE].0.borrow_mut().asks = 2;
+    stage.screen.resize(cols, rows);
+    if asked {
+        stage.needs(2, vec![need("a", "ls")], 1_000);
+        assert!(stage.text().concat().contains("Allow a"), "{cols}x{rows}");
+    }
+    let rows = &stage.screen.frame().rows;
+    let own = |which| {
+        let rows = rows.iter().filter(move |row| row.which == which);
+        rows.filter(|row| row.form == Form::Row && !row.spots.is_empty())
+    };
+    let counts = lists.map(|(_, which, _)| own(which).count());
+    let first = |which| own(which).next().map(|row| row.y);
+    (counts, [Which::Missions, Which::Usage].map(first))
+}
+
+// [screen.rows]
+#[test]
+fn every_list_has_rows_in_every_pane() {
+    let sizes = [
+        ((36, 24), [7, 3, 5], [5, 2, 3]),
+        ((54, 24), [9, 3, 5], [5, 3, 4]),
+        ((80, 30), [12, 4, 7], [7, 4, 7]),
+        ((54, 40), [11, 4, 7], [5, 3, 6]),
+        ((104, 39), [10, 4, 7], [5, 3, 5]),
+        ((54, 60), [28, 6, 8], [20, 6, 8]),
+        ((99, 82), [28, 6, 8], [28, 6, 8]),
+    ];
+    let shown = sizes.map(|((cols, rows), ..)| {
+        let ((quiet, places), (asked, then)) = (busy(cols, rows, false), busy(cols, rows, true));
+        if quiet[1..] == asked[1..] {
+            assert_eq!(then, places, "{cols}x{rows}: only the sessions move");
+        }
+        ((cols, rows), quiet, asked)
+    });
+    assert_eq!(shown, sizes);
 }
 
 // [screen.rows]
@@ -1326,7 +1479,7 @@ fn what_was_tapped_stays_under_the_finger_until_the_next_key() {
     );
     stage.press(Code::Right, 3_000);
     assert_eq!(stage.row("one"), before - 2);
-    assert_eq!(stage.row("two"), 36, "an empty row, and the foot");
+    assert_eq!(stage.row("two"), 37, "right above the line of the last row");
 }
 
 // [screen.rows]
@@ -1403,9 +1556,10 @@ fn all_of_a_tile_is_one_thing_to_tap_and_to_point_at() {
     stage.screen.input(Input::Tap { col, row }, 2_000);
     assert_eq!(stage.parts[SESSIONS].heard(), ["enter Above", "tap s6"]);
     // The wheel turns only what it is over.
-    let before = places(&mut stage);
+    let before = places(stage.screen.frame().rows.iter());
     stage.screen.input(Input::Wheel { by: 3, col }, 3_000);
-    assert_eq!(places(&mut stage), before, "all of the tiles are in view");
+    let after = places(stage.screen.frame().rows.iter());
+    assert_eq!(after, before, "all of the tiles are in view");
 }
 
 #[test]
@@ -1494,7 +1648,12 @@ fn page_keys_turn_the_preview_unless_a_part_wants_them() {
 }
 
 /// What the daemon was asked to read, if it was asked.
+/// The sessions whose words the daemon is asked to read by now.
 fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
+    in_view(stage, ms).map(|look| look.sessions)
+}
+
+fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
     stage.screen.settle(ms);
     stage.screen.frame();
     // The loop comes around at once when something is due.
@@ -1504,7 +1663,7 @@ fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
         .effects()
         .into_iter()
         .map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions, .. }) => sessions,
+            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => InView { sessions, rows },
             other => panic!("{other:?}"),
         });
     let first = asked.next();
@@ -1565,6 +1724,32 @@ fn a_row_that_comes_back_into_view_shows_no_old_line() {
     looks(&mut stage, 3_000);
     assert_eq!(looks(&mut stage, 3_100), Some(Vec::new()));
     assert_eq!(stage.screen.home.live("s1"), []);
+}
+
+// [screen.fast]
+#[test]
+fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
+    let mut stage = Stage::sized(80, 24, &["s1", "s2", "s3", "missing"]);
+    stage.screen.home.sessions = crate::sample::busy().sessions;
+    let look = |sessions: &[&str], rows: &[&str]| {
+        let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        Some(InView {
+            sessions: own(sessions),
+            rows: own(rows),
+        })
+    };
+    stage.screen.stale = true;
+    assert_eq!(in_view(&mut stage, 1_000), look(&[], &["s1", "s2", "s3"]));
+    let live = vec![Live::Doing("Editing usage.rs".into())];
+    let id = "s1".to_owned();
+    stage.screen.home.live.push(Now { id, live });
+    // A session that the preview shows is asked for once, and its row keeps what it said.
+    stage.parts[SESSIONS].0.borrow_mut().looks = true;
+    stage.screen.resize(120, 40);
+    stage.point(Which::Sessions, "s1", 2_000);
+    looks(&mut stage, 2_000);
+    assert_eq!(in_view(&mut stage, 2_100), look(&["s1"], &["s2", "s3"]));
+    assert_eq!(stage.screen.home.live("s1").len(), 1);
 }
 
 // [screen.fast]

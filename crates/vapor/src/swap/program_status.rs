@@ -106,6 +106,17 @@ impl ReportedStatuses {
         })
     }
 
+    /// How many agents, commands, and tasks run beside the turn, whose own report has no ID. A
+    /// workflow (`w…`) has a line of its own, which counts its agents.
+    pub(super) fn beside(&self) -> u32 {
+        let beside = |record: &&ReportedRecord| {
+            let id = record.id.as_deref();
+            record.status.activity == SessionActivity::Working
+                && id.is_some_and(|id| !id.starts_with('w'))
+        };
+        self.records.iter().filter(beside).count() as u32
+    }
+
     pub(super) fn current(&self) -> Status {
         // Present an actionable record before active work, then idle. At equal priority use
         // a stable ID order so an identical replay cannot move attention between questions.
@@ -150,6 +161,32 @@ mod tests {
         pane.clear(None);
         assert_eq!(pane.current(), Status::idle());
         assert_eq!(other_pane.current(), first_status);
+    }
+
+    /// The IDs have the forms that Claude Code 2.1.357 gives them.
+    #[test]
+    fn what_runs_beside_the_turn_counts_until_its_client_clears_it() {
+        let mut pane = ReportedStatuses::default();
+        let mut says = |state, id: Option<&str>| {
+            let mut report = StatusReport::from_vapor(state, "Sort the menu");
+            report.id = id.map(str::to_owned);
+            pane.update(report);
+            pane.beside()
+        };
+        use ProgramStatus::{Blocked, Idle, Working};
+        assert_eq!(says(Working, None), 0);
+        assert_eq!(says(Working, Some("aaa3d59624c1eac21")), 1);
+        assert_eq!(says(Working, Some("b6kwclo75")), 2);
+        assert_eq!(says(Working, Some("b6kwclo75")), 2);
+        // Its line of its own counts its agents.
+        assert_eq!(says(Working, Some("wfwn9zni3")), 2);
+        assert_eq!(says(Blocked, Some("b91tg8jdn")), 2);
+        // The turn ends, and they go on.
+        assert_eq!(says(Idle, None), 2);
+        pane.clear(Some("aaa3d59624c1eac21"));
+        assert_eq!(pane.beside(), 1);
+        pane.clear(None);
+        assert_eq!(pane.beside(), 0);
     }
 
     #[test]

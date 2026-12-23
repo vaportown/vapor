@@ -27,18 +27,15 @@ pub struct Margins {
 }
 
 impl Margins {
-    /// A pane with a single column.
+    /// A pane with a single column. One cell stays empty at the right.
     pub fn of(cols: u16) -> Self {
+        // A wider pane never has less room than a narrower one.
+        let left = if cols <= 51 { 2 } else { 3 };
         Self {
             from: 0,
             cols,
-            left: if cols <= 51 { 2 } else { 3 },
-            // A wider pane never has less room than a narrower one.
-            width: if cols <= 50 {
-                cols.saturating_sub(3)
-            } else {
-                (cols - 5).clamp(48, WIDEST)
-            },
+            left,
+            width: cols.saturating_sub(left + 1).min(WIDEST),
         }
     }
 
@@ -46,7 +43,7 @@ impl Margins {
     pub const fn around(from: u16, width: u16) -> Self {
         Self {
             from,
-            cols: width + 5,
+            cols: width + 4,
             left: from + 3,
             width,
         }
@@ -73,7 +70,7 @@ impl Margins {
 
     /// The cells of a line that runs through the column, and of the shade behind a heading.
     pub fn across(&self) -> Range<u16> {
-        self.from..self.end().min(self.left + self.width + 2)
+        self.from..self.end().min(self.left + self.width + 1)
     }
 
     fn holds(&self, col: u16) -> bool {
@@ -104,7 +101,7 @@ pub struct Spot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
     Words(Safe, Tone),
-    Bar { left: u8, pace: Option<u8> },
+    Bar { left: u8, tone: Tone },
     Curve(Slice),
     Mark(Client),
 }
@@ -176,7 +173,17 @@ impl Row {
         self.cut.missing && (self.which == Which::Setup && !self.asks || self.is_summary_offer())
     }
 
-    /// The cells of the shade behind an item. It goes one cell beyond the words, as pills do.
+    /// The cells of the shade behind the highlight and behind what the pointer is on. In the
+    /// lists it runs from edge to edge. A tile with the highlight begins at the mark.
+    pub fn shaded(&self, lit: bool) -> Range<u16> {
+        match self.wide {
+            true if lit => self.margins.mark()..self.around().end,
+            true => self.around(),
+            false => self.margins.across(),
+        }
+    }
+
+    /// The cells of a tile. They go one cell beyond the words, as pills do.
     pub const fn around(&self) -> Range<u16> {
         let Margins { left, width, .. } = self.margins;
         left - 1..left + width + 1
@@ -217,6 +224,32 @@ impl Frame {
             previews: false,
             whole: false,
         }
+    }
+
+    /// Which rows belong to the item with the highlight. One shade lies behind all of them,
+    /// also behind an empty row in the middle. A text field has the cursor instead.
+    pub fn lit(&self) -> Vec<bool> {
+        let mut lit = vec![false; self.rows.len()];
+        let marked = |row: &Row| row.marked && row.cursor.is_none() && row.form == Form::Row;
+        for (i, row) in self.rows.iter().enumerate().filter(|(_, row)| marked(row)) {
+            lit[i] = true;
+            if row.key.is_empty() {
+                continue;
+            }
+            // In setup, the button belongs to the switch above it, because it is a yes to the
+            // price that stands there. Only one of them has the highlight.
+            let apart = row.which == Which::Setup;
+            let same = |other: &Row| {
+                let one = !other.spots.is_empty() && other.tap == row.tap;
+                other.item() == row.item() && (one || !apart)
+            };
+            let first = self.rows.iter().position(same).unwrap_or(i);
+            let last = self.rows.iter().rposition(same).unwrap_or(i);
+            for (on, other) in lit.iter_mut().zip(&self.rows).take(last + 1).skip(first) {
+                *on |= same(other) || other.key.is_empty();
+            }
+        }
+        lit
     }
 
     /// The row that this cell belongs to.
@@ -425,8 +458,8 @@ fn spots(pieces: Vec<Piece>) -> Vec<Spot> {
                     let width = text.width();
                     (What::Words(text, tone), width, tap)
                 }
-                Piece::Bar { left, cells, pace } => {
-                    (What::Bar { left, pace }, usize::from(cells), None)
+                Piece::Bar { left, cells, tone } => {
+                    (What::Bar { left, tone }, usize::from(cells), None)
                 }
                 Piece::Curve(slice) => {
                     let width = usize::from(slice.cells);
@@ -599,7 +632,7 @@ fn is_headed(lines: &[Line]) -> bool {
 }
 
 /// Empty rows above a part.
-fn gap(lines: &[Line], tall: bool) -> usize {
+pub fn gap(lines: &[Line], tall: bool) -> usize {
     usize::from(tall || !is_headed(lines))
 }
 
@@ -678,7 +711,7 @@ impl Stack {
         }
         let mut free = 0;
         if let Some((from, which)) = low_from {
-            free = rows.saturating_sub(top.len() + list.len() + 1);
+            free = rows.saturating_sub(top.len() + list.len());
             if let Some(space) = self.space {
                 free = space.min(rows.saturating_sub(top.len() + list.len()));
             } else if let Some((what, key, y)) = &scroll.tapped
@@ -688,7 +721,7 @@ impl Stack {
             {
                 // It stays where it was, unless its end would leave the pane.
                 let (_, last) = item(&list, first);
-                free = kept.min(rows.saturating_sub(top.len() + last + 2));
+                free = kept.min(rows.saturating_sub(top.len() + last + 1));
             }
             list.splice(from..from, repeat_n(blank(which), free));
         }
@@ -885,7 +918,7 @@ mod tests {
         );
         assert_eq!(
             drawn(choice(), 60),
-            "|   Claude  Opus  high                                  api  |"
+            "|   Claude  Opus  high                                   api |"
         );
         let press = |text| Piece::tap(Tone::Text, text, "it");
         let answers = Line::new("", vec![press(" Allow once ")]).right(vec![press(" Open ")]);
@@ -941,11 +974,16 @@ mod tests {
         for cols in 1..200 {
             let (a, b) = (Margins::of(cols), Margins::of(cols + 1));
             assert!(a.width <= b.width, "{cols}");
-            assert!(a.width == 0 || a.left + a.width < cols + 1, "{cols}");
+            assert!(a.width == 0 || a.left + a.width < cols, "{cols}");
         }
-        assert_eq!(Margins::of(50).width, 47);
-        assert_eq!(Margins::of(80).width, 75);
+        assert_eq!(Margins::of(40).width, 37);
+        assert_eq!(Margins::of(54).width, 50);
         assert_eq!(Margins::of(200).width, 100);
+        // A line runs through all of a pane, and in a very wide one as far as the words go.
+        assert_eq!(Margins::of(40).across(), 0..40);
+        assert_eq!(Margins::of(54).across(), 0..54);
+        assert_eq!(Margins::of(200).across(), 0..104);
+        assert_eq!(Margins::around(60, 40).across(), 60..104);
     }
 
     fn lines(key: &str, texts: &[&str]) -> Vec<Line> {
@@ -1183,7 +1221,7 @@ mod tests {
         assert_eq!(frame.at(70, 0), None, "the first row is blank");
         assert_eq!(frame.at(70, 11), None, "and so is the last one");
         // Each has its line: 6 rows of 22 from the start, and 10 of 20 from the fourth on.
-        assert_eq!(frame.thumbs, [(69, 6..7), (119, 2..7)]);
+        assert_eq!(frame.thumbs, [(69, 6..7), (118, 2..7)]);
     }
 
     // [screen.rows]
@@ -1199,11 +1237,10 @@ mod tests {
         };
         let tall = rows(24);
         assert_eq!(tall[5..10], ["title", "request", "answers", "", "more"]);
-        assert_eq!(tall[10..15].concat(), "");
-        // One row stays empty at the end.
+        assert_eq!(tall[10..17].concat(), "");
         let last = ["", "missions", "", "outlook", "", "one", "two"];
-        assert_eq!((tall.len(), &tall[16..]), (23, &last.map(String::from)[..]));
-        assert_eq!(rows(19)[9..14], ["more", "", "", "missions", ""]);
+        assert_eq!((tall.len(), &tall[17..]), (24, &last.map(String::from)[..]));
+        assert_eq!(rows(19)[9..14], ["more", "", "", "", "missions"]);
     }
 
     // [screen.rows]
@@ -1226,22 +1263,19 @@ mod tests {
             ..freely(0)
         };
         assert_eq!(
-            place("", 22, &mut Scroll::default())[17..],
+            place("", 22, &mut Scroll::default())[18..],
             ["", "a", "b", "c"]
         );
-        let mut scroll = tapped("a", 18);
-        assert_eq!(
-            place("a", 22, &mut scroll)[17..],
-            ["", "a", "one", "two", "b"]
-        );
+        let mut scroll = tapped("a", 19);
+        assert_eq!(place("a", 22, &mut scroll)[18..], ["", "a", "one", "two"]);
         // The end of the last one has to be in view, so that one moves as far as it must.
-        let rows = place("c", 22, &mut tapped("c", 20));
-        assert_eq!(rows[15..], ["", "a", "b", "c", "one", "two"]);
+        let rows = place("c", 22, &mut tapped("c", 21));
+        assert_eq!(rows[16..], ["", "a", "b", "c", "one", "two"]);
         // It closes again, and the next key brings everything back to the bottom.
-        assert_eq!(place("", 22, &mut scroll)[17..], ["", "a", "b", "c"]);
+        assert_eq!(place("", 22, &mut scroll)[18..], ["", "a", "b", "c"]);
         assert!(scroll.follow());
         assert_eq!(
-            place("a", 22, &mut scroll)[15..],
+            place("a", 22, &mut scroll)[16..],
             ["", "a", "one", "two", "b", "c"]
         );
 
@@ -1264,10 +1298,7 @@ mod tests {
             ..Group::default()
         };
         let wall = Wall::new(vec![group], 2, 6, Height::Three);
-        let first = Margins {
-            cols: 14,
-            ..Margins::around(60, 10)
-        };
+        let first = Margins::around(60, 10);
         let tile = |key: &str, rows| {
             let row = |n| Line {
                 tap: (n == 0).then(|| Tap(format!("open {key}"))),
@@ -1362,7 +1393,7 @@ mod tests {
             (0_u16..30).prop_map(|cells| Piece::Bar {
                 left: 40,
                 cells,
-                pace: None
+                tone: Tone::Text
             }),
             Just(Piece::Mark(Client::Codex)),
         ];

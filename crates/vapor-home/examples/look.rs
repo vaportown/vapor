@@ -26,13 +26,18 @@ use vapor_home::paint::Canvas;
 use vapor_home::pictures::Picture;
 use vapor_home::sample;
 use vapor_home::saved::Saved;
-use vapor_home::screen::{self, Screen};
+use vapor_home::screen::{self, Effect, Screen};
 use vapor_home::theme::{ACCENT, Colors, Depth, Look, Paint, Rgb, Theme};
 use vapor_home::view::{CellWidth, Code, Key, Which};
-use vapor_proto::home::{Client, Home, HomeEvent, LoginState, Outlook, Rex};
+use vapor_proto::dispatch::Launched;
+use vapor_proto::home::{
+    Answer, Client, Effort, Home, HomeEvent, HomeReply, HomeRequest, LoginState, Need, NeedKind,
+    Outlook, Reply, Rex, SessionState,
+};
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--state busy|many|rough|morning|quiet|low|careful|queue|offline]
+     [--state busy|nine|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|low]
+     [--state careful|queue|needs|offline|prompt|started|uncounted]
      [--state first-run|sign-in|no-rex|defaults|key]
      [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE]
 look --all FOLDER";
@@ -46,7 +51,7 @@ struct Shot {
     color: bool,
     state: String,
     text: Option<String>,
-    /// Words on screen to tap, before the keys.
+    /// Words on screen to tap, before the keys. `@claude-b` is the login with this ID.
     tap: String,
     keys: String,
     /// Words that the pointer comes to in the end.
@@ -117,7 +122,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("no-rex", "no-rex", "", "", ""),
         ("key", "key", "", "", ""),
         ("queue", "queue", "", "", ""),
-        ("queue-open", "busy", "more need you", "", ""),
+        ("queue-open", "busy", "NEEDS YOU", "", ""),
         ("offline", "offline", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("used-up", "busy", "", "tab down down enter", ""),
@@ -125,11 +130,10 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("folders", "busy", "", "space @ f o l d e r enter", ""),
         ("sessions", "busy", "", "ctrl+f", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
-        ("missions", "busy", "missions active", "down right", ""),
         ("logins", "low", "Add a login", "esc", ""),
-        ("login", "busy", "Claude B", "", ""),
-        ("login-old", "low", "Claude B", "", ""),
-        ("login-remove", "busy", "Claude B", REMOVE, ""),
+        ("login", "busy", "@claude-b", "", ""),
+        ("login-old", "low", "@claude-b", "", ""),
+        ("login-remove", "busy", "@claude-b", REMOVE, ""),
         ("rough", "rough", "", "", ""),
     ];
     let large = [
@@ -139,43 +143,64 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("morning", "morning", "", "", ""),
         ("rough", "rough", "", "", ""),
         ("queue", "queue", "", "", ""),
+        ("needs", "needs", "", "", ""),
         ("first-run", "first-run", "", "", ""),
         ("board", "busy", "", "tab", ""),
         ("search", "busy", "", "ctrl+f l o c k", ""),
         ("tile", "busy", "", "ctrl+u right right down", ""),
         ("session", "busy", "", "", "Found the race"),
         ("mission", "busy", "", "", "Move billing"),
-        ("login", "busy", "", "", "Codex A"),
-        ("login-open", "busy", "Claude B", "", ""),
-        ("login-remove", "busy", "Claude B", REMOVE, ""),
-        ("logins", "low", "", "", "Claude B"),
+        ("login", "busy", "", "", "@codex-a"),
+        ("login-open", "busy", "@claude-b", "", ""),
+        ("login-remove", "busy", "@claude-b", REMOVE, ""),
+        ("logins", "low", "", "", "@claude-b"),
     ];
     let windows = [
         (99, 82, false),
         (104, 39, false),
         (156, 82, false),
+        (219, 60, false),
         (315, 87, true),
         (360, 93, false),
     ];
     let panes = [
         (30, 24, false),
+        (36, 24, false),
         (40, 24, false),
+        (54, 30, false),
+        (54, 60, false),
         (60, 24, true),
+        (84, 40, false),
         (80, 30, false),
         (80, 30, true),
         (80, 12, false),
     ];
+    // The queue in the panes that people have beside their sessions.
+    let needs = [
+        ("queue", "queue", "", "", ""),
+        ("needs", "needs", "", "", ""),
+        ("needs-edit", "needs", "", "down", ""),
+        ("needs-question", "needs", "", "down down", ""),
+        ("needs-sign-in", "needs", "", "down down down", ""),
+    ];
+    let beside = [(36, 20, false), (54, 24, false), (54, 40, false)];
     // What Vapor does by itself, before the first session and later.
     let settings = [
         ("defaults", "defaults", "", "", ""),
         ("defaults-off", "defaults", "", "up space", ""),
         ("settings", "busy", "Settings", "", ""),
-        ("settings-off", "careful", "Settings", "down", ""),
+        ("settings-off", "careful", "Settings", "down down", ""),
+        ("settings-saved", "rough", "Settings", "", ""),
+        // Somebody who updates in the middle of their work.
+        ("defaults-busy", "update", "", "", ""),
     ];
     let both = [
         (40, 24, false),
         (40, 52, false),
         (40, 52, true),
+        (54, 24, false),
+        (54, 24, true),
+        (54, 40, false),
         (60, 40, false),
         (60, 40, true),
         (80, 24, false),
@@ -184,13 +209,115 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (156, 50, false),
         (156, 50, true),
     ];
+    // Nine logins, at the sizes that decide how their rows look, and with one of them open.
+    let nine = [
+        ("nine", "nine", "", "", ""),
+        ("nine-row", "nine", "@claude-alex", "esc", ""),
+        ("nine-login", "nine", "@claude-alex", "", ""),
+        ("nine-empty", "nine", "2×0", "", ""),
+    ];
+    let usage = [
+        (36, 24, false),
+        (36, 60, false),
+        (54, 24, false),
+        (54, 40, false),
+        (54, 60, false),
+        (54, 60, true),
+        (84, 40, false),
+        (84, 60, false),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
+    ];
+    // The missions as they are, all of them, and one with its details.
+    let missions = [
+        ("missions", "busy", "", "", ""),
+        ("missions-all", "busy", "5 active", "", ""),
+        (
+            "missions-details",
+            "busy",
+            "5 active",
+            "home down right",
+            "",
+        ),
+        ("missions-rough", "rough", "5 active", "", ""),
+        ("missions-uncounted", "uncounted", "5 active", "", ""),
+    ];
+    let lists = [
+        (36, 60, false),
+        (54, 40, false),
+        (54, 24, false),
+        (84, 45, false),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+        (315, 87, true),
+        (360, 93, false),
+    ];
+    // The list of the sessions in all of its forms, in panes that people have.
+    let list = [
+        ("list", "busy", "", "", ""),
+        ("list-answered", "answered", "", "", ""),
+        ("list-one", "one", "", "", ""),
+        ("list-many", "many", "", "", ""),
+        ("list-crowd", "crowd", "", "", ""),
+        ("list-stopped", "stopped", "", "", ""),
+        ("list-old-daemon", "old-daemon", "", "", ""),
+        ("list-working", "busy", "9 work", "", ""),
+        ("list-closed", "busy", "closed in the last", "", ""),
+        ("list-chapters", "busy", "Draft the 2.4", "right", ""),
+        ("list-folded", "busy", "Port the search", "left", ""),
+        ("list-newest", "busy", "Port the search", "shift+tab", ""),
+    ];
+    let real = [
+        (36, 20, false),
+        (54, 24, false),
+        (54, 40, false),
+        (54, 44, false),
+        (54, 45, true),
+        (99, 82, false),
+        (104, 39, false),
+        (156, 82, false),
+    ];
     // For the README: the narrowest window with all columns, so that people can read it there.
     let readme = [("readme", "busy", "", "", "")];
     let page_wide = [(150, 50, false), (150, 50, true)];
+    // The prompt at the widths of a pane in Rex.
+    let prompt = [
+        ("prompt", "prompt", "", "", ""),
+        ("prompt-models", "prompt", "", "tab", ""),
+        (
+            "prompt-levels",
+            "prompt",
+            "",
+            "tab right right right right",
+            "",
+        ),
+        ("prompt-ultra", "prompt", "", "shift+tab", ""),
+        ("prompt-names", "prompt", "", "@ s", ""),
+        ("prompt-commands", "prompt", "", "/", ""),
+        ("prompt-started", "started", "", "enter", ""),
+    ];
+    let in_rex = [
+        (36, 40, false),
+        (54, 40, false),
+        (54, 24, false),
+        (54, 40, true),
+        (84, 40, false),
+        (104, 39, false),
+        (156, 82, false),
+    ];
     let small = small.iter().map(|view| (view, &panes[..]));
     let views = small
         .chain(large.iter().map(|view| (view, &windows[..])))
+        .chain(nine.iter().map(|view| (view, &usage[..])))
+        .chain(prompt.iter().map(|view| (view, &in_rex[..])))
+        .chain(needs.iter().map(|view| (view, &beside[..])))
+        .chain(list.iter().map(|view| (view, &real[..])))
         .chain(settings.iter().map(|view| (view, &both[..])))
+        .chain(missions.iter().map(|view| (view, &lists[..])))
         .chain(readme.iter().map(|view| (view, &page_wide[..])));
     let (mut text, mut page) = (String::new(), String::from(PAGE));
     for (&(view, state, tap, keys, point), sizes) in views {
@@ -207,7 +334,14 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 ..Shot::default()
             };
             let name = format!("{view}-{cols}x{rows}{}", if light { "-light" } else { "" });
-            let (canvas, theme) = shot.draw()?;
+            let (canvas, theme) = match shot.draw() {
+                Ok(drawn) => drawn,
+                // A pane may have no room for the words to tap. The others are still worth it.
+                Err(why) => {
+                    println!("{name} is missing. {why}");
+                    continue;
+                }
+            };
             std::fs::write(
                 folder.join(format!("{name}.svg")),
                 draw_svg(&canvas, &theme, &shot),
@@ -222,7 +356,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
-    // what is in it. In a higher pane the lists would stand at the bottom.
+    // what is in it.
     for cols in [150, 80, 40] {
         let mut shot = Shot {
             cols,
@@ -231,8 +365,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             state: "site".into(),
             ..Shot::default()
         };
-        let words = shot.draw()?.0.grid.text();
-        shot.rows = words.trim_end().lines().count() as u16 + 1;
+        while let Some(free) = free_rows(&shot.draw()?.0.grid.text()) {
+            shot.rows -= free;
+        }
         for (light, theme) in [(false, ""), (true, "-light")] {
             shot.light = light;
             let frame = in_color(&shot.draw()?.0);
@@ -242,6 +377,15 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
     Ok(())
+}
+
+/// How many rows a pane could do without: all but one of its longest run of empty rows, which
+/// is above the missions.
+fn free_rows(text: &str) -> Option<u16> {
+    let rows: Vec<_> = text.lines().map(|row| row.trim().is_empty()).collect();
+    let runs = rows.chunk_by(|one, next| one == next);
+    let longest = runs.filter(|run| run[0]).map(<[bool]>::len).max()?;
+    u16::try_from(longest - 1).ok().filter(|free| *free > 0)
 }
 
 /// From the first action of a login to its last one, which asks first.
@@ -261,7 +405,7 @@ impl Shot {
         };
         Here {
             rex,
-            startup: if matches!(self.state.as_str(), "defaults" | "key") {
+            startup: if matches!(self.state.as_str(), "defaults" | "update" | "key") {
                 Startup::Automatic
             } else {
                 Startup::Install
@@ -278,17 +422,40 @@ impl Shot {
     fn draw(&self) -> Result<(Canvas, Theme), Box<dyn Error>> {
         let (mut home, text) = match self.state.as_str() {
             "busy" | "queue" | "offline" => (sample::busy(), "Fix the flaky upload test"),
+            "nine" => (sample::nine(), "Fix the flaky upload test"),
+            "prompt" => (people(), ""),
+            "started" => (people(), "Fix the flaky upload test"),
             "many" => (sample::many(40), ""),
+            "crowd" => (sample::many(400), ""),
+            "answered" => (answered(), ""),
+            "one" => (one(), ""),
+            "stopped" => (stopped(), ""),
+            "old-daemon" => (old_daemon(), ""),
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
+            "needs" => (needs(), "Fix the flaky upload test"),
             "site" => (site(), "Fix the flaky upload test"),
             "low" => (low(), ""),
+            "uncounted" => (uncounted(), ""),
             "careful" => (sample::careful(), ""),
             "quiet" | "key" => (sample::quiet(), ""),
             "first-run" | "sign-in" | "no-rex" => (sample::first_run(), ""),
             "defaults" => (sample::defaults(), ""),
+            "update" => {
+                let mut home = sample::busy();
+                home.settings.confirmed = false;
+                (home, "")
+            }
             other => return Err(format!("There is no state {other}.\n{HELP}").into()),
         };
+        // Rows show three letters of a login.
+        let of = |words: &str| {
+            let id = words.strip_prefix('@');
+            let login = |id| home.usage.logins.iter().find(|login| login.id == id);
+            let code = id.and_then(login).map(|login| format!(" {} ", login.code));
+            code.unwrap_or_else(|| words.to_owned())
+        };
+        let (tap, point) = (of(&self.tap), of(&self.point));
         let mut parts = screen::parts();
         if home.usage.outlook == Outlook::NotSetUp || self.here().startup == Startup::Automatic {
             let here = self.here();
@@ -304,7 +471,7 @@ impl Shot {
         screen.clock(sample::NOW, 0);
         screen.resize(self.cols, self.rows);
         screen.learned(0);
-        if self.state == "defaults" {
+        if matches!(self.state.as_str(), "defaults" | "update") {
             // Nobody is asked because of what an earlier screen has saved.
             screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
         }
@@ -322,22 +489,30 @@ impl Shot {
         if !text.is_empty() {
             give(&mut screen, Input::Paste(text.into()));
         }
-        if self.state == "queue" {
+        if matches!(self.state.as_str(), "queue" | "needs") {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
         }
         if !self.tap.is_empty() {
             // The words may be below the end of a short pane. A high one has other words.
             let rows = self.rows.max(HIGH - 1);
             screen.resize(self.cols, rows);
-            let (col, row) = find(&mut screen, rows, &self.tap)?;
+            let (col, row) = find(&mut screen, rows, &tap)?;
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
         for name in self.keys.split_whitespace() {
             give(&mut screen, Input::Key(key(name)?));
         }
+        if self.state == "started" {
+            for effect in screen.effects() {
+                if let Effect::Ask(number, HomeRequest::Start { .. }) = effect {
+                    let reply = HomeReply::Started { id: "s0".into() };
+                    screen.daemon(FromDaemon::Reply(number, reply), 20_000);
+                }
+            }
+        }
         // A small pane has no preview, and may not show the words.
-        if let Ok((col, row)) = find(&mut screen, self.rows, &self.point)
+        if let Ok((col, row)) = find(&mut screen, self.rows, &point)
             && !self.point.is_empty()
         {
             give(&mut screen, Input::Point { col, row });
@@ -383,6 +558,149 @@ fn site() -> Home {
         login.name = name.into();
         true
     });
+    home
+}
+
+/// A busy day of someone who signs in with several addresses. The first session has just
+/// started on one of them.
+fn people() -> Home {
+    let mut home = sample::busy();
+    for login in &mut home.usage.logins {
+        let (name, code) = match login.name.as_str() {
+            "Claude A" => ("kim@example.com", "kim"),
+            "Claude B" => ("alex@example.com", "alx"),
+            "Codex A" => ("sam@example.com", "sam"),
+            "Codex B" => ("lee@example.com", "lee"),
+            _ => continue,
+        };
+        (login.name, login.code) = (name.into(), code.into());
+    }
+    sample::name_models(&mut home);
+    if let Some(first) = home.sessions.iter_mut().find(|s| s.id == "s0") {
+        first.login = Some("claude-b".into());
+        first.launch = Some(Launched {
+            client: Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::Max),
+            changed: false,
+        });
+    }
+    home
+}
+
+/// Missions of a daemon that hasn't counted what they use.
+fn uncounted() -> Home {
+    let mut home = sample::busy();
+    for mission in &mut home.missions {
+        (mission.code, mission.fuel, mission.limit) = Default::default();
+    }
+    home
+}
+
+/// One of each kind of request: a risky command, an edit, a question that ends by itself, a step
+/// in the browser, a login, and finished work.
+fn needs() -> Home {
+    let mut home = sample::busy();
+    let one = |labels: &[&str]| {
+        let answers = labels.iter().map(|label| Answer {
+            id: label.to_lowercase(),
+            label: (*label).into(),
+            covers: None,
+            opens: *label == "Open browser",
+        });
+        Reply::One {
+            answers: answers.collect(),
+        }
+    };
+    let [keys, store, page, browser] = &mut home.needs[..] else {
+        return home;
+    };
+    let caches =
+        "Run rm -rf ~/.cache/keys && ./scripts/rotate-keys.sh --env staging | tee keys.log";
+    keys.text = caches.into();
+    keys.held = Some("rm -rf outside the project".into());
+    keys.care = true;
+    page.kind = NeedKind::Permission;
+    page.text = "Edit file: README.md\n 9  ## Install\n10 - npm install\n10 + bun install".into();
+    page.held = Some("The task didn't name this file.".into());
+    page.reply = one(&["Allow once", "Reject"]);
+    store.until = Some(sample::NOW + 50);
+    browser.text = "Vapor Browser waits at github.com.".into();
+    browser.reply = one(&["Open browser", "Dismiss"]);
+    let login = Need {
+        id: "need-login".into(),
+        kind: NeedKind::Usage,
+        from: "Codex C".into(),
+        session: None,
+        text: "One free reset is ready.".into(),
+        reply: one(&["Use it", "Keep it"]),
+        ..browser.clone()
+    };
+    let work = Need {
+        id: "need-work".into(),
+        kind: NeedKind::Review,
+        from: "Draft the 2.4 release notes".into(),
+        session: Some("s5".into()),
+        text: "The notes are ready to read.".into(),
+        reply: Reply::Pane,
+        ..browser.clone()
+    };
+    let error = Need {
+        id: "need-error".into(),
+        failed: true,
+        from: "Move billing to its own service".into(),
+        session: Some("s6".into()),
+        text: "The checks failed twice, so nothing was merged.".into(),
+        ..work.clone()
+    };
+    home.needs.swap(1, 2);
+    home.needs.extend([login, work, error]);
+    home
+}
+
+/// The same day while nothing needs the person.
+fn answered() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    let sessions = home.sessions.iter_mut();
+    for session in sessions.filter(|s| s.state == SessionState::NeedsYou) {
+        session.state = SessionState::Working;
+    }
+    home
+}
+
+/// One session, which works.
+fn one() -> Home {
+    let mut home = sample::busy();
+    home.sessions.truncate(1);
+    home.needs.clear();
+    home.missions.clear();
+    home
+}
+
+/// A day on which some sessions were cut off, and others wait for usage.
+fn stopped() -> Home {
+    let mut home = sample::busy();
+    home.needs.clear();
+    for (n, session) in home.sessions.iter_mut().enumerate() {
+        match n {
+            1 | 8 => (session.state, session.cut_off) = (SessionState::Done, true),
+            2 | 3 | 9 => {
+                let until = Some(sample::NOW + 47 * 3_600 * n as u64 / 2);
+                session.state = SessionState::WaitingForUsage { until };
+            }
+            4 => session.state = SessionState::Done,
+            _ => {}
+        }
+    }
+    home
+}
+
+/// What an earlier daemon sends. It doesn't know what goes on, nor how many were closed.
+fn old_daemon() -> Home {
+    let mut home = sample::busy();
+    home.live.clear();
+    home.recently_closed = 0;
     home
 }
 
@@ -497,24 +815,14 @@ fn hairline(sign: char, x: f32, y: f32) -> Option<String> {
     let (end, below) = (x + CELL.0, y + CELL.1);
     let (cx, cy, r) = (x + CELL.0 / 2.0, y + CELL.1 / 2.0, CELL.0 / 2.0);
     Some(match sign {
-        '─' => format!("M{x:.2} {cy:.2}H{end:.2}"),
-        '│' | '┃' => format!("M{cx:.2} {y:.2}V{below:.2}"),
-        '├' => format!("M{cx:.2} {y:.2}V{below:.2}M{cx:.2} {cy:.2}H{end:.2}"),
-        '┤' => format!("M{cx:.2} {y:.2}V{below:.2}M{x:.2} {cy:.2}H{cx:.2}"),
+        '─' | '━' => format!("M{x:.2} {cy:.2}H{end:.2}"),
+        '│' => format!("M{cx:.2} {y:.2}V{below:.2}"),
         '╭' => format!(
             "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
             cy + r
         ),
-        '╮' => format!(
-            "M{cx:.2} {below:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
-            cy + r
-        ),
         '╰' => format!(
             "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {end:.2} {cy:.2}",
-            cy - r
-        ),
-        '╯' => format!(
-            "M{cx:.2} {y:.2}V{:.2}Q{cx:.2} {cy:.2} {x:.2} {cy:.2}",
             cy - r
         ),
         _ => return None,
@@ -596,7 +904,6 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             let letters = word.trim_end();
             // A terminal fills its cell with these, whatever the font.
             let block = match letters {
-                "▎" => Some((0.0, 0.25)),
                 "▕" => Some((0.875, 0.125)),
                 _ => None,
             };
@@ -606,7 +913,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
                 .map(|(nth, sign)| hairline(sign, start + nth as f32 * CELL.0, y))
                 .collect();
             if let Some(path) = hairlines.filter(|path| !path.is_empty()) {
-                let wide = if letters == "┃" { 2.4 } else { 1.2 };
+                let wide = if letters.starts_with('━') { 2.4 } else { 1.2 };
                 let _ = writeln!(
                     out,
                     "<path d=\"{path}\" fill=\"none\" stroke=\"{fill}\" stroke-width=\"{wide}\"/>"

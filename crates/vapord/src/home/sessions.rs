@@ -23,12 +23,12 @@ use std::time::{Duration, Instant};
 use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{
-    Chapter, Client, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role, SUMMARY_FUEL,
-    Secs, Session, SessionState,
+    Chapter, Client, Effort, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role,
+    SUMMARY_FUEL, Secs, Session, SessionState,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
-use vapor_proto::{AttentionKind, NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
+use vapor_proto::{NATIVE_SESSION_FACET, TaskOrigin, TaskRecord, TaskState};
 use vapor_providers::{model_cache, opencode::routing::valid_model};
 use vapor_search::SearchIndex;
 use vapor_search::history::{self, DigestTurn};
@@ -165,7 +165,11 @@ fn matching_in(
     let mut rows = Vec::new();
     state.with_tasks(|tasks| {
         for task in tasks.records().filter(|task| is_here(state, task)) {
-            let (session, source) = (session(task, &panes), Source::of(task));
+            let (mut session, source) = (session(task, &panes), Source::of(task));
+            if open_too {
+                // It can repeat a client's question, and every program can read what this finds.
+                session.summary = vapor_core::activity::shorten_message(&session.summary);
+            }
             // Older records can name a conversation to search without its login to reopen it.
             let history = open_too && session.role.is_none() && source.conversation.is_some();
             if !is_closed(&session) || history || can_reopen(task) {
@@ -858,9 +862,9 @@ pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
     if actions::ended(task).is_some() {
         return SessionState::Closed;
     }
-    match (task.state, task.attention.as_ref().map(|a| a.kind)) {
+    match (task.state, &task.attention) {
         (TaskState::Exited | TaskState::Failed, _) => SessionState::Closed,
-        (_, Some(AttentionKind::Limit)) => WAITS,
+        (_, Some(attention)) if attention.waits_for_usage() => WAITS,
         (_, Some(_)) | (TaskState::Waiting, None) => SessionState::NeedsYou,
         (TaskState::Launching | TaskState::Working, None) => SessionState::Working,
         (TaskState::Idle, None) => SessionState::Done,
@@ -901,7 +905,7 @@ pub(super) fn started(task: &TaskRecord) -> Option<Started> {
             Client::OpenCode if !valid_model(model) => Family::Local,
             _ => family(model, runs)?,
         };
-        let effort = vapor_proto::home::Effort::ALL
+        let effort = Effort::ALL
             .into_iter()
             .find(|e| saved["effort"] == e.name());
         Some(Started::new(family, effort))
@@ -916,6 +920,12 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         .get(Launched::FACET)
         .and_then(|v| serde_json::from_value::<Launched>(v.clone()).ok())
         .filter(|ran| ran.client == client);
+    // A client can get less than what was chosen. Codex has Ultra among its levels, and Claude
+    // Code's report has only its level.
+    let ultra = match &launch {
+        Some(ran) if ran.changed || client == Client::Codex => ran.effort == Some(Effort::Ultra),
+        _ => started.as_ref().is_some_and(|s| s.ultra == Some(true)),
+    };
     let state = state_of(task);
     let (mission, role) = mission_of(task).unzip();
     Session {
@@ -933,6 +943,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             Some(ran) => ran.effort,
             None => started.and_then(|started| started.effort),
         },
+        ultra,
         launch,
         cut_off: crate::tasks::cut_off(task),
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
@@ -988,6 +999,7 @@ fn said(task: &TaskRecord) -> &str {
         RunningCommands,
         Searching,
         CallingTools,
+        Compacting,
     ];
     match &*task.headline {
         "Ready" => "",
