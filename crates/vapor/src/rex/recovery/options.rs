@@ -16,7 +16,6 @@ pub(super) fn capture(
     kind: ProviderKind,
     login: &AccountId,
     used: Option<&Kept>,
-    route: Option<&vapor_providers::mission_routing::ModelRoute>,
 ) -> Option<Options> {
     let mut opts = Options {
         model: None,
@@ -31,12 +30,6 @@ pub(super) fn capture(
         followup: config.auto_followup,
         primer: config.primer,
     };
-    if let Some(r) = route {
-        opts.model = Some(r.model.clone());
-        opts.effort = Some(r.effort.clone());
-        arguments(kind, &opts)?;
-        return Some(opts);
-    }
     if kind != config.provider {
         note(&mut opts, used);
         arguments(kind, &opts)?;
@@ -170,7 +163,7 @@ mod tests {
         let mut config = RunnerConfig::new(kind, "/work");
         config.initial_prompt = Some("private turn".into());
         config.extra_args = args.iter().map(|s| s.to_string()).collect();
-        capture(&config, kind, &AccountId("a".into()), None, None)
+        capture(&config, kind, &AccountId("a".into()), None)
     }
 
     #[test]
@@ -192,7 +185,7 @@ mod tests {
                 effort: Some(vapor_proto::home::Effort::High),
             },
         ));
-        let options = capture(&config, Claude, &AccountId("a".into()), None, None).unwrap();
+        let options = capture(&config, Claude, &AccountId("a".into()), None).unwrap();
         assert_eq!(
             arguments(Claude, &options).unwrap(),
             ["--model", "claude-opus-9", "--effort", "high"]

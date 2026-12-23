@@ -146,7 +146,6 @@ impl Recorder {
         config: &RunnerConfig,
         account: &AccountRecord,
         used: Option<&Kept>,
-        route: Option<&vapor_providers::mission_routing::ModelRoute>,
         child: Option<u32>,
         native: Option<&str>,
         out: &mut impl Write,
@@ -157,7 +156,7 @@ impl Recorder {
                 account: account.id.clone(),
                 provider: account.provider,
                 profile: profile(account)?,
-                options: options::capture(config, account.provider, &account.id, used, route)?,
+                options: options::capture(config, account.provider, &account.id, used)?,
                 claude: native.map(str::to_owned),
             }))
         })();
