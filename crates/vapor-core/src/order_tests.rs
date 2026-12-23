@@ -545,6 +545,19 @@ fn cases() -> Vec<Case> {
             ),
             &[("A", 1), ("B", 1), ("D", 0)],
         ),
+        lacking(
+            open(
+                "nobody is signed in to the own login, and the other Claude login offers less",
+                "A",
+                vec![
+                    week("A", 50.0, 72.0).door(Door::Shut),
+                    week("B", 60.0, 80.0),
+                    week("X", 70.0, 90.0),
+                ],
+                "5 go to X",
+            ),
+            &[("B", 0)],
+        ),
         open(
             "34: the running model's week is full, and another login has room for it",
             "A",
@@ -631,6 +644,16 @@ fn cases() -> Vec<Case> {
             "A",
             vec![week("A", 0.0, 110.0).claimed(4), week("B", 60.0, 60.0)],
             "3 go to B",
+        ),
+        at_limit(
+            "Vapor claims the reset of another login, and a third one has one, too",
+            "D",
+            vec![
+                week("A", 0.0, 110.0).offer(),
+                week("B", 0.0, 110.0).claimed(1),
+                week("D", 0.0, 110.0),
+            ],
+            "4 claim B",
         ),
         at_limit(
             "the own week ends within the hour",
