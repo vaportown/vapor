@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 
 use super::*;
+use crate::layout::{Scroll, Stack, What};
+use crate::view::Which;
 use proptest::prelude::*;
 use vapor_proto::home::{
     Client, Effort, Family, Group, LineKind, LogKind, LogLine, Moment, MomentKind, MomentLine,
@@ -400,6 +402,50 @@ fn every_word_of_the_preview_fits() {
             let words: usize = line.left.iter().map(Piece::width).sum();
             let cells = usize::from(line.indent) + words;
             assert!(cells <= usize::from(width), "{}", line.text());
+        }
+    }
+}
+
+#[test]
+fn a_long_title_is_whole_in_the_preview() {
+    let mut home = home();
+    home.missions[3].title = "Move billing to its own service without a minute of rest".into();
+    let shown = text(&Missions::default().preview("ship", &home, &beside(48, 60)));
+    let rows: Vec<_> = shown.lines().take(3).collect();
+    assert_eq!(
+        rows,
+        [
+            " ● Move billing to its own service  check in 20m",
+            "   without a minute of rest",
+            "   /src/vapor   1 worker",
+        ]
+    );
+}
+
+#[test]
+fn the_words_of_the_log_stand_in_one_column_on_the_screen() {
+    let mut home = home();
+    // 11:00am, which is longer than 3:58pm.
+    home.missions[3].log[0].at = NOW - 7 * 3_600;
+    for width in [48, 72] {
+        let lines = Missions::default().preview("ship", &home, &beside(width, 60));
+        let stack = Stack {
+            parts: vec![(Which::Missions, lines)],
+            ..Stack::default()
+        };
+        let frame = stack.place(100, 60, &mut Scroll::default());
+        let words = |words: &str| {
+            let mut spots = frame.rows.iter().flat_map(|row| &row.spots);
+            let found = spots.find(|spot| match &spot.what {
+                What::Words(text, _) => text.as_str().starts_with(words),
+                _ => false,
+            });
+            found.map(|spot| spot.x)
+        };
+        let first = words("Started w1");
+        assert!(first.is_some());
+        for others in ["The build", "failed."] {
+            assert_eq!(words(others), first, "{others} in {width} cells");
         }
     }
 }

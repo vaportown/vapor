@@ -35,7 +35,7 @@ const NEWEST: usize = 6;
 /// half of the column at most, so that the log stays in view.
 const WORKER: (u16, u16) = (20, 14);
 /// Cells before the words of the log, and those of them for who wrote it.
-const LOG: usize = 21;
+const LOG: u16 = 21;
 const NAME: usize = 10;
 /// Rows of one entry of the log.
 const ENTRY: usize = 6;
@@ -225,35 +225,42 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> (Option<Piece>, Option<Piec
     }
 }
 
-/// Its mark and its title.
-fn title(mission: &Mission) -> Line {
-    let words = Piece::new(Tone::Title, mission.title.as_str());
+/// Its mark and its title, or as much of the title as fits in the first row.
+fn title(mission: &Mission, title: &str) -> Line {
+    let words = Piece::new(Tone::Title, title);
     let left = vec![mark(mission.state), Piece::new(Tone::Text, " "), words];
     Line::new(&*mission.id, left)
 }
 
 /// The log for the preview: when, who, and what.
 fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
-    let width = usize::from(cx.width).saturating_sub(LOG);
+    let width = usize::from(cx.width.saturating_sub(LOG));
     let mut lines = Vec::new();
     for entry in &mission.log {
         let time = tiles::time(entry.at, cx.now, cx.utc_offset);
-        let by = cut(&entry.by, NAME - 1);
-        // A narrow preview has no room for times that end in one line.
-        let mut head = match cx.width {
-            ..60 => format!("  {time:<9}"),
-            _ => format!("{time:>9}  "),
+        // A narrow preview has no room for times that end in one line. The time is a piece of
+        // its own, because the layout moves a row that begins with a space on each side of its
+        // first words.
+        let time = match cx.width {
+            ..60 => format!("{time:<7}"),
+            _ => format!("{time:>7}"),
         };
-        head += &format!("{by}{}", " ".repeat(NAME - by.width()));
+        let by = cut(&entry.by, NAME - 1);
+        let by = format!("  {by}{}", " ".repeat(NAME - by.width()));
+        let mut head = vec![Piece::new(Tone::Dim, time), Piece::new(Tone::Dim, by)];
         // The person finds their own words.
         let tone = match &*entry.by {
             "You" => Tone::Text,
             _ => Tone::Dim,
         };
         for row in tiles::start(&tiles::plain(&entry.text), width, ENTRY) {
-            let head = std::mem::replace(&mut head, " ".repeat(LOG));
-            let left = vec![Piece::new(Tone::Dim, head), Piece::new(tone, row)];
-            lines.push(Line::new("", left));
+            let indent = if head.is_empty() { LOG } else { 2 };
+            let mut left = std::mem::take(&mut head);
+            left.push(Piece::new(tone, row));
+            lines.push(Line {
+                indent,
+                ..Line::new("", left)
+            });
         }
     }
     lines
@@ -386,7 +393,7 @@ impl Missions {
         let id = mission.id.as_str();
         let marked = cx.focused && self.at == Row::Mission(id.into());
         let tap = Some(Tap(format!("mission {id}")));
-        let mut title = title(mission);
+        let mut title = title(mission, &mission.title);
         let (says, mut check) = state(mission, home, cx);
         title.right.extend(says);
         title.marked = marked;
@@ -612,9 +619,14 @@ impl Part for Missions {
         let doing = doing(mission.state, workers.len(), cx.now, cx.utc_offset);
         let facts = [Some(tiles::folder(&mission.folder)), doing];
 
-        let mut lines = vec![title(mission)];
-        lines[0].right.extend(check(mission, cx));
+        let check = check(mission, cx);
+        let taken = check.as_ref().map_or(0, |check| check.width() + 2);
+        // In the list a long title is cut, so here is the place to read it.
+        let mut name = tiles::start(&mission.title, width.saturating_sub(taken), 3).into_iter();
+        let mut lines = vec![title(mission, &name.next().unwrap_or_default())];
+        lines[0].right.extend(check);
         lines[0].tap = Some(Tap(format!("open {key}")));
+        lines.extend(under(Tone::Title, name.collect()));
         lines.extend(tiles::in_rows(facts.into_iter().flatten(), width));
         lines.push(Line::blank());
         let brief = tiles::plain(&mission.brief);
