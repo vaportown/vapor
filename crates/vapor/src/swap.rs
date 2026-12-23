@@ -16661,6 +16661,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
 
         let mut config = RunnerConfig::new(provider, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("own-login-sess".to_string());
+        // The waiting session reads its login again within a few seconds.
+        config.pace = Pace::default().faster(5);
         config.handoff_dir = dir.join("handoffs");
         config.primer = false;
         let script = script.to_string_lossy().into_owned();
