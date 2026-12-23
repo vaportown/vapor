@@ -66,7 +66,9 @@ pub struct Prompt {
     voice: Dictation,
     /// A start that no key asks for, because the last words came after Enter.
     wish: Option<HomeRequest>,
-    /// The effort in the heading has just changed in a way that is worth a short light.
+    /// What [`Prompt::ultra`] was before the keys and taps since the last frame.
+    before: Option<((Target, usize), bool)>,
+    /// A default was saved, which is worth a short light behind the effort.
     flash: bool,
     /// Words came that nobody may send unread. The screen asks for it once.
     unread: bool,
@@ -259,6 +261,7 @@ impl Default for Prompt {
             files: None,
             voice: Dictation::default(),
             wish: None,
+            before: None,
             flash: false,
             unread: false,
             now: 0,
@@ -916,73 +919,17 @@ impl Prompt {
 
     // ---- Keys ----
 
-    /// Does what a key or a tap asks for, and notes whether it switched Ultra for the model that
-    /// was chosen already.
-    fn noting_ultra(&mut self, home: &Home, does: impl FnOnce(&mut Self) -> Did) -> Did {
-        let now = |prompt: &Self| {
-            let choice = prompt.pick.choice(home);
-            ((choice.target, prompt.asks.len()), choice.ultra)
-        };
-        let (before, ultra) = now(self);
-        let did = does(self);
-        let (after, other) = now(self);
-        self.flash |= before == after && ultra != other;
-        did
+    /// The model of the next session, how many wait to start, and whether it gets Ultra.
+    fn ultra(&self, home: &Home) -> ((Target, usize), bool) {
+        let choice = self.pick.choice(home);
+        ((choice.target, self.asks.len()), choice.ultra)
     }
 
-    fn touch(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        self.unsay(cx);
-        self.now = cx.now;
-        let hit = Hit::read(tap);
-        // These three stand for their keys, whatever those do at the moment.
-        let key = match hit {
-            Some(Hit::Speak) => Some(Code::F2),
-            Some(Hit::Undo) => Some(Code::Esc),
-            Some(Hit::Start) => Some(Code::Enter),
-            _ => None,
-        };
-        if let Some(code) = key.filter(|_| ready(home)) {
-            self.started = None;
-            return self.press(Key::plain(code), home, cx);
+    /// A key or a tap comes, and it may switch Ultra.
+    fn note_ultra(&mut self, home: &Home) {
+        if self.before.is_none() {
+            self.before = Some(self.ultra(home));
         }
-        self.hear(home, cx);
-        if self.voice.sends() {
-            return Did::Done;
-        }
-        self.let_voice(Dictation::stop);
-        if self.field.tap(tap, cell, cx) {
-            self.started = None;
-            self.under = Under::Nothing;
-            return Did::Done;
-        }
-        // Without a login, the row that was tapped is gone.
-        let Some(hit) = hit.filter(|_| ready(home)) else {
-            return Did::Pass;
-        };
-        if hit == Hit::Open {
-            return self.open_started(home);
-        }
-        self.started = None;
-        match &hit {
-            Hit::Pick(word) => return self.choose(word, home),
-            Hit::Login(login) => return self.start_on(login, home),
-            _ => {}
-        }
-        self.accept(home);
-        match hit {
-            Hit::Models => match mem::take(&mut self.under) {
-                Under::Models(_) => {}
-                Under::Folders(_, models) => self.under = Under::back_to(models),
-                _ => self.open_models(home),
-            },
-            Hit::Raise => self.pick.raise(home),
-            Hit::Ultra => self.pick.switch_ultra(home),
-            Hit::Folders => self.open_folders(),
-            Hit::MakeDefault => return self.make_default(home),
-            Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
-        }
-        Did::Done
     }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
@@ -1443,7 +1390,8 @@ impl Part for Prompt {
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         self.unsay(cx);
         self.now = cx.now;
-        let did = self.noting_ultra(home, |prompt| prompt.press(key, home, cx));
+        self.note_ultra(home);
+        let did = self.press(key, home, cx);
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
             self.started = None;
@@ -1469,11 +1417,67 @@ impl Part for Prompt {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        self.noting_ultra(home, |prompt| prompt.touch(tap, cell, home, cx))
+        self.note_ultra(home);
+        self.unsay(cx);
+        self.now = cx.now;
+        let hit = Hit::read(tap);
+        // These three stand for their keys, whatever those do at the moment.
+        let key = match hit {
+            Some(Hit::Speak) => Some(Code::F2),
+            Some(Hit::Undo) => Some(Code::Esc),
+            Some(Hit::Start) => Some(Code::Enter),
+            _ => None,
+        };
+        if let Some(code) = key.filter(|_| ready(home)) {
+            self.started = None;
+            return self.press(Key::plain(code), home, cx);
+        }
+        self.hear(home, cx);
+        if self.voice.sends() {
+            return Did::Done;
+        }
+        self.let_voice(Dictation::stop);
+        if self.field.tap(tap, cell, cx) {
+            self.started = None;
+            self.under = Under::Nothing;
+            return Did::Done;
+        }
+        // Without a login, the row that was tapped is gone.
+        let Some(hit) = hit.filter(|_| ready(home)) else {
+            return Did::Pass;
+        };
+        if hit == Hit::Open {
+            return self.open_started(home);
+        }
+        self.started = None;
+        match &hit {
+            Hit::Pick(word) => return self.choose(word, home),
+            Hit::Login(login) => return self.start_on(login, home),
+            _ => {}
+        }
+        self.accept(home);
+        match hit {
+            Hit::Models => match mem::take(&mut self.under) {
+                Under::Models(_) => {}
+                Under::Folders(_, models) => self.under = Under::back_to(models),
+                _ => self.open_models(home),
+            },
+            Hit::Raise => self.pick.raise(home),
+            Hit::Ultra => self.pick.switch_ultra(home),
+            Hit::Folders => self.open_folders(),
+            Hit::MakeDefault => return self.make_default(home),
+            Hit::Keys => return Did::And(Then::Keys),
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
+        }
+        Did::Done
     }
 
-    fn flashes(&mut self) -> Option<Tap> {
-        mem::take(&mut self.flash).then(|| Tap(Hit::Raise.tap()))
+    fn flashes(&mut self, home: &Home) -> Option<Tap> {
+        let (chosen, ultra) = self.ultra(home);
+        // Only for the model that was chosen already, and not when a session took it away.
+        let before = self.before.take();
+        let switched = before.is_some_and(|before| before == (chosen, !ultra));
+        (mem::take(&mut self.flash) || switched).then(|| Tap(Hit::Raise.tap()))
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
