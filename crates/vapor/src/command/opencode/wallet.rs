@@ -27,6 +27,20 @@ pub(super) fn now() -> Result<u64, &'static str> {
 #[derive(Clone)]
 pub(super) struct Wallet(pub(super) PathBuf);
 
+/// Whether someone else holds `file` for writing.
+fn probe(file: std::fs::File) -> Result<bool, &'static str> {
+    match file.try_lock_shared() {
+        // Unlock rather than only close: a child between fork and exec shares the
+        // open file, and the probe's lock would turn the next request away.
+        Ok(()) => {
+            drop(FileLock(file));
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
 impl Wallet {
     /// Inspect an active sign-in, checkout, or request without creating a lock file.
     pub(super) fn busy(&self) -> Result<bool, &'static str> {
@@ -35,11 +49,7 @@ impl Wallet {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             _ => return Err(UNAVAILABLE),
         };
-        match lock.try_lock_shared() {
-            Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-            Err(_) => Err(UNAVAILABLE),
-        }
+        probe(lock)
     }
 
     pub(super) fn exclusive(&self) -> Result<FileLock, &'static str> {
@@ -184,5 +194,18 @@ mod tests {
         assert!(private_file::owned_private_regular(&File::open(&path).unwrap()).unwrap());
         std::fs::write(path, b"{").unwrap();
         assert_eq!(w.read(), Err(UNAVAILABLE));
+    }
+
+    #[test]
+    fn a_busy_probe_releases_its_lock_while_a_child_still_shares_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = Wallet(root.path().to_owned());
+        drop(wallet.exclusive().unwrap());
+        let file = private_file::open_regular(&root.path().join("request.lock")).unwrap();
+        // What fork leaves in a child until it execs.
+        let inherited = file.try_clone().unwrap();
+        assert!(!probe(file).unwrap());
+        assert!(wallet.exclusive().is_ok());
+        drop(inherited);
     }
 }

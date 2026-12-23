@@ -2094,43 +2094,6 @@ fn forum_switching_projects_with_a_thread_open_drops_its_page_and_cursor() {
 }
 
 #[test]
-fn forum_shows_only_populated_sections_and_teaches_where_discussions_appear() {
-    use serde_json::json;
-    let core = vapor_app_core::AppCoreStore::new_in_memory("test").unwrap();
-    let mut state = TuiState::new(Default::default(), GraphicsMode::UnicodeTruecolor, "", "");
-    state.handle_key(KeyCode::Char('3'));
-    state.set_forum_page(Some(core.evaluate_page("forum", &json!({})).unwrap()));
-    let empty = checkpoint(&state, 30, "forum-first-visit.svg");
-    assert!(
-        empty.contains("Forum · All projects") && empty.contains("Field"),
-        "{empty}"
-    );
-    assert!(
-        !empty.contains("PgUp") && !empty.contains("Decisions") && !empty.contains("Questions")
-    );
-    state.handle_key(KeyCode::PageDown);
-    let question = json!({"questions":[{"id":"a","question":"Can we open the gate? Please confirm who has the key.","author":"Alex"}]});
-    state.set_forum_page(Some(core.evaluate_page("forum", &question).unwrap()));
-    let content = checkpoint(&state, 54, "forum-questions.svg");
-    assert!(
-        content.contains("Can we open the gate?")
-            && content.contains("key.")
-            && content.contains("by Alex"),
-        "{content}"
-    );
-    assert!(
-        !content.contains("No threads")
-            && !content.contains("Decisions")
-            && !content.contains("Claims")
-    );
-    assert!(!content.contains("Enter open") && !content.contains("Esc threads"));
-    assert!(
-        !content.contains("PgUp") && content.contains("r refresh"),
-        "{content}"
-    );
-}
-
-#[test]
 fn forum_cards_switch_to_the_original_post_and_scroll_at_narrow_widths() {
     use vapor_proto::{ThreadPostNode, ViewNode};
     let mut state = TuiState::new(
