@@ -96,7 +96,7 @@ pub(super) struct Snapshot {
     pub(super) limited_models: Vec<String>,
 }
 
-fn reserved(login: &AccountRecord) -> bool {
+pub(super) fn reserved(login: &AccountRecord) -> bool {
     login
         .facets
         .get("mission_reserve")
@@ -111,8 +111,8 @@ impl Snapshot {
         previous: bool,
         home: Option<&Path>,
     ) -> Result<Self, String> {
-        let at = now_secs();
         let accounts = transport.list_accounts()?;
+        let at = now_secs();
         let same_client = pool.and_then(saved_same_client).unwrap_or(previous);
         // Keep disk reads off the terminal thread. A picked model can rule
         // out a login even when its shared meters have room.
@@ -148,12 +148,14 @@ impl Snapshot {
         limited.keys().cloned().collect()
     }
 
-    pub(super) fn restrict_replacement<T: PoolTransport>(
+    pub(super) fn restrict_replacement<T: PoolTransport + 'static>(
         &self,
         runner: &PtySessionRunner<T>,
         req: &mut AcquireLeaseRequest,
     ) -> bool {
-        if !self.allows_switch(&runner.config, false) {
+        if !self.allows_switch(&runner.config, false)
+            || self.at != 0 && runner.own_login_returned(&self.accounts, self.at)
+        {
             return false;
         }
         req.allow_cross_provider &= self.allows_switch(&runner.config, true);
@@ -264,6 +266,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
         }
         let wait = rewalk_delay(soonest.map(|at| Duration::from_secs(at - now)), pace);
+        if before.at != 0 {
+            self.own_login_returned(&before.accounts, before.at);
+        }
         let watch = Watch::new(self, active, images, before);
         (Park::new(Instant::now() + wait, generation, watch), wait)
     }
@@ -318,11 +323,11 @@ impl Watch {
             self.reserve = false;
             return result.is_ok_and(|sample| {
                 self.same_client = sample.same_client;
-                let own = runner.own_login_returned(current, &sample.accounts, sample.at);
+                runner.own_login_returned(&sample.accounts, sample.at);
                 let (ready, reserve) =
                     eligible(runner, current, self.images, &sample, &self.limited_models);
                 self.reserve = reserve;
-                self.update(ready) || own
+                self.update(ready)
             });
         }
         if now >= self.next {

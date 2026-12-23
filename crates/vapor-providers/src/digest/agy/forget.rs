@@ -14,7 +14,7 @@ use vapor_os::{
     process::{ProgramVersion, program_version},
 };
 
-// Both kinds of turn update the same conversation list, one removal at a time.
+// Summaries, managers, and reviewers update the same list, one removal at a time.
 fn enqueue(job: impl FnOnce() + Send + 'static) {
     type Job = Box<dyn FnOnce() + Send>;
     static QUEUE: LazyLock<mpsc::Sender<Job>> = LazyLock::new(|| {
@@ -52,13 +52,17 @@ fn version(command: &Command) -> Option<ProgramVersion> {
     program_version(&Path::new(command.get_program()).metadata().ok()?)
 }
 
-// Both clients write a fresh agent file for the turn. Compare timestamps
-// on the filesystem's clock, including on filesystems that round them.
 pub(crate) fn started(command: &Command, name: &str) -> Option<(ProgramVersion, SystemTime)> {
     let file = command
         .get_current_dir()?
         .join(format!(".agents/agents/{name}.md"));
-    Some((version(command)?, file.metadata().ok()?.modified().ok()?))
+    started_at(command, &file)
+}
+
+// A fresh agent file or review folder gives us the filesystem's clock,
+// including on filesystems that round timestamps.
+pub(crate) fn started_at(command: &Command, marker: &Path) -> Option<(ProgramVersion, SystemTime)> {
+    Some((version(command)?, marker.metadata().ok()?.modified().ok()?))
 }
 
 fn identity(folder: &Path, began: SystemTime) -> Option<(u64, u64)> {
@@ -81,7 +85,7 @@ pub(crate) fn later(
         return;
     };
     enqueue(move || {
-        // Both callers discard their workspaces when the turn returns.
+        // The caller discards its workspace when the turn returns.
         let Ok(tmp) = PrivateTempDir::create() else {
             return;
         };
