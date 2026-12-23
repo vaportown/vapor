@@ -92,6 +92,15 @@ pub(super) const fn tone(left: u8) -> Tone {
     }
 }
 
+/// The same in a row, where the word at its end says why nothing can be done with the login. So
+/// one that is empty or stands still doesn't draw the eye.
+const fn ink(left: Option<u8>) -> Tone {
+    match left {
+        None | Some(0) => Tone::Dim,
+        Some(left) => tone(left),
+    }
+}
+
 /// Nothing is left of the login's week. Several of a client in a row share one, unless a free
 /// reset waits for the person.
 pub(super) fn is_empty(login: &Login) -> bool {
@@ -171,30 +180,27 @@ impl Note {
         }
     }
 
-    /// The word at the right end of the row.
+    /// The word at the right end of the row. A word has the cells of a speed, so that nothing
+    /// moves when a login begins to work.
     fn token(&self) -> Token {
-        let token = match self {
-            Self::Speed(speed, live) => {
-                let (long, short) = match (speed.as_str(), live) {
-                    ("", live) => (format!("{live} live"), format!("{live} live")),
-                    (speed, 0) => (speed.into(), speed.into()),
-                    (speed, live) => (
-                        format!("{speed} · {live} live"),
-                        format!("{speed} ({live})"),
-                    ),
-                };
-                let last = if speed.is_empty() { &long } else { speed };
-                let last = last.clone();
-                Token::new(Tone::Dim, long)
-                    .cells(15)
-                    .or(LIVE, short)
-                    .cells(10)
-                    .or(COUNT, last)
+        let one = |word: &str| [(); 3].map(|()| word.to_owned());
+        let (tone, [long, short, last]) = match self {
+            Self::Speed(speed, live) if speed.is_empty() => {
+                (Tone::Dim, one(&format!("{live} live")))
             }
-            Self::Word(word, tone) => Token::new(*tone, *word),
-            Self::Why(word, tone) => Token::new(*tone, word.as_str()),
+            Self::Speed(speed, 0) => (Tone::Dim, one(speed)),
+            Self::Speed(speed, live) => {
+                let long = format!("{speed} · {live} live");
+                (
+                    Tone::Dim,
+                    [long, format!("{speed} ({live})"), speed.clone()],
+                )
+            }
+            Self::Word(word, tone) => (*tone, one(word)),
+            Self::Why(word, tone) => (*tone, one(word)),
         };
-        token.cells(8).or(NOTE, "").ends()
+        let token = Token::new(tone, long).cells(15).or(LIVE, short).cells(10);
+        token.or(COUNT, last).cells(8).or(NOTE, "").ends()
     }
 }
 
@@ -307,17 +313,14 @@ pub(super) fn list(
         }
         let left = week(login).map(|week| week.left);
         let works = is_usable(login);
-        let ink = match left {
-            Some(left) if works || left == 0 => tone(left),
-            _ => Tone::Dim,
-        };
+        let color = ink(left.filter(|_| works));
         let [lasts, resets] = times(&says, cx);
         rows.push((
             vec![
                 Token::new(Tone::Dim, name).cells(cells),
                 Token::new(if works { Tone::Text } else { Tone::Dim }, letters).cells(3),
-                left.map_or_else(Token::none, |left| bar(left, ink)),
-                percent(left, ink),
+                left.map_or_else(Token::none, |left| bar(left, color)),
+                percent(left, color),
                 lasts,
                 resets,
             ],
@@ -338,8 +341,8 @@ pub(super) fn list(
             vec![
                 Token::none(),
                 Token::new(Tone::Dim, "↳5h"),
-                bar(left, tone(left)),
-                percent(Some(left), tone(left)),
+                bar(left, ink(Some(left))),
+                percent(Some(left), ink(Some(left))),
                 lasts,
                 resets,
             ],

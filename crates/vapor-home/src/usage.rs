@@ -1112,7 +1112,7 @@ impl Part for Usage {
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         let enter = |does: &str| {
             let short = format!("↵ {does}");
-            Token::new(Tone::Dim, format!("Enter {does}")).or(30, short)
+            Token::new(Tone::Dim, format!("Enter {does}")).or(12, short)
         };
         let logins = self.marked(home);
         let right = match &self.step {

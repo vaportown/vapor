@@ -64,11 +64,11 @@ pub fn nine() -> Home {
         (Claude, "kim", Ready, 100, (4, 13), (100, 0), 0, 0),
         (Claude, "sam", Empty, 0, (2, 8), (100, 0), 0, 0),
         (Claude, "lee", Empty, 0, (3, 7), (100, 0), 0, 0),
-        (Codex, "alex", Ready, 80, (3, 5), (12, 80), 40, 2),
-        (Codex, "kim", Ready, 64, (5, 10), (92, 230), 10, 1),
-        (Codex, "sam", SignedOut, 88, (5, 22), (100, 0), 0, 0),
-        (Antigravity, "alex", Ready, 96, (2, 19), (90, 130), 4, 1),
-        (Antigravity, "kim", Parked, 87, (6, 9), (100, 0), 0, 0),
+        (Codex, "ana", Ready, 80, (3, 5), (12, 80), 40, 2),
+        (Codex, "ben", Ready, 64, (5, 10), (92, 230), 10, 1),
+        (Codex, "joe", SignedOut, 88, (5, 22), (100, 0), 0, 0),
+        (Antigravity, "mia", Ready, 96, (2, 19), (90, 130), 4, 1),
+        (Antigravity, "noa", Parked, 87, (6, 9), (100, 0), 0, 0),
     ]);
     let logins = logins.into_iter().map(|login| Login {
         name: format!(

@@ -237,7 +237,7 @@ fn the_heading_says_for_each_client_when_it_runs_out_or_how_much_is_left() {
         says(empty(Some(NOW + 66 * HOUR)), Some(0)),
         ["back Sun 9am", "0%"]
     );
-    assert_eq!(says(empty(None), Some(0)), ["empty", "0%"]);
+    assert_eq!(says(empty(None), Some(0)), ["empty", "empty"]);
     assert_eq!(says(Outlook::OnPace { resets: NOW }, Some(4)), ["4%", "4%"]);
     // Only what missions keep is left, and somebody who asks for it can use that, too.
     assert_eq!(says(runs_out(0), Some(8)), ["8%", "8%"]);
@@ -311,6 +311,9 @@ fn drained() -> Home {
     let logins = &mut home.usage.logins;
     logins.retain(|login| login.client == Client::Claude);
     (logins[1].state, logins[1].windows[0].left) = (LoginState::Empty, 0);
+    for client in &mut home.usage.clients {
+        client.next = None;
+    }
     home
 }
 

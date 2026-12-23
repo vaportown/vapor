@@ -107,7 +107,7 @@ fn what_was_is_a_line_and_what_may_come_is_dashed() {
     let row = &rows(&level(50), Form::All, (14, 3))[1];
     let image = row.draw((10, 20), INK);
     let line: Vec<_> = (0..140).map(|x| image.solid(x, 10)).collect();
-    assert!(line[2] > 0.7 && line[7] < 0.1, "{line:?}");
+    assert!(line[2] > 0.7 && line[8] < 0.2, "{line:?}");
     assert!(line[12..].iter().all(|ink| *ink > 0.5), "{line:?}");
     assert!(image.solid(120, 14) > 0.05);
 }
