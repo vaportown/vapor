@@ -76,10 +76,23 @@ pub struct LandingRecipient {
 }
 
 impl LandingRecipient {
+    /// Both the task and the wrapper must still belong to this conversation.
+    pub fn matches(&self, record: &str, wrapper: &str) -> bool {
+        self.current_record() == Some(record) && self.wrapper.as_deref() == Some(wrapper)
+    }
+
     /// A waiter can finish after reset, but it cannot speak for the reader.
     pub fn current_record(&self) -> Option<&str> {
         (!self.retired.load(Ordering::Acquire)).then_some(self.record.as_str())
     }
+}
+
+/// One fallback line saved with the landing step that produced it.
+pub struct LandingWaitMessage<'a> {
+    pub recipient: &'a LandingRecipient,
+    pub key: &'a str,
+    pub text: &'a str,
+    pub merge_only: bool,
 }
 
 /// The unmuted conversations that were registered when a notice was published.
@@ -627,22 +640,129 @@ impl VaporStore {
 
     /// Stores what a step left. Returns `false` when the landing is gone.
     pub fn landing_save(&self, save: &LandingSave<'_>, now: u64) -> Result<bool, String> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = guard.conn.execute(
-            "UPDATE landings SET phase = ?2, head_sha = ?3, merge_sha = ?4, state_json = ?5, \
-             next_poll = ?6, updated = ?7,
-             merge_event = CASE WHEN merge_sha = ?4 THEN merge_event END WHERE id = ?1",
-            &[
-                save.id.into(),
-                save.phase.into(),
-                opt_text(save.head_sha),
-                opt_text(save.merge_sha),
-                save.state_json.into(),
-                opt(save.next_poll),
-                now.into(),
-            ],
-        )?;
-        Ok(changed > 0)
+        self.landing_save_with_waiters(save, now, 0, &[])
+    }
+
+    /// A step that remembers a notification must also leave its fallback
+    /// somewhere durable. A reset and a session leaving use this same lock.
+    pub fn landing_save_with_waiters(
+        &self,
+        save: &LandingSave<'_>,
+        now: u64,
+        seq: u64,
+        waiting: &[LandingWaitMessage<'_>],
+    ) -> Result<bool, String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            let changed = conn.execute(
+                "UPDATE landings SET phase = ?2, head_sha = ?3, merge_sha = ?4, state_json = ?5, \
+                 next_poll = ?6, updated = ?7,
+                 merge_event = CASE WHEN merge_sha = ?4 THEN merge_event END WHERE id = ?1",
+                &[
+                    save.id.into(),
+                    save.phase.into(),
+                    opt_text(save.head_sha),
+                    opt_text(save.merge_sha),
+                    save.state_json.into(),
+                    opt(save.next_poll),
+                    now.into(),
+                ],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            for message in waiting {
+                let reader = message.recipient;
+                let (Some(record), Some(wrapper)) =
+                    (reader.current_record(), reader.wrapper.as_deref())
+                else {
+                    continue;
+                };
+                conn.execute(
+                    "INSERT INTO landing_wait_messages
+                     (host, landing_id, session, wrapper_session, message_id, text, seq, merge_only, created)
+                     SELECT host, id, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM landings
+                     WHERE id = ?1 AND EXISTS (SELECT 1 FROM landing_sessions
+                         WHERE landing_id = ?1 AND session = ?2 AND muted = 0)
+                     ON CONFLICT(landing_id, session, message_id) DO NOTHING",
+                    &[
+                        save.id.into(),
+                        record.into(),
+                        wrapper.into(),
+                        message.key.into(),
+                        message.text.into(),
+                        seq.into(),
+                        message.merge_only.into(),
+                        now.into(),
+                    ],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Retire only the lines covered by this recipient's reply.
+    pub fn landing_ack_waiter(
+        &self,
+        id: &str,
+        recipient: &LandingRecipient,
+        seq: u64,
+        want_merge: bool,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        if let (Some(record), Some(wrapper)) =
+            (recipient.current_record(), recipient.wrapper.as_deref())
+        {
+            guard.conn.execute(
+                "DELETE FROM landing_wait_messages WHERE landing_id = ?1 AND session = ?2
+                 AND wrapper_session = ?3 AND seq <= ?4 AND (merge_only = 0 OR ?5)",
+                &[
+                    id.into(),
+                    record.into(),
+                    wrapper.into(),
+                    seq.into(),
+                    want_merge.into(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Move unclaimed lines to the ordinary inbox atomically. The caller
+    /// holds the waiter lock, so a concurrent acknowledgment cannot race this.
+    pub fn landing_release_waiters(
+        &self,
+        host: &str,
+        mut held: impl FnMut(&str, &str, &str, u64) -> bool,
+    ) -> Result<(), String> {
+        let guard = self.lock();
+        guard.conn.with_tx(|conn| {
+            let pending = conn.query(
+                "SELECT rowid, landing_id, session, wrapper_session, seq, message_id
+                 FROM landing_wait_messages WHERE host = ?1 ORDER BY rowid",
+                &[host.into()],
+            )?;
+            for row in pending {
+                let record = row.text(2);
+                if held(row.text(1), record, row.text(3), row.get_u64(4)) {
+                    continue;
+                }
+                let key = Self::landing_message_id(conn, row.text(5), record)?;
+                let rowid = row.get_u64(0);
+                conn.execute(
+                    "INSERT INTO session_inbox
+                     (id, session, wrapper_session, text, source, state, created)
+                     SELECT ?2, session, wrapper_session, text, 'landing', 'queued', created
+                     FROM landing_wait_messages WHERE rowid = ?1 ON CONFLICT(id) DO NOTHING",
+                    &[rowid.into(), key.into()],
+                )?;
+                conn.execute(
+                    "DELETE FROM landing_wait_messages WHERE rowid = ?1",
+                    &[rowid.into()],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn retain_merge(conn: &SqliteConn, id: &str, now: u64) -> Result<(), String> {
@@ -688,6 +808,10 @@ impl VaporStore {
                 )?;
                 return Ok(LandingLeave::Last);
             }
+            conn.execute(
+                "DELETE FROM landing_wait_messages WHERE landing_id = ?1 AND session = ?2",
+                &key,
+            )?;
             conn.execute(
                 "DELETE FROM landing_sessions WHERE landing_id = ?1 AND session = ?2",
                 &key,
@@ -874,6 +998,20 @@ impl VaporStore {
         Ok(self.inbox_put_checked(put, meta, None, now)? == Queued::Queued)
     }
 
+    // Inbox IDs are global. Keep the original key for the first reader
+    // and give each other record its own stable copy.
+    fn landing_message_id(conn: &SqliteConn, key: &str, session: &str) -> Result<String, String> {
+        let other = conn.query_cached(
+            "SELECT 1 FROM session_inbox WHERE id = ?1 AND session != ?2",
+            &[key.into(), session.into()],
+        )?;
+        Ok(if other.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{key}/to/{session}")
+        })
+    }
+
     /// A conversation reset can mute the recipient while the host is
     /// publishing the result. Serialize the registration check and insert
     /// with the reset so neither ordering can leave a stale notice queued.
@@ -888,12 +1026,9 @@ impl VaporStore {
         guard.conn.with_tx(|conn| {
             let mut message_id = put.id.to_owned();
             if let Some(notice) = landing {
-                // A fresh registration can unmute the same record while an old
-                // fallback moves from the waiter list to the inbox.
-                if !notice.readers.iter().any(|r| {
-                    r.current_record() == Some(put.session)
-                        && r.wrapper.as_deref() == Some(put.wrapper_session)
-                })
+                // A fresh registration can unmute the same record while
+                // a notice from the old conversation is being published.
+                if !notice.readers.iter().any(|r| r.matches(put.session, put.wrapper_session))
                     || conn.query_cached(
                         "SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0",
                         &[notice.id.into(), put.session.into()],
@@ -901,12 +1036,7 @@ impl VaporStore {
                 {
                     return Ok(Queued::NoSession);
                 }
-                // Inbox IDs are global. Keep the original ID for its first
-                // recipient, and give each other record its own stable copy.
-                if !conn.query_cached("SELECT 1 FROM session_inbox WHERE id = ?1 AND session != ?2",
-                    &[put.id.into(), put.session.into()])?.is_empty() {
-                    message_id = format!("{}/to/{}", put.id, put.session);
-                }
+                message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
             conn.execute("DELETE FROM session_inbox WHERE created < ?1", &cutoff)?;
@@ -1178,6 +1308,10 @@ impl VaporStore {
                 &[wrapper_session.into(), INBOX_STALE.into(), now.into()],
             )?;
             conn.execute(
+                "DELETE FROM landing_wait_messages WHERE wrapper_session = ?1 OR session = ?2",
+                &[wrapper_session.into(), opt_text(session_record)],
+            )?;
+            conn.execute(
                 "UPDATE landing_sessions SET muted = 1 \
                  WHERE wrapper_session = ?1 OR (?2 IS NOT NULL AND session = ?2)",
                 &[wrapper_session.into(), opt_text(session_record)],
@@ -1287,6 +1421,79 @@ mod tests {
             text,
             source: "landing",
         }
+    }
+
+    #[test]
+    fn a_failed_waiter_save_or_inbox_transfer_can_be_retried() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let (before, _) = db.landing_register(&new("l1", 84, "first"), 100).unwrap();
+        let recipient = db.landing_recipient("first", Some("wrapper-1"));
+        let waiting = [LandingWaitMessage {
+            recipient: &recipient,
+            key: "landing/l1/merged",
+            text: "Pull request o/r#84 merged.",
+            merge_only: false,
+        }];
+        let step = save("l1", "merged", None);
+        let commit = || db.landing_save_with_waiters(&step, 110, 1, &waiting);
+        let release = || db.landing_release_waiters(HOST, |_, _, _, _| false);
+        let sql = |stmt: &str| db.lock().conn.exec_batch(stmt).unwrap();
+
+        sql(
+            "CREATE TEMP TRIGGER fail_save BEFORE INSERT ON landing_wait_messages
+             BEGIN SELECT RAISE(ABORT, 'interrupted save'); END;",
+        );
+        assert!(commit().is_err());
+        assert_eq!(db.landing("l1").unwrap().unwrap(), before);
+        sql("DROP TRIGGER fail_save");
+        assert!(commit().unwrap());
+        assert!(db.inbox("first").unwrap().is_empty());
+
+        // Fail between inserting the line and retiring the saved copy.
+        sql(
+            "CREATE TEMP TRIGGER fail_transfer BEFORE DELETE ON landing_wait_messages
+             BEGIN SELECT RAISE(ABORT, 'interrupted transfer'); END;",
+        );
+        assert!(release().is_err());
+        assert!(db.inbox("first").unwrap().is_empty());
+        sql("DROP TRIGGER fail_transfer");
+        release().unwrap();
+        release().unwrap();
+        let rows = db.inbox("first").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, waiting[0].key);
+    }
+
+    #[test]
+    fn a_waiter_confirms_only_its_sequence_and_the_kind_it_requested() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        db.landing_register(&new("l1", 84, "first"), 100).unwrap();
+        let recipient = db.landing_recipient("first", Some("wrapper-1"));
+        let step = save("l1", "checking", Some(120));
+        for (seq, key, merge_only) in [
+            (1, "landing/l1/failed/one", false),
+            (2, "landing/l1/merge_failed/two", true),
+            (3, "landing/l1/failed/three", false),
+        ] {
+            let message = LandingWaitMessage {
+                recipient: &recipient,
+                key,
+                text: "Check failed.",
+                merge_only,
+            };
+            db.landing_save_with_waiters(&step, 100 + seq, seq, &[message])
+                .unwrap();
+        }
+        db.landing_ack_waiter("l1", &recipient, 2, false).unwrap();
+        db.landing_release_waiters("other", |_, _, _, _| false)
+            .unwrap();
+        assert!(db.inbox("first").unwrap().is_empty());
+        db.landing_release_waiters(HOST, |_, _, _, _| false)
+            .unwrap();
+        let rows = db.inbox("first").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "landing/l1/merge_failed/two");
+        assert_eq!(rows[1].id, "landing/l1/failed/three");
     }
 
     #[test]

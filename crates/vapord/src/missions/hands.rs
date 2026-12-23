@@ -3,7 +3,7 @@
 
 //! What the program does outside the store. Tests have hands of their own.
 
-use crate::home::actions::{self, NewSession, Settled};
+use crate::home::actions::{self, Ended, NewSession, Settled, ended};
 use crate::home::usage::{ManagerRoom, manager_limit, manager_room};
 use crate::home::{No, missions, models};
 use crate::rex_link::{self, NewPane, Opened};
@@ -93,6 +93,10 @@ pub(super) trait Hands: Send + Sync {
     /// A session has the key of its first opening as its ID.
     fn settle(&self, session: &str) -> Settled;
     fn close(&self, session: &str) -> Result<(), No>;
+    /// The pane of a session that was lost with Rex, once Rex shows it again. It holds a shell.
+    fn left(&self, session: &str) -> Option<String>;
+    /// Closes the pane of a session that has ended, unless the person uses a shell in it.
+    fn clear(&self, session: &str);
     /// Types into an idle session. The same key is typed once.
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String>;
     fn client(&self, job: &Job<'_>) -> Result<Call, String>;
@@ -177,6 +181,18 @@ impl Hands for Real {
 
     fn close(&self, session: &str) -> Result<(), No> {
         self.1.block_on(actions::close(&self.0, session))
+    }
+
+    fn left(&self, session: &str) -> Option<String> {
+        let task = self.0.get_task(session)?;
+        let lost = ended(&task) == Some(Ended::Lost);
+        let pane = task.rex_block.filter(|_| lost)?;
+        let shown = rex_link::layout(&self.0)?.pane(&pane).is_some();
+        shown.then_some(pane)
+    }
+
+    fn clear(&self, session: &str) {
+        self.1.block_on(actions::clear(&self.0, session));
     }
 
     fn say(&self, session: &str, key: &str, text: &str) -> Result<(), String> {

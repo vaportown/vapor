@@ -4,9 +4,9 @@
 //! The cells on screen, and the bytes that turn one frame into the next.
 
 use crate::theme::{Look, Paint, Rgb};
+use crate::view::{CellWidth, letters};
 use std::fmt::Write;
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use std::ops::Range;
 
 /// Text that is safe to print: no control characters, none that reorder the letters around
 /// them, and none that a terminal reads as the place of a picture. Titles and questions come
@@ -97,7 +97,7 @@ impl Grid {
     }
 
     /// Empties these cells of a row, on another paper.
-    pub fn fill(&mut self, cells: std::ops::Range<u16>, y: u16, look: Look) {
+    pub fn fill(&mut self, cells: Range<u16>, y: u16, look: Look) {
         let start = usize::from(y) * usize::from(self.cols);
         let end = usize::from(cells.end.min(self.cols));
         let cells = start + usize::from(cells.start)..start + end;
@@ -108,18 +108,31 @@ impl Grid {
 
     /// Writes from cell `x` of row `y`, and stops at the right edge.
     pub fn put(&mut self, x: u16, y: u16, text: &Safe, look: Look) {
+        self.write(x, y, 0..self.cols, text, look);
+    }
+
+    /// Only whole letters that fit in these cells can be drawn.
+    pub(crate) fn put_in(&mut self, cells: Range<u16>, y: u16, text: &Safe, look: Look) {
+        self.write(cells.start, y, cells, text, look);
+    }
+
+    fn write(&mut self, x: u16, y: u16, cells: Range<u16>, text: &Safe, look: Look) {
         let cols = usize::from(self.cols);
         let start = usize::from(y) * cols;
         let Some(row) = self.cells.get_mut(start..start + cols) else {
             return;
         };
         let mut x = usize::from(x);
-        for letter in text.0.graphemes(true) {
-            let width = letter.width();
+        let mut end = usize::from(cells.end.min(self.cols));
+        // A wide letter that straddles an edge belongs to the neighbor.
+        while end > x && end < cols && row[end].glyph == Glyph::Tail {
+            end -= 1;
+        }
+        for (letter, width) in letters(&text.0) {
             if width == 0 {
                 continue;
             }
-            if x + width > cols {
+            if x + width > end {
                 break;
             }
             let mut points = letter.chars();
@@ -131,6 +144,9 @@ impl Grid {
             let mut head = x;
             while head > 0 && row[head].glyph == Glyph::Tail {
                 head -= 1;
+            }
+            if head < usize::from(cells.start) {
+                break;
             }
             row[head..x].fill(BLANK);
             for tail in row[x + width..].iter_mut() {
@@ -329,10 +345,10 @@ pub(crate) mod tests {
                 rest = &tail[end + 1..];
                 continue;
             }
-            let letter = rest.graphemes(true).next().unwrap();
+            let (letter, width) = letters(rest).next().unwrap();
             assert!(!letter.chars().any(char::is_control), "{bytes:?}");
             grid.put(x as u16, y as u16, &Safe(letter.into()), look);
-            x += letter.width();
+            x += width;
             rest = &rest[letter.len()..];
         }
     }
@@ -370,6 +386,16 @@ pub(crate) mod tests {
         let title = "Fix\x1b]52;c;aGk=\x07 the\u{202e} upload\ntest\u{10eeee}\u{9b}2J";
         assert_eq!(Safe::new(title).as_str(), "Fix]52;c;aGk= the upload test2J");
         assert_eq!(Safe::new("👩‍🚀 é 🇧🇷").as_str(), "👩‍🚀 é 🇧🇷");
+    }
+
+    #[test]
+    fn clipping_preserves_neighbors_on_both_sides() {
+        let mut grid = Grid::new(6, 1);
+        let look = Look::default();
+        grid.put(0, 0, &Safe::new("鍵ab鍵"), look);
+        grid.put_in(1..2, 0, &Safe::new("x"), look);
+        grid.put_in(2..5, 0, &Safe::new("xyz"), look);
+        assert_eq!(grid.text(), "鍵xy鍵\n");
     }
 
     #[test]

@@ -14,12 +14,11 @@ use crate::cursor::{Field, Typed};
 use crate::find::{Chapters, Marked};
 use crate::tiles::{self, model};
 use crate::view::{
-    Code, Cx, Did, Key, Line, Part, Piece, Stick, Tap, Then, Tiles, Tone, age, cut, wrap,
+    CellWidth, Code, Cx, Did, Key, Line, Part, Piece, Stick, Tap, Then, Tiles, Tone, age, cut, wrap,
 };
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use unicode_width::UnicodeWidthStr;
 use vapor_core::find::{At, CLOSED, Found, How, Query, Text};
 use vapor_core::usage_outlook::day;
 use vapor_proto::home::{
