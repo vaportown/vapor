@@ -10,7 +10,7 @@
     me.has(writer)                                 in the same process, listed once, with one lease
 
 The installer is the real `scripts/install.sh`. `curl.py` gives it both releases, and `service.py` stands in for launchd or systemd."""
-import ctypes, http.client, json, os, plistlib, re, socket, sys
+import ctypes, http.client, json, os, plistlib, re, socket, subprocess, sys
 from pathlib import Path
 
 import old
@@ -41,7 +41,8 @@ class Session:
 
     def __init__(self, name, tab, client):
         self.name, self.tab, self.id, self.pid = name, tab, client["session"], client["pid"]
-        self.wrapper = int(self.id.split("-")[1])
+        # A mission's session has no process number in its ID.
+        self.wrapper = int(self.id.split("-")[1] if self.id.startswith("vapor-") else subprocess.check_output(["ps", "-o", "ppid=", "-p", str(self.pid)]))
 
 
 class Person:

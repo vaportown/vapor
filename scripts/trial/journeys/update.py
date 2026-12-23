@@ -433,11 +433,18 @@ def settings(home):
 DAY = 86400
 
 
+def project(home):
+    """The Git project that the missions are for, as the flags that name it."""
+    door = home.root / "src/door"
+    if not door.exists():
+        door.mkdir(parents=True)
+        home.run("git", "init", "-q", door)
+    return "--cwd", str(door), "--project", "door"
+
+
 def old_missions(home):
     """One mission of each kind, made by 0.7.85. Returns when “cake” goes on."""
-    door, cake = home.root / "src/door", int(time.time()) + 3 * DAY
-    door.mkdir(parents=True)
-    home.run("git", "init", "-q", door)
+    cake = int(time.time()) + 3 * DAY
     for name, brief, *flags in (
             ("links", "Check the links", "--every", str(DAY)),
             ("cake", "Order the cake", "--at", str(cake)),
@@ -447,7 +454,7 @@ def old_missions(home):
             ("photos", "Sort the photos", "--every", str(DAY), "--spare-reserve", "5", "--within-reset", "3600"),
             ("plants", "Water the plants", "--every", str(DAY)),
             ("tax", "Do the taxes", "--every", str(DAY))):
-        home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", *flags)
+        home.vapor("mission", "create", name, brief, *project(home), *flags)
     home.vapor("mission", "pause", "plants")
     home.vapor("mission", "end", "tax")
     return cake
@@ -535,11 +542,7 @@ print(json.dumps({"run_id": os.environ["VAPOR_TASK_ID"], "result": "%s", "goals"
 
 def its_pass(home, name, brief, *flags):
     """Makes a mission in 0.7.85 and starts its first session. Returns the client in it."""
-    door = home.root / "src/door"
-    if not door.exists():
-        door.mkdir(parents=True)
-        home.run("git", "init", "-q", door)
-    home.vapor("mission", "create", name, brief, "--cwd", str(door), "--project", "door", "--every", str(DAY), *flags)
+    home.vapor("mission", "create", name, brief, *project(home), "--every", str(DAY), *flags)
     home.vapor("mission", "wake", name)
     return until(lambda: next((call["pid"] for call in home.calls("prompt") if f"Mission: {brief}" in call["prompt"]), None),
                  lambda: f"no session starts for “{name}”: {home.vapor('mission', 'passes', name)}", 60)
@@ -649,7 +652,7 @@ def last_tenth(home):
     """The last tenth of the last login is for managers while a mission is active. A session that still runs 0.7.85 doesn't know that,
     so the new daemon keeps a message for it until another login has room. Then the session gets it once."""
     me = Person(home, clients=("claude",), week=93)
-    home.vapor("mission", "create", "cake", "Order the cake", "--cwd", str(home.root / "work"), "--project", "work", "--at", str(int(time.time()) + 3 * DAY))
+    home.vapor("mission", "create", "cake", "Order the cake", *project(home), "--at", str(int(time.time()) + 3 * DAY))
     late = me.session("late", "Paint the door")  # It looks for a new program after a minute, so the rest happens within that.
     me.update()
     home.check(now_missions(me)["cake"][0] == "resting", f"the mission isn't active: {now_missions(me)['cake']}")
