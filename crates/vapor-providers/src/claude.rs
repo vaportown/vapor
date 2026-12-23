@@ -1179,11 +1179,8 @@ pub(crate) struct AssistantMessage {
 impl AssistantMessage {
     pub fn append(&mut self, row: &Value) {
         let message = &row["message"];
-        self.blocked |= row["isApiErrorMessage"] == true
-            || message["model"] == "<synthetic>"
-            || message["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"));
+        self.blocked |=
+            row["isApiErrorMessage"] == true || message["model"] == "<synthetic>" || uses_tool(row);
         self.complete = !self.blocked && final_message(row);
         if let Some(turn) = parse_claude_turn(row).filter(|t| t.role == "assistant") {
             if !self.text.is_empty() {
@@ -1209,6 +1206,12 @@ impl AssistantMessage {
             );
         }
     }
+}
+
+fn uses_tool(row: &Value) -> bool {
+    row["message"]["content"]
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
 }
 
 struct PublicHistoryTracker {
@@ -1242,6 +1245,9 @@ impl PublicHistoryTracker {
         self.turns.add_replies(self.forms.observe(val));
         if val["type"] == "assistant" {
             self.partial.append(val);
+            if uses_tool(val) {
+                self.turns.ran_tool();
+            }
         } else if let Some(turn) = parse_claude_turn(val) {
             self.turns.push(turn, final_message(val));
         }
