@@ -128,7 +128,7 @@ jobs:
         # GitHub sometimes never answers an upload. The check itself is over by then.
         timeout-minutes: 8
         continue-on-error: true
-        if: always() && contains(fromJSON('["refs/heads/rex-first", "refs/heads/rex/manager"]'), github.ref)
+        if: always() && github.ref == 'refs/heads/rex-first'
         with:
           name: bin-mac
           path: |
