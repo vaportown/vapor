@@ -152,6 +152,16 @@ impl Dictation {
             .filter(|now| now.state != State::Finishing || self.sends())
     }
 
+    /// Enter starts what somebody typed or chose while the last words are on their way, so it
+    /// waits for them. False when nothing is on its way.
+    pub fn wait(&mut self) -> bool {
+        let Some(spoken) = &mut self.spoken else {
+            return false;
+        };
+        spoken.send = true;
+        true
+    }
+
     // ---- Keys ----
 
     /// Opens the microphone, or closes it for a moment and opens it again. F2 does this.
@@ -432,9 +442,11 @@ fn correct(field: &mut Field, draft: Draft, words: &str) -> (Draft, bool) {
         return (draft, true);
     };
     let (before, old) = draft.text.split_at(draft.from);
+    // Letters that stand right behind the draft belong to its last word.
+    let joined = old.chars().next_back().is_some_and(|c| !c.is_whitespace());
     let new = match words {
         "" => String::new(),
-        words => fitted(before, words, after),
+        words => fitted(before, words, if joined { "" } else { after }),
     };
     if new != old && !field.mend(draft.from..draft.text.len(), &new) {
         return (draft, false);

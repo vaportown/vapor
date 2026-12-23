@@ -30,6 +30,7 @@ def from_brief_to_archive(home):
     worker = home.client("Fix the screen test", 200)
     model, effort = choice(worker["args"])
     home.check(worker["client"] == "codex" and "astra" in str(model) and effort == "max", f"the worker is {worker['client']} with {model} {effort}")
+    home.check(not home.client("You are the chat of a Vapor mission")["suggests"], "Claude Code still suggests prompts in the mission's chat")
     row = r"Keep the suite green .*?"
     home.check(comes(lambda: re.search(row + "working", me.text()), 20), "its row doesn't say that it works")
     me.picture("worker")

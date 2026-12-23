@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use vapor_core::{mission_routing::ModelFamily, secrets::redact_secrets};
 use vapor_proto::{
-    AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind, SessionId,
-    chapters::SummaryObservation,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, Lease, ProviderKind,
+    SessionId, chapters::SummaryObservation,
 };
 use vapor_providers::{
     claude_usage::SummaryWindows,
@@ -334,11 +334,20 @@ fn waiting_for_claude(accounts: &[AccountRecord], host: &vapor_proto::HostId, no
     !local || waiting
 }
 
+/// The logins that may read what a session on the login `own` said. A separate login keeps that
+/// to itself, and it reads nothing of the others.
+fn readers(logins: &[AccountRecord], own: Option<&AccountId>) -> Vec<AccountRecord> {
+    let own = own.and_then(|own| logins.iter().find(|login| login.id == *own));
+    let may = logins.iter().filter(|login| login.takes_session_from(own));
+    may.cloned().collect()
+}
+
 async fn qualified(
     state: &DaemonState,
     db: &VaporStore,
     grant: &Request,
     session_id: SessionId,
+    own: Option<&AccountId>,
     choice: &Choice,
 ) -> Result<(ModelRoute, AccountRecord, Lease, Headroom), &'static str> {
     if !grant.vendors.contains(&ProviderKind::Claude) {
@@ -348,6 +357,7 @@ async fn qualified(
         state,
         db,
         session_id,
+        own,
         choice,
         ModelFamily::Sonnet,
         grant.max_microfuel,
@@ -359,6 +369,7 @@ pub(crate) async fn qualified_helper(
     state: &DaemonState,
     db: &VaporStore,
     session_id: SessionId,
+    own: Option<&AccountId>,
     choice: &Choice,
     family: ModelFamily,
     max_microfuel: u64,
@@ -367,7 +378,8 @@ pub(crate) async fn qualified_helper(
     if fallback && *choice != Choice::default() {
         return Err("unqualified");
     }
-    let accounts = state.accounts().await;
+    let all = state.accounts().await;
+    let accounts = readers(&all, own);
     // The last usable login can disappear while Trail is reading the turn.
     // Classify the same pool snapshot that supplies the route candidates.
     if !fallback && waiting_for_claude(&accounts, state.host_id(), DaemonState::now_secs()) {
@@ -467,7 +479,7 @@ pub(crate) async fn qualified_helper(
                 .clone(),
             provider: family.provider(),
             tier: family.tier(),
-            exclude_accounts: accounts
+            exclude_accounts: all
                 .iter()
                 .filter(|a| a.id != account.id)
                 .map(|a| a.id.clone())
@@ -859,6 +871,11 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    /// Where the session runs that the summary is about.
+    fn login(&self) -> Option<AccountId> {
+        self.state.get_task(&self.approval.job.record)?.account_id
+    }
+
     async fn verify_context(
         &self,
         record: &DigestSource,
@@ -966,7 +983,7 @@ impl Job<'_> {
         // the turn, so a login change during the read cannot authorize a call.
         if self.fallbacks().is_empty()
             && waiting_for_claude(
-                &self.state.accounts().await,
+                &readers(&self.state.accounts().await, self.login().as_ref()),
                 self.state.host_id(),
                 DaemonState::now_secs(),
             )
@@ -1638,7 +1655,8 @@ async fn admission_rechecks_login_after_reading_the_turn() {
     }))
     .unwrap();
     let choice = Choice::default();
-    let admit = || qualified(&state, &db, &grant, SessionId("fixture".into()), &choice);
+    let fixture = || SessionId("fixture".into());
+    let admit = || qualified(&state, &db, &grant, fixture(), None, &choice);
     let until = Some(DaemonState::now_secs() + 3600);
     for (after_read, expected) in [
         (AccountReadiness::SignedOut, "login"),

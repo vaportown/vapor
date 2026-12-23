@@ -17,12 +17,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vapor_core::missions::manager_model;
 use vapor_core::ranking::{
-    account_limit_until, leaves_reserve, lifts_at, limit_is_a_guess, per_token, rank_key,
-    reserve_holders,
+    account_limit_until, for_new_work, leaves_reserve, lifts_at, limit_is_a_guess, per_token,
+    rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
 use vapor_proto::home::{
-    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage,
+    Change, Changed, Curve, Family, HomeReply, Outlook, Refusal, Room, Secs, Usage, Uses,
 };
 use vapor_proto::missions::Status;
 use vapor_proto::settings::Setting;
@@ -47,6 +47,15 @@ pub(crate) struct Notes {
     mission_changes: Mutex<()>,
     /// One look at the logins' files at a time, and none between an answer and its record.
     files: tokio::sync::Mutex<()>,
+    /// What the last look found.
+    uses: Mutex<BTreeMap<AccountId, Uses>>,
+    /// The questions about the logins' files that the person can see.
+    asked: Mutex<Vec<files::Question>>,
+    /// Logins that the person took out of Vapor and that use another one's files. They get
+    /// their own back.
+    left: Mutex<Vec<AccountRecord>>,
+    /// Whether a change of a login's files can wait for the end of a session.
+    waits: AtomicBool,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// Since when each claim that is under way runs.
     claims: Mutex<BTreeMap<AccountId, Secs>>,
@@ -121,9 +130,32 @@ impl Notes {
         }
     }
 
+    /// Returns whether the logins' pages say something else than before.
+    fn note_uses(&self, uses: BTreeMap<AccountId, Uses>) -> bool {
+        let mut before = lock(&self.uses);
+        let is_new = *before != uses;
+        *before = uses;
+        is_new
+    }
+
+    /// The person took this login out of Vapor. Nobody counts its sessions from here on.
+    pub(crate) fn login_left(&self, mut login: AccountRecord) {
+        login.active_sessions = 0;
+        lock(&self.left).push(login);
+    }
+
     /// The event log has another change of a login.
     pub(crate) fn read_changes_again(&self) {
         *lock(&self.changed) = None;
+    }
+}
+
+/// A session is over. The change of a login's files can have waited for its process, which ends
+/// after the lease.
+pub(crate) fn session_ended(state: &DaemonState) {
+    let can_look = tokio::runtime::Handle::try_current().is_ok();
+    if can_look && state.usage_notes().waits.swap(false, Ordering::SeqCst) {
+        items::refresh(state);
     }
 }
 
@@ -203,6 +235,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             banked,
             journal,
             changed: changes(state),
+            uses: lock(&notes.uses).clone(),
             claims: state.claims_resets(),
             switches,
             crosses: switches && crate::settings::is_on(state, Setting::OtherClients),
@@ -401,14 +434,16 @@ fn room_for_manager(
     repairs: u32,
     now: u64,
 ) -> ManagerRoom {
+    // A mission reads what its sessions did, and none of them runs on a separate login.
+    let rows = for_new_work(rows);
     let runs = |row: &&AccountRecord| {
         let client = model_cache::client(row.provider);
         crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()
     };
     // Nobody presses Enter for a manager's turn. So it costs money only where the person has
     // no other login for it, not even one that is signed out.
-    let only = rows.iter().filter(runs).all(per_token);
-    let rows = || rows.iter().filter(|row| only || !per_token(row));
+    let only = rows.iter().copied().filter(runs).all(per_token);
+    let rows = || rows.iter().copied().filter(|row| only || !per_token(row));
     let room = |row: &AccountRecord| {
         let client = model_cache::client(row.provider);
         manager_model(client, repairs)
@@ -685,6 +720,16 @@ mod tests {
         assert_eq!(room(&all[..1], &[]), reserve("tenth"));
         // What is left in the last hour before a reset would expire.
         assert_eq!(room(&[login("soon", 200, 3_600)], &[]), free("soon"));
+    }
+
+    #[test]
+    fn a_mission_runs_on_a_separate_login_only_where_its_client_has_no_other() {
+        let mut work = login("work", 9_000, 90_000);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        let free = |id: &str| ManagerRoom::Free(AccountId(id.into()));
+        let home = login("home", 5_000, 300_000);
+        assert_eq!(room(&[work.clone(), home], &[]), free("home"));
+        assert_eq!(room(&[work], &[]), free("work"));
     }
 
     // [missions.wait] The client has just refused a turn on this login, whatever its last

@@ -476,7 +476,8 @@ impl Prompt {
 
     /// Takes the highlighted name, because the heading already shows it.
     fn accept(&mut self, home: &Home) {
-        let choice = |name: &Word| !matches!(name, Word::File(_) | Word::Command(_));
+        let choice =
+            |name: &Word| !matches!(name, Word::File(_) | Word::Command(_) | Word::Folders);
         if let Some(name) = self.lit(home).filter(choice) {
             self.choose(&name, home);
         }
@@ -521,6 +522,17 @@ impl Prompt {
             Under::Models(models) => models.follow(&self.pick, home),
             Under::Folders(_, models) => self.under = Under::back_to(models.take()),
             _ => {}
+        }
+        Did::Done
+    }
+
+    /// The next session runs on this login, with the picked model if the login has it.
+    fn start_on(&mut self, login: &str, home: &Home) -> Did {
+        if let Some(login) = home.usage.logins.iter().find(|other| other.id == login) {
+            self.pick.login = Some(login.id.clone());
+            if self.pick.named(home).is_none() {
+                self.pick.take(&Word::Client(login.client), home);
+            }
         }
         Did::Done
     }
@@ -922,11 +934,18 @@ impl Prompt {
     }
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let enter = key == Key::plain(Code::Enter);
         // The words came with this key, so nobody has read them yet.
-        if self.hear(home, cx) && key == Key::plain(Code::Enter) {
+        if self.hear(home, cx) && enter {
             return Did::Done;
         }
-        if ready(home) || self.voice.is_open() {
+        // Whoever goes on while the last words come has the keys back. An open list keeps its
+        // Enter then, and only a start waits for the words.
+        let back = self.voice.is_open() && self.voice.now().is_none();
+        if (ready(home) || self.voice.is_open()) && !(enter && back) {
+            if key == Key::plain(Code::F2) && self.voice.hears() {
+                self.accept(home);
+            }
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
                 self.under = Under::Nothing;
@@ -947,6 +966,7 @@ impl Prompt {
         if let Under::Folders(..) = self.under {
             return self.press_in_folders(key, home, cx);
         }
+        let list = !matches!(self.under, Under::Nothing);
         if let Some(did) = self.press_in_names(key, home) {
             return did;
         }
@@ -955,6 +975,10 @@ impl Prompt {
                 return Did::And(Then::Focus(Which::Setup));
             }
             Code::Enter if plain && self.new_row() => self.typed(home),
+            // A choice in a list waits for the next prompt when nothing is written yet.
+            Code::Enter if plain && !(list && self.blank()) && self.voice.wait() => {
+                self.under = Under::Nothing;
+            }
             Code::Enter if plain => return self.start(home, cx),
             Code::Tab if plain => match &self.under {
                 Under::Models(_) => self.under = Under::Nothing,
@@ -1273,9 +1297,11 @@ impl Part for Prompt {
         let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
         let enter = match self.lit(home) {
             Some(Word::Command(_)) => Enter::Run,
+            Some(Word::Folders) => Enter::Choose,
             Some(Word::File(path)) if path != letters => Enter::Choose,
             Some(Word::File(_)) => Enter::Start,
             None if typing => Enter::Start,
+            _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
             _ if open && blank => Enter::Choose,
             _ => Enter::Start,
         };
@@ -1439,8 +1465,10 @@ impl Part for Prompt {
             return self.open_started(home);
         }
         self.started = None;
-        if let Hit::Pick(word) = &hit {
-            return self.choose(word, home);
+        match &hit {
+            Hit::Pick(word) => return self.choose(word, home),
+            Hit::Login(login) => return self.start_on(login, home),
+            _ => {}
         }
         self.accept(home);
         match hit {
@@ -1454,7 +1482,7 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Keys => return Did::And(Then::Keys),
-            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) => {}
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Start | Hit::Pick(_) | Hit::Login(_) => {}
         }
         Did::Done
     }
@@ -2685,7 +2713,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter");
         assert_eq!(t.starts()[0].2, "Terra max");
 
-        t.home.models[0].models[1].room = Room::NoLogin;
+        let opus = &mut t.home.models[0].models[1];
+        (opus.room, opus.order) = (Room::NoLogin, Vec::new());
         t.press("x enter");
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
@@ -2905,6 +2934,37 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter");
         assert!(t.sent.is_empty());
         assert_eq!(t.line(), "Claude A has no room for Opus.");
+    }
+
+    #[test]
+    fn a_login_chosen_on_its_page_goes_with_what_is_typed_there() {
+        let mut t = Try::empty();
+        t.press("fix space it");
+        let codex = t
+            .home
+            .usage
+            .logins
+            .iter()
+            .find(|l| l.client == Client::Codex);
+        let codex = codex.unwrap().id.clone();
+        let choose = |t: &mut Try, login: &str| {
+            let tap = Tap(Hit::Login(login.into()).tap());
+            assert_eq!(t.prompt.tap(&tap, &t.home, &t.cx), Did::Done);
+        };
+        for login in [&*codex, "claude-a"] {
+            choose(&mut t, login);
+            let choice = t.prompt.pick.choice(&t.home);
+            assert_eq!(choice.login.as_deref(), Some(login));
+            assert_eq!(t.text(), "fix it");
+        }
+        // It keeps a model that the login runs.
+        t.prompt.pick = t.prompt.pick.with(Target::Model(Family::Sonnet));
+        choose(&mut t, "claude-a");
+        let choice = t.prompt.pick.choice(&t.home);
+        assert_eq!(choice.target, Target::Model(Family::Sonnet));
+        assert_eq!(choice.login.as_deref(), Some("claude-a"));
+        choose(&mut t, "gone");
+        assert_eq!(t.prompt.pick.choice(&t.home), choice);
     }
 
     // ---- Earlier prompts ----
@@ -3373,7 +3433,11 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tall = true;
         t.press("@site space");
         assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
-        t.press("@fold enter si enter");
+        t.press("@fold");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter si");
+        assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+        t.press("enter");
         assert_eq!(folder(&t), SITE);
         assert!(t.sent.is_empty(), "the list's Enter picks the folder");
         t.press("tab");

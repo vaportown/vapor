@@ -218,7 +218,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 
     /// Whether a login offers less than the session runs, when that opens again. That is enough
-    /// where the session can wait on no login of the client that has its model.
+    /// where the session can wait on no login of the client that has its model. It never waits
+    /// for one that the person keeps apart from it.
     pub(super) fn opens_with_less_on(
         &self,
         login: &AccountRecord,
@@ -228,12 +229,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let Some(wanted) = self.at_home().filter(|_| login.provider == self.home()) else {
             return false;
         };
+        let from = self.comes_from();
+        let from = (pool.accounts.iter()).find(|login| Some(&login.id) == from.as_ref());
         let has_it = |other: &AccountRecord| {
             let shut = other.readiness == AccountReadiness::SignedOut
                 || ranking::operator_hold(&other.readiness)
                 || vapor_providers::interrupted::account_held(other)
                 || !ranking::admits(other, &self.config.host_id, &[], false);
-            other.provider == login.provider && !shut && self.lists_it(&other.id, &wanted, lists)
+            other.provider == login.provider
+                && !shut
+                && other.takes_session_from(from)
+                && self.lists_it(&other.id, &wanted, lists)
         };
         !self.lists_it(&login.id, &wanted, lists) && pool.accounts.iter().any(has_it)
     }

@@ -161,6 +161,104 @@ fn a_session_opens_again_although_no_login_has_room() {
     }
 }
 
+/// The person keeps one login apart, such as the one for work. A session from there opens
+/// nowhere else, although another login has room, and no other session opens there.
+#[test]
+fn a_session_opens_on_its_own_side_of_a_separate_login() {
+    let dir = unique_temp_dir("reopened-beside-a-separate-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    for client in [ProviderKind::Codex, ProviderKind::Claude] {
+        for (separate, by) in [("full", "Vapor"), ("full", "Rex"), ("free", "Vapor")] {
+            let mut logins = full_and_free(client, &dir);
+            let one = logins.iter_mut().find(|login| login.id.0 == separate);
+            one.unwrap().set_sharing(vapor_proto::Sharing::Separate);
+            let (config, restore) = reopened(by, &logins[0], &cwd, Path::new(""));
+            let request = asks(&config);
+            let runner = PtySessionRunner::new(config, pool(&logins))
+                .with_claude_auth_check(|_| Some(true))
+                .with_rex_recovery(true, restore, None);
+            let lease = runner.acquire(request, None).unwrap();
+            let login = lease.map(|lease| lease.account_id.0);
+            let case = format!("{client:?}, {separate} is separate, opened by {by}");
+            assert_eq!(login.as_deref(), Some("full"), "{case}");
+        }
+    }
+}
+
+/// The same for a conversation that the person names, as in `claude --resume <id>`. If they also
+/// name the separate login, the conversation comes there.
+#[test]
+fn a_named_conversation_opens_on_its_own_side_of_a_separate_login() {
+    use ProviderKind::{Claude, Codex};
+    let dir = unique_temp_dir("named-beside-a-separate-login");
+    let cwd = dir.to_string_lossy().into_owned();
+    let file = |client| match client {
+        Claude => vapor_providers::claude::conversation_path(Path::new(""), &cwd, CONVERSATION),
+        _ => format!("sessions/2026/12/22/rollout-2026-12-22T12-00-00-{CONVERSATION}.jsonl").into(),
+    };
+    let open = &["--resume", CONVERSATION][..];
+    let copy = &["--resume", CONVERSATION, "--fork-session"][..];
+    let codex_open = &["resume", CONVERSATION][..];
+    let codex_copy = &["fork", CONVERSATION][..];
+    // The pool takes equal logins in the order of their names.
+    for (client, holder, args, case, expected) in [
+        (Claude, "", open, "", Some("home")),
+        (Claude, "home", open, "", Some("home")),
+        (Claude, "home", open, "chosen", Some("a-work")),
+        (Claude, "a-work", open, "", Some("a-work")),
+        (Claude, "a-work", open, "held", None),
+        // Nobody chose a login that only stands in for a full client.
+        (Claude, "home", open, "stands in", Some("home")),
+        (Claude, "a-work", copy, "", Some("a-work")),
+        (Codex, "home", codex_open, "", Some("home")),
+        (Codex, "home", codex_open, "chosen", Some("a-work")),
+        (Codex, "a-work", codex_open, "", Some("a-work")),
+        (Codex, "a-work", codex_open, "held", None),
+        (Codex, "a-work", codex_copy, "", Some("a-work")),
+    ] {
+        let logins = ["a-work", "home"].map(|name| {
+            let there = dir.join(name).join(file(client));
+            let _ = fs::remove_file(&there);
+            if name == holder {
+                fs::create_dir_all(there.parent().unwrap()).unwrap();
+                fs::write(there, "{}\n").unwrap();
+            }
+            let mut login = codex_account(name, name, &dir.join(name), false);
+            login.provider = client;
+            if name == "a-work" && case != "stands in" {
+                login.set_sharing(vapor_proto::Sharing::Separate);
+                if case == "held" {
+                    let reason = "test".into();
+                    login.readiness = AccountReadiness::Held { reason };
+                }
+            }
+            login
+        });
+        let mut config = RunnerConfig::new(client, &cwd);
+        config.extra_args = args.iter().map(|&word| word.to_owned()).collect();
+        config.pin_initial_provider = case != "stands in";
+        let names_one = ["chosen", "stands in"].contains(&case);
+        config.first_login = names_one.then(|| logins[0].id.clone());
+        let request = asks(&config);
+        let runner =
+            PtySessionRunner::new(config, pool(&logins)).with_claude_auth_check(|_| Some(true));
+        runner.remember_what_it_resumes();
+        let lease = runner.acquire(request, None).unwrap();
+        let login = lease.map(|lease| lease.account_id.0);
+        assert_eq!(
+            login.as_deref(),
+            expected,
+            "in {holder:?}, {case}: {args:?}"
+        );
+        if case == "held" {
+            let client = client.as_str();
+            let why = format!("No eligible harness for `{client}` (1 held, 1 separate).");
+            let says = runner.no_login_to_start();
+            assert!(says.starts_with(&why), "{says}");
+        }
+    }
+}
+
 // [sessions.reopen] [limit.switch]
 /// The conversation goes along. The daemon hears at once where it goes on, so the next
 /// reopening takes it from there. One that can't be copied opens where it is, although that

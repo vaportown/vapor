@@ -528,6 +528,8 @@ pub struct RunnerConfig {
     pub first_login: Option<AccountId>,
     /// A worker of a mission. It leaves a login that is billed per token to the person.
     pub worker: bool,
+    /// The chat or a worker of a mission. Its reports and messages say what comes next.
+    pub mission: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -618,6 +620,7 @@ impl RunnerConfig {
             pin_initial_provider: false,
             first_login: None,
             worker: false,
+            mission: false,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -783,6 +786,9 @@ struct LivePty {
     known_conversations: Option<std::collections::BTreeSet<String>>,
     /// Finds the login the copier may answer for, once the client asks about a copy.
     login_lookup: Option<LoginLookup>,
+    /// The login that the session leaves for this one, if Vapor may answer here as the person
+    /// did there.
+    leaves: Option<AccountRecord>,
     /// The conversation Vapor placed in this harness's profile for this launch to resume,
     /// so a launch the switch passes over can take it back.
     placement: Vec<claude::Placement>,
@@ -811,6 +817,23 @@ fn copy_typed_over(asked: Option<Instant>, typed_ago: Option<Duration>, now: Ins
     match (asked, typed_ago) {
         (Some(asked), Some(ago)) => ago < now.saturating_duration_since(asked),
         _ => false,
+    }
+}
+
+/// Ends what was begun under the person's `earlier` setting, once they changed it. While the
+/// service is away no key goes out, and what waits goes on when it is back.
+fn end_if_person_changed(
+    policy: SessionPolicy,
+    earlier: SessionPolicy,
+    now_ms: u64,
+    continuation: &mut Continuation,
+    answerer: &mut FolderAnswerer,
+    copier: &mut AccountCopier,
+) {
+    if policy.changed_by_person(earlier) {
+        continuation.client_replaced(now_ms);
+        answerer.yield_current();
+        copier.yield_current();
     }
 }
 
@@ -1250,6 +1273,7 @@ impl LivePty {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
+            leaves: None,
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
@@ -3472,6 +3496,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         first.filter(|_| self.config.pin_initial_provider)
     }
 
+    /// The login that this session starts from: the one that the person chose, or the one with
+    /// the conversation that it opens or copies.
+    fn comes_from(&self) -> Option<AccountId> {
+        let copies = || {
+            let (_, id) = claude::forked_conversation(&self.config.extra_args)?;
+            self.holder_of(ProviderKind::Claude, &id)
+        };
+        self.only_login().or_else(|| {
+            let from = self.starts_from().or_else(copies)?;
+            Some(from.account)
+        })
+    }
+
     fn no_login_to_start(&self) -> String {
         let mut accounts = self.transport.list_accounts().unwrap_or_default();
         let signed_out = self.signed_out_claude.borrow();
@@ -3492,9 +3529,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .map_or(&*only.0, |login| login.display_name());
             chosen = format!("You chose {name} for this session. ");
         }
-        let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
+        let from = self.comes_from();
+        let from = accounts
+            .iter()
+            .find(|login| Some(&login.id) == from.as_ref());
+        let apart: Vec<_> = availability::apart(&accounts, from, &self.config)
+            .cloned()
+            .collect();
+        let why = no_eligible_harness_error(self.config.provider, &accounts, &apart, now, offset);
         let paid = accounts.iter().find(|login| {
             chosen.is_empty()
+                && !apart.contains(&login.id)
                 && ranking::per_token(login)
                 && login.readiness == AccountReadiness::Ready
                 && (login.provider == self.config.provider || !self.config.pin_initial_provider)
@@ -5415,13 +5460,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     pending.completed = None;
                 }
                 followup_cancel.cancel();
-                if interrupted {
-                    continuation.client_replaced(now_ms);
-                }
-                if policy.changed_by_person(last_policy) {
-                    answerer.yield_current();
-                    active.copier.yield_current();
-                }
+                end_if_person_changed(
+                    policy,
+                    last_policy,
+                    now_ms,
+                    &mut continuation,
+                    &mut answerer,
+                    &mut active.copier,
+                );
                 if let Some(record) =
                     approver.apply_session_policy(policy.setting(), interrupted, now_secs())
                 {
@@ -7334,6 +7380,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.declinable.get() == Some(true) {
                         self.declinable.set(true);
                     }
+                    if self.config.auto_approve_folder {
+                        rep.leaves = Some(active.account.clone());
+                    }
                     // The old client goes on in the pane meanwhile. Typing there ends the start.
                     let admission = self.admit_replacement(&mut rep, || {
                         active
@@ -7806,11 +7855,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The person chose the login for this start, so it starts there or not at all.
         let only = self.only_login().filter(|_| initial);
         req.allow_cross_provider &= opens.is_none() && only.is_none();
-        let own_login = opens
-            .as_ref()
-            .map(|resume| resume.account.clone())
-            .filter(|_| self.config.provider != ProviderKind::Antigravity)
-            .or_else(|| self.first_login().filter(|_| initial));
+        let own_login = only.clone().or_else(|| {
+            let opens = opens.as_ref().map(|resume| resume.account.clone());
+            let opens = opens.filter(|_| self.config.provider != ProviderKind::Antigravity);
+            opens.or_else(|| self.first_login().filter(|_| initial))
+        });
+        let comes_from = if initial { self.comes_from() } else { None };
         let (mut own, mut at_limit) = (own_login.clone(), false);
         // How many sessions worked on the login that a move goes to when it looked, and the
         // login that the pool refused last.
@@ -7888,6 +7938,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let unfit = before.accounts.iter().filter(|l| not_for_it(before, l));
                 let unfit = unfit.map(|login| login.id.clone());
                 request.exclude_accounts.extend(unfit);
+                let mut logins = before.accounts.iter();
+                let from = logins.find(|login| Some(&login.id) == comes_from.as_ref());
+                let apart = availability::apart(&before.accounts, from, &self.config).cloned();
+                request.exclude_accounts.extend(apart);
             }
             // The lease has to be for this login.
             if let Some(own) = &own {
@@ -8750,6 +8804,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             whole_paths(&mut extra, typed_in, &folder);
         }
         let mut spec = adapter.build_spawn_spec(account, &folder, model, &extra)?;
+        if self.config.mission && account.provider == ProviderKind::Claude {
+            // After a turn Claude Code asks its model what the person could type next. In a mission
+            // that only costs. The person's own setting stays as it is.
+            let off = ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "false");
+            spec.env.push((off.0.into(), off.1.into()));
+        }
         self.folder.replace(folder);
         // Every client of the session gets it, the first and each one after a switch.
         let home = spec
@@ -9191,7 +9251,7 @@ impl ScreenView {
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
             return unknown();
         }
-        let lines = pty.screen.visible_lines();
+        let lines = vapor_vt::client_rows(provider, &pty.screen);
         let cols = pty.screen.cols();
         let cursor = Some(pty.screen.cursor());
         let classification = if pty.opening_history.is_some() {
@@ -11406,10 +11466,14 @@ fn unix_secs(at: SystemTime) -> u64 {
 fn no_eligible_harness_error(
     provider: ProviderKind,
     accounts: &[vapor_proto::AccountRecord],
+    apart: &[AccountId],
     now_secs: u64,
     utc_offset: i32,
 ) -> String {
-    let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
+    let (separate, matching): (Vec<_>, Vec<_>) = accounts
+        .iter()
+        .filter(|a| a.provider == provider)
+        .partition(|a| apart.contains(&a.id));
     if matching.is_empty() {
         return format!(
             "Vapor has no {} login. Run `vapor harness login {}` to add one.",
@@ -11445,6 +11509,9 @@ fn no_eligible_harness_error(
     }
     if signed_out > 0 {
         parts.push(format!("{signed_out} signed out"));
+    }
+    if !separate.is_empty() {
+        parts.push(format!("{} separate", separate.len()));
     }
     let mut says = format!("No eligible harness for `{}`", provider.as_str());
     if !parts.is_empty() {
@@ -11497,6 +11564,7 @@ mod tests {
     mod inbox;
     mod limit_record;
     mod look;
+    mod matrix;
     mod renderer;
     mod reopen;
     mod replies;
@@ -13901,6 +13969,7 @@ mod tests {
             copy_watch: None,
             known_conversations: None,
             login_lookup: None,
+            leaves: None,
             placement: Vec::new(),
             redraw_restore: None,
             doubts: Default::default(),
@@ -17024,6 +17093,60 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     }
 
     #[test]
+    fn a_claude_session_on_a_login_gets_no_key_from_the_shell() {
+        // Claude Code prefers each of these to the login in its folder.
+        const TEST: &str = "swap::tests::a_claude_session_on_a_login_gets_no_key_from_the_shell";
+        const CHILD: &str = "VAPOR_TEST_CLAUDE_KEY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let path = format!("{}:/usr/bin:/bin", home.path().display());
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("PATH", path)
+                .env("HOME", home.path())
+                .env("ANTHROPIC_API_KEY", "made-up-key")
+                .env("ANTHROPIC_AUTH_TOKEN", "made-up-token")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "made-up-login")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&ended.stdout);
+            let failed = String::from_utf8_lossy(&ended.stderr);
+            assert!(
+                ended.status.success() && said.contains("1 passed"),
+                "{said}\n{failed}"
+            );
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap();
+        write_script(
+            &home.join("claude"),
+            r#"#!/bin/sh
+if [ "$1 $2" = "auth status" ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","email":"ann@example.com"}'
+    exit 0
+fi
+printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-none}" "${CLAUDE_CODE_OAUTH_TOKEN-none}"
+"#,
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(claude_account("claude:a", &work, AccountReadiness::Ready))
+            .unwrap();
+        let out = BufWriter::default();
+        let config = RunnerConfig::new(ProviderKind::Claude, home.to_string_lossy());
+        PtySessionRunner::new(config, store)
+            .run_with_writer(out.clone(), None)
+            .expect("session runs");
+        let text = out.text();
+        let keys = text.split("KEYS:").nth(1).expect("the client started");
+        assert_eq!(keys.split(':').next(), Some("none,none,none"));
+    }
+
+    #[test]
     fn a_claude_launch_is_given_a_conversation_id_and_reports_it() {
         let dir = unique_temp_dir("claude-conversation-id");
         let store = LocalPoolStore::in_memory();
@@ -17382,6 +17505,32 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             .unwrap()
             .argv;
         assert!(argv.iter().any(|a| a.contains("astra")), "{argv:?}");
+    }
+
+    #[test]
+    fn claude_suggests_no_next_prompt_in_a_mission() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = codex_account("codex:a", "A", dir.path(), false);
+        let mut claude = codex_account("claude:b", "B", dir.path(), false);
+        claude.provider = ProviderKind::Claude;
+        for (login, mission, off) in [
+            (&claude, true, true),
+            (&claude, false, false),
+            (&codex, true, false),
+        ] {
+            let mut config = RunnerConfig::new(ProviderKind::Claude, "/fixture");
+            config.mission = mission;
+            let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+            // A mission's session that moves to another login stays one.
+            for initial in [true, false] {
+                let env = runner.build_spawn_spec(login, initial).unwrap().env;
+                let switch = (
+                    "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION".into(),
+                    "false".into(),
+                );
+                assert_eq!(env.contains(&switch), off, "{env:?}");
+            }
+        }
     }
 
     // [sessions.reopen]
@@ -18057,6 +18206,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         signed_out.usage.clone_from(&at_limit.usage);
         let weekly = signed_out.usage.as_mut().unwrap().weekly.as_mut().unwrap();
         weekly.resets_at_secs = Some(now + 60);
+        // The person keeps it apart from this session, whatever room it has.
+        let mut separate = limited.clone();
+        separate.id = AccountId("claude:s".into());
+        separate.readiness = AccountReadiness::Limited {
+            resets_at_secs: Some(now + 1),
+            reason: "rate limit".into(),
+        };
+        let apart = [separate.id.clone()];
         let other_provider = codex_account("codex:other", "other", Path::new("/fixture/o"), false);
 
         assert_eq!(
@@ -18068,16 +18225,18 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     at_limit,
                     limited,
                     signed_out,
+                    separate,
                     other_provider.clone()
                 ],
+                &apart,
                 now,
                 3_600,
             ),
-            "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out). \
+            "No eligible harness for `claude` (2 held, 2 at limit, 1 signed out, 1 separate). \
              The first one is back at 1:42am. Run `vapor harness ls` to check availability."
         );
         assert_eq!(
-            no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], now, 0),
+            no_eligible_harness_error(ProviderKind::Antigravity, &[other_provider], &[], now, 0),
             "Vapor has no Antigravity login. Run `vapor harness login antigravity` to add one."
         );
         // Expired 100% window is not counted as at limit and falls back to the generic message.
@@ -18096,7 +18255,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             earned_reset_available: false,
         });
         assert_eq!(
-            no_eligible_harness_error(ProviderKind::Claude, &[expired], now, 0),
+            no_eligible_harness_error(ProviderKind::Claude, &[expired], &[], now, 0),
             "No eligible harness for `claude`. Run `vapor harness ls` to check availability."
         );
     }
@@ -18116,7 +18275,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 resets_at_secs: Some(retry),
             };
             assert_eq!(
-                no_eligible_harness_error(ProviderKind::Codex, &logins, now, 0),
+                no_eligible_harness_error(ProviderKind::Codex, &logins, &[], now, 0),
                 format!(
                     "No eligible harness for `codex` (1 held, 1 at limit).{expected} \
                      Run `vapor harness ls` to check availability."
@@ -18543,9 +18702,11 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         let session = |first: &str| {
             let store = LocalPoolStore::in_memory();
             for id in ["codex:a", "codex:b", "codex:c"] {
-                store
-                    .upsert_account(codex_account(id, id, home.path(), false))
-                    .unwrap();
+                let mut login = codex_account(id, id, home.path(), false);
+                if id == "codex:c" {
+                    login.set_sharing(vapor_proto::Sharing::Separate);
+                }
+                store.upsert_account(login).unwrap();
             }
             let mut config = picked_codex(home.path(), Family::Sol);
             config.first_login = Some(AccountId(first.into()));
@@ -20067,6 +20228,48 @@ esac
             assert_eq!(named[0][1], model, "{argv:?}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // At a limit Codex goes on by itself with its reserve model, at that model's own level.
+    // It saves the way back in that login alone, and the person chose neither.
+    #[test]
+    fn the_next_login_gets_the_persons_model_after_codex_stepped_down_by_itself() {
+        use vapor_proto::home::{Effort, Family};
+        let dir = tempfile::tempdir().unwrap();
+        // The record is in the folder of the day that its ID begins with.
+        let id = "01a29d9f-6a00-7222-8333-444455556666";
+        let day = dir.path().join("a/sessions/2026/12/22");
+        fs::create_dir_all(&day).unwrap();
+        let record = day.join(format!("rollout-2026-12-22T12-00-00-{id}.jsonl"));
+        let full = codex_account("codex:a", "A", &dir.path().join("a"), false);
+        let next = codex_account("codex:b", "B", &dir.path().join("b"), false);
+        let turn = |(model, level): (&str, &str)| {
+            let row = serde_json::json!({
+                "type": "turn_context", "payload": {"model": model, "effort": level},
+            });
+            format!("{row}\n")
+        };
+        let astra = ("gpt-6.3-astra", "max");
+        // The person started with Astra, and can have picked another model in Codex since.
+        for chosen in [astra, ("gpt-6.2-sol", "xhigh")] {
+            for reopened in [false, true] {
+                let mut config = picked_codex(dir.path(), Family::Astra);
+                config.started.as_mut().unwrap().1.effort = Some(Effort::Max);
+                let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                fs::write(&record, "").unwrap();
+                if !reopened {
+                    // Vapor follows a running client from its first turn.
+                    runner.follow(&full, id, u64::MAX);
+                }
+                let turns = [astra, chosen, ("gpt-reserve", "medium")].map(turn);
+                fs::write(&record, turns.concat()).unwrap();
+                runner.follow(&full, id, u64::MAX);
+                let argv = runner.build_spawn_spec(&next, false).unwrap().argv;
+                let runs = running::Kept::of(ProviderKind::Codex, &argv);
+                let want = (Some(chosen.0), Some(chosen.1));
+                assert_eq!((runs.model(), runs.effort()), want, "{argv:?}");
+            }
+        }
     }
 
     #[test]

@@ -82,9 +82,16 @@ impl DaemonState {
     ) -> Option<Lease> {
         let leases = ledger.leases().filter(|lease| lease.expires_at_secs > now);
         let at_work = at_work(&leases.cloned().collect::<Vec<_>>(), resting);
+        // Below, each place leaves out all other logins. The pool would take that for the
+        // person's choice of a separate login, so this looks at the request as it came.
+        let (apart, rows): (Vec<_>, Vec<_>) = {
+            let is_apart = ledger.kept_apart(req, now);
+            ledger.accounts().partition(|row| is_apart(row))
+        };
+        let apart: Vec<_> = apart.into_iter().map(|row| row.id.clone()).collect();
         let mut places = BTreeMap::<_, Vec<AccountId>>::new();
-        let some_included = ledger.accounts().any(|row| !ranking::per_token(row));
-        for row in ledger.accounts() {
+        let some_included = rows.iter().any(|row| !ranking::per_token(row));
+        for row in rows {
             let mut login = describe(row, None, now);
             login.at_work = at_work.get(&row.id).copied().unwrap_or(0);
             // The session wants to leave its client if it allows another one.
@@ -105,7 +112,7 @@ impl DaemonState {
         places.values().find_map(|place| {
             let mut only = req.clone();
             let others = places.values().flatten().filter(|id| !place.contains(id));
-            only.exclude_accounts.extend(others.cloned());
+            only.exclude_accounts.extend(others.chain(&apart).cloned());
             ledger.acquire_with_selection(&only, now, self.policy(), selection)
         })
     }
@@ -238,6 +245,56 @@ mod tests {
         assert_eq!(go(4, &claude).await, shares);
         let others = [&claude[..], &shares[1..]].concat();
         assert_eq!(go(1, &others).await, ["antigravity:local"]);
+    }
+
+    // [usage.same-files]
+    #[tokio::test]
+    async fn a_new_session_stays_off_a_separate_login_that_has_more_room() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let login = |id: &str, left: u64| -> AccountRecord {
+            let login = serde_json::json!({
+                "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
+                "readiness": "ready",
+                "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
+                "usage": {
+                    "observed_at_secs": now, "groups": [], "earned_reset_available": false,
+                    "weekly": {
+                        "used": 10_000 - left * 100, "resets_at_secs": now + 216_000,
+                        "window_secs": 604_800,
+                    },
+                },
+            });
+            serde_json::from_value(login).unwrap()
+        };
+        let mut work = login("claude:work", 90);
+        work.set_sharing(vapor_proto::Sharing::Separate);
+        for login in [work, login("claude:home", 3), login("codex:home", 50)] {
+            state.ledger().write().await.upsert_account(login);
+        }
+        let goes = async |session: &str, out: &[&str]| {
+            let request = AcquireLeaseRequest {
+                session_id: SessionId(session.into()),
+                host_id: state.host_id().clone(),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                exclude_accounts: out.iter().map(|id| AccountId((*id).into())).collect(),
+                allow_model_fallback: false,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 600,
+            };
+            let lease = state.acquire_lease(request).await.unwrap().unwrap();
+            lease.account_id.0
+        };
+        assert_eq!(goes("new", &[]).await, "claude:home");
+        // Whoever leaves out all others means this one.
+        let others = ["claude:home", "codex:home"];
+        assert_eq!(goes("named", &others).await, "claude:work");
+        // Without room on the client's other login, the session goes to the next client.
+        let full = login("claude:home", 0);
+        state.ledger().write().await.upsert_account(full);
+        assert_eq!(goes("next", &[]).await, "codex:home");
     }
 
     // [limit.switch] Several sessions look at once, and each names the same login.

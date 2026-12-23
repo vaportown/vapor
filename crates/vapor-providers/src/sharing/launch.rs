@@ -3,33 +3,22 @@
 
 //! What a link can't carry into another login goes along with each start of its client: the
 //! person's servers, the project's memory, where the plugins are, and which hooks they trust.
+//! Where Codex keeps its record of conversations stays as the login had it.
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
 use serde::de::IgnoredAny;
 use vapor_core::SpawnSpec;
 
 use super::*;
+use crate::folder_trust::project;
 use crate::{claude, claude_settings};
 
-/// With the file in the same word. Claude Code takes each word after a separate option as one
-/// more file, also the person's prompt.
-const SERVERS: &str = "--mcp-config=";
 const HOOK_TRUST: &str = "hooks.state=";
+const RECORD: &str = "sqlite_home=";
 /// Claude Code calls it a cache, but it is the whole folder with the plugins.
 const PLUGIN_FOLDER: &str = "CLAUDE_CODE_PLUGIN_CACHE_DIR";
-
-/// Where a company says what Claude Code may do: on a Mac, on Linux, and through the management
-/// of the Mac.
-const COMPANY: [&str; 3] = [
-    "/Library/Application Support/ClaudeCode",
-    "/etc/claude-code",
-    "/Library/Managed Preferences",
-];
 const MEMORY: &str = "autoMemoryDirectory";
-/// With this, Claude Code ends at the option for servers.
-const NO_SERVERS: &[u8] = b"disableSideloadFlags";
 
 /// Prepares the start of a client on a login that shares. A problem here never stops the start.
 pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
@@ -38,7 +27,9 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
         return;
     };
     let login = Login::new(account.provider, Path::new(folder), Path::new(from));
-    if login.is_same() || !login.from.is_dir() || !is_shared(login.folder) {
+    // After the person chose another first login, the files change once no session runs here.
+    let is_ready = is_shared(login.folder) && login.mark.from == login.from;
+    if login.is_same() || !login.from.is_dir() || !is_ready {
         return;
     }
     let _ = refresh(login.client, login.folder, login.from);
@@ -52,15 +43,18 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
     let options = &spec.argv[..crate::primer::options_end(&spec.argv)];
     let words: Vec<String> = match login.client {
         ProviderKind::Claude => {
-            let servers = servers(&login, options, &COMPANY.map(Path::new));
-            if let Some(memory) = memory(&login, Path::new(&spec.cwd)) {
+            let cwd = Path::new(&spec.cwd);
+            let company = servers::COMPANY.map(Path::new);
+            let servers = servers::option(&login, options, project(cwd).as_deref(), &company);
+            if let Some(memory) = memory(&login, cwd) {
                 claude_settings::put(&mut spec.argv, MEMORY, memory.into());
             }
             servers.into_iter().collect()
         }
         _ => {
-            let trusted = trusted_hooks(&login).into_iter();
-            trusted.flat_map(|trusted| ["-c".into(), trusted]).collect()
+            let settings = [trusted_hooks(&login), own_record(&login)].into_iter();
+            let settings = settings.flatten();
+            settings.flat_map(|set| ["-c".into(), set]).collect()
         }
     };
     // In front, so that the person's own options win.
@@ -70,19 +64,15 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
 /// How many words at the start of `options` are from [`apply`]. They don't change who pays.
 pub(crate) fn added_words(client: ProviderKind, options: &[String]) -> usize {
     match (client, options) {
-        (ProviderKind::Claude, [word, ..])
-            if (word.strip_prefix(SERVERS)).is_some_and(|file| file.ends_with("/.claude.json")) =>
-        {
-            1
-        }
-        (ProviderKind::Codex, [option, value, ..]) if option == "-c" && is_trust(value) => 2,
+        (ProviderKind::Claude, [word, ..]) if servers::is_option(word) => 1,
+        (ProviderKind::Codex, [option, value, ..]) if option == "-c" && is_added(value) => 2,
         _ => 0,
     }
 }
 
-/// Whether this setting of Codex says which hooks the person trusts.
-pub(crate) fn is_trust(setting: &str) -> bool {
-    setting.starts_with(HOOK_TRUST)
+/// Whether this is a setting of Codex that [`apply`] adds.
+pub(crate) fn is_added(setting: &str) -> bool {
+    setting.starts_with(HOOK_TRUST) || setting.starts_with(RECORD)
 }
 
 /// The settings say which plugins are on, so the plugins come from the same login.
@@ -97,26 +87,6 @@ fn share_plugins(login: &Login, spec: &mut SpawnSpec) {
     {
         spec.env.push((PLUGIN_FOLDER.into(), plugins.into()));
     }
-}
-
-/// The option that names the file with the servers that the person added to the first login.
-/// Vapor only passes the path, because a server's settings can hold a key. The same file also
-/// names the account, so a link to it can't do this.
-fn servers(login: &Login, options: &[String], company: &[&Path]) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Settings {
-        #[serde(rename = "mcpServers")]
-        servers: BTreeMap<String, IgnoredAny>,
-    }
-    let left_out = ["--bare", "--safe-mode", "--strict-mcp-config"];
-    if options.iter().any(|word| left_out.contains(&word.as_str())) || may_end(login, company) {
-        return None;
-    }
-    let file = crate::claude_auth::settings_file(login.from);
-    // Claude Code doesn't start if the file names no servers.
-    let reader = io::BufReader::new(File::open(&file).ok()?);
-    let settings: Settings = serde_json::from_reader(reader).ok()?;
-    (!settings.servers.is_empty()).then_some(format!("{SERVERS}{}", file.to_str()?))
 }
 
 /// Where Claude Code keeps what it learned about the project of `cwd` in the first login. A link
@@ -137,66 +107,6 @@ pub(super) fn memory(login: &Login, cwd: &Path) -> Option<String> {
     let project = claude::slug_for_cwd(project(cwd)?.to_str()?);
     let memory = login.from.join("projects").join(project).join("memory");
     memory.to_str().map(str::to_owned)
-}
-
-/// The folder that a project's memory is named after: the main folder of its repository, so
-/// that all worktrees have the same memory. Without a repository it is the folder itself.
-fn project(cwd: &Path) -> Option<PathBuf> {
-    let cwd = cwd.canonicalize().ok()?;
-    let top = cwd.ancestors().find(|folder| folder.join(".git").exists());
-    let Some(top) = top else {
-        return Some(cwd);
-    };
-    Some(main_folder(top).unwrap_or(top.to_owned()))
-}
-
-/// The main folder of the repository, if this one is a worktree of it.
-fn main_folder(worktree: &Path) -> Option<PathBuf> {
-    let link = worktree.join(".git");
-    let text = fs::read_to_string(&link).ok()?;
-    let own = worktree.join(text.trim().strip_prefix("gitdir:")?.trim());
-    let named_in = |file: &str| {
-        let path = fs::read_to_string(own.join(file)).ok()?;
-        own.join(path.trim()).canonicalize().ok()
-    };
-    // Somebody can copy a worktree. The copy names the same repository, which doesn't know it.
-    if named_in("gitdir")? != link {
-        return None;
-    }
-    let shared = named_in("commondir")?;
-    match shared.ends_with(".git") {
-        true => shared.parent().map(Path::to_owned),
-        // A repository that has only worktrees.
-        false => Some(shared),
-    }
-}
-
-/// Whether a company's settings can make Claude Code end at the option for servers.
-pub(super) fn may_end(login: &Login, company: &[&Path]) -> bool {
-    let below = |folder: &Path| -> Vec<_> {
-        let names = names(folder).into_iter();
-        names.map(|name| folder.join(name)).collect()
-    };
-    let mut files = vec![login.folder.join("remote-settings.json")];
-    for place in company {
-        let here = below(place);
-        // `managed-settings.d`, and one folder for each user of the Mac.
-        files.extend(here.iter().flat_map(|folder| below(folder)));
-        files.extend(here);
-    }
-    files.iter().any(|file| {
-        if file.ends_with("managed-mcp.json") {
-            return true;
-        }
-        let says = file.ends_with("remote-settings.json")
-            || file.ends_with("managed-settings.json")
-            || file.ends_with("com.anthropic.claudecode.plist")
-            || (file.parent()).is_some_and(|folder| folder.ends_with("managed-settings.d"));
-        says && match fs::read(file) {
-            Ok(text) => (text.windows(NO_SERVERS.len())).any(|part| part == NO_SERVERS),
-            Err(e) => e.kind() != io::ErrorKind::NotFound,
-        }
-    })
 }
 
 /// The setting that says for this login which hooks the person trusts in the first one. Codex
@@ -233,6 +143,22 @@ fn trusted_hooks(login: &Login) -> Option<String> {
         }
     }
     (!trusted.is_empty()).then(|| format!("{HOOK_TRUST}{{{}}}", trusted.join(",")))
+}
+
+/// The setting that keeps Codex's record of conversations where the login's own settings had it.
+/// Those are aside while the login uses the ones of the first.
+fn own_record(login: &Login) -> Option<String> {
+    let settings = Path::new("config.toml");
+    let named = |file: PathBuf| record(&fs::read_to_string(file).ok()?);
+    if named(login.folder.join(settings)).is_some() {
+        return None;
+    }
+    let place = named(before(login.folder, settings))?;
+    let place = match place.strip_prefix("~") {
+        Ok(below) => vapor_os::paths::local_client_home()?.join(below),
+        Err(_) => login.folder.join(place),
+    };
+    Some(format!("{RECORD}{}", quoted(place.to_str()?)))
 }
 
 /// What Codex wrote down for a hook, on one line.

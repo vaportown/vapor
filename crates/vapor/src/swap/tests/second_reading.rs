@@ -87,7 +87,10 @@ fn a_start_without_a_named_login_costs_nothing_while_an_included_one_has_room() 
 }
 
 /// The login that a session opens again on, after its own one, the first, ran out.
-fn opens_again_on(lists: &[(&str, &str, &str, &[&str])], logins: [AccountRecord; 2]) -> String {
+fn opens_again_on<const N: usize>(
+    lists: &[(&str, &str, &str, &[&str])],
+    logins: [AccountRecord; N],
+) -> String {
     let dir = tempfile::tempdir().unwrap();
     offers(dir.path(), lists);
     let mut config = RunnerConfig::new(ProviderKind::Claude, "/work");
@@ -147,6 +150,27 @@ fn a_session_whose_login_is_signed_out_still_opens_where_there_is_less() {
     let while_it_runs = goes(lists, &logins, false);
     assert_eq!(while_it_runs.as_deref(), Some("claude:less"));
     assert_eq!(opens_again_on(lists, logins), "claude:less");
+}
+
+// [limit.switch] [usage.same-files]
+/// No session goes to a separate login by itself, so it doesn't wait for the model of that one.
+#[test]
+fn a_session_opens_with_less_where_only_a_separate_login_has_its_model() {
+    let lists: &[(&str, &str, &str, &[&str])] = &[
+        ("claude:own", "opus", "claude-opus-5-6", ALL),
+        ("claude:less", "opus", "claude-opus-5-6", &ALL[..2]),
+        ("claude:work", "opus", "claude-opus-5-6", ALL),
+    ];
+    let mut own = login("claude:own", 20, None);
+    own.readiness = AccountReadiness::SignedOut;
+    own.usage = None;
+    let mut work = login("claude:work", 20, None);
+    let less = login("claude:less", 20, None);
+    let on =
+        |work: &AccountRecord| opens_again_on(lists, [own.clone(), less.clone(), work.clone()]);
+    assert_eq!(on(&work), "claude:work");
+    work.set_sharing(vapor_proto::Sharing::Separate);
+    assert_eq!(on(&work), "claude:less");
 }
 
 // [limit.switch]

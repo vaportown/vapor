@@ -377,6 +377,63 @@ fn a_full_prompt_keeps_what_was_typed_after_enter() {
     assert!((0..9).any(|_| undo()));
 }
 
+/// Somebody said this in a folder with files and has the prompt back, but the last words are still
+/// on their way.
+fn finishing(draft: &str) -> (Try, Voice) {
+    let (mut t, voice) = listening("");
+    t.prompt.files = in_folder(&PATHS).prompt.files;
+    if !draft.is_empty() {
+        t.draft(&voice, draft);
+    }
+    t.prompt.hush();
+    assert_eq!(voice.now().state, State::Finishing);
+    (t, voice)
+}
+
+// [prompt.voice]
+#[test]
+fn a_list_keeps_enter_while_the_last_words_come() {
+    let after = |draft: &str, keys: &str| {
+        let (mut t, voice) = finishing(draft);
+        t.press(keys);
+        t.words(&voice, "Fix it.");
+        t.hear(&voice, OVER);
+        t
+    };
+    // Enter chooses here, so nothing starts.
+    for (draft, keys, text) in [
+        ("fix it", "space @prom enter", "Fix it. @src/prompt.rs "),
+        ("fix it", "space @fold enter", "Fix it. "),
+        ("fix it", "space @fold enter si enter", "Fix it. "),
+        ("fix it", "\\ enter", "Fix it.\n"),
+        ("", "tab down enter", "Fix it."),
+        ("", "@so enter", "Fix it."),
+        ("", "/mod enter", "Fix it."),
+    ] {
+        let t = after(draft, keys);
+        assert_eq!((t.text(), t.sent.len()), (text, 0), "{keys}");
+    }
+    // Here it starts what the heading said, with the last words in it.
+    let usual = after("fix it", "enter").starts()[0].2.clone();
+    for keys in ["tab down enter", "space @so enter", "shift+tab enter"] {
+        let mut typed = Try::empty();
+        typed.paste("Fix it.");
+        typed.press(keys);
+        let spoken = after("fix it", keys);
+        assert_eq!(spoken.prompts(), ["Fix it."], "{keys}");
+        assert_eq!(spoken.starts()[0].2, typed.starts()[0].2, "{keys}");
+        assert_ne!(spoken.starts()[0].2, usual, "{keys}");
+    }
+    // A tap on the key does the same.
+    let (mut t, voice) = finishing("");
+    t.press("/mod");
+    t.tap("Enter run");
+    t.words(&voice, "Fix it.");
+    t.hear(&voice, OVER);
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    assert_eq!((t.text(), t.sent.len()), ("Fix it.", 0));
+}
+
 #[test]
 fn whoever_types_has_the_prompt_back_at_once() {
     let (mut t, voice) = listening("");
@@ -402,6 +459,40 @@ fn whoever_types_has_the_prompt_back_at_once() {
     t.words(&voice, "Add a test.");
     t.hear(&voice, OVER);
     assert_eq!(t.text(), "at a tent");
+
+    // A letter right behind the draft belongs to its last word.
+    let (mut t, voice) = listening("");
+    t.draft(&voice, "add too test");
+    t.press("s");
+    t.words(&voice, "Add two test");
+    t.hear(&voice, OVER);
+    assert_eq!(t.text(), "Add two tests");
+}
+
+// [prompt.voice]
+#[test]
+fn a_typed_name_is_chosen_before_somebody_speaks() {
+    for (typed, model, text) in [
+        ("@sol", "Sol", "Fix it."),
+        ("see space @so", "Sol", "see Fix it."),
+        ("@s down", "Sonnet", "Fix it."),
+        // These stay text, because the heading never showed them.
+        ("@fold", "Opus", "@fold Fix it."),
+        ("see space @prom", "Opus", "see @prom Fix it."),
+    ] {
+        let (mut t, voice) = heard("");
+        t.prompt.files = in_folder(&PATHS).prompt.files;
+        t.press(typed);
+        assert!(t.head().contains(model), "{typed}: {}", t.head());
+        t.press("f2");
+        voice.say(LISTENS);
+        t.words(&voice, "Fix it.");
+        t.press("enter");
+        t.hear(&voice, OVER);
+        assert_eq!(t.prompts(), [text], "{typed}");
+        let started = &t.starts()[0].2;
+        assert!(started.starts_with(model), "{typed}: {started}");
+    }
 }
 
 #[test]
@@ -657,6 +748,40 @@ proptest! {
             let all: String = queued.chain([t.text().to_owned(), next]).collect();
             prop_assert_eq!(all.matches('X').count(), typed, "{}", all);
         }
+    }
+
+    /// While the last words come, the prompt looks as it does without a voice, and every key does
+    /// the same. Only a start waits for them.
+    #[test]
+    fn the_last_words_change_no_key(
+        keys in proptest::collection::vec(proptest::sample::select(vec![
+            "x", "space", "space @so", "space @site", "space @fold", "space @prom", "\\", "tab", "shift+tab",
+            "up", "down", "left", "right", "enter", "shift+enter", "esc", "u", "2",
+        ]), 0..10),
+    ) {
+        let (mut typed, _) = heard("fix it");
+        typed.prompt.files = in_folder(&PATHS).prompt.files;
+        let (mut t, voice) = finishing("fix it");
+        let drawn = |t: &Try| -> Vec<String> { t.lines().iter().map(Line::text).collect() };
+        let sent = |t: &Try| -> Vec<_> {
+            let start = |request: &HomeRequest| match request {
+                HomeRequest::Start { prompt, choice, .. } => Some((prompt.clone(), choice.clone())),
+                _ => None,
+            };
+            t.sent.iter().filter_map(start).collect()
+        };
+        for key in &keys {
+            typed.press(key);
+            t.press(key);
+            if t.prompt.voice.sends() {
+                break;
+            }
+            prop_assert_eq!((t.head(), drawn(&t)), (typed.head(), drawn(&typed)), "{:?}", keys);
+        }
+        t.words(&voice, "fix it");
+        t.hear(&voice, OVER);
+        prop_assert_eq!(sent(&t), sent(&typed), "{:?}", keys);
+        prop_assert_eq!(t.text(), typed.text(), "{:?}", keys);
     }
 
     /// Whatever somebody does after Enter, the prompt goes out that was there at Enter, with the

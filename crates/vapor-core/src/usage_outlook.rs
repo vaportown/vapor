@@ -65,6 +65,8 @@ pub struct Meter {
     pub slides: bool,
     /// Nothing can use it until Vapor switches to it, so an old reading is right.
     pub parked: bool,
+    /// All logins of its client are separate. No work leaves them, and none comes to them.
+    pub stays: bool,
     /// When routing can retry a limit reported by a session.
     pub limited_until: u64,
     /// Earliest automatic claim allowed by the reset journal.
@@ -130,7 +132,8 @@ fn say(
         return Outlook::NotRead;
     }
     let to_claim = usable().map(|m| m.to_claim).sum();
-    if next(read, now, reserve, of).is_none() && claimable(read, now, of).is_none() {
+    let its = |tank: &Tank| is(of, tank.client);
+    if next(read, now, reserve, its).is_none() && claimable(read, now, its).is_none() {
         let resets = back_for_sessions(read, now, reserve, of);
         if last.iter().any(|tank| tank.has_room(now)) {
             return Outlook::Depleted {
@@ -260,6 +263,7 @@ fn speeds<'a>(meters: impl IntoIterator<Item = &'a Meter> + Clone, now: u64) -> 
 /// The work of the sessions that one client has now, in points a second.
 struct Demand {
     client: Client,
+    stays: bool,
     recent: f64,
     usual: f64,
 }
@@ -285,6 +289,7 @@ fn demands(meters: &[Meter], now: u64) -> Option<Vec<Demand>> {
     let each = clients.iter().zip(of_hours.into_iter().zip(of_days));
     let each = each.map(|(client, (of_hours, of_days))| Demand {
         client: *client,
+        stays: meters.iter().any(|m| m.client == *client && m.stays),
         recent: recent * of_hours,
         usual: usual * of_days,
     });
@@ -304,6 +309,14 @@ pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
     }
     // One point in the first minutes after a reset is not a speed of 20% an hour.
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
+}
+
+/// `A`, `A and B`, or `A, B, and C`.
+pub fn series(names: &[String]) -> String {
+    match names {
+        [first @ .., last] if first.len() > 1 => format!("{}, and {last}", first.join(", ")),
+        names => names.join(" and "),
+    }
 }
 
 /// The name in both the login row and its queue item. Keep the domain only when
@@ -517,6 +530,7 @@ fn five_per_week(readings: &[UsageReading]) -> f64 {
 struct Tank<'a> {
     id: &'a str,
     client: Client,
+    stays: bool,
     left: f64,
     full: f64,
     size: f64,
@@ -575,6 +589,7 @@ impl<'a> Tank<'a> {
         Some(Self {
             id: &meter.id,
             client: meter.client,
+            stays: meter.stays,
             left: left * meter.size,
             full: 100.0 * meter.size,
             size: meter.size,
@@ -710,7 +725,7 @@ impl<'a> Tank<'a> {
 
 /// Which of these logins gets work, and how much of it. Recheck who holds the reserve as
 /// logins drain and refill. One login anywhere is enough for that.
-fn next(pool: &[Tank], t: u64, reserve: bool, of: Option<Client>) -> Option<(usize, f64)> {
+fn next(pool: &[Tank], t: u64, reserve: bool, of: impl Fn(&Tank) -> bool) -> Option<(usize, f64)> {
     let holders = if reserve {
         pool.iter()
             .filter(|tank| tank.holds_at(t) == Some(t))
@@ -720,7 +735,7 @@ fn next(pool: &[Tank], t: u64, reserve: bool, of: Option<Client>) -> Option<(usi
     };
     pool.iter()
         .enumerate()
-        .filter(|(_, tank)| is(of, tank.client))
+        .filter(|(_, tank)| of(tank))
         .filter_map(|(i, tank)| {
             let keep = reserve && holders <= usize::from(tank.holds_at(t) == Some(t));
             let room = tank.available(t, keep);
@@ -767,10 +782,10 @@ fn back_for_sessions(pool: &[Tank], t: u64, reserve: bool, of: Option<Client>) -
 }
 
 /// Use the credit that will expire first.
-fn claimable(pool: &[Tank], t: u64, of: Option<Client>) -> Option<usize> {
+fn claimable(pool: &[Tank], t: u64, of: impl Fn(&Tank) -> bool) -> Option<usize> {
     pool.iter()
         .enumerate()
-        .filter(|(_, tank)| is(of, tank.client))
+        .filter(|(_, tank)| of(tank))
         .filter_map(|(i, tank)| Some((tank.credit(t)?, i)))
         .min()
         .map(|(_, i)| i)
@@ -808,7 +823,7 @@ impl Walk {
         let mut lost = vec![None; pool.len()];
         let total = |pool: &[Tank]| pool.iter().map(|t| t.left).sum::<f64>();
         // A login with room, or one that Vapor claims a reset for.
-        let find = |pool: &[Tank], t, of| match next(pool, t, reserve, of) {
+        let find = |pool: &[Tank], t, of: &dyn Fn(&Tank) -> bool| match next(pool, t, reserve, of) {
             Some((i, room)) => Some((i, Some(room))),
             None => claimable(pool, t, of).map(|i| (i, None)),
         };
@@ -821,18 +836,20 @@ impl Walk {
             let mut waits = false;
             for demand in work {
                 let own = Some(demand.client);
+                let its = |tank: &Tank| tank.client == demand.client;
                 // Others can have emptied it.
-                if find(&pool, t, own).is_none() {
+                if find(&pool, t, &its).is_none() {
                     walk.note(&pool, t, reserve, own);
                 }
                 let soon = t < now + FIVE_HOURS;
                 let speed = if soon { demand.recent } else { demand.usual };
                 let mut need = speed * STEP as f64;
                 while need > NOTHING {
-                    let mut found = find(&pool, t, own);
+                    let mut found = find(&pool, t, &its);
                     if found.is_none() {
                         walk.note(&pool, t, reserve, own);
-                        found = find(&pool, t, None).filter(|_| crosses);
+                        let goes_on = crosses && !demand.stays;
+                        found = find(&pool, t, &|tank| goes_on && !tank.stays);
                     }
                     match found {
                         Some((i, Some(room))) => {
@@ -850,7 +867,7 @@ impl Walk {
                 }
                 waits |= need > NOTHING;
             }
-            if !waits || find(&pool, t, None).is_some() {
+            if !waits || find(&pool, t, &|_| true).is_some() {
                 t += STEP;
                 continue;
             }

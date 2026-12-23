@@ -13,8 +13,8 @@ use vapor_proto::{
 
 use crate::contracts::{Renewal, RoutingPolicy};
 use crate::ranking::{
-    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, admits, leaves_reserve, lifts_at,
-    operator_hold, rank_key, timed_hold,
+    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, admits, kept_apart,
+    leaves_reserve, lifts_at, operator_hold, rank_key, timed_hold,
 };
 
 const TEMPORARY_READINESS: &str = "vapor.temporary_readiness";
@@ -660,19 +660,37 @@ impl PoolLedger {
     ) -> Option<Lease> {
         let other_providers = policy.allow_cross_provider && req.allow_cross_provider;
         self.expire_limits(now_secs);
-        let chosen = self
-            .accounts()
-            .filter(|acc| acc.provider == req.provider || other_providers)
-            .filter(|acc| selection.slot.eligible(acc, req, now_secs))
-            .filter(|acc| {
-                selection
-                    .reserve
-                    .is_none_or(|holders| leaves_reserve(acc, holders, now_secs))
-            })
-            .min_by_key(|acc| (acc.provider != req.provider, rank_key(acc, now_secs)))?
-            .id
-            .clone();
+        let chosen = {
+            let kept_apart = self.kept_apart(req, now_secs);
+            self.accounts()
+                .filter(|acc| acc.provider == req.provider || other_providers)
+                .filter(|acc| selection.slot.eligible(acc, req, now_secs) && !kept_apart(acc))
+                .filter(|acc| {
+                    selection
+                        .reserve
+                        .is_none_or(|holders| leaves_reserve(acc, holders, now_secs))
+                })
+                .min_by_key(|acc| (acc.provider != req.provider, rank_key(acc, now_secs)))?
+                .id
+                .clone()
+        };
         self.grant(req, chosen, now_secs)
+    }
+
+    /// Whether the person keeps a login apart from the session that asks. Its live lease says
+    /// where it runs. Without one it is new, and a request that leaves only a separate login
+    /// names it.
+    pub fn kept_apart(
+        &self,
+        req: &AcquireLeaseRequest,
+        now_secs: u64,
+    ) -> impl Fn(&AccountRecord) -> bool + use<'_> {
+        let mut leases = self.leases.values();
+        let own = leases
+            .find(|lease| lease.session_id == req.session_id && lease.expires_at_secs > now_secs)
+            .and_then(|lease| self.get_account(&lease.account_id));
+        let (host, exclude) = (&req.host_id, &req.exclude_accounts);
+        kept_apart(self.accounts(), own, req.provider, host, exclude)
     }
 
     /// Leases a login of the request's own client although it has no room, the one that gets
@@ -684,23 +702,25 @@ impl PoolLedger {
         slot: &SlotAdmission,
     ) -> Option<Lease> {
         self.expire_limits(now_secs);
-        let (_, first) = self
-            .accounts()
-            .filter(|acc| acc.provider == req.provider && slot.admits(acc, req))
-            .filter(|acc| !operator_hold(&acc.readiness))
-            .filter_map(|acc| {
-                let refused = match acc.readiness {
-                    AccountReadiness::Ready => 0,
-                    // Nobody knows when a login without a time gets room. Try it last.
-                    AccountReadiness::Limited { resets_at_secs, .. } => {
-                        resets_at_secs.unwrap_or(u64::MAX)
-                    }
-                    _ => return None,
-                };
-                let full = account_limit_until(acc, now_secs).unwrap_or(0);
-                Some((refused.max(full), acc.id.clone()))
-            })
-            .min()?;
+        let (_, first) = {
+            let kept_apart = self.kept_apart(req, now_secs);
+            self.accounts()
+                .filter(|acc| acc.provider == req.provider && slot.admits(acc, req))
+                .filter(|acc| !operator_hold(&acc.readiness) && !kept_apart(acc))
+                .filter_map(|acc| {
+                    let refused = match acc.readiness {
+                        AccountReadiness::Ready => 0,
+                        // Nobody knows when a login without a time gets room. Try it last.
+                        AccountReadiness::Limited { resets_at_secs, .. } => {
+                            resets_at_secs.unwrap_or(u64::MAX)
+                        }
+                        _ => return None,
+                    };
+                    let full = account_limit_until(acc, now_secs).unwrap_or(0);
+                    Some((refused.max(full), acc.id.clone()))
+                })
+                .min()?
+        };
         self.grant(req, first, now_secs)
     }
 
@@ -1024,6 +1044,58 @@ mod tests {
             has_queued_images: false,
             ttl_secs: 60,
         }
+    }
+
+    // [usage.same-files]
+    #[test]
+    fn a_session_never_crosses_to_or_from_a_separate_login() {
+        use vapor_proto::Sharing;
+        let policy = RoutingPolicy {
+            allow_cross_provider: true,
+            ..Default::default()
+        };
+        // The pool takes equal logins in the order of their names.
+        let (work, home) = ("claude:a-work", "claude:home");
+        let ask = |session: &str, without: &[&str]| {
+            let mut req = make_req(session, ProviderKind::Claude, ModelTier::Standard);
+            req.exclude_accounts = without.iter().map(|id| AccountId((*id).into())).collect();
+            req
+        };
+        let mut pool = PoolLedger::new();
+        for login in [work, home] {
+            pool.upsert_account(make_account(login, ProviderKind::Claude));
+        }
+        let lease = |pool: &mut PoolLedger, session: &str, without: &[&str]| {
+            let lease = pool.acquire(&ask(session, without), 100, &policy)?;
+            Some(lease.account_id.0)
+        };
+        let is_on = |login: &str| Some(login.to_owned());
+        // This one runs on the work login before the person separates it.
+        assert_eq!(lease(&mut pool, "early", &[]), is_on(work));
+        let id = AccountId(work.into());
+        pool.set_account_sharing(&id, Sharing::Separate);
+        assert_eq!(lease(&mut pool, "early", &[work]), None);
+        assert_eq!(lease(&mut pool, "early", &[]), is_on(work));
+
+        // A new session starts there when the person names it, which leaves out all others.
+        assert_eq!(lease(&mut pool, "new", &[]), is_on(home));
+        assert_eq!(lease(&mut pool, "named", &[home]), is_on(work));
+        assert_eq!(lease(&mut pool, "named", &[work]), None);
+        // At its limit it waits, although the work login has room.
+        assert_eq!(lease(&mut pool, "new", &[home]), None);
+        let slot = SlotAdmission::ByPin;
+        for (session, own) in [("new", home), ("named", work)] {
+            let at_limit = pool.acquire_at_limit(&ask(session, &[own]), 100, &slot);
+            assert_eq!(at_limit, None, "{session}");
+        }
+
+        // The same between clients.
+        pool.upsert_account(make_account("codex:a", ProviderKind::Codex));
+        assert_eq!(lease(&mut pool, "named", &[work]), None);
+        assert_eq!(lease(&mut pool, "new", &[home]), is_on("codex:a"));
+        // A client's only login is its own first one, too.
+        pool.remove_account(&AccountId(home.into()), true).unwrap();
+        assert_eq!(lease(&mut pool, "only", &[]), is_on(work));
     }
 
     #[test]
