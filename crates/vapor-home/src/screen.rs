@@ -351,8 +351,10 @@ impl Screen {
     /// The part has something on screen that can have the highlight.
     fn shows(&self, which: Which) -> bool {
         if which == Which::Sessions && self.has_tiles() {
-            let any = self.sessions().groups.iter().any(|g| !g.items.is_empty());
-            return any || self.known && self.parts[which as usize].open();
+            let Tiles { head, groups, .. } = self.sessions();
+            // A search that finds nothing keeps its field.
+            let field = !head.is_empty() && self.parts[which as usize].open();
+            return field || groups.iter().any(|group| !group.items.is_empty());
         }
         !self.lines(which).is_empty()
     }
@@ -446,12 +448,9 @@ impl Screen {
         let used = 2 + head.len();
         self.room = u16::try_from(rows.saturating_sub(used)).unwrap_or(1).max(1);
         let board = if has_board { board } else { Vec::new() };
-        let beside = self.columns.side.is_some();
-        let large = beside || self.rows >= HIGH && !narrow;
-        let roomy = large && self.open.is_none() && !self.first_run();
-        if roomy {
-            self.share((head.len() + board.len()).saturating_sub(2));
-        }
+        let large = self.columns.side.is_some() || self.rows >= HIGH && !narrow;
+        let large = large && self.open.is_none() && !self.first_run();
+        let roomy = large && self.share((head.len() + board.len()).saturating_sub(2));
         let parts = ALL[1..]
             .iter()
             .filter(|w| self.open.is_none_or(|o| o == **w))
@@ -465,7 +464,7 @@ impl Screen {
             roomy,
             // All but the queue. With space above them, they stay where they are when a request
             // comes.
-            low: if roomy && beside { 4 } else { 0 },
+            low: if large { 4 } else { 0 },
         };
         self.frame = stack.place_in(self.columns.main, self.rows, &mut self.scroll);
         self.frame.cols = self.cols;
@@ -477,37 +476,41 @@ impl Screen {
         &self.frame
     }
 
-    /// Gives the closed parts of a large pane the rows that their short forms leave free. The
-    /// first ones take what they need. The queue has a fifth of the pane, and what the others
-    /// don't take. `more` rows of the prompt come out of that.
-    fn share(&mut self, more: usize) {
+    /// Gives the closed parts of a large pane the rows that their short forms leave free, and
+    /// says whether longer parts can stand further apart.
+    ///
+    /// The queue has a fifth of the pane, and what the others don't take. They never get rows
+    /// from it or lose some to it, so nothing moves when a request comes. `more` rows of the
+    /// prompt come out of what the queue has.
+    fn share(&mut self, more: usize) -> bool {
         const REST: [Which; 4] = [Which::Sessions, Which::Missions, Which::Setup, Which::Usage];
         let rows = |screen: &Self, which| layout::trim(screen.lines(which)).len();
-        let cost = |which, rows| match rows {
-            0 => 0,
-            _ => rows + layout::gap(which, rows, true),
-        };
-        // The empty first row, the prompt, and its choice. A high pane ends in an empty row.
-        let all = usize::from(self.rows).saturating_sub(3 + usize::from(self.rows >= HIGH));
+        // Each part has an empty row above it.
+        let cost = |rows: usize| rows + usize::from(rows > 0);
+        // Without the prompt, its choice, and the empty rows at the top and at the bottom.
+        let all = usize::from(self.rows).saturating_sub(4);
         let first = rows(self, Which::Queue);
         let kept = (all / 5).max(6).max(first + 1);
         let short = REST.map(|which| rows(self, which));
-        let least: usize = REST
-            .into_iter()
-            .zip(short)
-            .map(|(w, rows)| cost(w, rows))
-            .sum();
+        let least: usize = short.into_iter().map(cost).sum();
         let Some(mut spare) = all.checked_sub(kept + least) else {
-            return;
+            return false;
         };
+        let mut long = 0;
         for (which, short) in REST.into_iter().zip(short).filter(|(_, short)| *short > 0) {
-            let had = cost(which, short) + spare;
-            let room = had.saturating_sub(2).max(short);
-            self.rooms[which as usize] = u16::try_from(room).ok();
-            spare = had.saturating_sub(cost(which, rows(self, which)));
+            let had = cost(short) + spare;
+            self.rooms[which as usize] = u16::try_from(had - 1).ok();
+            let has = rows(self, which);
+            spare = had.saturating_sub(cost(has));
+            long += usize::from(has > 1);
+        }
+        let roomy = spare >= long;
+        if roomy {
+            spare -= long;
         }
         let room = (kept - 1 + spare).saturating_sub(more).max(first);
         self.rooms[Which::Queue as usize] = u16::try_from(room).ok();
+        roomy
     }
 
     /// Adds the sessions in columns of their own.

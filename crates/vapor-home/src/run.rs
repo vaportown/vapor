@@ -603,7 +603,9 @@ mod tests {
 
         let look = |options: &Options| {
             let kept = Saved::read(options.saved.as_ref().unwrap()).unwrap();
-            assert_eq!(kept.home, Some(sample::busy()));
+            let mut home = sample::busy();
+            home.recent.clear();
+            assert_eq!(kept.home, Some(home));
             let look = kept.look.unwrap();
             let colors = Some(Colors {
                 ink: Rgb([0x11, 0x22, 0x33]),

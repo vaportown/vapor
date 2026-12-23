@@ -1057,7 +1057,7 @@ fn a_tap_on_the_preview_reaches_the_part_and_the_preview_stays() {
     let mut stage = Stage::wide();
     stage.point(Which::Sessions, "beta", 1_000);
     let mut tap = |ms| {
-        stage.screen.input(Input::Tap { col: 70, row: 2 }, ms);
+        stage.screen.input(Input::Tap { col: 60, row: 2 }, ms);
         (stage.parts[SESSIONS].heard().pop(), stage.beside())
     };
     let shows = || "beta more 0".to_owned();
@@ -1479,7 +1479,13 @@ proptest! {
             let [without, with] = [&mut without, &mut with].map(|stage| {
                 stage.act(act.clone(), ms);
                 let rows = stage.screen.frame().rows.iter();
-                let lists: Vec<_> = rows.filter(|r| r.region == Region::Main).cloned().collect();
+                let lists = rows.filter(|row| row.region == Region::Main);
+                // The shade shows what the preview is about.
+                let plain = |row: &Row| Row {
+                    shown: false,
+                    ..row.clone()
+                };
+                let lists: Vec<_> = lists.map(plain).collect();
                 let heard: Vec<_> = stage.parts.iter().map(Shared::heard).collect();
                 let screen = &mut stage.screen;
                 ((heard, screen.effects(), screen.focus, screen.wake_at()), lists)

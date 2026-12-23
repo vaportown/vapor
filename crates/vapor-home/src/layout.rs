@@ -520,7 +520,7 @@ pub struct Stack {
 type Placed = (Which, Line);
 
 /// Empty rows above a part. In a roomy pane, a longer one stands further from the last.
-pub fn gap(which: Which, rows: usize, roomy: bool) -> usize {
+fn gap(which: Which, rows: usize, roomy: bool) -> usize {
     if roomy && rows > 1 && which != Which::Queue {
         2
     } else {
