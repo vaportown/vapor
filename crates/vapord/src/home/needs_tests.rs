@@ -225,6 +225,72 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(late, Err(gone));
 }
 
+// [missions.turn]
+#[tokio::test]
+async fn only_confirmed_permission_choices_reach_the_mission_log() {
+    use vapor_proto::home::Role;
+    use vapor_proto::missions::{EntryKind, FACET, facet};
+
+    let state = state();
+    let db = state.vapor_store().unwrap();
+    let new = NewMission {
+        key: "release".into(),
+        title: "Ship".into(),
+        brief: "Check both builds.".into(),
+        folder: "/w".into(),
+        by: Author::Person,
+    };
+    let (mission, _) = db.create_mission(&new, 1).unwrap();
+    let id = session(&state, "s1").await;
+    state
+        .change_session(&id, |task| {
+            task.facets
+                .insert(FACET.into(), facet(&mission.id, Role::Worker));
+        })
+        .await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("A permission request"));
+    for (number, choice, pressed) in [(1, ALLOW, false), (2, ALLOW, true), (3, REJECT, true)] {
+        let shown = shows(Some((number, "Private command")), None);
+        let person = async {
+            let mut needs = until(&state, |needs| {
+                needs.first().is_some_and(|n| n.reply != wire::Reply::Pane)
+            })
+            .await;
+            let asked = needs.remove(0);
+            answer(&state, asked.id, asked.seen, Given::One(choice.into())).await
+        };
+        let client = async {
+            let (_, reply) = post(&state, wrapper(), &token, menu::PATH, &shown).await;
+            let reply: menu::Reply = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(reply.answer.unwrap().allow, choice == ALLOW);
+            let done = shows(None, Some((number, pressed)));
+            // Retrying a report after a lost reply must leave only one decision.
+            for _ in 0..2 {
+                let (status, _) = post(&state, wrapper(), &token, menu::PATH, &done).await;
+                assert_eq!(status, StatusCode::OK);
+            }
+        };
+        let (result, ()) = tokio::join!(person, client);
+        assert_eq!(result.is_ok(), pressed);
+        let log = db.mission_log(&mission.id, 10).unwrap();
+        assert_eq!(log.len(), number as usize);
+        if pressed {
+            let decision = log.last().unwrap();
+            assert_eq!(decision.author, Author::Person);
+            assert_eq!(decision.kind, EntryKind::Decision);
+            assert_eq!(decision.session.as_deref(), Some(id.as_str()));
+            assert!(decision.text.contains(if choice == ALLOW {
+                "allowed"
+            } else {
+                "rejected"
+            }));
+            assert!(!decision.text.contains("Private command"));
+            assert!(!decision.text.contains("The release needs it."));
+        }
+    }
+}
+
 // Enter can meet a session that closes in the same moment.
 #[tokio::test]
 async fn an_item_goes_with_its_session_and_a_late_answer_hears_why() {
