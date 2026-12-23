@@ -85,16 +85,15 @@ fn control(texts: Vec<(&'static str, usize)>) -> impl Strategy<Value = Control> 
         2 => (select(vec![7, 25, 47, 1047, 1048, 1049]), any::<bool>())
             .prop_map(|(mode, on)| Control::Mode(mode, on)),
         1 => select(b"hl".to_vec()).prop_map(|last| Control::Csi(vec![4], last)),
-        3 => select(vec![0, 2, 2, 22]).prop_map(|ink| Control::Csi(vec![ink], b'm')),
         1 => prop_oneof![Just(Control::SoftReset), Just(Control::Escape(b'c'))],
     ]
 }
 
-/// A character with its marks, and whether it is in dim ink. `None` where the one before it goes on.
-type Cell = Option<(String, bool)>;
+/// A character with its marks, or `None` where the one before it goes on.
+type Cell = Option<String>;
 
 fn blank() -> Cell {
-    Some((" ".to_owned(), false))
+    Some(" ".to_owned())
 }
 
 struct Second {
@@ -104,9 +103,9 @@ struct Second {
     tmux: bool,
     /// Something happened that terminals differ about.
     disputed: bool,
-    /// The main screen and the alternate one, each with what it saved of the cursor and the ink.
+    /// The main screen and the alternate one, each with what it saved of the cursor.
     screens: [Vec<Vec<Cell>>; 2],
-    saved: [(usize, usize, bool, bool); 2],
+    saved: [(usize, usize, bool); 2],
     shown: usize,
     row: usize,
     col: usize,
@@ -116,7 +115,6 @@ struct Second {
     bottom: usize,
     wraps: bool,
     inserts: bool,
-    dim: bool,
     /// The last character with columns of its own, for `CSI b`, and its width.
     last: Option<(&'static str, usize)>,
     /// Text came last. A mark after it joins it.
@@ -131,7 +129,7 @@ impl Second {
             tmux,
             disputed: false,
             screens: [(); 2].map(|()| vec![vec![blank(); width]; height]),
-            saved: [(0, 0, false, false); 2],
+            saved: [(0, 0, false); 2],
             shown: 0,
             row: 0,
             col: 0,
@@ -140,7 +138,6 @@ impl Second {
             bottom: height - 1,
             wraps: true,
             inserts: false,
-            dim: false,
             last: None,
             joins: false,
         }
@@ -155,7 +152,7 @@ impl Second {
         let text: String = self.screens[self.shown][row]
             .iter()
             .flatten()
-            .map(|(text, _)| &**text)
+            .cloned()
             .collect();
         text.trim_end_matches(' ').to_owned()
     }
@@ -219,7 +216,7 @@ impl Second {
                 while self.goes_on(row, col) {
                     col -= 1;
                 }
-                if let Some((cell, _)) = &mut self.rows()[row][col] {
+                if let Some(cell) = &mut self.rows()[row][col] {
                     cell.push_str(text);
                 }
             } else {
@@ -260,7 +257,7 @@ impl Second {
         let (row, col) = (self.row, self.col);
         self.halve(row, col);
         self.halve(row, col + width);
-        self.rows()[row][col] = Some((text.to_owned(), self.dim && text != " "));
+        self.rows()[row][col] = Some(text.to_owned());
         if width == 2 {
             self.rows()[row][col + 1] = None;
         }
@@ -269,11 +266,11 @@ impl Second {
     }
 
     fn save(&mut self) {
-        self.saved[self.shown] = (self.row, self.col, self.full, self.dim);
+        self.saved[self.shown] = (self.row, self.col, self.full);
     }
 
     fn restore(&mut self) {
-        (self.row, self.col, self.full, self.dim) = self.saved[self.shown];
+        (self.row, self.col, self.full) = self.saved[self.shown];
     }
 
     fn show(&mut self, screen: usize) {
@@ -311,9 +308,9 @@ impl Second {
     }
 
     fn soft_reset(&mut self) {
-        self.saved[self.shown] = (0, 0, false, false);
+        self.saved[self.shown] = (0, 0, false);
         (self.top, self.bottom) = (0, self.height - 1);
-        (self.wraps, self.inserts, self.dim) = (true, false, false);
+        (self.wraps, self.inserts) = (true, false);
     }
 
     fn csi(&mut self, numbers: &[u16], last: u8) {
@@ -409,16 +406,6 @@ impl Second {
             b's' if numbers.is_empty() => self.save(),
             b'u' => self.restore(),
             b'h' | b'l' if number(0) == 4 => self.inserts = last == b'h',
-            b'm' => {
-                let numbers = if numbers.is_empty() {
-                    &[0][..]
-                } else {
-                    numbers
-                };
-                for number in numbers {
-                    self.dim = *number == 2 || (self.dim && ![0, 22].contains(number));
-                }
-            }
             b'b' => {
                 if let Some((text, columns)) = self.last {
                     let room = width - col - usize::from(self.full);
@@ -508,7 +495,7 @@ proptest! {
         let mut whole = screen.clone();
         let mut second = Second::blank(height, width, tmux);
         for row in second.rows() {
-            row[..width - 1].fill(Some((OLD.to_string(), false)));
+            row[..width - 1].fill(Some(OLD.to_string()));
         }
         second.text("a", 1);
 
@@ -527,9 +514,6 @@ proptest! {
                     continue;
                 }
                 prop_assert_eq!(&lines[row], &second.line(row), "{:?}", control);
-                // The screen may not know of dim ink, but never calls other ink dim.
-                let mut dim = second.screens[second.shown][row][state.dim.0..state.dim.1].iter().flatten();
-                prop_assert!(dim.all(|(text, dim)| text == " " || *dim), "{:?}", control);
                 let goes_on = |col: usize| second.screens[second.shown][row][col].is_none();
                 for (col, cell) in cells.iter().enumerate() {
                     prop_assert_eq!(*cell == WIDE_END, goes_on(col), "{:?}", control);

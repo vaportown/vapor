@@ -8,9 +8,9 @@
 //! folder question is the last block on the screen, and a live composer sits between two
 //! rules above the client's status rows. Text that is merely displayed has neither shape.
 //!
-//! [`crate::VtScreen`] keeps characters, and which of them are in dim ink: no other ink and no
-//! cursor shape. A reader that had them could check a little more. Each place where such a check
-//! is missing says so, and why the reading is still safe.
+//! [`crate::VtScreen`] keeps characters only: no ink (bold, dim) and no cursor shape. A
+//! reader that had them could check a little more. Each place where such a check is
+//! missing says so, and why the reading is still safe.
 
 use crate::rows::{
     above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
@@ -573,7 +573,7 @@ impl crate::VtScreen {
         if !self.frame_complete() || !self.drawn_since_resize() {
             return None;
         }
-        let editor = composer(&rows(self))?;
+        let editor = composer(&self.visible_lines())?;
         editor.limit_notice.filter(|notice| {
             notice.using_credits()
                 || (!editor.working && (editor.empty || editor.placeholder == Some(self.cursor())))
@@ -585,7 +585,7 @@ impl crate::VtScreen {
     pub fn claude_rests_on_credits(&self) -> bool {
         self.frame_complete()
             && self.drawn_since_resize()
-            && composer(&rows(self)).is_some_and(|editor| {
+            && composer(&self.visible_lines()).is_some_and(|editor| {
                 !editor.working
                     && editor.limit_notice == Some(ClaudeLimitNotice::UsageCredits)
                     && (editor.empty || editor.placeholder == Some(self.cursor()))
@@ -600,7 +600,7 @@ impl crate::VtScreen {
         if !self.frame_complete() || !self.drawn_since_resize() {
             return None;
         }
-        let lines = rows(self);
+        let lines = self.visible_lines();
         let (top, bottom, _) = composer_bounds(&lines)?;
         if above_editor(&lines, top, bottom).is_some_and(|(_, aside)| aside)
             || below_editor(&lines, bottom).1
@@ -916,11 +916,13 @@ const RESEND_HINT: &str = "Resend your message to try again";
 /// resend hint. Claude Code sets a no-break space after its mark; older clients drew a
 /// plain one.
 ///
-/// This is for a client that draws without ink, such as one with `NO_COLOR`. [`rows`] leaves the
-/// client's words out by their dim ink, whatever they say. The client holds its insertion point on
-/// the placeholder's first letter, where typing the same words would never leave it.
+/// Missing for lack of ink: the client draws its placeholder dim, and the grid does not
+/// keep that. It does keep the cursor, and the client holds its insertion point on the
+/// placeholder's first letter, where typing the same words would never leave it.
 /// [`Composer::placeholder`] says where that is, and only a reader that knows the cursor
-/// counts the placeholder as an empty editor.
+/// counts the placeholder as an empty editor. The suggestion a finished turn leaves in the
+/// editor has free wording, so it cannot be told from a draft without ink and reads as a
+/// draft.
 fn placeholder(prompt: &str) -> bool {
     let Some(text) = prompt
         .strip_prefix('❯')
@@ -935,31 +937,6 @@ fn placeholder(prompt: &str) -> bool {
             .is_some_and(|example| {
                 !example.is_empty() && !example.chars().any(|c| norm_char(c) == '"')
             })
-}
-
-/// The rows of the screen without the words that the client itself put into an empty editor: an
-/// example, or after a turn its suggestion for the next prompt. It draws them in dim ink on one
-/// row, which it cuts off at the edge, and keeps the cursor on the first letter. Typed or pasted
-/// text takes their place. Tab and the right arrow take them over, and then they have ordinary
-/// ink, as every draft has.
-pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
-    let mut lines = screen.visible_lines();
-    let (row, col) = screen.cursor();
-    let Some((top, bottom, _)) = composer_bounds(&lines) else {
-        return lines;
-    };
-    let cells = &screen.grid()[row];
-    let mark: String = cells[..col].iter().collect();
-    if row == top + 1
-        && matches!(mark.trim(), "❯" | ">")
-        && mark.ends_with(char::is_whitespace)
-        && cells[col] != ' '
-        && screen.dim_from(row, col)
-        && lines[row + 1..bottom].iter().all(|line| is_blank(line))
-    {
-        lines[row] = mark;
-    }
-    lines
 }
 
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
