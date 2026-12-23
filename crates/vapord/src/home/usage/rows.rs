@@ -200,17 +200,52 @@ impl Facts {
         });
         let mut clients: Vec<_> = clients.collect();
         if self.crosses {
-            // No session leaves a separate login or comes to one.
-            let moves = self.rows.iter().filter(|row| !row.is_separate());
-            let moves: BTreeSet<_> = moves.map(|row| client(row.provider)).collect();
-            count_moved_work(&mut clients, &moves, &meters, now, reserve);
+            count_moved_work(&mut clients, &self.moving(), &meters, now, reserve);
         }
         let meters: Vec<_> = meters.into_values().flatten().collect();
-        Usage {
+        let mut usage = Usage {
             outlook: outlook(&meters, now, self.reserve),
             logins: grouped,
             clients,
             curve: curves::all(&meters, now, self.reserve),
+        };
+        self.end_together(&mut usage);
+        usage
+    }
+
+    /// The clients among which sessions move. None leaves a separate login or comes to one.
+    fn moving(&self) -> BTreeSet<Client> {
+        let rows = self.rows.iter().filter(|row| !row.is_separate());
+        rows.map(|row| client(row.provider)).collect()
+    }
+
+    /// Once every login is empty, those of each client are. Work goes on in another client
+    /// until then, so none of them lasts longer than all together. That says nothing while a
+    /// client has only separate logins, because their work stays there.
+    pub(super) fn end_together(&self, usage: &mut Usage) {
+        let Outlook::Depleted { at: end, .. } = usage.outlook else {
+            return;
+        };
+        let moving = self.moving();
+        let mut clients = self.rows.iter().map(|row| client(row.provider));
+        if !self.crosses || !clients.all(|of| moving.contains(&of)) {
+            return;
+        }
+        for of in &mut usage.clients {
+            let lasts = match of.outlook {
+                Outlook::Depleted { at, .. } => at > end,
+                Outlook::OnPace { .. } | Outlook::Spare { .. } | Outlook::TooSoon { .. } => true,
+                _ => false,
+            };
+            if lasts {
+                let own = usage.logins.iter().filter(|l| l.client == of.client);
+                let resets = own.flat_map(|l| &l.windows).filter_map(|w| w.resets);
+                of.outlook = Outlook::Depleted {
+                    at: end,
+                    resets: resets.filter(|at| *at > end).min(),
+                    to_claim: 0,
+                };
+            }
         }
     }
 
@@ -1167,8 +1202,8 @@ mod tests {
             rows: rows.to_vec(),
             ..Default::default()
         };
-        let read = |facts: &Facts| {
-            let usage = facts.read(&history, NOW);
+        let read = |facts: &Facts, history: &History| {
+            let usage = facts.read(history, NOW);
             let clients = usage.clients.iter();
             let clients = clients.map(|of| (of.client, of.left, of.outlook));
             (clients.collect::<Vec<_>>(), usage.outlook)
@@ -1194,21 +1229,28 @@ mod tests {
             (Client::Antigravity, Some(94), expires),
             (Client::Claude, Some(0), back),
         ];
-        assert_eq!(read(&facts), (expected.to_vec(), depleted(59)));
+        assert_eq!(read(&facts, &history), (expected.to_vec(), depleted(59)));
 
-        // The work of Claude goes to Codex first, so that is empty much earlier.
+        // The work of Claude goes to Codex first, so that is empty much earlier. Antigravity
+        // does everything after that, and is the last one to be empty.
         facts.crosses = true;
         expected[0].2 = depleted(25);
-        assert_eq!(read(&facts), (expected.to_vec(), depleted(59)));
+        expected[1].2 = Outlook::Depleted {
+            at: NOW + 59 * HOUR / 4,
+            resets: Some(NOW + 6 * DAY),
+            to_claim: 0,
+        };
+        assert_eq!(read(&facts, &history), (expected.to_vec(), depleted(59)));
 
         // At its five-hour limits, Claude is back before that matters.
-        let mut soon = facts.clone();
+        let (mut soon, mut before) = (facts.clone(), history.clone());
         for row in &mut soon.rows[..3] {
             let usage = row.usage.as_mut().unwrap();
-            usage.weekly = Some(window(100, monday));
+            usage.weekly = Some(window(9_000, monday));
             usage.five_hour = Some(window(0, HOUR));
+            before.insert(row.id.clone(), vec![was(9_600, 3 * HOUR, monday)]);
         }
-        assert_eq!(read(&soon).0[0].2, depleted(93));
+        assert_eq!(read(&soon, &before).0[0].2, depleted(93));
 
         // Sessions on separate logins stay there, and no other ones come to them.
         for separate in [0..3, 3..6] {
@@ -1216,7 +1258,7 @@ mod tests {
             for row in &mut facts.rows[separate] {
                 row.set_sharing(vapor_proto::Sharing::Separate);
             }
-            assert_eq!(read(&facts).0[0].2, depleted(93));
+            assert_eq!(read(&facts, &history).0[0].2, depleted(93));
         }
 
         // Without room in Codex, it goes to Antigravity, which then does everything.
@@ -1227,13 +1269,55 @@ mod tests {
                 ..Default::default()
             });
         }
-        let (clients, all) = read(&facts);
+        let (clients, all) = read(&facts, &history);
         let end = |outlook| match outlook {
             Outlook::Depleted { at, .. } => at,
             other => panic!("{other:?}"),
         };
         assert_eq!(clients[0].0, Client::Antigravity);
         assert_eq!(end(clients[0].2), end(all));
+    }
+
+    // [usage.forecast] [usage.line]
+    #[test]
+    fn no_client_lasts_longer_than_all_of_them_together() {
+        use ProviderKind::{Claude, Codex};
+        let mut facts = Facts {
+            rows: vec![
+                row("one", Claude, 2_000, 4 * DAY),
+                row("work", Codex, 7_000, 3 * DAY),
+            ],
+            crosses: true,
+            ..Default::default()
+        };
+        // Claude spends 10% an hour, and Codex 3%.
+        let history = History::from([
+            (AccountId("one".into()), vec![was(5_000, 3 * HOUR, 4 * DAY)]),
+            (
+                AccountId("work".into()),
+                vec![was(7_900, 3 * HOUR, 3 * DAY)],
+            ),
+        ]);
+        let ends = |facts: &Facts| {
+            let usage = facts.read(&history, NOW);
+            let each = [Client::Claude, Client::Codex].map(|client| {
+                let mut clients = usage.clients.iter();
+                clients.find(|of| of.client == client).unwrap().outlook
+            });
+            [each[0], each[1], usage.outlook].map(|outlook| match outlook {
+                Outlook::Depleted { at, .. } => (at - NOW) * 4 / HOUR,
+                other => panic!("{other:?}"),
+            })
+        };
+        // The 90% of both together last for almost seven hours.
+        assert_eq!(ends(&facts), [8, 27, 27]);
+        // Without a move to the other client, each of them has its own work only.
+        let mut apart = facts.clone();
+        apart.rows[1].set_sharing(vapor_proto::Sharing::Separate);
+        facts.crosses = false;
+        for facts in [apart, facts] {
+            assert_eq!(ends(&facts)[..2], [8, 93]);
+        }
     }
 
     #[test]

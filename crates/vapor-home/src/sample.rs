@@ -112,10 +112,10 @@ pub fn evening() -> Home {
     // The work of the empty ones goes there first.
     usage.clients[0].outlook = depleted(on(0, 22));
     usage.clients[0].next = Some("codex-ben".into());
-    usage.clients[1].outlook = Outlook::Spare {
-        percent: 94,
-        expires: on(6, 19),
-        several: false,
+    usage.clients[1].outlook = Outlook::Depleted {
+        at: on(1, 6),
+        resets: Some(on(6, 19)),
+        to_claim: 0,
     };
     usage.clients[2].next = None;
     usage.clients[2].outlook = Outlook::Empty {
