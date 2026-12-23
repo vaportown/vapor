@@ -18,8 +18,11 @@ use std::path::PathBuf;
 use tower::ServiceExt;
 use vapor_core::RoutingPolicy;
 use vapor_proto::home::{ACT, FEED, FORMAT, Home, HomeEvent, HomeRequest};
-use vapor_proto::home::{Live, PullState, SessionState};
-use vapor_proto::{LANDING_FACET, PoolEvent, SessionId, TaskOrigin, TaskRecord, TaskState};
+use vapor_proto::home::{Changing, Live, PullState, SessionState};
+use vapor_proto::{
+    AcquireLeaseRequest, LANDING_FACET, ModelTier, PoolEvent, SessionId, TaskOrigin, TaskRecord,
+    TaskState,
+};
 use vapor_store::landings::NewLanding;
 
 const TALK: &str = "01a29d31-8d00-7000-8000-000000000001";
@@ -773,6 +776,50 @@ async fn a_pull_request_goes_on_after_the_turn() {
     touch(&bed.state);
     assert!(screen.next().await);
     assert_eq!(screen.home.live("a"), [pull]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_to_another_login_stands_alone_until_it_is_through() {
+    let bed = Bed::new().await;
+    let mut a = talks("a", "claude", TALK);
+    a.session_id = Some(SessionId("wrapper".into()));
+    a.account_id = Some(AccountId("claude:1".into()));
+    bed.put(a);
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let works = [Live::Doing("cargo test".into())];
+    assert_eq!(screen.home.live("a"), works);
+
+    let next = {
+        let mut ledger = bed.state.ledger().write().await;
+        let first = AccountId("claude:1".into());
+        let mut second = ledger.get_account(&first).unwrap().clone();
+        second.id = AccountId("claude:2".into());
+        ledger.upsert_account(second);
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("wrapper".into()),
+            host_id: bed.state.host_id().clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![first],
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 300,
+        };
+        ledger.acquire(&request, clock() - 3, &RoutingPolicy::default())
+    };
+    assert!(screen.next().await);
+    let moves = [Live::Changing(Changing::Login("claude:2".into()))];
+    assert_eq!(screen.home.live("a"), moves);
+    // The next client didn't start, and the first one goes on.
+    let mut ledger = bed.state.ledger().write().await;
+    ledger.release(next.unwrap().token).unwrap();
+    drop(ledger);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), works);
 }
 
 #[tokio::test(start_paused = true)]

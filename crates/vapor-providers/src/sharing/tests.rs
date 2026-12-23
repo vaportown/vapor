@@ -342,6 +342,7 @@ fn settings_that_name_an_account_stay_with_their_login() {
         "openai_base_url = \"https://example.test\"",
         "profile = \"work\"\n[profiles.work]\nmodel_provider = \"other\"",
         "model_instructions_file = \"../base.md\"",
+        "sqlite_home = \"/work/codex\"",
     ];
     let cases = (claude
         .map(|text| (ProviderKind::Claude, "settings.json", text))
@@ -366,6 +367,14 @@ fn settings_that_name_an_account_stay_with_their_login() {
         fs::write(two.first.join(place), text).unwrap();
         two.refresh();
         assert!(!is_there(&two.second.join(place)), "{text}: the link goes");
+
+        // The other way round, the login could not sign in with the first one's settings.
+        let two = Two::new(client, &[(place, fine)], &[(place, text)]);
+        assert!(two.own().is_empty(), "{text}: nothing of these changes");
+        two.share().unwrap();
+        two.refresh();
+        assert_eq!(read(&two.second, place), text);
+        assert!(!two.second.join(BEFORE).join(place).exists(), "{text}");
     }
 }
 
@@ -385,7 +394,11 @@ fn settings_that_nobody_can_read_change_nothing() {
             .ends_with("first/settings.json can't be read")
     );
     assert_eq!(files(&two.second), before);
+    let two = Two::claude(&[("settings.json", "{}")], &[("settings.json", first[1].1)]);
+    let failed = two.share().unwrap_err().to_string();
+    assert!(failed.ends_with("second/settings.json can't be read"));
 
+    let two = Two::claude(&first, &[("settings.json", r#"{"tui":"inline"}"#)]);
     // While somebody writes them, the link stays.
     fs::write(two.first.join("settings.json"), "{}").unwrap();
     two.share().unwrap();
@@ -579,6 +592,8 @@ fn only_what_the_first_login_lacks_is_the_logins_own() {
     }
     let own = Two::claude(&first, &[(MEMORY, "Learned.")]).own();
     assert!(own.memory && own.names.is_empty() && !own.is_empty());
+    let same = Two::claude(&[(MEMORY, "Learned.")], &[(MEMORY, "Learned.")]);
+    assert!(same.own().is_empty());
 
     // Vapor writes the first line into each home that it makes, and Codex the others.
     let made = "cli_auth_credentials_store = \"file\"\nmodel = \"gpt-6.3-astra\"\n\

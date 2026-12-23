@@ -10263,24 +10263,34 @@ fn rotation_wait_notice(
     own_ready: bool,
     retry_start: bool,
 ) -> String {
+    let mut sentences = Vec::new();
     if let Some(reason) = codex_refusal(misses) {
-        return format!("\r\n[vapor] {reason}\r\n");
+        sentences.push(reason.to_owned());
     }
-    if own_ready {
+    if !own_ready && retry_start {
+        sentences
+            .push("A replacement failed to start. Vapor will check again in a few seconds.".into());
+    } else if !own_ready {
+        let asks = misses.iter().find_map(|(login, miss)| match miss {
+            SwitchMiss::Asks(question, _) => {
+                Some(format!("{} {}.", label(login), question.words()))
+            }
+            _ => None,
+        });
+        if let Some(question) = asks {
+            sentences.push(question);
+        } else if sentences.is_empty() {
+            sentences.push("No login has room.".into());
+        }
+        sentences.push(format!(
+            "Vapor will try again when space opens or in {}.",
+            wait_words(wait)
+        ));
+    }
+    if sentences.is_empty() {
         return String::new();
     }
-    if retry_start {
-        return "\r\n[vapor] A replacement failed to start. Vapor will check again in a few seconds.\r\n".to_owned();
-    }
-    let asks = misses.iter().find_map(|(login, miss)| match miss {
-        SwitchMiss::Asks(question, _) => Some(format!("{} {}", label(login), question.words())),
-        _ => None,
-    });
-    format!(
-        "\r\n[vapor] {}. Vapor will try again when space opens or in {}.\r\n",
-        asks.as_deref().unwrap_or("No login has room"),
-        wait_words(wait)
-    )
+    format!("\r\n[vapor] {}\r\n", sentences.join(" "))
 }
 
 /// The command that opens a login by itself, for the questions that it asks at its start.
@@ -10311,9 +10321,7 @@ fn rotation_failed_headline(
     model: Option<&LimitedModel>,
     misses: &[(String, SwitchMiss)],
 ) -> String {
-    if let Some(reason) = codex_refusal(misses) {
-        return reason.to_owned();
-    }
+    let refusal = codex_refusal(misses);
     let mut text = match model {
         Some(LimitedModel::Named(name)) => format!("Claude {name} limit reached."),
         Some(LimitedModel::Unnamed) => "Claude model limit reached.".to_string(),
@@ -10347,12 +10355,12 @@ fn rotation_failed_headline(
             commands.push(format!("`{command}`"));
         }
     }
-    if outcomes.is_empty() {
-        text.push_str(" No login has room.");
-    } else {
+    if !outcomes.is_empty() {
         text.push_str(" No other harness took over: ");
         text.push_str(&outcomes.join(", and "));
         text.push('.');
+    } else if refusal.is_none() {
+        text.push_str(" No login has room.");
     }
     if !commands.is_empty() {
         let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
@@ -10360,6 +10368,10 @@ fn rotation_failed_headline(
             " To answer, run {} in this session's folder.",
             series(&commands)
         ));
+    }
+    if let Some(reason) = refusal {
+        text.push(' ');
+        text.push_str(reason);
     }
     if model.is_some() {
         text.push_str(" To keep working, press Esc and switch models with /model.");
@@ -19540,14 +19552,45 @@ esac
     }
 
     #[test]
-    fn a_refused_codex_setting_explains_why_the_login_switch_failed() {
+    fn a_refused_codex_setting_keeps_the_limit_and_the_way_to_continue() {
         let reason = "Vapor can't set `sandbox_mode` with Codex 0.181.0, so run `vapor update` or install an older Codex.";
-        let misses = [("work".into(), SwitchMiss::launch_failure(reason))];
+        let mut misses = vec![("work".into(), SwitchMiss::launch_failure(reason))];
+        let wait = Duration::from_secs(120);
         assert_eq!(
-            rotation_wait_notice(Duration::from_secs(120), &misses, false, true),
+            rotation_wait_notice(wait, &misses, false, false),
+            format!(
+                "\r\n[vapor] {reason} Vapor will try again when space opens or in 2 minutes.\r\n"
+            )
+        );
+        assert_eq!(
+            rotation_wait_notice(wait, &misses, true, false),
             format!("\r\n[vapor] {reason}\r\n")
         );
-        assert_eq!(rotation_failed_headline("Limit", None, &misses), reason);
+        let model = LimitedModel::Named("Fable".into());
+        let headline = |misses: &[_]| {
+            rotation_failed_headline("Claude usage limit reached", Some(&model), misses)
+        };
+        let hint = "To keep working, press Esc and switch models with /model.";
+        assert_eq!(
+            headline(&misses),
+            format!("Claude Fable limit reached. {reason} {hint}")
+        );
+        misses.push(("home".into(), SwitchMiss::Limited));
+        let mixed = headline(&misses);
+        for part in [
+            "Claude Fable limit reached.",
+            "home is at its limit too",
+            reason,
+            hint,
+        ] {
+            assert!(mixed.contains(part), "{mixed}");
+        }
+        misses.push(("other".into(), SwitchMiss::StartupFailed));
+        let retry = rotation_wait_notice(wait, &misses, false, true);
+        assert!(
+            retry.contains(reason) && retry.contains("check again in a few seconds"),
+            "{retry}"
+        );
         assert_eq!(
             SwitchMiss::launch_failure("unrelated failure"),
             SwitchMiss::StartupFailed
