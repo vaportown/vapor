@@ -1391,6 +1391,38 @@ async fn the_last_merge_request_is_recalled_after_restart_while_another_session_
     assert_eq!(world.forge.merges().len(), 2);
 }
 
+// Version 0.7.85 left the merge to GitHub, which merged on the approval, whenever it
+// came. Now Vapor waits for it, for a day. After that nothing merges any more, and
+// whoever asked for the merge has to hear that.
+#[tokio::test]
+async fn a_merge_that_waits_for_an_approval_does_not_end_without_a_word() {
+    let mut world = World::new("expire-told").await;
+    let record = world.session("w1").await;
+    world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().review = Some(ReviewBlock::Required));
+    world.tick().await;
+    assert!(world.forge.merges().is_empty());
+    world.now += vapor_core::landing::MAX_AGE_SECS;
+    world.tick().await;
+    assert_eq!(
+        world.phase(&record),
+        (LandingPhase::Abandoned, "timed out after 24 hours".into())
+    );
+    world.tick().await;
+    let rows = world.inbox(&record);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].text.contains("24 hours"));
+    assert!(
+        rows[0]
+            .text
+            .contains("vapor land --no-merge https://github.com/vaportown/vapor/pull/84")
+    );
+    assert!(rows[0].text.contains("--merge"));
+}
+
 #[tokio::test]
 async fn an_expiring_watch_withdraws_its_own_auto_merge() {
     let mut world = World::new("expire-merge").await;
@@ -2835,10 +2867,12 @@ async fn a_failure_is_typed_after_its_landing_timed_out_on_that_commit() {
     );
     assert!(
         text.ends_with(
-            " Vapor stopped watching after 24 hours; run `vapor land` again after you push."
+            " Vapor stopped watching after 24 hours. Run `vapor land --no-merge` again."
         ),
         "{text}"
     );
+    world.settle("w1", &key, "sent").await;
+    assert!(world.claim("w1").await.is_none());
 }
 
 #[tokio::test]

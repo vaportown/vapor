@@ -209,7 +209,7 @@ pub enum LandingJoin {
     Cancelling,
     /// The same repository and number are active under a different canonical URL.
     DifferentUrl,
-    /// Another session owns the pull request's running landing.
+    /// A session cannot implicitly upgrade another caller’s watch to a merge.
     ForeignSession,
 }
 
@@ -560,9 +560,9 @@ impl VaporStore {
                             &[id.as_str().into()],
                         )?;
                         let owns = owners.iter().any(|s| s.get_string(0) == caller);
-                        // A second merge request brings its own authorization.
-                        // A watch alone cannot take over another registration.
-                        if !owns && (!new.merge || (row.get_i64(4) == 0 && !new.upgrade_merge)) {
+                        // Everyone may watch. Changing another caller's watch
+                        // to a merge requires an explicit request.
+                        if !owns && new.merge && row.get_i64(4) == 0 && !new.upgrade_merge {
                             return Ok(LandingJoin::ForeignSession);
                         }
                         shared = row.get_i64(5) != 0 || owners.iter().any(|s| s.get_string(0) != caller);
@@ -851,7 +851,8 @@ impl VaporStore {
     }
 
     /// Check membership and decide whether this is the last caller in one
-    /// transaction. A join racing the last cancellation sees the cancel.
+    /// transaction. A reset mutes messages but leaves the session free to cancel.
+    /// A join racing the last cancellation sees the cancel.
     pub fn landing_leave(&self, id: &str, record: &str, now: u64) -> Result<LandingLeave, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
@@ -860,7 +861,7 @@ impl VaporStore {
                 "SELECT next_poll IS NOT NULL AND (person_watch OR EXISTS (
                 SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session != ?2
             )) FROM landings WHERE id = ?1 AND EXISTS (
-                SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2 AND muted = 0
+                SELECT 1 FROM landing_sessions WHERE landing_id = ?1 AND session = ?2
             )",
                 &key,
             )?;
@@ -2535,7 +2536,7 @@ mod tests {
     }
 
     #[test]
-    fn preserve_merge_and_foreign_session_policy_keep_running_landings_isolated() {
+    fn a_new_watcher_neither_owns_nor_cancels_another_sessions_merge() {
         let store = VaporStore::open_in_memory(HOST).unwrap();
 
         // When no landing is running, `preserve_merge: true` with `merge: false` still creates watch-only.
@@ -2553,8 +2554,13 @@ mod tests {
             "l-watch"
         );
 
-        // On a running `--merge` landing owned by `record-1`, a foreign session is refused
-        // when `session_scoped` is true, and `preserve_merge` keeps `merge == true`.
+        // Joining to watch does not authorize a merge on someone else's watch.
+        assert_eq!(
+            store
+                .landing_join_checked(&new("ignored", 90, "record-2"), true, 101)
+                .unwrap(),
+            LandingJoin::ForeignSession
+        );
         let (owner_row, created) = store
             .landing_register(&new("l-merge", 91, "record-1"), 100)
             .unwrap();
@@ -2566,15 +2572,13 @@ mod tests {
             session: Some(("record-2", Some("wrapper-2"))),
             ..new("ignored", 91, "")
         };
-        assert_eq!(
+        assert!(matches!(
             store.landing_join_checked(&foreign, true, 110).unwrap(),
-            LandingJoin::ForeignSession
-        );
-        let untouched = store.landing_for_pr(HOST, "o/r", 91).unwrap().unwrap();
-        assert!(untouched.merge);
-        assert_eq!(untouched.updated, 100);
-        assert_eq!(untouched.sessions.len(), 1);
-        assert_eq!(untouched.sessions[0].session, "record-1");
+            LandingJoin::Joined(_, false)
+        ));
+        let shared = store.landing_for_pr(HOST, "o/r", 91).unwrap().unwrap();
+        assert!(shared.merge);
+        assert_eq!(shared.sessions.len(), 2);
 
         // The owning session (or an unconstrained join with `preserve_merge: true`) keeps `merge == true`.
         let same_owner_watch = NewLanding {
@@ -2593,6 +2597,13 @@ mod tests {
             }
             other => panic!("unexpected join outcome: {other:?}"),
         }
+        assert_eq!(
+            store.landing_leave("l-merge", "record-1", 130).unwrap(),
+            LandingLeave::Left
+        );
+        let remaining = store.landing("l-merge").unwrap().unwrap();
+        assert!(!remaining.merge);
+        assert_eq!(remaining.sessions[0].session, "record-2");
     }
 
     #[test]
