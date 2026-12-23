@@ -221,6 +221,17 @@ pub struct Choices {
     pub recent: Vec<Choice>,
     /// Folders to offer, most recently used first.
     pub folders: Vec<String>,
+    /// Where the person typed `vapor` last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<TypedIn>,
+}
+
+/// The folder of a shell in which the person typed `vapor`, and when. It is never their own
+/// home folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypedIn {
+    pub folder: String,
+    pub at: Secs,
 }
 
 // ---- Sessions ----
@@ -639,6 +650,45 @@ pub struct Login {
     pub claims_itself: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in_expires: Option<Secs>,
+    /// What the person or a session did with it last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Change>,
+    /// The first window over the last days, and the last day of the five-hour limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub week: Option<Curve>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<Curve>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub what: Changed,
+    /// The ID of the session that did it, or nothing when it was the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    pub at: Secs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Changed {
+    Added,
+    Held,
+    Resumed,
+    SignedIn,
+}
+
+/// What was left over time, in tenths of a percent, and what a forecast leaves of it. The
+/// points are equally far apart, and between two of them a rise is a reset.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Curve {
+    /// The time of the last reading. `past` ends there, and `ahead` goes on from there.
+    pub read: Secs,
+    /// Seconds from one point to the next.
+    pub step: Secs,
+    pub past: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ahead: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +696,9 @@ pub struct Usage {
     pub outlook: Outlook,
     /// Grouped by client, the soonest reset first. That is the order Vapor uses them in.
     pub logins: Vec<Login>,
+    /// All logins together that can take work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve: Option<Curve>,
     /// At a limit, a session waits for a login of its own client and never moves to another.
     #[serde(default, skip_serializing_if = "is_false")]
     pub same_client: bool,
@@ -750,6 +803,7 @@ impl Home {
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
+                curve: None,
                 same_client: false,
             },
             models: Vec::new(),
@@ -763,6 +817,7 @@ impl Home {
                 efforts: Vec::new(),
                 recent: Vec::new(),
                 folders: Vec::new(),
+                typed: None,
             },
             recent: Vec::new(),
         }
@@ -987,6 +1042,10 @@ pub enum HomeRequest {
         /// app moves, because Rex's own key brings the screen forward.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        /// The folder of the shell that asks, for the next prompt. The person's own home folder
+        /// is none, and neither is Rex's key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
 }
 

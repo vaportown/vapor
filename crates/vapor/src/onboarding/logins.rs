@@ -272,7 +272,8 @@ pub(crate) fn hold(readiness: &AccountReadiness) -> Option<&str> {
     }
 }
 
-/// Whether Vapor set this login aside until somebody signs in again.
+/// Vapor records sign-in problems as signed out or as a provider restriction without
+/// a reset. A person's hold is Held or has a deadline, regardless of the reason.
 pub(crate) fn needed_sign_in(readiness: &AccountReadiness) -> bool {
     match readiness {
         AccountReadiness::SignedOut => true,
@@ -388,8 +389,8 @@ pub(crate) fn record(place: &Place, account: &Account) -> AccountRecord {
     row
 }
 
-/// Saves a new login. A lost answer can mean that it was saved, so this looks before it
-/// reports a failure.
+/// A lost answer can mean the daemon saved the login. An explicit refusal is final,
+/// even if an older daemon still shows the login in memory.
 pub(crate) async fn add(
     client: &VaporClient,
     record: &AccountRecord,
@@ -398,6 +399,10 @@ pub(crate) async fn add(
         Ok(saved) => return Ok(saved),
         Err(why) => why,
     };
+    let failure = || format!("Vapor couldn't save this login. {why}");
+    if client.endpoint().is_none() || why.starts_with("The daemon refused this") {
+        return Err(failure());
+    }
     let rows = client.snapshot().await.map(|pool| pool.accounts);
     rows.unwrap_or_default()
         .into_iter()
@@ -406,5 +411,42 @@ pub(crate) async fn add(
                 && row.label == record.label
                 && row.config_dir == record.config_dir
         })
-        .ok_or_else(|| format!("Vapor couldn't save this login: {why}"))
+        .ok_or_else(failure)
+}
+
+#[test]
+fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
+    use super::stand_in::{alone, serve};
+    alone(|home| async move {
+        home.daemon_runs();
+        let login = record(
+            &Place::own(ProviderKind::Claude, &home.0),
+            &Account {
+                email: "ann@example.com".into(),
+                subject: None,
+            },
+        );
+        let daemon = |refuse: bool| {
+            let home = home.clone();
+            let address = serve(move |asked| {
+                if asked.what == "POST /v1/accounts/new" {
+                    home.note("add login");
+                    // An older daemon could show the new row even after a failed write.
+                    let row = serde_json::from_slice(&asked.body).unwrap();
+                    home.store().upsert_account(row).unwrap();
+                    if refuse {
+                        asked.answer(500, "No space left on device");
+                    }
+                } else {
+                    home.answer(asked);
+                }
+            });
+            VaporClient::new(&format!("http://{address}"), None).unwrap()
+        };
+        let why = add(&daemon(true), &login).await.unwrap_err();
+        assert!(why.contains("No space left on device"), "{why}");
+        home.store().remove_account(&login.id, false).unwrap();
+        assert_eq!(add(&daemon(false), &login).await.unwrap(), login);
+        assert_eq!(home.calls("add login"), 2);
+    });
 }

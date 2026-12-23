@@ -10,7 +10,7 @@ use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
 use crate::home::No;
-use crate::home::actions::{NewSession, Settled, ended};
+use crate::home::actions::{NewSession, Settled, ended, session_id};
 use crate::state::DaemonState;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use vapor_core::missions::{
-    Do, Folder, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage, Step, Turn,
-    View, Worker, group,
+    Do, Doing, Folder, How, Line, Manager, Outcome, Pane, Question, Room, Seen, SeenSession, Stage,
+    Step, Turn, View, Worker, group,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_proto::home::{Effort, Refusal, Role, Secs, Session};
@@ -96,10 +96,13 @@ impl Task {
             Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
-                Do::Open { key, .. } | Do::OpenChat { key, .. } => key.clone(),
-                Do::Settle { key, .. } => format!("settle/{key}"),
+                // Settlement must wait for checkout and the reply from Rex. Until
+                // then a missing record doesn't mean that nothing will open.
+                Do::Open { key, .. }
+                | Do::OpenChat { key, .. }
+                | Do::Settle { key, .. }
+                | Do::Type { key, .. } => key.clone(),
                 Do::Close { session } => format!("close/{session}"),
-                Do::Type { key, .. } => key.clone(),
             },
         }
     }
@@ -192,7 +195,8 @@ impl Desk {
             let known = self.know(managed, clock);
             sessions.extend(known.seen.sessions.keys().cloned());
             let mission = &known.managed.mission.id;
-            tasks.extend(known.view(clock).todo().into_iter().map(|what| Task::Do {
+            let todo = known.view(clock).todo();
+            tasks.extend(todo.into_iter().map(|what| Task::Do {
                 mission: mission.clone(),
                 what,
                 folder: (known.managed.mission.folder.clone(), known.seen.folder),
@@ -331,6 +335,27 @@ impl Desk {
             folder: self.folder(mission, clock),
             usual: self.hands.usual(),
         };
+        // Settle a paused opening like a lost reply. Even after a restart,
+        // a fence tells us it was cancelled and costs no worker retry.
+        if mission.status == Status::Paused {
+            for worker in &mut manager.workers {
+                let Stage::Opening { asked, .. } = &mut worker.stage else {
+                    continue;
+                };
+                let Some(id) = &worker.session else { continue };
+                match seen.sessions.get(id).map(|session| &session.doing) {
+                    None | Some(Doing::Opening) => *asked = false,
+                    // Closing the pane or group is a decision, even if it was fenced.
+                    Some(Doing::Closed(How::Person | How::Group)) => {}
+                    Some(Doing::Closed(_))
+                        if mission_receipts::fenced(&self.state.effective_home_dir(), id) =>
+                    {
+                        *asked = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Known {
             managed,
             manager,
@@ -412,16 +437,21 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
-        if let Do::Open { session, .. } | Do::OpenChat { session, .. } = what
-            && session.as_ref().is_some_and(|id| self.ends(id, clock))
-        {
-            return News::Again;
-        }
         let news = |key: &str, pane| News::Pane {
             mission: mission.into(),
             key: key.into(),
             pane,
         };
+        if let Do::Open { key, session, .. } | Do::OpenChat { key, session } = what {
+            if session.as_ref().is_some_and(|id| self.ends(id, clock)) {
+                return News::Again;
+            }
+            let home = self.state.effective_home_dir();
+            let id = session.clone().unwrap_or_else(|| session_id(key));
+            if let Err(error) = mission_receipts::prepare(&home, &id) {
+                return news(key, Pane::Later(mission_receipts::start_error(&error)));
+            }
+        }
         let asked = |key: &str, asked: Result<String, No>| match asked {
             Ok(session) => news(key, Pane::Asked(session)),
             // Nothing is wrong with this pane. Rex went away, and may come back.
@@ -435,7 +465,7 @@ impl Desk {
                 worker,
                 session,
             } => match self.worker(mission, worker) {
-                Ok(Some((mission, worker))) if worker.key == *key => {
+                Ok(Some((mission, worker))) if worker.key == *key && worker.session == *session => {
                     if mission.folder != folder.0 {
                         return News::Again;
                     }
@@ -454,6 +484,18 @@ impl Desk {
                             }
                         }
                     };
+                    // A checkout can take minutes. The person may have stopped
+                    // this worker or queued a different opening meanwhile.
+                    if copy.is_some() {
+                        match self.worker(&mission.id, &worker.name) {
+                            Ok(Some((m, w)))
+                                if m.folder == mission.folder
+                                    && w.key == *key
+                                    && w.session == *session => {}
+                            Ok(_) => return News::Nothing,
+                            Err(_) => return News::Again,
+                        }
+                    }
                     asked(key, self.open(&mission, &worker, session.as_deref(), copy))
                 }
                 Ok(_) => News::Nothing,
@@ -511,8 +553,13 @@ impl Desk {
         let Some(managed) = self.db()?.managed_mission(mission)? else {
             return Ok(None);
         };
+        if managed.mission.status != Status::Active {
+            return Ok(None);
+        }
         let workers = Manager::read(&managed.manager, 0).0.workers;
-        let worker = workers.into_iter().find(|worker| worker.name == name);
+        let worker = workers.into_iter().find(|worker| {
+            worker.name == name && matches!(worker.stage, Stage::Opening { asked: false, .. })
+        });
         Ok(worker.map(|worker| (managed.mission, worker)))
     }
 
