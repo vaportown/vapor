@@ -485,6 +485,66 @@ async fn only_a_verified_current_week_can_clear_the_limit() {
     }
 }
 
+/// What Claude Code 2.1.357 prints for a login that rested for five hours. It names no reset
+/// time for a limit that isn't in use.
+fn rested(account: &Account) -> ClaudeUsageReport {
+    let date = day(account.resets, 0);
+    let (date, month) = date.split_once(' ').unwrap();
+    let minutes = account.resets / 60 % 1_440;
+    let (hour, minute) = (minutes / 60, minutes % 60);
+    let half = if hour < 12 { "am" } else { "pm" };
+    let hour = (hour + 11) % 12 + 1;
+    let result = format!(
+        "You are currently using your subscription to power your Claude Code usage\n\n\
+         Current session: 0% used\n\
+         Current week (all models): {}% used · resets {month} {date} at {hour}:{minute:02}{half} (UTC)",
+        account.used.0 / 100
+    );
+    let printed = serde_json::json!({
+        "type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+        "duration_api_ms": 0, "total_cost_usd": 0, "result": result,
+    });
+    let now = DaemonState::now_secs();
+    let read = vapor_providers::claude_usage::parse_claude_usage_json(&printed.to_string(), now);
+    read.unwrap()
+}
+
+/// A login at its weekly limit, which nobody has used for five hours.
+async fn rested_scene() -> Scene {
+    let scene = Scene::new(10_000).await;
+    scene.state.note_login_limit(&scene.id).await;
+    let account = Arc::clone(&scene.account);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || (ORG.into(), rested(&lock(&account))));
+    scene
+}
+
+// [limit.wait] A reset that worked frees the login, and nobody hears that it did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_claim_on_a_rested_login_counts() {
+    let scene = rested_scene().await;
+    let claim = scene
+        .state
+        .claim_reset(&scene.id, ClaimRequester::Person)
+        .await;
+    assert_eq!(claim.unwrap().status, ClaimResetStatus::Submitted);
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+    let row = scene.state.account(&scene.id).await.unwrap();
+    assert_eq!(row.readiness, AccountReadiness::Ready);
+}
+
+// A free reset often comes while the login has been at its limit since yesterday.
+#[tokio::test(start_paused = true)]
+async fn a_rested_login_at_its_limit_gets_its_reset_without_the_person() {
+    let scene = rested_scene().await;
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!((scene.presses(), scene.items()), (1, vec![]));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_person_claims_when_they_like() {
     let scene = Scene::new(4_000).await;
