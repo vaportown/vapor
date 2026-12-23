@@ -20,7 +20,7 @@ const BACK: [u64; 3] = [128 << 10, 1 << 20, 8 << 20];
 pub(super) const LIMIT: u64 = BACK[BACK.len() - 1] + 1;
 pub(super) const ENOUGH: usize = 20;
 /// A longer line holds a picture or a whole file. Nobody reads that in a tile.
-const LINE: u64 = 4 << 20;
+pub(super) const LINE: u64 = 4 << 20;
 /// How many bytes tell that the file is the one of the last look.
 const MARK: u64 = 256;
 /// Rows with what a client sent to its model and got back are most of a record. Others say what
