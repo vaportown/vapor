@@ -8,14 +8,17 @@
 
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
+use crate::dictation::{Dictation, End, Taps};
 use crate::ends::{self, Enter};
+use crate::files::{Files, Found};
 use crate::fit::Token;
 use crate::history::History;
-use crate::names::{self, Word};
+use crate::names::{self, Command, Word};
 use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
     Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
+use crate::voice::Voice;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,9 +60,31 @@ pub struct Prompt {
     me: Option<String>,
     /// Only a running terminal looks up paths on disk.
     pub(crate) reader: Option<crate::run::FolderReader>,
+    files: Option<Indexed>,
+    /// Somebody may speak the prompt.
+    voice: Dictation,
+    /// A start that no key asks for, because the last words came after Enter.
+    wish: Option<HomeRequest>,
+    /// When the last key came.
+    now: Secs,
     /// The last shell in which they typed `vapor`, so that each time counts once.
     came_from: Option<TypedIn>,
 }
+
+/// The names of the files in the chosen folder, from the first `@` until the prompt is sent.
+#[derive(Debug, Clone)]
+struct Indexed {
+    folder: String,
+    files: Files,
+    since: Secs,
+    /// Nobody has looked at them since the last ones were read.
+    fresh: bool,
+}
+
+/// Work goes on in the folder, so names that are older than this are read again.
+const STALE: Secs = 60;
+/// The most files that one word finds.
+const FILES: usize = 12;
 
 /// The field remembers the words. Only crossing an empty prompt can change
 /// which session they belong to. A new request has no session, even if it
@@ -76,11 +101,12 @@ enum Under {
     #[default]
     Nothing,
     Models(Chooser),
-    /// The names that fit the letters after an `@`, and the highlighted one. `moved` says
-    /// that an arrow chose it.
+    /// The names that fit the letters after an `@` or a `/`, and the highlighted one. `moved`
+    /// says that an arrow chose it. The files stand after the names.
     Names {
         at: usize,
         moved: bool,
+        files: Vec<Found>,
     },
     /// The folders, and the models to go back to.
     Folders(Folders, Option<Chooser>),
@@ -212,6 +238,10 @@ impl Default for Prompt {
             kept: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
+            files: None,
+            voice: Dictation::default(),
+            wish: None,
+            now: 0,
             came_from: None,
         }
     }
@@ -263,6 +293,16 @@ fn runs(started: &Started, home: &Home) -> String {
 }
 
 impl Prompt {
+    /// The same prompt with a voice. `motion` is off for somebody who wants a screen that keeps
+    /// still.
+    #[must_use]
+    pub fn with_voice(self, voice: Voice, motion: bool) -> Self {
+        Self {
+            voice: Dictation::new(voice, motion),
+            ..self
+        }
+    }
+
     /// The prompt of a screen that starts in this shell.
     pub(crate) fn opened_in(shell: TypedIn) -> Self {
         let mut new = Self::default();
@@ -298,6 +338,14 @@ impl Prompt {
 
     /// What the prompt says about a start or a choice, if anything.
     fn news(&self, home: &Home, cx: &Cx) -> Option<News> {
+        if let Some(words) = self.voice.now().and_then(|now| now.note) {
+            return Some(News {
+                sign: None,
+                tone: Tone::Text,
+                words,
+                opens: false,
+            });
+        }
         if let Some(said) = &self.said {
             return Some(News {
                 sign: None,
@@ -332,13 +380,15 @@ impl Prompt {
     /// moves. Longer words, and words for somebody who went on to another part, stand under
     /// the text.
     fn news_in_foot(&self, home: &Home, cx: &Cx) -> Option<News> {
+        // The keys of the voice need the last row.
+        let free = !cx.tall && cx.focused && self.voice.now().is_none();
         self.news(home, cx)
-            .filter(|news| !cx.tall && cx.focused && news.rows(cx).len() == 1)
+            .filter(|news| free && news.rows(cx).len() == 1)
     }
 
-    /// Nothing is written or open.
+    /// Nothing is written, spoken, or open.
     fn free(&self) -> bool {
-        self.field.is_empty() && matches!(self.under, Under::Nothing)
+        self.field.is_empty() && matches!(self.under, Under::Nothing) && !self.voice.is_open()
     }
 
     /// Nothing is written, chosen, or open since this start.
@@ -356,63 +406,182 @@ impl Prompt {
 
     // ---- Names ----
 
-    /// The letters after the `@` at the cursor.
-    fn letters(&self) -> &str {
-        names::typing(&self.field).map_or("", |word| &self.field.text()[word.start + 1..word.end])
+    /// The name or the command at the cursor, with its sign.
+    fn word(&self) -> &str {
+        names::typing(&self.field).map_or("", |word| &self.field.text()[word])
     }
 
-    /// The names that fit what is being typed, and the highlighted one.
-    fn names(&self, home: &Home) -> (Vec<Word>, usize) {
-        let Under::Names { at, .. } = self.under else {
-            return (Vec::new(), 0);
+    /// What fits the word that is being typed, and the highlighted one. Letters that only
+    /// stand somewhere in a path highlight nothing, so that Enter sends them as they are.
+    fn names(&self, home: &Home) -> (Vec<Word>, Option<usize>) {
+        let Under::Names { at, moved, files } = &self.under else {
+            return (Vec::new(), None);
         };
-        let names = names::matches(self.letters(), home);
-        let at = at.min(names.len().saturating_sub(1));
-        (names, at)
+        let word = self.word();
+        let mut names = self.matches(home);
+        let file = at.checked_sub(names.len()).and_then(|at| files.get(at));
+        let sure = file.is_none_or(|file| names::begin_a_part(names::letters(word), file));
+        names.extend(files.iter().map(|file| Word::File(file.path.clone())));
+        let at = names.len().checked_sub(1).map(|last| last.min(*at));
+        (names, at.filter(|_| *moved || sure))
+    }
+
+    /// The names and commands that fit the word at the cursor.
+    fn matches(&self, home: &Home) -> Vec<Word> {
+        let mut names = names::matches(self.word(), home);
+        names.retain(|name| self.voice.hears() || *name != Word::Command(Command::Voice));
+        names
+    }
+
+    /// What the highlight is on.
+    fn lit(&self, home: &Home) -> Option<Word> {
+        let (mut names, at) = self.names(home);
+        at.map(|at| names.swap_remove(at))
     }
 
     /// The choice with the highlighted name in it. That is what Enter starts.
     fn shown(&self, home: &Home) -> Pick {
         let mut pick = self.pick.clone();
-        let (names, at) = self.names(home);
-        if let Some(name) = names.get(at) {
-            pick.take(name, home);
+        if let Some(name) = self.lit(home) {
+            pick.take(&name, home);
         }
         pick
     }
 
     /// Takes the highlighted name, because the heading already shows it.
     fn accept(&mut self, home: &Home) {
-        let (names, at) = self.names(home);
-        if let Some(name) = names.get(at) {
-            self.choose(name, home);
+        let choice = |name: &Word| !matches!(name, Word::File(_) | Word::Command(_));
+        if let Some(name) = self.lit(home).filter(choice) {
+            self.choose(&name, home);
         }
     }
 
-    /// Picks what a word stands for. A name that was being typed leaves the prompt.
-    fn choose(&mut self, word: &Word, home: &Home) {
-        if let Under::Names { .. } = self.under {
-            self.under = Under::Nothing;
-            if let Some(mut typed) = names::typing(&self.field) {
-                // The space that set it apart goes too, unless a folded paste holds it.
-                let after = &self.field.text()[typed.end..];
-                if after.starts_with(' ') && !self.field.folded(typed.end) {
-                    typed.end += 1;
-                }
-                self.field.replace(typed, "");
-                self.history.edited();
-                self.track_request(false, None);
-            }
-        }
-        if *word == Word::Folders {
-            self.open_folders();
+    /// Takes the word that is being typed out of the prompt.
+    fn drop_typed(&mut self) {
+        let Under::Names { .. } = self.under else {
             return;
+        };
+        self.under = Under::Nothing;
+        if let Some(mut typed) = names::typing(&self.field) {
+            // The space that set it apart goes too, unless a folded paste holds it.
+            let after = &self.field.text()[typed.end..];
+            if after.starts_with(' ') && !self.field.folded(typed.end) {
+                typed.end += 1;
+            }
+            self.field.replace(typed, "");
+            self.history.edited();
+            self.track_request(false, None);
+        }
+    }
+
+    /// Picks what a word stands for. A name that was being typed leaves the prompt, and a file
+    /// stays in it.
+    fn choose(&mut self, word: &Word, home: &Home) -> Did {
+        if let Word::File(path) = word {
+            self.mention(path, home);
+            return Did::Done;
+        }
+        self.drop_typed();
+        match word {
+            Word::Folders => {
+                self.open_folders();
+                return Did::Done;
+            }
+            Word::Command(command) => return self.run(*command, home),
+            _ => {}
         }
         self.pick.take(word, home);
         match &mut self.under {
             Under::Models(models) => models.follow(&self.pick, home),
             Under::Folders(_, models) => self.under = Under::back_to(models.take()),
             _ => {}
+        }
+        Did::Done
+    }
+
+    /// Writes the whole path in the place of the letters. In a folder, the list goes on with
+    /// what is in it.
+    fn mention(&mut self, path: &str, home: &Home) {
+        let Some(typed) = names::typing(&self.field) else {
+            return;
+        };
+        let quoted = path.contains(char::is_whitespace);
+        let open = path.ends_with('/') && !quoted;
+        let apart = self.field.text()[typed.end..].starts_with(char::is_whitespace);
+        let (quote, gap) = (
+            if quoted { "\"" } else { "" },
+            if open || apart { "" } else { " " },
+        );
+        self.field
+            .replace(typed, &format!("@{quote}{path}{quote}{gap}"));
+        self.history.edited();
+        self.typed(home);
+    }
+
+    /// Does what a command says. Each of them has a key or a place to tap too.
+    fn run(&mut self, command: Command, home: &Home) -> Did {
+        match command {
+            Command::Model => self.open_models(home),
+            Command::Effort => {
+                self.open_models(home);
+                if let Under::Models(models) = &mut self.under {
+                    models.go_to_levels(&self.pick, home);
+                }
+            }
+            Command::Mission => self.pick.take(&Word::Target(Target::Mission), home),
+            Command::Voice => self.voice.speak(&self.field),
+            Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
+            Command::Default if !self.pick.differs(home) => {
+                let words = format!("{} is the default.", named(&self.pick.choice(home)));
+                self.say(Tone::Done, words, 0);
+            }
+            Command::Default => return self.make_default(home),
+            Command::Resume => {
+                return Did::And(Then::Tap(Which::Sessions, Tap("head closed".into())));
+            }
+            Command::Clear => {
+                // The folder is where the person is, and not a choice for one prompt.
+                let folder = self.pick.folder.take();
+                self.pick = Pick::default();
+                self.pick.folder = folder;
+                self.clear();
+            }
+        }
+        Did::Done
+    }
+
+    /// The files of the chosen folder whose paths have these letters. The first `@` starts to
+    /// read them, so that they are there with the first letter after it.
+    fn found(&mut self, home: &Home, now: Secs) -> Vec<Found> {
+        let word = self.word();
+        let Some(letters) = word.strip_prefix('@').map(str::to_owned) else {
+            return Vec::new();
+        };
+        let Some(folder) = self.pick.choice(home).folder else {
+            return Vec::new();
+        };
+        let old = |files: &Indexed| {
+            files.folder != folder || letters.is_empty() && files.since + STALE <= now
+        };
+        if self.files.as_ref().is_none_or(old)
+            && let Some(reader) = &self.reader
+        {
+            self.files = Some(Indexed {
+                files: reader.files(&folder),
+                folder,
+                since: now,
+                fresh: true,
+            });
+        }
+        match &self.files {
+            // The names come first, and there are more of them than rows.
+            Some(all) if !letters.is_empty() => {
+                let mut found = all.files.find(&letters, FILES);
+                // Somebody who wrote a whole folder sees what is in it.
+                found.retain(|file| !(letters.ends_with('/') && file.path == letters));
+                found
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -466,19 +635,54 @@ impl Prompt {
     fn typed(&mut self, home: &Home) {
         self.under = Under::Nothing;
         let text = self.field.text();
-        let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with('@'));
+        let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with(['@', '/']));
         self.kept = self.kept.filter(name);
+        self.offer(home);
+    }
+
+    /// Lists what fits the word at the cursor, unless it is ordinary text.
+    fn offer(&mut self, home: &Home) {
         let word = names::typing(&self.field).filter(|w| self.kept != Some(w.start));
-        if word.is_some() && !names::matches(self.letters(), home).is_empty() {
+        if word.is_none() || !ready(home) {
+            return;
+        }
+        let files = self.found(home, self.now);
+        if !files.is_empty() || !self.matches(home).is_empty() {
             self.under = Under::Names {
                 at: 0,
                 moved: false,
+                files,
             };
+        }
+    }
+
+    /// The last file was read, so the list may lack some. The highlight stays on its name.
+    fn look_again(&mut self, home: &Home) {
+        let done = |files: &mut Indexed| {
+            files.fresh && !files.files.is_reading() && {
+                files.fresh = false;
+                true
+            }
+        };
+        if !self.files.as_mut().is_some_and(done)
+            || !matches!(self.under, Under::Nothing | Under::Names { .. })
+        {
+            return;
+        }
+        let moved = matches!(self.under, Under::Names { moved: true, .. });
+        let before = self.lit(home).filter(|_| moved);
+        self.offer(home);
+        let (names, _) = self.names(home);
+        let place = before.and_then(|name| names.iter().position(|n| *n == name));
+        if let (Some(place), Under::Names { at, moved, .. }) = (place, &mut self.under) {
+            (*at, *moved) = (place, true);
         }
     }
 
     fn insert_paste(&mut self, text: &str, home: &Home, cx: &Cx, whole: bool) -> Did {
         self.hush(cx);
+        self.hear(home, cx);
+        self.let_voice(Dictation::stop);
         self.started = None;
         if let Under::Folders(folders, _) = &mut self.under {
             folders.paste(text);
@@ -508,6 +712,40 @@ impl Prompt {
             self.say(Tone::Low, TOO_LONG, 0);
         }
         Did::Done
+    }
+
+    // ---- Voice ----
+
+    /// Lets the voice at the text, and keeps the history and the session of the prompt right.
+    /// Says whether the text changed.
+    fn let_voice<T>(&mut self, act: impl FnOnce(&mut Dictation, &mut Field) -> T) -> (T, bool) {
+        let (was_blank, before) = (self.blank(), self.field.changes());
+        let result = act(&mut self.voice, &mut self.field);
+        let changed = self.field.changes() != before;
+        if changed {
+            self.history.edited();
+            self.track_request(was_blank, None);
+        }
+        (result, changed)
+    }
+
+    /// Takes in what was said since the last look. After an Enter, the session starts with it.
+    fn hear(&mut self, home: &Home, cx: &Cx) {
+        let next = match self.let_voice(Dictation::hear).0 {
+            None | Some(End::Over) => return,
+            Some(End::Failed(why)) => return self.say(Tone::Text, why, cx.now + READ),
+            Some(End::Full) => return self.say(Tone::Low, TOO_LONG, 0),
+            Some(End::Send(next)) => next,
+        };
+        if !self.blank()
+            && ready(home)
+            && let Did::And(Then::Ask(request)) = self.start(home, cx)
+        {
+            self.wish = Some(request);
+        }
+        if self.let_voice(|_, field| field.insert(&next)).1 {
+            self.typed(home);
+        }
     }
 
     // ---- Requests ----
@@ -558,6 +796,7 @@ impl Prompt {
         self.pick = Pick::after(&start.choice);
         self.under = Under::Nothing;
         (self.said, self.started, self.kept) = (None, None, None);
+        self.files = None;
         self.bring_back(0);
         self.ask(Ask::Start(start))
     }
@@ -604,6 +843,20 @@ impl Prompt {
     // ---- Keys ----
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        self.hear(home, cx);
+        if ready(home) || self.voice.is_open() {
+            let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
+            if taken {
+                self.under = Under::Nothing;
+                if key.code == Code::F2 {
+                    self.said = None;
+                }
+                if changed && matches!(key.code, Code::Esc | Code::Char('c')) {
+                    self.say(Tone::Dim, "Ctrl+Z brings your words back.", 0);
+                }
+                return Did::Done;
+            }
+        }
         let plain = key == Key::plain(key.code);
         let ctrl = |c| key.ctrl && key.code == Code::Char(c);
         if ctrl('c') {
@@ -738,16 +991,18 @@ impl Prompt {
     /// Nothing when the names have no use for the key, or when they took it as a yes to the
     /// highlighted one and it does its own work too.
     fn press_in_names(&mut self, key: Key, home: &Home) -> Option<Did> {
-        let Under::Names { moved, .. } = self.under else {
+        let (mut names, lit) = self.names(home);
+        let Under::Names { at, moved, .. } = &mut self.under else {
             return None;
         };
-        let (names, at) = self.names(home);
-        let name = names.get(at)?;
         let plain = key == Key::plain(key.code);
+        let down = key.code == Code::Down;
         match key.code {
             Code::Up | Code::Down if plain => {
-                let at = around(at, names.len(), key.code == Code::Down);
-                self.under = Under::Names { at, moved: true };
+                let last = names.len().saturating_sub(1);
+                let first = if down { 0 } else { last };
+                *at = lit.map_or(first, |at| around(at, names.len(), down));
+                *moved = true;
                 return Some(Did::Done);
             }
             Code::Esc => {
@@ -755,20 +1010,46 @@ impl Prompt {
                 self.under = Under::Nothing;
                 return Some(Did::Done);
             }
-            // Space takes only a whole name, so "@me " in a sentence stays text.
-            Code::Char(' ') if plain && (moved || name.is(self.letters())) => {
-                self.choose(name, home);
-                return Some(Did::Done);
+            // Nothing else has to be highlighted for it.
+            Code::Tab if plain && !names.is_empty() => {
+                let name = names.swap_remove(lit.unwrap_or(0));
+                return Some(self.choose(&name, home));
             }
-            Code::Tab if plain => {
-                self.choose(name, home);
-                return Some(Did::Done);
-            }
-            Code::Enter if plain => self.choose(name, home),
-            Code::Tab => self.choose(name, home),
-            Code::Char('s') if key.ctrl => self.choose(name, home),
-            _ => return None,
+            _ => {}
         }
+        let (name, moved) = (names.swap_remove(lit?), *moved);
+        let letters = names::letters(self.word());
+        let whole = match &name {
+            Word::File(path) => path == letters,
+            name => name.is(letters),
+        };
+        match (&name, key.code) {
+            // `/model opus` goes on with the name.
+            (Word::Command(command), Code::Char(' '))
+                if plain && (moved || whole) && command.takes_a_name() =>
+            {
+                let typed = names::typing(&self.field)?;
+                self.field.replace(typed, &format!("{} ", name.typed()));
+                self.history.edited();
+                self.typed(home);
+                return Some(Did::Done);
+            }
+            // Space takes only a whole name, so "@me " in a sentence stays text.
+            (Word::File(_), Code::Char(' ')) if plain && !moved => return None,
+            (_, Code::Char(' ')) if plain && (moved || whole) => {
+                return Some(self.choose(&name, home));
+            }
+            // The prompt already says which file.
+            (Word::File(_), Code::Enter) if whole => return None,
+            (Word::File(_) | Word::Command(_), Code::Enter) if plain => {
+                return Some(self.choose(&name, home));
+            }
+            (Word::File(_) | Word::Command(_), _) => return None,
+            (_, Code::Enter) if plain => self.choose(&name, home),
+            (_, Code::Tab) => self.choose(&name, home),
+            (_, Code::Char('s')) if key.ctrl => self.choose(&name, home),
+            _ => return None,
+        };
         // The name was "folder", which opens the list.
         matches!(self.under, Under::Folders(..)).then_some(Did::Done)
     }
@@ -880,24 +1161,44 @@ impl News {
 
 impl Part for Prompt {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
-        ready(home).then(|| ends::head(&self.shown(home), home, cx))
+        ready(home).then(|| match self.voice.now() {
+            Some(now) => ends::head_of_voice(self.voice.head(&now), &self.pick, home, cx),
+            None => ends::head(&self.shown(home), home, cx),
+        })
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         if !ready(home) {
             return Foot::default();
         }
+        if let Some(now) = self.voice.now() {
+            let taps = Taps {
+                speak: Hit::Speak.tap(),
+                cancel: Hit::Undo.tap(),
+                enter: Hit::Start.tap(),
+            };
+            let enter = ends::key(cx, "Enter", "↵");
+            let keys = self.voice.keys(&now, enter, "start", taps);
+            return ends::foot_of_voice(keys, &self.pick, home);
+        }
         // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();
+        let typing = matches!(self.under, Under::Names { .. });
         let open = !matches!(self.under, Under::Nothing);
-        let name = names::typing(&self.field).filter(|_| matches!(self.under, Under::Names { .. }));
+        let name = names::typing(&self.field).filter(|_| typing);
         let name = name.unwrap_or(0..0);
+        let letters = names::letters(&text[name.clone()]);
         let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
-        let enter = if open && blank {
-            Enter::Choose
-        } else {
-            Enter::Start
+        let enter = match self.lit(home) {
+            Some(Word::Command(_)) => Enter::Run,
+            Some(Word::File(path)) if path != letters => Enter::Choose,
+            Some(Word::File(_)) => Enter::Start,
+            None if typing => Enter::Start,
+            _ if open && blank => Enter::Choose,
+            _ => Enter::Start,
         };
+        // The heading of the names says what Esc does.
+        let open = open && !typing;
         if let Some(news) = self.news_in_foot(home, cx) {
             let mut foot = news.foot();
             if self.said.is_some() {
@@ -913,7 +1214,10 @@ impl Part for Prompt {
         let pick = self.shown(home);
         match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
-            Under::Nothing if !cx.tall => ends::low_foot(&pick, home, cx, self.me.as_deref()),
+            Under::Nothing if !cx.tall => {
+                let keys = ends::of_prompt(cx, self.voice.hears());
+                ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
+            }
             _ => ends::foot(&pick, home, cx, enter, open),
         }
     }
@@ -927,7 +1231,9 @@ impl Part for Prompt {
             focused: cx.focused && typing,
             ..*cx
         };
-        let mut lines = self.field.lines("prompt", HINT, &field);
+        let spoken = self.voice.shown(&self.field);
+        let shown = spoken.as_ref().unwrap_or(&self.field);
+        let mut lines = shown.lines("prompt", HINT, &field);
         let news = self.news(home, cx).map(|news| news.lines(cx));
         if !ready(home) {
             // Setup says everything else.
@@ -944,10 +1250,16 @@ impl Part for Prompt {
         match news {
             _ if self.news_in_foot(home, cx).is_some() => {}
             Some(news) => lines.extend(news),
-            // The headings of an open list say what the keys do.
             None if cx.tall => {
-                let keys = matches!(self.under, Under::Nothing);
-                lines.push(ends::place(&pick, home, cx, keys, me));
+                // The headings of an open list say what the keys do, and the foot does while
+                // somebody speaks.
+                let keys = matches!(self.under, Under::Nothing) && self.voice.now().is_none();
+                let keys = if keys {
+                    ends::of_prompt(cx, self.voice.hears())
+                } else {
+                    Vec::new()
+                };
+                lines.push(ends::place(&pick, home, cx, &keys, me));
             }
             None => {}
         }
@@ -957,10 +1269,11 @@ impl Part for Prompt {
                 let text = !self.field.text().trim().is_empty();
                 lines.extend(models.lines(&pick, home, cx, text));
             }
-            Under::Names { .. } => {
-                let (names, at) = self.names(home);
-                lines.push(Line::heading(LIST, "Names"));
-                lines.extend(picker::list(&names, at, home, cx, me));
+            Under::Names { files, .. } => {
+                let names = self.names(home);
+                let commands = matches!(names.0.first(), Some(Word::Command(_)));
+                lines.push(ends::picks(commands, cx));
+                lines.extend(picker::list(&names, files, &self.pick, home, cx, me));
             }
             Under::Folders(folders, _) => {
                 lines.push(Line::heading(LIST, "Folder"));
@@ -972,6 +1285,7 @@ impl Part for Prompt {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
+        self.now = cx.now;
         let did = self.press(key, home, cx);
         // What was started makes way for the choice once the person does anything else.
         if did != Did::Pass && key != Key::plain(Code::Enter) {
@@ -994,13 +1308,28 @@ impl Part for Prompt {
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
+        self.now = cx.now;
+        let hit = Hit::read(tap);
+        // While somebody speaks, these three stand for their keys.
+        let key = match hit {
+            Some(Hit::Speak) => Some(Code::F2),
+            Some(Hit::Undo) => Some(Code::Esc),
+            Some(Hit::Start) if self.voice.now().is_some() => Some(Code::Enter),
+            _ => None,
+        };
+        if let Some(code) = key.filter(|_| ready(home)) {
+            self.started = None;
+            return self.press(Key::plain(code), home, cx);
+        }
+        self.hear(home, cx);
+        self.let_voice(Dictation::stop);
         if self.field.tap(tap, cell, cx) {
             self.started = None;
             self.under = Under::Nothing;
             return Did::Done;
         }
         // Without a login, the row that was tapped is gone.
-        let Some(hit) = Hit::read(tap).filter(|_| ready(home)) else {
+        let Some(hit) = hit.filter(|_| ready(home)) else {
             return Did::Pass;
         };
         if hit == Hit::Open {
@@ -1008,11 +1337,7 @@ impl Part for Prompt {
         }
         self.started = None;
         if let Hit::Pick(word) = &hit {
-            self.choose(word, home);
-            return Did::Done;
-        }
-        if hit == Hit::Undo {
-            return self.press(Key::plain(Code::Esc), home, cx);
+            return self.choose(word, home);
         }
         self.accept(home);
         match hit {
@@ -1026,7 +1351,7 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Start => return self.start(home, cx),
-            Hit::Open | Hit::Undo | Hit::Pick(_) => {}
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Pick(_) => {}
         }
         Did::Done
     }
@@ -1054,6 +1379,7 @@ impl Part for Prompt {
     }
 
     fn leave(&mut self) {
+        self.let_voice(Dictation::stop);
         self.under = Under::Nothing;
         // What went well has been read. A problem stays until the person types.
         self.started = None;
@@ -1064,6 +1390,8 @@ impl Part for Prompt {
         if let Under::Folders(folders, _) = &mut self.under {
             folders.completed();
         }
+        self.hear(home, cx);
+        self.look_again(home);
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
             match &mut self.under {
@@ -1075,6 +1403,14 @@ impl Part for Prompt {
             self.come_from(shell);
         }
         self.bring_back(cx.now + READ);
+    }
+
+    fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
+        self.wish.take()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.voice.is_open()
     }
 
     /// All rows of the list are about one choice, so they share what stands beside them.
@@ -1218,6 +1554,8 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod spoken;
+
     const TEXT: &str = "Fix the flaky upload test ";
 
     /// A prompt, the daemon's state, and what the prompt asked for.
@@ -1245,6 +1583,7 @@ mod tests {
                 "right" => vec![Code::Right],
                 "home" => vec![Code::Home],
                 "space" => vec![Code::Char(' ')],
+                "f2" => vec![Code::F2],
                 letters => letters.chars().map(Code::Char).collect(),
             };
             let key = |code| Key {
@@ -1443,6 +1782,10 @@ mod tests {
                         cells[usize::from(first)] = '[';
                         cells[usize::from(last)] = ']';
                     }
+                }
+                let edge = usize::from(margins.left) - 1;
+                if row.key.starts_with("name ") && row.marked {
+                    cells[edge] = '▸';
                 }
                 let row: String = cells.iter().skip(usize::from(margins.left) - 1).collect();
                 out.push_str(row.trim_end());
@@ -1691,10 +2034,29 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("@s");
         let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
  Fix the flaky upload test @s
- Names
-[Sol]         Codex
- Sonnet       Claude
- Sol max · Codex A                                     Esc undo · Enter start
+ @ Pick                                 arrows · Tab/Space apply · Esc text
+▸@sol     Codex · Sol                                           coa 18% ~25h
+ @sonnet  Claude · Sonnet                                       cla 62% lasts
+ Sol max · Codex A                                                Enter start
+";
+        assert_eq!(t.drawn(80), want);
+    }
+
+    #[test]
+    fn the_commands_look_like_the_names() {
+        let mut t = Try::empty();
+        t.press("/");
+        let want = " ≋ Claude · Opus 5.6 · max                                    cla 62% lasts
+ /
+ / Commands                                   arrows · Enter run · Esc text
+▸/model    choose a model                                                 Tab
+ /effort   choose the effort                                        Shift+Tab
+ /mission  start a mission with this prompt
+ /editor   write the prompt in your editor                             Ctrl+G
+ /default  make this choice the default                                Ctrl+S
+ /resume   reopen a closed session
+ /clear    clear the prompt and the choice                             Ctrl+C
+ claude-opus-5-6 max · Claude A                                     Enter run
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -2775,6 +3137,14 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.text(), TEXT, "undo brings the text back");
     }
 
+    /// Opens the list of folders, and reads no files for the `@`, so that only this list wakes
+    /// the test.
+    fn open_folders(t: &mut Try) {
+        let reader = t.prompt.reader.take();
+        t.press("@folder enter");
+        t.prompt.reader = reader;
+    }
+
     // [prompt.choice]
     #[test]
     fn tab_finishes_a_path_in_place_and_only_enter_chooses_it() {
@@ -2795,7 +3165,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.me = Some(dir.path().to_str().unwrap().to_owned());
         t.prompt.reader = Some(crate::run::FolderReader::new(wake));
         let complete = |t: &mut Try, path: &str, expected: &str| {
-            t.press("@folder enter");
+            open_folders(t);
             t.paste(path);
             t.press("tab");
             events.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2836,7 +3206,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.reader = Some(crate::run::FolderReader::new(wake));
         let path = dir.path().join("sh");
         let path = path.to_str().unwrap();
-        t.press("@folder enter");
+        open_folders(&mut t);
         t.paste(path);
         t.press("tab enter");
         // The keys reach the prompt before the wake reaches the screen.
@@ -2845,7 +3215,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.prompt.changed(&t.home, &t.cx);
         t.press("enter");
         assert_eq!(folder(&t), format!("{path}e"));
-        t.press("@folder enter");
+        open_folders(&mut t);
         t.paste(path);
         t.press("tab");
         events.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2909,7 +3279,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         // A name in the list, and the heading while a name is typed.
         t.cx.now += READ;
         t.press("@s");
-        t.tap("Sonnet");
+        t.tap("@sonnet");
         assert!(t.line().starts_with("Claude · Sonnet · max  Ultra"));
         t.press("@t");
         t.tap("max  Ultra");
@@ -2919,6 +3289,219 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.text(), TEXT);
         t.tap("Enter start");
         assert_eq!(t.starts()[0].2, "Terra medium");
+    }
+
+    #[test]
+    fn a_command_does_what_its_key_does() {
+        let run = |words: &str| {
+            let mut t = Try::empty();
+            let did = t.press(words);
+            (t, did)
+        };
+        for words in ["/mod enter", "/ tab", "/model tab", "/e up down enter"] {
+            let (t, did) = run(words);
+            let models = matches!(t.prompt.under, Under::Models(_));
+            assert!(did == Did::Done && models, "{words}: {:?}", t.prompt.under);
+            assert_eq!((t.text(), t.sent.len()), ("", 0), "{words}");
+        }
+        // The arrows move the level at once, and Right leads on from it.
+        let (t, _) = run("/effort enter left left");
+        assert!(t.head().starts_with("Claude · Opus 5.6 · high "));
+        for (words, starts) in [
+            ("/model space sol enter", "Codex · Sol · max "),
+            ("/ down up space fable space", "Claude · Fable · max "),
+            ("/model space codex tab", "Codex · Astra 6.3 · max "),
+            ("/effort space h enter", "Claude · Opus 5.6 · high "),
+            ("/effort space ultrac tab", "Claude · Opus 5.6 · max  Ultra"),
+            ("/mis enter", "Mission"),
+        ] {
+            let (t, _) = run(words);
+            assert!(t.head().starts_with(starts), "{words}: {}", t.head());
+            assert_eq!((t.text(), t.sent.len()), ("", 0), "{words}");
+        }
+        let (t, _) = run("/mission space fix space the space wall enter");
+        assert_eq!(t.starts()[0].1, "fix the wall");
+        assert_eq!(t.starts()[0].2, "Mission");
+
+        let (_, did) = run("/editor enter");
+        assert_eq!(did, Did::And(Then::Edit(String::new())));
+        let (_, did) = run("/res space");
+        assert_eq!(did, Did::Done, "a space in the middle of a word is text");
+        let (_, did) = run("/resume space");
+        let closed = Then::Tap(Which::Sessions, Tap("head closed".into()));
+        assert_eq!(did, Did::And(closed));
+        let (t, _) = run("/default enter");
+        assert_eq!(t.line(), "Claude Opus max is the default.");
+        assert!(t.sent.is_empty(), "nothing differs from it");
+        let (t, _) = run("@sol space /default enter");
+        assert!(matches!(&t.sent[..], [HomeRequest::SetDefault { .. }]));
+        let (t, _) = run("@sol space @site space /clear enter");
+        assert!(t.head().starts_with("Claude · Opus 5.6 · max "));
+        assert_eq!(t.place(), "~/src/site", "the folder is where the person is");
+    }
+
+    #[test]
+    fn a_word_after_a_slash_that_is_no_command_goes_to_the_client() {
+        for (words, prompt) in [
+            ("/review enter", "/review"),
+            ("/review space the space diff enter", "/review the diff"),
+            ("/usr/bin space is space full enter", "/usr/bin is full"),
+            ("/clear esc enter", "/clear"),
+            ("/model esc space x enter", "/model x"),
+            ("see space /clear enter", "see /clear"),
+            ("/clear space x", ""),
+        ] {
+            let mut t = Try::empty();
+            t.press(words);
+            let started = t.starts();
+            let started = started.first().map_or("", |start| &start.1);
+            assert_eq!(started, prompt, "{words}");
+        }
+    }
+
+    /// A prompt whose folder has these files.
+    fn in_folder(paths: &[&str]) -> Try {
+        let mut t = Try::empty();
+        t.prompt.files = Some(Indexed {
+            folder: t.prompt.pick.choice(&t.home).folder.unwrap(),
+            files: Files::named(paths),
+            since: NOW,
+            fresh: false,
+        });
+        t
+    }
+
+    const PATHS: [&str; 5] = [
+        "src/prompt.rs",
+        "src/solver/mod.rs",
+        "docs/my notes.md",
+        "README.md",
+        "src/",
+    ];
+
+    #[test]
+    fn files_stand_after_the_names_and_stay_in_the_prompt() {
+        let mut t = in_folder(&PATHS);
+        t.press("see space @sol");
+        let words = |t: &Try| -> Vec<_> {
+            let (names, at) = t.prompt.names(&t.home);
+            let sign = |i| if Some(i) == at { ">" } else { "" };
+            let names = names.iter().enumerate();
+            names
+                .map(|(i, n)| format!("{}{}", sign(i), n.typed()))
+                .collect()
+        };
+        assert_eq!(words(&t), [">@sol", "@src/solver/mod.rs"]);
+        t.press("down enter");
+        assert_eq!((t.text(), t.sent.len()), ("see @src/solver/mod.rs ", 0));
+        assert!(t.head().starts_with("Claude · Opus"), "no model was chosen");
+
+        // Enter takes the file that a word begins, and starts once the whole name is there.
+        let mut t = in_folder(&PATHS);
+        t.press("see space @prom");
+        assert_eq!(
+            (words(&t), &t.foot()[t.foot().len() - 12..]),
+            (vec![">@src/prompt.rs".into()], "Enter choose")
+        );
+        t.press("enter");
+        assert_eq!((t.text(), t.sent.len()), ("see @src/prompt.rs ", 0));
+        t.press("back enter");
+        assert_eq!(t.starts()[0].1, "see @src/prompt.rs");
+
+        // Letters from its middle offer it, and Enter sends them as they are.
+        for (keys, sent) in [
+            ("@rompt enter", "@rompt"),
+            ("@rompt space enter", "@rompt"),
+            ("@rompt tab enter", "@src/prompt.rs"),
+            ("@rompt down space x enter", "@src/prompt.rs x"),
+        ] {
+            let mut t = in_folder(&PATHS);
+            t.press(keys);
+            assert_eq!(t.starts()[0].1, sent, "{keys}");
+        }
+
+        // A folder stays open with what is in it, and a name with a space has quotes.
+        let mut t = in_folder(&PATHS);
+        t.press("@src tab");
+        assert_eq!(t.text(), "@src/");
+        assert_eq!(words(&t), ["@src/prompt.rs", "@src/solver/mod.rs"]);
+        t.press("down down enter");
+        assert_eq!(t.text(), "@src/solver/mod.rs ");
+        t.press("@notes tab");
+        assert_eq!(t.text(), "@src/solver/mod.rs @\"docs/my notes.md\" ");
+        t.press("enter");
+        assert!(
+            t.prompt.files.is_none(),
+            "nobody holds the names after a start"
+        );
+    }
+
+    #[test]
+    fn a_file_is_found_as_soon_as_it_was_read() {
+        let mut t = in_folder(&[]);
+        t.press("@prom");
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        let read = |t: &mut Try| {
+            let files = t.prompt.files.as_mut().unwrap();
+            (files.files, files.fresh) = (Files::named(&PATHS), true);
+            t.prompt.changed(&t.home, &t.cx);
+        };
+        read(&mut t);
+        assert!(matches!(&t.prompt.under, Under::Names { files, .. } if files.len() == 1));
+        // What Esc made text stays text, and an update of the daemon opens nothing again.
+        t.press("esc");
+        read(&mut t);
+        assert!(matches!(t.prompt.under, Under::Nothing));
+
+        // The highlight stays on the name that an arrow chose.
+        let mut t = in_folder(&["zz/sol"]);
+        t.press("@so down down");
+        assert_eq!(t.prompt.lit(&t.home), Some(Word::File("zz/sol".into())));
+        let files = t.prompt.files.as_mut().unwrap();
+        (files.files, files.fresh) = (Files::named(&["so", "zz/sol"]), true);
+        t.prompt.changed(&t.home, &t.cx);
+        assert_eq!(t.prompt.lit(&t.home), Some(Word::File("zz/sol".into())));
+    }
+
+    #[test]
+    fn no_row_of_names_files_or_commands_is_wider_than_its_pane() {
+        let long = "crates/vapor-home/src/a_file_with_a_very_long_name_that_fits_nowhere.rs";
+        for width in [27, 30, 33, 39, 47, 48, 51, 62, 63, 75, 81, 120] {
+            for keys in [
+                "@",
+                "@s",
+                "@a",
+                "@l",
+                "@m",
+                "@fold",
+                "/",
+                "/model space",
+                "/effort space",
+            ] {
+                let mut t = in_folder(&[long, "src/main.rs", "a/b/c/d/e/lib.rs"]);
+                t.cx.width = width;
+                t.press(keys);
+                for _ in 0..t.prompt.names(&t.home).0.len() {
+                    let Under::Names { files, .. } = &t.prompt.under else {
+                        panic!("{keys} lists nothing");
+                    };
+                    let names = t.prompt.names(&t.home);
+                    let list = picker::list(&names, files, &t.prompt.pick, &t.home, &t.cx, None);
+                    for line in list.iter().filter(|line| line.key.starts_with("name")) {
+                        let gap = if line.right.is_empty() { 0 } else { 2 };
+                        let cells = picker::width(&line.left) + gap + picker::width(&line.right);
+                        let words = line.text();
+                        assert!(cells <= usize::from(width), "{width}: {words}");
+                        let path = words.contains('/') && !words.starts_with('/')
+                            || words.starts_with("@a_file");
+                        assert!(path || !words.contains('…'), "{width}: {words}");
+                    }
+                    let marked = list.iter().filter(|line| line.marked).count();
+                    assert_eq!(marked, 1, "{keys} at {width}");
+                    t.press("down");
+                }
+            }
+        }
     }
 
     #[test]

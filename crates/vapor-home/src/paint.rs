@@ -139,7 +139,7 @@ impl Canvas {
                     }
                 }
                 let word = text.as_str().trim_start();
-                if *tone == Tone::Working
+                if matches!(tone, Tone::Working | Tone::Live)
                     && let Some(Paint::Rgb(color)) = look.ink
                     && word.trim_end() == "●"
                     && motion

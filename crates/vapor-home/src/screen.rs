@@ -438,6 +438,9 @@ impl Screen {
     /// A restart loses these fields. Allow a minute after the last key to
     /// finish using them, since the old feed has already stopped.
     pub(crate) fn restart_at(&self) -> u64 {
+        if self.parts.iter().any(|part| part.is_busy()) {
+            return self.ms + 1_000;
+        }
         let editing = match self.focus {
             Which::Sessions => self.searching && self.parts[Which::Sessions as usize].open(),
             Which::Prompt if self.board => self
@@ -1553,7 +1556,7 @@ impl Screen {
                     self.done(open, did);
                 }
             }
-            Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete
+            Code::Char(_) | Code::Tab | Code::Backspace | Code::Delete | Code::F2
                 if self.focus != Which::Prompt && which == self.focus =>
             {
                 self.move_to(Which::Prompt);
@@ -1968,6 +1971,12 @@ impl Screen {
             match then {
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => self.move_to(which),
+                Then::Tap(which, tap) => {
+                    self.move_to(which);
+                    let cx = self.cx(which);
+                    let did = self.parts[which as usize].tap(&tap, &self.home, &cx);
+                    self.done(which, did);
+                }
                 Then::Say(words) => self.say(words, None),
                 Then::Edit(text) => self.effects.push(Effect::Edit(part, text)),
                 Then::Quit => self.effects.push(Effect::End(Exit::Quit)),

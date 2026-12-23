@@ -46,6 +46,10 @@ pub struct Field {
     redo: Vec<Step>,
     /// The column that Up and Down aim for.
     column: Option<usize>,
+    /// Words that may still change, which are dim. Only a copy from [`Field::with`] has any.
+    soft: Range<usize>,
+    /// How often the text has changed, so that others can tell whether it did.
+    changes: u64,
 }
 
 /// Text, and the parts of it that show as a label.
@@ -186,6 +190,11 @@ impl Field {
         self.at
     }
 
+    /// Another number after each change that isn't an undo.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// Puts text at the cursor. False, and no change, when it doesn't fit.
     pub fn insert(&mut self, text: &str) -> bool {
         let text = self.clean(text);
@@ -253,6 +262,25 @@ impl Field {
     /// Puts `text` in place of a part. The part must not cut a fold or a letter in two.
     pub(crate) fn replace(&mut self, part: Range<usize>, text: &str) -> bool {
         self.change(part, Bit::plain(text), false)
+    }
+
+    /// The same, and the cursor stays at its letter, because the person went on writing.
+    pub(crate) fn mend(&mut self, part: Range<usize>, text: &str) -> bool {
+        let at = self.at;
+        let fits = self.replace(part.clone(), text);
+        if fits && at <= part.start {
+            self.at = at;
+        } else if fits && at >= part.end {
+            self.at = at - part.len() + text.len();
+        }
+        fits
+    }
+
+    /// Makes the text read `text` again, with the cursor where it was then.
+    pub(crate) fn go_back(&mut self, text: &str, at: usize) {
+        if self.set(text) {
+            self.at = self.settle(at);
+        }
     }
 
     /// Whether a folded paste holds the letter at this place.
@@ -356,6 +384,20 @@ impl Field {
         true
     }
 
+    /// A copy to draw, with words at the cursor that aren't in the text yet.
+    pub(crate) fn with(&self, words: &str) -> Self {
+        let mut copy = Self {
+            all: self.all.clone(),
+            at: self.at,
+            one_line: self.one_line,
+            ..Self::default()
+        };
+        if copy.insert(words) {
+            copy.soft = self.at..copy.at;
+        }
+        copy
+    }
+
     /// The rows to draw: at most `cx.rows` of them, around the cursor. An empty field shows
     /// `hint`. `name` is the key of the rows.
     pub fn lines(&self, name: &str, hint: &str, cx: &Cx) -> Vec<Line> {
@@ -364,10 +406,15 @@ impl Field {
         let (row, col) = self.place(&rows);
         let show = usize::from(cx.rows).clamp(1, rows.len());
         let top = row.saturating_sub(show / 2).min(rows.len() - show);
+        let tone = |soft| if soft { Tone::Dim } else { Tone::Text };
         let line = |r: usize| {
             let mut left = Vec::new();
-            let (mut text, mut cells) = (String::new(), 0);
+            let (mut text, mut cells, mut soft) = (String::new(), 0, false);
             for unit in &rows[r] {
+                if self.soft.contains(&unit.at) != soft {
+                    left.push(Piece::new(tone(soft), mem::take(&mut text)));
+                    soft = !soft;
+                }
                 // Spaces may hang past the edge, where nothing is drawn.
                 let fits = unit.cells.min(width.saturating_sub(cells));
                 cells += unit.cells;
@@ -377,7 +424,7 @@ impl Field {
                     Kind::Break => {}
                     Kind::Fold => {
                         let open = format!("open:{}", unit.at);
-                        left.push(Piece::new(Tone::Text, mem::take(&mut text)));
+                        left.push(Piece::new(tone(soft), mem::take(&mut text)));
                         left.push(Piece::tap(Tone::Dim, &*unit.shown, open));
                     }
                 }
@@ -385,7 +432,7 @@ impl Field {
             left.push(if self.is_empty() {
                 Piece::new(Tone::Dim, hint)
             } else {
-                Piece::new(Tone::Text, text)
+                Piece::new(tone(soft), text)
             });
             let here = cx.focused && r == row;
             Line {
@@ -474,6 +521,7 @@ impl Field {
             return false;
         }
         let (start, before) = (part.start, self.at);
+        self.changes += 1;
         let old = self.swap(part, &new);
         self.at = self.settle(start + new.text.len());
         self.column = None;
@@ -954,6 +1002,50 @@ mod tests {
         field.key(ctrl('z'), &CX);
         field.key(ctrl('z'), &CX);
         assert_eq!(field.text(), "A draft");
+    }
+
+    #[test]
+    fn words_that_come_late_leave_the_cursor_at_its_letter() {
+        let mut field = Field::default();
+        field.insert("say at a test, then go");
+        field.at = "say at a test, th".len();
+        assert!(field.mend(4..13, "Add a test"));
+        assert_eq!(field.text(), "say Add a test, then go");
+        assert_eq!(field.at(), "say Add a test, th".len());
+        field.at = 2;
+        assert!(field.mend(4..14, "Go"));
+        assert_eq!((field.text(), field.at()), ("say Go, then go", 2));
+
+        field.go_back("say at a test", 5);
+        assert_eq!((field.text(), field.at()), ("say at a test", 5));
+        let undo = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('z'))
+        };
+        field.key(undo, &CX);
+        assert_eq!(field.text(), "say Go, then go");
+    }
+
+    #[test]
+    fn words_that_may_change_are_dim_and_only_in_the_drawing() {
+        let mut field = Field::default();
+        field.insert("one three");
+        field.at = 4;
+        let shown = field.with("two ").lines("prompt", "", &CX);
+        let pieces: Vec<_> = (shown[0].left.iter())
+            .filter_map(|piece| match piece {
+                Piece::Text { text, tone, .. } if !text.is_empty() => Some((&**text, *tone)),
+                _ => None,
+            })
+            .collect();
+        let all = [
+            ("one ", Tone::Text),
+            ("two ", Tone::Dim),
+            ("three", Tone::Text),
+        ];
+        assert_eq!(pieces, all);
+        assert_eq!(shown[0].cursor, Some(8));
+        assert_eq!(field.text(), "one three");
     }
 
     #[test]

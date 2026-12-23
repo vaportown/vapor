@@ -375,6 +375,13 @@ impl Paper {
                     ..plain
                 },
             },
+            (Tone::Live, _) => match self.accent() {
+                Some((orange, _)) => Look {
+                    ink: Some(orange),
+                    ..plain
+                },
+                None => plain,
+            },
             (Tone::Good | Tone::Working | Tone::Added, Some(i)) => self.ink(i.good),
             (Tone::Good | Tone::Working, None) => own(2),
             (Tone::Caution | Tone::Changed | Tone::Soon, Some(i)) => self.ink(i.caution),
