@@ -83,6 +83,8 @@ def idle_wrapper(home):
     before = record()
     home.check(before["facets"]["vapor.session_options"]["effort"] == "high", "the wrapper didn't register the chosen effort")
     me.tap("Allow once")
+    # To open a pane can change its size, and Vapor presses nothing on a menu that is drawn again.
+    until(lambda: home.calls("answered"), "the answer didn't reach the client")
     home.act(do="open", session=task)
     home.front("Sorted.")
     finish_update(first, before, marker)

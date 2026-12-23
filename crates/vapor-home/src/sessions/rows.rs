@@ -55,6 +55,8 @@ struct Draw<'a> {
     home: &'a Home,
     cx: &'a Cx,
     chapters: Chapters<'a>,
+    /// Somebody reads the rows. Without this, only their number and their places count.
+    words: bool,
 }
 
 impl Sessions {
@@ -62,7 +64,16 @@ impl Sessions {
     pub(super) fn rows(&self, home: &Home, cx: &Cx) -> Vec<Row> {
         #[cfg(test)]
         super::tests::LISTS.with(|lists| lists.update(|n| n + 1));
-        let mut rows = self.list(home, cx);
+        self.mark(self.list(home, cx, true), cx)
+    }
+
+    /// The same rows without the words of the sessions. Nobody reads those while the highlight
+    /// moves, and among hundreds of sessions they take most of the time.
+    pub(super) fn places(&self, home: &Home, cx: &Cx) -> Vec<Row> {
+        self.mark(self.list(home, cx, false), cx)
+    }
+
+    fn mark(&self, mut rows: Vec<Row>, cx: &Cx) -> Vec<Row> {
         let mut items = rows.iter().filter_map(|(item, _)| item.as_ref());
         // The session with the highlight may have gone a moment ago.
         let first = items.clone().next().cloned();
@@ -78,7 +89,7 @@ impl Sessions {
         rows
     }
 
-    fn list(&self, home: &Home, cx: &Cx) -> Vec<Row> {
+    fn list(&self, home: &Home, cx: &Cx, words: bool) -> Vec<Row> {
         let sections = self.sections(home);
         // Rows that lead to the sessions outside Rex and to the closed ones. They stand at the
         // end, and no search or filter needs them.
@@ -99,7 +110,12 @@ impl Sessions {
         } else {
             Chapters::default()
         };
-        let draw = Draw { home, cx, chapters };
+        let draw = Draw {
+            home,
+            cx,
+            chapters,
+            words,
+        };
         let told: usize = shown.iter().map(|s| self.told_rows(&draw, s)).sum();
         let names = if named { groups.len() } else { 0 };
         let hidden = groups.iter().filter(|group| folded(group)).count();
@@ -124,8 +140,7 @@ impl Sessions {
         } else {
             Vec::new()
         };
-        let titles: Vec<_> = shown.iter().map(|s| self.title(home, cx, s)).collect();
-        let mut titles = fit::table(&titles, cx.width).into_iter();
+        let mut titles = self.titles(&draw, &shown).into_iter();
         let mut second = 0..extras.second;
         for group in &groups {
             let folded = folded(group);
@@ -144,9 +159,9 @@ impl Sessions {
                 rows.push(self.name(section, cx));
             }
             if !folded {
-                let titles = section.sessions.iter().map(|s| self.title(home, cx, s));
-                let titles = fit::table(&titles.collect::<Vec<_>>(), cx.width);
-                for (session, line) in section.sessions.iter().zip(titles) {
+                let mut titles = self.titles(&draw, &section.sessions).into_iter();
+                for session in &section.sessions {
+                    let line = titles.next().unwrap_or_default();
                     self.session(&draw, session, line, self.open, &mut rows);
                 }
             }
@@ -212,21 +227,38 @@ impl Sessions {
         (item, line)
     }
 
-    /// The words of the row with the title. The same word of every row has the same place.
-    fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
-        // In a search and in the other order, each row names its group.
-        let roomy = cx.width >= ROOMY && !self.by_time && !self.searches();
-        // Cells that a title keeps before the words at the right give way. A shorter one leaves
-        // them what it doesn't need.
-        let least = session.title.width().min(match cx.width {
-            _ if roomy => 35,
+    /// The model with its level fits beside a long title. In a search and in the other order,
+    /// each row names its group instead.
+    fn is_roomy(&self, cx: &Cx) -> bool {
+        cx.width >= ROOMY && !self.by_time && !self.searches()
+    }
+
+    /// Cells that a title keeps before the words at its right give way. A longer one may be cut.
+    pub(super) fn keeps(&self, cx: &Cx) -> usize {
+        match cx.width {
+            _ if self.is_roomy(cx) => 35,
             ..50 => 24,
             _ => 27,
-        });
+        }
+    }
+
+    /// The rows with the titles. The same word of every row has the same place.
+    fn titles(&self, draw: &Draw, sessions: &[&Session]) -> Vec<Line> {
+        if !draw.words {
+            return Vec::new();
+        }
+        let words = |session: &&Session| self.title(draw.home, draw.cx, session);
+        let words: Vec<_> = sessions.iter().map(words).collect();
+        fit::table(&words, draw.cx.width)
+    }
+
+    fn title(&self, home: &Home, cx: &Cx, session: &Session) -> (Vec<Token>, Vec<Token>) {
         // The sign opens the chapters, as the right arrow does. The rest of the row opens the
         // session.
         let sign = Token::of(tiles::sign(session, home)).cells(1);
         let sign = sign.tap(format!("chapters {}", session.id));
+        // A short title leaves the cells that it doesn't need to the other words.
+        let least = session.title.width().min(self.keeps(cx));
         let left = vec![sign, Token::title(Tone::Title, &*session.title, least)];
         let group = self.whereabouts(home, session).unwrap_or_default();
         let group = Token::new(Tone::Dim, group).or(1, "");
@@ -239,25 +271,13 @@ impl Sessions {
         };
         let when = Token::new(Tone::Dim, when).cells(4).ends();
         // Beside a preview, which says it in full, a tight row names only Ultra.
-        let model = if cx.beside.is_none() || roomy {
+        let model = if cx.beside.is_none() || self.is_roomy(cx) {
             tiles::model_word(session)
         } else {
             tiles::ultra(session)
         };
         let right = vec![group, tiles::login(session, home), model, when];
         (left, right)
-    }
-
-    /// The row of this session has only the start of its title, and no preview has all of it.
-    pub(super) fn cuts(&self, session: &Session, home: &Home, cx: &Cx) -> bool {
-        let rows = if cx.beside.is_none() {
-            self.list(home, cx)
-        } else {
-            Vec::new()
-        };
-        let mut lines = rows.iter().map(|(_, line)| line);
-        let row = lines.find(|line| line.key == session.id);
-        row.is_some_and(|line| !line.text().contains(&*session.title))
     }
 
     /// Where a session is, when no name above it says so.
@@ -303,11 +323,10 @@ impl Sessions {
         if self.told_rows(draw, session) > 0 {
             self.chapter_rows(draw, session, rows);
         } else if second {
-            let width = draw.cx.width.saturating_sub(2);
-            let found = self.match_in(draw.chapters.get(id), session);
-            let line = match found {
-                Some(line) => Line::new("", line.pieces(Tone::Dim, usize::from(width))),
-                None => doing::line(session, draw.home, draw.cx, width),
+            let line = if draw.words {
+                self.second(draw, session)
+            } else {
+                Line::default()
             };
             let line = Line {
                 key: id.into(),
@@ -316,6 +335,15 @@ impl Sessions {
                 ..line
             };
             rows.push((None, line));
+        }
+    }
+
+    /// The row under the title: where the search found the session, or what goes on in it.
+    fn second(&self, draw: &Draw, session: &Session) -> Line {
+        let width = draw.cx.width.saturating_sub(2);
+        match self.match_in(draw.chapters.get(&session.id), session) {
+            Some(line) => Line::new("", line.pieces(Tone::Dim, usize::from(width))),
+            None => doing::line(session, draw.home, draw.cx, width),
         }
     }
 

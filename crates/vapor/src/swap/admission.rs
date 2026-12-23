@@ -83,6 +83,7 @@ pub(super) fn wait_for_replacement_admission(
     let mut starting = true;
     let mut pending_output = None;
     let mut switching = settings::Watch::default();
+    let mut resumes = answerer.beside::<vapor_vt::ResumeQuestion>();
     let mut recap_escapes = 0u8;
     let mut last_recap_escape: Option<Instant> = None;
 
@@ -192,6 +193,17 @@ pub(super) fn wait_for_replacement_admission(
             } else {
                 AdmissionResult::TimedOut
             };
+        }
+        // The conversation goes on, however long it is.
+        let question = vapor_vt::read_resume_question(&rep.screen);
+        let quiet = now.duration_since(rep.last_output);
+        if let Some(key) = resumes.observe(now, question.as_ref(), quiet, false, &rep.modes)
+            && !matches!(rep.send_keys_if(key, || true), Ok(true))
+        {
+            resumes.key_withheld();
+        }
+        if question.is_some() && resumes.answering(now) {
+            continue;
         }
         if let Some(question) = StartQuestion::read(rep, &view) {
             if rep.output_current() {

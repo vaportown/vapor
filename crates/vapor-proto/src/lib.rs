@@ -420,6 +420,33 @@ impl SwitchMissedWhy {
     }
 }
 
+/// Vapor's picture of a client's screen contradicted the client, so Vapor had the client draw
+/// everything again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenRedrawn {
+    pub session_id: SessionId,
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub why: ScreenDoubt,
+    /// Whether the two agreed after that.
+    pub helped: bool,
+    pub at_secs: u64,
+}
+
+/// What the picture didn't show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenDoubt {
+    /// The client reports that it waits for the person.
+    Dialog,
+    /// The client reports that its turn is over.
+    Ended,
+    /// The client's record of the conversation ends at a usage limit.
+    Limit,
+    /// The client moved something in a way that Vapor's screen model doesn't know.
+    Control,
+}
+
 /// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
 /// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +523,7 @@ pub enum PoolEvent {
     /// apps do not know this event and pass over it.
     NativeSessionCopied(NativeSessionCopy),
     SwitchMissed(SwitchMissed),
+    ScreenRedrawn(ScreenRedrawn),
 }
 
 impl PoolEvent {

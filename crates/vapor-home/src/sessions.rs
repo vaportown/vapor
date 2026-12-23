@@ -407,7 +407,7 @@ impl Sessions {
 
 impl Sessions {
     fn items(&self, home: &Home, cx: &Cx) -> Vec<Item> {
-        let rows = self.rows(home, cx).into_iter();
+        let rows = self.places(home, cx).into_iter();
         rows.filter_map(|(item, _)| item).collect()
     }
 
@@ -441,7 +441,7 @@ impl Sessions {
     fn follow(&mut self, home: &Home, cx: &Cx) {
         if !self.open && !cx.tiles {
             let room = usize::from(cx.room.unwrap_or_default());
-            self.top = rows::top(&self.rows(home, cx), room, self.top);
+            self.top = rows::top(&self.places(home, cx), room, self.top);
         }
     }
 
@@ -746,7 +746,8 @@ impl Part for Sessions {
                     return Foot::default();
                 };
                 let mut left = tiles::in_full(session, home, cx);
-                if self.cuts(session, home, cx) {
+                // Its row may have only the start of the title, and no preview has all of it.
+                if cx.beside.is_none() && session.title.width() > self.keeps(cx) {
                     left.insert(0, whole(Tone::Text, &session.title));
                 }
                 (left, enter(does(session)))
