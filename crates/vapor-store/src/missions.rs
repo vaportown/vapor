@@ -989,8 +989,8 @@ impl VaporStore {
             }
             let words;
             if limit != old.limit {
-                words = limit.map(|fuel| format!("Set the limit to {fuel} fuel in seven days."));
-                changes.push(words.as_deref().unwrap_or("Took the limit away."));
+                words = limit.map_or(Limit::Off, Limit::Fuel).logged();
+                changes.push(&words);
                 set_limit(conn, id, limit)?;
             }
             if changes.is_empty() && brief.is_none() {
@@ -1422,6 +1422,10 @@ pub(crate) fn may_tell(conn: &SqliteConn, session: &str, key: &str) -> Result<bo
     if event == "weaker" {
         return Ok(manager["chat"]["weaker"].is_string()
             && get(conn, id)?.chat.as_deref() == Some(session));
+    }
+    // A mission at its limit gives no more work, also none that was queued before.
+    if manager["limit"]["full"].is_object() {
+        return Ok(false);
     }
     Ok(manager["workers"].as_array().is_some_and(|workers| {
         workers.iter().any(|worker| {

@@ -89,7 +89,7 @@ impl Default for Options {
             depth: Depth::Full,
             terminal: String::new(),
             pictures: true,
-            motion: true,
+            motion: false,
             setup: None,
             folder: None,
             feed: None,
@@ -324,19 +324,38 @@ struct Edits {
 }
 
 impl Edits {
+    /// A thread has something new. What somebody says is an edit, like what they type. True when
+    /// there is something to save.
+    fn learned(&mut self, screen: &mut Screen, ms: u64) -> bool {
+        let before = screen.is_busy().then(|| screen.saved_parts());
+        screen.learned(ms);
+        before.is_some_and(|before| self.note(before, screen, Instant::now()))
+    }
+
+    /// The screen closes. The words that somebody read there stay in the text, although the voice
+    /// hasn't confirmed them yet.
+    fn hush(&mut self, screen: &mut Screen) {
+        let before = screen.is_busy().then(|| screen.saved_parts());
+        screen.close_voice();
+        if let Some(before) = before {
+            self.note(before, screen, Instant::now());
+        }
+    }
+
+    /// True when something has changed.
     fn note(
         &mut self,
         before: serde_json::Map<String, serde_json::Value>,
         screen: &Screen,
         at: Instant,
-    ) {
+    ) -> bool {
         let after = screen.saved_parts();
         if before == after {
-            return;
+            return false;
         }
         self.active = true;
         let (Some(old), Some(new)) = (before.get("prompt"), after.get("prompt")) else {
-            return;
+            return true;
         };
         if old["field"]["text"] != new["field"]["text"]
             || old["pick"] != new["pick"]
@@ -353,6 +372,7 @@ impl Edits {
                 .saturating_add(1)
                 .max(u64::try_from(nanos).unwrap_or(u64::MAX));
         }
+        true
     }
 
     fn save(&self, mut screen: Saved, start: Option<(u64, HomeRequest)>) -> Save {
@@ -497,10 +517,21 @@ fn drive_loop<'a>(
     let mut keep_due: Option<u64> = None;
     let mut ended = 'ended: loop {
         let changes = clock.begins(screen.changes_at());
-        let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
-        let wake = wake.flatten().fold(changes, u64::min);
-        let Ok(mut event) = clock.wait(&events, wake) else {
-            break Ended::HungUp;
+        let due = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
+        let due = due.flatten().fold(changes, u64::min);
+        // Until then, only the signs of what works go on.
+        let mut event = loop {
+            let wake = painter.wake_at().map_or(due, |step| step.min(due));
+            let Ok(event) = clock.wait(&events, wake) else {
+                break 'ended Ended::HungUp;
+            };
+            let ms = clock.ms();
+            if event.is_some() || ms >= due {
+                break event;
+            }
+            if let Err(e) = host.write(painter.step(ms).as_bytes()) {
+                break 'ended gone(e)?;
+            }
         };
         tell_time(&mut screen);
         let drawn_by = clock.ms() + TOGETHER;
@@ -532,7 +563,11 @@ fn drive_loop<'a>(
                     screen.daemon(from, ms);
                     keep_due = keep_due.or(Some(ms + KEEP));
                 }
-                Event::Learned => screen.learned(ms),
+                Event::Learned => {
+                    if edits.learned(&mut screen, ms) {
+                        keep_due = keep_due.or(Some(ms + KEEP));
+                    }
+                }
                 Event::End(signal) => {
                     break 'ended signal.map_or(Ended::HungUp, Ended::Signal);
                 }
@@ -647,6 +682,7 @@ fn drive_loop<'a>(
                 let _ = into.send(edits.save(screen.save(own.look(options)), None));
             }
         }
+        painter.elsewhere = screen.elsewhere();
         let mut bytes = painter.draw(screen.prepare(), rows, ms);
         if started {
             bytes += &painter.ripple(ms);
@@ -667,6 +703,7 @@ fn drive_loop<'a>(
     }
     let _ = host.write(last.as_bytes());
     if let Some(into) = keeper {
+        edits.hush(&mut screen);
         let mut last = screen.save(own.look(options));
         if ended == Ended::Exit(Exit::Restart)
             && let Some(path) = &options.saved
@@ -1484,6 +1521,36 @@ mod tests {
         let saved = screen.save(None);
         assert_eq!(saved.parts["prompt"]["field"]["text"], "try again");
         assert!(prompt::resume(&saved.parts["prompt"]).is_none());
+    }
+
+    // [prompt.voice]
+    #[test]
+    fn what_was_only_said_is_saved_like_what_was_typed() {
+        let voice = Voice::pretend();
+        let prompt = Prompt::default().with_voice(voice.clone(), true);
+        let mut screen = Screen::new(screen::with_prompt(prompt), None, None);
+        let home = HomeEvent::All(Box::new(sample::quiet()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        let mut edits = Edits {
+            at: 0,
+            active: false,
+        };
+        let f2 = crate::view::Key::plain(crate::view::Code::F2);
+        screen.input(Input::Key(f2), 500);
+        voice.say(r#"{"is":"listening"}"#);
+        assert!(!edits.learned(&mut screen, 600), "nobody has said anything");
+        voice.say(r#"{"is":"words","text":"Fix it."}"#);
+        assert!(edits.learned(&mut screen, 700));
+        assert!(edits.active);
+
+        // The pane closes in the middle of a sentence.
+        let at = edits.at;
+        voice.say(r#"{"is":"draft","text":"then test"}"#);
+        edits.hush(&mut screen);
+        assert!(edits.at > at);
+        let last = edits.save(screen.save(None), None);
+        let text = &last.screen.parts["prompt"]["field"]["text"];
+        assert_eq!(text, "Fix it. then test");
     }
 
     // [screen.letters]
@@ -2343,6 +2410,76 @@ mod tests {
         let (before, after) = (shown(11_990), shown(12_010));
         assert!(before.contains("All clear"), "{before}");
         assert!(!after.contains("All clear"), "{after}");
+    }
+
+    // [screen.tap]
+    #[test]
+    fn a_tap_opens_the_session_that_stood_there_until_the_rows_moved() {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let play = |end, tap_at: Option<(u64, (usize, usize))>| {
+            let home = HomeEvent::All(Box::new(home.clone()));
+            let mut events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::bytes("\x1b[B")),
+                (10_600, Event::bytes("\r")),
+            ];
+            let tap = |(at, (row, col))| (at, Event::bytes(format!("\x1b[<0;{col};{row}M")));
+            events.extend(tap_at.map(tap));
+            // "All clear" goes away at 12,000, and the write of that frame ends at 12,500.
+            play_blocked(&Options::default(), events, end, &[12_000])
+        };
+        let place = |shown: &str| {
+            let mut lines = shown.lines().enumerate();
+            lines.find_map(|(row, line)| {
+                let before = &line[..line.find("Fix the flaky")?];
+                Some((row + 1, before.chars().count() + 1))
+            })
+        };
+        let there = place(&play(11_990, None).shown).unwrap();
+        assert_ne!(place(&play(13_000, None).shown), Some(there));
+        let opens = |at| {
+            let mut requests = play(13_500, Some((at, there))).requests.into_iter();
+            requests.find_map(|request| match request {
+                HomeRequest::Open { session, .. } => Some(session),
+                _ => None,
+            })
+        };
+        assert_eq!(opens(12_100).as_deref(), Some("s0"));
+        // Nobody can have aimed at what has only just come to that place.
+        assert_eq!(opens(12_600), None);
+    }
+
+    // [screen.fast]
+    #[test]
+    fn signs_step_while_something_works_and_slower_while_the_person_is_elsewhere() {
+        // Writes in the ten seconds after the first ten.
+        let writes = |works: bool, options: &Options, elsewhere: bool| {
+            let until = |end| {
+                let mut home = sample::busy();
+                home.needs.clear();
+                if !works {
+                    home.missions.clear();
+                    let sessions = home.sessions.iter_mut();
+                    sessions.for_each(|s| s.state = vapor_proto::home::SessionState::Done);
+                }
+                let home = HomeEvent::All(Box::new(home));
+                let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+                if elsewhere {
+                    events.push((5_000, Event::bytes("\x1b[O")));
+                }
+                play_with(options, events, end).written.len()
+            };
+            until(20_000) - until(10_000)
+        };
+        let moves = Options {
+            motion: true,
+            ..Options::default()
+        };
+        assert_eq!(writes(true, &moves, false), 50);
+        assert_eq!(writes(true, &moves, true), 10);
+        assert_eq!(writes(false, &moves, false), 0);
+        assert_eq!(writes(true, &Options::default(), false), 0);
     }
 
     // [screen.fast]

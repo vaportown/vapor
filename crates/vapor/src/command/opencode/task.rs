@@ -22,7 +22,8 @@ use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, AttentionKind, PoolEvent, ProviderKind,
     SessionActivity, SessionId, TaskAttention, TaskRecord,
 };
-use vapor_providers::{host_identity, mission_receipts, model_cache, session_options::WithOptions};
+use vapor_providers::session_options::{Choices, WithOptions};
+use vapor_providers::{host_identity, mission_receipts, model_cache};
 use vapor_search::history::scrub;
 
 /// How long the model rests before the session waits for the person. OpenCode sends the next
@@ -202,6 +203,10 @@ impl<'a> Reports<'a> {
                 ..Default::default()
             })
         });
+        let choices = Choices {
+            options,
+            ..Default::default()
+        };
         let request = AttachTaskRequest {
             native_session_id: native,
             ..self.request.clone()
@@ -214,7 +219,7 @@ impl<'a> Reports<'a> {
                 changed: false,
             });
             let request = Attachment { request, launch };
-            Registration::Attach(id.to_owned(), WithOptions { request, options })
+            Registration::Attach(id.to_owned(), WithOptions { request, choices })
         } else {
             let request = AdoptSessionRequest {
                 pid: request.pid,
@@ -227,7 +232,7 @@ impl<'a> Reports<'a> {
                 rex_block: request.rex_block,
                 native_session_id: request.native_session_id,
             };
-            Registration::Adopt(WithOptions { request, options })
+            Registration::Adopt(WithOptions { request, choices })
         };
         let _ = self.says.send(ToDaemon::Register(registration));
     }
@@ -496,7 +501,7 @@ mod tests {
             Some(native)
         );
         assert_eq!(
-            launched.options.unwrap().model.as_deref(),
+            launched.choices.options.unwrap().model.as_deref(),
             Some("local-test")
         );
         assert!(messages.is_empty());
@@ -512,7 +517,8 @@ mod tests {
             };
             assert_eq!(adopted.request.cwd, "/w");
             assert_eq!(adopted.request.account_id, login());
-            assert_eq!(adopted.options.unwrap().model.as_deref(), Some("gemma:2b"));
+            let options = adopted.choices.options.unwrap();
+            assert_eq!(options.model.as_deref(), Some("gemma:2b"));
             adopted.request.native_session_id
         };
         reports.launched(None, "gemma:2b");

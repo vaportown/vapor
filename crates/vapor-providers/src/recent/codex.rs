@@ -3,7 +3,7 @@
 
 //! Codex writes a row for each item of a conversation when the item is complete.
 
-use super::{Shelf, came_back, edited, printed, unified, unsuccessful, whole};
+use super::{Shelf, came_back, doing, edited, printed, unified, unsuccessful, whole};
 use crate::codex::extract_text_content;
 use crate::questions::available;
 use serde_json::Value;
@@ -12,7 +12,80 @@ use vapor_proto::home::{LineKind, MomentKind};
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     let event = &row["payload"];
     if row["type"] == "event_msg" && event["type"] == "item_completed" {
-        item(shelf, &event["item"]);
+        let done = &event["item"];
+        if let Some(what) = did(done) {
+            let took = done["duration"]["secs"].as_u64();
+            shelf.calls.did(what, took.unwrap_or_default(), shelf.now);
+        }
+        item(shelf, done);
+    }
+}
+
+/// What an item did, for the line under its session. What nobody allowed did nothing.
+fn did(item: &Value) -> Option<String> {
+    let text = |key: &str| item[key].as_str();
+    let ended = matches!(text("status"), None | Some("completed" | "failed"));
+    Some(match text("type")? {
+        "CommandExecution" if ended && item["exit_code"].is_number() => ran(item),
+        "FileChange" if text("status") == Some("completed") => changed(item)?,
+        "ImageView" => doing::file("Reading", Some(&picture(item))),
+        "McpToolCall" => doing::server(&format!("mcp__{}__", text("server")?))?,
+        "Extension" if text("kind") == Some("web.search") => {
+            let page = matches!(
+                item["action"]["type"].as_str(),
+                Some("openPage" | "findInPage")
+            );
+            let does = ["Searching the web", "Reading a web page"];
+            does[usize::from(page)].into()
+        }
+        _ => return None,
+    })
+}
+
+/// Codex reads and searches with commands, and says which ones do nothing else.
+fn ran(item: &Value) -> String {
+    let steps = item["parsed_cmd"].as_array().into_iter().flatten();
+    let kinds: Vec<_> = steps.clone().map(|step| step["type"].as_str()).collect();
+    let only = |some: &[&str]| {
+        let known = |kind: &Option<&str>| kind.is_some_and(|kind| some.contains(&kind));
+        !kinds.is_empty() && kinds.iter().all(known)
+    };
+    if only(&["read"]) {
+        let last = steps.last().and_then(|step| step["path"].as_str());
+        doing::file("Reading", last)
+    } else if only(&["read", "search", "list_files"]) {
+        "Searching files".into()
+    } else {
+        doing::command(&script(item))
+    }
+}
+
+fn changed(patch: &Value) -> Option<String> {
+    let changes = patch["changes"].as_object()?;
+    let (path, change) = changes.iter().next()?;
+    let verb = match change["type"].as_str() {
+        Some("add") => "Writing",
+        Some("delete") => "Deleting",
+        _ => "Editing",
+    };
+    Some(match changes.len() {
+        1 => doing::file(verb, Some(path)),
+        count => format!("Editing {count} files"),
+    })
+}
+
+fn picture(item: &Value) -> String {
+    // It is a link, in which a space is `%20`.
+    let path = item["path"].as_str().unwrap_or_default();
+    path.trim_start_matches("file://").replace("%20", " ")
+}
+
+fn script(item: &Value) -> String {
+    let words = item["command"].as_array().into_iter().flatten();
+    let words: Vec<_> = words.filter_map(Value::as_str).collect();
+    match words[..] {
+        [_, "-lc" | "-c", script] => script.to_owned(),
+        _ => words.join(" "),
     }
 }
 
@@ -26,9 +99,7 @@ fn item(shelf: &mut Shelf, item: &Value) {
         "CommandExecution" => command(shelf, item),
         "FileChange" => files(shelf, item),
         "ImageView" => {
-            // It is a link, in which a space is `%20`.
-            let path = text("path").trim_start_matches("file://");
-            let path = shelf.file(&path.replace("%20", " "));
+            let path = shelf.file(&picture(item));
             shelf.add("", MomentKind::Read, &path);
         }
         "McpToolCall" => {
@@ -50,12 +121,7 @@ fn item(shelf: &mut Shelf, item: &Value) {
 }
 
 fn command(shelf: &mut Shelf, item: &Value) {
-    let words = item["command"].as_array().into_iter().flatten();
-    let words: Vec<_> = words.filter_map(Value::as_str).collect();
-    let script = match words[..] {
-        [_, "-lc" | "-c", script] => script.to_owned(),
-        _ => words.join(" "),
-    };
+    let script = script(item);
     // A declined read also has a parsed command, but it never opened the file.
     let status = item["status"].as_str();
     let exit = item["exit_code"].as_i64();

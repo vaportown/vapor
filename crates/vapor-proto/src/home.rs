@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=1` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=2` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -15,8 +15,9 @@ use crate::settings::{Quality, Setting, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Raise this when an earlier screen could not read a new feed.
-pub const FORMAT: u32 = 1;
+/// Raise this when an earlier screen could not read a new feed, and in each release that changes
+/// the screen: one that is open changes to the new program only when the daemon refuses its format.
+pub const FORMAT: u32 = 2;
 pub const FEED: &str = "/v1/home/feed";
 pub const ACT: &str = "/v1/home/act";
 /// A request may name the process that sends it, so that the daemon needn't search all of
@@ -418,6 +419,9 @@ pub struct Session {
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Its client started with Ultra. Nobody reports a change that the person makes there later.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ultra: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<crate::dispatch::Launched>,
     pub folder: String,
@@ -530,6 +534,19 @@ pub enum Changing {
     Reopening,
 }
 
+/// Body of `PUT /v1/sessions/{id}/sight`: what a client says on its own terminal about its work
+/// and writes into no record. The wrapper sees it there. It is for the session's live line, and
+/// is never stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sight {
+    /// How many agents, commands, and tasks run beside the turn.
+    pub beside: u32,
+    /// The program that runs right now, such as `cargo test`, without what it was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runs: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullState {
@@ -537,6 +554,8 @@ pub enum PullState {
     /// Its checks passed, and the merge or a review is still to come.
     Ready,
     Failed,
+    /// It can't merge into its branch as it is.
+    Conflicting,
     Merged,
     ClosedUnmerged,
 }
@@ -662,6 +681,10 @@ pub struct Need {
     /// one key away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub care: bool,
+    /// An agent wrote this request for leave itself, so Vapor couldn't check what it allows. No
+    /// answer is chosen beforehand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchecked: bool,
     /// It is about something that went wrong.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
@@ -1556,6 +1579,7 @@ mod tests {
             launch: None,
             cut_off: false,
             uses_current_settings: false,
+            ultra: false,
             branch: None,
         }
     }
@@ -1784,7 +1808,7 @@ mod tests {
             Live::Beside(12),
         ];
         assert_eq!(home.live("s0"), lines);
-        let moves = [Live::Changing(Changing::Login("claude:tal".into()))];
+        let moves = [Live::Changing(Changing::Login("claude:work".into()))];
         assert_eq!(home.live("s5"), moves);
         assert_eq!(home.live("s6"), [Live::Changing(Changing::Compacting)]);
         assert_eq!(home.live("s7"), [Live::Changing(Changing::Reopening)]);

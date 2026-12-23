@@ -78,7 +78,7 @@ An older host can omit the deadline. In that case, an updated wrapper can limit 
 
 ### Delivery readiness states
 
-The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open.
+The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open. A prompt that Claude Code suggests in an empty composer isn’t a draft, and the message takes its place.
 
 | Reported state | Delivery |
 | --- | --- |

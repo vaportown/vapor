@@ -19,6 +19,7 @@ fn week(now: Secs, days: [u32; 7]) -> Week {
             (u128::from(days[ago]) * FUEL, ends)
         }),
         at_least: false,
+        unsure: false,
         utc_offset: 0,
     }
 }
@@ -71,7 +72,8 @@ impl Bed {
     /// The person or the chat sets another limit, as the store does.
     fn sets(&mut self, limit: Option<u32>) {
         self.mission.limit = limit;
-        self.write(Author::Person, EntryKind::Decision, "Changed the limit.");
+        let words = limit.map_or(Limit::Off, Limit::Fuel).logged();
+        self.write(Author::Person, EntryKind::Decision, &words);
         self.look();
     }
 
@@ -266,6 +268,18 @@ fn an_answer_never_undoes_what_the_person_decided_after_it() {
     bed.sets(Some(600));
     assert_eq!(bed.mission.limit, Some(600));
 
+    // An answer that would raise the newer limit is older all the same.
+    for answer in ["Raise it to 1,000", "Take the limit away", "Wait"] {
+        let mut bed = Bed::full();
+        bed.choose(LIMIT, answer);
+        bed.sets(Some(600));
+        let limit = &bed.manager.limit;
+        assert_eq!((bed.mission.limit, limit.waits_at), (Some(600), None));
+        bed.choose(LIMIT, "Raise it to 1,000");
+        bed.look();
+        assert_eq!(bed.mission.limit, Some(1_000));
+    }
+
     let answers: [fn(&mut Bed); 2] = [
         |bed| bed.choose(LIMIT, "Raise it to 1,000"),
         |bed| bed.typed("1,000"),
@@ -398,6 +412,11 @@ fn only_what_is_known_counts_towards_the_limit() {
     bed.seen.week = Some(week);
     bed.wait(HOUR);
     assert!(!bed.holds() && bed.asks.is_empty());
+    // Less than a whole fuel is still missing.
+    week.days[0].0 += FUEL - 1;
+    bed.seen.week = Some(week);
+    bed.wait(HOUR);
+    assert!(!bed.holds() && bed.asks.is_empty());
     week.days[0].0 += 1;
     bed.seen.week = Some(week);
     bed.wait(HOUR);
@@ -415,10 +434,104 @@ fn a_mission_waits_for_the_first_count_after_a_restart() {
     assert!(bed.holds());
     assert_eq!((bed.todo(), bed.asks.len()), (Vec::new(), 1));
 
+    // It may have reached its limit right before, also when a start was planned already.
     let mut bed = Bed::limited();
-    bed.seen.week = None;
     bed.act(Author::Chat, start("Do more.")).unwrap();
     assert!(bed.starts("w3"));
+    let week = bed.seen.week.take();
+    bed.look();
+    assert_eq!(bed.todo(), []);
+    bed.act(Author::Chat, start("Do that, too.")).unwrap();
+    bed.act(Author::Chat, tell("w2", "Go on.")).unwrap();
+    bed.look();
+    assert_eq!((bed.todo(), bed.asks.len()), (Vec::new(), 0));
+    bed.seen.week = week;
+    bed.look();
+    assert!(bed.starts("w3") && bed.starts("w4") && bed.types_into(W2));
+
+    // Without a limit there is nothing to wait for.
+    let mut bed = Bed::limited();
+    (bed.mission.limit, bed.seen.week) = (None, None);
+    bed.act(Author::Chat, start("Do more.")).unwrap();
+    assert!(bed.starts("w3"));
+}
+
+// Trail can be silent for long, and a price that nobody knows stops no mission by itself.
+#[test]
+fn without_prices_only_what_held_a_mission_before_holds_it() {
+    let unsure = |now| Week {
+        at_least: true,
+        unsure: true,
+        ..week(now, [0; 7])
+    };
+    let mut bed = Bed::limited();
+    bed.seen.week = Some(unsure(bed.now));
+    bed.act(Author::Chat, start("Do more.")).unwrap();
+    assert!(bed.starts("w3"));
+
+    let mut bed = Bed::full();
+    bed.seen.week = Some(unsure(bed.now));
+    bed.wait(HOUR);
+    assert!(bed.holds());
+    // The person's word counts all the same.
+    bed.sets(Some(400));
+    assert!(bed.holds());
+    bed.chooses("Raise it to 1,000");
+    assert_eq!((bed.mission.limit, bed.holds()), (Some(1_000), false));
+
+    // So does the day that the question named.
+    let mut bed = Bed::full();
+    let until = bed.manager.limit.full.unwrap().until;
+    bed.seen.week = Some(unsure(until - 1));
+    bed.wait(until - bed.now - 1);
+    assert!(bed.holds());
+    bed.wait(1);
+    assert!(!bed.holds());
+}
+
+#[test]
+fn a_limit_is_a_clear_number() {
+    for (words, fuel) in [
+        ("500", 500),
+        (" 1500 ", 1_500),
+        ("1,500", 1_500),
+        ("12,500", 12_500),
+        ("1,234,567", 1_234_567),
+    ] {
+        assert_eq!(Limit::read(words), Some(fuel), "{words}");
+        assert_eq!(unclear("mission/m-1/ask/fuel-limit", words), None);
+    }
+    for words in [
+        "10,5",
+        "1,50",
+        "1500,000",
+        "0,500",
+        ",500",
+        "500,",
+        "1,,500",
+        "10.5",
+        "1.000",
+        "0",
+        "+5",
+        "-5",
+        "$5",
+        "4294967296",
+        "1 000",
+    ] {
+        assert_eq!(Limit::read(words), None, "{words}");
+        let say = unclear("mission/m-1/ask/fuel-limit", words);
+        assert!(
+            say.is_some_and(|say| say.contains("whole number")),
+            "{words}"
+        );
+    }
+    assert_eq!(Limit::read(""), None);
+    // The manager reads an answer in words, and other questions take any answer.
+    assert_eq!(
+        unclear("mission/m-1/ask/fuel-limit", "Go on until 5 pm."),
+        None
+    );
+    assert_eq!(unclear("mission/m-1/ask/size", "10,5"), None);
 }
 
 #[test]
@@ -522,13 +635,15 @@ proptest! {
     fn a_mission_goes_on_at_the_first_midnight_that_leaves_room(
         limit in 1..2_000_u32,
         days in prop::array::uniform7(0..700_u32),
+        part in 0..FUEL,
     ) {
-        let week = week(T0, days);
+        let mut week = week(T0, days);
+        week.days[0].0 += part;
         let after = |at: Secs| {
             let left = week.days.iter().filter(|(_, ends)| *ends > at);
-            left.map(|(used, _)| used).sum::<u128>().div_ceil(FUEL)
+            left.map(|(used, _)| used).sum::<u128>()
         };
-        let limit_parts = u128::from(limit);
+        let limit_parts = u128::from(limit) * FUEL;
         match week.until(limit) {
             None => prop_assert!(after(T0) < limit_parts),
             Some(until) => {

@@ -38,7 +38,7 @@ def away_and_back(home):
     home.check(not again and {c["pid"] for c in home.clients()} == pids, f"a client was started again: {again}")
     me.tap("Allow once")
     until(lambda: any(r["client"] == "codex" and r["step"] == "say" for r in home.calls("step")), "the answer doesn't arrive after the daemon came back", 20)
-    me.misses("rm -rf build")
+    me.misses("rm -rf build", cols=54)
     home.check(len(home.calls("answered")) + sum(bool(r["allow"]) for r in home.calls("hook")) == 1, "the request got more than one answer")
     me.key("enter")
     home.client("Write the notes")
@@ -81,7 +81,7 @@ def asked_while_away(home):
     home.check(sorted(answers) == ["claude", "codex"], f"the clients got these answers: {answers}")
 
 
-@journey("approvals.judge", "queue.answer-once", limit=120, new=True)
+@journey("approvals.judge", "queue.answer-once", limit=120)
 def allowed_while_away(home):
     """The person allows a request while the daemon is away. Claude Code's hook still waits, and no judge gets the request."""
     home.login("claude")

@@ -15,7 +15,7 @@ use crate::fit::{self, Token};
 use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Key, Line, Part, Piece, Stick,
-    Tap, Then, Tone, Which, age, cut, wrap,
+    Tap, Then, Tone, Which, age, wrap,
 };
 use crate::voice::{State, Voice};
 use serde_json::Value;
@@ -23,8 +23,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
-    Answer, Client, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal,
-    Reply, Secs, Session, SessionState,
+    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal, Reply,
+    Secs, Session, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -72,7 +72,7 @@ pub struct Queue {
     at: Option<(String, String)>,
     index: usize,
     /// Which of the item's choices is highlighted, once the person has moved.
-    on: Option<usize>,
+    on: Option<Choice>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
     /// The person reads the item by itself. This is the row with the highlight, or the number
@@ -105,6 +105,8 @@ pub struct Queue {
     spoken: Option<(String, String)>,
     /// Why nothing listens any more, until the next key.
     unheard: Option<String>,
+    /// The field has words that nobody confirmed, and the screen doesn't know it so far.
+    misheard: bool,
     /// An answer that goes out by itself, because Enter was pressed before its last words came.
     wish: Option<HomeRequest>,
 }
@@ -114,7 +116,7 @@ pub struct Queue {
 struct Place {
     version: (String, String),
     from: String,
-    on: Option<usize>,
+    choice: Option<Choice>,
     page: Option<(usize, u16)>,
     writing: bool,
     open: bool,
@@ -135,7 +137,7 @@ struct Sent {
 }
 
 /// What the person can do with an item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Choice {
     /// Reads the request by itself. It has so many rows.
     ShowAll(usize),
@@ -149,6 +151,13 @@ enum Choice {
     Open,
 }
 
+impl Choice {
+    /// Another width gives a request another number of rows.
+    fn is(self, other: Self) -> bool {
+        self == other || matches!((self, other), (Self::ShowAll(_), Self::ShowAll(_)))
+    }
+}
+
 /// An item as it is on screen.
 struct Shown<'a> {
     need: &'a Need,
@@ -157,7 +166,8 @@ struct Shown<'a> {
     /// Only the first rows of it stand here.
     cut: bool,
     choices: Vec<Choice>,
-    /// The highlighted choice. An item that needs care has none until the person moves.
+    /// The highlighted choice. An item that needs care has none until the person moves, and so
+    /// has one that Vapor couldn't check.
     on: Option<usize>,
 }
 
@@ -496,26 +506,11 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
     logins.find(|login| session.login.as_ref() == Some(&login.id))
 }
 
-/// The client and the login in a few letters, such as `Cdx·ann`.
-fn who(need: &Need, home: &Home) -> Token {
-    let client = need.client.map_or("", |client| match client {
-        Client::Claude => "Cld",
-        Client::Codex => "Cdx",
-        Client::Antigravity => "Agy",
-        Client::OpenCode => "Opn",
-    });
-    // An earlier daemon sends no code.
-    let code = login(need, home).map(|login| match &*login.code {
-        "" => cut(login.name.split('@').next().unwrap_or_default(), 6),
-        code => code.to_owned(),
-    });
-    match code {
-        Some(code) => {
-            let word = Token::new(Tone::Dim, format!("{client}·{code}"));
-            word.or(3, code).or(5, "")
-        }
-        None => Token::new(Tone::Dim, client).or(5, ""),
-    }
+/// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
+fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
+    let account = |client| tiles::account(client, login(need, home), cx);
+    let nobody = || [Token::none(), Token::none()];
+    need.client.map_or_else(nobody, account)
 }
 
 /// How long an item has waited, or when its asker stops waiting. The cells are those of the
@@ -534,15 +529,16 @@ fn wait(need: &Need, now: Secs) -> (Piece, usize) {
 }
 
 /// The first row of an item: its sign, these words, and at the right who asks and for how long.
-fn title(need: &Need, words: Vec<Token>, who: Token, cx: &Cx) -> Line {
+fn title(need: &Need, words: Vec<Token>, who: [Token; 2], cx: &Cx) -> Line {
     let (wait, most) = wait(need, cx.now);
     let spare = most.saturating_sub(wait.width());
     let width = usize::from(cx.width + INDENT).saturating_sub(spare);
     let left = std::iter::once(Token::of(sign(need))).chain(words);
+    let right = who.into_iter().chain([Token::of(wait)]);
     Line {
         key: key(need),
         tap: Some(item(need)),
-        ..fit::line(left.collect(), vec![who, Token::of(wait)], width as u16)
+        ..fit::line(left.collect(), right.collect(), width as u16)
     }
 }
 
@@ -558,7 +554,7 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     let words = Token::title(Tone::Title, &need.from, least(need, cx)).gap(" ");
     let mut lines = vec![Line {
         asks: true,
-        ..title(need, vec![words], who(need, home), cx)
+        ..title(need, vec![words], who(need, home, cx), cx)
     }];
     let cut = lines[0].left.iter_mut().find_map(|piece| match piece {
         Piece::Text { text, tone, .. } if *tone == Tone::Title => Some(text),
@@ -579,11 +575,15 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
 /// An item that isn't open: its title, and its first words where there is room.
 fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
     let first = need.text.lines().next().unwrap_or_default();
+    // A sentence about a login begins with its name, which stands there already.
+    let rest = first.strip_prefix(&*need.from);
+    let rest = rest.filter(|rest| need.session.is_none() && rest.starts_with(' '));
+    let first = rest.map_or(first, str::trim_start);
     let words = vec![
         Token::title(Tone::Text, &need.from, least(need, cx)).gap(" "),
         Token::title(Tone::Dim, first, first.width().min(8)).or(1, ""),
     ];
-    title(need, words, who(need, home), cx)
+    title(need, words, who(need, home, cx), cx)
 }
 
 /// A row of what an item says.
@@ -706,14 +706,21 @@ impl Queue {
         self.spoken.as_ref().is_some_and(|spoken| is(need, spoken))
     }
 
-    /// Enter was pressed, and the last words are on their way.
-    fn sends(&self) -> bool {
-        let now = self.voice.now();
-        now.is_some_and(|now| now.state == State::Finishing)
+    /// The place of the item when this is "Send" for an answer whose last words haven't come
+    /// yet, or whose failure nobody has seen. It waits for them, as Enter does. It says nothing
+    /// about a download.
+    fn sends_spoken(&self, tap: &Tap, home: &Home, cx: &Cx) -> Option<usize> {
+        let send = |need: &&Need| self.hears(need) && tap.0 == target(Choice::Send, need);
+        let asks = self
+            .voice
+            .now()
+            .is_some_and(|now| now.state == State::Asking);
+        let items = self.items(home, &under(cx));
+        items.iter().position(send).filter(|_| !asks)
     }
 
-    /// Closes the microphone, because the person goes on somewhere else. The words stay.
-    fn hush(&mut self) {
+    /// Ends the recording, because the person goes on in another way. The words stay.
+    fn stop(&mut self) {
         let spoken = self.spoken.as_ref();
         if let Some(field) = spoken.and_then(|spoken| self.written.get_mut(spoken)) {
             self.voice.stop(field);
@@ -735,8 +742,8 @@ impl Queue {
         self.spoken = None;
         match end {
             End::Over => {}
-            End::Failed(why) => self.unheard = Some(why),
-            End::Full => self.unheard = Some(FULL.into()),
+            End::Failed(why) => (self.unheard, self.misheard) = (Some(why), true),
+            End::Full(_) => (self.unheard, self.misheard) = (Some(FULL.into()), true),
             End::Send(_) => {
                 let at = self.at.clone();
                 let mut items = self.items(home, cx).into_iter();
@@ -849,9 +856,12 @@ impl Queue {
                 shown.choices = choices(need, Some(long));
             }
         }
-        let first = (!need.care || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
-        let last = shown.choices.len() - 1;
-        shown.on = self.on.map(|on| on.min(last)).or(first);
+        let free = !need.care && !need.unchecked;
+        let first = (free || !matches!(shown.choices[0], Choice::Answer(_))).then_some(0);
+        // Another width can offer other choices, and then the same place is another answer.
+        let mut places = shown.choices.iter();
+        let on = self.on.and_then(|on| places.position(|c| c.is(on)));
+        shown.on = on.or(first);
         shown
     }
 
@@ -1347,6 +1357,8 @@ impl Part for Queue {
         let [speak, cancel, send] = KEYS.map(|(name, _)| name.to_owned());
         let right = match self.voice.now().filter(|_| self.hears(need)) {
             Some(now) => {
+                // In a low pane the heading with this sign can be out of view.
+                left = self.voice.head(&now);
                 let taps = Taps {
                     speak,
                     cancel,
@@ -1377,7 +1389,8 @@ impl Part for Queue {
         let title = Token::title(Tone::Title, &need.from, least);
         let wait = Token::of(wait(need, cx.now).0);
         let head = Head::about(sign(need), vec![title]);
-        Some(head.right(vec![who(need, home), wait]))
+        let right = who(need, home, cx).into_iter().chain([wait]);
+        Some(head.right(right.collect()))
     }
 
     fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -1447,12 +1460,17 @@ impl Part for Queue {
             }
             return Did::Done;
         }
+        let spoke = self.spoken.is_some();
         if self.hear(home, cx) {
             // The answer has just gone out, and the key was meant for what stood here before.
             return match key.letter() {
                 Some(_) => Did::Pass,
                 None => Did::Done,
             };
+        }
+        // Nobody confirmed the last words, and the person hasn't seen that yet.
+        if spoke && self.unheard.is_some() && key.code == Code::Enter {
+            return Did::Done;
         }
         let items = self.items(home, cx);
         let index = self.current(&items);
@@ -1469,13 +1487,15 @@ impl Part for Queue {
             self.stand(index, home, cx);
         }
         self.unheard = None;
+        let sends = self.hears(need) && self.voice.sends();
         if self.hears(need) {
             // After Enter only the last words are missing, so a letter isn't one of them.
-            if key.letter().is_some() && self.sends() {
+            if sends && key.letter().is_some() {
                 return Did::Pass;
             }
+            let moves = sends && matches!(key.code, Code::Up | Code::Down);
             let field = self.written.entry(version(need)).or_default();
-            if self.voice.key(key, field) {
+            if !moves && self.voice.key(key, field) {
                 if !self.voice.is_open() {
                     self.spoken = None;
                 }
@@ -1484,7 +1504,7 @@ impl Part for Queue {
         }
         let shown = self.shown(need, home, cx);
         let chooses = self.can_choose(&shown, cx);
-        if chooses && shown.choice() == Some(Choice::Write) {
+        if chooses && shown.choice() == Some(Choice::Write) && !sends {
             // Someone who moved to "Other…" and types means the answer, and so does a voice.
             let speaks = key == Key::plain(Code::F2) && self.voice.hears();
             let starts = need.reply != Reply::Text && (key.letter().is_some() || speaks);
@@ -1525,7 +1545,7 @@ impl Part for Queue {
             return Did::Letter(Some(then));
         }
         let last = shown.choices.len() - 1;
-        let to = |on: usize| (Some(on.min(last)), false);
+        let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
         let before = shown.on.map_or(0, |on| on.saturating_sub(1));
         match (key.code, self.reads(&shown, cx)) {
             // The loop holds back Enter alone while an item is new, so no other key may do this.
@@ -1561,9 +1581,21 @@ impl Part for Queue {
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
         if let Some((_, code)) = KEYS.iter().find(|(name, _)| tap.0 == *name) {
+            // A key in the same moment can have moved the highlight to an item that nobody read.
+            let items = self.items(home, &under(cx));
+            let here = items.get(self.current(&items));
+            if *code == Code::Enter && !here.is_some_and(|need| self.hears(need)) {
+                return Did::Done;
+            }
             return self.key(Key::plain(*code), home, cx);
         }
-        self.hush();
+        if let Some(index) = self.sends_spoken(tap, home, cx) {
+            if !self.is_at(self.items(home, &under(cx))[index]) {
+                self.stand(index, home, &under(cx));
+            }
+            return self.key(Key::plain(Code::Enter), home, cx);
+        }
+        self.stop();
         if self.finished().is_some() {
             if tap.0 == CLOSE_FINISHED {
                 return self.key(Key::plain(Code::Esc), home, cx);
@@ -1599,7 +1631,7 @@ impl Part for Queue {
             if self.page.is_some() {
                 self.page = Some((shown.text.len(), cx.width));
             }
-            self.on = Some(on);
+            self.on = Some(shown.choices[on]);
             // A tap opens the field, and only Enter sends what is in it.
             self.writing = shown.choices[on] == Choice::Write;
             if self.writing {
@@ -1612,10 +1644,12 @@ impl Part for Queue {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        if KEYS.iter().any(|(name, _)| tap.0 == *name) {
+        // These do what a key does, and the recording may go on.
+        if KEYS.iter().any(|(name, _)| tap.0 == *name) || self.sends_spoken(tap, home, cx).is_some()
+        {
             return self.tap(tap, home, cx);
         }
-        self.hush();
+        self.stop();
         let drawn = Cx {
             rows: WRITTEN,
             ..under(cx)
@@ -1635,13 +1669,15 @@ impl Part for Queue {
             let Some(place) = tap.0.strip_suffix(&own) else {
                 continue;
             };
+            if self.hears(need) && self.voice.sends() {
+                return Did::Done;
+            }
             let field = self.written.entry(version(need)).or_default();
             if field.tap(&Tap(place.into()), cell, &drawn) {
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
                 }
-                let choices = self.shown(need, home, &under(cx)).choices;
-                self.on = choices.iter().position(|c| *c == Choice::Write);
+                self.on = Some(Choice::Write);
                 self.writing = true;
                 return Did::Done;
             }
@@ -1666,10 +1702,10 @@ impl Part for Queue {
         let shown = self.shown(need, home, cx);
         let on = shown.choice() == Some(Choice::Write) && self.can_choose(&shown, cx);
         let takes = self.writing || need.reply != Reply::Text;
-        if !on || !takes || self.sends() {
+        if !on || !takes || self.voice.sends() {
             return Did::Pass;
         }
-        self.hush();
+        self.stop();
         self.writing = true;
         self.written.entry(version(need)).or_default().paste(text);
         Did::Done
@@ -1686,7 +1722,7 @@ impl Part for Queue {
     }
 
     fn leave(&mut self) {
-        self.hush();
+        self.stop();
         (self.at, self.index, self.on, self.page) = (None, 0, None, None);
         self.writing = false;
     }
@@ -1708,15 +1744,43 @@ impl Part for Queue {
         self.voice.is_open()
     }
 
+    fn hush(&mut self) -> bool {
+        let spoken = self.spoken.as_ref();
+        let field = spoken.and_then(|spoken| self.written.get_mut(spoken));
+        field.is_some_and(|field| self.voice.hush(field))
+    }
+
+    fn interrupt(&mut self, key: Key) -> bool {
+        let spoken = self.spoken.as_ref();
+        let field = spoken.and_then(|spoken| self.written.get_mut(spoken));
+        let taken = field.is_some_and(|field| self.voice.key(key, field));
+        if !self.voice.is_open() {
+            self.spoken = None;
+        }
+        taken
+    }
+
+    fn misheard(&mut self) -> bool {
+        std::mem::take(&mut self.misheard)
+    }
+
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
         self.wish.take()
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
         self.hear(home, &under(cx));
+        // The highlight went on before the microphone was open.
+        if !cx.focused {
+            self.hush();
+        }
         let needs = &home.needs;
         self.ends = needs.iter().filter_map(|need| need.until).collect();
-        self.later.retain(|v| needs.iter().any(|n| is(n, v)));
+        // Once the daemon has them last too, its order counts, with what other screens put off.
+        let here = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        let last: Vec<_> = needs.iter().rev().take_while(here).map(version).collect();
+        self.later
+            .retain(|v| !last.contains(v) && needs.iter().any(|n| is(n, v)));
         self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
         let is_of = |need: &Need, rows: &str| {
             let width = rows.strip_prefix(&key(need));
@@ -1861,7 +1925,7 @@ impl Part for Queue {
             .map(|at| Place {
                 version: at.clone(),
                 from: self.from.clone(),
-                on: self.on,
+                choice: self.on,
                 page: self.page,
                 writing: self.writing,
                 open: self.open,
@@ -1884,7 +1948,7 @@ impl Part for Queue {
             if let Ok(place) = serde_json::from_value::<Place>(saved["place"].take()) {
                 self.at = Some(place.version);
                 self.from = place.from;
-                self.on = place.on;
+                self.on = place.choice;
                 self.page = place.page;
                 self.writing = place.writing;
                 self.open = place.open;

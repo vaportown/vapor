@@ -176,6 +176,7 @@ impl Mission {
         missions::Week {
             days: [0, 1, 2, 3, 4, 5, 6].map(day),
             at_least: false,
+            unsure: false,
             utc_offset: 0,
         }
     }
@@ -1569,7 +1570,7 @@ fn a_jumping_clock_cannot_refill_the_mission_budget() -> Result<(), String> {
     Ok(())
 }
 
-// [missions.next-check] [missions.start-once]
+// [missions.wait] [missions.start-once]
 #[test]
 fn a_week_of_trouble_stops_no_mission_and_starts_nothing_twice() {
     let weeks: Vec<_> = std::thread::scope(|scope| {

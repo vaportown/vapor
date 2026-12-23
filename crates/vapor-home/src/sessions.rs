@@ -16,7 +16,7 @@ use crate::find::Chapters;
 use crate::fit::Token;
 use crate::tiles;
 use crate::view::{
-    Code, Cx, Did, Foot, From, Head, Key, Line, Part, Tap, Then, Tiles, Tone, Which,
+    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Tap, Then, Tiles, Tone, Which,
 };
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -173,6 +173,15 @@ const fn does(session: &Session) -> &'static str {
     }
 }
 
+/// The key of the group that a session stands in.
+fn around(sections: &[Section], id: &str) -> Option<String> {
+    let has = |section: &&Section| section.sessions.iter().any(|session| session.id == id);
+    sections
+        .iter()
+        .find(has)
+        .map(|section| section.head.clone())
+}
+
 /// Opens the pane of a session, and brings a closed one back.
 fn open(home: &Home, id: &str) -> Did {
     match home.session(id) {
@@ -220,6 +229,11 @@ impl Sessions {
         Chapters::of(home.chapters.iter().chain(&self.closed_chapters))
     }
 
+    fn has_chapters(&self, id: &str, home: &Home) -> bool {
+        let mut all = home.chapters.iter().chain(&self.closed_chapters);
+        all.any(|chapter| chapter.session == id)
+    }
+
     /// The best match first, and then the newest.
     fn sort(&self, sessions: &mut [&Session]) {
         sessions.sort_by_key(|session| {
@@ -254,22 +268,29 @@ impl Sessions {
         if self.by_time {
             self.sort(&mut inside);
         } else {
-            inside.sort_by_key(|&session| place(home, session));
+            inside.sort_by_cached_key(|&session| place(home, session));
         }
+        // Each key asks for the sections, so this makes one text for each group and none for
+        // each session.
         let mut sections: Vec<Section> = Vec::new();
         for session in inside {
-            let (head, name) = if self.by_time {
-                (String::new(), "")
-            } else {
-                (format!("in {}", group(session)), group_name(home, session))
+            let same = |section: &&mut Section| {
+                self.by_time || group(section.sessions[0]) == group(session)
             };
-            match sections.iter_mut().find(|section| section.head == head) {
+            match sections.iter_mut().find(same) {
                 Some(section) => section.sessions.push(session),
-                None => sections.push(Section {
-                    head,
-                    name,
-                    sessions: vec![session],
-                }),
+                None => {
+                    let (head, name) = if self.by_time {
+                        (String::new(), "")
+                    } else {
+                        (format!("in {}", group(session)), group_name(home, session))
+                    };
+                    sections.push(Section {
+                        head,
+                        name,
+                        sessions: vec![session],
+                    });
+                }
             }
         }
         for (head, name, mut sessions) in [(OUTSIDE, "Outside Rex", outside), ("", "", closed)] {
@@ -393,7 +414,7 @@ impl Sessions {
 
 impl Sessions {
     fn items(&self, home: &Home, cx: &Cx) -> Vec<Item> {
-        let rows = self.rows(home, cx).into_iter();
+        let rows = self.places(home, cx).into_iter();
         rows.filter_map(|(item, _)| item).collect()
     }
 
@@ -427,7 +448,7 @@ impl Sessions {
     fn follow(&mut self, home: &Home, cx: &Cx) {
         if !self.open && !cx.tiles {
             let room = usize::from(cx.room.unwrap_or_default());
-            self.top = rows::top(&self.rows(home, cx), room, self.top);
+            self.top = rows::top(&self.places(home, cx), room, self.top);
         }
     }
 
@@ -639,7 +660,7 @@ impl Sessions {
             }
             (Code::Enter, Item::Count) if !self.open => self.start(home, cx),
             (Code::Right, Item::Session(id)) => {
-                if self.chapters(home).get(&id).is_empty() {
+                if !self.has_chapters(&id, home) {
                     return Did::And(Then::Say("This session has no chapters so far.".into()));
                 }
                 self.told.insert(id);
@@ -661,15 +682,25 @@ impl Sessions {
     /// Folds the group of a session, where the list names the groups.
     fn fold_around(&mut self, id: &str, home: &Home, cx: &Cx) {
         let sections = self.sections(home);
-        let has = |section: &&Section| section.sessions.iter().any(|session| session.id == id);
         let named = sections.iter().filter(|section| section.head != OUTSIDE);
         let several = named.count() > 1;
-        let around = sections
-            .iter()
-            .find(has)
-            .map(|section| section.head.clone());
+        let around = around(&sections, id);
         if let Some(head) = around.filter(|head| head == OUTSIDE || several && !head.is_empty()) {
             self.press_head(&head, home, cx);
+        }
+    }
+
+    /// Opens the chapters of a session, or closes them, after a tap. The preview can be about a
+    /// session in a folded group.
+    fn turn_chapters(&mut self, id: &str, home: &Home) {
+        self.at = Item::Session(id.into());
+        if self.told.remove(id) {
+            return;
+        }
+        self.told.insert(id.into());
+        let around = around(&self.sections(home), id);
+        if let Some(head) = around.filter(|head| self.folded(head)) {
+            self.turn(&head);
         }
     }
 
@@ -711,19 +742,36 @@ impl Part for Sessions {
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         let enter = |does: &str| vec![Token::new(Tone::Dim, format!("Enter {does}")).or(9, "↵")];
-        let say = |words: &str| vec![Token::title(Tone::Dim, words, 8)];
+        // Everything else gives way before a cell of these words does.
+        let whole = |tone, words: &str| {
+            let room = usize::from(cx.width).saturating_sub(3);
+            Token::title(tone, words, words.width().min(room))
+        };
         let (left, right) = match &self.at {
-            Item::Session(id) => match self.all(home).find(|session| session.id == *id) {
-                Some(session) => (tiles::in_full(session, home, cx), enter(does(session))),
-                None => return Foot::default(),
-            },
+            Item::Session(id) => {
+                let Some(session) = self.all(home).find(|session| session.id == *id) else {
+                    return Foot::default();
+                };
+                let mut left = tiles::in_full(session, home, cx);
+                // Its row may have only the start of the title, and no preview has all of it.
+                if cx.beside.is_none() && session.title.width() > self.keeps(cx) {
+                    left.insert(0, whole(Tone::Text, &session.title));
+                }
+                (left, enter(does(session)))
+            }
             Item::Chapter(id, number) => {
                 let chapters = home.chapters.iter().chain(&self.closed_chapters);
                 let mut chapters = chapters.filter(|c| c.session == *id && c.number == *number);
-                let title = chapters.next().map_or("", |chapter| &chapter.title);
-                (say(title), enter("open"))
+                // A narrow row has only the title.
+                let words = chapters.next().map_or("", |c| match &*c.summary {
+                    "" => &c.title,
+                    summary => summary,
+                });
+                (vec![whole(Tone::Dim, words)], enter("open"))
             }
-            Item::Head(head) if head == GONE => (say("Closed sessions"), enter("show")),
+            Item::Head(head) if head == GONE => {
+                (vec![whole(Tone::Dim, "Closed sessions")], enter("show"))
+            }
             Item::Head(_) => (Vec::new(), enter("unfold")),
             Item::Count => (Vec::new(), enter("show them all")),
         };
@@ -755,7 +803,8 @@ impl Part for Sessions {
             }
             ("sort", _) => self.reorder(home, cx),
             ("head", head) => self.press_head(head, home, cx),
-            ("open", id) => {
+            ("chapters", id) if self.has_chapters(id, home) => self.turn_chapters(id, home),
+            ("open" | "chapters", id) => {
                 self.at = Item::Session(id.into());
                 did = open(home, id);
             }
@@ -852,6 +901,10 @@ impl Part for Sessions {
             }
             _ => Did::Done,
         }
+    }
+
+    fn preview_head(&self, key: &str, home: &Home, cx: &Cx) -> Option<Head> {
+        Some(tiles::heading(self.session_of(key, home)?, home, cx))
     }
 
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
