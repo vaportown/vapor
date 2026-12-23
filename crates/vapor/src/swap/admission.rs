@@ -290,8 +290,8 @@ pub(super) struct StartupRetry(u32);
 impl StartupRetry {
     #[cfg(test)]
     pub(super) const NONE: Self = Self(0);
-    /// How soon the first retry follows a client that ended at its start, or a pool that did
-    /// not answer.
+    /// How soon the first retry follows a client that ended at its start, a pool that did not
+    /// answer, or a conversation that changed.
     pub(super) const QUICK: Duration = Duration::from_secs(3);
 
     /// When to try again after a walk that missed a login for another reason than its limit.
@@ -309,7 +309,12 @@ impl StartupRetry {
         let before = self.0;
         self.0 = before.saturating_add(1);
         if before == 0
-            && any(|miss| matches!(miss, SwitchMiss::StartupFailed | SwitchMiss::NoAnswer))
+            && any(|miss| {
+                matches!(
+                    miss,
+                    SwitchMiss::StartupFailed | SwitchMiss::NoAnswer | SwitchMiss::Changed
+                )
+            })
             && !any(|miss| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
         {
             return Some(Self::QUICK);

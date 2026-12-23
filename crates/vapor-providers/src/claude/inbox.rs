@@ -113,6 +113,24 @@ impl Inbox {
         self.0
     }
 
+    /// What waits in the end, where `before` waited until more `rows` came in. The next client
+    /// opened the conversation with the first `copied` bytes of them, so it has the messages
+    /// that the agent was given there.
+    pub fn after(before: &[Waiting], rows: &str, copied: usize) -> Vec<Waiting> {
+        let mut inbox = Self(before.to_vec());
+        let mut read = 0;
+        for line in rows.split_inclusive('\n') {
+            read += line.len();
+            if let Ok(row) = serde_json::from_str(line) {
+                inbox.observe(&row);
+            }
+            if read <= copied {
+                inbox.0.retain(|message| !message.given);
+            }
+        }
+        inbox.0
+    }
+
     /// The messages that wait after `rows`, from the note that the follower ends them with.
     pub fn held(rows: &str) -> Vec<Waiting> {
         let mut inbox = Self::default();
@@ -217,6 +235,47 @@ mod tests {
         rows.push(queue("dequeue", ""));
         rows.push(user("Something else."));
         assert_eq!(waiting(&rows), [">Add a note."]);
+    }
+
+    /// The next client has a message once, whether it waited before the move, came with the
+    /// copy of the conversation, or came after it.
+    #[test]
+    fn a_message_that_came_during_a_move_is_missing_only_where_the_copy_lacks_it() {
+        let given = |text: &str| {
+            json!({"type": "user", "origin": {"kind": "peer"},
+                "message": {"role": "user", "content": text}})
+        };
+        let [first, second] = ["<agent-message>One.", "<agent-message>Two."];
+        let waits = |text: &str| Waiting {
+            text: text.into(),
+            typed: false,
+            given: false,
+        };
+        let refused = json!({"type": "assistant", "isApiErrorMessage": true});
+        let text =
+            |rows: &[Value]| -> String { rows.iter().map(|row| format!("{row}\n")).collect() };
+        let rows = [
+            queue("enqueue", second),
+            given(first),
+            given(second),
+            refused,
+        ];
+        let left = |copied: usize| -> Vec<String> {
+            let copied = text(&rows[..copied]).len();
+            (Inbox::after(&[waits(first)], &text(&rows), copied).into_iter())
+                .map(|message| message.text)
+                .collect()
+        };
+        assert_eq!(left(0), [first, second]);
+        assert_eq!(left(1), [first, second]);
+        assert_eq!(left(2), [second]);
+        assert_eq!(left(3), [""; 0]);
+        // In the queue it never reaches the next client by itself, however old it is.
+        let queued = text(&rows[..1]);
+        for copied in [0, queued.len()] {
+            let left = Inbox::after(&[waits(first)], &queued, copied);
+            assert_eq!(left, [waits(first), waits(second)]);
+        }
     }
 
     #[test]

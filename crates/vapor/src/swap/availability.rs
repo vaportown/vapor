@@ -1365,7 +1365,9 @@ mod tests {
     /// limit waits for its reset.
     #[test]
     fn a_login_with_room_is_tried_again_after_ever_longer_waits() {
-        use SwitchMiss::{Asks, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed};
+        use SwitchMiss::{
+            Asks, Changed, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed,
+        };
         let asks = Asks(StartQuestion::Hooks, "codex".into());
         let pace = Pace::default();
         let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
@@ -1375,10 +1377,11 @@ mod tests {
         let mut retry = StartupRetry::default();
         assert_eq!(retry.after(&[], pace), None);
         assert_eq!(retry.after(&misses(&[Limited, Limited]), pace), None);
-        // A client that ended by itself, or a pool that did not answer, gets one try at once.
+        // A client that ended by itself, a pool that did not answer, or a conversation that
+        // changed gets one try at once.
         let minutes = |n: u64| Some(Duration::from_secs(n * 60));
         let ended = misses(&[Limited, StartupFailed]);
-        for quick in [&ended, &misses(&[NoAnswer])] {
+        for quick in [&ended, &misses(&[NoAnswer]), &misses(&[Limited, Changed])] {
             let mut retry = StartupRetry::default();
             assert_eq!(retry.after(quick, pace), Some(StartupRetry::QUICK));
             assert_eq!(retry.after(quick, pace), minutes(2));

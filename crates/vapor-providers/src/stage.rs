@@ -52,12 +52,17 @@ impl TranscriptRevision {
 
 /// Evidence for one switch only. A length change cannot distinguish a
 /// normal append from a request edited in place. Seal the original bytes
-/// once per refusal, including the time spent waiting for a retry.
+/// before the next client starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchCheckpoint {
     original: TranscriptRevision,
-    prefix: Option<[u8; 32]>,
+    end: Option<[u8; 32]>,
 }
+
+/// How much of the end of a conversation is sealed. An edit before it moves these bytes,
+/// unless it keeps the length, and the next client reads the edited conversation anyway. The
+/// terminal waits for the digest, and that of 100 MB can take over half a second.
+const SEALED_END: u64 = 4 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptChange {
@@ -70,27 +75,28 @@ impl TranscriptRevision {
     pub fn for_switch(&self) -> SwitchCheckpoint {
         SwitchCheckpoint {
             original: self.clone(),
-            prefix: self.digest_prefix(self.watermark.byte_len),
+            end: self.digest_end(self.watermark.byte_len),
         }
     }
 
-    /// The digest of the first `len` bytes. Reading a long conversation takes a while, and the
-    /// client can add rows meanwhile. Any other change gives no digest.
-    fn digest_prefix(&self, len: u64) -> Option<[u8; 32]> {
-        let file = vapor_os::private_file::open_regular(&self.path).ok()?;
+    /// The digest of the last bytes before `len`. The client can add rows during the read. Any
+    /// other change gives no digest.
+    fn digest_end(&self, len: u64) -> Option<[u8; 32]> {
+        let from = len.saturating_sub(SEALED_END);
+        let mut file = vapor_os::private_file::open_regular(&self.path).ok()?;
+        file.seek(SeekFrom::Start(from)).ok()?;
         let mut digest = Sha256::new();
-        let read = io::copy(&mut file.take(len), &mut digest).ok()?;
+        let read = io::copy(&mut file.take(len - from), &mut digest).ok()?;
         let now = Self::read(&self.path).ok()?;
         let (before, after) = (&self.watermark, &now.watermark);
         let longer = after.inode == before.inode && after.byte_len > before.byte_len;
-        (read == len && (longer || now == *self)).then(|| digest.finalize().into())
+        (read == len - from && (longer || now == *self)).then(|| digest.finalize().into())
     }
 }
 
 impl SwitchCheckpoint {
-    /// Verify both sides of a possible append. A concurrent change during
-    /// either read, replacement, truncation or an unavailable prefix cannot
-    /// carry the previous refusal into another walk.
+    /// Verify both sides of a possible append. An edit during either read, replacement,
+    /// truncation or an unavailable end cannot carry the previous refusal into another walk.
     pub fn change(&self, provider: ProviderKind) -> TranscriptChange {
         let Ok(current) = TranscriptRevision::read(&self.original.path) else {
             return TranscriptChange::Rewritten;
@@ -105,6 +111,18 @@ impl SwitchCheckpoint {
         } else {
             change
         }
+    }
+
+    /// The messages that wait in the client, where `before` waited at the seal. The next client
+    /// opened the first `copied` bytes of the conversation.
+    pub fn waiting(
+        &self,
+        before: &[crate::claude::Waiting],
+        copied: u64,
+    ) -> Vec<crate::claude::Waiting> {
+        let copied = copied.saturating_sub(self.original.watermark.byte_len);
+        let rows = self.added().unwrap_or_default();
+        crate::claude::Inbox::after(before, &rows, copied as usize)
     }
 
     /// What the client wrote after the original's last byte, up to now.
@@ -124,8 +142,8 @@ impl SwitchCheckpoint {
         if current.path == self.original.path
             && current.watermark.inode == before.inode
             && current.watermark.byte_len >= before.byte_len
-            && self.prefix.is_some()
-            && current.digest_prefix(before.byte_len) == self.prefix
+            && self.end.is_some()
+            && current.digest_end(before.byte_len) == self.end
         {
             return if current.watermark.byte_len == before.byte_len {
                 TranscriptChange::Unchanged
@@ -1514,6 +1532,31 @@ mod tests {
             add(title);
             let change = checkpoint.change(ProviderKind::Claude);
             assert_eq!(change, TranscriptChange::Rewritten, "{edited}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_sealed_end_of_a_long_conversation_shows_an_edit_before_it() {
+        let dir = unique_temp_dir("long-log");
+        let path = dir.join("log.jsonl");
+        let row = |n: usize| format!("{{\"type\":\"ai-title\",\"aiTitle\":\"{n:0>1000}\"}}\n");
+        let rows: Vec<_> = (0..6_000).map(row).collect();
+        let whole = rows.concat();
+        assert!(whole.len() as u64 > SEALED_END + 1_000_000);
+        let added = row(7_000).repeat(2);
+        for (now, expected) in [
+            (format!("{whole}{added}"), TranscriptChange::Unchanged),
+            (rows[1..].concat() + &added, TranscriptChange::Rewritten),
+            (
+                whole.replace(&row(5_999), &row(8_000)) + &added,
+                TranscriptChange::Rewritten,
+            ),
+        ] {
+            fs::write(&path, &whole).unwrap();
+            let checkpoint = TranscriptRevision::read(&path).unwrap().for_switch();
+            fs::write(&path, now).unwrap();
+            assert_eq!(checkpoint.change(ProviderKind::Claude), expected);
         }
         fs::remove_dir_all(dir).unwrap();
     }
