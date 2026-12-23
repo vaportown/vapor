@@ -27,8 +27,8 @@ impl Place {
         DaemonState::new(Default::default(), Some(path), None).with_home_dir(dir.path().into())
     }
 
-    async fn login(&self, id: &str, provider: ProviderKind, readiness: AccountReadiness) {
-        let login = AccountRecord {
+    fn account(id: &str, provider: ProviderKind, readiness: AccountReadiness) -> AccountRecord {
+        AccountRecord {
             facets: Default::default(),
             id: AccountId(id.into()),
             label: id.into(),
@@ -41,19 +41,23 @@ impl Place {
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
-        };
+        }
+    }
+
+    async fn login(&self, id: &str, provider: ProviderKind, readiness: AccountReadiness) {
+        let login = Self::account(id, provider, readiness);
         self.1.upsert_account(login).await.unwrap();
     }
 
     /// Adds a Claude login that used this much of the week that ends then.
     async fn week(&self, id: &str, used: BasisPoints, until: Secs) {
-        self.login(id, ProviderKind::Claude, AccountReadiness::Ready)
-            .await;
-        let now = DaemonState::now_secs();
-        let mut logins = logins(&self.1, now).into_iter();
-        let mut login = logins.find(|l| l.id.0 == id).unwrap();
+        self.week_for(id, ProviderKind::Claude, used, until).await;
+    }
+
+    async fn week_for(&self, id: &str, provider: ProviderKind, used: BasisPoints, until: Secs) {
+        let mut login = Self::account(id, provider, AccountReadiness::Ready);
         login.usage = Some(UsageSnapshot {
-            observed_at_secs: now,
+            observed_at_secs: DaemonState::now_secs(),
             weekly: Some(QuotaWindow {
                 used,
                 resets_at_secs: Some(until),
@@ -234,14 +238,7 @@ async fn a_waiting_session_names_the_first_reset_it_can_use() {
     place.week("claude:b", BasisPoints::FULL, same).await;
     place.week("claude:c", BasisPoints::FULL, now + 60).await;
     place
-        .login(
-            "codex:a",
-            ProviderKind::Codex,
-            AccountReadiness::Limited {
-                resets_at_secs: Some(other),
-                reason: vapor_core::ranking::METER_LIMIT.into(),
-            },
-        )
+        .week_for("codex:a", ProviderKind::Codex, BasisPoints::FULL, other)
         .await;
     place.answers(&[
         ("claude:a", "opus", "claude-opus-5-6"),
@@ -249,6 +246,10 @@ async fn a_waiting_session_names_the_first_reset_it_can_use() {
         ("claude:c", "sonnet", "claude-sonnet-5-2"),
         ("codex:a", "sol", "gpt-6.2-sol"),
     ]);
+    assert_eq!(
+        Shelf::read(state).model(Family::Sol).unwrap().room,
+        Room::UsedUp { until: Some(other) }
+    );
     let mut waiting = task("waiting");
     waiting.model = Some("claude-opus-5-6".into());
     waiting.account_id = Some(AccountId("claude:a".into()));
