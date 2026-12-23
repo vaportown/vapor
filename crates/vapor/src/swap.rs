@@ -1349,6 +1349,10 @@ struct Launch {
     index_metadata: bool,
 }
 
+const MISSING_FOLDER: &str = "The session folder is unavailable. Restore it and try again.";
+const CHANGED_REQUEST: &str =
+    "The conversation changed during the switch. Check the original request before continuing.";
+
 impl LivePty {
     fn spawn(
         spec: &SpawnSpec,
@@ -1414,6 +1418,10 @@ impl LivePty {
         cmd.env_remove("OSC7577_TOKEN");
         cmd.env_remove(handover::HANDOVER_ENV);
 
+        // portable-pty substitutes the home folder if the requested directory is gone.
+        if !Path::new(&spec.cwd).is_dir() {
+            return Err(MISSING_FOLDER.into());
+        }
         // The first refusal can already be on disk when spawn returns.
         let started_at = SystemTime::now();
         let child = pair
@@ -4515,7 +4523,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     timing.rewritten();
                     timing.finish(&WalkOutcome::Withdrawn);
                     limit_check.note(RecoveryOutcome::Withdrawn, Instant::now());
-                    limit.stop_on_rewrite(
+                    limit.stop_switch(
+                        CHANGED_REQUEST,
                         router.enters() + active.enters_written.get(),
                         advisory_only,
                         &mut tracker,
@@ -4778,11 +4787,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     view = ScreenView::read(&active);
-                    if matches!(delivery, SwitchDelivery::Rewritten) {
-                        // Retire this refusal as well as its staged handoff.
-                        // A re-read could otherwise apply an old failure to
-                        // the edited request. A new turn releases the hold.
-                        limit.stop_on_rewrite(
+                    if let SwitchDelivery::Stopped(notice) = delivery {
+                        // Retire this refusal until a new turn releases the hold.
+                        limit.stop_switch(
+                            notice,
                             enters_before,
                             advisory_only,
                             &mut tracker,
@@ -6278,6 +6286,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::RequestReplacementLease { mut exclude } => {
+                    if !Path::new(&self.config.cwd).is_dir() {
+                        // All logins need the same folder. End the search and replace
+                        // the generic capacity notices with one explanation.
+                        let _ = rotation.step(RotationInput::NoAccountAvailable {
+                            now_secs: now_secs(),
+                            reason: MISSING_FOLDER.into(),
+                        });
+                        outcome = WalkOutcome::Withdrawn;
+                        delivered = SwitchDelivery::Stopped(MISSING_FOLDER);
+                        continue;
+                    }
                     timing.selecting();
                     let tried = exclude.clone();
                     for id in self.still_limited(now_secs()) {
@@ -6670,7 +6689,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         outcome = WalkOutcome::Withdrawn;
                         if rewritten && still_limited {
                             timing.rewritten();
-                            delivered = SwitchDelivery::Rewritten;
+                            delivered = SwitchDelivery::Stopped(CHANGED_REQUEST);
                         } else if (transcript_advanced && active.provider == ProviderKind::Codex)
                             || (still_limited && (agy_writer_appeared || agy_changed))
                         {
@@ -8181,8 +8200,8 @@ enum SwitchDelivery {
     },
     /// The original log changed while the replacement was starting.
     RecheckLog,
-    /// A same-size edit can change the request behind the same refusal.
-    Rewritten,
+    /// No other login can fix this refusal. Leave the original client in charge.
+    Stopped(&'static str),
     Other,
 }
 
@@ -15412,6 +15431,34 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             runner.transport.released.lock().unwrap().as_slice(),
             &[LeaseToken(7), LeaseToken(7)]
         );
+    }
+
+    #[test]
+    fn a_missing_session_folder_refuses_the_first_launch_and_returns_the_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        for file in [false, true] {
+            if file {
+                fs::write(&project, "").unwrap();
+            }
+            let store = LocalPoolStore::in_memory();
+            store
+                .upsert_account(codex_account("codex:a", "A", home.path(), false))
+                .unwrap();
+            let config = RunnerConfig::new(ProviderKind::Codex, project.to_string_lossy());
+            let private_home = home.path().to_string_lossy().into_owned();
+            let runner =
+                PtySessionRunner::new(config, store).with_spawn_customizer(move |_, mut spec| {
+                    spec.program = "/usr/bin/true".into();
+                    spec.env.push(("HOME".into(), private_home.clone()));
+                    spec
+                });
+            let pool = Arc::clone(&runner.transport);
+            let error = runner.run_with_writer(Vec::new(), None).unwrap_err();
+            assert!(error.contains("session folder"), "{error}");
+            assert_eq!(error.lines().count(), 1);
+            assert!(pool.snapshot().unwrap().leases.is_empty());
+        }
     }
 
     #[test]
