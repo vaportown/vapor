@@ -29,7 +29,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,9 +40,10 @@ use vapor_notify::{
 };
 use vapor_proto::{AttentionKind, TaskRecord, TaskState};
 use vapor_store::VaporStore;
-use vapor_store::notifications::{ListQuery, NotificationRow, Step, Write, fresh_id};
+use vapor_store::notifications::{ListQuery, NotificationRow, Step, StepReceipt, Write, fresh_id};
 
 use crate::events_v2::HostRule;
+use crate::home::needs;
 use crate::state::DaemonState;
 use crate::tokens::Writer;
 
@@ -74,6 +75,7 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 pub(crate) struct NotificationNotes {
     seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
     browser_retries: StdMutex<BTreeSet<String>>,
+    pub(crate) menus: needs::Menus,
 }
 
 impl NotificationNotes {
@@ -227,6 +229,7 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
     let mut seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
     if ended {
         seen.remove(&task.id);
+        notes.menus.forget(&task.id);
     } else {
         seen.insert(task.id.clone(), current);
     }
@@ -288,11 +291,47 @@ pub(crate) fn note_written(state: &DaemonState, db: &VaporStore) {
     wake_readers(state, db);
 }
 
-/// Tells log readers that the log grew.
+/// Tells log readers that the log grew, and the person's screen that the queue changed.
 pub(crate) fn wake_readers(state: &DaemonState, db: &VaporStore) {
     if let Ok(head) = db.event_head() {
         state.event_log().note_head(head);
     }
+    crate::home::touch(state);
+}
+
+/// Takes a step for the person, from Vapor's own screen.
+pub(crate) fn person_step(
+    state: &DaemonState,
+    db: &VaporStore,
+    row: &NotificationRow,
+    step: &Step,
+) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+    let w = write(state, None, PERSON, Trust::Internal);
+    take_step(state, db, w, row, step, Some(vapor_notify::TERMINAL))
+}
+
+/// Records a step, and passes an answer on to what waits for it.
+fn take_step(
+    state: &DaemonState,
+    db: &VaporStore,
+    w: Write<'_>,
+    row: &NotificationRow,
+    step: &Step,
+    surface: Option<&str>,
+) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+    let done = db.notification_step_receipt(w, &row.id, step, surface)?;
+    wake_readers(state, db);
+    if let Ok(Some(receipt)) = &done {
+        if row.life.resolution.is_none() {
+            note_mailbox_disposition(state, &receipt.response);
+        }
+        if let Step::Answer { given, .. } = step
+            && receipt.applied
+        {
+            crate::claude_login::answered(state, &row.key, &given.action);
+        }
+    }
+    Ok(done)
 }
 
 // Dispositions are durable. Notify the scheduler only for a Mission mailbox
@@ -415,6 +454,11 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/notifications/{id}", get(show))
         .route("/notifications/{id}/{verb}", get(wait).post(change))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        .merge(
+            Router::new()
+                .route("/permission-menu", post(needs::report))
+                .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
+        )
 }
 
 /// A refused request: its status and the body it carries.
@@ -482,10 +526,6 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
     };
     for (key, value) in pairs {
         match key {
-            "mailbox_for" if value == "mac" => query.mac_mailbox = true,
-            "before" if vapor_notify::form::record_id(value) => {
-                query.before = Some(value.to_owned())
-            }
             "all" if matches!(value, "" | "1" | "true") => query.all = true,
             "count_only" if matches!(value, "" | "1" | "true") => count_only = true,
             "session" if !value.is_empty() && value.len() <= 256 => {
@@ -504,35 +544,13 @@ async fn list(State(state): State<DaemonState>, RawQuery(raw): RawQuery) -> Resp
             }
         }
     }
-    if (query.before.is_some() && !query.mac_mailbox)
-        || (query.mac_mailbox
-            && (query.all || count_only || query.limit > vapor_notify::form::LIST_LIMIT))
-    {
-        return bad_request(
-            "mailbox pages use a limit of 1 to 32 with an optional previous notification",
-        )
-        .into_response();
-    }
     on_pool(state, move |_, db| {
         let count = db.needs_you_count().map_err(unavailable)?;
         if count_only {
             return Ok(json!({ "needs_you": count }));
         }
-        // Fetch one extra eligible row to determine whether another page exists.
-        let page_size = query.limit;
-        if query.mac_mailbox {
-            query.limit += 1;
-        }
-        let mut rows = db.notifications(&query).map_err(unavailable)?;
-        let has_more = rows.len() > page_size;
-        rows.truncate(page_size);
+        let rows = db.notifications(&query).map_err(unavailable)?;
         let views: Vec<_> = rows.iter().map(NotificationRow::view).collect();
-        if query.mac_mailbox {
-            let next_before = rows.last().filter(|_| has_more).map(|row| &row.id);
-            return Ok(
-                json!({ "notifications": views, "needs_you": count, "next_before": next_before }),
-            );
-        }
         Ok(json!({ "notifications": views, "needs_you": count }))
     })
     .await
@@ -804,8 +822,6 @@ fn refusal(refusal: Refusal) -> Refused {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChangeBody {
-    /// Versioned person submissions name the host that showed this request.
-    host_id: Option<String>,
     request_id: String,
     /// `snooze`: for how long.
     seconds: Option<u64>,
@@ -855,20 +871,13 @@ pub(crate) async fn change(
         if verb == "answer"
             && let Err(denied) = crate::connections::not_from_a_session(state, peer.map(|p| p.0.0))
         {
-            return Err(refuse(denied.into_response().status(), "answer from the local person's app"));
+            return Err(refuse(
+                denied.into_response().status(),
+                "only the person answers, from outside a session",
+            ));
         }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
-        if let Some(host) = &b.host_id {
-            if host != &state.host_id().0 {
-                return Err(refuse(StatusCode::FORBIDDEN, "the request belongs to another host"));
-            }
-            if verb != "answer" || b.seen_updated.is_none() {
-                return Err(bad_request("a host-bound answer names the version shown"));
-            }
-
-        }
         let row = found(db, &id)?;
-        let mut answered: Option<String> = None;
         let mut writer_id = PERSON.to_owned();
         let step = match verb.as_str() {
             "acknowledge" => Step::Acknowledge,
@@ -898,32 +907,17 @@ pub(crate) async fn change(
                 Step::Resolve(reason)
             }
             _ => {
-                answered = b.action.clone();
                 let given = Given {
                     action: b.action.ok_or_else(|| bad_request("an answer names its action"))?,
                     value: b.value,
                     text: b.text,
                 };
                 let path = row.content.request.as_ref().map(|r| r.answer_path);
-                if row.life.resolution.is_none() {
-                    match path {
-                        Some(AnswerPath::Mailbox) => {}
-                        Some(AnswerPath::None) | None => {
-                            return Err(refuse(
-                                StatusCode::CONFLICT,
-                                "Vapor has no safe way to deliver an answer to this request; open the session",
-                            ));
-                        }
-                        Some(other) => {
-                            return Err(refuse(
-                                StatusCode::CONFLICT,
-                                format!(
-                                    "this daemon cannot deliver an answer by {} yet; open the session",
-                                    other.as_str()
-                                ),
-                            ));
-                        }
-                    }
+                if row.life.resolution.is_none() && path != Some(AnswerPath::Mailbox) {
+                    return Err(refuse(
+                        StatusCode::CONFLICT,
+                        "Vapor has no safe way to deliver an answer to this request; open the session",
+                    ));
                 }
                 Step::Answer {
                     given,
@@ -937,21 +931,8 @@ pub(crate) async fn change(
             Trust::Internal
         };
         let w = write(state, Some(&b.request_id), &writer_id, trust);
-        let surface = b.host_id.as_ref().map(|_| "mac");
-        let done = db.notification_step_receipt(w, &id, &step, surface).map_err(unavailable)?;
-        wake_readers(state, db);
-        match done {
-            Ok(Some(receipt)) => {
-                if row.life.resolution.is_none() {
-                    note_mailbox_disposition(state, &receipt.response);
-                }
-                if let Some(action) = &answered
-                    && receipt.applied
-                {
-                    crate::claude_login::answered(state, &row.key, action);
-                }
-                Ok(receipt.response)
-            }
+        match take_step(state, db, w, &row, &step, None).map_err(unavailable)? {
+            Ok(Some(receipt)) => Ok(receipt.response),
             Ok(None) => Err(refuse(StatusCode::NOT_FOUND, "no such notification")),
             Err(other) => {
                 let mut refused = refusal(other);

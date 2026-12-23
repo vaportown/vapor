@@ -326,3 +326,45 @@ fn a_prompt_gives_a_short_title() {
         "{long}"
     );
 }
+
+#[test]
+fn a_daemon_brings_the_old_missions_over_when_it_opens_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vapor.db");
+    drop(VaporStore::open(&path, "host").unwrap());
+    let db = vapor_store::sqlite_ffi::SqliteConn::open_file(&path).unwrap();
+    let old = serde_json::json!({"mission": {
+        "id": "news", "status": "active", "goals": [],
+        "brief": {
+            "title": "The news", "cwd": "/src/books", "instructions": "Write the news.",
+            "wake": {"kind": "interval", "every_secs": 86_400, "next_at_secs": 4_000_000_000_u64},
+        },
+    }});
+    let sent = "INSERT INTO mission_records(id,host,project,data) VALUES('news','host','books',?1)";
+    db.execute(sent, &[old.to_string().into()]).unwrap();
+    let sent = "INSERT INTO mission_runs(id,host,mission_id,reserve,started,brief_generation,
+                    admission,launch_claimed,checkpoint,settled)
+                VALUES('run','host','news',1,1,1,'{}',1,'{\"result\":\"See t-1.\"}',1)";
+    db.execute(sent, &[]).unwrap();
+    let sent = "INSERT INTO plugin_forum__threads(id,project,title,status,created_by,hlc,
+                    created_at_secs,updated_at_secs)
+                VALUES('t-1','books','Page one','open','a','',1,1)";
+    db.execute(sent, &[]).unwrap();
+    drop(db);
+
+    let state = DaemonState::load_for_host(
+        Default::default(),
+        Some(dir.path().join("pool.json")),
+        None,
+        vapor_proto::HostId("host".into()),
+    )
+    .unwrap();
+    let list = read(&state, &[], &[]);
+    let [news] = list.as_slice() else {
+        panic!("{list:?}")
+    };
+    assert_eq!(news.title, "The news");
+    assert_eq!(news.state, MissionState::Resting);
+    assert_eq!(news.next_check, Some(4_000_000_000));
+    assert!(dir.path().join("missions/news/t-1.md").exists());
+}
