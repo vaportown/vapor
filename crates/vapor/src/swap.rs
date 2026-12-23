@@ -5692,7 +5692,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     );
                 }
                 let ready = approver.menu_takes_keys(now);
-                if let Some(key) = step.keys {
+                let again = || approver.press_again(now, frame, active.last_output, &active.modes);
+                if let Some(key) = step.keys.or_else(again) {
                     let mode = if !ready {
                         None
                     } else if active.settings.is_some() {
