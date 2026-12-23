@@ -49,7 +49,7 @@ impl FakeRex {
         let later = Self::new();
         let marks = |fake: &Self| marks_file(fake.home.path());
         fs::create_dir_all(marks(&later).parent().unwrap()).unwrap();
-        fs::copy(marks(self), marks(&later)).unwrap();
+        fs::write(marks(&later), fs::read(marks(self)).unwrap()).unwrap();
         later
     }
 
