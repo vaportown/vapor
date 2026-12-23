@@ -14,11 +14,8 @@ mod blocking;
 mod claude_login;
 mod connections;
 pub mod events_v2;
-mod field_memory;
 mod files;
 mod forge_client;
-mod forum_claims;
-mod forum_quotes;
 mod home;
 pub mod http;
 pub mod inbox;
@@ -79,8 +76,6 @@ impl Drop for TempDir {
     }
 }
 
-#[cfg(test)]
-mod forum_search_fixture;
 mod local_auth;
 #[cfg(test)]
 mod long_run;
@@ -103,9 +98,6 @@ mod tokens;
 mod trail;
 mod untracked;
 pub mod update;
-mod workspace_http;
-#[cfg(target_os = "macos")]
-pub use workspace_http::index_local_embeddings;
 
 pub use rex_client::{CliRexClient, RexClient, RexSpawnResult};
 pub use state::DaemonState;

@@ -153,17 +153,6 @@ fn scoped_router(
         Router::new()
     } else {
         crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
-            .merge(crate::workspace_http::person_dispatch_actions(
-                state.clone(),
-                rule,
-                auth_token.clone(),
-            ))
-            .merge(crate::events_v2::guarded_read(
-                crate::workspace_http::forum_post_reader(),
-                state.clone(),
-                rule,
-                auth_token.clone(),
-            ))
     };
     let mut protected = Router::new()
         .route("/v1/snapshot", snapshot_route.clone())
@@ -205,7 +194,6 @@ fn scoped_router(
         )
         .merge(crate::routing_preview::routes())
         .merge(crate::missions::routes(local))
-        .merge(crate::workspace_http::routes())
         .merge(person_actions)
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -236,9 +224,7 @@ fn scoped_router(
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
                     .merge(crate::routing_preview::review_routes())
-                    .merge(crate::state::rex_panes::routes())
-                    .merge(crate::forum_quotes::routes(state.clone()))
-                    .merge(crate::forum_claims::routes(state.clone())),
+                    .merge(crate::state::rex_panes::routes()),
                 state.clone(),
                 rule,
                 auth_token.clone(),

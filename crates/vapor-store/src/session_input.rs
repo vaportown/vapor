@@ -4,7 +4,7 @@
 //! Host-only receipts. The body lives in the queue only until withdrawal or the
 //! irreversible claim. No prompt enters task metadata, sync, or a receipt.
 
-use crate::{SqliteConn, VaporStore, forum_quotes::TextCheck, selection_effects::Refusal};
+use crate::{SqliteConn, VaporStore, selection_effects::Refusal};
 use sha2::{Digest, Sha256};
 use vapor_proto::{
     selection_effects::{SelectionBinding, WrapperObservation, request_id},
@@ -12,6 +12,8 @@ use vapor_proto::{
 };
 
 type Result<T> = std::result::Result<T, Refusal>;
+/// Whether a queued turn's text may still be typed.
+pub type TextCheck<'a> = dyn Fn(&str) -> std::result::Result<bool, String> + 'a;
 const MAX_QUEUED: u64 = 8;
 
 pub(super) fn migrate(conn: &SqliteConn) -> std::result::Result<(), String> {
