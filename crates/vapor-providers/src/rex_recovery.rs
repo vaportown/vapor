@@ -182,6 +182,10 @@ pub struct Checkpoint {
     /// An enrolled terminal on a service that discards its lost session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub earlier_terminal: Option<String>,
+    /// A signal other than a hangup ended the wrapper. Rex closes a pane with a
+    /// hangup, so the pane's absence does not show that a person closed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_by_signal: Option<i32>,
     pub options: Options,
 }
 
@@ -465,6 +469,24 @@ impl Recovery {
         self.replace(&id, &item)
     }
 
+    /// Only the wrapper that the record names may say that a signal ended it.
+    pub fn ended_by_signal(
+        &self,
+        session: &SessionId,
+        wrapper: u32,
+        signal: i32,
+    ) -> io::Result<()> {
+        self.directory()?;
+        let _lock = private_file::lock(&self.0.join("lock"))?;
+        let id = reference(session);
+        let mut item = self
+            .get(&id)
+            .filter(|item| item.wrapper == wrapper)
+            .ok_or(io::ErrorKind::NotFound)?;
+        item.ended_by_signal = Some(signal);
+        self.replace(&id, &item)
+    }
+
     pub fn clear(&self, session: &SessionId) -> io::Result<()> {
         self.directory()?;
         let _lock = private_file::lock(&self.0.join("lock"))?;
@@ -523,8 +545,32 @@ mod tests {
             relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
             working: true,
             earlier_terminal: None,
+            ended_by_signal: None,
             options: Options::default(),
         }
+    }
+
+    #[test]
+    fn only_the_recorded_wrapper_marks_its_record_as_ended_by_a_signal() {
+        let dir = test_dir();
+        let files = Recovery::new(&dir);
+        let item = example(&files);
+        files.save(&item).unwrap();
+        let key = reference(&item.session);
+        // An unmarked record keeps the shape that earlier daemons read.
+        assert!(!serde_json::to_string(&item).unwrap().contains("ended"));
+        assert!(files.ended_by_signal(&item.session, 9, 15).is_err());
+        assert_eq!(files.get(&key), Some(item.clone()));
+        files.ended_by_signal(&item.session, 1, 15).unwrap();
+        let marked = files.get(&key).unwrap();
+        assert_eq!(marked.ended_by_signal, Some(15));
+        assert_eq!(
+            Checkpoint {
+                ended_by_signal: None,
+                ..marked
+            },
+            item
+        );
     }
 
     #[test]

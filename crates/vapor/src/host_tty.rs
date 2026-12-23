@@ -25,6 +25,14 @@ impl TermSize {
     pub const FALLBACK: Self = Self { rows: 24, cols: 80 };
 }
 
+/// Runs while a signal from elsewhere ends this process, off the signal handler.
+static END_HOOK: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
+
+/// Registers what to record when a signal other than a hangup ends the wrapper.
+pub(crate) fn on_end_signal(hook: fn(i32)) {
+    let _ = END_HOOK.set(hook);
+}
+
 #[cfg(unix)]
 mod imp {
     use super::TermSize;
@@ -165,9 +173,30 @@ mod imp {
         }
     }
 
-    fn terminate(signal: i32) -> ! {
+    /// Rex closes a pane with a hangup. Any other signal came from elsewhere.
+    pub(super) fn from_elsewhere(signal: i32) -> bool {
+        signal != libc::SIGHUP
+    }
+
+    /// The hook writes to disk under a lock. Ending must not wait on it for long.
+    fn note_end(signal: i32) {
+        if !from_elsewhere(signal) {
+            return;
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().spawn(move || {
+            if let Some(hook) = super::END_HOOK.get() {
+                hook(signal);
+            }
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(std::time::Duration::from_millis(500));
+    }
+
+    fn terminate(signal: i32, later: impl Iterator<Item = i32>) -> ! {
         let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         restore_attrs(&mut saved);
+        note_end(signal);
         // A full output queue must not prevent termination. Give the last
         // write and reset a bounded chance to drain before re-raising.
         let (done, wait) = std::sync::mpsc::channel();
@@ -176,6 +205,8 @@ mod imp {
             let _ = done.send(());
         });
         let _ = wait.recv_timeout(std::time::Duration::from_millis(200));
+        // A kill that takes the pane's shell too can arrive after the hangup it causes.
+        later.for_each(note_end);
         let _ = signal_hook::low_level::emulate_default_handler(signal);
         std::process::exit(128 + signal);
     }
@@ -197,7 +228,7 @@ mod imp {
                     .name("terminal-restore".into())
                     .spawn(move || {
                         if let Some(signal) = signals.forever().next() {
-                            terminate(signal);
+                            terminate(signal, signals.pending());
                         }
                     })
                     .map_err(|e| e.kind())?;
@@ -466,6 +497,14 @@ impl Drop for RawModeGuard {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn only_a_hangup_reads_as_a_closed_pane() {
+        assert!(!imp::from_elsewhere(libc::SIGHUP));
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT] {
+            assert!(imp::from_elsewhere(signal));
+        }
+    }
 
     fn open_pty_pair() -> (std::fs::File, std::fs::File) {
         use std::os::fd::FromRawFd;

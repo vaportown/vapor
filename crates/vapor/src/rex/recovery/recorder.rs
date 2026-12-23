@@ -13,10 +13,25 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use vapor_proto::{AccountId, AccountRecord, HostId, ProviderKind, SessionId};
 use vapor_providers::rex_recovery::{Options, Replacement, Settings, reference};
+
+/// The record this wrapper owns, for the thread that runs while a signal ends it.
+static OWNED: OnceLock<(Recovery, SessionId)> = OnceLock::new();
+/// The signal that is ending this wrapper. Zero while none is.
+static ENDED: AtomicI32 = AtomicI32::new(0);
+
+/// Marks this wrapper's record while `signal` ends it. The recorder thread can
+/// save once more before the process exits, so that save carries the mark too.
+fn ended_by(signal: i32) {
+    ENDED.store(signal, Ordering::Relaxed);
+    if let Some((store, session)) = OWNED.get() {
+        let _ = store.ended_by_signal(session, std::process::id(), signal);
+    }
+}
 
 /// Rex Program Resume Protocol. Only the wrapper owns the record, even
 /// when its child uses the same terminal protocol.
@@ -118,6 +133,8 @@ impl Recorder {
             moved: restored.and_then(|c| Some((c.conversation.clone(), c.replacement.clone()?))),
             earlier_terminal: None,
         };
+        let _ = OWNED.set((store.clone(), owner.session.clone()));
+        crate::host_tty::on_end_signal(ended_by);
         let (tx, rx) = mpsc::channel();
         let (notify, ready) = mpsc::channel();
         let worker = std::thread::Builder::new()
@@ -339,6 +356,7 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
         relative_file: path.strip_prefix(&root).ok()?.to_owned(),
         working: state.working && owner.settings.continue_work && options.retries,
         earlier_terminal: owner.earlier_terminal.clone(),
+        ended_by_signal: Some(ENDED.load(Ordering::Relaxed)).filter(|signal| *signal != 0),
         options,
     };
     file_matches(&item, &root).then_some(item)
@@ -379,6 +397,47 @@ mod tests {
                 "mac=c3e8f1992492468bbb9c43c67df7b6cadbfa65641fab6dcd1b53a487a78b697d\x1b\\"
             )
         );
+    }
+
+    #[test]
+    fn a_signal_from_elsewhere_marks_the_record_this_wrapper_owns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Recovery::new(home.path());
+        store.configure(Some(true)).unwrap();
+        let item = Checkpoint {
+            generation: store.settings().unwrap().generation,
+            host: HostId("here".into()),
+            session: SessionId("fixture".into()),
+            block: "pane".into(),
+            server: None,
+            replacement: None,
+            wrapper: std::process::id(),
+            wrapper_birth: "first".into(),
+            child: 2,
+            child_birth: "second".into(),
+            saved: 10,
+            cwd: "/work".into(),
+            cwd_key: "folder".into(),
+            account: AccountId("claude:a".into()),
+            provider: ProviderKind::Claude,
+            profile_key: "profile".into(),
+            conversation: ID.into(),
+            relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
+            working: true,
+            earlier_terminal: None,
+            ended_by_signal: None,
+            options: Options::default(),
+        };
+        store.save(&item).unwrap();
+        OWNED
+            .set((store.clone(), item.session.clone()))
+            .ok()
+            .unwrap();
+        ended_by(15);
+        // A save by the recorder thread before the process exits carries the mark.
+        assert_eq!(ENDED.swap(0, Ordering::Relaxed), 15);
+        let saved = store.get(&reference(&item.session)).unwrap();
+        assert_eq!(saved.ended_by_signal, Some(15));
     }
 
     #[test]

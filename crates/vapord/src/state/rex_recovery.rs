@@ -220,6 +220,11 @@ pub(super) fn pending(task: &TaskRecord) -> bool {
             .is_some_and(|f| f["rex_recovery"] == true)
 }
 
+/// The wrapper recorded that a signal other than a hangup ended it.
+fn killed(item: &Checkpoint) -> bool {
+    item.ended_by_signal.is_some()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Wait,
@@ -228,8 +233,14 @@ enum Action {
 }
 
 /// Closing a pane is deliberate when the same server can attest to its
-/// disappearance. A new server gets the first chance to restore its layout.
-fn action(old: Option<&vapor_providers::rex_recovery::Server>, view: &View, now: u64) -> Action {
+/// disappearance and no signal from elsewhere ended the wrapper. A new server
+/// gets the first chance to restore its layout.
+fn action(
+    old: Option<&vapor_providers::rex_recovery::Server>,
+    killed: bool,
+    view: &View,
+    now: u64,
+) -> Action {
     let Some(old) = old else {
         return Action::Wait;
     };
@@ -237,6 +248,8 @@ fn action(old: Option<&vapor_providers::rex_recovery::Server>, view: &View, now:
         return Action::Wait;
     }
     match (&view.pane, old == &view.server) {
+        // A signal from elsewhere ended the wrapper and took the pane with it.
+        (None, true) if killed => Action::Open(RoutePlacement::NewSession),
         (None, true) => Action::Closed,
         // Measure from Rex's start, not the loss. Rex may have been offline
         // for hours before it begins to restore the saved layout.
@@ -310,9 +323,9 @@ impl DaemonState {
                     .filter(|i| eligible(task, i));
                 if let Some(item) = item {
                     if check
-                        && rex
-                            .recovery_view(block)
-                            .is_some_and(|v| action(item.server.as_ref(), &v, 0) == Action::Closed)
+                        && rex.recovery_view(block).is_some_and(|v| {
+                            action(item.server.as_ref(), killed(&item), &v, 0) == Action::Closed
+                        })
                     {
                         closed.insert(block.to_owned());
                     }
@@ -388,7 +401,8 @@ impl DaemonState {
                     {
                         return;
                     }
-                    let action = action(item.server.as_ref(), &view, Self::now_secs());
+                    let action =
+                        action(item.server.as_ref(), killed(&item), &view, Self::now_secs());
                     if action == Action::Wait {
                         return;
                     }
@@ -527,7 +541,7 @@ mod tests {
     #[test]
     fn deliberate_close_and_crash_have_different_recovery_paths() {
         let server = server("local", "first");
-        let pending = |pane| action(Some(&server), &view(&server, pane), 100);
+        let pending = |pane| action(Some(&server), false, &view(&server, pane), 100);
         assert_eq!(pending(None), Action::Closed);
         for idle in [false, true] {
             assert_eq!(
@@ -540,10 +554,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_lost_with_a_wrapper_that_a_signal_ended_is_reopened() {
+        let server = server("local", "first");
+        let gone = view(&server, None);
+        assert_eq!(action(Some(&server), false, &gone, 100), Action::Closed);
+        assert_eq!(
+            action(Some(&server), true, &gone, 100),
+            Action::Open(RoutePlacement::NewSession)
+        );
+    }
+
+    #[test]
     fn a_new_server_gets_time_to_restore_even_after_a_long_outage() {
         let old = server("local", "first");
         let new = server("local", "second");
-        let decide = |pane, now| action(Some(&old), &view(&new, pane), now);
+        let decide = |pane, now| action(Some(&old), false, &view(&new, pane), now);
         assert_eq!(decide(None, 104), Action::Wait);
         assert_eq!(decide(None, 105), Action::Open(RoutePlacement::NewSession));
         assert_eq!(decide(Some(true), 159), Action::Wait);
@@ -554,9 +579,14 @@ mod tests {
             })
         );
         assert_eq!(decide(Some(false), 300), Action::Wait);
-        assert_eq!(action(None, &view(&new, None), 300), Action::Wait);
+        assert_eq!(action(None, false, &view(&new, None), 300), Action::Wait);
         assert_eq!(
-            action(Some(&old), &view(&server("other", "second"), None), 300),
+            action(
+                Some(&old),
+                false,
+                &view(&server("other", "second"), None),
+                300
+            ),
             Action::Wait
         );
     }

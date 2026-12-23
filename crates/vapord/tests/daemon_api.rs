@@ -1519,6 +1519,8 @@ struct MockRexState {
     /// Each relabel as (block, label).
     renames: Vec<(String, String)>,
     closed: Vec<String>,
+    /// What Rex reports for a block that holds a saved recovery.
+    recovery_views: std::collections::HashMap<String, serde_json::Value>,
     block_pid: Option<u32>,
     hold_after_close: bool,
     inspect_receipt: Option<(
@@ -2139,6 +2141,17 @@ impl RexClient for MockRexClient {
     fn block_root_pid(&self, _session: &str, _block: &str) -> Result<Option<u32>, String> {
         Ok(self.inner.lock().unwrap().block_pid)
     }
+    fn recovery_view(&self, block: &str) -> Option<vapor_providers::rex_recovery::View> {
+        let view = self
+            .inner
+            .lock()
+            .unwrap()
+            .recovery_views
+            .get(block)?
+            .clone();
+        serde_json::from_value(view).ok()
+    }
+
     fn block_exists(&self, block_id: &str) -> Result<Option<bool>, String> {
         let pause = self.inner.lock().unwrap().inspect_receipt.take();
         if let Some((started, finish)) = pause {
@@ -2823,6 +2836,95 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     assert_eq!(state.list_tasks().len(), 2);
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn a_session_that_a_signal_ended_keeps_its_recovery_when_its_pane_is_gone() {
+    use vapor_providers::rex_recovery::{Checkpoint, Options, Recovery, Server, reference};
+    const ID: &str = "12345678-aaaa-4bbb-8ccc-0123456789ab";
+    let home = tempfile::tempdir().unwrap();
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_rex_client(mock_rex.clone())
+        .with_home_dir(home.path().to_owned());
+    let files = Recovery::new(home.path());
+    files.configure(Some(true)).unwrap();
+    let server = Server {
+        host_id: ID.into(),
+        instance_id: ID.into(),
+    };
+    let mut gone = std::process::Command::new("true").spawn().expect("spawn");
+    let dead_pid = gone.id();
+    gone.wait().expect("wait");
+    // Both wrappers are gone and Rex reports both panes missing. Only one wrapper
+    // recorded that a signal ended it; the other pane was closed by a person.
+    for (session, block, signal) in [
+        ("sess-killed", "blk-killed", Some(15)),
+        ("sess-closed", "blk-closed", None),
+    ] {
+        let account = AccountId("claude:work".into());
+        state
+            .adopt_session(AdoptSessionRequest {
+                native_session_id: None,
+                pid: dead_pid,
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(session.into()),
+                account_id: account.clone(),
+                provider: ProviderKind::Claude,
+                cwd: "/work/acme-api".into(),
+                rex_session: Some("rex-sess-1".into()),
+                rex_block: Some(block.into()),
+            })
+            .await
+            .unwrap();
+        files
+            .save(&Checkpoint {
+                generation: files.settings().unwrap().generation,
+                host: state.host_id().clone(),
+                session: SessionId(session.into()),
+                block: block.into(),
+                server: Some(server.clone()),
+                replacement: None,
+                wrapper: dead_pid,
+                wrapper_birth: "first".into(),
+                child: dead_pid,
+                child_birth: "second".into(),
+                saved: 10,
+                cwd: "/work/acme-api".into(),
+                cwd_key: "folder".into(),
+                account,
+                provider: ProviderKind::Claude,
+                profile_key: "profile".into(),
+                conversation: ID.into(),
+                relative_file: PathBuf::from(format!("projects/-work/{ID}.jsonl")),
+                working: true,
+                earlier_terminal: None,
+                ended_by_signal: signal,
+                options: Options::default(),
+            })
+            .unwrap();
+        mock_rex.inner.lock().unwrap().recovery_views.insert(
+            block.into(),
+            serde_json::json!({
+                "server": server, "started": "1970-01-01T00:01:40.001Z",
+                "missing": true, "pane": null,
+            }),
+        );
+    }
+    let saved = |session: &str| files.get(&reference(&SessionId(session.into())));
+
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 2);
+    let killed = state.get_task("session-sess-killed").expect("kept");
+    assert_eq!(killed.state, TaskState::Failed);
+    assert_eq!(killed.facets[vapor_proto::LOST_FACET]["rex_recovery"], true);
+    assert!(saved("sess-killed").is_some(), "the recovery is kept");
+    let closed = state.get_task("session-sess-closed").expect("kept");
+    assert_eq!(closed.state, TaskState::Exited);
+    assert_eq!(closed.headline, "Closed in Rex");
+    assert!(
+        saved("sess-closed").is_none(),
+        "a closed pane is not reopened"
+    );
 }
 
 #[tokio::test]
