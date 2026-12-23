@@ -20,6 +20,7 @@ use std::time::Duration;
 use vapor_home::first_run::rex_trouble;
 use vapor_proto::home::Rex;
 use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
+use vapor_providers::agy_update;
 use vapor_providers::judge::{ApprovalMode, ApprovalSettings};
 use vapor_providers::onboarding::duplicate_readiness;
 
@@ -54,7 +55,7 @@ impl CheckStatus {
 /// One thing that `vapor doctor` looked at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
-    /// `daemon`, `rex`, `logins`, or `permissions`.
+    /// `daemon`, `rex`, `logins`, `antigravity`, or `permissions`.
     pub name: &'static str,
     pub status: CheckStatus,
     pub says: String,
@@ -167,7 +168,19 @@ async fn examine(
         ));
     }
     checks.extend(logins);
+    checks.extend(antigravity(home));
     checks
+}
+
+/// The daemon updates this client, because its own updater is off in Vapor's sessions.
+fn antigravity(home: &Path) -> Option<Check> {
+    let failed = agy_update::Update::last(home)?.worked == Some(false);
+    agy_update::program(home).filter(|_| failed)?;
+    Some(Check::warn(
+        "antigravity",
+        "Vapor's last update of Antigravity failed, so new models may be missing.",
+        "Run `agy update`.",
+    ))
 }
 
 /// The file that makes the system start the daemon when the person logs in.
@@ -492,6 +505,27 @@ mod tests {
                 "✓ claude:a is on hold: for  [2Jwork. To end it, run `vapor harness unhold claude:a`.\n"
             );
         }
+    }
+
+    #[test]
+    fn a_failed_update_of_antigravity_shows_until_the_next_one_works() {
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path();
+        let last = |worked: &str| {
+            let file = agy_update::Update::file(home);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!(r#"{{"began":1,"worked":{worked}}}"#)).unwrap();
+            says(&Vec::from_iter(antigravity(home)))
+        };
+        assert_eq!(last("false"), "", "it was removed since");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::write(home.join(".local/bin/agy"), "").unwrap();
+        assert_eq!(
+            last("false"),
+            "⚠ Vapor's last update of Antigravity failed, so new models may be missing.\n  \
+             Run `agy update`.\n"
+        );
+        assert_eq!(last("null") + &last("true") + &last("?"), "");
     }
 
     #[test]

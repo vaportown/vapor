@@ -108,14 +108,9 @@ USAGE:
       own within 3 days of expiry, and opens a notification when it cannot. More:
       https://github.com/vaportown/vapor/blob/main/docs/harness-sign-in.md
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
-                       [--relay-content | --no-relay-content]
   vapor daemon start | restart [--force] | stop | uninstall | status
       macOS LaunchAgent, or a systemd user service on Linux. Restart needs --force if
       sessions or jobs are active or the managed service cannot confirm it is idle.
-      On a linked host the service shares status through Cloud Relay. --relay-content
-      also lets the relay read live prompts and paths, which remote dispatch and
-      Mission steering need. --no-relay-content returns to status only.
-      A reinstall keeps content sharing only for the same Vapor sign-in, relay, and host.
   vapor update [--check] [--channel stable|beta] [--version X] [--yes] | --rollback
       Install the newest signed release beside this one and switch to it (alias: self-update)
   vapor rex status

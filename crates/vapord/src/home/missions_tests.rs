@@ -319,7 +319,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         session: session.map(Into::into),
         key: None,
     };
-    let long = "ä".repeat(WORDS + 1);
+    let long = "ä".repeat(BRIEF + 1);
     let mission = MissionRecord {
         id: "m-1".into(),
         title: "Ship 0.8".into(),
@@ -341,7 +341,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         created: 1,
         updated: 1,
     };
-    let listed = Listed {
+    let mut listed = Listed {
         mission,
         manager: "{}".into(),
         log: vec![
@@ -352,11 +352,17 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
     };
     let mission = on_the_screen(&listed, &[], &[], |id| format!("title of {id}"));
     let by: Vec<_> = mission.log.iter().map(|l| l.by.as_str()).collect();
-    assert_eq!(by, ["worker", "w2", "title of m-2"], "newest first");
-    for text in [&mission.brief, &mission.log[0].text] {
-        assert_eq!(text.chars().count(), WORDS + 1);
+    assert_eq!(by, ["Worker", "Worker 2", "title of m-2"], "newest first");
+    for (text, most) in [(&mission.brief, BRIEF), (&mission.log[0].text, WORDS)] {
+        assert_eq!(text.chars().count(), most + 1);
         assert!(text.ends_with("ä…"));
     }
+    // An archived mission sends less.
+    listed.mission.status = Status::Archived;
+    listed.log.extend(listed.log.clone());
+    let mission = on_the_screen(&listed, &[], &[], |id| id.into());
+    assert_eq!(mission.brief.chars().count(), WORDS + 1);
+    assert_eq!(mission.log.len(), 3);
 }
 
 #[tokio::test]
@@ -365,13 +371,22 @@ async fn a_chat_is_told_what_state_its_mission_is_in() {
     let id = new_mission(&state, "k").await;
     let db = state.vapor_store().unwrap();
     let prompt = |log: &[Entry]| chat_prompt(&db.mission_record(&id).unwrap().unwrap(), log);
-    let entries = log(&state, &id);
+    let said = Entry {
+        seq: 9,
+        kind: EntryKind::Message,
+        text: "Go on.".into(),
+        ..log(&state, &id).remove(0)
+    };
+    let entries: Vec<_> = log(&state, &id).into_iter().chain([said]).collect();
     let new = prompt(&entries[..1]);
     assert!(new.contains(CHAT_NEW) && new.ends_with("Ship it on Friday."));
     assert!(!new.contains("The newest entries"));
     let going = prompt(&entries);
     assert!(going.contains(CHAT_GOING));
-    assert!(going.contains("- Vapor: The chat didn't open"), "{going}");
+    // The names are those of `vapor mission log`. A chat that read "you" would take the
+    // person's words for its own.
+    assert!(going.contains("- vapor: The chat didn't open"), "{going}");
+    assert!(going.contains("- person: Go on.\n"), "{going}");
     act(&state, id.clone(), MissionAct::Pause).await.unwrap();
     assert!(prompt(&entries).contains(CHAT_PAUSED));
 }
