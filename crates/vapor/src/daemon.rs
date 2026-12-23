@@ -424,6 +424,18 @@ pub(crate) fn missing_program(service_file: &Path) -> Option<PathBuf> {
     gone.then_some(program)
 }
 
+/// Refuses when the program of the installed service is gone. A start would then start nothing,
+/// and a restart would end the daemon that runs.
+fn check_program() -> Result<(), String> {
+    let service_file = crate::doctor::service_file(&resolve_home_dir()?);
+    missing_program(&service_file).map_or(Ok(()), |program| {
+        Err(format!(
+            "Vapor's service starts {}, which is gone. Run `vapor daemon install`.",
+            program.display()
+        ))
+    })
+}
+
 fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -682,20 +694,14 @@ pub fn start_daemon() -> Result<(), String> {
 
 /// Starts the service without a word. The caller shows why it didn't start.
 pub(crate) fn start_for_setup() -> Result<(), String> {
-    let service_file = crate::doctor::service_file(&resolve_home_dir()?);
-    if !service_file.is_file() {
+    if !crate::doctor::service_file(&resolve_home_dir()?).is_file() {
         return Err("Vapor's service isn't installed. Run `vapor daemon install`.".into());
-    }
-    if let Some(program) = missing_program(&service_file) {
-        return Err(format!(
-            "Vapor's service starts {}, which is gone. Run `vapor daemon install`.",
-            program.display()
-        ));
     }
     start(false)
 }
 
 fn start(announce: bool) -> Result<(), String> {
+    check_program()?;
     if crate::systemd::applies() {
         return if announce {
             crate::systemd::start()
@@ -715,6 +721,7 @@ fn start(announce: bool) -> Result<(), String> {
 
 /// Restarts the managed local service after checking its live work.
 pub async fn restart_daemon(force: bool) -> Result<(), String> {
+    check_program()?;
     let action = restart::requested_action(force).await?;
     if action == restart::ServiceAction::Start {
         return start_daemon();
