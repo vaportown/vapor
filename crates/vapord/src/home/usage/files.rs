@@ -5,6 +5,7 @@
 //! itself for a login that has nothing of its own, and asks about the others.
 
 use super::items::name;
+use super::lock;
 use crate::blocking;
 use crate::claude_login::{settle, tell};
 use crate::resets::{YES, item};
@@ -36,6 +37,15 @@ struct Open {
     ask: Vec<Asked>,
 }
 
+/// What the person was asked, because an answer is about nothing else.
+#[derive(Debug)]
+pub(super) struct Question {
+    client: ProviderKind,
+    /// The folder with the files that these logins would use.
+    from: PathBuf,
+    logins: Vec<AccountId>,
+}
+
 struct Asked {
     login: AccountRecord,
     has: Own,
@@ -57,17 +67,30 @@ pub(super) async fn look(state: &DaemonState) {
     let turn = state.usage_notes().files.lock().await;
     let here = state.clone();
     let decided = blocking::run(move || {
-        let (home, logins) = known(&here)?;
-        let mut decided = Vec::new();
+        let (home, mut logins) = known(&here)?;
+        let mut decided = correct(&here, &mut logins, &home);
+        let mut asked = Vec::new();
         for client in CLIENTS {
             let open = open(&logins, client, &home);
             let key = format!("{ASKED}{}", client.as_str());
             match question(&open, &logins, &home) {
-                Some(content) => tell(&here, &key, content),
+                Some(content) => {
+                    tell(&here, &key, content);
+                    asked.push(Question {
+                        client,
+                        from: open.from.clone(),
+                        logins: open
+                            .ask
+                            .iter()
+                            .map(|asked| asked.login.id.clone())
+                            .collect(),
+                    });
+                }
                 None => settle(&here, &key),
             }
             decided.extend(with(open.alike, &open.from));
         }
+        *lock(&here.usage_notes().asked) = asked;
         Some(decided)
     });
     save(state, decided.await.ok().flatten()).await;
@@ -75,8 +98,12 @@ pub(super) async fn look(state: &DaemonState) {
     let uses = blocking::run(move || {
         let (home, logins) = known(&here)?;
         for login in &logins {
-            arrange(&here, login, &logins);
+            arrange(&here, login, &logins, &home);
         }
+        let left = std::mem::take(&mut *lock(&here.usage_notes().left));
+        let left = (left.into_iter()).filter(|login| !has_its_own(&here, login, &logins, &home));
+        let left: Vec<_> = left.collect();
+        lock(&here.usage_notes().left).extend(left);
         let uses = |login: &AccountRecord| Some((login.id.clone(), uses(login, &logins, &home)?));
         Some(logins.iter().filter_map(uses).collect())
     });
@@ -107,11 +134,18 @@ async fn decide(state: &DaemonState, client: ProviderKind, yes: bool) {
     let here = state.clone();
     let decided = blocking::run(move || {
         let (home, logins) = known(&here)?;
-        let open = open(&logins, client, &home);
-        let ask = open.ask.into_iter().map(|asked| asked.login);
+        let asked = lock(&here.usage_notes().asked);
+        let asked = asked.iter().find(|asked| asked.client == client)?;
+        // The question named the files of another login. The next look asks about these.
+        if sharing::source(&logins, client, &home).as_ref() != Some(&asked.from) {
+            return None;
+        }
+        let in_it = logins.into_iter().filter(|login| {
+            asked.logins.contains(&login.id) && login.sharing() == Sharing::Undecided
+        });
         Some(match yes {
-            true => with(ask, &open.from),
-            false => ask.map(|login| now(login, Sharing::Kept)).collect(),
+            true => with(in_it, &asked.from),
+            false => in_it.map(|login| now(login, Sharing::Kept)).collect(),
         })
     });
     save(state, decided.await.ok().flatten()).await;
@@ -128,6 +162,9 @@ pub(super) async fn change(state: &DaemonState, id: AccountId, shares: bool) -> 
         let login = logins.iter().find(|login| login.id == id)?;
         let folder = sharing::folder(login, &home)?;
         if shares {
+            if let Err(error) = sharing::note_separate(&folder, false) {
+                eprintln!("vapord: could not note that a login shares: {error}");
+            }
             let from = giver(login, &logins, &home)?;
             return Some(match same_folder(&folder, &from) {
                 true => vec![now(login.clone(), Sharing::Undecided)],
@@ -138,7 +175,11 @@ pub(super) async fn change(state: &DaemonState, id: AccountId, shares: bool) -> 
             Sharing::With(from) => same_folder(Path::new(from), &folder),
             _ => false,
         };
-        let others = logins.iter().filter(uses_it).cloned();
+        // One folder can be in Vapor twice. The other logins name the first of the two, and the
+        // question names them only there.
+        let named = of_folder(login.provider, &folder, &logins, &home);
+        let is_named = named.is_some_and(|named| named.id == login.id);
+        let others = logins.iter().filter(uses_it).filter(|_| is_named).cloned();
         let mut all: Vec<_> = others.map(|other| now(other, Sharing::Kept)).collect();
         all.push(now(login.clone(), Sharing::Separate));
         Some(all)
@@ -186,26 +227,115 @@ async fn write_down(state: &DaemonState, decided: Vec<AccountRecord>) -> io::Res
     Ok(())
 }
 
+/// Corrects the records by what the folders say. A version before 0.8.0 forgets that a login is
+/// separate, and the folder with the files that a login uses can be gone.
+fn correct(state: &DaemonState, logins: &mut [AccountRecord], home: &Path) -> Vec<AccountRecord> {
+    let all = logins.to_vec();
+    let mut corrected = Vec::new();
+    for login in logins {
+        let Some(folder) = login.config_dir.clone().map(PathBuf::from) else {
+            continue;
+        };
+        let sharing = match login.sharing() {
+            Sharing::Undecided if sharing::is_noted_separate(&folder) => Sharing::Separate,
+            // The links lead nowhere. With its own things back, the login is like a new one.
+            Sharing::With(from) if folder.is_dir() && !Path::new(from).is_dir() => {
+                if is_busy(state, login, &all, home) {
+                    continue;
+                }
+                let failure = format!("{FAILED}{}", login.id.0);
+                if let Err(error) = sharing::undo(login.provider, &folder, Path::new(from)) {
+                    tell(state, &failure, failed(login, &all, false, &error));
+                    continue;
+                }
+                settle(state, &failure);
+                Sharing::Undecided
+            }
+            _ => continue,
+        };
+        login.set_sharing(sharing);
+        corrected.push(login.clone());
+    }
+    corrected
+}
+
+/// Whether a session runs with the files of this login. After a sleep a session has no lease
+/// for some seconds, and its process lives all the time.
+fn is_busy(
+    state: &DaemonState,
+    login: &AccountRecord,
+    logins: &[AccountRecord],
+    home: &Path,
+) -> bool {
+    let folder = sharing::folder(login, home);
+    let has_it = |other: &&AccountRecord| {
+        let its = sharing::folder(other, home);
+        let its = its.filter(|_| other.provider == login.provider);
+        (folder.as_ref().zip(its)).is_some_and(|(folder, its)| same_folder(folder, &its))
+    };
+    let tasks = state.watched_tasks().unwrap_or_default();
+    let runs = |id: &AccountId| {
+        let mut its = tasks
+            .iter()
+            .filter(|task| task.account_id.as_ref() == Some(id));
+        its.any(|task| {
+            let pid = task.pid;
+            pid.is_some_and(|pid| vapor_os::process::is_alive(pid) != Some(false))
+        })
+    };
+    let mut rows = logins.iter().filter(has_it).chain([login]);
+    rows.any(|row| row.active_sessions > 0 || runs(&row.id))
+}
+
 /// Makes the files of a login what its record says. That waits until no session runs there,
 /// because its permission rules and hooks would change in the middle of its work.
-fn arrange(state: &DaemonState, login: &AccountRecord, logins: &[AccountRecord]) {
-    let (Some(folder), Some(from)) = (login.config_dir.as_deref(), login.shared_with()) else {
+fn arrange(state: &DaemonState, login: &AccountRecord, logins: &[AccountRecord], home: &Path) {
+    let Some(folder) = login.config_dir.as_deref().map(Path::new) else {
         return;
     };
-    let (folder, from) = (Path::new(folder), Path::new(from));
     let shares = matches!(login.sharing(), Sharing::With(_));
-    let failure = format!("{FAILED}{}", login.id.0);
-    let done = match shares {
-        _ if sharing::is_done(folder, shares) => Ok(()),
-        _ if login.active_sessions > 0 || !folder.is_dir() => return,
-        true if !from.is_dir() => return,
-        true => sharing::share(login.provider, folder, from),
-        false => sharing::undo(login.provider, folder, from),
-    };
-    match done {
-        Ok(()) => settle(state, &failure),
-        Err(error) => tell(state, &failure, failed(login, logins, shares, &error)),
+    if let Some(from) = login.shared_with().map(Path::new) {
+        let failure = format!("{FAILED}{}", login.id.0);
+        let done = match shares {
+            _ if sharing::is_done(login.provider, folder, from, shares) => Ok(()),
+            _ if !folder.is_dir() || is_busy(state, login, logins, home) => return,
+            true if !from.is_dir() => return,
+            true => sharing::share(login.provider, folder, from),
+            false => sharing::undo(login.provider, folder, from),
+        };
+        match done {
+            Ok(()) => settle(state, &failure),
+            Err(error) => {
+                return tell(state, &failure, failed(login, logins, shares, &error));
+            }
+        }
     }
+    // The client's usual folder is the person's own.
+    if login.is_separate()
+        && folder.is_dir()
+        && !sharing::is_usual(login.provider, folder, home)
+        && let Err(error) = sharing::note_separate(folder, true)
+    {
+        eprintln!("vapord: could not note that a login is separate: {error}");
+    }
+}
+
+/// Whether a login that left Vapor has its own files again, or never will.
+fn has_its_own(
+    state: &DaemonState,
+    login: &AccountRecord,
+    logins: &[AccountRecord],
+    home: &Path,
+) -> bool {
+    let (Some(folder), Some(from)) = (login.config_dir.as_deref(), login.shared_with()) else {
+        return true;
+    };
+    let (folder, from) = (Path::new(folder), Path::new(from));
+    let is_back = of_folder(login.provider, folder, logins, home).is_some();
+    let give_back = || {
+        !is_busy(state, login, logins, home) && sharing::undo(login.provider, folder, from).is_ok()
+    };
+    is_back || !folder.is_dir() || give_back()
 }
 
 fn failed(
@@ -238,11 +368,14 @@ fn uses(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<
     });
     let mut others = logins.iter().filter(|other| other.id != login.id);
     let is_only = !others.any(|other| other.provider == login.provider);
-    let changes = login.shared_with().is_some();
+    let is_done = |from: &str| {
+        let shares = files == Files::Shared;
+        sharing::is_done(login.provider, &folder, Path::new(from), shares)
+    };
     (first.is_some() || !is_only).then(|| Uses {
         files,
         first,
-        waits: changes && !sharing::is_done(&folder, files == Files::Shared),
+        waits: login.shared_with().is_some_and(|from| !is_done(from)),
     })
 }
 
@@ -260,7 +393,8 @@ fn of_folder<'a>(
 }
 
 fn open(logins: &[AccountRecord], client: ProviderKind, home: &Path) -> Open {
-    let Some(from) = sharing::source(logins, client, home) else {
+    let from = sharing::source(logins, client, home).filter(|from| from.is_dir());
+    let Some(from) = from else {
         return Open::default();
     };
     let mut open = Open {

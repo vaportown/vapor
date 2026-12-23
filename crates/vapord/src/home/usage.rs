@@ -49,6 +49,11 @@ pub(crate) struct Notes {
     files: tokio::sync::Mutex<()>,
     /// What the last look found.
     uses: Mutex<BTreeMap<AccountId, Uses>>,
+    /// The questions about the logins' files that the person can see.
+    asked: Mutex<Vec<files::Question>>,
+    /// Logins that the person took out of Vapor and that use another one's files. They get
+    /// their own back.
+    left: Mutex<Vec<AccountRecord>>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
     /// Since when each claim that is under way runs.
     claims: Mutex<BTreeMap<AccountId, Secs>>,
@@ -129,6 +134,11 @@ impl Notes {
         let is_new = *before != uses;
         *before = uses;
         is_new
+    }
+
+    /// The person took this login out of Vapor.
+    pub(crate) fn login_left(&self, login: AccountRecord) {
+        lock(&self.left).push(login);
     }
 
     /// The event log has another change of a login.

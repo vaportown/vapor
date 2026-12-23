@@ -15,11 +15,13 @@ Vapor asks under **Needs you** before it changes such a login. With **Keep**, th
 
 After **Use them** or **Share**, Vapor waits until no session runs on that login. Then it takes three steps:
 
-1. It adds what Claude Code learned there about your projects to the first login. When a note has the same name and other text, Vapor keeps both. Claude Code reads only the first part of a long list of notes, and it asks the agent to shorten the list.
-2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing.
+1. It adds what Claude Code learned there about your projects to the first login. When a note has the same name and other text, Vapor keeps both. Claude Code reads only the first part of a long list of notes. If the two lists are too long together, the newer one comes first, and its first line leads to the other.
+2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing, and links that you made stay.
 3. It links to the files of the first login. A permission rule that you add on one login counts on all of them.
 
-Claude Code deletes conversations after 30 days, or after the number of days in `cleanupPeriodDays`. If the login's own number was higher, sessions that Vapor starts there keep using it.
+To go back, open the login under **Usage** and choose **Keep separate…**. The login has its own files and links again, and no session moves there or away. What Claude Code learned while the logins shared stays with the first one. When you remove a login from Vapor, it gets its own files back, too. If you delete the folder of the first login, the others have their own files again.
+
+Claude Code deletes conversations after 30 days, or after the number of days in `cleanupPeriodDays`. A login that keeps them longer than the first one keeps its own `settings.json`. To share that file too, write the higher number into the first login's.
 
 To give every login a new rule or skill, add it to the folder of the first one. In a session on another login, `claude mcp add` adds a server to that login only. To have the server everywhere, run the command in a terminal where `CLAUDE_CONFIG_DIR` isn't set.
 
@@ -49,4 +51,4 @@ A server that needs a sign-in asks for it once on each login.
 
 A project's `CLAUDE.md` can import a file from outside the project. Claude Code asks once on each login whether it may read it. When a session moves, Vapor repeats the answer that you gave on the login before. With [**Approve routine permissions**](settings.md) off, the session moves only to logins where you answered the question.
 
-A setting can belong to one login, such as an API key or another service. If either login has one in `settings.json` or `config.toml`, each keeps its own file, and `vapor doctor` names it. Write the permission rules that you need on both into both files.
+A setting can belong to one login, such as an API key or another service. If either login has one in `settings.json` or `config.toml`, each keeps its own file, and `vapor doctor` names it. The same happens when the first login gets such a setting later. Write the permission rules that you need on both into both files.

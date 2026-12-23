@@ -708,25 +708,19 @@ fn claude_billing_settings_clear(profile: &std::path::Path, cwd: &std::path::Pat
         };
         v.is_object()
             && v.get("apiKeyHelper").is_none()
-            && !v.get("env").and_then(|x| x.as_object()).is_some_and(|env| {
-                env.keys()
-                    .any(|key| CLAUDE_BILLING_ENV.contains(&key.as_str()))
-            })
+            && !v
+                .get("env")
+                .and_then(|x| x.as_object())
+                .is_some_and(|env| claude_billing_env().any(|name| env.contains_key(name)))
     })
 }
 
-const CLAUDE_BILLING_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CONFIG_DIR_OVERRIDE",
-    "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
-];
+fn claude_billing_env() -> impl Iterator<Item = &'static str> {
+    vapor_providers::claude_payer::account_variables().chain([
+        "CLAUDE_CONFIG_DIR_OVERRIDE",
+        "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+    ])
+}
 
 /// Strips Vapor's own launch arguments (primer, ephemeral Claude approval hook
 /// settings, and the permission mode) so subscription metering and Claude
@@ -776,9 +770,9 @@ pub(crate) fn local_subscription(spec: &vapor_core::SpawnSpec, kind: ProviderKin
     {
         return false;
     }
-    let markers: &[&str] = match kind {
-        ProviderKind::Claude => CLAUDE_BILLING_ENV,
-        ProviderKind::Codex => &[
+    let markers: Vec<&str> = match kind {
+        ProviderKind::Claude => claude_billing_env().collect(),
+        ProviderKind::Codex => vec![
             "OPENAI_API_KEY",
             "CODEX_API_KEY",
             "OPENAI_BASE_URL",
