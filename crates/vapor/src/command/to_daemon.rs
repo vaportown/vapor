@@ -34,6 +34,8 @@ pub(super) enum ToDaemon {
     Restart,
     /// What became of the inbox message with this id.
     InboxSettled(String, &'static str),
+    /// How many agents, commands, and tasks run beside the turn.
+    Beside(u32),
 }
 
 impl ToDaemon {
@@ -206,6 +208,21 @@ impl Report {
     }
 }
 
+/// How much runs beside the turn. The daemon keeps this number and nothing else, so only the
+/// newest one matters, and a daemon that started anew has none.
+#[derive(Default)]
+struct Beside {
+    count: u32,
+    retry: Option<Instant>,
+}
+
+impl Beside {
+    async fn send(&mut self, client: &VaporClient, session: &str) {
+        let sent = client.tell_beside(session, self.count).await;
+        self.retry = sent.is_err().then(|| Instant::now() + REPORT_AGAIN);
+    }
+}
+
 /// The client closes one request before opening another. The daemon tracks
 /// them by ID, so a new request cannot close the one it already knows about.
 #[derive(Default)]
@@ -263,6 +280,7 @@ pub(super) async fn tell(
     let mut activity: Option<Report> = None;
     let mut title: Option<Report> = None;
     let mut approvals = Approvals::default();
+    let mut beside = Beside::default();
     let mut start = daemon_start(&client);
     let mut check = tokio::time::interval_at(Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -273,7 +291,8 @@ pub(super) async fn tell(
             .filter_map(|report| Some((report.retry?, report)))
             .min_by_key(|(at, _)| *at);
         let registering = binding.as_ref().and_then(|b| b.retry);
-        let next = registering.or_else(|| due.as_ref().map(|r| r.0));
+        let reporting = due.as_ref().map(|r| r.0).into_iter().chain(beside.retry);
+        let next = registering.or_else(|| reporting.min());
         let receive = async {
             loop {
                 tokio::select! {
@@ -305,6 +324,8 @@ pub(super) async fn tell(
                         && let Some(waits) = binding.take()
                     {
                         binding = register(&client, waits.registration, waits.pause).await;
+                    } else if beside.retry == next {
+                        beside.send(&client, &session).await;
                     } else if let Some((_, report)) = due {
                         report.send(&client).await;
                     }
@@ -329,6 +350,7 @@ pub(super) async fn tell(
                     report.id = None;
                     report.retry = Some(now);
                 }
+                beside.retry = (beside.count > 0).then_some(now);
             }
             Some(ToDaemon::End(mut end)) => {
                 if end.progress.is_none()
@@ -340,6 +362,7 @@ pub(super) async fn tell(
                 title = None;
                 binding = None;
                 approvals = Approvals::default();
+                let counted = std::mem::take(&mut beside).count > 0;
                 if matches!(
                     client
                         .report_progress(&end.event, &mut None, end.progress.as_ref())
@@ -347,6 +370,10 @@ pub(super) async fn tell(
                     Ok(Sent::Accepted)
                 ) {
                     end.home = None;
+                }
+                if counted {
+                    // Nobody would take it back later.
+                    let _ = client.tell_beside(&session, 0).await;
                 }
             }
             Some(ToDaemon::Event(event, settled, progress)) => {
@@ -382,6 +409,15 @@ pub(super) async fn tell(
                 }
                 if let Some(settled) = settled {
                     let _ = settled.send(());
+                }
+            }
+            Some(ToDaemon::Beside(count)) => {
+                beside.count = count;
+                if registering.is_some() {
+                    // The daemon can only place it once it knows this wrapper.
+                    beside.retry = Some(Instant::now());
+                } else {
+                    beside.send(&client, &session).await;
                 }
             }
             // Best effort: a message the daemon never hears about is offered again,
@@ -746,6 +782,54 @@ mod tests {
         ));
         telling.await.unwrap();
         assert_eq!(saved(home.path()), None);
+    }
+
+    #[tokio::test]
+    async fn the_newest_number_beside_the_turn_reaches_the_daemon_and_the_one_after_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (listener, says, telling, client) = wrapper();
+        let beside = async |status| {
+            let body = answer(&listener, "PUT /v1/sessions/s/beside ", status).await;
+            body["count"].as_u64().unwrap()
+        };
+        for (count, status) in [(3, 204), (12, 503), (9, 503)] {
+            assert!(says.send(ToDaemon::Beside(count)).is_ok());
+            assert_eq!(beside(status).await, u64::from(count));
+        }
+        // The sender takes this after it has heard that the last number didn't arrive.
+        let idle = activity(SessionActivity::Idle);
+        tokio::join!(offer(&says, idle.clone()), async {
+            answer(&listener, "GET /v2/meta ", 404).await;
+            assert_eq!(reported(&listener, 204).await, idle);
+        });
+        advance_retry().await;
+        assert_eq!(beside(204).await, 9);
+        client.daemon_restarted().notify_one();
+        assert_eq!(beside(204).await, 9);
+        assert_eq!(reported(&listener, 204).await, idle);
+
+        // They end with the wrapper, and nobody else takes the number back.
+        assert!(says.send(ended(home.path())).is_ok());
+        drop(says);
+        let end = reported(&listener, 204).await;
+        assert!(matches!(end, PoolEvent::SessionEnded { .. }));
+        assert_eq!(beside(204).await, 0);
+        telling.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_older_daemon_hears_a_number_once() {
+        let (listener, says, telling, _) = wrapper();
+        assert!(says.send(ToDaemon::Beside(3)).is_ok());
+        answer(&listener, "PUT /v1/sessions/s/beside ", 404).await;
+        let idle = activity(SessionActivity::Idle);
+        advance_retry().await;
+        tokio::join!(offer(&says, idle.clone()), async {
+            answer(&listener, "GET /v2/meta ", 404).await;
+            assert_eq!(reported(&listener, 204).await, idle);
+        });
+        drop(says);
+        telling.await.unwrap();
     }
 
     #[tokio::test]

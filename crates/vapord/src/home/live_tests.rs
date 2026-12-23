@@ -76,13 +76,15 @@ fn a_workflow_stands_first_while_its_session_works() {
     let facts = Facts {
         steps: vec![sorts.clone()],
         doing: Some(does("cargo test", 0, None)),
+        beside: 12,
         ..Facts::default()
     };
     a.lines.read("a", facts);
     let mut line = |ms| a.news(ms).pop().map(|now| now.live);
-    assert_eq!(line(0), Some(vec![sorts.clone()]));
+    let beside = Live::Beside(12);
+    assert_eq!(line(0), Some(vec![sorts.clone(), beside.clone()]));
     let tests = Live::Doing("cargo test".into());
-    assert_eq!(line(1_000), Some(vec![sorts, tests]));
+    assert_eq!(line(1_000), Some(vec![sorts, tests, beside]));
     a.lines.working.insert("a".into(), false);
     assert_eq!(a.news(2_000).pop().map(|now| now.live), nothing());
 }

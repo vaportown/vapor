@@ -8,6 +8,7 @@ mod admission;
 use admission::{AdmissionResult, StartQuestion, StartupRetry, wait_for_replacement_admission};
 mod agy_opus;
 mod availability;
+mod beside;
 mod context;
 pub(crate) mod handover;
 use context::ConversationContext;
@@ -2699,6 +2700,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_retry_wait: Option<Box<dyn Fn() + Send + Sync>>,
     on_event: Option<ReportCallback>,
     limit_record: RefCell<Option<limit_record::Current>>,
+    beside: beside::Beside,
     /// Decides approval requests in place of the configured judges. For tests.
     judge: Option<JudgeFn>,
     /// Decides post-turn follow-ups in place of the configured judges. For tests.
@@ -2772,6 +2774,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             on_handoff: None,
             on_event: None,
             limit_record: RefCell::default(),
+            beside: Default::default(),
             on_retry_wait: None,
             judge: None,
             followup_judge: None,
@@ -6412,6 +6415,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 self.emit_event(event);
             }
+            self.tell_beside(&active, now);
             if let Some(title) = context.take_title(Some(now)) {
                 context.facts.task = Some(title.clone());
                 self.emit_event(PoolEvent::SessionTitle {

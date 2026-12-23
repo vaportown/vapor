@@ -518,6 +518,13 @@ pub enum Changing {
     Reopening,
 }
 
+/// Body of `PUT /v1/sessions/{id}/beside`, in which a wrapper says how many agents, commands, and
+/// tasks run beside its session's turn. It is what [`Live::Beside`] shows, and is never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Beside {
+    pub count: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PullState {

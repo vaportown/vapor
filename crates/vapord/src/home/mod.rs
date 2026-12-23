@@ -21,6 +21,8 @@ pub(crate) mod sessions;
 pub(crate) mod usage;
 pub(crate) mod used;
 
+pub(crate) use live::beside;
+
 use crate::events_v2::Guard;
 use crate::state::DaemonState;
 use axum::{
@@ -38,6 +40,7 @@ use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Tar
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
     looks: recent::Looks,
+    counts: live::Counts,
 }
 
 impl Signal {

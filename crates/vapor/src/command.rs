@@ -2389,6 +2389,7 @@ async fn run_provider(
         None => (None, None),
     };
     let register_tx = event_tx.clone();
+    let beside_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
     let reset_client = client.clone();
@@ -2525,6 +2526,9 @@ async fn run_provider(
                 {
                     let _ = received.recv_timeout(wait);
                 }
+            })
+            .with_beside_callback(move |count| {
+                let _ = beside_tx.send(ToDaemon::Beside(count));
             })
             .with_claim_reset_callback(move |account| {
                 reset_handle

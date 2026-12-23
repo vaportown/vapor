@@ -821,6 +821,35 @@ async fn a_workflow_is_counted_until_it_ends() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_runs_beside_the_turn_is_counted_as_its_wrapper_says_it() {
+    let bed = Bed::new().await;
+    let mut a = talks("a", "claude", TALK);
+    a.session_id = Some(SessionId("wrapper".into()));
+    bed.put(a);
+    bed.calls(TALK, "Bash", json!({"command": "cargo test"}));
+    let mut screen = Screen::open(&bed, None).await;
+    let says = async |wrapper: &str, count| {
+        let request = Request::put(format!("/v1/sessions/{wrapper}/beside"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "count": count }).to_string()))
+            .unwrap();
+        let router = crate::http::router(bed.state.clone());
+        let answer = router.oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    };
+    says("wrapper", 3).await;
+    says("another", 7).await;
+    bed.shows(None, &[], &["a"]);
+    assert!(screen.next().await);
+    let tests = Live::Doing("cargo test".into());
+    assert_eq!(screen.home.live("a"), [tests.clone(), Live::Beside(3)]);
+    says("wrapper", 0).await;
+    assert!(screen.next().await);
+    assert_eq!(screen.home.live("a"), [tests]);
+    assert!(!screen.next().await);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_move_to_another_login_stands_alone_until_it_is_through() {
     let bed = Bed::new().await;
     let mut a = talks("a", "claude", TALK);

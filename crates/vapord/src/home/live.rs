@@ -7,6 +7,7 @@
 //! go to the screen that asks and nowhere else, so never log or store one.
 
 mod change;
+mod counts;
 mod pull;
 
 use super::recent::View;
@@ -17,6 +18,8 @@ use vapor_proto::home::{Live, Now, Secs, Session, SessionState};
 use vapor_providers::recent::Doing;
 
 pub(super) use change::{Change, Changes};
+pub(super) use counts::Counts;
+pub(crate) use counts::beside;
 pub(super) use pull::{Pull, Pulls};
 
 /// What passes sooner than this never shows.
@@ -33,6 +36,7 @@ pub(super) struct Facts {
     pub(super) steps: Vec<Live>,
     pub(super) pull: Option<Pull>,
     pub(super) doing: Option<Doing>,
+    pub(super) beside: u32,
 }
 
 /// The lines of what one screen shows.
@@ -144,6 +148,7 @@ impl Line {
         if working {
             let doing = self.calm.show(doing, now, clock);
             live.extend(doing.map(Live::Doing));
+            live.extend((facts.beside > 0).then_some(Live::Beside(facts.beside)));
         } else {
             // It waits, for a prompt or for an answer. The next turn begins anew.
             self.calm = Calm::default();

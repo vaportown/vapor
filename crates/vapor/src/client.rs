@@ -1932,6 +1932,22 @@ impl VaporClient {
         Ok(message)
     }
 
+    /// Says how much runs beside the session's turn (`PUT /v1/sessions/{id}/beside`). An error
+    /// means that it is worth another try.
+    pub(crate) async fn tell_beside(&self, session: &str, count: u32) -> Result<(), String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(());
+        };
+        let path = format!("/v1/sessions/{}/beside", encode_path_segment(session));
+        let body = serde_json::to_vec(&vapor_proto::home::Beside { count })
+            .map_err(|e| format!("failed to serialize a count: {e}"))?;
+        // An older daemon has no place for it and answers 404.
+        match self.req_async(ep, "PUT", &path, Some(&body)).await?.status {
+            status @ 500.. => Err(format!("vapord beside returned HTTP {status}")),
+            _ => Ok(()),
+        }
+    }
+
     /// Evaluates a native harness approval hook (`POST /v1/sessions/{id}/approve-hook`)
     /// against the local daemon's guarded endpoint, safety floor, and warm mid-tier judge.
     pub async fn evaluate_approve_hook(

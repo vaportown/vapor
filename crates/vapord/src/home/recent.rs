@@ -7,7 +7,7 @@
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
-use super::live::{Changes, Facts, Lines, Pulls};
+use super::live::{Changes, Counts, Facts, Lines, Pulls};
 use crate::http::Peer;
 use crate::state::DaemonState;
 use futures_util::future::BoxFuture;
@@ -506,6 +506,7 @@ impl Seen {
                 record.steps(std::time::SystemTime::now())
             }),
             doing: self.record.as_ref().and_then(Record::doing),
+            beside: Counts::read(state, session),
         }
     }
 
