@@ -211,6 +211,52 @@ fn the_last_line_starts_this_copy_in_the_shell_that_ran_the_script() {
 }
 
 #[test]
+fn the_installer_only_shows_a_single_release_version_from_the_health_reply() {
+    let computer = Computer::new();
+    let report = |version| computer.script(&[], "Linux", version, "report_daemon");
+    for value in [
+        "0.7.84\x1b[2J",
+        "0.7.84\r",
+        "0.7.84\"}\n{\"version\":\"0.7.83",
+        "unknown",
+        "0.7",
+        "0.7.084",
+        "0.7.84-rc..1",
+        "0.7.84+",
+        "0.7.84+build\x07",
+    ] {
+        assert_eq!(report(value), "", "{value:?}");
+    }
+    let interrupted = r#"curl() { echo '{"version":"0.7.84"}'; return 18; }
+                         report_daemon"#;
+    assert_eq!(computer.script(&[], "Linux", "", interrupted), "");
+    let preview = "0.8.0-rc.1+build.17";
+    assert!(report(preview).contains(preview));
+}
+
+#[test]
+fn a_bad_release_tag_never_appears_in_the_installers_error() {
+    let computer = Computer::new();
+    for tag in [
+        "wrong\x1b[2J",
+        "v0.8.0\x1b[2J",
+        "vlatest",
+        "v0.8.0\nv0.7.84",
+    ] {
+        for named in ["", tag] {
+            let run = format!(
+                "curl() {{ printf '%s\\n' 'https://github.com/vaportown/vapor/releases/tag/{tag}'; }}
+                 VAPOR_VERSION='{named}'
+                 (resolve_version) 2>&1 && echo accepted || echo refused"
+            );
+            let said = computer.script(&[], "Linux", "", &run);
+            assert!(said.ends_with("refused\n"), "{said:?}");
+            assert!(!said.contains(tag) && !said.contains('\x1b'), "{said:?}");
+        }
+    }
+}
+
+#[test]
 fn an_update_says_what_becomes_of_the_daemon() {
     for system in ["Darwin", "Linux"] {
         let computer = Computer::new();

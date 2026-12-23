@@ -172,33 +172,35 @@ check_sums() {
     [ -z "$twice" ] || err "$damaged (it lists $twice more than once)"
 }
 
+# MAJOR.MINOR.PATCH with optional prerelease and build identifiers.
+NUMBER='(0|[1-9][0-9]*)'
+IDENTIFIERS='[A-Za-z0-9-]+([.][A-Za-z0-9-]+)*'
+RELEASE_VERSION="^$NUMBER[.]$NUMBER[.]$NUMBER(-$IDENTIFIERS)?([+]$IDENTIFIERS)?$"
+
+valid_version() {
+    # Two matching lines in a health reply must not pass as one version.
+    printf '%s\n' "$1" | LC_ALL=C awk -v pattern="$RELEASE_VERSION" 'NR != 1 || $0 !~ pattern { exit 1 }'
+}
+
 resolve_version() {
-    if [ -n "${VAPOR_VERSION:-}" ]; then
-        printf '%s\n' "$VAPOR_VERSION"
-        return
+    tag="${VAPOR_VERSION:-}"
+    if [ -z "$tag" ]; then
+        latest_url="$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null \
+            -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || \
+            err "failed to query latest release from GitHub"
+        tag="${latest_url##*/}"
+        case "$tag" in
+            v*) ;;
+            *) err "Could not determine the latest release tag. Try again later." ;;
+        esac
     fi
-
-    latest_url="$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null \
-        -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || \
-        err "failed to query latest release from GitHub"
-
-    tag="${latest_url##*/}"
-    case "$tag" in
-        v*)
-            printf '%s\n' "$tag"
-            ;;
-        *)
-            err "could not determine latest release tag (got '${tag}'). Install from source with: cargo install --git https://github.com/${REPO}.git vapor vapord"
-            ;;
-    esac
+    valid_version "${tag#v}" || err "Expected a release tag such as v0.8.0."
+    printf '%s\n' "$tag"
 }
 
 # Ask about the chosen tag, even when the person named it. Like vapor-update,
 # compare versions without the leading v or build metadata.
 check_withdrawal() {
-    case "$version" in
-        *[!a-zA-Z0-9.+-]*) err "expected a release tag such as v0.8.0" ;;
-    esac
     candidate="${version#v}"
     candidate="${candidate%%+*}"
     case "$target" in
@@ -211,7 +213,7 @@ check_withdrawal() {
     # Minimal Linux images have awk but no JSON tool. Read the check response
     # (scalar fields, a latest object, and a blocked array). Stop on unfamiliar
     # syntax, including escaped names, so a withdrawal cannot go unnoticed.
-    decision="$(LC_ALL=C awk -v wanted="$candidate" '
+    decision="$(LC_ALL=C awk -v wanted="$candidate" -v pattern="$RELEASE_VERSION" '
         function token(    t) {
             sub(/^[ \t\r\n]+/, "", body)
             if (!match(body, /^("[^"[:cntrl:]]*"|true|false|null|0|[1-9][0-9]*|[][{}:,])/)) exit 1
@@ -231,7 +233,7 @@ check_withdrawal() {
                 sub(/ +$/, "", v)
                 sub(/^v/, "", v)
                 sub(/\+.*/, "", v)
-                if (v !~ /^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$/) exit 1
+                if (v !~ pattern) exit 1
                 if (v == wanted) blocked = 1
                 t = token()
                 if (t == "]") return
@@ -354,9 +356,9 @@ report_daemon() {
         log "To start this one instead, run \`vapor daemon install\`."
         return
     fi
-    running="$(curl -fsS --max-time 2 http://127.0.0.1:7845/v1/health 2>/dev/null | \
-        sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || running=""
-    [ -n "$running" ] && [ "$running" != "${version#v}" ] || return 0
+    health="$(curl -fsS --max-time 2 --max-filesize 65536 http://127.0.0.1:7845/v1/health 2>/dev/null)" || return 0
+    running="$(printf '%s\n' "$health" | LC_ALL=C sed -n 's/.*"version" *: *"\([^"]*\)".*/\1/p')" || return 0
+    [ "$running" != "${version#v}" ] && valid_version "$running" || return 0
     log ""
     log "Vapor's daemon runs ${running}. It restarts into ${version#v} by itself once its work"
     log "is done. To restart it sooner, run \`vapor daemon restart\`."
