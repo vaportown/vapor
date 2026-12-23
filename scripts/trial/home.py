@@ -12,7 +12,7 @@
     me.picture("answered")                          keeps the screen as SVG and as text
 
 `home.plan` says what the clients do with a prompt, and `home.tell` steers them while they run. `client.py` lists the steps."""
-import json, os, platform, shutil, signal, socket, subprocess, sys, time
+import http.client, json, os, platform, shutil, signal, socket, subprocess, sys, time, uuid
 from pathlib import Path
 
 from rex import App
@@ -48,8 +48,8 @@ class Home:
         if self.root.parent != TMP or not self.root.name.startswith(PREFIX) or os.listdir(self.root):
             raise SystemExit(f"{root} isn't a new folder {TMP}/{PREFIX}…")
         self.x, self.bin = self.root / ".trial", self.root / ".local/bin"
-        for folder in (self.x / "logs", self.x / "c", self.root / "tmp", self.root / "work", self.bin, self.out):
-            folder.mkdir(parents=True, exist_ok=True)
+        for folder in (self.x / "logs", self.x / "c", self.root / "tmp", self.root / "run", self.root / "work", self.bin, self.out):
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         for program in Path(programs).iterdir():
             os.link(program, self.bin / program.name)  # macOS checks each new program for a second, but not a link to an old one
         with socket.create_server(("127.0.0.1", 0)) as s:
@@ -58,7 +58,7 @@ class Home:
             "HOME": str(self.root), "USER": os.environ.get("USER", "ana"), "LOGNAME": os.environ.get("USER", "ana"),
             "SHELL": "/bin/zsh" if MAC else "/bin/bash", "LANG": "en_US.UTF-8" if MAC else "C.UTF-8", "TERM": "xterm-256color",
             "TMPDIR": str(self.root / "tmp"), "PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
-            "VAPOR_DAEMON_URL": f"unix://{self.x}/d.sock", "REX_AUTOSTART": "0",
+            "VAPOR_DAEMON_URL": f"unix://{self.x}/d.sock", "REX_AUTOSTART": "0", **({} if MAC else {"XDG_RUNTIME_DIR": str(self.root / "run")}),
             # Nothing here may call out, or reach a browser that belongs to a person. Nobody listens on port 9.
             "DO_NOT_TRACK": "1", "VAPOR_DISABLE_UPDATES": "1", "VAPOR_BROWSER_URL": "http://127.0.0.1:9"}
         self.running, self.screens, self.app, self.window = {}, [], None, (99, 60)
@@ -140,6 +140,12 @@ class Home:
         rows = [json.loads(line) for line in file.read_text().splitlines()] if file.exists() else []
         return [r for r in rows if what in (None, r["is"])]
 
+    def approvals(self, mode):
+        """`off` leaves every permission request to the person. Vapor reads it when it starts."""
+        file = self.root / ".config/vapor/approvals.json"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(json.dumps({"mode": mode}))
+
     # Programs
 
     def start(self, name, *argv, **env):
@@ -176,18 +182,14 @@ class Home:
 
     def start_rex(self):
         self.start("rex", "rex", "server", "run")
-        folder = self.root / ("Library/Application Support/rex" if MAC else ".local/state/rex")
-
-        def door():
-            return next((p for p in folder.rglob("*.sock") if p.is_socket()), None)
+        door = self.root / ("Library/Application Support/rex" if MAC else "run/rex") / "server.sock"
 
         def connect():
             try:
-                return App(str(door()), *self.window)
+                return App(str(door), *self.window)
             except (ConnectionRefusedError, FileNotFoundError):
                 return None
-        until(door, lambda: "Rex didn't start: " + self.log("rex"))
-        self.app = until(connect, "Rex doesn't answer")
+        self.app = until(connect, lambda: "Rex didn't start: " + self.log("rex"))
 
     def start_daemon(self):
         self.start("vapord", "vapord", "--listen", f"127.0.0.1:{self.port}", "--socket", f"{self.x}/d.sock", "--state", f"{self.root}/.config/vapor/pool.json")
@@ -208,6 +210,27 @@ class Home:
         if not new:
             self.vapor("harness", "import")
             self.vapor("history", "auto-summaries", "off")
+
+    def act(self, **what):
+        """Sends the daemon a request that a screen could send. Good for getting somewhere, not for showing that a screen can."""
+        line = http.client.HTTPConnection("vapor", timeout=20)
+        line.sock = socket.socket(socket.AF_UNIX)
+        line.sock.connect(f"{self.x}/d.sock")
+        token = (self.root / ".local/share/vapor/local-token").read_text().strip()
+        line.request("POST", "/v1/home/act", json.dumps(what), {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+        answer = json.loads(line.getresponse().read())
+        line.close()
+        return answer
+
+    def start_session(self, prompt, model, effort="high", folder="work"):
+        """Starts a session without the prompt line, and returns its ID."""
+        self.say("starts a session:", prompt)
+        (self.root / folder).mkdir(parents=True, exist_ok=True)
+        answer = self.act(do="start", key=uuid.uuid4().hex, prompt=prompt,
+                          choice={"target": {"model": model}, "folder": str(self.root / folder), "effort": effort})
+        if answer.get("result") != "started":
+            raise Miss(f"the start of “{prompt}” says {answer}")
+        return answer["id"]
 
     def screen(self, name="screen", folder="work", command=("vapor", "home")):
         self.screens.append(Screen(self, name, folder, command))
@@ -285,15 +308,17 @@ class Screen:
         self.act(f"pastes {words[:60]}")
         self.home.app.paste(words)
 
-    def tap(self, words, row=0):
-        """Clicks in the middle of these words, where they stand for the time number `row`."""
-        def place():
-            hits = [(y, line.index(words)) for y, line in enumerate(self.tape.read().lines()) if words in line]
+    def place(self, words, row=0):
+        """The column and the row of the middle of these words, where they stand for the time number `row`."""
+        def look():
+            hits = [(line.index(words) + len(words) // 2, y) for y, line in enumerate(self.tape.read().lines()) if words in line]
             return hits[row] if len(hits) > row else None
-        until(place, f"no “{words}” to tap on the {self.name}")
+        return until(look, f"no “{words}” to tap on the {self.name}")
+
+    def tap(self, words, row=0):
+        self.place(words, row)
         self.act(f"taps {words}")
-        y, x = place()
-        self.home.app.click(x + len(words) // 2, y)
+        self.home.app.click(*self.place(words, row))
 
     def size(self, cols, rows, theme=None):
         self.home.app.resize(cols, rows, theme)
