@@ -563,6 +563,9 @@ fn logins() -> Vec<Login> {
                 claim_by: None,
                 claims_itself: false,
                 sign_in_expires: None,
+                changed: None,
+                week: None,
+                day: None,
             }
         })
         .collect()

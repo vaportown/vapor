@@ -439,6 +439,30 @@ impl VaporStore {
             .collect()
     }
 
+    /// The newest event of these types about each harness, by the harness's ID: its type, its
+    /// time in seconds, and the session that made it happen. That is empty for a session without
+    /// a record, and `None` for the person.
+    pub fn newest_harness_changes(
+        &self,
+        types: &[&str],
+    ) -> Result<BTreeMap<String, (String, u64, Option<String>)>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let marks = vec!["?"; types.len()].join(",");
+        let params: Vec<SqlVal> = types.iter().map(|t| (*t).into()).collect();
+        let rows = guard.conn.query(
+            &format!(
+                "SELECT harness, type, time / 1000,
+                        CASE json_extract(data, '$.by') WHEN 'session'
+                        THEN COALESCE(session, '') END
+                 FROM events WHERE harness IS NOT NULL AND seq IN
+                 (SELECT MAX(seq) FROM events WHERE type IN ({marks}) GROUP BY harness)"
+            ),
+            &params,
+        )?;
+        let change = |row: &SqlRow| (row.get_string(1), row.get_u64(2), row.get_opt_string(3));
+        Ok(rows.iter().map(|r| (r.get_string(0), change(r))).collect())
+    }
+
     /// Removes the oldest events beyond `policy` and returns how many it removed.
     ///
     /// Retention moves a watermark first and records it, so a reader whose position
@@ -983,6 +1007,35 @@ mod tests {
             .unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest["harness/claude:work"].data, json!({ "n": 2 }));
+    }
+
+    #[test]
+    fn the_newest_change_of_a_harness_says_who_made_it() {
+        let store = VaporStore::open_in_memory("h").unwrap();
+        let change = |event_type, id: &str, by: &str, session: Option<&str>| {
+            let mut draft = Draft {
+                event_type,
+                data: json!({ "by": by }),
+                ..draft(event_type, id, 0)
+            };
+            draft.refs.session = session.map(Into::into);
+            let at = Timestamp::from_millis(5_000);
+            let event = Append::built_in(draft, "h", Origin::INTERNAL, at).unwrap();
+            store.append_event(&event).unwrap();
+        };
+        change("harness.held", "claude:a", "person", None);
+        change("harness.held", "claude:b", "session", Some("s-1"));
+        change("harness.released", "claude:c", "session", None);
+        change("harness.released", "claude:a", "person", None);
+        append(&store, 1, 9);
+        let newest = store.newest_harness_changes(&["harness.held", "harness.released"]);
+        let is = |event_type: &str, by: Option<&str>| (event_type.into(), 5, by.map(Into::into));
+        let expected = BTreeMap::from([
+            ("claude:a".to_owned(), is("harness.released", None)),
+            ("claude:b".to_owned(), is("harness.held", Some("s-1"))),
+            ("claude:c".to_owned(), is("harness.released", Some(""))),
+        ]);
+        assert_eq!(newest.unwrap(), expected);
     }
 
     // Retention keeps the newest `updated` row of each subject below its watermark,

@@ -161,6 +161,10 @@ mod tests {
             assert_eq!(ask(Some("person"), terminal).await, 200, "{method} {path}");
         };
         check("POST", "accounts", login, true).await;
+        let changed = crate::home::usage::read(&state).logins[0].changed.clone();
+        let changed = changed.map(|change| (change.what, change.by));
+        let record = state.task_id_for_session("one");
+        assert_eq!(changed, Some((vapor_proto::home::Changed::Added, record)));
         check("POST", "accounts/antigravity:a/hold", json!({}), true).await;
         check("POST", "accounts/antigravity:a/unhold", json!({}), true).await;
         check(

@@ -18,7 +18,7 @@ use vapor_core::ranking::{
     account_limit_until, leaves_reserve, lifts_at, rank_key, reserve_holders,
 };
 use vapor_core::usage_outlook::steady;
-use vapor_proto::home::{HomeReply, Login, Outlook, Refusal, Secs, Usage};
+use vapor_proto::home::{Change, Changed, HomeReply, Outlook, Refusal, Secs, Usage};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState, HostId,
     ProviderKind, UsageSnapshot,
@@ -33,6 +33,8 @@ pub(crate) struct Notes {
     same_client: AtomicBool,
     /// When each reset that a Codex login has banked expires.
     banked: Mutex<BTreeMap<AccountId, Vec<Option<Secs>>>>,
+    /// What was changed last about each login, or nothing until the event log has been read.
+    changed: Mutex<Option<BTreeMap<AccountId, Change>>>,
     shown: Mutex<Option<Shown>>,
 }
 
@@ -41,8 +43,7 @@ pub(crate) struct Notes {
 struct Shown {
     facts: Facts,
     minute: Secs,
-    outlook: Outlook,
-    logins: Vec<Login>,
+    usage: Usage,
 }
 
 fn lock<T>(notes: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -71,6 +72,37 @@ impl Notes {
             resets.remove(0);
         }
     }
+
+    /// The event log has another change of a login.
+    pub(crate) fn read_changes_again(&self) {
+        *lock(&self.changed) = None;
+    }
+}
+
+/// What the person or a session did with each login last.
+fn changes(state: &DaemonState) -> BTreeMap<AccountId, Change> {
+    const TYPES: [(&str, Changed); 4] = [
+        ("harness.added", Changed::Added),
+        ("harness.held", Changed::Held),
+        ("harness.released", Changed::Resumed),
+        ("harness.signed_in", Changed::SignedIn),
+    ];
+    let mut changed = lock(&state.usage_notes().changed);
+    if let Some(known) = &*changed {
+        return known.clone();
+    }
+    let db = state.vapor_store().map_err(|e| e.to_string());
+    let newest = db.and_then(|db| db.newest_harness_changes(&TYPES.map(|(name, _)| name)));
+    let found = newest.unwrap_or_else(|error| {
+        eprintln!("vapord: could not read who changed the logins: {error}");
+        BTreeMap::new()
+    });
+    let change = |(id, (event, at, by)): (String, (String, Secs, Option<String>))| {
+        let (_, what) = TYPES.into_iter().find(|(name, _)| *name == event)?;
+        Some((AccountId(id), Change { what, by, at }))
+    };
+    let found: BTreeMap<_, _> = found.into_iter().filter_map(change).collect();
+    changed.insert(found).clone()
 }
 
 /// Adds a meter to the login's history, which the speeds and the forecast come from.
@@ -94,8 +126,10 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
         rows,
         trouble: state.usage_trouble().all(),
         banked: lock(&notes.banked).clone(),
+        changed: changes(state),
         claims: state.auto_claim_flag().load(Ordering::Relaxed),
         reserve: crate::missions::any_active(state),
+        same_client,
     });
     let minute = now / 60;
     let mut shown = lock(&notes.shown);
@@ -104,13 +138,13 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
         (last, Some(facts)) => {
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK)));
-            let (outlook, logins) = facts.read(&history.unwrap_or_default(), now);
-            let before = last.map(|last| last.outlook);
+            let mut usage = facts.read(&history.unwrap_or_default(), now);
+            let before = last.map(|last| last.usage.outlook);
+            usage.outlook = steady(before, usage.outlook, now);
             Shown {
                 facts,
                 minute,
-                outlook: steady(before, outlook, now),
-                logins,
+                usage,
             }
         }
         (Some(last), None) => last,
@@ -119,17 +153,12 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             return Usage {
                 outlook: Outlook::NotRead,
                 logins: Vec::new(),
+                curve: None,
                 same_client,
             };
         }
     };
-    let usage = Usage {
-        outlook: last.outlook.clone(),
-        logins: last.logins.clone(),
-        same_client,
-    };
-    *shown = Some(last);
-    usage
+    shown.insert(last).usage.clone()
 }
 
 /// Saves whether a session stays with its client at a limit. It also holds for sessions that

@@ -217,6 +217,9 @@ impl Bench {
             claim_by: None,
             claims_itself: false,
             sign_in_expires: None,
+            changed: None,
+            week: None,
+            day: None,
         }];
         use_it(&Facts {
             mission: &self.mission,

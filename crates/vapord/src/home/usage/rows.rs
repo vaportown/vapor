@@ -10,8 +10,8 @@ use vapor_core::ranking::{
     HELD_UNTIL, account_limit_until, leaves_reserve, lifts_at, operator_hold, rank_key,
     reserve_holders,
 };
-use vapor_core::usage_outlook::{Meter, RECENT, USUAL, outlook, speed};
-use vapor_proto::home::{Family, Login, LoginState, Outlook, Secs, Window};
+use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, outlook, speed};
+use vapor_proto::home::{Change, Family, Login, LoginState, Secs, Usage, Window};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, QuotaWindow, UsageReading,
@@ -31,15 +31,19 @@ pub(super) struct Facts {
     pub trouble: BTreeMap<AccountId, String>,
     /// When the resets that a Codex login has banked expire, where Codex says so.
     pub banked: BTreeMap<AccountId, Vec<Option<Secs>>>,
-    /// Vapor claims those by itself.
+    /// What the person or a session did with a login last.
+    pub changed: BTreeMap<AccountId, Change>,
+    /// Vapor claims the banked resets by itself.
     pub claims: bool,
     /// A mission is active, and its manager's reserve is held back.
     pub reserve: bool,
+    /// A session stays with its client at a limit.
+    pub same_client: bool,
 }
 
 impl Facts {
     /// The forecast, and the rows in the order Vapor uses the logins.
-    pub(super) fn read(&self, history: &History, now: Secs) -> (Outlook, Vec<Login>) {
+    pub(super) fn read(&self, history: &History, now: Secs) -> Usage {
         let holders = reserve_holders(&self.rows, now);
         let mut counted = BTreeSet::<&str>::new();
         let mut meters = Vec::new();
@@ -72,8 +76,7 @@ impl Facts {
             };
             // Those with room first, then the empty ones as they reset.
             let back = (state == LoginState::Empty).then(|| empty_until(row, now));
-            let tenths =
-                |look| speed(&meter, now, look).map(|speed| (speed * 10.0).round() as u32);
+            let tenths = |look| speed(&meter, now, look).map(|speed| (speed * 10.0).round() as u32);
             let login = Login {
                 id: row.id.0.clone(),
                 client: client(row.provider),
@@ -92,6 +95,9 @@ impl Facts {
                     .facets
                     .get(crate::claude_login::FACET)
                     .and_then(|facet| facet["expires_at_secs"].as_u64()),
+                changed: self.changed.get(&row.id).cloned(),
+                week: curves::week(&meter, now),
+                day: curves::day(&meter, now),
                 state,
             };
             listed.push(((back, rank_key(row, now)), login));
@@ -100,15 +106,19 @@ impl Facts {
         listed.sort_by(|(a, _), (b, _)| a.cmp(b));
         let logins: Vec<_> = listed.into_iter().map(|(_, login)| login).collect();
         let next = |login: &Login| {
-            let first = |other: &Login| {
-                other.client == login.client && other.state == LoginState::Ready
-            };
+            let first =
+                |other: &Login| other.client == login.client && other.state == LoginState::Ready;
             let first = logins.iter().position(first).unwrap_or(usize::MAX);
             (first, login.client)
         };
         let mut grouped = logins.clone();
         grouped.sort_by_key(next);
-        (outlook(&meters, now, self.reserve), grouped)
+        Usage {
+            outlook: outlook(&meters, now, self.reserve),
+            logins: grouped,
+            curve: curves::all(&meters, now, self.reserve),
+            same_client: self.same_client,
+        }
     }
 
     /// When each reset that this login can claim expires, and whether Vapor claims it by
@@ -243,6 +253,7 @@ fn whole(used: BasisPoints) -> u8 {
 mod tests {
     use super::*;
     use vapor_core::ranking::hold_readiness;
+    use vapor_proto::home::Outlook;
     use vapor_proto::{QuotaGroup, UsageSnapshot};
 
     const NOW: Secs = 1_800_000_000;
@@ -279,7 +290,7 @@ mod tests {
         }
     }
 
-    fn read(rows: &[AccountRecord], reserve: bool) -> (Outlook, Vec<Login>) {
+    fn read(rows: &[AccountRecord], reserve: bool) -> Usage {
         let facts = Facts {
             rows: rows.to_vec(),
             reserve,
@@ -289,8 +300,8 @@ mod tests {
     }
 
     fn states(rows: &[AccountRecord], reserve: bool) -> Vec<(String, LoginState)> {
-        let (_, logins) = read(rows, reserve);
-        logins.into_iter().map(|l| (l.id, l.state)).collect()
+        let logins = read(rows, reserve).logins.into_iter();
+        logins.map(|l| (l.id, l.state)).collect()
     }
 
     #[test]
@@ -401,7 +412,7 @@ mod tests {
 
     #[test]
     fn the_screen_starts_with_help_only_when_no_login_is_set_up() {
-        let line = |rows: &[AccountRecord]| read(rows, false).0;
+        let line = |rows: &[AccountRecord]| read(rows, false).outlook;
         assert_eq!(line(&[]), Outlook::NotSetUp);
         let mut rows = [row("a", ProviderKind::Claude, 5_000, DAY)];
         assert_eq!(line(&rows), Outlook::TooSoon { left: 50 });
@@ -429,10 +440,26 @@ mod tests {
             rows: vec![row],
             ..Default::default()
         };
-        let (outlook, logins) = facts.read(&history, NOW);
+        let Usage {
+            outlook,
+            logins,
+            curve,
+            ..
+        } = facts.read(&history, NOW);
         // 12% in three hours, and 24% in the day that it has been read.
-        assert_eq!((logins[0].speed, logins[0].usual_speed), (Some(40), Some(10)));
-        assert!(matches!(outlook, Outlook::Depleted { .. }), "{outlook:?}");
+        assert_eq!(
+            (logins[0].speed, logins[0].usual_speed),
+            (Some(40), Some(10))
+        );
+        let Outlook::Depleted { at, .. } = outlook else {
+            panic!("{outlook:?}");
+        };
+        // The only login and all of them have the same curve behind them.
+        let (week, all) = (logins[0].week.clone().unwrap(), curve.unwrap());
+        assert_eq!((week.past.len(), &week.past), (25, &all.past));
+        assert_eq!(week.ahead[..5], all.ahead[..5]);
+        let empty = curves::empty_at(&all).unwrap();
+        assert!(empty.abs_diff(at) <= HOUR, "{empty} {at}");
     }
 
     #[test]
@@ -446,10 +473,10 @@ mod tests {
                 claims,
                 ..Default::default()
             };
-            let (outlook, mut logins) = facts.read(&History::new(), NOW);
-            let login = logins.remove(0);
+            let mut usage = facts.read(&History::new(), NOW);
+            let login = usage.logins.remove(0);
             let shown = (login.to_claim, login.claim_by, login.claims_itself);
-            (outlook, shown)
+            (usage.outlook, shown)
         };
         let resets = Some(NOW + 3 * DAY);
         let empty_for = |to_claim| Outlook::Empty { resets, to_claim };
@@ -470,12 +497,12 @@ mod tests {
             row("a", ProviderKind::Codex, 6_000, DAY),
             row("b", ProviderKind::Codex, 2_000, DAY),
         ];
-        assert_eq!(read(&rows, false).0, Outlook::TooSoon { left: 40 });
+        assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 40 });
         for (row, other) in rows.iter_mut().zip(["b", "a"]) {
             let login = serde_json::json!({"email": "a@example.test", "same_login_as": [other]});
             row.facets.insert(vapor_proto::NATIVE_LOGIN.into(), login);
         }
-        assert_eq!(read(&rows, false).0, Outlook::TooSoon { left: 60 });
+        assert_eq!(read(&rows, false).outlook, Outlook::TooSoon { left: 60 });
     }
 
     #[test]
@@ -496,7 +523,7 @@ mod tests {
                 trouble: trouble.collect(),
                 ..Default::default()
             };
-            facts.read(&History::new(), NOW).1.remove(0).trouble
+            facts.read(&History::new(), NOW).logins.remove(0).trouble
         };
         assert_eq!(words(&ready, &[]), None);
         assert_eq!(words(&ready, &[slow]).as_deref(), Some(slow));

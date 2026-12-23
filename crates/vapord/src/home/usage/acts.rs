@@ -4,9 +4,11 @@
 //! What a person does with a login.
 
 use super::{No, Reply};
+use crate::events_v2::record_harness_changed;
 use crate::http::DEFAULT_HOLD_REASON;
 use crate::rex_link::{self, NewPane, Opened, OurGroup};
 use crate::state::{DaemonState, PROBE_REPLY_WAIT, RemoveAccountStateError};
+use crate::tokens::Writer;
 use std::io;
 use vapor_core::RemoveAccountError;
 use vapor_proto::home::{Client, HomeReply, LoginAct, Refusal};
@@ -21,10 +23,12 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply
         LoginAct::Hold { until } => {
             let held = state.hold_account_until(&id, DEFAULT_HOLD_REASON.into(), until);
             held.await.map_err(unsaved)?.ok_or_else(gone)?;
+            record_harness_changed(state, "harness.held", &id, &Writer::Person);
         }
         LoginAct::Resume => {
             let resumed = state.unhold_account(&id).await;
             resumed.map_err(unsaved)?.ok_or_else(gone)?;
+            record_harness_changed(state, "harness.released", &id, &Writer::Person);
         }
         LoginAct::ReadAgain => read_again(state, &id).await?,
         LoginAct::ClaimReset => claim(state, id).await?,
@@ -49,7 +53,12 @@ pub(crate) async fn add(state: &DaemonState, client: Client) -> Reply {
             return Err(No::new(Refusal::Failed, say));
         }
     };
-    sign_in(state, format!("Add a {} login", client.name()), login.into()).await?;
+    sign_in(
+        state,
+        format!("Add a {} login", client.name()),
+        login.into(),
+    )
+    .await?;
     Ok(HomeReply::Done)
 }
 
@@ -91,7 +100,11 @@ async fn claim(state: &DaemonState, id: AccountId) -> Result<(), No> {
         crate::events_v2::record_reset_claimed_by_person(&state, &answer);
         Ok::<_, io::Error>(answer)
     });
-    was_claimed(claimed.await.unwrap_or_else(|end| Err(io::Error::other(end))))
+    was_claimed(
+        claimed
+            .await
+            .unwrap_or_else(|end| Err(io::Error::other(end))),
+    )
 }
 
 fn was_claimed(answer: io::Result<ClaimResetResponse>) -> Result<(), No> {
@@ -161,7 +174,7 @@ mod tests {
     use crate::home::usage::{read, tests::request};
     use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
     use serde_json::json;
-    use vapor_proto::home::{HomeRequest, LoginState, Rex};
+    use vapor_proto::home::{Changed, HomeRequest, LoginState, Rex};
 
     /// A daemon with one login of Codex.
     async fn daemon(fake: &FakeRex) -> DaemonState {
@@ -190,13 +203,22 @@ mod tests {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
         let shown = || read(&state).logins;
+        let changed = || {
+            shown()[0]
+                .changed
+                .clone()
+                .map(|change| (change.what, change.by))
+        };
+        assert_eq!(changed(), None);
         let later = Some(DaemonState::now_secs() + 3_600);
         for until in [later, None] {
             assert_eq!(ask(&state, LoginAct::Hold { until }).await, HomeReply::Done);
             let reason = String::new();
             assert_eq!(shown()[0].state, LoginState::OnHold { until, reason });
+            assert_eq!(changed(), Some((Changed::Held, None)));
         }
         assert_eq!(ask(&state, LoginAct::Resume).await, HomeReply::Done);
+        assert_eq!(changed(), Some((Changed::Resumed, None)));
         // Nothing has read its limits.
         assert_eq!(shown()[0].state, LoginState::Unknown);
 
