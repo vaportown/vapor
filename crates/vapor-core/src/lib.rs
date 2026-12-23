@@ -8,6 +8,7 @@ pub mod choice;
 pub mod contracts;
 pub mod dispatch;
 pub mod exclusive_slot;
+pub mod find;
 pub mod followup;
 pub mod forge;
 pub mod fuel_governor;

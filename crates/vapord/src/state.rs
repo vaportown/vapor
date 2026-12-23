@@ -465,6 +465,7 @@ struct RuntimeNotes {
     local_leases: LocalLeases,
     trail_leases: RwLock<HashMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<HashMap<AccountId, crate::trail::Binding>>,
+    missions: crate::missions::Memory,
     mission_wake: tokio::sync::Notify,
     mission_meter: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
@@ -560,6 +561,7 @@ impl Default for RuntimeNotes {
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
             search: std::sync::OnceLock::new(),
+            missions: crate::missions::Memory::default(),
             mission_wake: tokio::sync::Notify::new(),
             mission_meter: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
@@ -802,6 +804,10 @@ impl DaemonState {
         {
             self.mission_wake().notify_one();
         }
+    }
+
+    pub(crate) fn mission_memory(&self) -> &crate::missions::Memory {
+        &self.inner.runtime.missions
     }
 
     pub(crate) fn mission_wake(&self) -> &tokio::sync::Notify {

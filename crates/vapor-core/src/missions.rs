@@ -497,6 +497,16 @@ impl Worker {
         matches!(self.stage, Stage::Ended { why, .. } if why != Why::Again)
     }
 
+    /// Its turn is over and in the log, and no typed text is on its way.
+    fn rests(&self, session: Option<&SeenSession>) -> bool {
+        self.stage == Stage::Open
+            && !self.owes
+            && session.is_some_and(|s| {
+                matches!(s.doing, Doing::Idle { .. })
+                    && s.turn.as_ref().map(|(id, _)| id) == self.reported.as_ref()
+            })
+    }
+
     /// Keeps what it was told for its next pane.
     fn keep_words(&mut self) {
         let told = self.tell.take().map(|t| t.text);
@@ -539,6 +549,23 @@ impl Manager {
 
     pub fn json(&self) -> String {
         serde_json::to_string(self).expect("a manager is plain data")
+    }
+
+    /// Whether a turn of this mission may use the usage that is held back for managers.
+    pub fn may_use_reserve(&self, now: Secs) -> bool {
+        self.reserve_free(now).is_none()
+    }
+
+    /// Until when this mission may not use the reserve again.
+    fn reserve_free(&self, now: Secs) -> Option<Secs> {
+        let last = self.reserve_at.filter(|at| *at <= now);
+        last.map(|at| at + RESERVE).filter(|at| *at > now)
+    }
+
+    /// Whether a worker of this mission is busy in the mission's folder.
+    pub fn works(&self, sessions: &BTreeMap<String, SeenSession>) -> bool {
+        let rests = |w: &Worker| w.rests(w.session.as_ref().and_then(|id| sessions.get(id)));
+        self.workers.iter().any(|w| w.holds_place() && !rests(w))
     }
 
     /// The logins to use only when nothing else has room.
@@ -1302,15 +1329,9 @@ impl<'a> Work<'a> {
         };
     }
 
-    /// Its turn is over and in the log, and no typed text is on its way.
     fn at_rest(&self, i: usize) -> bool {
         let worker = &self.step.manager.workers[i];
-        worker.stage == Stage::Open
-            && !worker.owes
-            && self.seen(worker.session.as_ref()).is_some_and(|s| {
-                matches!(s.doing, Doing::Idle { .. })
-                    && s.turn.as_ref().map(|(id, _)| id) == worker.reported.as_ref()
-            })
+        worker.rests(self.seen(worker.session.as_ref()))
     }
 
     /// Whether a worker may start to work in the mission's folder.
@@ -1441,11 +1462,7 @@ impl<'a> Work<'a> {
         let (login, reserve) = match &seen.room {
             Room::Free(login) => (login, false),
             Room::Reserve(login) => {
-                let next = manager
-                    .reserve_at
-                    .filter(|at| *at <= now)
-                    .map(|at| at + RESERVE);
-                if let Some(at) = next.filter(|at| *at > now) {
+                if let Some(at) = manager.reserve_free(now) {
                     self.wait = Some(at);
                     return;
                 }
