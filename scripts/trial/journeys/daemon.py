@@ -29,7 +29,7 @@ def away_and_back(home):
     until(lambda: any(c["first"] == "Sort the photos" and c["state"] == "idle" for c in home.clients()), "the session doesn't end its work without the daemon")
     home.start_daemon()
     me.sees("rm -rf build", "Allow once", "Write the notes", within=30)
-    home.check(comes(lambda: "1 done" in me.text(), 15), "a session that ended its turn while the daemon was away stays “working”", finding=74)
+    home.check(comes(lambda: "1 done" in me.text(), 15), "a session that ended its turn while the daemon was away stays “working”", finding=73)
     me.misses("The daemon isn't running")
     me.picture("back")
     home.check({c["pid"] for c in home.clients()} == pids, "a client was started again")

@@ -64,7 +64,7 @@ def rex_ended(home):
     me = home.screen("again")
     me.sees("ended with Rex.", "Reopen them")
     home.picture("ended-sessions", home.vapor("sessions"))
-    home.check(comes(lambda: "3 sessions ended with Rex." in me.text(), 15), "it doesn't name the session that asked for something in its first turn", finding=73)
+    home.check(comes(lambda: "3 sessions ended with Rex." in me.text(), 15), "it doesn't name the session that asked for something in its first turn", finding=74)
     me.picture("offer")
     me.tap("Reopen them")
     until(lambda: {c["id"] for c in home.clients()} >= {c["id"] for c in was if c["client"] == "claude"}, "not every conversation came back", 40)

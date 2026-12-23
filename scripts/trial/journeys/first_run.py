@@ -60,3 +60,25 @@ def three_clients(home):
     me.sees("1 done")
     me.tap("Fix the flaky upload test")
     home.front("Fix the flaky upload test", "Done.")
+
+
+@journey("usage.first-run", "prompt.start", limit=150)
+def one_client(home):
+    """Only Codex is signed in, and Claude Code waits for a sign-in. The prompt keeps what the person wrote before any login was there."""
+    home.login("codex")
+    home.install("claude")
+    home.begin(new=True)
+    me = home.screen()
+    me.sees("Add Codex", "not signed in", "Sign in", "not installed", "Install")
+    me.type("Fix the upload")
+    me.sees("Fix the upload")
+    me.picture("one-client")
+    me.tap("Add Codex")
+    for question in ("Should Vapor write a short summary", "Should Cmd+J"):
+        me.sees(question, "Fix the upload")
+        me.tap("No")
+    me.misses("Should Cmd+J")
+    me.sees("Fix the upload", "Add a login…")
+    me.picture("ready")
+    me.key("enter")
+    home.check(home.client("Fix the upload")["client"] == "codex", "another client started than the only one with a login")
