@@ -6185,6 +6185,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
+    // [limit.other-client]
     /// A session `vapor sessions resume` opened resumes its conversation on the harness
     /// a switch moves it to, as `vapor claude --resume <id>` does: the replacement gets
     /// `--resume <id>`, with the conversation placed in its profile.
@@ -6898,6 +6899,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(result.exit_code, 0, "captured:\n{}", host.as_string());
     }
 
+    // [limit.wait]
     /// With every harness at its limit, the session answers Claude's menu with its choice
     /// to wait here (never the paid one), waits, and walks the pool again when a limit it
     /// saw lifts, moving to the harness that has room by then.
@@ -7244,6 +7246,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         assert_eq!(host.as_string().matches("RECEIVED_HANDOFF").count(), 1);
     }
 
+    // [limit.wait]
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
         check_new_capacity(Some("No harness has capacity"));
     }
@@ -7350,6 +7353,7 @@ perl -0777 -MIO::Select -MTime::HiRes=sleep -e '
         );
     }
 
+    // [limit.other-client]
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
     fn real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room() {
