@@ -981,10 +981,11 @@ fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
             }
             let rows = screen.frame().rows.iter();
             let rows = rows.filter(|row| row.region == Region::Tiles);
-            let (above, tiles): (Vec<_>, Vec<_>) = rows.partition(|row| row.y < top);
+            let (above, tiles): (Vec<&Row>, Vec<&Row>) = rows.partition(|row| row.y < top);
             let from = tiles.iter().map(|row| row.margins.across().start).min();
             let end = tiles.iter().map(|row| row.margins.across().end).max();
-            let (head, field): (Vec<_>, Vec<_>) = above.iter().partition(|r| r.y + 1 < top);
+            let above = above.into_iter();
+            let (head, field): (Vec<&Row>, Vec<&Row>) = above.partition(|row| row.y + 1 < top);
             assert_eq!(head.len(), usize::from(top - 1), "{cols} columns");
             for row in &head {
                 assert_eq!(row.margins.across(), from.unwrap()..end.unwrap());

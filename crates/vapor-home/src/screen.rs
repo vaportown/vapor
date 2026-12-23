@@ -583,10 +583,9 @@ impl Screen {
     /// The part has something on screen that can have the highlight.
     fn shows(&self, which: Which) -> bool {
         if which == Which::Sessions && self.has_tiles() {
-            let Tiles { head, groups, .. } = self.sessions();
+            let Tiles { field, groups, .. } = self.sessions();
             // A search that finds nothing keeps its field.
-            let field = !head.is_empty() && self.parts[which as usize].open();
-            return field || groups.iter().any(|group| !group.items.is_empty());
+            return !field.is_empty() || groups.iter().any(|group| !group.items.is_empty());
         }
         // Only a list whose short form says something gets any rows. The room of the last frame
         // may have been for more than there is by now.

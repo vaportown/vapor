@@ -9,7 +9,7 @@
 use super::{GONE, Item, NONE, OUTSIDE, Section, Sessions, Show, open, rows};
 use crate::find::Marked;
 use crate::tiles;
-use crate::view::{Code, Cx, Did, Group, Key, Line, Part, Piece, Tap, Tiles, Tone};
+use crate::view::{Code, Cx, Did, Group, Key, Line, Piece, Tap, Tiles, Tone};
 use std::cmp::Reverse;
 use vapor_core::find::{At, Text};
 use vapor_proto::home::{Chapter, Home, Session};
