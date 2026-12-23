@@ -453,7 +453,7 @@ pub enum Pane {
     Never(String),
     /// No login has room for its model at the moment. Ask again later, under the same key.
     Later(String),
-    /// This computer is in the way, such as a failing Git or a full disk. Nobody asked Rex.
+    /// A failing Git or a full disk stopped this attempt before it reached Rex.
     Stuck(String),
 }
 
@@ -543,6 +543,14 @@ impl Step {
 }
 
 impl Worker {
+    /// The first opening's key is its session ID. Rex can have that pane
+    /// before the daemon has saved the reply. A retry keeps the session ID.
+    pub fn observed_session(&self) -> Option<&str> {
+        self.session
+            .as_deref()
+            .or_else(|| matches!(self.stage, Stage::Opening { .. }).then_some(self.key.as_str()))
+    }
+
     fn expect_result(&mut self, after: u64) {
         self.result_after = after;
         self.wrote_result = false;
@@ -846,6 +854,18 @@ impl<'a> View<'a> {
         let workers = &mut work.step.manager.workers;
         let i = workers.iter().position(|w| w.key == key)?;
         let worker = &mut workers[i];
+        // A failed local check on replay says nothing about the earlier
+        // request. Keep its place until the session opens or is fenced.
+        let pane = if matches!(pane, Pane::Stuck(_) | Pane::Later(_))
+            && matches!(worker.stage, Stage::Opening { asked: false, .. })
+            && let Some(id) = worker.observed_session()
+            && let Some(session) = self.seen.sessions.get(id)
+            && !matches!(session.doing, Doing::Closed(_))
+        {
+            Pane::Asked(id.to_owned())
+        } else {
+            pane
+        };
         match (pane, &mut worker.stage) {
             (Pane::Asked(session), Stage::Opening { since, asked }) => {
                 (*asked, *since) = (true, self.now);
@@ -926,7 +946,7 @@ impl<'a> View<'a> {
     /// workers use the mission's current folder, or a new Git worktree.
     fn folder_free(&self, workers: &[Worker], index: usize) -> bool {
         let place = |worker: &Worker| {
-            let session = self.seen.sessions.get(worker.session.as_ref()?)?;
+            let session = self.seen.sessions.get(worker.observed_session()?)?;
             session.elsewhere.as_ref()
         };
         let here = place(&workers[index]);

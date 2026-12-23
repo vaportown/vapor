@@ -417,7 +417,7 @@ impl Desk {
                 .into_iter()
                 .find(|login| &login.id == id)
         };
-        let workers = manager.workers.iter().filter_map(|w| w.session.as_deref());
+        let workers = manager.workers.iter().filter_map(Worker::observed_session);
         let mut eyes = lock(&self.eyes);
         workers
             .chain(chat)

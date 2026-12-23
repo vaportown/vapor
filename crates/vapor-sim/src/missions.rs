@@ -577,9 +577,9 @@ impl Week {
         let mission = &self.missions[i];
         let sessions = |mission: &Mission| -> BTreeMap<_, _> {
             let workers = mission.manager.workers.iter();
-            let all = workers.filter_map(|w| w.session.as_ref());
-            let all = all.chain(&mission.record.chat);
-            all.filter_map(|id| Some((id.clone(), self.sessions.get(id)?.seen(self.now))))
+            let all = workers.filter_map(Worker::observed_session);
+            let all = all.chain(mission.record.chat.as_deref());
+            all.filter_map(|id| Some((id.to_owned(), self.sessions.get(id)?.seen(self.now))))
                 .collect()
         };
         let mut seen = sessions(mission);
@@ -597,8 +597,7 @@ impl Week {
                     .filter(|w| w.uses_folder(&observed))
                 {
                     let folder = worker
-                        .session
-                        .as_ref()
+                        .observed_session()
                         .and_then(|id| self.sessions.get(id))
                         .and_then(|s| s.folder.as_ref())
                         .unwrap_or(&m.record.folder);
@@ -1162,6 +1161,59 @@ fn week(seed: u64, gate: bool, trace: bool) -> Result<BTreeSet<&'static str>, St
     week.run(3).map_err(|why| say(&week, why))?;
     week.recovered().map_err(|why| say(&week, why))?;
     Ok(week.kinds)
+}
+
+#[test]
+fn a_failed_replay_keeps_the_folder_of_a_worker_rex_already_accepted() -> Result<(), String> {
+    for retry in [false, true] {
+        let mut week = Week::new(9, true);
+        week.faults = false;
+        let id = "m-3-w1";
+        week.asks(3, &start());
+        if retry {
+            week.keeps()?;
+            week.now += 5;
+            week.happens()?;
+            week.keeps()?;
+            let worker = week.sessions.get_mut(id).unwrap();
+            worker.alive = false;
+            worker.does(
+                Doing::Closed(How::Crashed("signal 9".into())),
+                week.now,
+                None,
+            );
+        }
+        week.look(3, |view| view.look())?;
+        let seen = week.seen(3);
+        let open = week.missions[3].view(&seen, week.now).todo().pop().unwrap();
+        let (key, reply) = week.carries_out(3, open).unwrap();
+        assert_eq!(reply, Pane::Asked(id.into()));
+        // The daemon stops before storing the reply. On the first start
+        // the pane is still opening. On retry it is already at work.
+        week.stops();
+        week.daemon = week.now;
+        if retry {
+            week.now += 5;
+            week.happens()?;
+        }
+        week.asks(2, &start());
+        week.look(3, |view| {
+            view.opened(&key, Pane::Stuck("Git failed".into()))
+        })?;
+        // The other mission gets the first look after the failure.
+        assert_eq!(week.seen(2).folder, Folder::Shared { taken: true });
+        week.keeps()?;
+        week.now += 5;
+        week.happens()?;
+        week.keeps()?;
+        let worker = &week.missions[3].manager.workers[0];
+        assert_eq!(worker.stage, Stage::Open);
+        assert_eq!(worker.session.as_deref(), Some(id));
+        assert!(worker.owes && worker.tell.is_none());
+        assert_eq!(week.missions[2].manager.workers[0].stage, Stage::Queued);
+        week.check(5)?;
+    }
+    Ok(())
 }
 
 #[test]

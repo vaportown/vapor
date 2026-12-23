@@ -1308,6 +1308,33 @@ fn a_start_that_nobody_heard_of_happens_once() {
 }
 
 #[test]
+fn a_lost_first_reply_keeps_the_workers_folder_even_if_git_then_fails() {
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let _lost = bed.desk.carry_out(&start, bed.clock());
+    assert_eq!(bed.panes(), [start.key()]);
+    bed.restart();
+    std::fs::rename(app.join(".git/HEAD"), app.join(".git/saved")).unwrap();
+    let replay = bed.desk.carry_out(&start, bed.clock());
+    assert!(matches!(
+        &replay,
+        News::Pane {
+            pane: Pane::Stuck(_),
+            ..
+        }
+    ));
+    bed.desk.hear(replay, bed.clock());
+    let worker = bed.worker(&id);
+    assert!(worker.holds_place());
+    assert_eq!(worker.session, Some(start.key()));
+    bed.run();
+    assert_eq!(bed.worker(&id).stage, Stage::Open);
+    assert_eq!(bed.panes(), [start.key()]);
+}
+
+#[test]
 fn a_pane_that_never_opens_is_given_up_before_another_opens() {
     let bed = Bed::new();
     let id = bed.start("Uploads");
