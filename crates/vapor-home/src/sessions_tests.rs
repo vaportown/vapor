@@ -217,7 +217,7 @@ proptest! {
             ][key];
             part.key(Key::plain(code), &home, &cx(width));
             let items = part.items(&home, &cx(width));
-            prop_assert_eq!(items.get(part.index), Some(&part.at).filter(|_| !items.is_empty()));
+            prop_assert_eq!(items.get(part.index), (!items.is_empty()).then_some(&part.at));
             let marked = part.lines(&home, &cx(width)).into_iter().filter(|l| l.marked);
             // The search field marks its row too, because it has the text cursor.
             prop_assert!(marked.count() <= 2);
