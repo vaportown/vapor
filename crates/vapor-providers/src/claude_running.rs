@@ -353,7 +353,7 @@ mod tests {
     fn the_record_of_a_turn_with_ultracode_and_of_its_end_is_read() {
         let enter = ultracode_row("ultra_effort_enter");
         let exit = ultracode_row("ultra_effort_exit");
-        assert_eq!(read(&[enter.clone()]).ultracode, Some(true));
+        assert_eq!(read(std::slice::from_ref(&enter)).ultracode, Some(true));
         assert_eq!(read(&[enter.clone(), exit.clone()]).ultracode, Some(false));
         // A command typed after the record is the later word, and the other way round.
         assert_eq!(
