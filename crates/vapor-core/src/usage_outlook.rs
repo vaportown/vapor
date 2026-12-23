@@ -217,6 +217,39 @@ pub fn speed(meter: &Meter, now: u64, look: u64) -> Option<f64> {
     Some(used * HOUR as f64 / (meter.size * open.max(HOUR) as f64))
 }
 
+/// The name in both the login row and its queue item. Keep the domain only when
+/// another login of this client would otherwise have the same name.
+pub fn login_name<'a>(
+    client: Client,
+    name: &str,
+    mut others: impl Iterator<Item = &'a str>,
+) -> String {
+    fn names(client: Client, name: &str) -> (&str, &str) {
+        // A login without an address may have its ID as a name, such as `codex:work`.
+        let own = name
+            .split_once(':')
+            .filter(|(kind, _)| kind.eq_ignore_ascii_case(client.name()))
+            .map_or(name, |(_, own)| own);
+        let short = own
+            .split_once('@')
+            .filter(|(who, _)| !who.is_empty())
+            .map_or(own, |(who, _)| who);
+        (own, short)
+    }
+    let (own, short) = names(client, name);
+    let twin = others.any(|other| names(client, other).1 == short);
+    let show = if twin { own } else { short };
+    let client = client.name();
+    if show
+        .get(..client.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(client))
+    {
+        show.to_owned()
+    } else {
+        format!("{client} {show}")
+    }
+}
+
 /// Percent left over all of a client's logins that are signed in and not on hold, each
 /// counted by the tightest limit that every model shares.
 pub fn client_left(logins: &[Login], client: Client) -> Option<u8> {
@@ -767,13 +800,22 @@ impl Wall {
     }
 }
 
+/// A reset time that can stay in a queue item. Keep the minutes even if the
+/// reset is less than an hour away, since a countdown would go stale.
+pub fn clock(at: Secs, now: Secs, utc_offset: i32) -> String {
+    if at.saturating_sub(now) >= WEEK {
+        day(at, utc_offset)
+    } else {
+        Wall::new(at, utc_offset, 60).words(now, utc_offset)
+    }
+}
+
 /// A time that is known: `in 44m`, `7:30pm`, `Sat 1:15am`, `Mon 1pm`, or `3 Jan`. Minutes
 /// show within a day.
 pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
     match at.saturating_sub(now) {
         0 => "now".into(),
-        HOUR..DAY => Wall::new(at, utc_offset, 60).words(now, utc_offset),
-        WEEK.. => day(at, utc_offset),
+        HOUR..DAY | WEEK.. => clock(at, now, utc_offset),
         _ => about(at, now, utc_offset),
     }
 }
