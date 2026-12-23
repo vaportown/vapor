@@ -247,8 +247,9 @@ mod tests {
         assert_eq!(noted(&state), "made-Vapor b-new\n");
         // Rex's key goes there by itself.
         assert_eq!(show(&state, None, false).await, shown(None));
-        // Another terminal has no block, and Rex goes there all the same.
-        assert_eq!(show(&state, None, true).await, shown(Some(stays)));
+        // Another terminal has no block, and Rex goes there all the same. No app is open here.
+        let there = "Vapor is in the group \"Vapor\".";
+        assert_eq!(show(&state, None, true).await, shown(Some(there)));
         // Another Rex, or a pane that is gone.
         assert_eq!(from("b-9").await.unwrap_err().0, Refusal::Gone);
         let asked = list(&rex);

@@ -1,0 +1,81 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use crate::sample;
+use vapor_proto::home::Now;
+
+fn cx(width: u16) -> Cx {
+    Cx {
+        width,
+        rows: 40,
+        room: None,
+        tall: true,
+        tiles: false,
+        beside: None,
+        focused: false,
+        now: sample::NOW,
+        utc_offset: 0,
+    }
+}
+
+/// The row under the first session of the busy day while this goes on.
+fn shown(live: Vec<Live>, width: u16) -> String {
+    let mut home = sample::busy();
+    let session = home.sessions[0].clone();
+    home.live = vec![Now {
+        id: session.id.clone(),
+        live,
+    }];
+    line(&session, &home, &cx(width), width).text()
+}
+
+#[test]
+fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
+    let live = || {
+        let steps = Live::Steps {
+            name: "flaky-upload".into(),
+            done: 4,
+            of: 8,
+        };
+        let pull = Live::Pull {
+            number: 418,
+            state: PullState::Checking,
+            passed: 2,
+            checks: 7,
+        };
+        vec![steps, pull, Live::Beside(12)]
+    };
+    let rows: Vec<_> = [77, 60, 50, 36, 30, 20, 6]
+        .into_iter()
+        .map(|width| shown(live(), width))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "flaky-upload 4/8 · PR #418 checks 2/7 · fix-upload-lock  12 in the background",
+            "flaky-upload 4/8 · PR #418 checks 2/7  12 in the background",
+            "flaky-upload 4/8 · PR #418 checks 2/7  12 bg",
+            "flaky-upload 4/8 · #418 2/7  12 bg",
+            "flaky-upload 4/8 · #418 2/7",
+            "flaky-upload 4/8",
+            "4/8",
+        ]
+    );
+}
+
+#[test]
+fn a_change_of_the_session_itself_stands_alone() {
+    let live = vec![
+        Live::Changing(Changing::Compacting),
+        Live::Doing("Editing upload_test.rs".into()),
+        Live::Beside(3),
+    ];
+    assert_eq!(shown(live, 60), "Compacting its conversation");
+}
+
+#[test]
+fn a_session_that_works_always_has_something_to_say() {
+    // An earlier daemon never sends what goes on.
+    assert!(shown(Vec::new(), 60).contains("fix-upload-lock"));
+}

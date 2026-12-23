@@ -39,7 +39,11 @@ local function start(panes)
     return {}
   end
   answer["client.list"] = function()
-    return { clients = { { client_id = "app", principal = { transport = "unix" } } } }
+    return { clients = { not server.closed and { client_id = "app", principal = { transport = "unix" } } or nil } }
+  end
+  answer["client.perform"] = function()
+    if server.refuses then return nil, server.refuses end
+    return {}
   end
   answer["block.method"] = function(p)
     local pane = server.panes[p.block_id]
@@ -113,6 +117,45 @@ assert(panes(table.remove(rex_1.said)) == 3, "it never asked again")
 rex_1.tabs.two = "another tab"
 assert(rex_1.ask({ run = "focus", group = "g", block = "two", show = true }).done.shown)
 assert(rex_1.did("client.perform").args.window_id == "another tab")
+
+-- What somebody types in another terminal waits for Rex's app, when that is closed.
+local function type_in(block, from)
+  return rex_1.ask({ run = "focus", group = "g", block = block, show = true, from = from }).done
+end
+local function goes()
+  rex_1.calls = {}
+  rex_1.pass()
+  local went = rex_1.did("client.perform")
+  return went and went.args.window_id
+end
+rex_1.closed = true
+assert(not type_in("one").shown and not type_in("three").shown and not goes())
+rex_1.closed, rex_1.refuses = false, "code=client_unavailable"
+assert(goes() == "tab of three", "it didn't ask the app that opened")
+rex_1.refuses = nil
+assert(goes() == "tab of three", "it didn't ask again while the app starts")
+assert(not goes(), "it goes there again and again")
+-- The app is open by the time of the second command.
+rex_1.closed = true
+type_in("one")
+rex_1.closed = false
+assert(type_in("three").shown and not goes(), "it left the last tab")
+-- Nobody opens the app.
+rex_1.closed = true
+type_in("one")
+for _ = 1, 40 do rex_1.pass() end
+rex_1.closed = false
+assert(not goes(), "it waits for ever")
+-- The app refuses, or may still go there.
+for _, why in ipairs({ "code=refused", "code=timeout" }) do
+  rex_1.refuses = why
+  assert(type_in("one").why == why and not goes(), "it asks an app again that said " .. why)
+end
+-- Somebody clicks in Vapor's screen, and Rex doesn't know the app.
+rex_1.closed, rex_1.refuses = true, nil
+type_in("one", "two")
+rex_1.closed = false
+assert(not goes(), "a click moves an app that opens later")
 rex_1.stop()
 
 -- Vapor presses Control+D in a shell that shows the same, and closes no shell itself.

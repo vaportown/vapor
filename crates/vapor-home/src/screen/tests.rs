@@ -1494,7 +1494,12 @@ fn page_keys_turn_the_preview_unless_a_part_wants_them() {
 }
 
 /// What the daemon was asked to read, if it was asked.
+/// The sessions whose words the daemon is asked to read by now.
 fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
+    in_view(stage, ms).map(|look| look.sessions)
+}
+
+fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
     stage.screen.settle(ms);
     stage.screen.frame();
     // The loop comes around at once when something is due.
@@ -1504,7 +1509,7 @@ fn looks(stage: &mut Stage, ms: u64) -> Option<Vec<String>> {
         .effects()
         .into_iter()
         .map(|effect| match effect {
-            Effect::Ask(_, HomeRequest::Look { sessions, .. }) => sessions,
+            Effect::Ask(_, HomeRequest::Look { sessions, rows }) => InView { sessions, rows },
             other => panic!("{other:?}"),
         });
     let first = asked.next();
@@ -1565,6 +1570,32 @@ fn a_row_that_comes_back_into_view_shows_no_old_line() {
     looks(&mut stage, 3_000);
     assert_eq!(looks(&mut stage, 3_100), Some(Vec::new()));
     assert_eq!(stage.screen.home.live("s1"), []);
+}
+
+// [screen.fast]
+#[test]
+fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
+    let mut stage = Stage::sized(80, 24, &["s1", "s2", "s3", "missing"]);
+    stage.screen.home.sessions = crate::sample::busy().sessions;
+    let look = |sessions: &[&str], rows: &[&str]| {
+        let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        Some(InView {
+            sessions: own(sessions),
+            rows: own(rows),
+        })
+    };
+    stage.screen.stale = true;
+    assert_eq!(in_view(&mut stage, 1_000), look(&[], &["s1", "s2", "s3"]));
+    let live = vec![Live::Doing("Editing usage.rs".into())];
+    let id = "s1".to_owned();
+    stage.screen.home.live.push(Now { id, live });
+    // A session that the preview shows is asked for once, and its row keeps what it said.
+    stage.parts[SESSIONS].0.borrow_mut().looks = true;
+    stage.screen.resize(120, 40);
+    stage.point(Which::Sessions, "s1", 2_000);
+    looks(&mut stage, 2_000);
+    assert_eq!(in_view(&mut stage, 2_100), look(&["s1"], &["s2", "s3"]));
+    assert_eq!(stage.screen.home.live("s1").len(), 1);
 }
 
 // [screen.fast]
