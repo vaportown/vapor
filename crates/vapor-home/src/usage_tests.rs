@@ -992,10 +992,10 @@ fn the_settings_take_the_place_of_the_logins() {
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
-    // The logins have neither.
+    // The logins have their own.
     let logins = Usage::default();
-    assert_eq!(logins.head(&home, &pane), None);
-    assert_eq!(logins.foot(&home, &pane), Foot::default());
+    assert_eq!(logins.head(&home, &pane).unwrap().name, "Usage");
+    assert_eq!(foot(&logins, &pane), "Enter add a login");
     // Esc and the heading go back to the pill that opened them.
     let back = |part: &Usage| {
         let lines = part.lines(&home, &pane);

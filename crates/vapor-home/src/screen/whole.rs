@@ -938,7 +938,9 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    assert_eq!(after.rows[after.target().unwrap()].y, mission.y);
+    // The list of logins has no shorter form, so the mission may go up into the empty rows.
+    let moved = mission.y - after.rows[after.target().unwrap()].y;
+    assert!(moved <= 1, "it moved by {moved} rows");
     assert!(
         after
             .rows
