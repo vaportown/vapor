@@ -256,18 +256,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     }
 }
 
-/// The limit that the client's refusal names. Codex names none.
+/// The limit that the client's refusal names. Codex names only a model's own.
 pub(super) fn named_limit(active: &LivePty) -> Option<LimitKind> {
     if active.provider == ProviderKind::Claude && claude_limited_model(&active.screen).is_some() {
         return Some(LimitKind::Model);
     }
     let lines = active.screen.visible_lines();
-    let refusal = lines
-        .iter()
-        .rev()
-        .find_map(|line| line.split_once("hit your "));
-    let (_, limit) = refusal?;
-    if limit.starts_with("weekly limit") {
+    let start = lines.iter().rposition(|line| line.contains("hit your "))?;
+    let refusal: Vec<_> = lines[start..].iter().take(2).map(|l| l.trim()).collect();
+    let refusal = refusal.join(" ");
+    let (_, limit) = refusal.split_once("hit your ")?;
+    if limit.starts_with("usage limit for ") {
+        Some(LimitKind::Model)
+    } else if limit.starts_with("weekly limit") {
         Some(LimitKind::Week)
     } else if limit.starts_with("session limit") || limit.starts_with("5-hour limit") {
         Some(LimitKind::Session)

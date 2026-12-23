@@ -1139,13 +1139,14 @@ fn extract_reset_label(text: &str) -> Option<&str> {
     }
 }
 
-/// Parses a UTC reset label from Claude Code `/usage` output into Unix epoch seconds
-/// using pure integer Gregorian calendar math.
+/// Parses a UTC reset label from Claude Code `/usage` output, or from a refusal of Codex,
+/// into Unix epoch seconds using pure integer Gregorian calendar math.
 ///
 /// Supported label shapes:
 /// - `3pm (UTC)` / `9:30am (UTC)`
 /// - `Tue at 9:30am (UTC)`
 /// - `Nov 28 at 2am (UTC)` / `Dec 10 at 12am (UTC)`
+/// - `Dec 27th, 2026 10:24 AM (UTC)`, from Codex
 ///
 /// Rejects non-UTC timezone suffixes, invalid calendar dates (e.g., Feb 29 on a
 /// non-leap year), and resolved timestamps more than `span + 3600` seconds away
@@ -1174,6 +1175,11 @@ pub fn parse_utc_reset_label(label: &str, observed_at_secs: u64, span_secs: u64)
         ts
     } else {
         let (date_part, time_part) = split_date_and_time(core)?;
+        let is_year = |word: &str| word.len() == 4 && word.bytes().all(|b| b.is_ascii_digit());
+        let dated = time_part.split_once(' ').filter(|(word, _)| is_year(word));
+        let (named_year, time_part) = dated.map_or((None, time_part), |(year, time)| {
+            (year.parse::<i64>().ok(), time)
+        });
         let time_secs = parse_12h_time(time_part)?;
 
         if let Some(target_wd) = parse_weekday(date_part) {
@@ -1186,7 +1192,7 @@ pub fn parse_utc_reset_label(label: &str, observed_at_secs: u64, span_secs: u64)
             }
             ts
         } else if let Some((month, day)) = parse_month_day(date_part) {
-            // Shape C: `Nov 28 at 2am (UTC)`, `Dec 10 at 12am (UTC)`
+            // Shape C: `Nov 28 at 2am (UTC)`, `Dec 27th, 2026 10:24 AM (UTC)`
             let (obs_year, _, _) = civil_from_days(obs_day);
             let mut resolved = None;
             for year in [obs_year, obs_year + 1] {
@@ -1194,7 +1200,7 @@ pub fn parse_utc_reset_label(label: &str, observed_at_secs: u64, span_secs: u64)
                     continue;
                 }
                 let days = days_from_civil(year, month, day);
-                if days < 0 {
+                if days < 0 || named_year.is_some_and(|named| named != year) {
                     continue;
                 }
                 let ts = (days as u64).checked_mul(86_400)?.checked_add(time_secs)?;
@@ -1352,6 +1358,9 @@ pub(crate) fn parse_month_day(raw: &str) -> Option<(u32, u32)> {
         _ => return None,
     };
 
+    let ordinal = ["st", "nd", "rd", "th"];
+    let bare = ordinal.iter().find_map(|end| day_str.strip_suffix(end));
+    let day_str = bare.unwrap_or(day_str);
     if day_str.is_empty() || !day_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -1644,6 +1653,32 @@ mod tests {
             parse_utc_reset_label("Dec 10 at 12am (UTC)", obs, WEEKLY_WINDOW_SECS),
             None
         );
+    }
+
+    #[test]
+    fn utc_reset_label_in_the_words_of_codex() {
+        let obs = utc_ts(2026, 12, 29, 12, 0, 0);
+        for (label, at) in [
+            ("Dec 31st, 2026 6:02 PM (UTC)", (2026, 12, 31, 18, 2)),
+            ("Jan 2nd, 2027 9:05 AM (UTC)", (2027, 1, 2, 9, 5)),
+            ("jan 3rd, 2027 12:24 am (UTC)", (2027, 1, 3, 0, 24)),
+            ("Jan 4th, 2027 12:24 PM (UTC)", (2027, 1, 4, 12, 24)),
+        ] {
+            let (year, month, day, hour, minute) = at;
+            let expected = utc_ts(year, month, day, hour, minute, 0);
+            let read = parse_utc_reset_label(label, obs, WEEKLY_WINDOW_SECS);
+            assert_eq!(read, Some(expected), "{label}");
+        }
+        // The year is the one that it names, and nothing else stands before the time.
+        for label in [
+            "Jan 2nd, 2026 9:05 AM (UTC)",
+            "Jan 2nd, 2028 9:05 AM (UTC)",
+            "Jan 2nd, 27 9:05 AM (UTC)",
+            "Jan 2ish, 2027 9:05 AM (UTC)",
+        ] {
+            let read = parse_utc_reset_label(label, obs, WEEKLY_WINDOW_SECS);
+            assert_eq!(read, None, "{label}");
+        }
     }
 
     #[test]

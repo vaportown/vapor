@@ -22,13 +22,13 @@ fn it_comes_when_ultra_switches_and_with_a_new_default() {
         ("enter", false),
     ] {
         t.press(keys);
-        assert_eq!(t.prompt.flashes().is_some(), flashes, "{keys}");
+        assert_eq!(t.prompt.flashes(&t.home).is_some(), flashes, "{keys}");
     }
     let mut t = Try::new();
     t.press("tab down ctrl+s");
-    assert_eq!(t.prompt.flashes(), None, "nothing is saved yet");
+    assert_eq!(t.prompt.flashes(&t.home), None, "nothing is saved yet");
     t.reply(HomeReply::Done);
-    assert!(t.prompt.flashes().is_some());
+    assert!(t.prompt.flashes(&t.home).is_some());
 }
 
 #[test]
