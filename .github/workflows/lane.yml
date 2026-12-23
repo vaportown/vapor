@@ -1,175 +1,104 @@
 name: Lane check
 
-# One answer for the whole workspace on each push to a rebuild branch.
-# Pushes to rex-first also save their build, so a lane compiles only what it changed.
-# Remove this file and scripts/lane.sh before rex-first merges to main.
+# A try. It finds out why the restart test hangs on the Mac, with programs that two earlier runs have left.
 on:
   push:
-    branches: ["rex/**", rex-first]
+    branches: ["rex/ci-speed"]
 
 permissions:
   actions: read
   contents: read
 
-# One check at a time for each branch. A newer push cancels it, so a merge into rex-first waits until its check is over.
 concurrency:
   group: lane-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-  CARGO_TERM_COLOR: never
-  PYTHONDONTWRITEBYTECODE: "1"
-
 jobs:
   part:
-    name: Lane ${{ matrix.part }}
-    # Every ARM machine is equally fast. Of the others, some take twice as long.
-    runs-on: ${{ startsWith(matrix.part, 'mac') && 'macos-latest' || startsWith(matrix.part, 'test') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        # rex/next holds a merge that isn't on rex-first yet. It only has to compile.
-        # Marks in the message of a lane's newest commit add parts, and rex-first always has them.
-        part: >-
-          ${{ fromJSON(format('["lint"{0}{1}{2}{3}]',
-          github.ref != 'refs/heads/rex/next' && ', "test-vapor", "test-vapord", "test-providers", "test-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]')) && ', "mac-core", "mac-rest"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[mac]') || contains(github.event.head_commit.message, '[trial]')) && ', "mac-programs"' || '',
-          (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) && ', "programs"' || '')) }}
-    steps:
-      - &checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
-      - name: Ensure system libsqlite3-dev
-        if: runner.os == 'Linux'
-        run: |
-          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
-          fi
-      - name: Install Lua for the scripts that run inside Rex
-        if: matrix.part == 'lint'
-        run: sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends lua5.4
-      - name: Start from the last build of rex-first
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/lane.sh restore ${{ matrix.part }}
-      - name: Check the workspace
-        env:
-          MESSAGE: ${{ github.event.head_commit.message }}
-        run: bash scripts/lane.sh ${{ matrix.part }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        # GitHub sometimes never answers an upload. The check itself is over by then.
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always()
-        with:
-          name: result-${{ matrix.part }}
-          path: |
-            ${{ runner.temp }}/result.txt
-            ${{ runner.temp }}/logs/
-            ${{ runner.temp }}/look/
-          retention-days: 3
-      # The programs themselves, for the trial below and for whoever wants to try them without building.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always() && (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]'))
-        with:
-          name: bin-${{ matrix.part == 'programs' && 'linux' || matrix.part == 'mac-programs' && 'mac' || format('linux-arm-{0}', matrix.part) }}
-          path: ${{ runner.temp }}/bin/
-          if-no-files-found: ignore
-          retention-days: 3
-      - name: Pack this build for the lanes
-        if: always() && github.ref == 'refs/heads/rex-first'
-        run: bash scripts/lane.sh pack
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always() && github.ref == 'refs/heads/rex-first'
-        with:
-          name: base-${{ matrix.part }}
-          path: ${{ runner.temp }}/base.tar.zst
-          compression-level: 0
-          retention-days: 3
-
-  trial:
-    name: Lane trial-${{ matrix.machine }}-${{ matrix.shard }}
-    needs: part
-    if: ${{ !cancelled() && (github.ref == 'refs/heads/rex-first' || contains(github.event.head_commit.message, '[trial]')) }}
-    # A journey that fails doesn't fail the check until the journeys are complete.
-    continue-on-error: true
+    name: Lane try-${{ matrix.machine }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { machine: mac, runner: macos-latest, bins: bin-mac, shard: 1, of: 1 }
-          - { machine: linux, runner: ubuntu-latest, bins: bin-linux, shard: 1, of: 1 }
-          - { machine: linux-arm, runner: ubuntu-24.04-arm, bins: bin-linux-arm-*, shard: 1, of: 1 }
-    env:
-      VAPOR_TRIAL_CACHE: ${{ github.workspace }}/target/trial-cache
+          - { machine: mac, runner: macos-latest }
+          - { machine: linux, runner: ubuntu-latest }
     steps:
-      - *checkout
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        continue-on-error: true
         with:
-          pattern: ${{ matrix.bins }}
-          path: ${{ runner.temp }}/bins
-          merge-multiple: true
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+          name: try-bin-${{ matrix.machine }}
+          path: ${{ runner.temp }}/passed
+          run-id: 51357796461
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: ${{ env.VAPOR_TRIAL_CACHE }}
-          key: trial-rex-${{ matrix.machine }}-${{ hashFiles('scripts/trial/rex.json') }}
-      - name: Use the programs as a person would
-        # A job that runs out of time counts as cancelled, and then the whole check does. A step only fails.
-        timeout-minutes: 10
-        run: bash scripts/lane.sh trial ${{ matrix.shard }}/${{ matrix.of }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always()
-        with:
-          name: result-trial-${{ matrix.machine }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/out/
-          if-no-files-found: ignore
-          retention-days: 3
-
-  lean:
-    name: Lane lean
-    if: contains(github.event.head_commit.message, '[lean]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - *checkout
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: llvm-tools-preview
-      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
-        with:
-          path: |
-            proofs/.lake
-            ~/.elan
-          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
-          restore-keys: |
-            ${{ runner.os }}-lean-
-      - name: Check the proofs
-        run: bash scripts/lane.sh lean
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        timeout-minutes: 8
-        continue-on-error: true
-        if: always()
-        with:
-          name: result-lean
-          path: |
-            ${{ runner.temp }}/result.txt
-            ${{ runner.temp }}/logs/
-          retention-days: 3
+          name: bin-${{ matrix.machine }}
+          path: ${{ runner.temp }}/hangs
+          run-id: 51364091260
+          github-token: ${{ github.token }}
+      - name: Look at a session that ends while nobody reads its terminal
+        timeout-minutes: 6
+        run: |
+          chmod 755 "$RUNNER_TEMP"/passed/* "$RUNNER_TEMP"/hangs/*
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          text = Path("scripts/test-daemon-restart.py").read_text()
+          old = "            _, status = os.waitpid(wrapper, 0)\n"
+          assert text.count(old) == 1
+          new = '''
+              def ended(seconds, reads):
+                  got, end = b"", time.monotonic() + seconds
+                  while time.monotonic() < end:
+                      if reads and select.select([terminal], [], [], 0.05)[0]:
+                          try: got += os.read(terminal, 65536)
+                          except OSError: pass
+                      else: time.sleep(0.05)
+                      found = os.waitpid(wrapper, os.WNOHANG)
+                      if found[0]: return found[1], got
+                  return None, got
+              begun = time.monotonic()
+              status, _ = ended(10, False)
+              print("without a reader:", "never ended" if status is None else f"ended after {time.monotonic() - begun:.1f} s", flush=True)
+              if status is None:
+                  subprocess.run(["ps", "-o", "pid,ppid,pgid,stat,wchan,command", "-p", str(wrapper)])
+                  shown = subprocess.run(["ps", "-axo", "pid,ppid,pgid,stat,command"], capture_output=True, text=True).stdout
+                  print(*[l for l in shown.splitlines() if str(home) in l or "vapor" in l.lower().split()[-1] or "codex" in l], sep="\\n", flush=True)
+                  if sys.platform == "darwin":
+                      subprocess.run(f"sample {wrapper} 1 -mayDie -f /dev/stdout | head -150", shell=True)
+                  status, got = ended(10, True)
+                  print("with a reader:", "never ended" if status is None else "ended", got[-3000:], flush=True)
+              else:
+                  got = b""
+                  while select.select([terminal], [], [], 0.2)[0]:
+                      try: more = os.read(terminal, 65536)
+                      except OSError: break
+                      if not more: break
+                      got += more
+                  print("left in the terminal:", got[-3000:], flush=True)
+              if status is None:
+                  os.close(terminal)
+                  raise SystemExit("the session itself hangs")
+          '''
+          import textwrap
+          text = text.replace(old, textwrap.indent(textwrap.dedent(new), " " * 12))
+          kill = "                os.kill(wrapper, signal.SIGKILL)\n"
+          assert text.count(kill) == 1
+          text = text.replace(kill, "                try: os.close(terminal)\n                except OSError: pass\n" + kill)
+          Path(os.environ["RUNNER_TEMP"], "restart.py").write_text(text)
+          PY
+          python3 -m py_compile "$RUNNER_TEMP/restart.py"
+          for which in passed hangs hangs passed; do
+            echo "== $which"
+            python3 - "$RUNNER_TEMP/restart.py" "$RUNNER_TEMP/$which" <<'PY' || true
+          import signal, subprocess, sys
+          child = subprocess.Popen([sys.executable, "-X", "faulthandler", *sys.argv[1:]])
+          try: print("exit code", child.wait(80))
+          except subprocess.TimeoutExpired:
+              child.send_signal(signal.SIGABRT); print("stopped", child.wait())
+          PY
+          done
