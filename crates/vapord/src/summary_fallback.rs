@@ -778,6 +778,133 @@ mod tests {
         assert!(!retry(&busy));
     }
 
+    /// The reason that the setting shows when nobody can write. Someone has only a Claude login,
+    /// and lets Codex and Antigravity write too. That answer adds no login, so the reason stays
+    /// what it was. Only a login that is there can be busy, and worth another try each minute.
+    #[tokio::test]
+    async fn second_look_a_client_without_a_login_does_not_hide_that_claude_is_signed_out() {
+        use vapor_events::{Append, Class, EventType, Subject, Timestamp, Trust};
+        use vapor_store::summaries::automatic::Settings;
+
+        async fn reason(readers: &[Fallback], logins: &[&AccountRecord]) -> &'static str {
+            const HOST: &str = "fixture";
+            const NATIVE: &str = "11111111-1111-1111-1111-111111111111";
+            let home = tempfile::tempdir().unwrap();
+            let pool = home.path().join("pool.json");
+            let state = DaemonState::new(Default::default(), Some(pool), None)
+                .with_host_id(vapor_proto::HostId(HOST.into()))
+                .with_home_dir(home.path().to_owned());
+            for login in logins {
+                state.upsert_account((*login).clone()).await.unwrap();
+            }
+
+            let db = state.vapor_store().unwrap();
+            let settings = Settings {
+                source: "all",
+                daily: 20,
+                turn: 2,
+                choice: Choice::default(),
+                expected_revision: Some(0),
+            };
+            db.configure_summary_destinations(HOST, settings, Some(readers), 10)
+                .unwrap();
+            let task = serde_json::from_value(json!({
+                "id": "task", "prompt": "", "title": "", "provider": "claude",
+                "cwd": "/fixture", "project": "fixture", "rex_session": "",
+                "session_id": "wrapper", "host_id": HOST, "state": "idle", "headline": "",
+                "created_at_secs": 11, "updated_at_secs": 12,
+                "facets": {vapor_proto::NATIVE_SESSION_FACET: {"provider": "claude", "id": NATIVE}}
+            }))
+            .unwrap();
+            db.upsert_task(&task).unwrap();
+            db.append_event(&Append {
+                id: None,
+                source: "test".into(),
+                event_type: EventType::parse("session.updated").unwrap(),
+                class: Class::State,
+                time: Timestamp::from_secs(12),
+                received: Timestamp::from_secs(12),
+                host: HOST.into(),
+                subject: Subject::parse("session/task").unwrap(),
+                refs: Default::default(),
+                cause: None,
+                depth: 0,
+                trust: Trust::Internal,
+                data: json!({}),
+            })
+            .unwrap();
+
+            let session = crate::trail::trail_session_id("claude", NATIVE).unwrap();
+            let approval = Approval {
+                job: db.next_summary(HOST, 13).unwrap().expect("a queued turn"),
+                binding: db.task_chapter_binding(HOST, "task").unwrap().unwrap(),
+                session: session.clone(),
+            };
+            let grant = vapor_store::summaries::digest::request(&json!({
+                "session_id": session,
+                "exchange_id": format!("e_{}", "b".repeat(24)),
+                "source_revision": "c".repeat(64),
+                "vendors": approval.job.policy.vendors(),
+                "retain": "local_summaries",
+                "context": "session_chapter_summaries",
+                "max_microfuel": 2_000_000,
+            }))
+            .unwrap();
+            let job = Job {
+                state: &state,
+                db: &db,
+                approval,
+                grant,
+                path: home.path().join("no-trail"),
+                history: home.path().join("no-history"),
+                host: HOST.into(),
+            };
+            let input = Input {
+                turn: 1,
+                previous_chapter: "",
+                current_chapter: "",
+                request: "Why?",
+                response: "An answer.",
+            };
+            let chosen = job.choose(SessionId(HOST.into()), &input, None).await;
+            chosen.err().expect("nobody can write")
+        }
+
+        let signed_out = account(AccountReadiness::SignedOut);
+        let paused = account(vapor_core::ranking::hold_readiness("Paused".into(), None));
+        let codex = |readiness| AccountRecord {
+            id: vapor_proto::AccountId("codex:fixture".into()),
+            provider: ProviderKind::Codex,
+            ..account(readiness)
+        };
+        let more = &Fallback::SESSION_WRITERS;
+        let found = [
+            ("Claude", reason(&[], &[&signed_out]).await),
+            ("Claude, paused", reason(&[], &[&paused]).await),
+            ("all", reason(more, &[&signed_out]).await),
+            ("all, paused", reason(more, &[&paused]).await),
+            (
+                "all, Codex signed out",
+                reason(more, &[&signed_out, &codex(AccountReadiness::SignedOut)]).await,
+            ),
+            (
+                "all, Codex busy",
+                reason(more, &[&signed_out, &codex(AccountReadiness::Ready)]).await,
+            ),
+        ];
+        assert_eq!(
+            found,
+            [
+                ("Claude", "login"),
+                ("Claude, paused", "unqualified"),
+                ("all", "login"),
+                ("all, paused", "unqualified"),
+                ("all, Codex signed out", "login"),
+                ("all, Codex busy", "capacity"),
+            ]
+        );
+    }
+
     const NOW: u64 = 1_800_000_000;
     const QUOTE: CapacityQuote = CapacityQuote {
         observed_at: NOW,
