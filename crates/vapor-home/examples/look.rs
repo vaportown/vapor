@@ -202,9 +202,9 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
             std::fs::write(folder.join(format!("{name}.ansi")), in_color(&canvas))?;
         }
     }
-    // The start page of vapor.town shows these two, each as tall as what is in it. In a higher
-    // pane the lists would stand at the bottom.
-    for cols in [80, 40] {
+    // The start page of vapor.town shows these in the theme of whoever reads it, each as tall as
+    // what is in it. In a higher pane the lists would stand at the bottom.
+    for cols in [150, 80, 40] {
         let mut shot = Shot {
             cols,
             rows: HIGH - 1,
@@ -214,8 +214,11 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         };
         let words = shot.draw()?.0.grid.text();
         shot.rows = words.trim_end().lines().count() as u16 + 1;
-        let frame = in_color(&shot.draw()?.0);
-        std::fs::write(folder.join(format!("site-{cols}.ansi")), frame)?;
+        for (light, theme) in [(false, ""), (true, "-light")] {
+            shot.light = light;
+            let frame = in_color(&shot.draw()?.0);
+            std::fs::write(folder.join(format!("site-{cols}{theme}.ansi")), frame)?;
+        }
     }
     std::fs::write(folder.join("all.txt"), text)?;
     std::fs::write(folder.join("index.html"), page)?;
