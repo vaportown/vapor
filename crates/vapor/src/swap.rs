@@ -3629,7 +3629,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         if let Some(found) = follower.read(login, &home, &self.config.cwd, budget) {
             let mut kept = self.kept.borrow_mut();
-            kept.entry(login.provider).or_default().take_in(found);
+            kept.entry(login.provider).or_default().take_in(&found);
         }
     }
 
@@ -7794,7 +7794,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A restore carries options that Vapor saved, so the record is newer than they are.
         let person_wins = include_initial_prompt && self.restore.is_none();
         let kept = self.kept.borrow().get(&account.provider).cloned();
-        let kept = kept.map(|kept| match person_wins && !foreign {
+        let mut kept = kept.map(|kept| match person_wins && !foreign {
             true => kept.unless_set_by(account.provider, &self.config.extra_args),
             false => kept,
         });
@@ -7809,6 +7809,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let offer = model_cache::offer(home, &account.id, started.family)
                 .ok_or("This harness doesn't offer the session's model.")?;
             extra.splice(0..0, offer.args(started.effort));
+        }
+        if let Some(kept) = &mut kept
+            && let Some(found) = kept.started(account.provider)
+            && let Some(home) = vapor_os::paths::local_client_home()
+            && let Some(offer) = model_cache::offer(&home, &account.id, found.family)
+        {
+            kept.within(&offer.efforts);
         }
         if let Some(kept) = &kept {
             kept.apply(account.provider, &mut extra);

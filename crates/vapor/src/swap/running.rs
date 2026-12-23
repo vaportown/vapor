@@ -21,6 +21,38 @@ pub(super) const STEP: u64 = 4 << 20;
 /// How long between two looks.
 const PAUSE: Duration = Duration::from_millis(500);
 
+/// The effort of a client that chooses its own: the person typed `/effort auto`, and no
+/// launch names a level after that.
+const AUTO: &str = "auto";
+
+/// Whether a line of a Claude record is the output of a command that left the effort to
+/// the client, or set a level. The reader of the record knows the levels alone.
+fn effort_auto(line: &str) -> Option<bool> {
+    if !line.contains("<local-command-stdout>") {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_str(line).ok()?;
+    let content = row["message"]["content"]
+        .as_str()
+        .or_else(|| row["content"].as_str())?;
+    let said = content
+        .trim_start()
+        .strip_prefix("<local-command-stdout>")?;
+    if row["isSidechain"] == true {
+        return None;
+    }
+    let auto = [
+        "Effort level set to auto",
+        "Effort set to auto",
+        "Cleared effort from settings",
+    ];
+    if auto.iter().any(|words| said.starts_with(words)) {
+        Some(true)
+    } else {
+        said.contains("Set effort level to ").then_some(false)
+    }
+}
+
 /// What a client last ran with.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Kept {
@@ -35,6 +67,8 @@ pub(super) struct Follower {
     id: String,
     at: u64,
     found: Running,
+    /// The last word on the effort was `/effort auto`.
+    auto: bool,
     looked: Instant,
 }
 
@@ -45,6 +79,7 @@ impl Follower {
             id: id.to_owned(),
             at: 0,
             found: Running::default(),
+            auto: false,
             looked: Instant::now(),
         }
     }
@@ -65,7 +100,7 @@ impl Follower {
         home: &Path,
         cwd: &str,
         budget: u64,
-    ) -> Option<&Running> {
+    ) -> Option<Running> {
         self.looked = Instant::now();
         let note: fn(&mut Running, &str) = match login.provider {
             ProviderKind::Claude => Running::note,
@@ -87,11 +122,18 @@ impl Follower {
             let read = input.read_until(b'\n', &mut line).ok()?;
             // The client is still writing its last line.
             if line.last() != Some(&b'\n') {
-                return Some(&self.found);
+                let mut found = self.found.clone();
+                if self.auto {
+                    found.effort = Some(AUTO.into());
+                }
+                return Some(found);
             }
             self.at += read as u64;
             if let Ok(text) = std::str::from_utf8(&line) {
                 note(&mut self.found, text);
+                if login.provider == ProviderKind::Claude {
+                    self.auto = effort_auto(text).unwrap_or(self.auto);
+                }
             }
         }
         None
@@ -156,6 +198,15 @@ impl Kept {
         Some(Started { family, effort })
     }
 
+    /// Drops a level that the model the client is about to run doesn't have.
+    pub(super) fn within(&mut self, levels: &[Effort]) {
+        let has = |word: &String| levels.iter().any(|level| level.name() == word);
+        self.effort = self
+            .effort
+            .take()
+            .filter(|word| word == AUTO || levels.is_empty() || has(word));
+    }
+
     /// Leaves out what the person's own options already set.
     pub(super) fn unless_set_by(mut self, kind: ProviderKind, args: &[String]) -> Self {
         for (_, _, is_model) in settings(kind, args) {
@@ -169,9 +220,20 @@ impl Kept {
 
     /// Puts these settings in `args`, in place of any that are there.
     pub(super) fn apply(&self, kind: ProviderKind, args: &mut Vec<String>) {
+        // A word from the record goes on a command line only if the client has that level.
+        let effort = self.effort.as_deref().filter(|word| match kind {
+            ProviderKind::Claude => {
+                [AUTO, "low", "medium", "high", "xhigh", "max", "ultracode"].contains(word)
+            }
+            _ => Effort::ALL.iter().any(|level| level.name() == *word),
+        });
         for (start, words, is_model) in settings(kind, args).into_iter().rev() {
-            let kept = if is_model { &self.model } else { &self.effort };
-            if kept.is_some() {
+            let kept = if is_model {
+                self.model.is_some()
+            } else {
+                effort.is_some()
+            };
+            if kept {
                 args.drain(start..start + words);
             }
         }
@@ -179,13 +241,13 @@ impl Kept {
         if let Some(model) = &self.model {
             new.extend(["--model".to_owned(), model.clone()]);
         }
-        if let Some(effort) = &self.effort {
+        if let Some(effort) = effort.filter(|word| *word != AUTO) {
             match kind {
                 ProviderKind::Codex => new.extend([
                     "-c".to_owned(),
                     format!("model_reasoning_effort=\"{effort}\""),
                 ]),
-                _ => new.extend(["--effort".to_owned(), effort.clone()]),
+                _ => new.extend(["--effort".to_owned(), effort.to_owned()]),
             }
         }
         let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
@@ -304,6 +366,27 @@ mod tests {
             Kept::of(ProviderKind::Codex, &used),
             kept("gpt-6-sol", "low")
         );
+        // After `/effort auto` no level is named, and a word that no client has is dropped.
+        let mut args = words("--model opus --effort high");
+        kept("claude-opus-5-6", "auto").apply(ProviderKind::Claude, &mut args);
+        assert_eq!(args, words("--model claude-opus-5-6"));
+        let mut args = words("--effort high");
+        kept("claude-opus-5-6", "enormous").apply(ProviderKind::Claude, &mut args);
+        assert_eq!(args, words("--effort high --model claude-opus-5-6"));
+        let mut low = kept("claude-opus-5-6", "max");
+        low.within(&[Effort::Low]);
+        assert_eq!(low.effort(), None);
+        let said = |text: &str| {
+            effort_auto(&format!(
+                "{{\"type\":\"user\",\"message\":{{\"content\":\"<local-command-stdout>{text}\"}}}}"
+            ))
+        };
+        assert_eq!(said("Effort level set to auto"), Some(true));
+        assert_eq!(
+            said("Set effort level to high (this session only)"),
+            Some(false)
+        );
+        assert_eq!(said("Effort level: auto (currently high)"), None);
         let mut args = words("-m old -c model_reasoning_effort=low -c other=1");
         kept("gpt-6-sol", "high").apply(ProviderKind::Codex, &mut args);
         assert_eq!(

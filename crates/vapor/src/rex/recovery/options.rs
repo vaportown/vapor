@@ -99,6 +99,10 @@ fn note(opts: &mut Options, used: Option<&Kept>) {
         opts.model = Some(model.to_owned());
     }
     // Ultracode is no level. The client's own record brings it back.
+    // After `/effort auto` a restore names no level either.
+    if used.effort() == Some("auto") {
+        opts.effort = None;
+    }
     if let Some(effort) = used
         .effort()
         .filter(|e| vapor_providers::mission_routing::supported_effort(e))
