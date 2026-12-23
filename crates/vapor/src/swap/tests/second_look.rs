@@ -415,6 +415,24 @@ fn a_client_deadline_does_not_authorize_a_second_try() {
     assert_eq!(own_login::reset_time(&client.screen, 100), None);
 }
 
+// [limit.switch] Claude Code 2.1.357's words when neither the week nor credits are left.
+#[test]
+fn a_refusal_that_names_a_day_a_time_zone_and_spent_credits_is_a_limit_with_its_end() {
+    let refused_at = 1_798_050_000; // 23 December 2026
+    for said in [
+        "resets Dec 28 at 11pm (America/Puerto_Rico) · out of usage credits",
+        "resets Dec 28 at 11pm\r\n     (America/Puerto_Rico) · out of usage credits",
+    ] {
+        let mut screen = VtScreen::new(24, 120, 0);
+        let frame = vapor_vt::samples::CLAUDE_LIMIT_HISTORY.replace("resets 3pm", said);
+        screen.feed(frame.as_bytes());
+        let state = classify(vapor_vt::ProviderKind::ClaudeCode, &screen);
+        assert!(is_limit_state(state).is_some(), "{said}: {state:?}");
+        let left = own_login::reset_time(&screen, refused_at).unwrap() - refused_at;
+        assert!((4 * 86_400..6 * 86_400).contains(&left), "{said}: {left}");
+    }
+}
+
 #[test]
 fn repainting_the_same_refusal_after_a_reset_is_not_another_refusal() {
     let (mut client, _tx, _, pace) = idle_handoff_client();

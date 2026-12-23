@@ -599,3 +599,43 @@ fn a_parked_turn_waits_for_this_login_to_sign_back_in() {
         assert!(returned(&login));
     }
 }
+
+// [limit.wait] On Linux an imported Antigravity login is pinned to the machine by its name, while
+// a session calls the machine "local". The person holds the login right after the refusal.
+#[cfg(all(test, unix))]
+#[test]
+fn a_login_pinned_to_this_machine_by_its_name_is_back_after_its_reset_and_a_hold() {
+    let mut login: AccountRecord = serde_json::from_value(serde_json::json!({
+        "id":"agy:local", "provider":"antigravity", "label":"Test", "readiness":"ready",
+        "pinned_host":"the-name-of-this-machine",
+        "active_sessions":0,"active_frontier_sessions":0,"supports_images":false,
+    }))
+    .unwrap();
+    let reading = |at, used| {
+        Some(vapor_proto::UsageSnapshot {
+            observed_at_secs: at,
+            five_hour: Some(vapor_proto::QuotaWindow {
+                used: vapor_proto::BasisPoints(used),
+                resets_at_secs: Some(9_000),
+                window_secs: 18_000,
+            }),
+            ..Default::default()
+        })
+    };
+    let mut config = RunnerConfig::new(login.provider, "/work");
+    config.host_id = HostId("local".into());
+    let runner = PtySessionRunner::new(config, crate::client::LocalPoolStore::in_memory());
+    runner
+        .own_wait
+        .replace(Some(OwnWait::new(&login, 100, None, 0)));
+    let returned = |row: &AccountRecord| runner.own_login_returned(std::slice::from_ref(row), 120);
+    login.usage = reading(90, 9_000);
+    login.readiness = AccountReadiness::Held {
+        reason: "On hold".into(),
+    };
+    assert!(!returned(&login));
+    login.usage = reading(110, 800);
+    assert!(!returned(&login));
+    login.readiness = AccountReadiness::Ready;
+    assert!(returned(&login));
+}

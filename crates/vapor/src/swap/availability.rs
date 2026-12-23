@@ -1060,6 +1060,28 @@ mod tests {
         );
     }
 
+    // [limit.other-client] On Linux an imported login can be pinned to the machine by its name.
+    #[test]
+    fn a_login_pinned_to_this_machine_by_its_name_wakes_a_parked_session() {
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        runner.config.host_id = vapor_proto::HostId("local".into());
+        let pool = LocalPoolStore::in_memory();
+        let named = |id: &str, host: String| {
+            let mut login = account(id);
+            login.provider = ProviderKind::Antigravity;
+            login.pinned_host = Some(vapor_proto::HostId(host));
+            login
+        };
+        let here = named("agy:here", vapor_providers::host_identity::local_hostname());
+        for login in [&here, &named("agy:there", "another-machine".into())] {
+            pool.upsert_account(login.clone()).unwrap();
+        }
+        let sample = Snapshot::read(&pool, None, false, None).unwrap();
+        let ready = eligible(&runner, &account("a"), false, &sample, &[]).0;
+        assert_eq!(ready.keys().collect::<Vec<_>>(), [&here.id]);
+    }
+
     // [missions.reserve] [limit.wait]
     #[test]
     fn the_offer_tracks_usable_reserves_and_wakes_when_the_reserve_is_released() {
