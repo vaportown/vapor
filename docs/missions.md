@@ -25,15 +25,17 @@ After you archive the last mission, the mission count stays on the screen in dim
 
 ## What happens without you
 
-The manager runs in `vapord`. It wakes a model on one of your logins when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
+The manager runs in `vapord`. It uses Opus on Claude Code or Astra on Codex at your chosen effort. After two unsuccessful repairs, it tries the next repair at `max` on the same model. It wakes when a worker finishes, something goes wrong, you answer, or a check is due. Each turn lasts at most ten minutes. When the manager finds the brief met, it checks again after one day. Repeated successes extend the interval to two, four, then seven days.
 
-Workers use your chosen model or a stronger one. On another client, the manager picks that client's first model. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
+Vapor looks for your chosen model or a stronger one for each new worker. Workers inherit the effort you chose in the mission chat, then your saved default or Model quality. The manager can raise that level. On another client, it picks that client's first model at medium effort or higher. Workers use Ultra only if you turn it on in the mission chat. You can limit workers to specific models with `vapor mission edit "Tutorial" --models opus,astra`. OpenCode requires an OpenCode model on the mission's list, even if you saved one as your default.
+
+If no login has room at that strength, Vapor can use a weaker model or a lower effort from your allowed choices. The mission list shows why while the worker runs, and you get one message in the mission chat. If all the choices are full, the worker waits.
 
 The model reads the log, each worker's last answer, and the changes each worker committed inside the mission's folder. For changes elsewhere in the repository, Git shows only file names and counts of lines added and removed.
 
 The model can run on another login than the worker it reads about, so Vapor puts `[redacted]` in place of passwords, keys, and tokens in these texts. A session that runs `vapor mission show` gets the log the same way. In your own terminal, the command prints each entry as it was written, but an answer that Vapor shortened for the log has the marks there too. What you or the chat write stays whole, because the manager passes it on to workers.
 
-Claude Code can also open files in the mission's folder and its copies in the workers' worktrees, and reads them as they are. Codex and Antigravity get the information in their prompts. The manager can't run commands, change files, or open web pages, even if a file or a worker asks it to.
+Claude Code can also open files in the mission's folder and its copies in the workers' worktrees, and reads them as they are. Codex gets the information in its prompt. The manager can't run commands, change files, or open web pages, even if a file or a worker asks it to.
 
 After six turns in an hour, the manager waits before starting another automatic turn. The mission shows the hourly limit. You can still answer a question or send a note with `vapor mission log "Check the links first." --to "Tutorial"`. Vapor waits 30 seconds for you to finish writing, then starts one turn for your new messages if a login has room. That turn also counts toward the hourly limit.
 

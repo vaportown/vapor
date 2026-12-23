@@ -47,6 +47,7 @@ fn answers(answers: &[(&str, &str)]) -> Vec<Answer> {
         id: (*id).into(),
         label: (*label).into(),
         covers: None,
+        opens: false,
     });
     answers.collect()
 }
@@ -958,6 +959,55 @@ fn a_refusal_names_its_item_and_brings_it_back() {
     );
     queue.leave();
     assert!(first_row(&queue, &home).contains("Rotate the signing keys"));
+}
+
+/// A step in another window: one answer opens it, and the other ends the item.
+fn step() -> Need {
+    let mut answers = answers(&[("open", "Open browser"), ("dismiss", "Dismiss")]);
+    answers[0].opens = true;
+    Need {
+        kind: NeedKind::SignIn,
+        ..need(
+            "step",
+            "Compare two libraries",
+            "Continue in Vapor Browser.",
+            Reply::One { answers },
+        )
+    }
+}
+
+// [queue.next]
+#[test]
+fn an_answer_that_opens_a_window_leaves_the_item_until_the_step_is_done() {
+    let home = home([step(), store()]);
+    let mut queue = entered(&home);
+    let before = draw(&queue, &home, WIDE);
+    let Did::And(Then::Ask(to)) = press(&mut queue, &home, &[Code::Enter]) else {
+        panic!("no answer went out");
+    };
+    assert_eq!(draw(&queue, &home, WIDE), before);
+    // The window takes a moment, and a second press must not ask for it twice.
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), Did::Done);
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "Vapor Browser didn't come forward.".into(),
+    };
+    let said = say("Compare two libraries: Vapor Browser didn't come forward.");
+    assert_eq!(queue.reply_to(&to, refused, &home, &cx(WIDE)), said);
+    assert_eq!(draw(&queue, &home, WIDE), before);
+
+    // The person closed the window and wants it again.
+    for _ in 0..2 {
+        assert_eq!(press(&mut queue, &home, &[Code::Enter]), ask(to.clone()));
+        let said = queue.reply_to(&to, HomeReply::Done, &home, &cx(WIDE));
+        assert_eq!(said, say(GOES_ON));
+        assert_eq!(draw(&queue, &home, WIDE), before);
+    }
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Right, Code::Enter]),
+        answer("step", Given::One("dismiss".into()))
+    );
+    assert!(first_row(&queue, &home).contains("Add rate limits"));
 }
 
 #[test]
