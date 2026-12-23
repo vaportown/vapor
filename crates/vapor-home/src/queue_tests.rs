@@ -418,6 +418,7 @@ fn enter_sends_the_highlighted_answer_and_the_next_item_follows() {
     assert_eq!(queue.changes_at(after.now), None);
 }
 
+// [queue.next]
 #[test]
 fn all_clear_stands_for_a_moment_after_the_last_answer_from_here() {
     let mut all = home([keys()]);
