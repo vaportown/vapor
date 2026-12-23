@@ -604,7 +604,8 @@ impl Part for Prompt {
             }
             return Did::Done;
         }
-        let Some(hit) = Hit::read(tap) else {
+        // Without a login, the row that was tapped is gone.
+        let Some(hit) = Hit::read(tap).filter(|_| ready(home)) else {
             return Did::Pass;
         };
         if hit == Hit::Open {
@@ -661,7 +662,11 @@ impl Part for Prompt {
         self.under = Under::Nothing;
     }
 
-    fn changed(&mut self, _home: &Home, cx: &Cx) {
+    fn changed(&mut self, home: &Home, cx: &Cx) {
+        // Without a login only the text is drawn, and what nobody sees must not take the keys.
+        if !ready(home) {
+            self.under = Under::Nothing;
+        }
         self.bring_back(cx.now + READ);
     }
 
@@ -1464,6 +1469,27 @@ mod tests {
         t.press("@s");
         assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);
         assert!(t.sent.is_empty());
+    }
+
+    #[test]
+    fn nothing_takes_the_keys_unseen_once_the_last_login_is_gone() {
+        for open in ["tab", "@s", "@folder enter"] {
+            let mut t = Try::new();
+            t.press(open);
+            assert!(!matches!(t.prompt.under, Under::Nothing), "{open}");
+            t.home = first_run();
+            t.prompt.changed(&t.home, &t.cx);
+            // Someone may tap a row in the moment before it goes away.
+            for late in [Hit::Board, Hit::Folders] {
+                t.prompt.tap(&Tap(late.tap()), &t.home, &t.cx);
+            }
+            assert_eq!(t.press("up"), Did::Pass, "{open}");
+            // No name opens anything either, and the letters stay where the cursor shows.
+            t.press("space @folder enter");
+            assert!(t.text().ends_with(" @folder"), "{open}");
+            let lines = t.prompt.lines(&t.home, &t.cx);
+            assert!(lines.len() == 1 && lines[0].cursor.is_some(), "{open}");
+        }
     }
 
     // ---- Any keys ----

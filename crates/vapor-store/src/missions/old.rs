@@ -433,6 +433,11 @@ fn reports(conn: &SqliteConn, id: &str, folder: Option<&Path>) -> Result<Vec<Str
          ORDER BY created_at_secs,id",
         &[id.into()],
     )?;
+    let safe = |id: &str| -> String {
+        let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        id.chars().filter(plain).collect()
+    };
+    let folder = folder.join(safe(id));
     let mut lines = Vec::new();
     for thread in &threads {
         let title = one_line(thread.text(1));
@@ -446,15 +451,10 @@ fn reports(conn: &SqliteConn, id: &str, folder: Option<&Path>) -> Result<Vec<Str
             let (author, body) = (post.text(0), post.text(2));
             text.push_str(&format!("\n---\n\n**{author}**, {at}\n\n{body}\n"));
         }
-        let name: String = thread
-            .text(0)
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            .collect();
-        let path = folder.join(id).join(format!("{name}.md"));
+        let path = folder.join(format!("{}.md", safe(thread.text(0))));
         // A move that was cut short leaves its files behind.
         let _ = std::fs::remove_file(&path);
-        let saved = private_file::create_dir(&folder.join(id), true)
+        let saved = private_file::create_dir(&folder, true)
             .and_then(|()| private_file::open(&path, private_file::Create::New))
             .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
         lines.push(match saved {
