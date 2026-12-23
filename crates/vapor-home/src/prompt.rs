@@ -887,8 +887,23 @@ impl Part for Prompt {
         if !ready(home) {
             return Foot::default();
         }
+        // The name that is being typed goes away, so it is no prompt yet.
+        let text = self.field.text();
+        let open = !matches!(self.under, Under::Nothing);
+        let name = names::typing(&self.field).filter(|_| matches!(self.under, Under::Names { .. }));
+        let name = name.unwrap_or(0..0);
+        let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
+        let enter = if open && blank {
+            Enter::Choose
+        } else {
+            Enter::Start
+        };
         if let Some(news) = self.news_in_foot(home, cx) {
-            return news.foot();
+            let mut foot = news.foot();
+            if self.said.is_some() {
+                foot.right = ends::keys_of(cx, enter, open);
+            }
+            return foot;
         }
         if let Some(started) = self.started.as_ref()
             && self.news(home, cx).is_some_and(|news| news.opens)
@@ -896,17 +911,10 @@ impl Part for Prompt {
             return ends::foot_of_started(&started.choice, &started.id, home, cx);
         }
         let pick = self.shown(home);
-        // The name that is being typed goes away, so it is no prompt yet.
-        let text = self.field.text();
-        let name = names::typing(&self.field).filter(|_| matches!(self.under, Under::Names { .. }));
-        let name = name.unwrap_or(0..0);
-        let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
-        let enter = if blank { Enter::Choose } else { Enter::Start };
         match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
             Under::Nothing if !cx.tall => ends::low_foot(&pick, home, cx, self.me.as_deref()),
-            Under::Nothing => ends::foot(&pick, home, cx, Enter::Start, false),
-            _ => ends::foot(&pick, home, cx, enter, true),
+            _ => ends::foot(&pick, home, cx, enter, open),
         }
     }
 
@@ -1475,38 +1483,38 @@ mod tests {
     // [prompt.models]
     #[test]
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
-        let want = " ≋ Codex · Astra 6.3 · max                                    coa 18% ~25h
+        let want = " ≋ Codex · Astra 6.3 · max                                     coa 18% ~25h
  Fix the flaky upload test
- Models                              arrows · Enter start · Ctrl+S default
- Claude       Opus 5.6    Sonnet   Fable                      cla 62% lasts
- Codex       [Astra 6.3]  Sol      Terra                      coa 18% ~25h
- Antigravity  Neon        Carbon   Helium                       back at 6pm
+ Models                               arrows · Enter start · Ctrl+S default
+ Claude       Opus 5.6    Sonnet   Fable                        cla 62% lasts
+ Codex       [Astra 6.3]  Sol      Terra                        coa 18% ~25h
+ Antigravity  Neon        Carbon   Helium                         back at 6pm
  OpenCode     Kimi K2.5 $   DeepSeek V3.2 $   Mistral Large 3 $
               Qwen3 Coder local
  Mission      a manager picks the models
- Effort                                                    Shift+Tab cycle
- low  medium  high  xhigh  max                                 U  Ultra off
+ Effort                                                     Shift+Tab cycle
+ low  medium  high  xhigh  max                                   U  Ultra off
  Recent       1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra max · Codex A                         Esc undo · Enter start
+ gpt-6.3-astra max · Codex A                           Esc undo · Enter start
 ";
         assert_eq!(drawing().drawn(80), want);
     }
 
     #[test]
     fn the_models_look_like_the_drawing_on_a_split_pane() {
-        let want = " ≋ Codex · Astra 6.3 · max          coa 18% ~25h
+        let want = " ≋ Codex · Astra 6.3 · max           coa 18% ~25h
  Fix the flaky upload test
- Models            arrows · ↵ start · ⌃S default
- Claude  Opus 5.6   Sonnet  Fable   cla 62% lasts
- Codex  [Astra 6.3] Sol     Terra   coa 18% ~25h
- Antgrv  Neon       Carbon  Helium    back at 6pm
- OpnCde  Kimi K2.5 $  DeepSeek V3.2 $
-         Mistral Large 3 $  Qwen3 Coder local
+ Models             arrows · ↵ start · ⌃S default
+ Claude  Opus 5.6    Sonnet   Fable   cla 62% lasts
+ Codex  [Astra 6.3]  Sol      Terra   coa 18% ~25h
+ Antgrv  Neon        Carbon   Helium    back at 6pm
+ OpnCde  Kimi K2.5 $   DeepSeek V3.2 $
+         Mistral Large 3 $   Qwen3 Coder local
  Mission  a manager picks the models
- Effort                                 ⇧⇥ cycle
- low  med  high  xhigh  max          U  Ultra off
+ Effort                                  ⇧⇥ cycle
+ low  med  high  xhigh  max            U  Ultra off
  Recent  1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra max · Codex A              ↵ start
+ gpt-6.3-astra max · Codex A                ↵ start
 ";
         assert_eq!(drawing().drawn(54), want);
     }
@@ -1681,12 +1689,12 @@ Claude A   1 session                    resets Mon 7pm   71%
         let mut t = Try::new();
         t.home.choices.folders.truncate(1);
         t.press("@s");
-        let want = " ≋ Codex · Sol · max                                          coa 18% ~25h
+        let want = " ≋ Codex · Sol · max                                           coa 18% ~25h
  Fix the flaky upload test @s
  Names
 [Sol]         Codex
  Sonnet       Claude
- Sol max · Codex A                                   Esc undo · Enter start
+ Sol max · Codex A                                     Esc undo · Enter start
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -2365,7 +2373,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!((rows(&t), &t.foot()[..9]), (3, "~/src/api"));
         t.press("enter");
         t.refuse("Rex isn't running.");
-        assert_eq!((rows(&t), &*t.foot()), (1, "Rex isn't running."));
+        assert_eq!((rows(&t), &*t.foot()), (1, "Rex isn't running.  ↵ start"));
         t.cx.focused = false;
         assert_eq!(rows(&t), 2);
     }

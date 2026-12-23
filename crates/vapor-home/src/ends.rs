@@ -272,7 +272,7 @@ pub(crate) enum Enter {
 }
 
 /// What Enter does, after the key that closes an open list.
-fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
+pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let (does, hit) = match enter {
         Enter::Start => ("start", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
@@ -282,6 +282,7 @@ fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
     let undo = open.then(|| undo.or(5, ""));
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
+    let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
 }
 
