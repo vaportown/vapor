@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, timeout_at};
 use vapor_proto::{AdoptSessionRequest, PoolEvent, dispatch::Attachment};
+use vapor_providers::mission_receipts;
 use vapor_providers::session_options::WithOptions;
 
 use super::InputPoll;
@@ -22,12 +23,59 @@ const REPORT_AGAIN: Duration = Duration::from_secs(3);
 
 pub(super) enum ToDaemon {
     Event(Box<PoolEvent>, Option<SyncSender<()>>),
+    End(Exit),
     /// Which session this process runs.
     Register(Registration),
     /// The daemon no longer knows this wrapper.
     Restart,
     /// What became of the inbox message with this id.
     InboxSettled(String, &'static str),
+}
+
+impl ToDaemon {
+    pub(super) fn event(event: PoolEvent) -> Self {
+        if matches!(event, PoolEvent::SessionEnded { .. }) {
+            Self::End(Exit {
+                event: Box::new(event),
+                home: vapor_os::paths::local_client_home(),
+            })
+        } else {
+            Self::Event(Box::new(event), None)
+        }
+    }
+}
+
+/// Keep the fallback with the queued message. Shutdown can cancel the
+/// sender before it even reaches this report, or while it awaits a reply.
+pub(super) struct Exit {
+    event: Box<PoolEvent>,
+    home: Option<std::path::PathBuf>,
+}
+
+impl Drop for Exit {
+    fn drop(&mut self) {
+        if let Some(home) = &self.home
+            && let PoolEvent::SessionEnded {
+                session_id,
+                exit_code,
+                ..
+            } = &*self.event
+        {
+            let _ = mission_receipts::record_exit(home, session_id, std::process::id(), *exit_code);
+        }
+    }
+}
+
+/// Give the local daemon one short chance to confirm the exit. Cancel a
+/// stalled send and release its pending messages before the wrapper exits.
+pub(super) async fn finish(mut sender: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_millis(250), &mut sender)
+        .await
+        .is_err()
+    {
+        sender.abort();
+        let _ = sender.await;
+    }
 }
 
 pub(super) enum Registration {
@@ -234,6 +282,18 @@ pub(super) async fn tell(
                     report.retry = Some(now);
                 }
             }
+            Some(ToDaemon::End(mut end)) => {
+                activity = None;
+                title = None;
+                binding = None;
+                approvals = Approvals::default();
+                if matches!(
+                    client.report_event(&end.event, &mut None).await,
+                    Ok(Sent::Accepted)
+                ) {
+                    end.home = None;
+                }
+            }
             Some(ToDaemon::Event(event, settled)) => {
                 match *event {
                     PoolEvent::SessionStatus { .. } => {
@@ -247,18 +307,12 @@ pub(super) async fn tell(
                         Report::update(&mut approvals.current, event, &client, defer).await;
                     }
                     _ => {
-                        // A move or exit retires any pending state of the previous client.
-                        if matches!(
-                            *event,
-                            PoolEvent::SessionEnded { .. } | PoolEvent::HandoffCommitted(_)
-                        ) {
+                        // A move retires pending state of the previous client.
+                        if matches!(*event, PoolEvent::HandoffCommitted(_)) {
                             activity = None;
                             title = None;
                             binding = None;
                             approvals.current = None;
-                            if matches!(*event, PoolEvent::SessionEnded { .. }) {
-                                approvals.closing = None;
-                            }
                         }
                         let _ = client.emit_event(&event).await;
                     }
@@ -563,11 +617,8 @@ mod tests {
         telling.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_pending_status_does_not_keep_the_wrapper_alive() {
-        let (_socket, says, telling, _) = wrapper();
-        offer(&says, activity(SessionActivity::Working)).await;
-        let ended = PoolEvent::SessionEnded {
+    fn ended(home: &std::path::Path) -> ToDaemon {
+        let event = PoolEvent::SessionEnded {
             session_id: SessionId("s".into()),
             account_id: AccountId("claude:work".into()),
             provider: ProviderKind::Claude,
@@ -576,10 +627,59 @@ mod tests {
             transcript_path: None,
             duration_secs: 10,
         };
-        offer(&says, ended).await;
-        tokio::time::pause();
+        let ToDaemon::End(mut end) = ToDaemon::event(event) else {
+            panic!("expected the final report");
+        };
+        end.home = Some(home.to_owned());
+        ToDaemon::End(end)
+    }
+
+    fn saved(home: &std::path::Path) -> Option<i32> {
+        mission_receipts::exit_code(home, &SessionId("s".into()), std::process::id())
+    }
+
+    #[tokio::test]
+    async fn a_pending_status_does_not_keep_the_wrapper_alive() {
+        let home = tempfile::tempdir().unwrap();
+        let (_socket, says, telling, _) = wrapper();
+        offer(&says, activity(SessionActivity::Working)).await;
+        assert!(says.send(ended(home.path())).is_ok());
         drop(says);
         timeout(REPORT_AGAIN / 2, telling).await.unwrap().unwrap();
+        assert_eq!(saved(home.path()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn an_acknowledged_exit_needs_no_local_receipt() {
+        let home = tempfile::tempdir().unwrap();
+        let (socket, says, telling, _) = wrapper();
+        let listener = socket.listen(8).unwrap();
+        assert!(says.send(ended(home.path())).is_ok());
+        drop(says);
+        answer(&listener, "GET /v2/meta ", 404).await;
+        assert!(matches!(
+            reported(&listener, 204).await,
+            PoolEvent::SessionEnded { .. }
+        ));
+        telling.await.unwrap();
+        assert_eq!(saved(home.path()), None);
+    }
+
+    #[tokio::test]
+    async fn an_exit_queued_behind_a_stalled_report_survives_shutdown() {
+        let home = tempfile::tempdir().unwrap();
+        let (socket, says, telling, _) = wrapper();
+        let listener = socket.listen(8).unwrap();
+        assert!(
+            says.send(ToDaemon::event(activity(SessionActivity::Idle)))
+                .is_ok()
+        );
+        let _stalled = listener.accept().await.unwrap();
+        assert!(says.send(ended(home.path())).is_ok());
+        drop(says);
+        tokio::time::pause();
+        timeout(REPORT_AGAIN / 2, finish(telling)).await.unwrap();
+        assert_eq!(saved(home.path()), Some(0));
     }
 
     #[tokio::test]
