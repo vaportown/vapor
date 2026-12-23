@@ -58,7 +58,7 @@ class Client:
     newest: str     # The maker's own way to install it.
     given: str      # The same for the version in clients.json.
     commands: list  # Where it takes options from Vapor.
-    refusal: str    # What it says about an option that it doesn't know.
+    refusal: str    # What it says about an option that it doesn't know, as a pattern.
     start: list     # Vapor's own options for a session.
     questions: list  # What it asks without a sign-in, and the key that leads to the next question.
 
@@ -86,7 +86,7 @@ CLIENTS = {
     "agy": Client(
         "Antigravity", "antigravity|agy|gemini", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         f"mkdir -p ~/.local/bin && curl -fsSL {AGY} | tar -xzO antigravity >~/.local/bin/agy && chmod +x ~/.local/bin/agy",
-        ["", "models", "login"], "flag provided but not defined: -{}",
+        ["", "models", "login"], r"flags provided but not defined:.* -{}(?![\w-])",
         ["--effort", "high", "--mode", "auto", "--add-dir", "."],
         [("Select login method", "")]),
 }
@@ -256,14 +256,14 @@ def takes(home, key, need):
             if re.search(rf"--{name}(?![\w-])", helps[command.strip()].result()[1]):
                 return 2
             # The last option makes every client refuse, so none starts. The one before it is there for an option that takes a value.
-            return client.refusal.format(name) not in says(*command.split(), f"--{name}", made_up, made_up)[1]
+            return not re.search(client.refusal.format(name), says(*command.split(), f"--{name}", made_up, made_up)[1])
 
         def setting(name):
             return "unknown configuration field" not in says("-c", f"{name}=1", "features", "list")[1]
 
         def refusal(command):
             code, text = says(*command.split(), made_up)
-            return client.refusal.format(MADE_UP) in text and code not in (0, None)
+            return bool(re.search(client.refusal.format(MADE_UP), text)) and code not in (0, None)
         asked = {(kind, what): pool.submit(ask, what) for kind, ask in (("option", option), ("setting", setting), ("refusal", refusal))
                  for what in need[kind]}
         return {what: int(answer.result()) for what, answer in asked.items()}
