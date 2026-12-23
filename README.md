@@ -70,7 +70,7 @@ The same list finds files in that folder, and their paths stay in the prompt. A 
 
 On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes back what you said, and Enter starts the session after your last word. A program on your Mac [turns the sound into words](docs/voice.md).
 
-[The guide](https://vapor.town/docs) lists the names and the keys. A click or a tap works too.
+Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 
 To start Claude Code yourself, name it directly.
 

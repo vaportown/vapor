@@ -120,12 +120,29 @@ pub enum Piece {
     },
     /// One row of a curve, which `curve.rs` makes.
     Curve(Slice),
-    /// A client's mark, [`MARK`] cells wide.
-    Mark(Client),
+    /// The mark of a product. Without pictures, Vapor's own is a sign, and the cells of a
+    /// client's stay empty.
+    Mark(Mark),
 }
 
-/// Cells that [`Piece::Mark`] takes.
-pub const MARK: usize = 2;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mark {
+    Vapor,
+    Client(Client),
+}
+
+impl Mark {
+    /// Vapor's own where the terminal shows no pictures.
+    pub const SIGN: &str = "≋";
+
+    /// Cells that it takes in a row. Vapor's own stands in a heading, where every sign has one.
+    pub const fn cells(self) -> u16 {
+        match self {
+            Self::Vapor => 1,
+            Self::Client(_) => 2,
+        }
+    }
+}
 
 impl Piece {
     pub fn new(tone: Tone, text: impl Into<String>) -> Self {
@@ -162,7 +179,7 @@ impl Piece {
             Self::Text { text, .. } => text.width(),
             Self::Bar { cells, .. } => usize::from(*cells),
             Self::Curve(slice) => usize::from(slice.cells),
-            Self::Mark(_) => MARK,
+            Self::Mark(mark) => usize::from(mark.cells()),
         }
     }
 }
@@ -268,7 +285,8 @@ impl Line {
                     Piece::Text { text, .. } => text.clone(),
                     Piece::Bar { left, .. } => format!("[{left}%]"),
                     Piece::Curve(slice) => slice.text(),
-                    Piece::Mark(client) => format!("({})", client.name()),
+                    Piece::Mark(Mark::Vapor) => Mark::SIGN.into(),
+                    Piece::Mark(Mark::Client(client)) => format!("({})", client.name()),
                 })
                 .collect()
         };
@@ -308,7 +326,7 @@ impl Head {
         let (sign, name) = which.heading();
         Self {
             name,
-            ..Self::about(Piece::new(Tone::Title, sign), Vec::new())
+            ..Self::about(sign, Vec::new())
         }
     }
 
@@ -405,6 +423,8 @@ pub struct Cx {
     /// A part can then give a row of its own to what stands in the [`Foot`] otherwise, such as
     /// the folder and the keys under the prompt. A request that comes or goes never changes it.
     pub tall: bool,
+    /// The terminal shows pictures, so a client's mark can take the place of its letters.
+    pub pictures: bool,
     /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
     pub tiles: bool,
     /// The width and the rows of the preview, or nothing while there is none.
@@ -486,14 +506,15 @@ pub enum Which {
 
 impl Which {
     /// The sign and the name in the heading. No other place has them.
-    const fn heading(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Prompt | Self::Setup => ("≋", ""),
+    fn heading(self) -> (Piece, &'static str) {
+        let (sign, name) = match self {
+            Self::Prompt | Self::Setup => return (Piece::Mark(Mark::Vapor), ""),
             Self::Queue => ("!", "Needs you"),
             Self::Sessions => ("◎", "Sessions"),
             Self::Missions => ("❖", "Missions"),
             Self::Usage => ("◔", "Usage"),
-        }
+        };
+        (Piece::new(Tone::Title, sign), name)
     }
 }
 
@@ -536,9 +557,9 @@ pub enum Did {
 /// What a part shows in columns of its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tiles {
-    /// Rows above the tiles, such as the count and the search. They never scroll, and there
-    /// is room for two of them.
-    pub head: Vec<Line>,
+    /// The search, while it is open. It stands under the heading, which runs across all tiles.
+    /// Neither of them scrolls, and there is room for one row.
+    pub field: Vec<Line>,
     pub groups: Vec<Group>,
     /// The key of the item with the highlight. The loop marks its tile while this part has the
     /// highlight.
@@ -589,6 +610,12 @@ pub trait Part {
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did;
 
+    /// The text cursor stands in an empty field. There, `?` shows the keys. In a text it is a
+    /// letter as any other.
+    fn awaits_text(&self) -> bool {
+        false
+    }
+
     /// Undo a [`Did::Letter`], because it was the start of a sentence. `asked` is what it
     /// wanted from the daemon, which never heard of it. After several presses this comes once
     /// for each, the last one first. The prompt then gets the letters again, as text.
@@ -625,6 +652,11 @@ pub trait Part {
     /// An open list takes the column under the prompt only when the other parts no longer
     /// fit with it. The board belongs to the prompt and adds rows of its own.
     fn open(&self) -> bool {
+        false
+    }
+
+    /// Whether somebody can speak into this part on this machine.
+    fn hears(&self) -> bool {
         false
     }
 

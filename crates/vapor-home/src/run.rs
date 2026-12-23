@@ -457,6 +457,7 @@ fn drive_loop<'a>(
         parts[Which::Setup as usize] = Box::new(FirstRun::new(computer, wake));
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
+    screen.show_pictures(painter.theme.draws());
     if options.restart.is_some() && options.restart == Exit::RestartWithoutDraft.restart_marker() {
         screen.draft_lost();
     }
@@ -495,7 +496,7 @@ fn drive_loop<'a>(
     let mut read_at = Instant::now();
     let mut keep_due: Option<u64> = None;
     let mut ended = 'ended: loop {
-        let changes = clock.ms() + screen.changes_in() * 1_000;
+        let changes = clock.begins(screen.changes_at());
         let wake = [screen.wake_at(), parser_due, keep_due, restart_due].into_iter();
         let wake = wake.flatten().fold(changes, u64::min);
         let Ok(mut event) = clock.wait(&events, wake) else {
@@ -561,6 +562,7 @@ fn drive_loop<'a>(
                 edits.note(before, &screen, read_at);
             }
             painter.theme = own.theme(options);
+            screen.show_pictures(painter.theme.draws());
             event = if ms < drawn_by {
                 events.try_recv().ok()
             } else {
@@ -744,6 +746,8 @@ trait Clock {
     fn arrived(&self, at: Instant) -> u64;
     /// The time on the wall, and what to add to it for the hour here.
     fn wall(&self) -> (Secs, i32);
+    /// When this second of the time on the wall begins, on the same clock as [`Clock::ms`].
+    fn begins(&self, second: Secs) -> u64;
     /// Sleeps until an event comes, or until this time.
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()>;
 }
@@ -764,6 +768,14 @@ impl Clock for Real {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         (now, terminal::utc_offset(now).unwrap_or(0))
+    }
+
+    fn begins(&self, second: Secs) -> u64 {
+        let begins = UNIX_EPOCH + Duration::from_secs(second);
+        let wait = begins.duration_since(SystemTime::now()).unwrap_or_default();
+        // A wait of whole milliseconds ends in the second before.
+        let wait = u64::try_from(wait.as_millis() + 1).unwrap_or(u64::MAX);
+        self.ms().saturating_add(wait)
     }
 
     fn wait(&self, events: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
@@ -1314,6 +1326,10 @@ mod tests {
 
         fn wall(&self) -> (Secs, i32) {
             (sample::NOW + self.ms.get() / 1_000, 0)
+        }
+
+        fn begins(&self, second: Secs) -> u64 {
+            (second - sample::NOW) * 1_000
         }
 
         fn wait(&self, _: &Receiver<Event>, until: u64) -> Result<Option<Event>, ()> {
@@ -2307,6 +2323,26 @@ mod tests {
         let hour = play(Vec::new(), 3_600_000);
         assert_eq!(hour.written, start.written);
         assert_eq!((start.wakes, hour.wakes), (0, 60));
+    }
+
+    // [screen.fast]
+    #[test]
+    fn rows_change_with_the_second_and_not_up_to_a_second_later() {
+        let mut home = sample::busy();
+        home.needs.truncate(1);
+        let shown = |end| {
+            let home = HomeEvent::All(Box::new(home.clone()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (5_000, Event::bytes("\x1b[B")),
+                (10_600, Event::bytes("\r")),
+            ];
+            play(events, end).shown
+        };
+        // The words stand for one second and what was left of the one before.
+        let (before, after) = (shown(11_990), shown(12_010));
+        assert!(before.contains("All clear"), "{before}");
+        assert!(!after.contains("All clear"), "{after}");
     }
 
     // [screen.fast]
