@@ -6,8 +6,8 @@
 mod rollout;
 mod turn_status;
 pub use rollout::{
-    conversation_of, last_written, named_conversation, on_the_screen, only_opens,
-    place_conversation, saved_rollout, takes_value,
+    conversation_of, folder_of, last_written, named_conversation, on_the_screen, only_opens,
+    place_conversation, saved_rollout, takes_value, without_folder,
 };
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
@@ -1091,8 +1091,7 @@ pub fn build_session_handoff(
                     .map(|()| copy.to_string_lossy().into_owned());
             }
         } else {
-            let same_client = target_account.provider == ProviderKind::Codex;
-            unread = Some(source.unread(same_client, &mut history.public));
+            unread = Some(source.unread(&mut history.public));
             history.asked = true;
         }
     }
@@ -2213,9 +2212,9 @@ mod tests {
 
         // A live session may only use its own file. Another conversation in the same
         // folder must never be staged when the active one disappears or is unknown.
-        // Codex goes on without it. Another client can't know the work, so that waits.
+        // No other client can know the work, so that waits for the person.
         let missing = rollout_dir.join("rollout-missing.jsonl");
-        for (target, waits) in [(&codex_dst, false), (&claude_dst, true)] {
+        for target in [&codex_dst, &claude_dst] {
             let lost = build_handoff_with_rollout(
                 &SessionId("closed".into()),
                 "/Users/dev/src/vapor",
@@ -2229,11 +2228,7 @@ mod tests {
             assert!(lost.staged_transcript_path.is_none() && lost.watermark.is_none());
             assert!(lost.recent_turns.is_empty() && lost.active_prompt.is_none());
             assert!(lost.continuation_prompt.contains(crate::stage::UNREAD));
-            assert_eq!(
-                crate::stage::is_recap_prompt(&lost.continuation_prompt),
-                waits
-            );
-            assert_eq!(crate::stage::left_unread(&lost), waits);
+            assert!(crate::stage::left_unread(&lost));
             // What an earlier handoff named is still known.
             let mut earlier = lost.clone();
             earlier.active_prompt = Some("Refactor the router".into());
@@ -2248,7 +2243,7 @@ mod tests {
                 build_session_handoff(&id, cwd, &src, target, "limit", &handoff_dir, source)
                     .unwrap();
             assert_eq!(again.active_prompt, earlier.active_prompt);
-            assert_eq!(crate::stage::left_unread(&again), waits);
+            assert!(crate::stage::left_unread(&again));
         }
         let unknown = build_handoff_with_rollout(
             &SessionId("unknown".into()),

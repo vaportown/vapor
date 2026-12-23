@@ -1493,6 +1493,10 @@ esac
         antigravity_quota_to_codex(AgyTurn::RecapOnly, b"");
     }
 
+    fn real_pty_antigravity_quota_after_a_long_turn_continues_the_unfinished_request() {
+        antigravity_quota_to_codex(AgyTurn::LongWork, b"");
+    }
+
     fn real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log() {
         antigravity_quota_to_codex(AgyTurn::Completed, b"");
     }
@@ -1613,6 +1617,7 @@ esac
         Interrupted,
         SignInExpired,
         AccountHeld,
+        LongWork,
         RecapOnly,
         Completed,
         ShortAnswer,
@@ -1630,6 +1635,16 @@ esac
         Progress,
         LateProgress,
         LateHistory,
+    }
+
+    const AGY_REQUEST: &str = "Build the report.";
+    const AGY_NEXT_REQUEST: &str = "Build the other report.";
+
+    /// A request as Antigravity writes it, for the format of a `printf`.
+    fn agy_request(words: &str) -> String {
+        format!(
+            r"<USER_REQUEST>\\n{words}\\n</USER_REQUEST>\\n<ADDITIONAL_METADATA>\\nThe current local time is: 2026-12-13T01:00:01-05:00.\\n</ADDITIONAL_METADATA>"
+        )
     }
 
     fn antigravity_quota_to_codex(turn: AgyTurn, keys: &'static [u8]) {
@@ -1695,6 +1710,7 @@ esac
             || matches!(
                 turn,
                 AgyTurn::Completed
+                    | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
                     | AgyTurn::ShortAnswer
@@ -1722,10 +1738,10 @@ esac
         } else {
             String::new()
         };
-        let clipped = if matches!(turn, AgyTurn::ShortAnswer | AgyTurn::QuotaAfterShortAnswer) {
-            r#","truncated_fields":["content"]"#
+        let answer = if matches!(turn, AgyTurn::ShortAnswer | AgyTurn::QuotaAfterShortAnswer) {
+            r#""private\\n<truncated 4000 bytes>\\nanswer","truncated_fields":["content"]"#
         } else {
-            ""
+            r#""private answer""#
         };
         let quota = if matches!(turn, AgyTurn::QuotaAfterShortAnswer) {
             format!(
@@ -1734,8 +1750,23 @@ esac
         } else {
             String::new()
         };
+        let request = agy_request(AGY_REQUEST);
+        let next = agy_request(AGY_NEXT_REQUEST);
         let log = if late || writer.is_empty() {
             String::new()
+        } else if matches!(turn, AgyTurn::LongWork) {
+            // An answer, a request, and three megabytes of work on it.
+            format!(
+                r#"{writer}
+stamp=$({STAMP})
+step() {{ printf '{{"step_index":%s,"created_at":"%s","type":"%s","source":"%s","status":"DONE","content":"%s"}}\n' "$1" "$stamp" "$2" "$3" "$4" >&3; }}
+step 1 PLANNER_RESPONSE MODEL 'private answer'
+printf '{{"step_index":2,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"{request}"}}\n' "$stamp" >&3
+printf '{{"step_index":3,"created_at":"%s","type":"GENERIC","source":"MODEL","status":"DONE","content":"' "$stamp" >&3
+head -c 3000000 /dev/zero | tr '\0' x >&3
+printf '"}}\n' >&3
+step 4 GENERIC MODEL 'private edit'"#
+            )
         } else if matches!(turn, AgyTurn::SignInExpired | AgyTurn::AccountHeld) {
             let error = if matches!(turn, AgyTurn::AccountHeld) {
                 "Service error: PERMISSION_DENIED (code 403): Your account is blocked due to a Terms of Service violation. Submit an appeal: https://forms.gle/ExampleAppeal"
@@ -1745,7 +1776,7 @@ esac
             format!(
                 r#"{writer}
 stamp=$({STAMP})
-printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"private request"}}\n' "$stamp" >&3
+printf '{{"step_index":1,"created_at":"%s","type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"{request}"}}\n' "$stamp" >&3
 printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYSTEM","status":"DONE","error":"{error}"}}\n' "$stamp" >&3"#
             )
         } else if full_writer
@@ -1773,9 +1804,9 @@ printf '{{"step_index":2,"created_at":"%s","type":"ERROR_MESSAGE","source":"SYST
                 r#"{writer}
 full='{}/transcript_full.jsonl'
 stamp=$({STAMP})
-request=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"content":"private request","created_at":"%s"}}' "$stamp")
+request=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"content":"{request}","created_at":"%s"}}' "$stamp")
 answer=$(printf '{{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":2,"content":"private answer","created_at":"%s"}}' "$stamp")
-next=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":3,"content":"private next request","created_at":"%s"}}' "$stamp")
+next=$(printf '{{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":3,"content":"{next}","created_at":"%s"}}' "$stamp")
 {preview}
 printf '%s\n' "$request" > "$full"
 {suffix}"#,
@@ -1784,7 +1815,7 @@ printf '%s\n' "$request" > "$full"
         } else {
             format!(
                 "{writer}\n\
-                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":\"private answer\"{clipped}}}\\n' \"$({STAMP})\" >&3{quota}"
+                 printf '{{\"step_index\":1,\"created_at\":\"%s\",\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"content\":{answer}}}\\n' \"$({STAMP})\" >&3{quota}"
             )
         };
         // The first replacement asks the original to record progress and
@@ -1989,7 +2020,20 @@ perl -MTime::HiRes=sleep -e '
         assert!(bundle.staged_transcript_path.is_none());
         assert!(bundle.watermark.is_none());
         assert!(!String::from_utf8(json).unwrap().contains("private answer"));
-        assert!(bundle.recent_turns.is_empty());
+        // The next client hears what the agent was asked, as far as it is on record.
+        let asked: &[&str] = match turn {
+            AgyTurn::Interrupted
+            | AgyTurn::RecapOnly
+            | AgyTurn::Completed
+            | AgyTurn::ShortAnswer
+            | AgyTurn::QuotaAfterShortAnswer
+            | AgyTurn::LateHistory => &[],
+            AgyTurn::PreviewCatchesUp => &[AGY_REQUEST, AGY_NEXT_REQUEST],
+            _ => &[AGY_REQUEST],
+        };
+        let turns = bundle.recent_turns.iter().map(|turn| turn.text.as_str());
+        assert_eq!(turns.collect::<Vec<_>>(), asked);
+        assert_eq!(bundle.active_prompt.as_deref(), asked.last().copied());
         assert!(bundle.redacted_screen_tail.contains("Edited parser.rs"));
         assert!(!bundle.redacted_screen_tail.contains("hunter2"));
         assert_eq!(
@@ -1997,6 +2041,7 @@ perl -MTime::HiRes=sleep -e '
             !matches!(
                 turn,
                 AgyTurn::Interrupted
+                    | AgyTurn::LongWork
                     | AgyTurn::SignInExpired
                     | AgyTurn::AccountHeld
                     | AgyTurn::LateHistory
@@ -7072,7 +7117,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     /// the next switch resumes the copy rather than the original. The conversation's
     /// background agents and kept tool outputs follow it to each harness and to the copy.
     fn real_pty_rotation_copies_a_conversation_another_account_started() {
-        copies_a_conversation("account-copy", samples::CLAUDE_LIMIT_HISTORY, 200);
+        copies_a_conversation(
+            "account-copy",
+            &CopyScreens::drawn(samples::CLAUDE_LIMIT_HISTORY, 200),
+        );
     }
 
     /// Claude Code puts the first hundred letters of the first message and " (Branch)"
@@ -7087,10 +7135,87 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
              ❯ \r\n{}\r\n  ⏵⏵ auto mode on (shift+tab to cycle)",
             "─".repeat(120)
         );
-        copies_a_conversation("titled-copy", &frame, 120);
+        copies_a_conversation("titled-copy", &CopyScreens::drawn(&frame, 120));
     }
 
-    fn copies_a_conversation(name: &str, idle: &str, cols: u16) {
+    /// The bytes that Claude Code drew on the way to the copy, in the renderer it also turns
+    /// to by itself. It leaves the session's title under each menu there.
+    fn real_pty_rotation_copies_a_titled_conversation_in_the_classic_renderer() {
+        copies_a_conversation(
+            "classic-copy",
+            &CopyScreens::recorded(
+                include_str!("../../vapor-vt/tests/fixtures/claude-copy-classic-156x60.raw"),
+                [3_668, 3_740, 3_836, 4_612, 4_674],
+            ),
+        );
+    }
+
+    fn real_pty_rotation_copies_a_titled_conversation_in_the_fullscreen_renderer() {
+        copies_a_conversation(
+            "fullscreen-copy",
+            &CopyScreens::recorded(
+                include_str!("../../vapor-vt/tests/fixtures/claude-copy-fullscreen-156x82.raw"),
+                [3_323, 3_408, 3_527, 4_327, 4_402],
+            ),
+        );
+    }
+
+    /// What the client shows on the way from the question about a conversation that another
+    /// account started to the prompt of its copy.
+    struct CopyScreens<'a> {
+        /// The menu that stops the conversation, and later its copy.
+        limit: String,
+        /// The first question with the pointer on each choice, then the second one with the
+        /// pointer on both of its own.
+        questions: [String; 5],
+        copied: &'a str,
+        /// The copy as the next harness opens it.
+        resumed: String,
+        login: &'static str,
+        cols: u16,
+    }
+
+    impl<'a> CopyScreens<'a> {
+        fn drawn(copied: &'a str, cols: u16) -> Self {
+            Self {
+                limit: samples::CLAUDE_LIMIT_MENU.into(),
+                questions: [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+                    .map(|(confirm, pointer)| account_copy_frame(confirm, pointer)),
+                copied,
+                resumed: copied.into(),
+                login: "user@example.com",
+                cols,
+            }
+        }
+
+        /// A recording, with the places where a key went in. The limit menu and the screen of
+        /// the copy as it opens again come from the classic renderer's other recordings. The
+        /// client asks at its start which status reports the terminal knows. The wrapper would
+        /// answer, and the stand-in reads keys only.
+        fn recorded(recording: &'a str, keys: [usize; 5]) -> Self {
+            let classic = include_str!("../../vapor-vt/tests/fixtures/classic/short-156.txt");
+            let screen = |shows: &str| {
+                let rows = classic
+                    .split("=== ")
+                    .find_map(|screen| screen.strip_prefix(shows)?.strip_prefix('\n'))
+                    .unwrap();
+                format!("\x1b[2J\x1b[H{}", rows.trim_end().replace('\n', "\r\n"))
+            };
+            let mut from = 0;
+            Self {
+                limit: screen("limit-menu"),
+                questions: keys.map(|key| {
+                    recording[std::mem::replace(&mut from, key)..key].replace("\x1b]7501;?\x07", "")
+                }),
+                copied: &recording[keys[4]..],
+                resumed: screen("copied"),
+                login: "robin2@example.test",
+                cols: 156,
+            }
+        }
+    }
+
+    fn copies_a_conversation(name: &str, screens: &CopyScreens) {
         let dir = unique_temp_dir(name);
         let (cfg_a, cfg_b, cfg_c) = (dir.join("cfg-a"), dir.join("cfg-b"), dir.join("cfg-c"));
         for cfg in [&cfg_a, &cfg_b, &cfg_c] {
@@ -7116,19 +7241,16 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         fs::write(beside_a.join("tool-results/toolu_1.txt"), "output\n").unwrap();
         let agent = "subagents/agent-a1.jsonl";
 
-        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let idle = frame_file(&dir, "idle", idle);
+        let limit = frame_file(&dir, "limit", &screens.limit);
+        let copied = frame_file(&dir, "copied", screens.copied);
+        let resumed = frame_file(&dir, "resumed", &screens.resumed);
+        let login = screens.login;
         let working = frame_file(&dir, "working", samples::CLAUDE_WORKING);
-        let frames: Vec<String> = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)]
+        let frames: Vec<String> = screens
+            .questions
             .iter()
             .enumerate()
-            .map(|(i, (confirm, pointer))| {
-                frame_file(
-                    &dir,
-                    &format!("copy-{i}"),
-                    &account_copy_frame(*confirm, *pointer),
-                )
-            })
+            .map(|(i, frame)| frame_file(&dir, &format!("copy-{i}"), frame))
             .collect();
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(&script_a, &format!("#!/bin/sh\ncat '{limit}'\nsleep 30\n"));
@@ -7157,7 +7279,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &script_b,
             &format!(
                 "#!/bin/sh\n\
-                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"user@example.com\"}}\\n'; exit 0; }}\n\
+                 [ \"$*\" = 'auth status --json' ] && {{ sleep 1; printf '{{\"loggedIn\":true,\"email\":\"{login}\"}}\\n'; exit 0; }}\n\
                  {WATCHDOG}\n\
                  case \" $* \" in *\" --resume {original} \"*) ;; *) printf 'B_ARGS: %s\\r\\n' \"$*\"; exit 7;; esac\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{original}.jsonl\" ] || {{ printf 'B_NOT_PLACED\\r\\n'; exit 8; }}\n\
@@ -7168,7 +7290,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  printf '{{\"type\":\"session-owner\",\"accountUuid\":\"b\",\"organizationUuid\":\"o\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\\n' \
                    > \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\"\n\
                  stty icanon\n\
-                 cat '{idle}'\n\
+                 cat '{copied}'\n\
                  IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'COPY_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  printf '\\033[2J\\033[HKEYS=%s\\r\\n' \"$keys\"\n\
@@ -7195,7 +7317,7 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
                  touch -c \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}.jsonl\" || exit 8\n\
                  [ -f \"$CLAUDE_CONFIG_DIR/projects/{slug}/{copy}/{agent}\" ] || {{ printf 'C_NO_AGENTS\\r\\n'; exit 10; }}\n\
                  stty -echo\n\
-                 cat '{idle}'\n\
+                 cat '{resumed}'\n\
                  IFS= read -r line && [ -n \"$line\" ] || exit 11\n\
                  cat '{working}'\n\
                  printf 'C_RESUMED_COPY\\r\\n'\n\
@@ -7217,7 +7339,8 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.session_id = SessionId("e2e-account-copy".to_string());
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
-        config.cols = cols;
+        config.cols = screens.cols;
+        config.rows = 82;
         config.pace = fast_pace();
         config.extra_args = vec!["--resume".into(), original.into()];
 
@@ -7314,8 +7437,9 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
     }
 
     /// Runs a Claude session over harnesses `claude:a`, `claude:b` and so on, each launch
-    /// running the script given for its harness. Returns the outcome, the terminal's
-    /// output, the session's events, and the harness and native id of each launch.
+    /// running the script given for its harness. One such as `codex:b` belongs to Codex.
+    /// Returns the outcome, the terminal's output, the session's events, and the harness and
+    /// native id of each launch.
     #[allow(clippy::type_complexity)]
     fn run_claude_pool(
         config: RunnerConfig,
@@ -7344,9 +7468,11 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let store = LocalPoolStore::in_memory();
         let mut scripts = Vec::new();
         for (id, cfg, script) in harnesses {
-            store
-                .upsert_account(make_claude_account(id, &format!("Account {id}"), cfg))
-                .unwrap();
+            let mut account = make_claude_account(id, &format!("Account {id}"), cfg);
+            if id.starts_with("codex") {
+                account.provider = ProviderKind::Codex;
+            }
+            store.upsert_account(account).unwrap();
             scripts.push((id.to_string(), script.to_string_lossy().into_owned()));
         }
         let spawned = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
@@ -9090,24 +9216,82 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
 
     // [limit.wait]
     fn real_pty_moves_to_a_new_harness_before_the_reset_timer() {
-        check_new_capacity(Some("No login has room. Vapor will try again"));
+        check_new_capacity(NewCapacity::AddedAfter(
+            "No login has room. Vapor will try again",
+        ));
     }
 
     /// The failed lease and the wait notice are separate. A new harness
     /// in that gap was never considered by the failed search.
     fn real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait() {
-        check_new_capacity(Some(&vapor_vt::encode_osc_7501(
+        check_new_capacity(NewCapacity::AddedAfter(&vapor_vt::encode_osc_7501(
             vapor_vt::ProgramStatus::Blocked,
             "No login has room.",
         )));
     }
 
     fn real_pty_moves_to_a_new_harness_after_a_single_startup_exit() {
-        check_new_capacity(None);
+        check_new_capacity(NewCapacity::SecondStart);
+    }
+
+    /// The login has room before and after, so nothing in the pool can wake the session.
+    fn real_pty_moves_to_a_harness_whose_client_was_late_once() {
+        check_new_capacity(NewCapacity::LateOnce);
+    }
+
+    /// The login has room before and after here too.
+    fn real_pty_asks_again_when_the_pool_refused_the_request_for_a_login() {
+        check_new_capacity(NewCapacity::RefusedOnce);
+    }
+
+    /// Lists its logins as always, and refuses the first request for a replacement.
+    struct RefusesOnce {
+        pool: vapor::client::VaporClient,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    impl vapor_core::contracts::PoolTransport for RefusesOnce {
+        fn acquire_lease(
+            &self,
+            req: vapor_proto::AcquireLeaseRequest,
+        ) -> Result<Option<vapor_proto::Lease>, String> {
+            let replaces = !req.exclude_accounts.is_empty();
+            if replaces && self.refuse.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err("The pool is closing.".into());
+            }
+            vapor_core::contracts::PoolTransport::acquire_lease(&self.pool, req)
+        }
+        fn renew_lease(&self, token: vapor_proto::LeaseToken, ttl: u64) -> Result<bool, String> {
+            vapor_core::contracts::PoolTransport::renew_lease(&self.pool, token, ttl)
+        }
+        fn release_lease(&self, token: vapor_proto::LeaseToken) -> Result<(), String> {
+            vapor_core::contracts::PoolTransport::release_lease(&self.pool, token)
+        }
+        fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+            vapor_core::contracts::PoolTransport::list_accounts(&self.pool)
+        }
+    }
+
+    enum NewCapacity<'a> {
+        /// The second harness joins the pool when the terminal shows this.
+        AddedAfter(&'a str),
+        /// Its client ends at its first start.
+        SecondStart,
+        /// Its client doesn't reach its prompt at its first start.
+        LateOnce,
+        /// The pool refuses the first request for it.
+        RefusedOnce,
     }
 
     /// There is no known reset and the fallback delay exceeds the watchdog.
-    fn check_new_capacity(add_after: Option<&str>) {
+    fn check_new_capacity(new: NewCapacity) {
+        let (add_after, first_start) = match new {
+            NewCapacity::AddedAfter(text) => (Some(text), ""),
+            NewCapacity::SecondStart => (None, "exit 18"),
+            NewCapacity::LateOnce => (None, "exec sleep 30"),
+            NewCapacity::RefusedOnce => (None, ":"),
+        };
+        let late = matches!(new, NewCapacity::LateOnce);
         let dir = unique_temp_dir("park-added");
         let store = LocalPoolStore::in_memory();
         let account = |id: &str| {
@@ -9140,10 +9324,10 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
             &format!("#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\nsleep 30\n"),
         );
         // Launch the existing candidate twice without changing the pool.
-        // The first process exits before any editor or input is available.
+        // The first process offers no editor and takes no input.
         let startup = if add_after.is_none() {
             format!(
-                "if mkdir '{}/first-try' 2>/dev/null; then printf 'Starting'; exit 18; fi",
+                "if mkdir '{}/first-try' 2>/dev/null; then printf 'Starting'; {first_start}; fi",
                 dir.display()
             )
         } else {
@@ -9162,8 +9346,16 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         config.pace = fast_pace();
         config.pace.idle_recheck = Duration::from_secs(1);
         config.pace.rewalk_floor = Duration::from_secs(60);
+        if late {
+            config.admission_timeout = Duration::from_secs(2);
+            config.pace.rewalk_floor = Duration::from_millis(200);
+        }
         let (events, emit) = event_log();
-        let outcome = PtySessionRunner::new(config, client)
+        let pool = RefusesOnce {
+            pool: client,
+            refuse: matches!(new, NewCapacity::RefusedOnce).into(),
+        };
+        let outcome = PtySessionRunner::new(config, pool)
             .with_event_callback(emit)
             .with_spawn_customizer(move |account, mut spec| {
                 let path = if account.id.0 == "codex:a" {
@@ -9179,12 +9371,21 @@ printf "\033[2J\033[HFIRST=[%s] SECOND=[%s]\r\n" "$first" "$key"
         let captured = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{captured}");
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
-        let notice = if add_after.is_none() {
-            "A replacement failed to start"
-        } else {
-            "No login has room. Vapor will try again"
+        let notice = match new {
+            NewCapacity::AddedAfter(_) => "No login has room. Vapor will try again",
+            NewCapacity::SecondStart => "A replacement failed to start",
+            NewCapacity::LateOnce => "codex:b did not reach its prompt. Vapor keeps trying.",
+            NewCapacity::RefusedOnce => {
+                "Vapor could not ask for another login. Vapor will check again in a few seconds."
+            }
         };
         assert_eq!(captured.matches(notice).count(), 1, "{captured}");
+        // The other login had room the whole time.
+        assert_eq!(
+            captured.contains("No login has room"),
+            add_after.is_some(),
+            "{captured}"
+        );
         assert!(
             !captured.contains("Press Enter to try the mission reserve."),
             "{captured}"
@@ -11824,6 +12025,8 @@ perl -0777 -e '
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
+        /// The next login.
+        next: &'a str,
         /// What the next client does. It writes what it reads to the file `received`.
         takes: &'a str,
         /// The move itself ends the limit. None of these clients writes an answer.
@@ -11838,6 +12041,7 @@ perl -0777 -e '
                 screen: samples::CLAUDE_IDLE,
                 recorded: true,
                 refused: false,
+                next: "claude:b",
                 takes: "stty -echo\ncat idle\nIFS= read -r line || exit 3\n\
                         printf '%s' \"$line\" > received\n",
                 ends: false,
@@ -11868,6 +12072,8 @@ perl -0777 -e '
                 ("working", samples::CLAUDE_WORKING),
                 ("menu", samples::CLAUDE_LIMIT_MENU),
                 ("history-end", samples::CLAUDE_LIMIT_HISTORY),
+                ("codex-idle", samples::CODEX_IDLE),
+                ("codex-working", samples::CODEX_WORKING),
             ] {
                 fs::write(dir.join(name), frame).unwrap();
             }
@@ -11909,26 +12115,24 @@ exit 8
             config.pace = fast_pace();
             config.primer = false;
             config.handoff_dir = dir.join("handoffs");
-            let (next, moves) = if self.refused {
-                (&limited, 2)
-            } else {
-                (&last, 1)
-            };
+            let [first, limited, last] = [&first, &limited, &last].map(PathBuf::as_path);
+            let next = if self.refused { limited } else { last };
+            let mut pool = vec![
+                ("claude:a", a.as_path(), first),
+                (self.next, b.as_path(), next),
+            ];
+            if self.refused {
+                pool.push(("claude:c", c.as_path(), last));
+            }
             let ended = Arc::new(AtomicBool::new(false));
             let seen = Arc::clone(&ended);
-            let (result, output, events, _) = run_claude_pool_and_report(
-                config,
-                &[
-                    ("claude:a", &a, &first),
-                    ("claude:b", &b, next),
-                    ("claude:c", &c, &last),
-                ],
-                move |facts| {
+            let (result, output, events, _) =
+                run_claude_pool_and_report(config, &pool, move |facts| {
                     seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
-                },
-            );
+                });
             let outcome = result.unwrap();
-            assert_eq!(outcome.swap_epoch, SwapEpoch(moves), "{output}");
+            let moves = SwapEpoch(pool.len() as u64 - 1);
+            assert_eq!(outcome.swap_epoch, moves, "{output}");
             assert_eq!(outcome.exit_code, 0, "{output}");
             assert_eq!(ended.load(Ordering::SeqCst), self.ends, "{output}");
             let limits = events
@@ -12084,20 +12288,75 @@ cat handoffs/* >> received 2>/dev/null || :
         assert_eq!(limits, ["claude:a"]);
     }
 
-    /// Another client can't know a conversation that nobody could read. It says what the screen
-    /// showed, and "Needs you" asks for the next step until the person types.
-    fn real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client() {
+    /// An answer that only says what the agent waits for ends nothing. The agents that it waits
+    /// for end with their client, so the next one takes up the work, also another client.
+    fn real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex() {
+        let mut history = claude_turn("Review the export.", 1);
+        history.extend([
+            serde_json::json!({"type":"assistant","message":{
+                "id":"msg_agent","role":"assistant","model":"claude-opus-5-6","stop_reason":"tool_use",
+                "content":[{"type":"tool_use","id":"toolu_agent","name":"Agent","input":{"prompt":"Read it."}}]
+            }}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"toolu_agent","content":"Started."}
+            ]},"toolUseResult":{"agentId":"reader","status":"async_launched"}}),
+            serde_json::json!({"type":"assistant","message":{
+                "id":"msg_waits","role":"assistant","model":"claude-opus-5-6","stop_reason":"end_turn",
+                "content":[{"type":"text","text":"The review runs."}]
+            }}),
+        ]);
+        let session = AtLimit {
+            screen: samples::CLAUDE_LIMIT_MENU,
+            recorded: false,
+            next: "codex:b",
+            // It reads a pasted line, and then its Enter.
+            takes: r#"stty raw -echo min 0 time 50
+perl -0777 -e '
+  use strict;
+  $| = 1;
+  my ($idle, $working) = <>;
+  open my $received, ">", "received" or die;
+  print $idle;
+  sysread(STDIN, my $line, 65536) or exit 4;
+  print $received $line;
+  sysread(STDIN, my $enter, 1) or exit 4;
+  print $working;
+' codex-idle codex-working
+sleep 0.2
+"#,
+            ..AtLimit::after(&history)
+        };
+        let (typed, _) = session.run("claude-waits-for-agents");
+        assert!(typed.starts_with("You are continuing "), "{typed}");
+        assert!(!vapor_providers::stage::is_recap_prompt(&typed), "{typed}");
+    }
+
+    /// No client can know a conversation that nobody could read, also not another Claude. The next
+    /// one says what the screen showed, and "Needs you" asks for the next step until the person
+    /// types.
+    fn real_pty_work_that_nobody_could_read_waits_for_the_person() {
         if vapor_os::update::is_root() != Some(false) {
             return; // The superuser can read every file.
         }
+        work_that_nobody_could_read_moves_to(
+            ProviderKind::Codex,
+            [samples::CODEX_IDLE, samples::CODEX_WORKING],
+        );
+        work_that_nobody_could_read_moves_to(
+            ProviderKind::Claude,
+            [samples::CLAUDE_IDLE, samples::CLAUDE_WORKING],
+        );
+    }
+
+    fn work_that_nobody_could_read_moves_to(next: ProviderKind, [idle, working]: [&str; 2]) {
         let dir = unique_temp_dir("unreadable-conversation");
         let cwd = dir.to_string_lossy().into_owned();
         let slug = slug_for_cwd(&cwd);
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
         fs::create_dir_all(cfg_a.join("projects").join(&slug)).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
-        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
-        let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+        let idle = frame_file(&dir, "idle", idle);
+        let working = frame_file(&dir, "working", working);
         let (first, second) = (dir.join("first"), dir.join("second"));
         write_executable_script(
             &first,
@@ -12120,9 +12379,9 @@ cat handoffs/* >> received 2>/dev/null || :
         store
             .upsert_account(make_claude_account("claude:a", "Account A", &cfg_a))
             .unwrap();
-        let mut codex = make_claude_account("codex:b", "Account B", &cfg_b);
-        codex.provider = ProviderKind::Codex;
-        store.upsert_account(codex).unwrap();
+        let mut other = make_claude_account("next:b", "Account B", &cfg_b);
+        other.provider = next;
+        store.upsert_account(other).unwrap();
         let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
         config.pace = fast_pace();
         config.primer = false;
@@ -12137,7 +12396,7 @@ cat handoffs/* >> received 2>/dev/null || :
         let screen = SharedBuf::default();
         let outcome = PtySessionRunner::new(config, store)
             .with_spawn_customizer(move |account, mut spec| {
-                let script = if account.provider == ProviderKind::Codex {
+                let script = if account.id.0 == "next:b" {
                     &second
                 } else {
                     &first
@@ -12241,7 +12500,7 @@ printf '%s' "$line" > received
 
     /// `/cd` and a worktree take a Claude session into another folder, and its file goes along
     /// to that folder's project. The limit that stops a turn there leaves work to go on with,
-    /// and the next login gets it.
+    /// and the next login gets it. Claude Code finds the conversation only from that folder.
     fn real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request() {
         const REQUEST: &str = "Move the export to the new interface.";
         let history = claude_turn(REQUEST, 1);
@@ -12249,6 +12508,10 @@ printf '%s' "$line" > received
             folder: Some(".claude/worktrees/export"),
             screen: samples::CLAUDE_LIMIT_WAIT,
             takes: r#"stty -echo
+case $PWD in
+  */.claude/worktrees/export) cd ../../.. ;;
+  *) echo 'No conversation found with session ID'; exit 1 ;;
+esac
 cat idle
 IFS= read -r line || exit 3
 {
@@ -12363,8 +12626,9 @@ sleep 30
 
     /// `vapor codex resume <id>` starts on the login that has the conversation, although another
     /// one comes first. The conversation began in another folder. At each limit the next login
-    /// opens the same conversation. Codex shows the old refusal there again, and that isn't a new
-    /// one. Nobody could answer a question about a newer model or about the folder there.
+    /// opens the same conversation in that folder, with the message that waited in the first
+    /// client. Codex shows the old refusal there again, and that isn't a new one. Nobody could
+    /// answer a question about a newer model or about the folder there.
     fn real_pty_codex_goes_on_in_the_same_conversation_on_each_login() {
         const ID: &str = "01a29d9f-6a00-7222-8333-444455556666";
         let dir = unique_temp_dir("codex-same-conversation");
@@ -12384,11 +12648,17 @@ sleep 30
         }
         let begun = dir.join("codex-b").join(&file);
         fs::create_dir_all(begun.parent().unwrap()).unwrap();
+        let folder = dir.join("export");
+        fs::create_dir(&folder).unwrap();
         let meta = serde_json::json!({"timestamp":"2026-12-22T12:00:00.000Z","type":"session_meta",
-            "payload":{"id":ID,"cwd":"/work/export","source":"cli","model_provider":"openai"}});
+            "payload":{"id":ID,"cwd":folder,"source":"cli","model_provider":"openai"}});
         let settings = serde_json::json!({"timestamp":"2026-12-22T12:00:01.000Z","type":"turn_context",
-            "payload":{"turn_id":"old","cwd":"/work/export","model":"gpt-6.3-astra","effort":"high"}});
+            "payload":{"turn_id":"old","cwd":folder,"model":"gpt-6.3-astra","effort":"high"}});
         fs::write(&begun, format!("{meta}\n{settings}\n")).unwrap();
+        // Codex sends what waits in it only after it has read its limits again.
+        let waits = "\r\n\r\n• Queued follow-up inputs\r\n  ↳ Then publish it.\r\n    ⇧← edit last \
+                     queued message\r\n\r\n› ";
+        let holds = samples::CODEX_USAGE_LIMIT.replacen("\r\n\r\n› ", waits, 1);
         let client = dir.join("client");
         write_executable_script(
             &client,
@@ -12396,7 +12666,7 @@ sleep 30
                 r#"#!/bin/sh
 {WATCHDOG}
 stty -echo
-echo "${{CODEX_HOME##*/}}: $*" >> '{cwd}/starts'
+echo "${{CODEX_HOME##*/}}: in ${{PWD##*/}}: $*" >> '{cwd}/starts'
 file=$CODEX_HOME/{file}
 case " $* " in *" resume {ID} "*) ;; *) echo 'A new conversation'; exit 5;; esac
 if ! [ -s "$file" ]; then
@@ -12416,18 +12686,28 @@ say '"type":"user_message","message":"'"$request"'"'
 cat '{working}'
 sleep 0.3
 say '"type":"agent_message","message":"Part '$turn' is written."'
-if [ $turn = 2 ]; then exit 0; fi
-say '"type":"task_complete","turn_id":"'$turn'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'
+if [ $turn = 3 ]; then exit 0; fi
+refused() {{ say '"type":"task_complete","turn_id":"'$turn'","last_agent_message":null,"error":{{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}'; }}
+refused
+if [ $turn = 0 ]; then
+    cat '{holds}'
+    sleep 1.5
+    turn=1
+    say '"type":"task_started","turn_id":"1"'
+    say '"type":"user_message","message":"Then publish it."'
+    refused
+fi
 cat '{limit}'
 sleep 15
 "#,
                 limit = frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
+                holds = frame_file(&dir, "holds", &holds),
                 working = frame_file(&dir, "working", samples::CODEX_WORKING),
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Codex, &cwd);
         config.primer = false;
-        config.extra_args = ["resume", ID, "Finish the export."]
+        config.extra_args = ["-C", "export", "resume", ID, "Finish the export."]
             .map(str::to_owned)
             .to_vec();
         config.pace = fast_pace();
@@ -12451,6 +12731,8 @@ sleep 15
             let opens = format!(r#" -c tui.resume_cwd="session" resume {ID}"#);
             assert!(start.contains(declines), "{starts:?}");
             assert!(start.ends_with(&opens), "{starts:?}");
+            assert!(start.contains(": in export: "), "{starts:?}");
+            assert!(!start.contains(" -C "), "{starts:?}");
         }
         assert_eq!(outcome.exit_code, 0, "{screen}");
         let last = dir.join(outcome.active_account_id.0.replace(':', "-"));
@@ -12463,10 +12745,11 @@ sleep 15
         let expected = [
             "Finish the export.",
             "Part 0 is written.",
-            CONTINUE_PROMPT,
-            "Part 1 is written.",
+            "Then publish it.",
             CONTINUE_PROMPT,
             "Part 2 is written.",
+            CONTINUE_PROMPT,
+            "Part 3 is written.",
         ];
         assert_eq!(said, expected, "{screen}");
     }
@@ -14106,7 +14389,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
-        real_pty_work_that_nobody_could_read_waits_for_the_person_in_another_client,
+        real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
+        real_pty_work_that_nobody_could_read_waits_for_the_person,
         real_pty_claude_opened_as_the_last_one_or_from_its_list_moves_at_its_limit,
         real_pty_claude_work_goes_on_in_a_new_conversation_where_the_same_does_not_open,
         real_pty_claude_two_moves_in_a_row_keep_what_was_said_in_between,
@@ -14194,6 +14478,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_codex_refusal_keeps_input_typed_while_waiting_for_the_writer,
         real_pty_rotation_copies_a_conversation_another_account_started,
         real_pty_rotation_goes_on_in_a_copy_with_a_long_title,
+        real_pty_rotation_copies_a_titled_conversation_in_the_classic_renderer,
+        real_pty_rotation_copies_a_titled_conversation_in_the_fullscreen_renderer,
         real_pty_answers_the_launch_copy_question_only_for_the_signed_in_account,
         real_pty_a_question_that_vapor_lost_is_drawn_again_and_answered,
         real_pty_rotation_takes_back_what_it_left_on_a_harness_it_passed_over,
@@ -14226,6 +14512,8 @@ exit(-e 'known' ? 0 : 57);
         real_pty_moves_to_a_new_harness_before_the_reset_timer,
         real_pty_moves_to_a_new_harness_between_the_failed_lease_and_wait,
         real_pty_moves_to_a_new_harness_after_a_single_startup_exit,
+        real_pty_moves_to_a_harness_whose_client_was_late_once,
+        real_pty_asks_again_when_the_pool_refused_the_request_for_a_login,
         real_pty_limit_menu_yields_to_input_before_a_replacement_is_tried,
         real_pty_limit_menu_yields_to_input_during_a_split_redraw,
         real_pty_limit_menu_yields_to_input_with_an_available_replacement,
@@ -14295,6 +14583,7 @@ exit(-e 'known' ? 0 : 57);
         real_pty_antigravity_pro_quota_leaves_menu_navigation_with_the_original,
         real_pty_antigravity_pro_quota_keeps_a_command_sent_during_the_notice,
         real_pty_antigravity_quota_only_requests_a_recap_with_auto_continue_off,
+        real_pty_antigravity_quota_after_a_long_turn_continues_the_unfinished_request,
         real_pty_antigravity_quota_recaps_a_completed_turn_without_copying_the_log,
         real_pty_antigravity_quota_recaps_a_shortened_final_without_reviewing_it,
         real_pty_antigravity_quota_in_the_log_does_not_hide_a_shortened_final,

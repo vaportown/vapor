@@ -12,14 +12,7 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     let step = row["step_index"].as_u64().unwrap_or_default();
     let text = agy_step_text(row).unwrap_or_default();
     match row["type"].as_str().unwrap_or_default() {
-        "USER_INPUT" => {
-            // The client adds facts of its own around the person's words.
-            let asked = text.split_once("<USER_REQUEST>").map_or(text, |cut| cut.1);
-            let asked = asked
-                .split_once("</USER_REQUEST>")
-                .map_or(asked, |cut| cut.0);
-            shelf.words(MomentKind::Asked, asked);
-        }
+        "USER_INPUT" => shelf.words(MomentKind::Asked, text),
         "PLANNER_RESPONSE" => {
             shelf.words(MomentKind::Said, text);
             let calls = row["tool_calls"].as_array().into_iter().flatten();
