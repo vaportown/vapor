@@ -10,7 +10,7 @@ use super::git;
 use super::hands::Hands;
 use super::seen::{Clock, Eyes};
 use crate::home::No;
-use crate::home::actions::{NewSession, Settled, ended};
+use crate::home::actions::{NewSession, Settled, ended, session_id};
 use crate::state::DaemonState;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -96,10 +96,13 @@ impl Task {
             Self::Tidy => "tidy".into(),
             Self::Think { mission, turn, .. } => format!("{mission}/turn/{turn}"),
             Self::Do { what, .. } => match what {
-                Do::Open { key, .. } | Do::OpenChat { key, .. } => key.clone(),
-                Do::Settle { key, .. } => format!("settle/{key}"),
+                // Settlement must wait for checkout and the reply from Rex. Until
+                // then a missing record doesn't mean that nothing will open.
+                Do::Open { key, .. }
+                | Do::OpenChat { key, .. }
+                | Do::Settle { key, .. }
+                | Do::Type { key, .. } => key.clone(),
                 Do::Close { session } => format!("close/{session}"),
-                Do::Type { key, .. } => key.clone(),
             },
         }
     }
@@ -429,16 +432,21 @@ impl Desk {
     }
 
     fn act(&self, mission: &str, what: &Do, folder: &(String, Folder), clock: Clock) -> News {
-        if let Do::Open { session, .. } | Do::OpenChat { session, .. } = what
-            && session.as_ref().is_some_and(|id| self.ends(id, clock))
-        {
-            return News::Again;
-        }
         let news = |key: &str, pane| News::Pane {
             mission: mission.into(),
             key: key.into(),
             pane,
         };
+        if let Do::Open { key, session, .. } | Do::OpenChat { key, session } = what {
+            if session.as_ref().is_some_and(|id| self.ends(id, clock)) {
+                return News::Again;
+            }
+            let home = self.state.effective_home_dir();
+            let id = session.clone().unwrap_or_else(|| session_id(key));
+            if let Err(error) = mission_receipts::prepare(&home, &id) {
+                return news(key, Pane::Later(mission_receipts::start_error(&error)));
+            }
+        }
         let asked = |key: &str, asked: Result<String, No>| match asked {
             Ok(session) => news(key, Pane::Asked(session)),
             // Nothing is wrong with this pane. Rex went away, and may come back.

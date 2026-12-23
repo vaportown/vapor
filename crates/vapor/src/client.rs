@@ -476,6 +476,7 @@ impl LocalPoolStore {
     ) -> Result<AccountRecord, String> {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let mut guard = self.current_pool()?;
+        let previous = self.path.as_ref().map(|_| guard.ledger.clone());
         if allocate {
             let _ = vapor_providers::onboarding::prepare_add(
                 &mut guard.ledger,
@@ -493,7 +494,12 @@ impl LocalPoolStore {
             .get_account(&id)
             .cloned()
             .ok_or_else(|| "added harness missing from the ledger".to_string())?;
-        self.persist_locked(&guard)?;
+        if let Some(previous) = previous
+            && let Err(why) = self.persist_locked(&guard)
+        {
+            guard.ledger = previous;
+            return Err(why);
+        }
         Ok(stored)
     }
 
@@ -3558,6 +3564,28 @@ exit 1
     fn local_fallback_cannot_declare_a_daemon_lease_lost() {
         let store = LocalPoolStore::in_memory();
         assert!(store.renew_or_leave(LeaseToken(1), 60).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_offline_save_leaves_no_login_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        // The pool doesn't exist, and the missing parent can't be created.
+        let parent = dir.path().join("private");
+        std::os::unix::fs::symlink("missing", &parent).unwrap();
+        let store = LocalPoolStore::open(parent.join("pool.json")).unwrap();
+        let row = sample_account("claude:new");
+        assert!(store.upsert_account(row.clone()).is_err());
+        assert!(
+            store
+                .state
+                .lock()
+                .unwrap()
+                .ledger
+                .get_account(&row.id)
+                .is_none()
+        );
+        assert!(store.snapshot().unwrap().accounts.is_empty());
     }
 
     #[test]
