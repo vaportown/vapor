@@ -1,23 +1,38 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What needs you: the first item with its answers, and the count of the rest.
+//! What needs you: the first item with its answers, and the count of the rest. A wide pane has
+//! as many items as fit, and all of a request in the preview.
 //!
 //! Only Enter and a tap answer, and only what this screen shows. A request that is too long to
-//! stand above its answers is read by itself, page by page, with the answers after the last row.
+//! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
+//! page by page, with the answers after the last row.
 
 use crate::cursor::{Field, Typed};
-use crate::view::{Code, Cx, Did, From, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap};
+use crate::tiles;
+use crate::view::{
+    Code, Cx, Did, From, Ground, Key, Line, Part, Piece, Stick, Tap, Then, Tone, age, wrap,
+};
 use serde_json::Value;
 use std::collections::HashMap;
-use vapor_proto::home::{Given, Home, HomeReply, HomeRequest, Need, Reply, Secs};
+use std::ops::Range;
+use unicode_width::UnicodeWidthStr;
+use vapor_proto::home::{
+    Given, Home, HomeReply, HomeRequest, Moment, Need, NeedKind, Reply, Secs, SessionState,
+};
 
 /// The daemon's name for an answer in the person's own words.
 const OTHER: &str = "other";
-/// A request with more rows than this is read by itself.
+/// A request with more rows than this shows only its first ones in the queue.
 const SHORT: usize = 6;
-/// Rows of such a request that show before that.
-const START: usize = 3;
+/// So many of them, and a row that says how many follow.
+const START: usize = 2;
+/// Rows of what the agent said last, in the preview of a request that came without a reason.
+const WHY: usize = 6;
+/// In a wide pane, a title has a mark before it. What belongs to it begins where its words do.
+const INDENT: u16 = 2;
+/// What an empty field for an answer says.
+const HINT: &str = "Write an answer";
 /// Rows of a written answer that show at once.
 const WRITTEN: u16 = 4;
 /// An answer that went out hides its item for this many seconds at most. The daemon takes the
@@ -74,9 +89,10 @@ enum Choice {
 /// An item as it is on screen.
 struct Shown<'a> {
     need: &'a Need,
-    text: Vec<String>,
-    /// The answers stand under all of the text.
-    whole: bool,
+    /// The rows of the request, and under them what its client says about it.
+    text: Vec<Piece>,
+    /// Only the first rows of it stand here.
+    cut: bool,
     choices: Vec<Choice>,
     on: usize,
 }
@@ -85,6 +101,25 @@ impl Shown<'_> {
     fn choice(&self) -> Choice {
         self.choices[self.on]
     }
+
+    /// Its rows in the queue, without what the person types.
+    fn height(&self, cx: &Cx) -> usize {
+        let text = self.text.len();
+        let text = if self.cut { text.min(START + 1) } else { text };
+        1 + text + pills(self.need, &self.choices, None, &[], cx).len()
+    }
+}
+
+/// Names the rows of an item, here and in the preview. A request that changed has new ones.
+pub fn key(need: &Need) -> String {
+    format!("{} {}", need.id, need.seen)
+}
+
+/// Whether the rows with this name belong to the item. Each page of a long request has a name
+/// of its own, which starts with the item's.
+fn has(need: &Need, name: &str) -> bool {
+    let rest = name.strip_prefix(need.id.as_str());
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 fn is(need: &Need, version: &(String, String)) -> bool {
@@ -100,13 +135,26 @@ fn session(need: &Need) -> Option<&String> {
     need.session.as_ref().or(need.mission.as_ref())
 }
 
-/// The whole request.
-fn request(need: &Need, cx: &Cx) -> Vec<String> {
-    let width = usize::from(cx.width);
-    // The rest of a command stands under its first word.
-    let hang = if need.text.starts_with("Run ") { 4 } else { 0 };
-    let mut rows = wrap(&need.text, width, hang);
-    rows.extend(need.detail.iter().flat_map(|detail| wrap(detail, width, 0)));
+/// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
+/// goes on further in, so that nobody takes the rest of it for a line of its own.
+fn request(need: &Need, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in need.text.lines() {
+        let line = line.replace('\t', "    ");
+        if need.kind != NeedKind::Permission || line.width() <= width {
+            rows.extend(wrap(&line, width, 0));
+            continue;
+        }
+        let mut text = line.trim_start_matches(' ').to_owned();
+        let own = (line.len() - text.len()).min(width / 2);
+        for sign in ["&&", "||", "|"] {
+            text = text.replace(&format!(" {sign} "), &format!("\n{sign} "));
+        }
+        for (n, part) in text.lines().enumerate() {
+            let own = if n == 0 { own } else { own + 4 };
+            rows.extend(wrap(&format!("{:own$}{part}", ""), width, own + 4));
+        }
+    }
     rows
 }
 
@@ -139,7 +187,7 @@ fn ticks(need: &Need, answer: usize) -> bool {
 
 /// Names the item's version too, so that a tap never answers words that were not there.
 fn target(choice: Choice, need: &Need) -> String {
-    format!("{choice:?} {} {}", need.seen, need.id)
+    format!("{choice:?} {}", key(need))
 }
 
 /// What the answer at this place says.
@@ -174,25 +222,59 @@ fn pill(choice: Choice, need: &Need, words: &str, on: bool) -> Piece {
     Piece::tap(tone, format!(" {words} "), target(choice, need))
 }
 
+/// A phone has blank rows for a thumb. A column of a wide pane can be as narrow.
+fn thumbs(cx: &Cx) -> bool {
+    cx.narrow() && cx.room.is_none()
+}
+
+/// How far in everything stands that belongs to a title.
+fn indent(cx: &Cx) -> u16 {
+    if cx.room.is_some() { INDENT } else { 0 }
+}
+
+/// The cells for that.
+fn under(cx: &Cx) -> Cx {
+    Cx {
+        width: cx.width.saturating_sub(indent(cx)),
+        ..*cx
+    }
+}
+
+/// The same for the preview. It is in a wide pane, whatever its own width is.
+fn beside(width: u16, rows: u16, cx: &Cx) -> Cx {
+    under(&Cx {
+        width,
+        rows,
+        room: Some(rows),
+        ..*cx
+    })
+}
+
 /// The choices, with Open at the right end. On a phone, a blank row above each row leaves room
 /// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
-fn pills(shown: &Shown<'_>, on: Option<usize>, ticked: &[usize], cx: &Cx) -> Vec<Line> {
+fn pills(
+    need: &Need,
+    choices: &[Choice],
+    on: Option<usize>,
+    ticked: &[usize],
+    cx: &Cx,
+) -> Vec<Line> {
     // The space before the first word and the one after the last stand in the margins.
     let width = usize::from(cx.width) + 2;
     let (mut rows, mut row, mut used) = (Vec::new(), Line::default(), 0);
-    for (n, choice) in shown.choices.iter().copied().enumerate() {
-        if choice == Choice::Write && shown.need.reply == Reply::Text {
+    for (n, choice) in choices.iter().copied().enumerate() {
+        if choice == Choice::Write && need.reply == Reply::Text {
             continue;
         }
-        let words = label(choice, shown.need, ticked);
+        let words = label(choice, need, ticked);
         let parts = wrap(&words, width - 2, 2);
         for (part, words) in parts.iter().enumerate() {
-            let pill = pill(choice, shown.need, words, on == Some(n));
+            let pill = pill(choice, need, words, on == Some(n));
             if used > 0 && (parts.len() > 1 || used + 2 + pill.width() > width) {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
             }
-            if cx.narrow() && used == 0 && part == 0 {
+            if thumbs(cx) && used == 0 && part == 0 {
                 rows.push(Line::blank());
             }
             if choice == Choice::Open {
@@ -214,28 +296,109 @@ fn pills(shown: &Shown<'_>, on: Option<usize>, ticked: &[usize], cx: &Cx) -> Vec
     rows
 }
 
+/// Puts an empty field on the row of the other choices. It gets rows of its own once there is
+/// something in it.
+fn hint(rows: &mut [Line], need: &Need) {
+    let hint = Piece::tap(Tone::Dim, format!("{HINT} "), target(Choice::Write, need));
+    let gap = Piece::new(Tone::Text, "  ");
+    rows[0].left.splice(0..0, [hint, gap]);
+}
+
 /// How many rows of a long request to show at once. The loop keeps two rows in view above and
 /// under them, and the title stays.
 fn page(cx: &Cx) -> usize {
     usize::from(cx.rows).saturating_sub(5).max(1)
 }
 
-fn title(need: &Need, cx: &Cx) -> Line {
+/// Who waits, and for how long.
+fn waits(need: &Need, brief: bool, cx: &Cx) -> Vec<Piece> {
     let mut wait = age(cx.now, need.since);
-    let mut right = Vec::new();
-    if !cx.narrow() {
+    let mut pieces = Vec::new();
+    if !brief {
         if need.since + 60 <= cx.now {
             wait = format!("waiting {wait}");
         }
         let client = need.client.map(|client| format!("{}  ", client.name()));
-        right.extend(client.map(|client| Piece::new(Tone::Dim, client)));
+        pieces.extend(client.map(|client| Piece::new(Tone::Dim, client)));
     }
-    right.push(Piece::new(Tone::Dim, wait));
+    pieces.push(Piece::new(Tone::Dim, wait));
+    pieces
+}
+
+/// Whether there is only room for how long. A title matters more than who waits, and in a
+/// column all of them have the same at the right end.
+fn brief<'a>(needs: impl IntoIterator<Item = &'a Need>, cx: &Cx) -> bool {
+    let over = |need: &Need| {
+        let right = waits(need, false, cx);
+        let right: usize = right.iter().map(Piece::width).sum();
+        need.from.width() + 2 + right > usize::from(cx.width)
+    };
+    thumbs(cx) || cx.room.is_some() && needs.into_iter().any(over)
+}
+
+fn title(need: &Need, brief: bool, cx: &Cx) -> Line {
+    let mut left = vec![Piece::new(Tone::Title, &need.from)];
+    if cx.room.is_some() {
+        let mark = Piece::state(SessionState::NeedsYou);
+        left.splice(0..0, [mark, Piece::new(Tone::Text, " ")]);
+    }
     Line {
         tap: Some(item(need)),
         asks: true,
-        ..Line::new(&need.id, vec![Piece::new(Tone::Title, &need.from)]).right(right)
+        ..Line::new(key(need), left).right(waits(need, brief, cx))
     }
+}
+
+/// A row of what an item says.
+fn row(need: &Need, text: Piece, cx: &Cx) -> Line {
+    Line {
+        tap: Some(item(need)),
+        asks: true,
+        indent: indent(cx),
+        ..Line::new(key(need), vec![text])
+    }
+}
+
+/// Everything about an item that stands above its answers in the preview, and what happened
+/// before it.
+fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment]) {
+    let width = usize::from(cx.width);
+    let mut lines = vec![Line {
+        stick: Stick::Top,
+        ..title(need, true, cx)
+    }];
+    let mut before: &[Moment] = &[];
+    let session = need.session.as_ref().and_then(|id| home.session(id));
+    if let Some(session) = session {
+        lines.extend(tiles::facts(session, home, width));
+        before = tiles::past(session, home.recent(&session.id));
+    }
+    lines.push(Line::blank());
+    let words = |text: String| row(need, Piece::new(Tone::Text, text), cx);
+    let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
+    let mut why: Vec<_> = about.map(words).collect();
+    if why.is_empty() {
+        (why, before) = tiles::last_words(before, width, WHY);
+    }
+    if !why.is_empty() {
+        lines.append(&mut why);
+        lines.push(Line::blank());
+    }
+    // Two cells stay free at the right end of the ground.
+    let request = request(need, width.saturating_sub(2));
+    let edge = || std::iter::once(Line::blank());
+    let ground = edge().chain(request.into_iter().map(words)).chain(edge());
+    lines.extend(ground.map(|line| Line {
+        ground: Ground::Alarm,
+        ..line
+    }));
+    lines.push(Line::blank());
+    (lines, before)
+}
+
+/// Whether the answers fit under so many rows of the preview.
+fn fit(need: &Need, rows: usize, cx: &Cx) -> bool {
+    rows + pills(need, &choices(need, true), None, &[], cx).len() <= usize::from(cx.rows)
 }
 
 fn item(need: &Need) -> Tap {
@@ -289,25 +452,86 @@ impl Queue {
         self.ticked.get(&version(need)).map_or(&[], Vec::as_slice)
     }
 
-    fn shown<'a>(&self, need: &'a Need, cx: &Cx) -> Shown<'a> {
+    fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
+        let width = usize::from(cx.width);
+        let request = request(need, width).into_iter();
+        let request = request.map(|row| Piece::new(Tone::Text, row));
+        let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
+        let about = about.map(|row| Piece::new(Tone::Dim, row));
         let mut shown = Shown {
             need,
-            text: request(need, cx),
-            whole: true,
+            text: request.chain(about).collect(),
+            cut: false,
             choices: choices(need, true),
             on: 0,
         };
-        // The list has a heading and a blank row.
-        let room = usize::from(cx.rows).saturating_sub(if self.open { 2 } else { 0 });
-        let rows = 1 + shown.text.len() + pills(&shown, None, &[], cx).len();
-        if self.page.is_none() && (shown.text.len() > SHORT || rows > room) {
-            shown.whole = false;
-            shown.choices = choices(need, false);
+        if self.page.is_none() {
+            let long = shown.text.len();
+            let in_preview = |(width, rows)| {
+                let cx = beside(width, rows, cx);
+                fit(need, whole(need, home, &cx).0.len(), &cx)
+            };
+            // The list has a heading and a blank row.
+            let room = usize::from(cx.rows).saturating_sub(if self.open { 2 } else { 0 });
+            if long > START + 1 && cx.beside.is_some_and(in_preview) {
+                shown.cut = true;
+            } else if long > SHORT || shown.height(cx) > room {
+                shown.cut = true;
+                shown.choices = choices(need, false);
+            }
         }
         let last = shown.choices.len() - 1;
         let first = if need.reply == Reply::Pane { last } else { 0 };
         shown.on = self.on.unwrap_or(first).min(last);
         shown
+    }
+
+    /// The items that stand with their answers while the queue is closed, and the place of the
+    /// first of them. In a wide pane those are as many as fit.
+    fn view<'a>(&self, items: &[&'a Need], home: &Home, cx: &Cx) -> (usize, Vec<Shown<'a>>) {
+        let at = self.current(items);
+        let shown = |need: &&'a Need| self.shown(need, home, cx);
+        let Some(room) = cx.room else {
+            return (at, items.get(at).map(shown).into_iter().collect());
+        };
+        let mut view: Vec<_> = items.iter().map(shown).collect();
+        // Each has a blank row under it, except for the last one of all.
+        let rows: Vec<_> = view.iter().map(|shown| shown.height(cx) + 1).collect();
+        let room = usize::from(room);
+        let mut first = 0;
+        if rows.iter().sum::<usize>() > room + 1 {
+            // One row is for the count of the rest.
+            let (mut last, mut used) = (0, 1);
+            while last < rows.len() && (last <= at || used + rows[last] <= room) {
+                used += rows[last];
+                last += 1;
+            }
+            while first < at && used > room {
+                used -= rows[first];
+                first += 1;
+            }
+            view.truncate(last);
+            view.drain(..first);
+        }
+        (first, view)
+    }
+
+    /// The places of the items that the highlight can go to. The count stands for the others.
+    fn reach(&self, items: &[&Need], home: &Home, cx: &Cx) -> Range<usize> {
+        if self.open {
+            return 0..items.len();
+        }
+        let (first, view) = self.view(items, home, cx);
+        first..first + view.len()
+    }
+
+    /// Where the highlight goes when its item is done.
+    fn next(&self, cx: &Cx) -> usize {
+        if self.open || cx.room.is_some() {
+            self.index
+        } else {
+            0
+        }
     }
 
     /// Where the person reads. Another width has other rows, so they start again.
@@ -333,7 +557,7 @@ impl Queue {
             from: need.from.clone(),
             until: cx.now + HIDE,
         });
-        self.stand(if self.open { self.index } else { 0 }, home, cx);
+        self.stand(self.next(cx), home, cx);
         ask(HomeRequest::Answer {
             need: need.id.clone(),
             seen: need.seen.clone(),
@@ -345,14 +569,8 @@ impl Queue {
         let need = shown.need;
         match shown.choice() {
             Choice::ShowAll => {
-                let all = choices(need, true);
-                let whole = Shown {
-                    choices: all,
-                    text: Vec::new(),
-                    ..*shown
-                };
-                let rows = 1 + shown.text.len() + pills(&whole, None, &[], cx).len();
-                let fits = rows <= usize::from(cx.rows);
+                let all = pills(need, &choices(need, true), None, &[], cx).len();
+                let fits = 1 + shown.text.len() + all <= usize::from(cx.rows);
                 self.page = Some((if fits { shown.text.len() } else { 0 }, cx.width));
                 self.on = None;
             }
@@ -389,7 +607,7 @@ impl Queue {
             Choice::Later => {
                 self.later.retain(|(id, _)| *id != need.id);
                 self.later.push(version(need));
-                self.stand(if self.open { self.index } else { 0 }, home, cx);
+                self.stand(self.next(cx), home, cx);
                 let need = need.id.clone();
                 return ask(HomeRequest::Later { need });
             }
@@ -407,75 +625,102 @@ impl Queue {
 
     /// The choices of an item, and the field for a written answer. `here` is whether the
     /// highlight is on them.
-    fn answers(&self, shown: &Shown<'_>, key: &str, here: bool, cx: &Cx) -> Vec<Line> {
-        let ticked = self.ticks(shown.need);
-        let mut lines = pills(shown, here.then_some(shown.on), ticked, cx);
-        let text = shown.need.reply == Reply::Text;
+    fn answers(&self, shown: &Shown<'_>, name: &str, here: bool, cx: &Cx) -> Vec<Line> {
+        let need = shown.need;
+        let text = need.reply == Reply::Text;
         let writes = here && self.writing && shown.choice() == Choice::Write;
         let empty = Field::default();
-        let field = self.written.get(&shown.need.id).unwrap_or(&empty);
-        let shows = text || writes || !field.is_empty();
-        if shows && shown.choices.contains(&Choice::Write) {
+        let field = self.written.get(&need.id).unwrap_or(&empty);
+        let on = here.then_some(shown.on);
+        let mut lines = pills(need, &shown.choices, on, self.ticks(need), cx);
+        let takes = shown.choices.contains(&Choice::Write);
+        if takes && text && field.is_empty() && cx.room.is_some() {
+            hint(&mut lines, need);
+            (lines[0].cursor, lines[0].marked) = (writes.then_some(0), writes);
+        } else if takes && (text || writes || !field.is_empty()) {
             let cx = Cx {
                 rows: WRITTEN,
                 focused: writes,
                 ..*cx
             };
-            let field = field.lines(key, "Write an answer", &cx);
-            let blank = cx.narrow().then(Line::blank);
+            let mut field = field.lines(name, HINT, &cx);
+            // Several items can have a field, so each tap names its own.
+            for line in &mut field {
+                let pieces = line.left.iter_mut().filter_map(|piece| match piece {
+                    Piece::Text { tap, .. } => tap.as_mut(),
+                    Piece::Bar { .. } | Piece::Mark(_) => None,
+                });
+                for tap in line.tap.iter_mut().chain(pieces) {
+                    tap.0 = format!("{} {}", tap.0, key(need));
+                }
+            }
+            let blank = thumbs(&cx).then(Line::blank);
             let at = if text { 0 } else { lines.len() };
             lines.splice(at..at, blank.into_iter().chain(field));
         }
         for line in &mut lines {
-            line.key = key.into();
+            line.key = name.into();
+            line.indent = indent(cx);
         }
         lines
     }
 
-    /// An item in the queue, with its choices.
-    fn full(&self, need: &Need, cx: &Cx) -> Vec<Line> {
-        let mut shown = self.shown(need, cx);
-        let here = cx.focused && !self.rest;
-        let mut title = title(need, cx);
-        title.marked = here;
-        let mut lines = vec![title];
-        if !shown.whole {
-            shown.text.truncate(START);
-            if let Some(last) = shown.text.last_mut() {
-                last.push('…');
+    /// An item in the queue, with its choices. `here` is whether it has the highlight.
+    fn full(&self, shown: &Shown<'_>, here: bool, brief: bool, cx: &Cx) -> Vec<Line> {
+        let need = shown.need;
+        let mut lines = vec![Line {
+            marked: here,
+            ..title(need, brief, cx)
+        }];
+        let all = shown.text.len();
+        let shows = if shown.cut { all.min(START) } else { all };
+        let text = shown.text[..shows].iter().cloned();
+        lines.extend(text.map(|text| row(need, text, cx)));
+        if shows < all {
+            let words = match all - shows {
+                1 => "1 more line".into(),
+                more => format!("{more} more lines"),
+            };
+            lines.push(Line {
+                more: !shown.choices.contains(&Choice::ShowAll),
+                ..row(need, Piece::new(Tone::Dim, words), cx)
+            });
+        }
+        let mut answers = self.answers(shown, &key(need), here, cx);
+        if cx.room.is_some() {
+            // A tap that isn't about an answer brings the item into the preview.
+            for line in &mut answers {
+                line.tap.get_or_insert_with(|| item(need));
             }
         }
-        lines.extend(shown.text.iter().map(|row| Line {
-            tap: Some(item(need)),
-            asks: true,
-            ..Line::new(&need.id, vec![Piece::new(Tone::Text, row)])
-        }));
-        lines.extend(self.answers(&shown, &need.id, here, cx));
+        lines.extend(answers);
         lines
     }
 
     /// An item by itself, with all of its request. The loop shows rows with the same key
     /// together, so each page has a key of its own, and the last row of the request belongs to
     /// the answers.
-    fn alone(&self, need: &Need, cx: &Cx) -> Vec<Line> {
-        let shown = self.shown(need, cx);
-        let row = self.reads(&shown, cx).unwrap_or(0);
-        let mut title = title(need, cx);
-        title.stick = Stick::Top;
-        let mut lines = vec![title];
-        let end = format!("{} answers", need.id);
+    fn alone(&self, need: &Need, home: &Home, cx: &Cx) -> Vec<Line> {
+        let shown = self.shown(need, home, cx);
+        let at = self.reads(&shown, cx).unwrap_or(0);
+        let mut lines = vec![Line {
+            stick: Stick::Top,
+            ..title(need, brief([need], cx), cx)
+        }];
+        let end = format!("{} answers", key(need));
         for (n, text) in shown.text.iter().enumerate() {
-            let key = match n + 1 == shown.text.len() {
+            let name = match n + 1 == shown.text.len() {
                 true => end.clone(),
-                false => format!("{} {}", need.id, n / page(cx)),
+                false => format!("{} {}", key(need), n / page(cx)),
             };
             lines.push(Line {
-                marked: cx.focused && n == row,
-                asks: true,
-                ..Line::new(key, vec![Piece::new(Tone::Text, text)])
+                key: name,
+                marked: cx.focused && n == at,
+                tap: None,
+                ..row(need, text.clone(), cx)
             });
         }
-        let here = cx.focused && row == shown.text.len();
+        let here = cx.focused && at == shown.text.len();
         let mut answers = self.answers(&shown, &end, here, cx);
         let on = |line: &&mut Line| {
             let mut pieces = line.left.iter().chain(&line.right);
@@ -491,51 +736,90 @@ impl Queue {
 
 impl Part for Queue {
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let cx = &under(cx);
         let items = self.items(home, cx);
         let current = self.current(&items);
         let Some(need) = items.get(current) else {
             return Vec::new();
         };
         if self.page.is_some() {
-            return self.alone(need, cx);
+            return self.alone(need, home, cx);
         }
         let count = |words: String| Line {
             tap: Some(Tap("rest".into())),
             ..Line::new("rest", vec![Piece::new(Tone::Text, words)])
         };
+        let mut lines = Vec::new();
         if !self.open {
-            let mut lines = self.full(need, cx);
-            if items.len() > 1 {
-                let mut rest = count(needs_you(items.len() - 1, "more "));
-                rest.marked = cx.focused && self.rest;
-                lines.extend([Line::blank(), rest]);
+            let (first, view) = self.view(&items, home, cx);
+            let more = items.len() - view.len();
+            let rest = self.rest && more > 0;
+            let brief = brief(view.iter().map(|shown| shown.need), cx);
+            for (n, shown) in view.iter().enumerate() {
+                if n > 0 {
+                    lines.push(Line::blank());
+                }
+                let here = cx.focused && !rest && first + n == current;
+                lines.extend(self.full(shown, here, brief, cx));
+            }
+            if more > 0 {
+                let mut count = count(needs_you(more, "more "));
+                count.marked = cx.focused && rest;
+                lines.extend([Line::blank(), count]);
             }
             return lines;
         }
         let mut heading = count(needs_you(items.len(), ""));
         heading.stick = Stick::Top;
-        let mut lines = vec![heading];
+        lines.push(heading);
+        let brief = brief(items.iter().copied(), cx);
         for (n, need) in items.iter().enumerate() {
             lines.push(Line::blank());
             if n == current {
-                lines.extend(self.full(need, cx));
+                let shown = self.shown(need, home, cx);
+                lines.extend(self.full(&shown, cx.focused, brief, cx));
                 continue;
             }
             let first = need.text.lines().next().unwrap_or_default();
-            let mut text = Line {
-                tap: Some(item(need)),
-                asks: true,
-                ..Line::new(&need.id, vec![Piece::new(Tone::Text, first)])
-            };
+            let mut text = row(need, Piece::new(Tone::Text, first), cx);
             if need.reply == Reply::Pane && session(need).is_some() {
                 text.right.push(pill(Choice::Open, need, "Open", false));
             }
-            lines.extend([title(need, cx), text]);
+            lines.extend([title(need, brief, cx), text]);
+        }
+        lines
+    }
+
+    fn preview(&self, name: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        let mut items = self.items(home, cx).into_iter();
+        let Some(need) = items.find(|need| has(need, name)) else {
+            return Vec::new();
+        };
+        let cx = beside(cx.width, cx.rows, cx);
+        let (mut lines, before) = whole(need, home, &cx);
+        // The answers come after the last word of the request, and both are in view together.
+        // Otherwise the person reads it in the queue, page by page.
+        let mut choices = choices(need, fit(need, lines.len(), &cx));
+        choices.retain(|choice| *choice != Choice::ShowAll);
+        let mut answers = pills(need, &choices, None, self.ticks(need), &cx);
+        if need.reply == Reply::Text && choices.contains(&Choice::Write) {
+            hint(&mut answers, need);
+        }
+        for line in &mut answers {
+            line.indent = INDENT;
+        }
+        lines.extend(answers);
+        lines.push(Line::blank());
+        let left = usize::from(cx.rows).saturating_sub(lines.len());
+        lines.extend(tiles::record(before, cx.width + INDENT, left));
+        for line in &mut lines {
+            line.key = key(need);
         }
         lines
     }
 
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        let cx = &under(cx);
         let items = self.items(home, cx);
         let index = self.current(&items);
         let Some(need) = items.get(index).copied() else {
@@ -550,6 +834,8 @@ impl Part for Queue {
         if !self.is_at(need) {
             self.stand(index, home, cx);
         }
+        let reach = self.reach(&items, home, cx);
+        self.rest &= reach.len() < items.len();
         if self.rest {
             match key.code {
                 Code::Enter | Code::Right => {
@@ -561,7 +847,7 @@ impl Part for Queue {
             }
             return Did::Done;
         }
-        let shown = self.shown(need, cx);
+        let shown = self.shown(need, home, cx);
         let chooses = self.can_choose(&shown, cx);
         if chooses && shown.choice() == Choice::Write {
             // Someone who moved to "Other…" and types means the answer.
@@ -608,17 +894,18 @@ impl Part for Queue {
             }
             (Code::Esc, Some(_)) => (self.page, self.on) = (None, None),
             (Code::Esc, None) if self.open => self.open = false,
-            (Code::Up, None) if self.open && index > 0 => self.stand(index - 1, home, cx),
-            (Code::Down, None) if self.open && index + 1 < items.len() => {
-                self.stand(index + 1, home, cx);
+            (Code::Up, None) if (self.open || cx.room.is_some()) && index > 0 => {
+                self.stand(index - 1, home, cx);
             }
-            (Code::Down, None) if !self.open && items.len() > 1 => self.rest = true,
+            (Code::Down, None) if index + 1 < reach.end => self.stand(index + 1, home, cx),
+            (Code::Down, None) if reach.len() < items.len() => self.rest = true,
             _ => return Did::Pass,
         }
         Did::Done
     }
 
     fn tap(&mut self, tap: &Tap, home: &Home, cx: &Cx) -> Did {
+        let cx = &under(cx);
         self.rest = false;
         let items = self.items(home, cx);
         if tap.0 == "rest" {
@@ -636,7 +923,7 @@ impl Part for Queue {
             return Did::Done;
         }
         for (index, need) in items.iter().enumerate() {
-            let shown = self.shown(need, cx);
+            let shown = self.shown(need, home, cx);
             let hit = |choice: &Choice| target(*choice, need) == tap.0;
             let Some(on) = shown.choices.iter().position(hit) else {
                 continue;
@@ -659,15 +946,21 @@ impl Part for Queue {
     }
 
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
-        let items = self.items(home, cx);
-        if let Some(need) = items.get(self.current(&items)) {
-            let field = self.written.entry(need.id.clone()).or_default();
-            let drawn = Cx {
-                rows: WRITTEN,
-                ..*cx
+        let drawn = Cx {
+            rows: WRITTEN,
+            ..under(cx)
+        };
+        for (index, need) in self.items(home, cx).into_iter().enumerate() {
+            let own = format!(" {}", key(need));
+            let Some(place) = tap.0.strip_suffix(&own) else {
+                continue;
             };
-            if field.tap(tap, cell, &drawn) {
-                let choices = self.shown(need, cx).choices;
+            let field = self.written.entry(need.id.clone()).or_default();
+            if field.tap(&Tap(place.into()), cell, &drawn) {
+                if !self.is_at(need) {
+                    self.stand(index, home, cx);
+                }
+                let choices = self.shown(need, home, &under(cx)).choices;
                 self.on = choices.iter().position(|c| *c == Choice::Write);
                 (self.writing, self.rest) = (true, false);
                 return Did::Done;
@@ -677,11 +970,12 @@ impl Part for Queue {
     }
 
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
+        let cx = &under(cx);
         let items = self.items(home, cx);
         let Some(need) = items.get(self.current(&items)) else {
             return Did::Pass;
         };
-        let shown = self.shown(need, cx);
+        let shown = self.shown(need, home, cx);
         let on = shown.choice() == Choice::Write && self.can_choose(&shown, cx);
         let takes = self.writing || need.reply != Reply::Text;
         if self.rest || !on || !takes {
@@ -693,10 +987,14 @@ impl Part for Queue {
     }
 
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
-        let last = self.items(home, cx).len().saturating_sub(1);
-        let below = from == From::Below;
-        self.stand(if below && self.open { last } else { 0 }, home, cx);
-        self.rest = below && !self.open && last > 0;
+        let cx = &under(cx);
+        self.stand(0, home, cx);
+        if from == From::Below {
+            let items = self.items(home, cx);
+            let reach = self.reach(&items, home, cx);
+            self.stand(reach.end.saturating_sub(1), home, cx);
+            self.rest = reach.len() < items.len();
+        }
     }
 
     fn leave(&mut self) {
@@ -716,8 +1014,9 @@ impl Part for Queue {
         self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
         self.written
             .retain(|id, _| needs.iter().any(|n| n.id == *id));
+        let cx = &under(cx);
         let items = self.items(home, cx);
-        self.rest &= items.len() > 1;
+        self.rest &= self.reach(&items, home, cx).len() < items.len();
         let Some((id, seen)) = self.at.clone() else {
             self.open &= !items.is_empty();
             return;
@@ -730,7 +1029,7 @@ impl Part for Queue {
                 self.writing = writing;
             }
             None => {
-                self.stand(if self.open { self.index } else { 0 }, home, cx);
+                self.stand(self.next(cx), home, cx);
                 // What the person types was not meant for this item.
                 self.writing = false;
             }

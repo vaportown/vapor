@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             connection.connect(address)
         except (ConnectionRefusedError, FileNotFoundError):
             return connection.close()
-        connection.sendall(f"{method} {path} HTTP/1.1\r\nHost: vapor\r\nConnection: close\r\n"
+        connection.sendall(f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
                            f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
         return connection
 
