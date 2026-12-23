@@ -200,7 +200,14 @@ print(json.dumps(answer))'
         """Types `vapor` in a tab, which brings Vapor's own tab to the front. Returns one more of that screen, which the trial can read and tap."""
         self.screens += 1
         self.typed = self.home.screen(f"typed-{self.screens}", command=("vapor",))
-        self.home.front("Describe the work", within=60, vapor=True)
+        try:
+            self.home.front("Describe the work", within=20, vapor=True)
+        except Miss:  # The person sees nothing, so they type it again.
+            app, note = self.home.app, self.home.root / ".local/state/vapor/rex-screen"
+            self.home.say("Vapor's screen is in", note.read_text().split() if note.exists() else "no tab", "and Rex says", json.dumps(app.call("session.view", session_id=app.shown))[:900])
+            self.home.check(False, "after the way back `vapor` brings an ended tab to the front", finding=94)
+            self.home.screen(f"typed-{self.screens}-again", command=("vapor",))
+            self.home.front("Describe the work", within=40, vapor=True)
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work")
         # The prompt comes first, and the rest a moment later.
@@ -234,7 +241,6 @@ print(json.dumps(answer))'
         self.home.vapor("update", "--rollback")
         self.home.vapor("daemon", "restart", "--force")
         self.runs(self.old)
-        time.sleep(1)  # Nobody types `vapor` faster. Until then the new version's open screen ends, and its tab with it.
 
     def session(self, name, prompt, client="claude", *flags):
         """Starts a client in a tab of its own, and types a prompt."""
