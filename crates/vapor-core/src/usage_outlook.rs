@@ -90,14 +90,14 @@ pub fn outlook(meters: &[Meter], now: u64, reserve: bool) -> Outlook {
     }
     let to_claim = usable().map(|m| m.to_claim).sum();
     if next(&read, now, reserve).is_none() && claimable(&read, now).is_none() {
+        let resets = back_for_sessions(&read, now, reserve);
         if read.iter().any(|tank| tank.has_room(now)) {
             return Outlook::Depleted {
                 at: now,
-                resets: back_for_sessions(&read, now, reserve),
+                resets,
                 to_claim,
             };
         }
-        let resets = back_for_sessions(&read, now, false);
         return Outlook::Empty { resets, to_claim };
     }
     let total = |pool: &[Tank]| pool.iter().map(|t| t.left).sum::<f64>();
@@ -485,13 +485,24 @@ impl<'a> Tank<'a> {
             && self.five.as_ref().is_none_or(|f| f.left > NOTHING)
     }
 
-    fn holds_reserve(&self, t: u64) -> bool {
-        t >= self.limited_until
-            && self.left + NOTHING >= RESERVE * self.size
-            && self
-                .five
-                .as_ref()
-                .is_none_or(|f| f.left + NOTHING >= RESERVE)
+    /// Both shared windows and any limit reported by a session must allow the work.
+    fn ready_at(&self, t: u64, opens: impl Fn(f64, Option<u64>) -> Option<u64>) -> Option<u64> {
+        let week = opens(self.left / self.size, self.reset)?;
+        let five = match &self.five {
+            Some(five) => opens(five.left, five.reset)?,
+            None => t,
+        };
+        Some(week.max(five).max(self.limited_until))
+    }
+
+    fn holds_at(&self, t: u64) -> Option<u64> {
+        self.ready_at(t, |left, reset| {
+            if left + NOTHING >= RESERVE {
+                Some(t)
+            } else {
+                reset
+            }
+        })
     }
 
     /// As in ranking::leaves_reserve, each shared window lets go in its own last hour.
@@ -512,9 +523,14 @@ impl<'a> Tank<'a> {
         })
     }
 
-    /// Vapor uses the login that resets soonest first.
-    fn order(&self) -> (u64, &'a str) {
-        (self.reset.unwrap_or(u64::MAX), self.id)
+    /// As in ranking::rank_key, a nearly full five-hour window comes last.
+    fn order(&self) -> (bool, u64, &'a str) {
+        let threshold = 100.0 - percent(BasisPoints::NINETY_PERCENT);
+        let demoted = self
+            .five
+            .as_ref()
+            .is_some_and(|five| five.left <= threshold + NOTHING);
+        (demoted, self.reset.unwrap_or(u64::MAX), self.id)
     }
 
     /// Fills up at a reset. What the login loses at its first one goes into `lost`.
@@ -588,14 +604,16 @@ impl<'a> Tank<'a> {
 /// Recheck who holds the reserve as logins drain and refill.
 fn next(pool: &[Tank], t: u64, reserve: bool) -> Option<(usize, f64)> {
     let holders = if reserve {
-        pool.iter().filter(|tank| tank.holds_reserve(t)).count()
+        pool.iter()
+            .filter(|tank| tank.holds_at(t) == Some(t))
+            .count()
     } else {
         0
     };
     pool.iter()
         .enumerate()
         .filter_map(|(i, tank)| {
-            let keep = reserve && holders <= usize::from(tank.holds_reserve(t));
+            let keep = reserve && holders <= usize::from(tank.holds_at(t) == Some(t));
             let room = tank.available(t, keep);
             (room > NOTHING).then_some((i, room))
         })
@@ -604,22 +622,28 @@ fn next(pool: &[Tank], t: u64, reserve: bool) -> Option<(usize, f64)> {
 
 /// Both limits must let work through. A reserve ends before a reset, an empty limit at it.
 fn back_for_sessions(pool: &[Tank], t: u64, reserve: bool) -> Option<u64> {
-    let opens = |left: f64, reset: Option<u64>| {
+    let opens = |left: f64, reset: Option<u64>, keep: bool| {
         if left <= NOTHING {
             reset
-        } else if reserve && left <= RESERVE + NOTHING {
+        } else if keep && left <= RESERVE + NOTHING {
             reset.map(|at| at.saturating_sub(RESERVE_ENDS_SECS).max(t))
         } else {
             Some(t)
         }
     };
+    // As soon as one login can keep a tenth, every other login can spend its rest.
+    let holder = if reserve {
+        pool.iter()
+            .filter_map(|tank| Some((tank.holds_at(t)?, tank.id)))
+            .min()
+    } else {
+        None
+    };
     let natural = pool.iter().filter_map(|tank| {
-        let week = opens(tank.left / tank.size, tank.reset)?;
-        let five = match &tank.five {
-            Some(five) => opens(five.left, five.reset)?,
-            None => t,
-        };
-        Some(week.max(five).max(tank.limited_until))
+        let ready = |keep| tank.ready_at(t, |left, reset| opens(left, reset, keep));
+        let other = holder.filter(|(_, id)| *id != tank.id);
+        let shared = other.and_then(|(at, _)| ready(false).map(|back| at.max(back)));
+        ready(reserve).into_iter().chain(shared).min()
     });
     let claims = pool.iter().filter_map(|tank| {
         let at = tank.claim_after;
