@@ -825,6 +825,23 @@ fn a_late_tap_on_the_stopped_paste_notice_changes_nothing() {
             screen.frame();
             screen
         };
+        // A tap elsewhere still positions the cursor.
+        let mut screen = stopped();
+        screen.input(Input::PasteEnd, 11_000);
+        let prompt = screen
+            .frame()
+            .rows
+            .iter()
+            .find(|r| r.key == "prompt")
+            .unwrap();
+        let tap = Input::Tap {
+            col: prompt.start,
+            row: prompt.y,
+        };
+        screen.input(tap, 11_050);
+        assert!(!screen.frame().rows.iter().any(|r| r.key == END_PASTE));
+        assert_eq!(screen.saved_parts()["prompt"]["field"]["at"], 0);
+
         let mut cells = Vec::new();
         for row in stopped().frame.rows.iter().filter(|r| r.key == END_PASTE) {
             for spot in &row.spots {
@@ -833,16 +850,62 @@ fn a_late_tap_on_the_stopped_paste_notice_changes_nothing() {
         }
         assert!(!cells.is_empty());
         for (col, row) in cells {
-            let mut screen = stopped();
-            screen.input(Input::PasteEnd, 11_000);
-            let before = screen.saved_parts();
-            screen.frame();
-            screen.input(Input::Tap { col, row }, 11_050);
-            screen.frame();
-            assert!(!screen.board, "{cols} columns, cell {col} opens the board");
-            assert_eq!(screen.saved_parts(), before, "{cols} columns, cell {col}");
+            for extra_line in [false, true] {
+                let mut screen = stopped();
+                // A line break and the marker can come in the same read. The
+                // finger is still aiming at the previous frame.
+                if extra_line {
+                    let enter = Input::Key(Key::plain(Code::Enter));
+                    screen.input_at(enter, 11_000, 11_000);
+                }
+                screen.input(Input::PasteEnd, 11_000);
+                let before = screen.saved_parts();
+                let text = Canvas::new(screen.frame(), 20, &Theme::default())
+                    .grid
+                    .text();
+                assert!(text.contains("The rest of the paste arrived."), "{text}");
+                screen.input(Input::Tap { col, row }, 11_050);
+                assert!(!screen.frame().rows.iter().any(|r| r.key == END_PASTE));
+                assert!(!screen.board, "{cols} columns, cell {col} opens the board");
+                assert_eq!(screen.saved_parts(), before, "{cols} columns, cell {col}");
+            }
         }
     }
+}
+
+// [screen.letters] [queue.person-answers]
+#[test]
+fn a_late_escape_only_dismisses_the_notice_above_a_finished_answer() {
+    let mut screen = Screen::new(parts(), None, None);
+    screen.clock(sample::NOW, 0);
+    let mut home = sample::busy();
+    home.needs.retain(|need| need.reply == Reply::Text);
+    let all = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+    screen.daemon(all(home.clone()), 0);
+    let key = |code| Input::Key(Key::plain(code));
+    screen.input(key(Code::Down), 1_000);
+    screen.input(Input::PasteStopped("first".into()), 12_000);
+    screen.frame();
+    home.needs.clear();
+    screen.daemon(all(home), 13_000);
+    screen.input(Input::PasteEnd, 14_000);
+    screen.input(Input::Focus(true), 14_100);
+    screen.input(Input::Point { col: 0, row: 0 }, 14_200);
+    let text = |screen: &mut Screen| {
+        Canvas::new(screen.frame(), 24, &Theme::default())
+            .grid
+            .text()
+    };
+    assert!(text(&mut screen).contains("The rest of the paste arrived."));
+    screen.input(key(Code::Esc), 16_000);
+    let kept = text(&mut screen);
+    assert!(!kept.contains("paste arrived"));
+    assert!(
+        kept.contains("first") && kept.contains("Esc closes this."),
+        "{kept}"
+    );
+    screen.input(key(Code::Esc), 17_000);
+    assert!(!text(&mut screen).contains("Esc closes this."));
 }
 
 // [screen.tap] [screen.guard]

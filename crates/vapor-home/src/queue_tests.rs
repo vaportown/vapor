@@ -357,7 +357,10 @@ fn other_opens_a_field_for_the_answer() {
     press(&mut typed, &home, &[Code::Char('S')]);
     press(&mut queue, &home, &[Code::Enter]);
     assert_eq!(queue.paste("S", &home, &cx(WIDE)), Did::Done);
-    for mut queue in [queue, typed] {
+    let mut restored = Queue::default();
+    restored.restore(queue.save());
+    restored.changed(&home, &cx(WIDE));
+    for mut queue in [queue, typed, restored] {
         press(&mut queue, &home, &[Code::Char('Q'), Code::Char('L')]);
         assert!(draw(&queue, &home, WIDE).ends_with("[Other…]   Later  | Open\n_SQL"));
         let sent = answer("store", Given::Text("SQL".into()));
@@ -961,6 +964,13 @@ fn a_refused_answer_is_still_in_its_field() {
     };
     queue.reply_to(&to, refused, &home, &cx(WIDE));
     assert!(draw(&queue, &home, WIDE).contains("\n A\n"));
+    // A successful retry settles the answer. It must not come back with the refusal.
+    queue.enter(From::Above, &home, &cx(WIDE));
+    assert_eq!(press(&mut queue, &home, &[Code::Enter]), ask(to.clone()));
+    queue.reply_to(&to, HomeReply::Done, &home, &cx(WIDE));
+    let empty = Home::empty();
+    queue.changed(&empty, &cx(WIDE));
+    assert!(queue.lines(&empty, &cx(WIDE)).is_empty());
 }
 
 // [queue.person-answers]
@@ -1068,7 +1078,8 @@ fn only_the_persons_own_words_are_saved() {
     let mut queue = Queue::default();
     queue.restore(saved);
     queue.changed(&before, &cx(WIDE));
-    assert!(draw(&queue, &before, WIDE).contains("\n A\n"));
+    assert!(draw(&queue, &before, WIDE).contains("\n_A\n"));
+    queue.leave();
     before.needs.remove(0);
     queue.changed(&before, &cx(WIDE));
     assert_eq!(queue.save(), Value::Object(serde_json::Map::new()));
@@ -1093,7 +1104,16 @@ fn a_saved_answer_only_returns_to_the_same_question_and_version() {
     assert!(draw(&resumed, &after, WIDE).contains("_Pages"));
     assert_eq!(press(&mut resumed, &after, &[Code::Enter]), Did::Done);
 
-    // Or the replacement is already there. No draft should appear on it.
+    // The cursor still belongs to the first question when its replacement arrives.
+    let mut resumed = Queue::default();
+    resumed.restore(saved);
+    resumed.changed(&after, &cx(WIDE));
+    assert!(draw(&resumed, &after, WIDE).contains("_Pages"));
+    assert_eq!(press(&mut resumed, &after, &[Code::Enter]), Did::Done);
+
+    // A draft left behind in a closed field never appears on the replacement.
+    queue.leave();
+    let saved = queue.save();
     let unversioned = serde_json::json!({"name": {"text": "Pages", "folds": [], "at": 5}});
     for (saved, now) in [(saved, &after), (unversioned, &before)] {
         let mut queue = Queue::default();
@@ -1247,9 +1267,23 @@ fn the_rest_of_an_answer_never_starts_a_session_when_the_request_goes_away() {
                     .iter()
                     .any(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }))
             );
-            let saved = Value::Object(screen.save(None).parts);
-            assert!(!saved.to_string().contains("clearer"));
+            let saved = screen.save(None);
+            screen = Screen::new(screen::parts(), Some(saved), None);
+            screen.resize(cols, 30);
+            screen.clock(NOW, 0);
+            assert!(place(screen.frame(), &text).is_some());
+            assert!(place(screen.frame(), "Name the new page").is_some());
+            screen.input(pressed(Code::Enter), 7_500);
+            assert!(!asked(&mut screen).iter().any(|request| matches!(
+                request,
+                HomeRequest::Answer { .. } | HomeRequest::Start { .. }
+            )));
             screen.input(pressed(Code::Esc), 8_000);
+            assert!(
+                !screen.save(None).parts["queue"]
+                    .to_string()
+                    .contains("clearer")
+            );
             assert!(place(screen.frame(), &text).is_none());
         }
     }
@@ -1305,8 +1339,12 @@ fn an_answer_that_crosses_a_new_question_keeps_the_persons_words() {
         assert!(shown.contains(words), "{shown}");
         assert!(shown.contains("Name the new page") && shown.contains("Esc closes this."));
         assert_eq!(press(&mut queue, &now, &[Code::Enter]), Did::Done);
-        assert!(!queue.save().to_string().contains(words));
+        let saved = queue.save();
+        let mut queue = Queue::default();
+        queue.restore(saved);
+        assert!(draw(&queue, &now, WIDE).contains(words));
         press(&mut queue, &now, &[Code::Esc]);
+        assert!(!queue.save().to_string().contains(words));
         let shown = draw(&queue, &now, WIDE);
         assert!(
             shown.contains("Name the tab") && !shown.contains(words),
@@ -1468,17 +1506,23 @@ fn esc_from_the_prompt_does_not_open_the_next_answer_field() {
     assert!(queue.lines(&home([]), &prompt).is_empty());
 }
 
-// What the daemon says waits while the person types. So someone who never pauses still answers
-// the old question, and the daemon says what became of it.
+// The feed waits while the person types. Enter can reach the daemon after the question ends.
 // [queue.changed] [screen.letters]
 #[test]
 fn someone_who_types_without_a_pause_keeps_the_answer_to_a_question_that_ended() {
     let words = "because it is clearer";
     let next = need("tab", "Name the tab", "What should it be?", Reply::Text);
-    for (say, needs) in [
-        ("Already answered.", vec![]),
-        ("The time to answer is over.", vec![keys()]),
-        ("The question was replaced.", vec![next]),
+    let revised = Need {
+        seen: "2".into(),
+        from: "Name the tab".into(),
+        ..name()
+    };
+    for (why, say, needs) in [
+        (Refusal::Gone, "Already answered.", vec![]),
+        (Refusal::Gone, "The time to answer is over.", vec![keys()]),
+        (Refusal::Gone, "It was taken back.", vec![]),
+        (Refusal::Gone, "The question was replaced.", vec![next]),
+        (Refusal::Failed, "Vapor didn't answer.", vec![revised]),
     ] {
         for refusal_first in [true, false] {
             let mut screen = at_the_queue((80, 30), feed([name()]));
@@ -1499,24 +1543,36 @@ fn someone_who_types_without_a_pause_keeps_the_answer_to_a_question_that_ended()
                 .effects()
                 .into_iter()
                 .find_map(|effect| match effect {
-                    Effect::Ask(number, HomeRequest::Answer { .. }) => Some(number),
+                    Effect::Ask(number, HomeRequest::Answer { need, seen, given }) => {
+                        assert_eq!(need, "name");
+                        assert_eq!(seen, "1");
+                        assert_eq!(given, Given::Text(words.into()));
+                        Some(number)
+                    }
                     _ => None,
                 });
             let refused = HomeReply::Refused {
-                why: Refusal::Gone,
+                why,
                 say: say.into(),
             };
             let refused = FromDaemon::Reply(number.unwrap(), refused);
             if refusal_first {
                 screen.daemon(refused.clone(), ms + 100);
+                let closed = in_queue(screen.frame(), "Esc closes this.").is_some();
+                assert_eq!(closed, why == Refusal::Gone);
             }
             screen.settle(ms + 1_000);
             if !refusal_first {
                 screen.daemon(refused, ms + 2_000);
             }
-            let shown = on_screen(screen.frame());
-            let kept = words.split(' ').all(|word| shown.contains(word));
-            assert!(kept, "{say} Refusal first: {refusal_first}. {shown:?}");
+            let frame = screen.frame();
+            assert!(
+                in_queue(frame, "Name the new page").is_some(),
+                "{say} {refusal_first}"
+            );
+            assert!(in_queue(frame, words).is_some(), "{say} {refusal_first}");
+            assert!(in_queue(frame, "Esc closes this.").is_some());
+            assert!(in_queue(frame, "Name the tab").is_none());
         }
     }
 }
@@ -1526,26 +1582,20 @@ fn someone_who_types_without_a_pause_keeps_the_answer_to_a_question_that_ended()
 // [screen.restart] [queue.person-answers]
 #[test]
 fn a_restart_of_the_screen_leaves_the_cursor_in_the_answer() {
-    let day = || {
-        let mut home = sample::quiet();
-        home.needs = vec![name()];
-        FromDaemon::Event(HomeEvent::All(Box::new(home)))
-    };
-    let mut screen = at_the_queue((80, 30), day());
-    screen.input(Input::Paste("Bec".into()), 2_100);
+    let mut screen = at_the_queue((80, 30), feed([name()]));
+    screen.input(Input::Paste("Bec.".into()), 2_100);
+    screen.input(pressed(Code::Left), 2_200);
     screen.frame();
     screen.daemon(FromDaemon::Restart, 3_000);
-    let ends = |effect: &Effect| matches!(effect, Effect::End(Exit::Restart));
-    if screen.effects().iter().any(ends) {
-        let saved = screen.save(None);
-        screen = Screen::new(screen::parts(), Some(saved), None);
-        screen.resize(80, 30);
-        screen.clock(NOW, 0);
-        screen.frame();
-        screen.daemon(day(), 3_500);
-        screen.settle(4_000);
-        screen.frame();
-    }
+    assert!(screen.effects().contains(&Effect::End(Exit::Restart)));
+    let saved = screen.save(None);
+    let mut screen = Screen::new(screen::parts(), Some(saved), None);
+    screen.resize(80, 30);
+    screen.clock(NOW, 0);
+    screen.frame();
+    screen.daemon(feed([keys(), name()]), 3_500);
+    screen.settle(4_000);
+    screen.frame();
     screen.input(Input::Paste("ause it is clearer".into()), 5_000);
     screen.frame();
     screen.effects();
@@ -1554,9 +1604,50 @@ fn a_restart_of_the_screen_leaves_the_cursor_in_the_answer() {
     sent.retain(|r| matches!(r, HomeRequest::Start { .. } | HomeRequest::Answer { .. }));
     assert!(
         matches!(sent.as_slice(), [HomeRequest::Answer { given: Given::Text(text), .. }]
-            if text == "Because it is clearer"),
+            if text == "Because it is clearer."),
         "{sent:?}"
     );
+}
+
+// [screen.restart] [queue.changed]
+#[test]
+fn an_empty_answer_takes_text_even_before_the_new_feed_arrives() {
+    for replaced in [false, true] {
+        let mut screen = at_the_queue((60, 30), feed([name()]));
+        let mut saved = screen.save(None);
+        // A new format can leave the screen without a readable first picture.
+        saved.home = None;
+        let mut screen = Screen::new(screen::parts(), Some(saved), None);
+        screen.resize(60, 30);
+        screen.clock(NOW, 0);
+        screen.input(pressed(Code::Char('A')), 100);
+        screen.input(Input::Paste("bc".into()), 200);
+        screen.input(pressed(Code::Left), 300);
+        screen.frame();
+        screen.input(pressed(Code::Enter), 800);
+        let mut next = name();
+        if replaced {
+            next.seen = "2".into();
+        }
+        screen.daemon(feed([next]), 1_500);
+        screen.input(pressed(Code::Char('d')), 2_000);
+        assert!(place(screen.frame(), "Abdc").is_some());
+        screen.input(pressed(Code::Enter), 3_000);
+        let sent = asked(&mut screen);
+        assert!(!sent.iter().any(|r| matches!(r, HomeRequest::Start { .. })));
+        let answers = sent
+            .iter()
+            .filter_map(|r| match r {
+                HomeRequest::Answer { seen, given, .. } => Some((seen.as_str(), given)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if replaced {
+            assert!(answers.is_empty());
+        } else {
+            assert_eq!(answers, [("1", &Given::Text("Abdc".into()))]);
+        }
+    }
 }
 
 // [screen.guard]

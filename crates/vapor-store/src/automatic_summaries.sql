@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS automatic_summaries (
 );
 CREATE TABLE IF NOT EXISTS automatic_summary_queue (
     host TEXT NOT NULL, task TEXT NOT NULL, seq INTEGER NOT NULL, due INTEGER NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host,task)
+    attempts INTEGER NOT NULL DEFAULT 0, queued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host,task)
 );
 CREATE INDEX IF NOT EXISTS automatic_summary_due ON automatic_summary_queue(host,due,seq);
 

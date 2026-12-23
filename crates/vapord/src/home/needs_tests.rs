@@ -535,7 +535,7 @@ async fn later_and_an_answer_for_a_replaced_question_leave_its_successor_alone()
     assert_eq!(read(&state)[0].id, second);
 }
 
-// The screen has to keep the person's words on this refusal, not only on "It changed."
+// The screen uses this refusal to keep the words with the question that ended.
 // [queue.changed]
 #[tokio::test]
 async fn an_answer_in_words_to_a_question_that_ended_hears_that_it_is_gone() {

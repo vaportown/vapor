@@ -9,11 +9,7 @@ use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
 /// Rows that look like the person's words and aren't begin like this.
-const NOT_ASKED: [&str; 3] = [
-    "<bash-input>",
-    "<bash-stdout>",
-    "[Request interrupted by user",
-];
+const NOT_ASKED: [&str; 3] = ["<bash-input>", "<bash-stdout>", crate::stage::STOPPED];
 
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     if !main_record(row) {
