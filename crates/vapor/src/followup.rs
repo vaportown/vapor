@@ -229,7 +229,7 @@ pub(crate) struct AutoFollowup {
 }
 
 impl AutoFollowup {
-    /// Vapor typed `line`, a retry or a follow-up, and it still needs its Enter.
+    /// Vapor typed `line`, and it still needs its Enter.
     pub(crate) fn watch(&mut self, line: &str, selection_generation: u64) {
         self.typed = Some(Typed {
             line: line.to_owned(),
@@ -536,8 +536,8 @@ impl AutoFollowup {
             screen_epoch,
         } = frame;
 
-        // The screen says whether the client has taken the words, whatever became of the retry
-        // or the follow-up. A person who types has seen them.
+        // The screen says whether the client has taken the words, whoever typed them and whatever
+        // became of that. A person who types has seen them.
         self.typed
             .take_if(|typed| typed.selection_generation != selection_generation);
         if let Some(typed) = &mut self.typed {

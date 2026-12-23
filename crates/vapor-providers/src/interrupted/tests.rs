@@ -31,7 +31,8 @@ fn lines(rows: &[Value]) -> String {
         .collect()
 }
 
-/// The two forms in which Codex 0.180 passes on this answer: over HTTP, and over its socket.
+/// Codex 0.180 passes on this answer in two forms, over HTTP and over its socket, for a turn and
+/// for the request before it that shortens a long conversation.
 #[test]
 fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error() {
     let answer = |code: &str| {
@@ -50,9 +51,11 @@ fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error(
         json!({"error":answer(code)}),
         json!({"type":"error","status":400,"error":answer(code)}),
     ] {
+        let pretty = serde_json::to_string_pretty(&body).unwrap();
         for message in [
             body.to_string(),
-            serde_json::to_string_pretty(&body).unwrap(),
+            format!("Error running remote compact task: {pretty}"),
+            pretty,
         ] {
             let row = row(message);
             let failure = read(std::slice::from_ref(&row)).unwrap();
@@ -72,6 +75,25 @@ fn a_conversation_that_the_service_cannot_read_is_no_limit_and_no_unknown_error(
         format!("{{\"note\":\"{code}\"}}"),
     ] {
         assert_eq!(read(&[row(message)]), None);
+    }
+}
+
+#[test]
+fn a_failure_while_codex_shortens_a_conversation_is_read_like_any_other() {
+    let signed_out = "Your access token could not be refreshed. Please log out and sign in again.";
+    for (why, kind) in [
+        (
+            "stream disconnected before completion: reset",
+            FailureKind::Transient,
+        ),
+        ("Your account has been suspended.", FailureKind::AccountHeld),
+        (signed_out, FailureKind::SignInExpired),
+    ] {
+        let mut row = failed(1_000, json!("other"));
+        let words = format!("Error running remote compact task: {why}");
+        row["payload"]["error"]["message"] = json!(words);
+        let failure = codex_turn_failure(&lines(&[row]));
+        assert_eq!(failure.map(|failure| failure.kind), Some(kind), "{why}");
     }
 }
 

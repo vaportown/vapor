@@ -87,6 +87,9 @@ pub struct Now {
 enum Line {
     /// macOS asks the person about the microphone. It comes again until they have answered.
     Asking,
+    /// They said yes, and the program has ended. They may have done so from another window, so
+    /// the microphone opens with the next F2.
+    Allowed,
     /// macOS doesn't have what it needs to understand this language yet.
     Missing {
         language: String,
@@ -364,6 +367,9 @@ impl Talk {
             (Line::Asking, State::Starting) => {
                 let note = "macOS asks about the microphone. Choose Allow to speak.";
                 return self.tell(note.into());
+            }
+            (Line::Allowed, State::Starting) => {
+                return self.fail("macOS allows the microphone now. Press F2 to speak.");
             }
             (
                 Line::Missing {
@@ -789,8 +795,6 @@ mod tests {
 
         voice.start();
         assert_eq!(voice.now().state, State::Starting);
-        voice.say(r#"{"is":"asking"}"#);
-        assert!(voice.now().note.unwrap().contains("microphone"));
         voice.say(r#"{"is":"listening"}"#);
         assert_eq!(
             (voice.now().state, voice.now().note),
@@ -839,6 +843,19 @@ mod tests {
         assert_eq!(voice.heard(), []);
         voice.finish();
         assert_eq!(voice.heard(), [], "nothing listens, so nothing follows");
+    }
+
+    #[test]
+    fn a_yes_to_macos_opens_no_microphone_yet() {
+        let voice = Voice::pretend();
+        voice.start();
+        voice.say(r#"{"is":"asking"}"#);
+        assert!(voice.now().note.unwrap().contains("microphone"));
+        voice.say(r#"{"is":"allowed"}"#);
+        voice.say(r#"{"is":"listening"}"#);
+        assert_eq!(voice.now(), Now::default());
+        let last = "macOS allows the microphone now. Press F2 to speak.";
+        assert_eq!(voice.heard(), [Heard::Failed(last.into())]);
     }
 
     #[test]

@@ -181,7 +181,7 @@ mod tests {
         state.ledger().write().await.upsert_account(login);
     }
 
-    // [limit.switch] [limit.other-client] Many sessions reach a limit at once.
+    // [limit.switch] [limit.other-client] [usage.order] Many sessions reach a limit at once.
     #[tokio::test]
     async fn a_session_goes_where_it_can_work_for_a_while() {
         let state = DaemonState::new(Default::default(), None, None);
