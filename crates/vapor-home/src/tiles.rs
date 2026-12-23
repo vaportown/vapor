@@ -51,6 +51,13 @@ pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) ->
     let room = height.saturating_sub(1).min(2);
     let mut name = session.title.clone();
     let mut about = subtitle(session, home, cx, room, Tone::Dim);
+    if room > 0
+        && let Some(words) = launch_line(session, home)
+    {
+        let at = about.len().min(room - 1);
+        about.truncate(at);
+        about.push(vec![Piece::new(Tone::Dim, cut(&words, under(cx)))]);
+    }
     // A new session has no summary yet, so a long title can go on there.
     if about.is_empty() && room > 0 {
         let width = under(cx).saturating_sub(AGE);
@@ -679,6 +686,21 @@ fn is_words(moment: &Moment) -> bool {
 }
 
 // ---- Above the record, in the preview ----
+
+pub(crate) fn launch_line(session: &Session, home: &Home) -> Option<String> {
+    let ran = session.launch.as_ref()?;
+    let mut words = ran.line();
+    if let Some(id) = session
+        .login
+        .as_deref()
+        .filter(|_| ran.client != vapor_proto::home::Client::OpenCode)
+    {
+        let login = home.usage.logins.iter().find(|l| l.id == id);
+        words.push_str(" on ");
+        words.push_str(login.map_or(id, |l| l.name.as_str()));
+    }
+    Some(words)
+}
 
 pub(crate) fn model(session: &Session) -> String {
     match (session.family, session.effort) {

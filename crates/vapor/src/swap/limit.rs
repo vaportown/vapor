@@ -64,6 +64,10 @@ impl Park {
         active: &LivePty,
         input: MenuSelection<'_>,
     ) -> bool {
+        if !self.watch.reserve {
+            self.offered = None;
+            return false;
+        }
         if let Some(offered) = self.offered {
             return view.classification == offered;
         }
@@ -84,7 +88,8 @@ impl Park {
         active: &LivePty,
         input: MenuSelection<'_>,
     ) -> bool {
-        input.generation == self.generation.wrapping_add(1)
+        self.watch.reserve
+            && input.generation == self.generation.wrapping_add(1)
             && self.offered == Some(view.classification)
             && input.router.keys.lock().is_ok_and(|keys| keys.lone_enter)
             && input.current()

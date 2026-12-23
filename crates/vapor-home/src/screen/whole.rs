@@ -543,6 +543,126 @@ fn a_command_that_waits_for_the_person_is_never_kept() {
     assert_eq!(screen.home, sent, "it stays on screen");
 }
 
+fn start_from_prompt(screen: &mut Screen, ms: u64) -> (u64, String) {
+    screen.input(Input::Paste("Check the build".into()), ms);
+    screen.input(Input::Key(Key::plain(Code::Enter)), ms + 10);
+    screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::Start { key, .. }) => Some((number, key)),
+            _ => None,
+        })
+        .expect("the prompt starts a session")
+}
+
+fn preview_of(screen: &mut Screen, id: &str) {
+    let frame = screen.frame();
+    let mut side = frame.rows.iter().filter(|row| row.region == Region::Side);
+    assert!(side.any(|row| row.which == Which::Sessions && row.key == id));
+    let mut shaded = frame.rows.iter().filter(|row| row.shown);
+    assert_eq!(shaded.next().unwrap().key, id);
+    assert!(shaded.all(|row| row.key == id));
+    assert_eq!(screen.focus, Which::Prompt);
+}
+
+fn point_at_session(screen: &mut Screen, id: &str, ms: u64) {
+    let row = screen
+        .frame()
+        .rows
+        .iter()
+        .find(|row| row.region != Region::Side && row.which == Which::Sessions && row.key == id)
+        .unwrap();
+    let point = Input::Point {
+        col: row.margins.left,
+        row: row.y,
+    };
+    screen.input(point, ms);
+    preview_of(screen, id);
+}
+
+// [prompt.start] [screen.rows]
+#[test]
+fn each_start_previews_its_session_as_soon_as_it_is_listed() {
+    for cols in [120, 220] {
+        let mut home = sample::morning(0);
+        let first = home.sessions.pop().unwrap();
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(cols, 60);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        preview_of(&mut screen, "s0");
+        let listed = |version, session| {
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version,
+                sessions: vec![session],
+                ..HomeChange::default()
+            })))
+        };
+        // The reply names the session, but it has no row yet.
+        let (number, _) = start_from_prompt(&mut screen, 1_000);
+        let id = first.id.clone();
+        screen.daemon(
+            FromDaemon::Reply(number, HomeReply::Started { id: id.clone() }),
+            1_100,
+        );
+        preview_of(&mut screen, "s0");
+        screen.daemon(listed(2, first), 2_000);
+        preview_of(&mut screen, &id);
+
+        // This time the feed arrives first. The old session still has the newest update.
+        let (number, key) = start_from_prompt(&mut screen, 3_000);
+        let mut second = sample::busy().sessions.remove(6);
+        second.id.clone_from(&key);
+        screen.daemon(listed(3, second), 4_000);
+        preview_of(&mut screen, &key);
+        screen.daemon(
+            FromDaemon::Reply(number, HomeReply::Started { id: key.clone() }),
+            4_100,
+        );
+        preview_of(&mut screen, &key);
+        // Pointing elsewhere changes the preview. Enter still belongs to the prompt.
+        point_at_session(&mut screen, "s0", 4_200);
+        screen.input(Input::Key(Key::plain(Code::Enter)), 5_000);
+        assert!(screen.effects().iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Open { session, .. }) if session == &key
+        )));
+    }
+}
+
+// [screen.tap]
+#[test]
+fn a_late_start_leaves_the_preview_where_the_person_put_it() {
+    for pointer in [true, false] {
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(220, 60);
+        let mut home = sample::morning(0);
+        let feed = |home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        screen.daemon(feed(home.clone()), 0);
+        let (number, key) = start_from_prompt(&mut screen, 1_000);
+        let keypress = |code| Input::Key(Key::plain(code));
+        if pointer {
+            point_at_session(&mut screen, "s5", 2_000);
+            screen.input(keypress(Code::Char('a')), 2_100);
+        } else {
+            screen.input(keypress(Code::Right), 2_000);
+            assert_eq!(screen.focus, Which::Sessions);
+            screen.input(keypress(Code::Esc), 2_100);
+        }
+        let mut session = sample::busy().sessions.remove(6);
+        session.id.clone_from(&key);
+        screen.daemon(
+            FromDaemon::Reply(number, HomeReply::Started { id: key }),
+            3_000,
+        );
+        home.version += 1;
+        home.sessions.push(session);
+        screen.daemon(feed(home), 4_000);
+        preview_of(&mut screen, if pointer { "s5" } else { "s0" });
+    }
+}
+
 // [screen.rows] [missions.list]
 #[test]
 fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
@@ -720,4 +840,76 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
     assert!(rows.any(|row| row.contains("Opus  high")), "{after}");
     assert!(rows.next().unwrap().contains("Fable"), "{after}");
+}
+
+// [screen.way-back] [sessions.reopen]
+#[test]
+fn the_last_closed_session_returns_to_the_prompt_without_sending() {
+    for cols in [60, 240] {
+        let mut home = sample::busy();
+        let session = home.sessions.remove(13);
+        home.sessions.clear();
+        home.needs.clear();
+        home.missions.clear();
+        home.recently_closed = 1;
+        let choice = home.choices.default.clone();
+        let mut screen = Screen::new(parts(), None, None);
+        screen.clock(sample::NOW, 0);
+        screen.resize(cols, 30);
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+        screen.frame();
+        assert!(screen.shows(Which::Sessions));
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Ask(_, HomeRequest::FindClosed { .. })))
+        );
+        screen.move_to(Which::Sessions);
+        screen.stale = true;
+        screen.frame();
+        let enter = || Input::Key(Key::plain(Code::Enter));
+        screen.input(enter(), 1000);
+        screen.frame();
+        let asked = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::FindClosed { .. }) => Some(n),
+                _ => None,
+            })
+            .expect("Enter on the count asks for Closed");
+        let found = HomeReply::Found {
+            sessions: vec![session],
+            chapters: vec![],
+        };
+        screen.daemon(FromDaemon::Reply(asked, found), 1500);
+        screen.frame();
+        screen.input(enter(), 2500);
+        let opened = screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(n, HomeRequest::Open { .. }) => Some(n),
+                _ => None,
+            })
+            .expect("Enter on the closed session asks to open it");
+        let draft = HomeReply::Draft {
+            prompt: "Check the build".into(),
+            choice,
+        };
+        screen.daemon(FromDaemon::Reply(opened, draft), 3500);
+        screen.frame();
+        assert_eq!(screen.focus, Which::Prompt);
+        screen.input(enter(), 3501);
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::Started))
+        );
+        screen.input(enter(), 4500);
+        assert!(screen.effects().iter().any(|effect| matches!(effect,
+            Effect::Ask(_, HomeRequest::Start {prompt, from: Some(_), ..}) if prompt == "Check the build")));
+    }
 }

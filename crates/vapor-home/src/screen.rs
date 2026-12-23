@@ -20,7 +20,7 @@ use crate::{first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
 use vapor_proto::home::{
     Home, HomeChange, HomeEvent, HomeReply, HomeRequest, Need, NeedKind, Outlook, Reply, Secs,
-    SessionState,
+    SessionState, Target,
 };
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -54,6 +54,16 @@ const LOOK: u64 = 100;
 const FOOT: u16 = 12;
 /// The count at the foot of a list leads out of it to the first request.
 const HIDDEN_COUNT: &str = "needs-you";
+/// Two line breaks in one burst cannot confirm a start.
+const AGAIN: u64 = 300;
+
+#[derive(Clone, Copy)]
+enum Paste {
+    Complete,
+    Stopped,
+    /// When the last Enter arrived, even if the terminal was slow to draw it.
+    LineBreak(u64),
+}
 
 /// The parts that ship.
 pub fn parts() -> Parts {
@@ -104,6 +114,8 @@ struct Side {
     shown: Option<Item>,
     /// The same, but for the choice of a model, which has the column only while it is open.
     kept: Option<Item>,
+    /// The session started from the prompt, until the feed lists it or the person moves on.
+    start: Option<String>,
     scroll: Scroll,
 }
 
@@ -162,6 +174,7 @@ pub struct Screen {
     ms: u64,
 
     said: Option<Said>,
+    paste_state: Paste,
     away: Option<Away>,
     /// Ctrl+C was the last key, on an empty prompt.
     quitting: bool,
@@ -242,6 +255,7 @@ impl Screen {
             utc_offset: 0,
             ms: 0,
             said: None,
+            paste_state: Paste::Complete,
             away: None,
             quitting: false,
             touched: false,
@@ -574,6 +588,9 @@ impl Screen {
         if std::mem::replace(&mut self.board, has_board) != has_board {
             // The board starts at its top, and what stands there without it does, too.
             self.scroll = Scroll::default();
+            if has_board {
+                self.side.start = None;
+            }
         }
         let open = only
             .as_ref()
@@ -593,7 +610,13 @@ impl Screen {
             let rows = few(text, width, most).into_iter();
             words.extend(rows.map(|row| Line::new(key, vec![Piece::new(tone, row)])));
         };
-        if let Some(said) = &self.said {
+        if matches!(self.paste_state, Paste::LineBreak(_)) {
+            say(
+                CHOICE,
+                Tone::Text,
+                "The paste stopped halfway. Enter again starts it.",
+            );
+        } else if let Some(said) = &self.said {
             say(CHOICE, Tone::Text, &said.words);
         }
         // Before the daemon ever ran, setup says what to do about it.
@@ -779,6 +802,14 @@ impl Screen {
             self.side.shown = None;
             return;
         };
+        // Keep the previous preview until the new session has something to show.
+        if let Some(id) = self
+            .side
+            .start
+            .take_if(|id| self.home.session(id).is_some())
+        {
+            self.side.kept = Some((Which::Sessions, id));
+        }
         let first = self.home.needs.first();
         let newest = self
             .home
@@ -962,7 +993,9 @@ impl Screen {
         }
         match input {
             Input::Key(key) => self.key(key, arrived),
-            Input::Paste(text) => self.paste(&text),
+            Input::Paste(text) => self.paste(&text, Paste::Complete),
+            Input::PasteStopped(text) => self.paste(&text, Paste::Stopped),
+            Input::PasteEnd => self.paste_state = Paste::Complete,
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col } => {
@@ -1002,15 +1035,32 @@ impl Screen {
         let new = row.region != Region::Side && self.side.pointed.as_ref() != Some(&item);
         // On the way from one item to the next, the preview stays.
         if new && self.more(item.clone()).is_some() {
+            self.side.start = None;
             self.side.pointed = Some(item);
             self.stale = true;
         }
     }
 
     fn key(&mut self, key: Key, arrived: u64) {
+        let plain = key == Key::plain(key.code);
+        match (self.paste_state, key.code) {
+            (Paste::Complete, _) => {}
+            (_, Code::Esc) if plain => {
+                self.paste_state = Paste::Complete;
+                return;
+            }
+            (Paste::LineBreak(at), Code::Enter) if plain && arrived >= at + AGAIN => {
+                self.paste_state = Paste::Complete;
+            }
+            (_, Code::Enter) => {
+                // Give each field a pasted line end before it can accept a choice.
+                self.paste("\n", Paste::LineBreak(arrived));
+                return;
+            }
+            _ => {}
+        }
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
-        let plain = key == Key::plain(key.code);
         // These parts also press the button on Shift+Enter. In a field it types a newline.
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
         let enter =
@@ -1162,7 +1212,8 @@ impl Screen {
         self.parts[which as usize].key(key, &self.home, &cx)
     }
 
-    fn paste(&mut self, text: &str) {
+    fn paste(&mut self, text: &str, state: Paste) {
+        self.paste_state = state;
         self.still_until = self.ms + HOLD;
         self.touched = true;
         self.pressed = None;
@@ -1173,7 +1224,8 @@ impl Screen {
         self.hush();
         let mut cx = self.cx(self.focus);
         let mut did = self.parts[self.focus as usize].paste(text, &self.home, &cx);
-        if did == Did::Pass && self.focus != Which::Prompt {
+        if did == Did::Pass && self.focus != Which::Prompt && !matches!(state, Paste::LineBreak(_))
+        {
             self.move_to(Which::Prompt);
             cx = self.cx(Which::Prompt);
             did = self.parts[Which::Prompt as usize].paste(text, &self.home, &cx);
@@ -1371,9 +1423,23 @@ impl Screen {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if let HomeRequest::Start { key, .. } = &request
+            && self.side.start.as_ref() == Some(key)
+        {
+            self.side.start = match &reply {
+                HomeReply::Started { id } => Some(id.clone()),
+                _ => None,
+            };
+        }
         (self.by_daemon, self.stale) = (true, true);
+        let draft = matches!(reply, HomeReply::Draft { .. });
+        let part = if draft { Which::Prompt } else { part };
         let cx = self.cx(part);
         let did = self.parts[part as usize].reply_to(&request, reply, &self.home, &cx);
+        if draft && matches!(did, Did::And(Then::Focus(Which::Prompt))) {
+            self.return_to_prompt();
+            return;
+        }
         if let Did::And(Then::Say(words)) = did {
             self.say(words, self.ms + READ);
             self.keep_focus();
@@ -1406,7 +1472,13 @@ impl Screen {
             self.asked
                 .retain(|_, a| !(a.part == part && find(&a.request)));
         }
-        if matches!(request, HomeRequest::Start { .. }) {
+        if let HomeRequest::Start { key, choice, .. } = &request {
+            // The daemon uses the prompt's key as the session ID. The feed can arrive
+            // before the reply that names it.
+            let session = part == Which::Prompt
+                && self.focus == part
+                && matches!(choice.target, Target::Model(_));
+            self.side.start = session.then(|| key.clone());
             self.effects.push(Effect::Started);
         }
         self.asked_so_far += 1;
@@ -1430,6 +1502,7 @@ impl Screen {
         if which == self.focus {
             return;
         }
+        self.side.start = None;
         let order = self.order();
         let place = |which| order.iter().position(|w| *w == which);
         let from = if place(which) > place(self.focus) {
@@ -1526,6 +1599,7 @@ fn only_words(from: &FromDaemon) -> bool {
         gone,
         chapters,
         closed: None,
+        recently_closed: None,
         summaries: None,
         settings: None,
         needs: None,
