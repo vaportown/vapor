@@ -204,7 +204,7 @@ fn amount(typed: &str) -> &str {
 /// What to say when nobody could carry out what the person typed. The manager reads any other
 /// answer in words.
 pub fn unclear(question: &str, answer: &str) -> Option<&'static str> {
-    if question.rsplit('/').next() == Some(COUNT) {
+    if question.rsplit('/').next() == Some("no question") {
         return Some("Choose one of the three answers.");
     }
     let typed = amount(answer);
@@ -299,9 +299,7 @@ impl Work<'_> {
             self.step.withdraw.push(LIMIT.into());
         }
         held.waits_at = held.waits_at.filter(|at| limit == Some(*at));
-        if (limited.is_none() || self.view.seen.week.is_some())
-            && std::mem::take(&mut held.count) != Count::Works
-        {
+        if limited.is_none() && std::mem::take(&mut held.count) != Count::Works {
             self.step.withdraw.push(COUNT.into());
         }
         // Without a count or prices, what held the mission back still does, unless its time is
@@ -353,7 +351,7 @@ impl Work<'_> {
             if held.full.take().is_some() && held.asked.take().is_some() {
                 self.step.withdraw.push(LIMIT.into());
             }
-            if held.count == Count::Works && !self.step.done {
+            if held.count == Count::Works {
                 held.count = Count::Fails;
                 self.step.asks.push(Question {
                     key: COUNT.into(),

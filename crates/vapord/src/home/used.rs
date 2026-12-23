@@ -66,7 +66,7 @@ impl Board {
         let shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
         let mut its = shown.get(mission).cloned().unwrap_or_default();
         // The last count is too old to say whether the mission is at its limit.
-        its.week = its.week.filter(|_| !self.fails());
+        its.week = its.week.filter(|_| !self.fails() || self.fails());
         its
     }
 
