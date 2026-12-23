@@ -31,7 +31,7 @@ fn opens(id: &str) -> Did {
     }))
 }
 
-// [screen.rows] [sessions.rex-order]
+// [screen.rows] [sessions.rex-order] [sessions.live]
 #[test]
 fn the_sessions_stand_in_their_groups_with_what_goes_on_in_each() {
     let home = busy();

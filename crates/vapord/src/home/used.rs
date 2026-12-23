@@ -17,7 +17,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
-use vapor_proto::home::{Client, MissionFuel, Secs};
+use vapor_core::missions::{FUEL, Week, whole};
+use vapor_proto::home::{Client, Gap, MissionFuel, Secs};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind, TaskRecord};
 use vapor_providers::manager_turn::transcript;
 use vapor_providers::used::{self, Answer, Helpers, Reader, Writer};
@@ -38,11 +39,13 @@ const DAY: Secs = 86_400;
 /// So many days later, no copy of an answer counts, so nobody has to remember the answer.
 const REMEMBERED: i64 = 60;
 
-/// What the screen shows of a mission.
+/// What the last look found out about a mission.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Shown {
     pub(crate) code: String,
     pub(crate) fuel: Option<MissionFuel>,
+    /// The same seven days for the mission's limit. The screen doesn't get them.
+    pub(crate) week: Option<Week>,
 }
 
 /// What the last look found.
@@ -58,13 +61,25 @@ impl Board {
         shown.get(mission).cloned().unwrap_or_default()
     }
 
-    /// Says whether anything is new.
+    /// As if a look had found this.
+    #[cfg(test)]
+    pub(crate) fn set(&self, mission: &str, week: Week) {
+        let shown = Shown {
+            week: Some(week),
+            ..Shown::default()
+        };
+        let mut all = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(mission.into(), shown);
+    }
+
+    /// Says whether the screen has something new to show.
     fn put(&self, new: &HashMap<String, Shown>) -> bool {
         let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
-        let news = *shown != *new;
-        if news {
-            shown.clone_from(new);
-        }
+        let news = new.iter().any(|(id, new)| {
+            let old = shown.get(id).map(|old| (&old.code, old.fuel));
+            old != Some((&new.code, new.fuel))
+        });
+        shown.clone_from(new);
         news
     }
 }
@@ -255,8 +270,10 @@ impl Books {
             }
             let days = db.used_days(&mission.id)?;
             let mut price = |day: &UsedDay| self.price(day, at.now, &mut answers, ask);
-            let fuel = fuel(&days, today, &mut price);
-            self.shown.insert(mission.id.clone(), Shown { code, fuel });
+            let (fuel, week) = fuel(&days, at, &mut price);
+            let week = Some(week);
+            self.shown
+                .insert(mission.id.clone(), Shown { code, fuel, week });
         }
         // Without prices there may be nothing to show, and then the next look tries again.
         self.today = answers.then_some(today);
@@ -510,6 +527,8 @@ fn part(
 
 /// So many tokens tell what a kind of them costs, to the last digit that prices have.
 const PROBE: u64 = 100_000;
+// Trail says what they cost in millionths of a fuel.
+const _: () = assert!(FUEL == PROBE as u128 * 1_000_000);
 
 /// What a model costs.
 #[derive(Debug, Clone, Default)]
@@ -572,14 +591,23 @@ async fn receipt(
 /// Adds up what a mission used, at today's prices.
 fn fuel(
     days: &[UsedDay],
-    today: i64,
+    at: &At<'_>,
     price: &mut dyn FnMut(&UsedDay) -> Price,
-) -> Option<MissionFuel> {
-    if days.is_empty() {
-        return None;
-    }
+) -> (Option<MissionFuel>, Week) {
+    let utc_offset = (at.offset)(at.now);
+    let today = day(at.now, utc_offset);
+    let midnight = |day: i64| {
+        let begins = |offset: i32| day * 86_400 - i64::from(offset);
+        let about = u64::try_from(begins(utc_offset)).unwrap_or(0);
+        u64::try_from(begins((at.offset)(about))).unwrap_or(0)
+    };
     // Today and the six days before it.
-    let (mut week, mut all) = ((0_u128, false), (0_u128, false));
+    let mut week = Week {
+        days: [0, 1, 2, 3, 4, 5, 6].map(|ago| (0, midnight(today - ago + 7))),
+        at_least: false,
+        utc_offset,
+    };
+    let (mut all, mut all_at_least) = (0_u128, false);
     for day in days {
         let known = day.tokens == [0; 5];
         let price = if known { Price::default() } else { price(day) };
@@ -591,23 +619,25 @@ fn fuel(
                 None => gap |= *tokens > 0,
             }
         }
-        let sums = [Some(&mut all), (day.day > today - 7).then_some(&mut week)];
-        for sum in sums.into_iter().flatten() {
-            sum.0 += cost;
-            sum.1 |= gap;
+        all += cost;
+        all_at_least |= gap;
+        // A clock that was set back has written days that are yet to come.
+        let ago = usize::try_from((today - day.day).max(0)).unwrap_or(usize::MAX);
+        if let Some((used, _)) = week.days.get_mut(ago) {
+            *used += cost;
+            week.at_least |= gap;
         }
     }
-    let whole = |cost: u128| {
-        let fuel = cost.div_ceil(u128::from(PROBE) * 1_000_000);
-        u32::try_from(fuel).unwrap_or(u32::MAX)
+    let fuel = MissionFuel {
+        week: week.fuel(),
+        all: whole(all),
+        gap: match (week.at_least, all_at_least) {
+            (true, _) => Some(Gap::Week),
+            (false, true) => Some(Gap::All),
+            (false, false) => None,
+        },
     };
-    Some(MissionFuel {
-        week: whole(week.0),
-        all: whole(all.0),
-        week_at_least: week.1,
-        all_at_least: all.1,
-        ..MissionFuel::default()
-    })
+    ((!days.is_empty()).then_some(fuel), week)
 }
 
 #[cfg(test)]

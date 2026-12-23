@@ -16,6 +16,7 @@ fn cx(width: u16) -> Cx {
         focused: false,
         now: sample::NOW,
         utc_offset: 0,
+        pictures: false,
     }
 }
 
@@ -30,6 +31,7 @@ fn shown(live: Vec<Live>, width: u16) -> String {
     line(&session, &home, &cx(width), width).text()
 }
 
+// [sessions.live]
 #[test]
 fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
     let live = || {
@@ -64,6 +66,7 @@ fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
     );
 }
 
+// [sessions.live]
 #[test]
 fn a_change_of_the_session_itself_stands_alone_in_every_state() {
     let mut home = sample::busy();
@@ -94,6 +97,7 @@ fn a_change_of_the_session_itself_stands_alone_in_every_state() {
     }
 }
 
+// [sessions.live]
 #[test]
 fn a_session_that_works_always_has_something_to_say() {
     // An earlier daemon never sends what goes on.

@@ -19,6 +19,7 @@ fn cx(width: u16, rows: u16) -> Cx {
         focused: false,
         now: NOW,
         utc_offset: 0,
+        pictures: false,
         room: None,
         tall: false,
         tiles: true,
@@ -946,7 +947,7 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
     assert!(rows.contains(&"- #412, #415, and #420".into()), "{rows:?}");
 }
 
-// [screen.wide]
+// [screen.widths] [screen.fast]
 #[test]
 fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     let home = busy();

@@ -2699,6 +2699,7 @@ fn follow_record(config: &mut RunnerConfig, task: &vapor_proto::TaskRecord) -> O
     // would come between.
     let mission = vapor_proto::missions::mission_of(task).map(|(_, role)| role);
     config.auto_followup = mission.is_none();
+    config.worker = mission == Some(Role::Worker);
     mission
 }
 
@@ -3069,6 +3070,7 @@ mod tests {
             let mut config = RunnerConfig::new(ProviderKind::Claude, "/w");
             let mission = follow_record(&mut config, task);
             assert!(!follows_releases(mission, true));
+            assert_eq!(config.worker, mission == Some(Role::Worker));
             (config.auto_followup, follows_releases(mission, false))
         };
         assert_eq!(behavior(&task), (true, true));
