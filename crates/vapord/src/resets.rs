@@ -77,6 +77,7 @@ pub(crate) struct Notes {
 /// What Vapor remembers about one login.
 #[derive(Debug, Clone, Copy, Default)]
 struct Seen {
+    codex: Option<codex::CodexReset>,
     /// When to look for offers again.
     look: u64,
     /// When a claim that something stopped may be tried again.

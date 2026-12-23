@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! A free Codex reset on a held login, or when automatic claims are off.
+//! Questions about Codex credits and late limit reports after a confirmed reset.
 
 use super::*;
 use vapor_providers::codex_rpc::automatic_claim_blocked;
@@ -113,4 +113,75 @@ pub(super) fn approve(state: &DaemonState, id: AccountId) {
             item(Some(&id), title, body, None),
         );
     });
+}
+
+/// A second session can still be sending its refusal when Codex confirms a reset.
+/// Lease tokens increase even when two sessions start in the same second.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CodexReset {
+    revision: u64,
+    observed: u64,
+    at: u64,
+    last_lease: Option<vapor_proto::LeaseToken>,
+}
+
+impl Notes {
+    pub(crate) fn codex_restored(
+        &self,
+        ledger: &vapor_core::PoolLedger,
+        id: &AccountId,
+        revision: u64,
+        now: u64,
+    ) {
+        let Some(usage) = ledger.get_account(id).and_then(|row| row.usage.as_ref()) else {
+            return;
+        };
+        let last_lease = ledger
+            .leases()
+            .filter(|lease| &lease.account_id == id)
+            .map(|lease| lease.token)
+            .max();
+        self.note(id, |seen| {
+            seen.codex = Some(CodexReset {
+                revision,
+                observed: usage.observed_at_secs,
+                at: now,
+                last_lease,
+            })
+        });
+    }
+
+    pub(crate) fn covers_codex_report(
+        &self,
+        ledger: &vapor_core::PoolLedger,
+        row: &AccountRecord,
+        session: Option<&vapor_proto::SessionId>,
+        now: u64,
+    ) -> bool {
+        let Some(reset) = self.seen(&row.id).codex else {
+            return false;
+        };
+        // LimitHit has no observation time. Allow only the brief overlap of
+        // the claim and reports already in flight on this same reading.
+        now.checked_sub(reset.at).is_some_and(|age| age < 15)
+            && ledger.account_revision(&row.id) == Some(reset.revision)
+            && row
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.observed_at_secs == reset.observed)
+            && !vapor_core::ranking::account_limit(row, now)
+            && session.is_none_or(|session| {
+                // A replacement lease can start before the old one is released.
+                ledger
+                    .leases()
+                    .filter(|lease| {
+                        &lease.session_id == session
+                            && lease.account_id == row.id
+                            && lease.expires_at_secs > now
+                    })
+                    .map(|lease| lease.token)
+                    .max()
+                    .is_some_and(|token| Some(token) <= reset.last_lease)
+            })
+    }
 }

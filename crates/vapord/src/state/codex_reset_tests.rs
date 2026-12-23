@@ -444,6 +444,188 @@ async fn an_enrollment_issues_a_single_offer_without_an_extra_usage_observation(
     ));
 }
 
+// Two sessions stop at one limit, and the second one reports it after the first one's claim
+// was confirmed.
+#[tokio::test]
+async fn a_late_report_of_the_old_limit_doesnt_close_the_new_week() {
+    use vapor_proto::{BasisPoints, QuotaWindow};
+    let now = DaemonState::now_secs();
+    let week = |used: u16, observed_at_secs: u64, resets: u64| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(QuotaWindow {
+            used: BasisPoints(used),
+            resets_at_secs: Some(resets),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    let (state, account, _) = fixture(None).await;
+    let id = &account.id;
+    let full = week(10_000, now - 60, now + 86_400);
+    state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(id, full)
+        .unwrap();
+    state.note_login_limit(id).await;
+    let (row, revision) = {
+        let ledger = state.ledger().read().await;
+        let row = ledger.get_account(id).cloned().unwrap();
+        (row, ledger.account_revision(id).unwrap())
+    };
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(0, now, now + 604_800));
+    let response = state
+        .finish_codex_reset(row, revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(response.status, ClaimResetStatus::Restored);
+    state.note_login_limit(id).await;
+    let after = state.account(id).await.unwrap();
+    assert_eq!(after.readiness, AccountReadiness::Ready);
+}
+
+fn codex_lease() -> AcquireLeaseRequest {
+    AcquireLeaseRequest {
+        session_id: vapor_proto::SessionId("one".into()),
+        host_id: HostId("local".into()),
+        provider: ProviderKind::Codex,
+        tier: vapor_proto::ModelTier::Standard,
+        exclude_accounts: vec![],
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 60,
+    }
+}
+
+#[tokio::test]
+async fn a_session_can_report_a_new_limit_immediately_after_a_codex_reset() {
+    use vapor_proto::{BasisPoints, QuotaMarkKind, QuotaWindow, QuotaWindowName};
+    let (state, account, _) = fixture(None).await;
+    let id = &account.id;
+    let now = DaemonState::now_secs();
+    let request = codex_lease();
+    let report = || state.note_limit_seen(&request.session_id, id, ProviderKind::Codex, "limit");
+    let week = |used| UsageSnapshot {
+        observed_at_secs: now,
+        weekly: Some(QuotaWindow {
+            used,
+            resets_at_secs: Some(now + 604_800),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    {
+        let mut ledger = state.ledger().write().await;
+        ledger.acquire(&request, now, &Default::default()).unwrap();
+        ledger
+            .update_account_usage(id, week(BasisPoints::FULL))
+            .unwrap();
+    }
+    report().await.unwrap();
+    let limited = state.account(id).await.unwrap();
+    let revision = state.ledger().read().await.account_revision(id).unwrap();
+    let mut outcome = confirmed();
+    outcome.updated_usage = Some(week(BasisPoints::ZERO));
+    let result = state
+        .finish_codex_reset(limited, revision, Ok(outcome))
+        .await
+        .unwrap();
+    assert_eq!(result.status, ClaimResetStatus::Restored);
+
+    let restored = state.account(id).await.unwrap();
+    assert_eq!(restored.readiness, AccountReadiness::Ready);
+    let history = state.quota_history(Some(id), 0).unwrap();
+    report().await.unwrap();
+    assert_eq!(state.account(id).await.unwrap(), restored);
+    assert_eq!(
+        state.quota_history(Some(id), 0).unwrap().marks,
+        history.marks
+    );
+
+    // A fresh meter can fill in the very same second, on the same lease.
+    let mut new = week(BasisPoints::ZERO);
+    let end = now + 1_800;
+    new.five_hour = Some(QuotaWindow {
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(end),
+        window_secs: 18_000,
+    });
+    state
+        .ledger()
+        .write()
+        .await
+        .update_account_usage(id, new)
+        .unwrap();
+    report().await.unwrap();
+    assert!(matches!(
+        state.account(id).await.unwrap().readiness,
+        AccountReadiness::Limited { resets_at_secs: Some(at), .. } if at == end
+    ));
+    let after = state.quota_history(Some(id), 0).unwrap();
+    assert_eq!(after.marks.len(), history.marks.len() + 1);
+    assert!(
+        after
+            .marks
+            .iter()
+            .any(|m| m.kind == QuotaMarkKind::LimitReached
+                && m.window == Some(QuotaWindowName::FiveHour))
+    );
+}
+
+#[tokio::test]
+async fn a_codex_reset_only_covers_reports_from_the_old_leases_and_reading() {
+    let (state, account, revision) = fixture(None).await;
+    let id = &account.id;
+    let now = DaemonState::now_secs();
+    let request = codex_lease();
+    let mut ledger = state.ledger().write().await;
+    let reading = |observed_at_secs| UsageSnapshot {
+        observed_at_secs,
+        weekly: Some(vapor_proto::QuotaWindow {
+            used: vapor_proto::BasisPoints::ZERO,
+            resets_at_secs: Some(now + 604_800),
+            window_secs: 604_800,
+        }),
+        ..Default::default()
+    };
+    ledger.update_account_usage(id, reading(now)).unwrap();
+    let lease = ledger.acquire(&request, now, &Default::default()).unwrap();
+    let notes = state.resets();
+    notes.codex_restored(&ledger, id, revision, now);
+    let covered = |ledger: &PoolLedger, at| {
+        notes.covers_codex_report(
+            ledger,
+            ledger.get_account(id).unwrap(),
+            Some(&request.session_id),
+            at,
+        )
+    };
+    assert!(covered(&ledger, now));
+    assert!(!covered(&ledger, now + 15));
+    let ledger_token = ledger
+        .acquire(&request, now, &Default::default())
+        .unwrap()
+        .token;
+    assert!(!covered(&ledger, now));
+    ledger.release(lease.token).unwrap();
+    assert!(!covered(&ledger, now));
+    notes.codex_restored(&ledger, id, revision, now);
+    assert!(covered(&ledger, now));
+    ledger.update_account_usage(id, reading(now + 1)).unwrap();
+    assert!(!covered(&ledger, now + 1));
+    notes.codex_restored(&ledger, id, revision, now + 1);
+    assert!(covered(&ledger, now + 1));
+    let reenrolled = ledger.get_account(id).unwrap().clone();
+    ledger.release(ledger_token).unwrap();
+    ledger.remove_account(id, false).unwrap();
+    ledger.upsert_account(reenrolled);
+    let row = ledger.get_account(id).unwrap();
+    assert!(!notes.covers_codex_report(&ledger, row, None, now + 1));
+}
+
 // A confirmed claim that empties a full week is kept as a claimed reset; a limit a
 // session reports names the window that was full.
 #[tokio::test]
