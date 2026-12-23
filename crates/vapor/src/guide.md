@@ -11,7 +11,7 @@ Vapor started this session. A harness is one AI subscription set up on this mach
 - A shell tool may stop a long wait. Use `--key <key>` to find the same open question when you ask again. Changing it creates a new ID and tells the earlier caller that the question was replaced.
 - Use `--no-wait` to return at once. Add `--expires-at <UTC timestamp>` to keep the question open after the session ends until the person answers or the deadline passes.
 - Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
-- The person answers under **Needs you**. `vapor notification ls` lists what waits there.
+- The person answers under **Needs you**. `vapor notification ls` lists what your session has waiting there.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
@@ -89,7 +89,7 @@ With **Approve routine permissions** on, Vapor can answer the question about tru
 - `VAPOR_SESSION_ID` stays the same across switches. `VAPOR_ACCOUNT_ID` names the current harness. `VAPOR_TASK_ID` is set in sessions Vapor started in a Rex pane.
 - `vapor doctor` checks the daemon, Rex, the logins, the last updates of Antigravity and Codex, and the settings files. It names the fix for each problem. With `--json`, read each check's `status`, because the command exits 0 even when it finds a problem. `vapor doctor codex` checks the Codex package.
 - `vapor sessions resume` lists sessions lost to a crash or reboot, and `vapor sessions resume <id>` reopens one. Run it only when the person asks.
-- Reopening a session keeps its model, effort, and limits on automatic help even when Rex recovery is off. If Vapor 0.7.85 saved no limits for that session, the preview says it will run with the person's current settings.
+- Reopening a session keeps its model, effort, permission mode, and limits on automatic help even when Rex recovery is off. If Vapor 0.7.85 saved no limits for that session, the preview says it will run with the person's current settings.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge. Either flag also stops follow-ups for that session.
 
 ## Vapor Browser

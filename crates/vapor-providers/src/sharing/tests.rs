@@ -1,0 +1,1071 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: FSL-1.1-MIT
+
+use super::*;
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::Barrier;
+use tempfile::TempDir;
+use vapor_core::SpawnSpec;
+use vapor_os::private_file::link;
+
+use crate::claude;
+
+const MEMORY: &str = "projects/-work/memory/MEMORY.md";
+
+/// Two logins of a client with made-up files.
+struct Two {
+    client: ProviderKind,
+    first: PathBuf,
+    second: PathBuf,
+    folder: TempDir,
+}
+
+type Files<'a> = &'a [(&'a str, &'a str)];
+
+impl Two {
+    fn new(client: ProviderKind, first: Files, second: Files) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let two = Self {
+            client,
+            first: folder.path().join("first"),
+            second: folder.path().join("second"),
+            folder,
+        };
+        write(&two.first, first);
+        write(&two.second, second);
+        two
+    }
+
+    fn claude(first: Files, second: Files) -> Self {
+        Self::new(ProviderKind::Claude, first, second)
+    }
+
+    fn codex(first: Files, second: Files) -> Self {
+        Self::new(ProviderKind::Codex, first, second)
+    }
+
+    fn share(&self) -> io::Result<()> {
+        share(self.client, &self.second, &self.first)
+    }
+
+    fn refresh(&self) {
+        refresh(self.client, &self.second, &self.first).unwrap();
+    }
+
+    fn undo(&self) {
+        undo(self.client, &self.second, &self.first).unwrap();
+    }
+
+    fn own(&self) -> Own {
+        own(self.client, &self.second, &self.first)
+    }
+
+    /// What Vapor starts on the second login, with the person's words.
+    fn start(&self, words: &[&str]) -> SpawnSpec {
+        let program = match self.client {
+            ProviderKind::Codex => "/opt/bin/codex",
+            _ => "/opt/bin/claude",
+        };
+        let first = self.first.to_str().unwrap();
+        self.start_as(Sharing::With(first), program, "no folder", words)
+    }
+
+    /// The same for Claude Code in a folder beside the two logins.
+    fn start_in(&self, project: &str, words: &[&str]) -> SpawnSpec {
+        let first = self.first.to_str().unwrap();
+        self.start_as(Sharing::With(first), "claude", project, words)
+    }
+
+    fn start_as(
+        &self,
+        sharing: Sharing,
+        program: &str,
+        project: &str,
+        words: &[&str],
+    ) -> SpawnSpec {
+        let mut spec = SpawnSpec {
+            program: program.into(),
+            argv: words.iter().map(|word| word.to_string()).collect(),
+            env: Vec::new(),
+            cwd: self.folder.path().join(project).display().to_string(),
+            initial_prompt_via_queue: false,
+        };
+        apply(&login(self.client, Some(&self.second), sharing), &mut spec);
+        spec
+    }
+
+    /// The places where the second login has a link to the same place in the first one.
+    fn links(&self) -> Vec<String> {
+        let files = files(&self.second).into_iter();
+        let links = files
+            .filter(|(place, text)| *text == format!("-> {}", self.first.join(place).display()));
+        links.map(|(place, _)| place).collect()
+    }
+}
+
+fn login(client: ProviderKind, folder: Option<&Path>, sharing: Sharing) -> AccountRecord {
+    let row = serde_json::json!({
+        "id": "x", "label": "x", "provider": client, "readiness": "ready",
+        "config_dir": folder, "active_sessions": 0, "active_frontier_sessions": 0,
+        "supports_images": true,
+    });
+    let mut row: AccountRecord = serde_json::from_value(row).unwrap();
+    row.set_sharing(sharing);
+    row
+}
+
+fn write(folder: &Path, files: Files) {
+    fs::create_dir_all(folder).unwrap();
+    for (place, text) in files {
+        let file = folder.join(place);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+}
+
+/// What a client does that saves a file without looking whether it is a link.
+fn replace(folder: &Path, place: &str, text: &str) {
+    fs::write(folder.join("new"), text).unwrap();
+    fs::rename(folder.join("new"), folder.join(place)).unwrap();
+}
+
+/// Every file with its text, and every link with its target.
+fn files(folder: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(place) = folders.pop() {
+        for entry in fs::read_dir(folder.join(&place)).unwrap() {
+            let place = place.join(entry.unwrap().file_name());
+            let path = folder.join(&place);
+            if is_folder(&path) {
+                folders.push(place);
+                continue;
+            }
+            let text = match fs::read_link(&path) {
+                Ok(target) => format!("-> {}", target.display()),
+                Err(_) => fs::read_to_string(&path).unwrap(),
+            };
+            found.insert(place.display().to_string(), text);
+        }
+    }
+    found
+}
+
+fn read(folder: &Path, place: &str) -> String {
+    fs::read_to_string(folder.join(place)).unwrap_or_else(|e| format!("{place}: {e}"))
+}
+
+#[test]
+fn a_login_gets_the_first_ones_files_and_has_its_own_back_afterwards() {
+    let two = Two::claude(
+        &[
+            ("CLAUDE.md", "Never push."),
+            (
+                "settings.json",
+                r#"{"permissions":{"deny":["Bash(rm:*)"]}}"#,
+            ),
+            ("rules/style.md", "Short words."),
+            ("agents/reviewer.md", "Review."),
+            ("skills/review/SKILL.md", "Read it twice."),
+            ("skills/synced/cloud/SKILL.md", "From the account."),
+            ("skills/.trash/old/SKILL.md", "Deleted."),
+            (".claude.json", r#"{"oauthAccount":{"name":"first"}}"#),
+            (".credentials.json", "made up, first"),
+            ("history.jsonl", "first"),
+            (MEMORY, "first"),
+        ],
+        &[
+            ("CLAUDE.md", "Push often."),
+            ("settings.json", r#"{"permissions":{"allow":["Bash"]}}"#),
+            ("rules/own.md", "Long words."),
+            ("commands/go.md", "Go."),
+            ("skills/review/SKILL.md", "Read it once."),
+            ("skills/mine/SKILL.md", "Mine."),
+            ("skills/synced/cloud/SKILL.md", "From the other account."),
+            (".claude.json", r#"{"oauthAccount":{"name":"second"}}"#),
+            (".credentials.json", "made up, second"),
+            ("history.jsonl", "second"),
+            (MEMORY, "second"),
+        ],
+    );
+    let (first, second) = (files(&two.first), files(&two.second));
+
+    two.share().unwrap();
+    let links = [
+        "CLAUDE.md",
+        "agents",
+        "keybindings.json",
+        "rules",
+        "settings.json",
+        "skills/review",
+    ];
+    assert_eq!(two.links(), links);
+    let stays = |place: &str| {
+        place.starts_with('.')
+            || ["history", "projects", "skills/synced"]
+                .iter()
+                .any(|p| place.starts_with(p))
+    };
+    for (place, text) in &second {
+        let kept = match stays(place) {
+            true => place.clone(),
+            false => format!("before-sharing/{place}"),
+        };
+        assert_eq!(read(&two.second, &kept), *text, "{kept}");
+    }
+    assert_eq!(
+        files(&two.first),
+        first,
+        "nothing changes in the first login"
+    );
+    assert!(two.own().names.is_empty(), "{:?}", two.own());
+
+    // A second time changes nothing.
+    let shared = files(&two.second);
+    two.share().unwrap();
+    two.refresh();
+    assert_eq!(files(&two.second), shared);
+
+    two.undo();
+    assert_eq!(files(&two.second), second);
+    assert_eq!(files(&two.first), first);
+    two.undo();
+    assert_eq!(files(&two.second), second);
+}
+
+#[test]
+fn what_a_client_writes_in_one_login_counts_in_the_other() {
+    let two = Two::claude(&[("settings.json", "{}")], &[]);
+    two.share().unwrap();
+    let rules = r#"{"permissions":{"deny":["Read(.env)"]}}"#;
+    fs::write(two.second.join("settings.json"), rules).unwrap();
+    // The first login never had instructions or keys. Whoever writes them first does it for both.
+    fs::write(two.second.join("CLAUDE.md"), "Never push.").unwrap();
+    fs::write(two.second.join("keybindings.json"), "[]").unwrap();
+    two.refresh();
+    assert_eq!(read(&two.first, "settings.json"), rules);
+    assert_eq!(read(&two.first, "CLAUDE.md"), "Never push.");
+    assert_eq!(read(&two.first, "keybindings.json"), "[]");
+    assert!(two.own().is_empty(), "{:?}", two.own());
+}
+
+#[test]
+fn a_start_links_what_is_new_and_leaves_what_the_login_got_itself() {
+    let two = Two::codex(&[("AGENTS.md", "Never push."), ("hooks.json", "{}")], &[]);
+    two.share().unwrap();
+    // Codex writes a rule when the person allows a command, and an agent writes a skill.
+    write(
+        &two.second,
+        &[
+            ("rules/default.rules", "allow ls"),
+            ("skills/review/SKILL.md", "Read it once."),
+        ],
+    );
+    replace(&two.second, "AGENTS.md", "Push often.");
+    write(
+        &two.first,
+        &[
+            ("prompts/ask.md", "Ask."),
+            ("rules/default.rules", "allow cat"),
+            ("rules/team.rules", "forbid rm"),
+            ("skills/review/SKILL.md", "Read it twice."),
+            ("skills/review/more.md", "More."),
+            ("skills/.system/own/SKILL.md", "Codex made this."),
+        ],
+    );
+    fs::remove_file(two.first.join("hooks.json")).unwrap();
+    two.refresh();
+    // Half of one skill and half of another would be neither.
+    let links = ["config.toml", "prompts", "rules/team.rules"];
+    assert_eq!(two.links(), links);
+    assert_eq!(read(&two.second, "AGENTS.md"), "Push often.");
+    assert_eq!(read(&two.second, "rules/default.rules"), "allow ls");
+    assert_eq!(read(&two.second, "skills/review/SKILL.md"), "Read it once.");
+    let own = two.own();
+    assert_eq!(own.names, ["AGENTS.md", "rules", "skills/review"]);
+    assert!(own.instructions && !own.memory);
+}
+
+#[test]
+fn settings_that_a_client_put_in_place_of_the_link_go_aside() {
+    let two = Two::claude(
+        &[("settings.json", r#"{"model":"opus"}"#)],
+        &[("settings.json", r#"{"model":"sonnet"}"#)],
+    );
+    two.share().unwrap();
+    for text in [r#"{"env":{"A":"1"}}"#, r#"{"env":{"A":"2"}}"#] {
+        replace(&two.second, "settings.json", text);
+        assert_eq!(two.own().names, ["settings.json"]);
+        two.refresh();
+        assert_eq!(
+            two.links(),
+            ["CLAUDE.md", "keybindings.json", "settings.json"]
+        );
+    }
+    let kept = |place| read(&two.second, place);
+    assert_eq!(
+        kept("before-sharing/settings.json"),
+        r#"{"model":"sonnet"}"#
+    );
+    assert_eq!(kept("while-sharing/settings.json"), r#"{"env":{"A":"1"}}"#);
+    assert_eq!(
+        kept("while-sharing-2/settings.json"),
+        r#"{"env":{"A":"2"}}"#
+    );
+
+    // What stands in the way of the old file is kept, too.
+    replace(&two.second, "settings.json", r#"{"env":{"A":"3"}}"#);
+    two.undo();
+    assert_eq!(kept("settings.json"), r#"{"model":"sonnet"}"#);
+    assert_eq!(
+        kept("while-sharing-3/settings.json"),
+        r#"{"env":{"A":"3"}}"#
+    );
+}
+
+#[test]
+fn settings_that_name_an_account_stay_with_their_login() {
+    let claude = [
+        r#"{"apiKeyHelper":"/bin/key"}"#,
+        r#"{"forceLoginMethod":"claudeai"}"#,
+        r#"{"forceLoginOrgUUID":"0"}"#,
+        r#"{"env":{"ANTHROPIC_API_KEY":"made up"}}"#,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://example.test"}}"#,
+        r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+        r#"{"env":{"CLAUDE_CODE_USE_FOUNDRY":"1"}}"#,
+    ];
+    let codex = [
+        "cli_auth_credentials_store = \"keyring\"",
+        "forced_login_method = \"api\"",
+        "model_provider = \"other\"",
+        "openai_base_url = \"https://example.test\"",
+        "profile = \"work\"\n[profiles.work]\nmodel_provider = \"other\"",
+        "model_instructions_file = \"../base.md\"",
+    ];
+    let cases = (claude
+        .map(|text| (ProviderKind::Claude, "settings.json", text))
+        .into_iter())
+    .chain(codex.map(|text| (ProviderKind::Codex, "config.toml", text)));
+    for (client, place, text) in cases {
+        let (fine, own) = match client {
+            ProviderKind::Claude => (r#"{"env":{"EDITOR":"vi"}}"#, r#"{"tui":"inline"}"#),
+            _ => (
+                "model_provider = \"openai\"",
+                "[mcp_servers.own]\ncommand = \"own\"",
+            ),
+        };
+        let two = Two::new(client, &[(place, text)], &[(place, own)]);
+        two.share().unwrap();
+        assert_eq!(read(&two.second, place), own, "{text}");
+        assert!(two.own().is_empty(), "{text}: nobody can choose these");
+
+        fs::write(two.first.join(place), fine).unwrap();
+        two.refresh();
+        assert_eq!(read(&two.second, place), fine);
+        fs::write(two.first.join(place), text).unwrap();
+        two.refresh();
+        assert!(!is_there(&two.second.join(place)), "{text}: the link goes");
+    }
+}
+
+#[test]
+fn settings_that_nobody_can_read_change_nothing() {
+    let first = [
+        ("CLAUDE.md", "Never push."),
+        ("settings.json", r#"{"model":"#),
+    ];
+    let two = Two::claude(&first, &[("settings.json", r#"{"tui":"inline"}"#)]);
+    let before = files(&two.second);
+    let failed = two.share().unwrap_err();
+    assert_eq!(failed.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        failed
+            .to_string()
+            .ends_with("first/settings.json can't be read")
+    );
+    assert_eq!(files(&two.second), before);
+
+    // While somebody writes them, the link stays.
+    fs::write(two.first.join("settings.json"), "{}").unwrap();
+    two.share().unwrap();
+    fs::write(two.first.join("settings.json"), first[1].1).unwrap();
+    two.refresh();
+    assert!(two.links().contains(&"settings.json".into()));
+}
+
+#[test]
+fn starts_at_the_same_time_move_a_file_once() {
+    for _ in 0..20 {
+        let two = Two::claude(&[("settings.json", "{}")], &[("CLAUDE.md", "Push often.")]);
+        let together = |act: &(dyn Fn() + Sync)| {
+            let ready = Barrier::new(8);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        ready.wait();
+                        act();
+                    });
+                }
+            });
+        };
+        together(&|| two.share().unwrap());
+        assert_eq!(read(&two.second, "before-sharing/CLAUDE.md"), "Push often.");
+        replace(&two.second, "settings.json", r#"{"env":{}}"#);
+        together(&|| two.refresh());
+        assert_eq!(
+            read(&two.second, "while-sharing/settings.json"),
+            r#"{"env":{}}"#
+        );
+        let names = names(&two.second);
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.to_string_lossy().ends_with("-2")),
+            "{names:?}"
+        );
+        together(&|| two.undo());
+        assert_eq!(read(&two.second, "CLAUDE.md"), "Push often.");
+    }
+}
+
+#[test]
+fn one_program_waits_for_another() {
+    let two = Two::claude(&[], &[]);
+    let login = Login::new(two.client, &two.second, &two.first);
+    let lock = login.lock().unwrap();
+    let other = File::open(&two.second).unwrap();
+    assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+    drop(lock);
+    other.try_lock().unwrap();
+}
+
+#[test]
+fn a_login_folder_can_be_a_link() {
+    let two = Two::claude(
+        &[("CLAUDE.md", "Never push.")],
+        &[("CLAUDE.md", "Push often.")],
+    );
+    let folder = two.first.with_file_name("link");
+    link(&two.second, &folder).unwrap();
+    share(two.client, &folder, &two.first).unwrap();
+    assert_eq!(read(&two.second, "CLAUDE.md"), "Never push.");
+    undo(two.client, &folder, &two.first).unwrap();
+    assert_eq!(read(&two.second, "CLAUDE.md"), "Push often.");
+
+    // One that leads to the first login has the same files already.
+    fs::remove_file(&folder).unwrap();
+    link(&two.first, &folder).unwrap();
+    let before = files(&two.first);
+    share(two.client, &folder, &two.first).unwrap();
+    refresh(two.client, &folder, &two.first).unwrap();
+    undo(two.client, &folder, &two.first).unwrap();
+    assert!(own(two.client, &folder, &two.first).is_empty());
+    assert_eq!(files(&two.first), before);
+}
+
+#[test]
+fn links_that_the_person_made_go_on_working() {
+    let two = Two::claude(
+        &[
+            ("CLAUDE.md", "Never push."),
+            ("skills/review/SKILL.md", "Read it twice."),
+        ],
+        &[("rules/own.md", "Long words.")],
+    );
+    let dotfiles = two.first.with_file_name("dotfiles");
+    write(
+        &dotfiles,
+        &[("skills/mine/SKILL.md", "Mine."), ("keys.json", "[]")],
+    );
+    link(&two.first.join("CLAUDE.md"), &two.second.join("CLAUDE.md")).unwrap();
+    link(&dotfiles.join("skills"), &two.second.join("skills")).unwrap();
+    link(
+        &dotfiles.join("keys.json"),
+        &two.first.join("keybindings.json"),
+    )
+    .unwrap();
+    link(
+        &dotfiles.join("keys.json"),
+        &two.second.join("keybindings.json"),
+    )
+    .unwrap();
+    // The first login has its rules from the second one.
+    link(&two.second.join("rules"), &two.first.join("rules")).unwrap();
+    let before = files(&two.second);
+    assert_eq!(two.own().names, ["skills/mine"]);
+
+    two.share().unwrap();
+    assert_eq!(read(&two.second, "rules/own.md"), "Long words.");
+    assert_eq!(read(&two.first, "rules/own.md"), "Long words.");
+    assert_eq!(read(&two.second, "keybindings.json"), "[]");
+    assert_eq!(
+        read(&two.second, "skills/review/SKILL.md"),
+        "Read it twice."
+    );
+    assert_eq!(read(&dotfiles, "skills/mine/SKILL.md"), "Mine.");
+    assert_eq!(names(&dotfiles.join("skills")), ["mine"]);
+    two.undo();
+    // This link looks like Vapor's own one, and it leads to what the login had with it.
+    let mut after = files(&two.second);
+    after.insert("CLAUDE.md".into(), before["CLAUDE.md"].clone());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn without_the_first_login_nothing_changes() {
+    let two = Two::claude(
+        &[("CLAUDE.md", "Never push.")],
+        &[("CLAUDE.md", "Push often.")],
+    );
+    let (before, away) = (files(&two.second), two.first.with_file_name("away"));
+    fs::rename(&two.first, &away).unwrap();
+    assert_eq!(two.share().unwrap_err().kind(), io::ErrorKind::NotFound);
+    two.refresh();
+    assert_eq!(files(&two.second), before);
+
+    // The folder of a login that Vapor forgot stays, and so do the links to it.
+    fs::rename(&away, &two.first).unwrap();
+    two.share().unwrap();
+    let shared = files(&two.second);
+    fs::rename(&two.first, &away).unwrap();
+    two.refresh();
+    assert_eq!(files(&two.second), shared);
+    two.undo();
+    assert_eq!(files(&two.second), before);
+}
+
+#[test]
+fn only_what_the_first_login_lacks_is_the_logins_own() {
+    let first = [
+        ("CLAUDE.md", "Never push."),
+        ("rules/style.md", "Short words."),
+        ("settings.json", r#"{"env":{"EDITOR":"vi"}}"#),
+        ("skills/review/SKILL.md", "Read it twice."),
+    ];
+    let nothing = [
+        ("CLAUDE.md", " \n"),
+        ("CLAUDE.md", "Never push."),
+        ("rules/style.md", "Short words."),
+        ("rules/.DS_Store", "Finder"),
+        ("settings.json", r#"{"model":"opus","theme":"dark"}"#),
+        ("skills/review/SKILL.md", "Read it twice."),
+        ("skills/synced/cloud/SKILL.md", "From the account."),
+        ("projects/-work/session.jsonl", "{}"),
+        ("plugins/cache/team/review/1/x", "A plugin."),
+    ];
+    for file in nothing {
+        let own = Two::claude(&first, &[file]).own();
+        assert!(own.is_empty(), "{file:?}: {own:?}");
+    }
+    let some = [
+        ("CLAUDE.md", "Push often.", "CLAUDE.md", true),
+        ("rules/own.md", "Long words.", "rules", true),
+        (
+            "settings.json",
+            r#"{"permissions":{}}"#,
+            "settings.json",
+            false,
+        ),
+        ("skills/review/more.md", "More.", "skills/review", false),
+        ("commands/go.md", "Go.", "commands", false),
+    ];
+    for (place, text, name, instructions) in some {
+        let own = Two::claude(&first, &[(place, text)]).own();
+        assert_eq!(
+            (own.names, own.instructions),
+            (vec![name.into()], instructions)
+        );
+    }
+    let own = Two::claude(&first, &[(MEMORY, "Learned.")]).own();
+    assert!(own.memory && own.names.is_empty() && !own.is_empty());
+
+    // Vapor writes the first line into each home that it makes, and Codex the others.
+    let made = "cli_auth_credentials_store = \"file\"\nmodel = \"gpt-6.3-astra\"\n\
+                [projects.\"/work\"]\ntrust_level = \"trusted\"\n";
+    let codex = |text| Two::codex(&[], &[("config.toml", text)]).own();
+    assert!(codex(made).is_empty());
+    let own = codex("[mcp_servers.own]\ncommand = \"own\"\n");
+    assert_eq!(
+        (own.names, own.instructions),
+        (vec!["config.toml".into()], false)
+    );
+}
+
+#[test]
+fn codex_gets_every_file_that_its_settings_name() {
+    let settings = "model_instructions_file = \"./notes/base.md\"\n\
+        model_catalog_json = \"/work/models.json\"\n\
+        [plugins.\"review@team\"]\nenabled = true\n\
+        [plugins.\"lint@team\"]\nenabled = true\n\
+        [plugins.\"mail@openai-curated-remote\"]\nenabled = true\n\
+        [plugins.\"../../x@team\"]\nenabled = true\n";
+    let made = "cli_auth_credentials_store = \"file\"\n";
+    let two = Two::codex(
+        &[
+            ("config.toml", settings),
+            ("work.config.toml", "model_provider = \"openai\"\n"),
+            ("other.config.toml", "model_provider = \"other\"\n"),
+            ("notes/base.md", "Never push."),
+            ("notes/private.md", "Nobody names this one."),
+            ("plugins/cache/team/review/1/x", "Review."),
+            ("plugins/cache/team/lint/1/x", "Lint."),
+            ("plugins/cache/openai-curated-remote/mail/1/x", "Mail."),
+        ],
+        &[
+            ("config.toml", made),
+            ("plugins/cache/team/lint/2/x", "Lint, newer."),
+        ],
+    );
+    let before = files(&two.second);
+    two.share().unwrap();
+    let links = [
+        "AGENTS.md",
+        "config.toml",
+        "notes/base.md",
+        "plugins/cache/team/review",
+        "work.config.toml",
+    ];
+    assert_eq!(two.links(), links);
+    assert_eq!(
+        read(&two.second, "plugins/cache/team/lint/2/x"),
+        "Lint, newer."
+    );
+    assert!(two.own().is_empty(), "{:?}", two.own());
+    two.undo();
+    assert_eq!(files(&two.second), before);
+}
+
+#[test]
+fn a_session_that_missed_the_separation_changes_nothing() {
+    let two = Two::claude(
+        &[("CLAUDE.md", "First."), ("settings.json", "{}")],
+        &[("settings.json", r#"{"model": "opus"}"#)],
+    );
+    two.share().unwrap();
+    // The Finder leaves this file in every folder that somebody opens.
+    fs::write(two.second.join(BEFORE).join(".DS_Store"), "").unwrap();
+    two.undo();
+    let alone = files(&two.second);
+    let spec = two.start(&["--model", "opus"]);
+    assert_eq!(files(&two.second), alone);
+    assert_eq!(alone["settings.json"], r#"{"model": "opus"}"#);
+    assert_eq!((spec.argv.len(), spec.env.len()), (2, 0));
+}
+
+#[test]
+fn a_start_takes_the_servers_and_plugins_of_the_first_login_along() {
+    let servers = r#"{"oauthAccount": {}, "mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#;
+    let two = Two::claude(&[(".claude.json", servers), ("settings.json", "{}")], &[]);
+    two.share().unwrap();
+    write(&two.first, &[("rules/new.md", "New.")]);
+    let words = ["--model", "opus", "--", "Try --bare"];
+    let spec = two.start(&words);
+
+    let first = two.first.display();
+    let option = format!("--mcp-config={first}/.claude.json");
+    assert_eq!(spec.argv[0], option);
+    assert_eq!(spec.argv[1..], words);
+    let (name, folder) = &spec.env[0];
+    assert_eq!(name, "CLAUDE_CODE_PLUGIN_CACHE_DIR");
+    assert_eq!(*folder, format!("{first}/plugins"));
+    assert_eq!(read(&two.second, "rules/new.md"), "New.");
+    // The subscription pays, as without the option.
+    let paid = crate::primer::launch_options(ProviderKind::Claude, &spec.argv);
+    assert_eq!(paid, ["--model", "opus"]);
+    let own = ["--mcp-config=/work/servers.json".to_owned()];
+    assert_eq!(
+        crate::primer::launch_options(ProviderKind::Claude, &own),
+        own
+    );
+}
+
+/// What Claude Code reads for a session in `project`.
+fn seen(login: &Path, project: &Path, spec: &SpawnSpec) -> [String; 5] {
+    let memory = spec.argv.iter().find_map(|word| {
+        let settings: serde_json::Value = serde_json::from_str(word).ok()?;
+        Some(PathBuf::from(
+            settings.get("autoMemoryDirectory")?.as_str()?,
+        ))
+    });
+    let memory = memory.unwrap_or_else(|| {
+        let project = claude::slug_for_cwd(project.to_str().unwrap());
+        login.join("projects").join(project).join("memory")
+    });
+    let more = (spec.argv.iter()).filter_map(|word| word.strip_prefix("--mcp-config="));
+    let servers: BTreeMap<String, String> = std::iter::once(login.join(".claude.json"))
+        .chain(more.map(PathBuf::from))
+        .flat_map(|file| {
+            let file: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            let servers = file["mcpServers"].as_object().cloned().unwrap_or_default();
+            servers
+                .into_iter()
+                .map(|(name, server)| (name, server.to_string()))
+        })
+        .collect();
+    [
+        read(login, "CLAUDE.md"),
+        read(login, "settings.json"),
+        read(login, "skills/review/SKILL.md"),
+        read(&memory, "MEMORY.md"),
+        format!("{servers:?}"),
+    ]
+}
+
+/// A session that moved to a login with a folder of its own went on with that folder's older
+/// instructions and without its memory.
+#[test]
+fn a_move_keeps_the_instructions_settings_skills_memory_and_servers() {
+    let own = [
+        (".claude.json", r#"{"oauthAccount": "second"}"#),
+        (".credentials.json", "second"),
+        ("history.jsonl", "second"),
+    ];
+    let two = Two::claude(
+        &[
+            ("CLAUDE.md", "New."),
+            (
+                "settings.json",
+                r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#,
+            ),
+            ("skills/review/SKILL.md", "New."),
+            (
+                ".claude.json",
+                r#"{"oauthAccount": "first", "mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#,
+            ),
+            (".credentials.json", "first"),
+            ("history.jsonl", "first"),
+        ],
+        &[
+            ("CLAUDE.md", "Old."),
+            ("settings.json", "{}"),
+            ("skills/review/SKILL.md", "Old."),
+        ],
+    );
+    write(&two.second, &own);
+    let project = two.folder.path().canonicalize().unwrap().join("work");
+    let memory = claude::slug_for_cwd(project.to_str().unwrap());
+    let memory = format!("projects/{memory}/memory/MEMORY.md");
+    write(&project, &[(".git/HEAD", "")]);
+    write(&two.first, &[(&memory, "New.")]);
+    write(&two.second, &[(&memory, "Old.")]);
+
+    let words = ["--resume", "11111111-2222-3333-4444-555555555555"];
+    let first = two.start_as(Sharing::Undecided, "claude", "work", &words);
+    let before = seen(&two.first, &project, &first);
+    assert_ne!(seen(&two.second, &project, &first), before);
+    two.share().unwrap();
+    let moved = two.start_in("work", &words);
+    assert_eq!(seen(&two.second, &project, &moved), before);
+    // Who the person is there, and what they did there, stays apart.
+    for (place, text) in own {
+        assert_eq!(read(&two.second, place), text);
+    }
+    assert_eq!(read(&two.second, &memory), "Old.");
+}
+
+#[test]
+fn all_worktrees_of_a_repository_have_one_memory() {
+    let two = Two::claude(&[], &[]);
+    let root = two.folder.path().canonicalize().unwrap();
+    let at = root.display();
+    let tree = format!("gitdir: {at}/app/.git/worktrees/tree\n");
+    write(
+        &root,
+        &[
+            ("app/deep/er/file", ""),
+            (
+                "app/.git/worktrees/tree/gitdir",
+                &format!("{at}/tree/.git\n"),
+            ),
+            ("app/.git/worktrees/tree/commondir", "../..\n"),
+            ("tree/.git", &tree),
+            ("tree/deep/file", ""),
+            ("copy/.git", &tree),
+            ("app/.git/modules/part/HEAD", ""),
+            ("app/part/.git", "gitdir: ../.git/modules/part\n"),
+            ("only.git/worktrees/one/gitdir", &format!("{at}/one/.git\n")),
+            ("only.git/worktrees/one/commondir", "../..\n"),
+            (
+                "one/.git",
+                &format!("gitdir: {at}/only.git/worktrees/one\n"),
+            ),
+            ("notes/deep/file", ""),
+        ],
+    );
+    link(&root.join("app"), &root.join("other")).unwrap();
+    let login = Login::new(two.client, &two.second, &two.first);
+    // Claude Code 2.1.357 does the same with each of these.
+    for (folder, project) in [
+        ("app", "app"),
+        ("app/deep/er", "app"),
+        ("other/deep", "app"),
+        ("tree/deep", "app"),
+        ("copy", "copy"),
+        ("app/part", "app/part"),
+        ("one", "only.git"),
+        ("notes/deep", "notes/deep"),
+    ] {
+        let project = claude::slug_for_cwd(root.join(project).to_str().unwrap());
+        let memory = two.first.join("projects").join(project).join("memory");
+        let found = launch::memory(&login, &root.join(folder));
+        assert_eq!(found.unwrap(), memory.to_str().unwrap(), "{folder}");
+    }
+    assert_eq!(launch::memory(&login, &root.join("no folder")), None);
+}
+
+#[test]
+fn a_memory_folder_that_the_person_chose_stays() {
+    let chosen = r#"{"autoMemoryDirectory": "/memory"}"#;
+    let added = |files: Files, words: &[&str]| {
+        let two = Two::claude(&[("settings.json", "{}")], &[]);
+        write(two.folder.path(), files);
+        write(
+            two.folder.path(),
+            &[("app/.git/HEAD", ""), ("app/deep/file", "")],
+        );
+        two.share().unwrap();
+        let start = two.start_in("app/deep", words).argv;
+        start.iter().any(|word| word.contains("/projects/"))
+    };
+    assert!(added(&[], &[]));
+    assert!(added(
+        &[("app/.claude/settings.json", "{}")],
+        &["--settings", "{}"]
+    ));
+    // Above the repository it is no setting of the project.
+    assert!(added(&[(".claude/settings.json", chosen)], &[]));
+    for place in [
+        "first/settings.json",
+        "app/.claude/settings.json",
+        "app/deep/.claude/settings.local.json",
+    ] {
+        assert!(!added(&[(place, chosen)], &[]), "{place}");
+    }
+    assert!(!added(&[("app/.claude/settings.json", "{not json")], &[]));
+    // Both logins have their own settings here, because the first one's name an account.
+    let own = [
+        ("first/settings.json", r#"{"apiKeyHelper": "key"}"#),
+        ("second/settings.json", chosen),
+    ];
+    assert!(added(&own[..1], &[]));
+    assert!(!added(&own, &[]));
+    assert!(!added(&[], &["--settings", chosen]));
+}
+
+#[test]
+fn a_start_leaves_out_servers_that_would_end_it() {
+    let good = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+    let with = |first: Files, words: &[&str]| {
+        let two = Two::claude(first, &[]);
+        two.share().unwrap();
+        two.start(words).argv.len() > words.len()
+    };
+    assert!(with(&[(".claude.json", good)], &["--continue"]));
+    assert!(!with(&[], &[]));
+    for bad in ["", "{}", r#"{"mcpServers": {}}"#, r#"{"mcpServers": []}"#] {
+        assert!(!with(&[(".claude.json", bad)], &[]), "{bad}");
+    }
+    for word in ["--bare", "--safe-mode", "--strict-mcp-config"] {
+        assert!(!with(&[(".claude.json", good)], &[word]), "{word}");
+    }
+}
+
+#[test]
+fn a_company_can_turn_the_servers_off() {
+    let ends = |folder: &str, place: &str, text: &str| {
+        let two = Two::claude(&[], &[]);
+        let company = two.first.join("company");
+        write(
+            &company,
+            &[("other.json", r#"{"disableSideloadFlags": true}"#)],
+        );
+        write(&two.first.join(folder), &[(place, text)]);
+        let login = Login::new(two.client, &two.second, &two.first);
+        launch::may_end(&login, &[company.as_path()])
+    };
+    let off = r#"{"disableSideloadFlags": true}"#;
+    assert!(ends("../second", "remote-settings.json", off));
+    assert!(!ends("../second", "remote-settings.json", "{}"));
+    assert!(!ends("../second", "settings.json", off));
+    assert!(ends("company", "managed-settings.json", off));
+    assert!(!ends("company", "managed-settings.json", "{}"));
+    assert!(ends("company", "managed-settings.d/tools.json", off));
+    assert!(ends("company", "managed-mcp.json", "{}"));
+    // A property list has its names as text, also in its short form.
+    let list = "bplist00\u{1}_disableSideloadFlags\t";
+    assert!(ends("company", "com.anthropic.claudecode.plist", list));
+    assert!(ends("company", "dev/com.anthropic.claudecode.plist", list));
+}
+
+#[test]
+fn plugins_come_from_the_login_that_gives_the_settings() {
+    let two = Two::claude(&[("settings.json", r#"{"apiKeyHelper": "key"}"#)], &[]);
+    two.share().unwrap();
+    assert!(two.start(&[]).env.is_empty());
+    // The first login gets its settings from the first plugin that the person turns on.
+    let two = Two::claude(&[], &[]);
+    two.share().unwrap();
+    assert_eq!(two.start(&[]).env.len(), 1);
+}
+
+#[test]
+fn a_start_on_any_other_login_stays_the_same() {
+    let servers = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+    let two = Two::claude(&[(".claude.json", servers), ("settings.json", "{}")], &[]);
+    two.share().unwrap();
+    for sharing in [Sharing::Undecided, Sharing::Kept, Sharing::Separate] {
+        let spec = two.start_as(sharing, "claude", "", &["--continue"]);
+        assert_eq!((spec.argv.len(), spec.env.len()), (1, 0));
+    }
+    // A script that starts the client can refuse the option. It hands the variable on.
+    let first = two.first.to_str().unwrap();
+    let spec = two.start_as(Sharing::With(first), "/work/start", "", &["--continue"]);
+    assert_eq!((spec.argv.len(), spec.env.len()), (1, 1));
+}
+
+#[test]
+fn codex_runs_the_hooks_that_the_person_trusts_without_asking_again() {
+    let two = Two::codex(&[("hooks.json", "{}")], &[]);
+    let (first, second) = (two.first.display(), two.second.canonicalize().unwrap());
+    let second = second.display();
+    let real = two.first.canonicalize().unwrap();
+    let real = real.display();
+    let settings = format!(
+        r#"
+        [hooks.state."{first}/hooks.json:pre_tool_use:0:0"]
+        enabled = true # On.
+        trusted_hash = "sha256:a"
+        [hooks.state]
+        "{real}/config.toml:stop:0:0" = {{ trusted_hash = "sha256:b", trusted_content_hash = "c" }}
+        "{first}/hooks.json:stop:0:1".trusted_hash = "sha256:old"
+        "{second}/hooks.json:stop:0:1".trusted_hash = "sha256:new"
+        "{first}-other/hooks.json:stop:0:0".trusted_hash = "sha256:d"
+        "/work/.codex/hooks.json:stop:0:0".trusted_hash = "sha256:e"
+        "#
+    );
+    write(&two.first, &[("config.toml", &settings)]);
+    two.share().unwrap();
+    let spec = two.start(&["resume", "--", "Go on"]);
+
+    assert_eq!(spec.argv[0], "-c");
+    assert_eq!(spec.argv[2..], ["resume", "--", "Go on"]);
+    let given = Document::parse(spec.argv[1].clone()).unwrap();
+    let given = given["hooks"]["state"].as_table_like().unwrap();
+    let text = |hook: &str, name: &str| given.get(hook)?.get(name)?.as_str().map(String::from);
+    let hook = format!("{second}/hooks.json:pre_tool_use:0:0");
+    assert_eq!(text(&hook, "trusted_hash").unwrap(), "sha256:a");
+    assert_eq!(given.get(&hook).unwrap()["enabled"].as_bool(), Some(true));
+    let hook = format!("{second}/config.toml:stop:0:0");
+    assert_eq!(text(&hook, "trusted_hash").unwrap(), "sha256:b");
+    assert_eq!(text(&hook, "trusted_content_hash").unwrap(), "c");
+    // What the person answered in this login counts there, and nothing else is the first one's.
+    assert_eq!(given.len(), 2);
+    let paid = crate::primer::launch_options(ProviderKind::Codex, &spec.argv);
+    assert_eq!(paid, ["resume"]);
+}
+
+#[test]
+fn antigravity_has_one_set_of_files_already() {
+    let two = Two::new(ProviderKind::Antigravity, &[("rules/a.md", "A")], &[]);
+    two.share().unwrap();
+    two.refresh();
+    assert!(files(&two.second).is_empty());
+    let none = source(&[], ProviderKind::Antigravity, &two.first);
+    assert_eq!(none, None);
+}
+
+#[test]
+fn the_persons_own_login_gives_the_files_unless_it_stands_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    for folder in [".claude", "work", ".config/vapor/profiles/claude/1"] {
+        fs::create_dir_all(home.join(folder)).unwrap();
+    }
+    let row = |folder: Option<&str>, sharing: Sharing| {
+        let folder = folder.map(|folder| home.join(folder));
+        login(ProviderKind::Claude, folder.as_deref(), sharing)
+    };
+    let from = |rows: &[AccountRecord]| {
+        let from = source(rows, ProviderKind::Claude, home)?;
+        Some(from.strip_prefix(home).unwrap().display().to_string())
+    };
+    let undecided = Sharing::Undecided;
+    let work = home.join("work").display().to_string();
+    let gone = home.join("gone").display().to_string();
+    let made = row(Some(".config/vapor/profiles/claude/1"), undecided);
+    let usual = row(None, undecided);
+    let named = row(Some("work"), undecided);
+    let alone = row(None, Sharing::Separate);
+
+    assert_eq!(from(&[made.clone(), usual]).unwrap(), ".claude");
+    assert_eq!(from(&[made.clone(), alone.clone(), named]).unwrap(), "work");
+    // What a login uses goes on when its source leaves Vapor, and one that is gone doesn't count.
+    let user = |from| row(Some(".config/vapor/profiles/claude/1"), Sharing::With(from));
+    assert_eq!(from(&[alone.clone(), user(&work)]).unwrap(), "work");
+    let left = user(&gone).config_dir.unwrap();
+    assert_eq!(
+        home.join(from(&[alone.clone(), user(&gone)]).unwrap())
+            .display()
+            .to_string(),
+        left
+    );
+    // The person's folder is there after its login left Vapor.
+    let made = [made];
+    assert_eq!(from(&made).unwrap(), ".claude");
+    assert_eq!(from(&[]).unwrap(), ".claude");
+    assert_eq!(from(&[alone]), None, "nothing to share");
+    assert_eq!(source(&made, ProviderKind::Codex, home), None);
+}
+
+/// Places of every kind, with a text that settings can have, too.
+fn some_files() -> impl Strategy<Value = BTreeMap<String, String>> {
+    let place = prop::sample::select(vec![
+        "CLAUDE.md",
+        "settings.json",
+        "keybindings.json",
+        "rules/a.md",
+        "rules/b/c.md",
+        "commands/a.md",
+        "skills/a/SKILL.md",
+        "skills/a/more.md",
+        "skills/b/SKILL.md",
+        "history.jsonl",
+    ]);
+    let text = prop::sample::select(vec!["{}", r#"{"env":{}}"#, r#"{"model":"opus"}"#, " "]);
+    prop::collection::btree_map(place.prop_map(Into::into), text.prop_map(Into::into), 0..8)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Whatever the logins have and whatever the client writes meanwhile, no text gets lost, and
+    /// the login has all of its own back.
+    #[test]
+    fn no_file_gets_lost(first in some_files(), second in some_files(), later in some_files()) {
+        fn as_files(files: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
+            files.iter().map(|(place, text)| (place.as_str(), text.as_str())).collect()
+        }
+        let two = Two::claude(&as_files(&first), &as_files(&second));
+        two.share().unwrap();
+        prop_assert_eq!(&files(&two.first), &first);
+        for (place, text) in &later {
+            let marked = format!("{text}{place}");
+            if two.second.join(place).parent().is_some_and(is_folder) {
+                replace(&two.second, place, &marked);
+            }
+        }
+        let written = files(&two.second);
+        two.refresh();
+        two.undo();
+        let after = files(&two.second);
+        for (place, text) in &second {
+            if !later.contains_key(place) || place != "history.jsonl" {
+                prop_assert_eq!(after.get(place), Some(text), "{}", place);
+            }
+        }
+        for text in written.values().filter(|text| !text.starts_with("->")) {
+            prop_assert!(after.values().any(|kept| kept == text), "{} is gone", text);
+        }
+    }
+}

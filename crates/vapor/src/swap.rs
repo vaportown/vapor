@@ -25,6 +25,7 @@ use limit_input::LimitTurns;
 mod delivery;
 use delivery::{RolloutValidation, TranscriptWatch};
 mod keeper;
+mod mode;
 mod own_login;
 mod program_status;
 mod prompt;
@@ -33,6 +34,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod wish;
 use program_status::ReportedStatuses;
 pub use settings::Permissions;
 
@@ -49,6 +51,7 @@ use vapor_core::approval::{OversightLevel, oversight_for_model};
 use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
 };
+use vapor_core::ranking;
 use vapor_core::rotation::InPlaceRotation;
 use vapor_core::typed_input::{self, TypedTextRefused};
 use vapor_os::process::{WriterScan, tree_writer_scan};
@@ -74,6 +77,7 @@ use vapor_providers::interrupted::{
     session_failure,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
+use vapor_providers::mode::Mode;
 use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stage};
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
@@ -205,19 +209,17 @@ impl PromptDelivery {
             }
             Self::PersonTook { typed: false } => (
                 AttentionKind::Question,
-                "you took over before the handoff was typed. Resume from its file in the terminal scrollback",
+                "you took over before Vapor typed its message. Continue in the terminal",
             ),
             Self::PersonTook { typed: true } => (
                 AttentionKind::Question,
-                "you took over the editor. Review the handoff in the terminal",
+                "you took over the editor. Check the draft before you send it",
             ),
             Self::Refused(refused) => {
                 return Some(BlockedHandoff {
                     since: Instant::now(),
                     kind: AttentionKind::Error,
-                    message: format!(
-                        "Continued on {label}: {refused}. Resume from the handoff file in the terminal scrollback"
-                    ),
+                    message: format!("Continued on {label}: {refused}. Continue in the terminal"),
                 });
             }
             Self::Limited { reason, .. } => {
@@ -366,6 +368,10 @@ const ORPHANS_EVERY: Duration = Duration::from_secs(60);
 /// together reach it as no change at all.
 const REDRAW_NUDGE_GAP: Duration = Duration::from_millis(100);
 
+/// How long the old client has to end after a move. Claude Code gives the shells that it
+/// started a second and a half. Stopped before that, it leaves them running without an owner.
+const END_GRACE: Duration = Duration::from_secs(2);
+
 /// Writer half of a child PTY, shared between the session loop and the host-input thread.
 type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -493,6 +499,9 @@ pub struct RunnerConfig {
     pub allow_cross_provider: bool,
     /// Start on the explicitly selected provider. Later swaps follow rotation policy.
     pub pin_initial_provider: bool,
+    /// Start on this login, and never on another one in its place. Later swaps follow the
+    /// usual policy.
+    pub first_login: Option<AccountId>,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
     /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
     /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
@@ -523,8 +532,13 @@ pub struct RunnerConfig {
 impl RunnerConfig {
     pub(crate) fn use_saved_args(&mut self, mut saved: Vec<String>) {
         if self.resume.is_some() {
-            let typed = running::choice_args(self.provider, &self.extra_args);
+            let mut typed = running::choice_args(self.provider, &self.extra_args);
             running::omit_set_choices(self.provider, &mut saved, &typed);
+            let mode = vapor_providers::mode::places(self.provider, &self.extra_args);
+            if !mode.is_empty() {
+                vapor_providers::mode::without(self.provider, &mut saved);
+            }
+            typed.extend(mode.into_iter().flat_map(|at| self.extra_args[at].to_vec()));
             self.saved_args = saved.len();
             saved.extend(typed);
         }
@@ -537,7 +551,8 @@ impl RunnerConfig {
 
     pub(crate) fn wants_approval_hook(&self) -> bool {
         self.defaults_to_auto_review()
-            && crate::approvals::hook_defaults(self.provider, &self.extra_args).is_some()
+            && self.provider != ProviderKind::Codex
+            && vapor_providers::mode::left_open(self.provider, &self.extra_args)
     }
 
     /// Creates a sensible default configuration for `provider` in `cwd`.
@@ -569,6 +584,7 @@ impl RunnerConfig {
             allow_model_fallback: true,
             allow_cross_provider: true,
             pin_initial_provider: false,
+            first_login: None,
             initial_queued_prompts: Vec::new(),
             answer_status_query: false,
             auto_approve_folder: true,
@@ -621,16 +637,6 @@ struct NativeProgress {
     screen_epoch: u64,
     seq: u64,
     at: SystemTime,
-}
-
-/// A client's refusal that stands on its screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopScreen {
-    /// On screen since then. A report of work beside it can still mean a turn that began
-    /// after it and isn't painted yet.
-    Since(Instant),
-    /// Taken for the limit. Only another screen ends it.
-    Taken,
 }
 
 struct LivePty {
@@ -689,14 +695,19 @@ struct LivePty {
     /// `blocked` (`dialog open`) report, which accompanies Claude's own limit menu without
     /// invalidating `LimitDialog`.
     native_dialog_progress: Option<NativeProgress>,
-    /// The client's refusal, from the complete frame that first shows it until a complete
-    /// frame shows anything else.
-    stop_screen: Cell<Option<StopScreen>>,
+    /// Since when the client's refusal stands on its screen, with no other complete frame
+    /// between.
+    stop_screen: Cell<Option<Instant>>,
+    /// The client refused a turn, and no complete frame has shown another at work since.
+    refused: Cell<bool>,
     /// How long a refusal must stand beside reported work before it is taken for the limit.
     limit_background_grace: Duration,
     reported: Option<ReportedStatuses>,
     /// A full reset withdrew screen-based questions since the last supervision pass.
     screen_reset: bool,
+    /// Set while nobody has asked this client for anything since it opened a conversation:
+    /// the number of the person's Enters when it came on the screen. Until then a refusal in
+    /// the conversation is an old one.
     opening_history: Option<u64>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
@@ -797,6 +808,7 @@ impl CopyWatch {
         now: Instant,
         cwd: &str,
         every: Duration,
+        open: impl FnOnce() -> Option<String>,
     ) -> Option<(String, Option<String>)> {
         if self.found {
             return None;
@@ -809,13 +821,18 @@ impl CopyWatch {
             return None;
         }
         self.next = now + every;
-        let copy = claude::find_copied_conversation(
-            &self.profile,
-            cwd,
-            &self.original,
-            &self.known,
-            self.since,
-        )?;
+        // The client says which conversation it has open. Its files can't tell the copies of
+        // two sessions apart that were made in the same moment.
+        let said = open().filter(|open| *open != self.original);
+        let copy = said.or_else(|| {
+            claude::find_copied_conversation(
+                &self.profile,
+                cwd,
+                &self.original,
+                &self.known,
+                self.since,
+            )
+        })?;
         self.found = true;
         Some((self.original.clone(), Some(copy)))
     }
@@ -914,7 +931,7 @@ impl LivePty {
         // Drop the slave handle in the parent so master reads receive EOF when child exits.
         drop(pair.slave);
 
-        Self::assemble(
+        let mut pty = Self::assemble(
             spec,
             account,
             provider,
@@ -929,7 +946,10 @@ impl LivePty {
                 collect,
                 index_metadata,
             },
-        )
+        )?;
+        let opens = provider == ProviderKind::Claude && claude::opens_conversation(&spec.argv);
+        pty.opening_history = opens.then_some(0);
+        Ok(pty)
     }
 
     /// Takes over the client a previous copy of this program in this process started, as
@@ -963,6 +983,7 @@ impl LivePty {
         pty.review_route = carry.review_route.into();
         pty.resumed = carry.resumed.clone();
         pty.forks = carry.forks;
+        pty.opening_history = carry.only_opened.then_some(0);
         Ok(pty)
     }
 
@@ -984,7 +1005,13 @@ impl LivePty {
             review_route: self.review_route.into(),
             resumed: self.resumed.clone(),
             forks: self.forks,
+            only_opened: self.only_opened(),
         }
+    }
+
+    /// Whether this client opened a conversation, and nobody has asked it for anything yet.
+    fn only_opened(&self) -> bool {
+        self.opening_history.is_some() && self.enters_written.get() == 0
     }
 
     fn assemble(
@@ -1138,6 +1165,7 @@ impl LivePty {
             native_progress: None,
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
+            refused: Cell::new(false),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -1399,7 +1427,11 @@ impl LivePty {
                 now,
             ));
         }
-        let (original, copy) = self.copy_watch.as_mut()?.poll(now, cwd, every)?;
+        let (pid, started) = (self.child.process_id(), self.started_at);
+        let watch = self.copy_watch.as_mut()?;
+        let profile = watch.profile.clone();
+        let open = || Some(ClaudeSession::of(&profile, pid?, started)?.id);
+        let (original, copy) = watch.poll(now, cwd, every, open)?;
         let follows = copy
             .as_ref()
             .is_some_and(|copy| !self.forks || self.native_id.as_ref() == Some(copy));
@@ -1822,13 +1854,28 @@ impl LivePty {
             .map_or(SessionActivity::Idle, |reports| reports.current().activity)
     }
 
-    /// Whether the client's refusal outlasts the work that it still reports.
-    fn limit_grace_elapsed(&self) -> bool {
-        match self.stop_screen.get() {
-            Some(StopScreen::Taken) => true,
-            Some(StopScreen::Since(at)) => at.elapsed() >= self.limit_background_grace,
-            None => false,
+    /// What the client reports about its turn. Background agents, shells, and workflows
+    /// report work too. Once the client refused a turn, only its screen shows that another
+    /// one runs.
+    fn turn_activity(&self) -> SessionActivity {
+        match self.native_activity() {
+            SessionActivity::Working if self.refused.get() => SessionActivity::Idle,
+            activity => activity,
         }
+    }
+
+    /// Changes when the client reports that a turn works or asks something, also if it is
+    /// over by the next look.
+    fn turn_progress(&self) -> Option<u64> {
+        (!self.refused.get()).then_some(self.progress_seq)
+    }
+
+    /// Whether the client's refusal outlasts the work that it still reports. A report beside
+    /// a new refusal can mean a turn that began after it and isn't painted yet.
+    fn limit_grace_elapsed(&self) -> bool {
+        self.stop_screen
+            .get()
+            .is_some_and(|at| self.refused.get() || at.elapsed() >= self.limit_background_grace)
     }
 
     /// Background agents, shells, and workflows go on reporting work after the refusal, and
@@ -1837,13 +1884,15 @@ impl LivePty {
         is_stop_screen(cls) && self.limit_grace_elapsed()
     }
 
-    /// Takes in what a complete frame shows of a refusal.
+    /// Takes in what a complete frame shows of a refusal, or of a turn after it.
     fn note_limit_menu(&self, cls: ScreenClassification) {
+        if at_work(cls) {
+            self.refused.set(false);
+        }
         if !is_stop_screen(cls) {
             self.stop_screen.set(None);
         } else if self.stop_screen.get().is_none() {
-            self.stop_screen
-                .set(Some(StopScreen::Since(Instant::now())));
+            self.stop_screen.set(Some(Instant::now()));
         }
     }
 
@@ -1922,8 +1971,9 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if self.opening_history == Some(self.screen.screen_epoch())
+        if self.only_opened()
             && state == ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
+            && vapor_vt::claude_limit_in_history(&self.screen.visible_lines())
         {
             return ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
         }
@@ -1945,7 +1995,7 @@ impl LivePty {
             return Some(PromptDelivery::Limited { reason, entered });
         }
         let view = ScreenView::read(self);
-        let native = self.native_activity();
+        let native = self.turn_activity();
         (native == SessionActivity::NeedsYou
             || (!entered && (native == SessionActivity::Working || at_work(view.classification)))
             || (!typed && shows_draft(to_vt_provider(self.provider), &self.screen))
@@ -2096,6 +2146,36 @@ impl LivePty {
     fn kill_and_reap(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// Ends the client out of sight, within [`END_GRACE`]. What it prints then, and how it
+    /// ends, is no part of the session.
+    fn end(self) {
+        let Self {
+            mut child,
+            rx,
+            writer,
+            master,
+            ..
+        } = self;
+        if matches!(child.try_wait(), Ok(None)) {
+            // This killer only hangs up.
+            let _ = child.clone_killer().kill();
+        }
+        std::thread::spawn(move || {
+            let until = Instant::now() + END_GRACE;
+            while matches!(child.try_wait(), Ok(None)) {
+                if Instant::now() >= until {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.wait();
+            // Its output needs a reader until here, or it could wait forever to print. And a
+            // terminal that closes sends an Enter, which a client could still take.
+            drop((rx, writer, master));
+        });
     }
 
     /// Takes back what Vapor left in this harness's profile for a launch the switch passed
@@ -2551,6 +2631,22 @@ impl Drop for InboxAtExit<'_> {
     }
 }
 
+/// The project in which `profile` keeps Claude conversation `id` of a session that started in
+/// `cwd`. `/cd` and a worktree move the conversation to another one. A project has the name that
+/// its folder's path becomes in a profile, so that name can stand for the path.
+fn project_of(profile: &Path, id: &str, cwd: &str) -> String {
+    let usual = claude::slug_for_cwd(cwd);
+    if claude::conversation_path(profile, &usual, id).is_file() {
+        return usual;
+    }
+    let found = claude::find_conversation_anywhere(&[profile.to_owned()], id);
+    let folder = found.as_ref().and_then(|found| found.path.parent());
+    let name = folder
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    name.map_or(usual, str::to_owned)
+}
+
 /// Supplemental files that belong to a conversation once its launch is accepted.
 struct ConversationCarry {
     source: PathBuf,
@@ -2564,7 +2660,7 @@ impl ConversationCarry {
         claude::stage_conversation_files(
             &self.source,
             &self.target,
-            cwd,
+            &project_of(&self.source, &self.source_id, cwd),
             &self.source_id,
             &self.target_id,
         )
@@ -2633,6 +2729,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     follower: RefCell<Option<running::Follower>>,
     /// The model and effort that the running client was started with.
     chosen: RefCell<running::Kept>,
+    /// The permission mode of the session.
+    held: RefCell<mode::Held>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -2698,6 +2796,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             kept: RefCell::default(),
             follower: RefCell::default(),
             chosen: RefCell::default(),
+            held: RefCell::default(),
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -2719,10 +2818,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    /// Remembers that the client refused a turn. One model's own limit leaves the login open
+    /// for the others, and that model's meter keeps the session away from it.
+    fn note_refusal(&self, active: &LivePty, now: u64) {
+        let of_a_model = active.provider == ProviderKind::Claude
+            && matches!(
+                claude_limited_model(&active.screen),
+                Some(LimitedModel::Named(_))
+            );
+        if !of_a_model {
+            self.note_limited(&active.account, now);
+        }
+    }
+
     /// Remembers that `account` showed a usage limit, until the reset its meters name, or
     /// for [`Pace::rewalk_unknown`] when they name none.
     fn note_limited(&self, account: &AccountRecord, now: u64) {
-        let until = limit_lifts_at(account, now).unwrap_or_else(|| {
+        let until = ranking::limit_lifts_at(account, now).unwrap_or_else(|| {
             now.saturating_add(self.config.pace.rewalk_unknown.as_secs().max(1))
         });
         let mut limited = self.limited.borrow_mut();
@@ -3074,17 +3186,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let account = self
             .find_account(&handed.account_id)
             .unwrap_or_else(|_| handed.login());
-        // Older wrappers handed over only a deadline. Don't assume a cached reading is new.
+        // Only the deadlines come along, without the readings behind them, and 0.7.85 took the
+        // end of one model's week for that of the login. The next reading of a login that is
+        // still full says so within this time.
         let at = now_secs();
+        let soon = at.saturating_add(self.config.pace.rewalk_unknown.as_secs());
+        let refusal = |until: u64| availability::Refusal::after_upgrade(at, until.min(soon));
+        let limited = handed.limited.iter();
         self.limited.replace(
-            handed
-                .limited
-                .iter()
-                .map(|(id, &until)| (id.clone(), availability::Refusal::after_upgrade(at, until)))
+            limited
+                .map(|(id, &until)| (id.clone(), refusal(until)))
                 .collect(),
         );
         self.kept.replace(handed.kept.clone());
         self.chosen.replace(handed.chosen.clone());
+        self.held.replace(handed.held.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
@@ -3164,6 +3280,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
+    /// The login that the person chose for this session's start. A conversation that opens
+    /// again goes to its own login instead.
+    fn only_login(&self) -> Option<AccountId> {
+        let first = self.config.first_login.clone();
+        first.filter(|_| self.opens().is_none())
+    }
+
     fn no_login_to_start(&self) -> String {
         let mut accounts = self.transport.list_accounts().unwrap_or_default();
         let signed_out = self.signed_out_claude.borrow();
@@ -3176,7 +3299,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let now = now_secs();
         let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
-        no_eligible_harness_error(self.config.provider, &accounts, now, offset)
+        let mut chosen = String::new();
+        if let Some(only) = self.only_login() {
+            accounts.retain(|login| login.id == only);
+            let name = accounts
+                .first()
+                .map_or(&*only.0, |login| login.display_name());
+            chosen = format!("You chose {name} for this session. ");
+        }
+        let why = no_eligible_harness_error(self.config.provider, &accounts, now, offset);
+        chosen + &why
     }
 
     /// Reads up to `budget` new bytes of a conversation's record, and notes what it runs
@@ -3200,6 +3332,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let kept = kept.entry(login.provider).or_default();
             kept.fill(&old);
             kept.take_in(&new);
+            let mut held = self.held.borrow_mut();
+            held.recorded(login.provider, old.mode, new.mode);
         }
     }
 
@@ -3214,9 +3348,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Before a move, takes what the client's screen says and its record may not.
     fn note_the_screen(&self, active: &LivePty) {
-        if active.provider == ProviderKind::Claude
-            && running::border_says_ultracode(&active.screen.visible_lines())
-        {
+        let lines = active.screen.visible_lines();
+        if let Some(mode) = mode::on_screen(active.provider, &lines) {
+            self.held.borrow_mut().shown(mode);
+        }
+        if active.provider == ProviderKind::Claude && running::border_says_ultracode(&lines) {
             let mut kept = self.kept.borrow_mut();
             kept.entry(active.provider).or_default().ultracode_is_on();
         }
@@ -3264,6 +3400,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .get(&provider)
             .and_then(|kept| kept.started(provider));
         let mut picked = kept.unwrap_or_else(|| started.clone());
+        let ultra = picked.ultra.or(started.ultra);
         // Claude may record a release without ever writing the starting effort.
         if picked.family == started.family && picked.word().is_none() {
             picked = vapor_proto::dispatch::Started {
@@ -3271,6 +3408,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ..started.clone()
             };
         }
+        picked.ultra = ultra;
         Some(picked)
     }
 
@@ -3664,6 +3802,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut approver,
                     );
                     context.titles.feed(&chunk);
+                    // The person has asked for something, so a refusal counts from here on.
+                    active
+                        .opening_history
+                        .take_if(|enters| *enters != router.enters());
 
                     view = ScreenView::read(&active);
                     grace_reread_at = None;
@@ -3674,9 +3816,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.drawn_since_resize()
                     {
                         judged_progress = active.native_progress;
-                        // Background work reports on beside a refusal. A report means
-                        // that the session moved on only once the refusal is gone.
-                        if is_limit_state(cls).is_none() {
+                        // Background work reports on after a refusal, and that ends no wait.
+                        if is_limit_state(cls).is_none() && !active.refused.get() {
                             self.own_wait.take();
                             writer_recheck = None;
                             park = None;
@@ -3695,6 +3836,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && active.screen.drawn_since_resize()
                     {
                         active.skip_handoff = false;
+                        active.opening_history = None;
                         last_work_input = before_typing.generation;
                         if let Some(pending) = &mut pending_handoff {
                             pending.submission = Submission::Submitted;
@@ -4261,21 +4403,28 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 // Decide whether to switch, claim a reset and recap an
-                // answer from one snapshot. A visible end without its start
-                // can confirm a limit, but cannot authorize further work.
+                // answer from one snapshot. An end without its start confirms
+                // a limit too. The handoff finds the start in the whole file.
                 let window = active_conversation
                     .as_deref()
                     .filter(|_| {
                         active.provider != ProviderKind::Antigravity || pending_handoff.is_some()
                     })
                     .map(|path| read_limit_tail(active.provider, path));
-                // The client is writing, or a long file is read for the first time. A client
-                // that ended in the middle of a row never finishes it, so this has an end. A
-                // limit found in the file itself has none: finding it again needs a whole file.
+                // The client is writing, a long file is read for the first time, or the Mac had
+                // no file handle left for a moment. A client that ended in the middle of a row
+                // never finishes it, so this has an end, and a file that nobody can open has an
+                // early one. A limit found in the file itself has none: finding it again needs
+                // a whole file.
+                let looks = match &window {
+                    Some(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => 7,
+                    Some(Err(error)) if needs_another_look(error) => 7,
+                    Some(Err(_)) => 4,
+                    _ => 0,
+                };
                 if active.provider == ProviderKind::Claude
-                    && (misses < 7 || transcript_failure_id.is_some())
-                    && matches!(&window, Some(Err(error)) if needs_another_look(error)
-                        || error.kind() == std::io::ErrorKind::UnexpectedEof)
+                    && looks > 0
+                    && (misses < looks || transcript_failure_id.is_some())
                 {
                     writer_recheck = Some(WriterRecheck::incomplete(
                         misses,
@@ -4348,14 +4497,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     .as_ref()
                     .and_then(|s| s.answer_ms)
                     .is_some_and(|at| at >= unix_ms(active.started_at));
-                let mut completed = match active.provider {
+                let answered = match active.provider {
                     ProviderKind::Codex => codex_tail.and_then(codex_completed_turn),
                     ProviderKind::Claude => {
                         turn.and_then(vapor_providers::completed_turn::claude_completed_turn)
                     }
                     ProviderKind::Antigravity => None,
-                }
-                .filter(|turn| turn.at_ms >= unix_ms(active.started_at));
+                };
+                let was_answered = answered.is_some();
+                let mut completed =
+                    answered.filter(|turn| turn.at_ms >= unix_ms(active.started_at));
+                // Only the first client received the launch arguments. A later
+                // submission or a completed answer ends that request.
+                let launch_request = context.initial_goal.filter(|_| {
+                    !adopted
+                        && self.restore.is_none()
+                        && rotation.swap_epoch() == SwapEpoch(0)
+                        && router.enters() + active.enters_written.get() == 0
+                        && !warning
+                        && completed.is_none()
+                        && !agy_answer
+                });
+                // Nothing was cut off after an answer, even one from before this client. Only
+                // the request that this client was started with can still be missing in its file.
+                let finished = completed.is_some() || (was_answered && launch_request.is_none());
                 if codex_limit
                     && transcript_failure_id.is_none()
                     && let Some(observed) = &mut limit.codex_limit
@@ -4424,16 +4589,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let pending = pending_handoff
                     .as_ref()
                     .filter(|_| selection.current() && !agy_answer && completed.is_none());
-                // Decide the fate of a pending handoff from the same checked
-                // snapshot. A clipped tail can start with a delayed prompt
-                // echo, after a question or worker that still needs attention.
-                let codex_waiting = active.provider == ProviderKind::Codex
-                    && turn.is_some_and(|tail| vapor_providers::codex::turn_status(tail).waiting());
+                // Going on is the rule. A recap is right only for an answer that is complete,
+                // a question to the person, and a recap that was itself cut off.
+                let asks_person = window.as_ref().is_some_and(|w| w.asks_person());
                 let mut prior = None;
-                let action = if unknown_start || codex_waiting {
+                let action = if asks_person {
                     stage::HandoffAction::Recap
                 } else if let Some(pending) = pending
-                    && let Some((action, source)) = pending.carry(&failures, turn)
+                    && let Some((action, source)) = pending.carry(
+                        &failures,
+                        active_conversation.is_some(),
+                        codex_tail.or(turn),
+                    )
                 {
                     prior = Some(pending.bundle.as_ref());
                     completed = source;
@@ -4449,7 +4616,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     stage::HandoffAction::Recap
                 } else if advisory_only
                     || agy_answer
-                    || completed.is_some()
+                    || finished
                     || !self.config.auto_continue
                     || (active.provider == ProviderKind::Antigravity
                         && pending.is_some_and(|p| p.action == stage::HandoffAction::Recap))
@@ -4611,13 +4778,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         _ => now_secs(),
                     };
-                    if self.config.auto_continue
-                        && !codex_waiting
-                        && completed.is_none()
-                        && !agy_answer
-                        && (action == stage::HandoffAction::Resume
-                            || unknown_start && pending.is_none())
-                    {
+                    if self.config.auto_continue && action == stage::HandoffAction::Resume {
                         let mut wait = own_login::OwnWait::new(
                             &active.account,
                             refused_at,
@@ -4676,7 +4837,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     // The login refused the turn, whatever ended the question about the others.
-                    self.note_limited(&active.account, refused_at);
+                    self.note_refusal(&active, refused_at);
                     if !answered {
                         let why = if !selection.current() {
                             SwitchMissedWhy::Person
@@ -4711,18 +4872,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                 let enters_before = router.enters() + active.enters_written.get();
                 let input_before_walk = selection.generation;
-                let first_client =
-                    !adopted && self.restore.is_none() && rotation.swap_epoch() == SwapEpoch(0);
                 let evidence = WalkEvidence {
-                    // Only the first client received the launch arguments. A later
-                    // submission or a completed answer ends that request.
-                    launch_request: context.initial_goal.filter(|_| {
-                        first_client
-                            && enters_before == 0
-                            && !warning
-                            && completed.is_none()
-                            && !agy_answer
-                    }),
+                    launch_request,
+                    waiting: &window.as_ref().map(|w| w.waiting()).unwrap_or_default(),
                     agy_snapshot: agy_snapshot.as_ref(),
                     forward: prior,
                     checkpoint: limit.checkpoint.as_ref(),
@@ -4873,6 +5025,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continuation.client_replaced(unix_ms(active.started_at));
                     followup.client_replaced(unix_ms(active.started_at), selection.generation);
                     pending_handoff = None;
+                    let mut notice = tracker.notice().take();
+                    if matches!(&delivery, SwitchDelivery::Handoff { bundle, .. }
+                        if stage::left_unread(bundle))
+                    {
+                        notice = Some(Status::needs_you(
+                            AttentionKind::Error,
+                            "Vapor could not read the conversation that the limit stopped. Tell the new client what to do next.",
+                        ));
+                    }
                     if let SwitchDelivery::Handoff { bundle, submission } = delivery
                         && selection.current()
                     {
@@ -4913,6 +5074,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         Instant::now(),
                         self.config.pace,
                     );
+                    *tracker.notice() = notice;
                     view = ScreenView::read(&active);
                     judged_progress = active.native_progress;
                 } else {
@@ -5046,6 +5208,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reports,
                         opening,
                         chosen: self.chosen.borrow().clone(),
+                        held: self.held.borrow().clone(),
                         access_key: active
                             .session_access
                             .as_ref()
@@ -5220,6 +5383,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
             self.follow_running(&active, now);
+            if let Some(mode) = view.mode {
+                self.held.borrow_mut().shown(mode);
+            }
+            approver.set_only_reads(self.held.borrow().only_reads());
             let current_resets = router.conversation_resets(active.provider);
             if current_resets != seen_conversation_resets {
                 seen_conversation_resets = current_resets;
@@ -5266,10 +5433,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Vapor from naming the first one, and `/clear` and `/resume` open others.
             if active.provider == ProviderKind::Claude && now >= look_at {
                 look_at = now + self.config.pace.copy_watch_every;
-                if let Some((id, _)) = failures.claude_session()
-                    && active.native_id.as_ref() != Some(&id)
+                if let Some(session) = failures.claude_session()
+                    && active.native_id.as_ref() != Some(&session.id)
                 {
-                    active.native_id = Some(id);
+                    self.copied.replace(Some(ResumeConversation {
+                        id: session.id.clone(),
+                        account: active.account.id.clone(),
+                    }));
+                    active.native_id = Some(session.id);
                     copied = true;
                 }
             }
@@ -5625,11 +5796,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &mut last_osc_status,
             )?;
             // A person who is typing, or a turn that is running, has taken it from here.
+            let person_types = typed_ago.is_some_and(|ago| ago < Duration::from_secs(2));
             if (tracker.hold_kind() == Some(AttentionKind::Error) || tracker.wrapper_question())
-                && (tracker.is_working()
-                    || typed_ago.is_some_and(|ago| ago < Duration::from_secs(2)))
+                && (tracker.is_working() || person_types)
             {
                 tracker.set_hold(None);
+            }
+            if person_types {
+                *tracker.notice() = None;
             }
 
             let at_empty_prompt = view.at_empty_prompt
@@ -5856,7 +6030,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             Err(_) => inbox.write_failed(),
                         }
                     }
-                    InboxAction::Settled { id, outcome } => (link.settle)(id, outcome),
+                    InboxAction::Settled { id, outcome } => {
+                        if outcome == vapor_proto::InboxSettle::SENT
+                            && id.starts_with(vapor_proto::session_input::INBOX_REF)
+                        {
+                            *tracker.notice() = None;
+                        }
+                        (link.settle)(id, outcome);
+                    }
                     InboxAction::Nothing => {}
                 }
             }
@@ -6351,20 +6532,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         attached_at: Instant,
         host_out: &mut impl Write,
     ) -> Result<(), String> {
-        // Stop Child A and reset any private/keyboard modes it could not tear
-        // down after SIGKILL, print the swap banner on the primary screen so it
-        // lands in host scrollback, then restore the exact modes Child B enabled
-        // before painting Child B's screen.
-        if !active.eof_seen {
-            active.kill_and_reap();
-        }
+        // Stop Child A and reset any private/keyboard modes that it set, print
+        // the swap banner on the primary screen so it lands in host scrollback,
+        // then restore the exact modes Child B enabled before painting Child
+        // B's screen.
+        let old = std::mem::replace(active, replacement);
+        active.skip_handoff = old.skip_handoff;
+        let (previous, modes) = (old.provider, old.modes.reset_bytes());
+        old.end();
         host_out
-            .write_all(&active.modes.reset_bytes())
+            .write_all(&modes)
             .map_err(|e| format!("failed to reset host terminal modes: {e}"))?;
-        let skipped = active.skip_handoff;
-        let previous = active.provider;
-        *active = replacement;
-        active.skip_handoff = skipped;
         self.keep_conversation_files();
         // The conversation is written here from now on, so a later launch takes it from here.
         if let Some(id) = active.resumed.clone().filter(|_| !active.forks) {
@@ -6415,7 +6593,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut outcome = WalkOutcome::Exhausted;
         let mut retargeted_at = None;
-        let mut replacement_rechecks = 0;
+        let mut looks_again = 0;
         let mut walk_signed_out: Vec<AccountId> = Vec::new();
         // The next login goes on with the conversation that runs now, however the person
         // opened it.
@@ -6425,6 +6603,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|_| active.provider == ProviderKind::Claude)
             .and_then(|path| path.file_stem()?.to_str())
             .filter(|id| claude::is_conversation_id(id))
+            // The client has not written its copy yet. It opened this one.
+            .or(active.resumed.as_deref().filter(|_| !active.forks))
             .map(|id| ResumeConversation {
                 id: id.to_string(),
                 account: active.account.id.clone(),
@@ -6433,6 +6613,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on the first login nor on the next one, these get a new one with the handoff.
         let mut unopened: Vec<AccountId> = Vec::new();
         let mut anew = false;
+        // Whether the replacement opens the same conversation, which needs no file to read. One
+        // that never worked on the handoff it got has to hear of it again.
+        let mut goes_on = false;
         let input = evidence.input_at_detection;
         let withdraw = |rotation: &mut InPlaceRotation| {
             // No pending lease belongs to the reducer while selection is in flight.
@@ -6685,7 +6868,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
 
                 RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
-                    replacement_rechecks = 0;
+                    looks_again = 0;
                     let same = running
                         .as_ref()
                         .filter(|_| lease.provider == active.provider && !launch_only);
@@ -6697,8 +6880,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // A session that has nothing to do stays with its conversation.
                     let work = !stage::is_recap_prompt(&handoff.continuation_prompt)
                         || !rotation.queued_prompts().is_empty()
+                        || !evidence.waiting.is_empty()
                         || active.keeper.as_ref().is_some_and(|k| k.waits());
-                    let falls_back = work && matches!(next, NextConversation::Running(_));
+                    let same = matches!(next, NextConversation::Running(_));
+                    goes_on = same && evidence.source.previous.is_none();
+                    let falls_back = work && same;
                     unopened.retain(|id| *id != lease.account_id);
                     self.next_conversation.replace(next);
                     staged = Some(handoff);
@@ -6803,6 +6989,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         switching,
                         replacement_ready,
                         replacement_current,
+                        original_current,
                         still_limited,
                         transcript_advanced,
                         rewritten,
@@ -6818,19 +7005,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?;
                     // Recovery or a person's input takes priority over trying another
                     // harness. Otherwise retire only this unavailable replacement.
-                    if still_limited
+                    let replacement_missing = still_limited
                         && !transcript_advanced
-                        && !(switching && replacement_ready && replacement_current)
+                        && !(switching && replacement_ready && replacement_current);
+                    // Either client can print while Vapor looks at it, for example a title or
+                    // a line about a helper. Then the look proves nothing, so look again
+                    // outside the lock. A client that prints without end gets eight looks.
+                    if switching
+                        && (!original_current || replacement_missing && replacement_ready)
+                        && looks_again < 8
                     {
                         drop(destination);
-                        // A title update can race the transcript read. Re-run both
-                        // checks outside the lock, but never wait out a changed
-                        // editor or let a continuously noisy client spin the walk.
-                        if switching && replacement_ready && replacement_rechecks < 3 {
-                            replacement_rechecks += 1;
-                            queue.push_front(RotationEffect::CheckOriginalBeforeStop);
-                            continue;
-                        }
+                        looks_again += 1;
+                        std::thread::sleep(Duration::from_millis(5 * looks_again));
+                        queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                        continue;
+                    }
+                    if replacement_missing {
+                        drop(destination);
                         if switching && let Some(rep) = pending_pty.as_ref() {
                             self.note_miss(rep.account.label.clone(), SwitchMiss::DidNotStart);
                         }
@@ -6897,10 +7089,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 RotationEffect::CommitInPlaceSwap {
                     new_epoch,
                     new_lease,
-                    deliver_prompts,
+                    mut deliver_prompts,
                     banner: _,
                 } => {
                     let from_account = active.account.id.clone();
+                    if let Some(bundle) = staged.take_if(|_| goes_on) {
+                        let dir = &self.config.handoff_dir;
+                        let _ =
+                            std::fs::remove_file(stage::handoff_json_path(dir, &bundle.handoff_id));
+                        let text = recap::go_on(&bundle);
+                        deliver_prompts.retain_mut(|prompt| {
+                            let word_to_go_on = prompt.id.starts_with("continuation:");
+                            if word_to_go_on && let Some(text) = &text {
+                                prompt.text.clone_from(text);
+                            }
+                            !word_to_go_on || text.is_some()
+                        });
+                    }
+                    deliver_prompts.extend(recap::waiting(evidence.waiting, goes_on));
                     // Keep a second refusal from bouncing back to the picker.
                     // This exclusion belongs to this wrapper only, after commit.
                     if evidence.warning {
@@ -6921,22 +7127,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         retargeted_at.unwrap_or_else(Instant::now),
                         host_out,
                     )?;
+                    active.opening_history = active.opening_history.map(|_| router.enters());
 
+                    let mut prompts = deliver_prompts.into_iter().chain(waiting).peekable();
+                    // The client's own report came while it was hidden, so it won't repeat it.
+                    let status = match prompts.peek() {
+                        Some(_) => ProgramStatus::Working,
+                        None => ProgramStatus::Idle,
+                    };
                     emit_osc_force(
                         host_out,
-                        ProgramStatus::Working,
+                        status,
                         &format!("Continued on {}", active.account.label),
                         last_osc_status,
                     )?;
 
-                    let mut prompts = deliver_prompts.into_iter().chain(waiting);
                     if let Some(prompt) = prompts.next() {
-                        let mut keep = keeper::Keeper::new(
-                            keeper::Kind::Handoff,
-                            &prompt.text,
-                            evidence.input_at_detection,
-                            Instant::now(),
-                        );
+                        let (typed_at, now) = (evidence.input_at_detection, Instant::now());
+                        let mut keep = if prompt.id.starts_with("continuation:") {
+                            let kind = keeper::Kind::Handoff;
+                            keeper::Keeper::new(kind, &prompt.text, typed_at, now)
+                        } else {
+                            keeper::Keeper::message(prompt.clone(), typed_at, now)
+                        };
                         keep.rest = prompts.collect();
                         let enters = active.enters_written.get();
                         let delivery = active.deliver_prompt(
@@ -6983,8 +7196,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         if !stopped {
                             active.keeper = Some(Box::new(keep));
                         }
-                        if stopped && let Some(id) = prompt.id.strip_prefix("continuation:") {
-                            let path = stage::handoff_json_path(&self.config.handoff_dir, id);
+                        if stopped && let Some(bundle) = &staged {
+                            let dir = &self.config.handoff_dir;
+                            let path = stage::handoff_json_path(dir, &bundle.handoff_id);
                             writeln!(
                                 host_out,
                                 "\r\n[vapor] Resume from the handoff file at {}\r",
@@ -7147,11 +7361,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // own login first, and goes on as every session does at one. All Antigravity
         // sessions of a Mac share one login.
         let opens = self.opens().filter(|_| initial);
-        req.allow_cross_provider &= opens.is_none();
+        // The person chose the login for this start, so it starts there or not at all.
+        let only = self.only_login().filter(|_| initial);
+        req.allow_cross_provider &= opens.is_none() && only.is_none();
         let own_login = opens
             .as_ref()
             .map(|resume| resume.account.clone())
-            .filter(|_| self.config.provider != ProviderKind::Antigravity);
+            .filter(|_| self.config.provider != ProviderKind::Antigravity)
+            .or_else(|| only.clone());
         let (mut own, mut at_limit) = (own_login.clone(), false);
         let mut launch = availability::Snapshot::default();
         let (before, use_reserve) = replacement.unwrap_or((&mut launch, false));
@@ -7180,6 +7397,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.acquire_provider_default(request, &before.accounts, use_reserve, &current)?
             };
             let Some(lease) = lease else {
+                if only.is_some() {
+                    return Ok(None);
+                }
                 if own.take().is_some() && before.allows_switch(&self.config, false) {
                     continue;
                 }
@@ -7538,6 +7758,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             kept.entry(pty.provider).or_default().ultracode_is_on();
         }
         self.chosen.replace(chosen);
+        self.held.borrow_mut().starts(pty.provider, &spec.argv);
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -7619,10 +7840,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A login removed from the pool since leaves its copy, if any, where it was.
         let source = had.map_or_else(|| Ok(target.clone()), |had| profile(&had))?;
         let (id, now) = (&resume.id, now_secs());
+        let project = project_of(&source, id, &self.config.cwd);
         let placement = if client == ProviderKind::Codex {
             vapor_providers::codex::place_conversation(&source, &target, id, now)?
         } else {
-            claude::place_conversation(&source, &target, &self.config.cwd, id, now)?
+            claude::place_conversation(&source, &target, &project, id, now)?
         };
         if placement.wrote.is_some() {
             self.placed.replace(Some(placement));
@@ -7714,8 +7936,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         })
     }
 
-    /// The harness whose profile holds the newest copy of Claude conversation `id` of this
-    /// session's folder, if any does.
+    /// The harness whose profile holds the newest copy of Claude conversation `id`, if any does.
     fn holder_of(&self, id: &str) -> Option<ResumeConversation> {
         self.accounts_for_launch()
             .ok()?
@@ -7723,14 +7944,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .filter(|account| account.provider == ProviderKind::Claude)
             .filter_map(|account| {
                 let profile = provider_config_dir(&account, ProviderKind::Claude)?;
-                let path = claude::conversation_path(&profile, &self.config.cwd, id);
-                let meta = std::fs::symlink_metadata(path).ok()?;
-                meta.file_type().is_file().then(|| {
-                    (
-                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        account.id,
-                    )
-                })
+                let found = claude::find_conversation_anywhere(&[profile], id)?;
+                Some((found.modified, account.id))
             })
             .max_by_key(|(modified, _)| *modified)
             .map(|(_, account)| ResumeConversation {
@@ -7792,7 +8007,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.extra_args.clone()
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
-            && crate::approvals::default_native_permissions(account.provider, &mut extra);
+            && vapor_providers::mode::left_open(account.provider, &extra);
         self.placed.replace(None);
         self.pending_carries.borrow_mut().clear();
         // A later launch gets the conversation from the switch. What Claude resumes without
@@ -7800,10 +8015,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let restoring = include_initial_prompt && self.restore.is_some();
         if include_initial_prompt
             && (restoring || account.provider != ProviderKind::Claude)
-            && let Some(resume) = self.opens()
+            && let Some(mut resume) = self.opens()
         {
             let had = self.find_account(&resume.account);
             let had = had.unwrap_or_else(|_| account.clone());
+            // Up to 0.7.85 Vapor saved the ID that the conversation had before Claude Code
+            // copied it for this login.
+            if had.provider == ProviderKind::Claude
+                && let Some(profile) = provider_config_dir(&had, had.provider)
+                && let Some(live) =
+                    claude::goes_on(&[profile], &resume.id, |_, other_login| other_login)
+            {
+                resume.id = live.id().to_owned();
+            }
             // Say so here: a client given an unknown id can start a new conversation.
             if !restoring && verified_conversation(&self.config, &had, &resume).is_none() {
                 return Err(format!(
@@ -7832,6 +8056,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if let Some(kept) = self.kept.borrow_mut().get_mut(&account.provider) {
             kept.fit(account.provider, &account.id, &lists);
         }
+        self.take_along(account, &lists);
         let kept = self.kept.borrow().get(&account.provider).cloned();
         let kept = kept.map(|kept| kept.unless_set_by(account.provider, typed));
         if !foreign && let Some(started) = &self.picked() {
@@ -7952,6 +8177,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.place_resumed_conversation(&resume, account)?;
             }
         }
+        let start = mode::Start {
+            kind: account.provider,
+            own: !foreign,
+            typed,
+            named: Mode::of(self.config.provider, &self.config.extra_args),
+            reviewed: owned_auto_review,
+        };
+        let permissions = self.held.borrow_mut().settle(&start, &mut extra);
         let model = self
             .config
             .model
@@ -7967,6 +8200,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .map(|(_, v)| std::ffi::OsString::from(v))
             .or_else(|| std::env::var_os("HOME"))
             .filter(|h| !h.is_empty());
+        // The primer looks at the settings that this brings up to date.
+        vapor_providers::sharing::apply(account, &mut spec);
         if self.config.primer {
             vapor_providers::primer::apply(
                 account.provider,
@@ -8009,12 +8244,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None => spec,
         };
         let launch_notice = if account.provider == ProviderKind::Codex {
-            let review: &[&str] = if owned_auto_review {
-                &crate::approvals::CODEX_AUTO_REVIEW_ARGS
-            } else {
-                &[]
-            };
-            vapor_providers::codex_options::session(&mut spec, &extra, review)?
+            vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
             None
         };
@@ -8253,6 +8483,8 @@ struct ScreenView {
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
     working_session: Option<String>,
+    /// The permission mode that the client names below its prompt.
+    mode: Option<Mode>,
 }
 
 impl Default for ScreenView {
@@ -8269,6 +8501,7 @@ impl Default for ScreenView {
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
+            mode: None,
         }
     }
 }
@@ -8357,6 +8590,7 @@ impl ScreenView {
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
+                mode: None,
             }
         };
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
@@ -8375,7 +8609,7 @@ impl ScreenView {
             return unknown();
         }
         if is_stop_screen(classification) {
-            pty.stop_screen.set(Some(StopScreen::Taken));
+            pty.refused.set(true);
         }
         let dialog = vapor_vt::client_dialog_lines(provider, &lines);
         let view = Self {
@@ -8397,6 +8631,7 @@ impl ScreenView {
             menu: false,
             at_empty_working_composer: dialog.is_none()
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
+            mode: mode::on_screen(pty.provider, &lines),
         };
         let known = view.approval.is_some()
             || view.folder_question.is_some()
@@ -8637,6 +8872,8 @@ struct SwapCheck<'a> {
     switching: bool,
     replacement_ready: bool,
     replacement_current: bool,
+    /// The original printed nothing during this look, and its last frame is whole.
+    original_current: bool,
     still_limited: bool,
     transcript_advanced: bool,
     rewritten: bool,
@@ -8689,7 +8926,13 @@ impl BeforeSwap {
             .is_some_and(|id| evidence.reader.verifies(evidence.source.path, id));
         // A noisy client may keep its queue nonempty indefinitely.
         // Withdraw the walk if a bounded pass cannot reach the last frame.
-        let caught_up = active.drain_before_key(host_out, false)?;
+        let mut caught_up = active.drain_before_key(host_out, false)?;
+        // A client that failed can have ended before the end of its output is in.
+        let until = Instant::now() + Duration::from_millis(250);
+        while caught_up && Instant::now() < until && !matches!(active.child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(5));
+            caught_up = active.drain_before_key(host_out, false)?;
+        }
 
         let check_view = ScreenView::read(active);
         let failed_exit = !caught_up
@@ -8785,11 +9028,14 @@ impl BeforeSwap {
             && (failed_exit
                 || (matches!(active.child.try_wait(), Ok(None)) && active.output_current()))
             && router.input_current(evidence.input_at_detection);
+        let original_current = active.eof_seen
+            || (caught_up && active.screen.frame_complete() && active.output_current());
         Ok(SwapCheck {
             destination,
             switching,
             replacement_ready,
             replacement_current,
+            original_current,
             still_limited,
             transcript_advanced,
             rewritten,
@@ -8801,6 +9047,8 @@ impl BeforeSwap {
 struct WalkEvidence<'a> {
     use_reserve: bool,
     launch_request: Option<&'a str>,
+    /// The messages that the client had not given to its agent.
+    waiting: &'a [claude::Waiting],
     agy_snapshot: Option<&'a AntigravityLimitSnapshot>,
     forward: Option<&'a HandoffBundle>,
     checkpoint: Option<&'a stage::SwitchCheckpoint>,
@@ -8872,6 +9120,45 @@ fn safe_no_symlink_file(root: &Path, components: &[&str]) -> Option<PathBuf> {
 enum AntigravityWriterError {
     Unverified,
     WaitingForPreview,
+}
+
+/// What a running Claude Code says about itself.
+#[derive(Debug, PartialEq, Eq)]
+struct ClaudeSession {
+    /// The conversation that it has open. `/clear`, `/resume`, a branch, and a copy for
+    /// another login change it.
+    id: String,
+    idle: bool,
+    /// Where it works. `/cd` and a worktree change it.
+    folder: String,
+}
+
+impl ClaudeSession {
+    /// What the process `pid`, which started at `started_at`, says in the profile `root`.
+    fn of(root: &Path, pid: u32, started_at: SystemTime) -> Option<Self> {
+        let path = safe_no_symlink_file(root, &["sessions", &format!("{pid}.json")])?;
+        let file = std::fs::File::open(path).ok()?;
+        // Ignore a receipt left behind by a previous holder of this PID.
+        // Allow for file timestamps recorded only to the nearest second.
+        if started_at
+            .duration_since(file.metadata().ok()?.modified().ok()?)
+            .is_ok_and(|age| age >= Duration::from_secs(1))
+        {
+            return None;
+        }
+        // Probe one extra byte so a clipped JSON prefix cannot name the next session.
+        let mut input = std::io::BufReader::new(file.take(64 * 1024 + 1));
+        let record: serde_json::Value = serde_json::from_reader(&mut input).ok()?;
+        if input.get_ref().limit() == 0 {
+            return None;
+        }
+        let id = record["sessionId"].as_str()?;
+        (record["pid"] == pid && vapor_providers::trail::uuid(id)).then(|| Self {
+            id: id.to_owned(),
+            idle: record["status"] == "idle",
+            folder: record["cwd"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
 }
 
 /// Reads the latest failed or completed turn from the conversation the active client is writing.
@@ -9244,23 +9531,32 @@ impl FailureReader {
     }
 
     fn named_claude_path(&self) -> Option<PathBuf> {
-        let (id, _) = self.claude_session()?;
-        if !vapor_providers::trail::uuid(&id) {
+        let session = self.claude_session()?;
+        if !vapor_providers::trail::uuid(&session.id) {
             return None;
         }
-        let slug = claude::slug_for_cwd(&self.cwd);
-        safe_no_symlink_file(
-            self.config_dir.as_deref()?,
-            &["projects", &slug, &format!("{id}.jsonl")],
-        )
+        let root = self.config_dir.as_deref()?;
+        let file = format!("{}.jsonl", session.id);
+        // `/cd` and a worktree move the record to their own project. The client can work in a
+        // folder below the one that names the project.
+        let folders = Path::new(&session.folder).ancestors();
+        let folders = folders.chain([Path::new(&self.cwd)]);
+        folders.filter_map(Path::to_str).find_map(|folder| {
+            safe_no_symlink_file(root, &["projects", &claude::slug_for_cwd(folder), &file])
+        })
     }
 
     // The live child can change conversations after launch. Only fall
     // back to the launch ID if the child has no session file at all.
     // An unrelated writer in the same folder is never evidence of ownership.
-    // The second value means that the child itself reported idle.
-    fn claude_session(&self) -> Option<(String, bool)> {
-        let launch = || self.native_id.clone().map(|id| (id, false));
+    fn claude_session(&self) -> Option<ClaudeSession> {
+        let launch = || {
+            Some(ClaudeSession {
+                id: self.native_id.clone()?,
+                idle: false,
+                folder: self.cwd.clone(),
+            })
+        };
         let Some(pid) = self.child_pid else {
             return launch();
         };
@@ -9271,26 +9567,7 @@ impl FailureReader {
         {
             return launch();
         }
-        let path = safe_no_symlink_file(root, &["sessions", &name])?;
-        let file = std::fs::File::open(path).ok()?;
-        // Ignore a receipt left behind by a previous holder of this PID.
-        // Allow for file timestamps recorded only to the nearest second.
-        if self
-            .started_at
-            .duration_since(file.metadata().ok()?.modified().ok()?)
-            .is_ok_and(|age| age >= Duration::from_secs(1))
-        {
-            return None;
-        }
-        // Probe one extra byte so a clipped JSON prefix cannot name the next session.
-        let mut input = std::io::BufReader::new(file.take(64 * 1024 + 1));
-        let record: serde_json::Value = serde_json::from_reader(&mut input).ok()?;
-        if input.get_ref().limit() == 0 {
-            return None;
-        }
-        let id = record["sessionId"].as_str()?;
-        (record["pid"] == pid && record["cwd"] == self.cwd && vapor_providers::trail::uuid(id))
-            .then(|| (id.to_owned(), record["status"] == "idle"))
+        ClaudeSession::of(root, pid, self.started_at)
     }
 
     fn read_completed_turn(&mut self, last_output: Instant) -> CompletedTurnRead {
@@ -9354,8 +9631,9 @@ impl FailureReader {
         }
         match self.provider {
             ProviderKind::Claude => {
-                let (id, idle) = self.claude_session()?;
-                if !idle || self.native_id.as_deref().is_some_and(|named| named != id) {
+                let session = self.claude_session()?;
+                let named = self.native_id.as_ref();
+                if !session.idle || named.is_some_and(|named| *named != session.id) {
                     return None;
                 }
             }
@@ -9885,26 +10163,6 @@ impl Park {
             last_key: None,
         }
     }
-}
-
-/// When a harness's usage limit lifts, by its meters: the latest reset among its full
-/// windows, all-model or per model. `None` when no meter is full or none names a reset.
-fn limit_lifts_at(account: &AccountRecord, now: u64) -> Option<u64> {
-    let usage = account.usage.as_ref()?;
-    usage
-        .five_hour
-        .iter()
-        .chain(&usage.weekly)
-        .chain(
-            usage
-                .groups
-                .iter()
-                .flat_map(|group| group.five_hour.iter().chain(&group.weekly)),
-        )
-        .filter(|window| window.used >= vapor_proto::BasisPoints::FULL)
-        .filter_map(|window| window.resets_at_secs)
-        .filter(|at| *at > now)
-        .max()
 }
 
 /// How long to wait before walking the pool again, given the time until the earliest known
@@ -10463,8 +10721,6 @@ fn no_eligible_harness_error(
     now_secs: u64,
     utc_offset: i32,
 ) -> String {
-    use vapor_core::ranking;
-
     let matching: Vec<_> = accounts.iter().filter(|a| a.provider == provider).collect();
     if matching.is_empty() {
         return format!(
@@ -10552,6 +10808,7 @@ mod tests {
     mod reopen;
     mod replies;
     mod second_look;
+    mod wish;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
@@ -12074,50 +12331,57 @@ mod tests {
                 start,
             )
         };
+        let poll = |watch: &mut CopyWatch, now| watch.poll(now, &cwd, every, || None);
 
         // Nothing turns up: it looks every `every`, then gives up once, without an id.
         let mut empty = watch(Some(dir.join("profile")));
-        assert_eq!(empty.poll(start, &cwd, every), None);
-        assert_eq!(empty.poll(start + every / 2, &cwd, every), None);
+        assert_eq!(poll(&mut empty, start), None);
+        assert_eq!(poll(&mut empty, start + every / 2), None);
+        assert_eq!(poll(&mut empty, start + COPY_WATCH_FOR - every), None);
         assert_eq!(
-            empty.poll(start + COPY_WATCH_FOR - every, &cwd, every),
-            None
-        );
-        assert_eq!(
-            empty.poll(start + COPY_WATCH_FOR, &cwd, every),
+            poll(&mut empty, start + COPY_WATCH_FOR),
             Some((original.into(), None))
         );
-        assert_eq!(empty.poll(start + COPY_WATCH_FOR * 2, &cwd, every), None);
+        assert_eq!(poll(&mut empty, start + COPY_WATCH_FOR * 2), None);
 
         // With nothing to look in, it gives up at once.
         let mut blind = watch(None);
-        assert_eq!(
-            blind.poll(start, &cwd, every),
-            Some((original.into(), None))
-        );
-        assert_eq!(blind.poll(start + every, &cwd, every), None);
+        assert_eq!(poll(&mut blind, start), Some((original.into(), None)));
+        assert_eq!(poll(&mut blind, start + every), None);
 
         // The copy turns up: it is named once.
         let profile = dir.join("profile");
         let projects = profile.join("projects").join(claude::slug_for_cwd(&cwd));
         std::fs::create_dir_all(&projects).unwrap();
-        let mut found = watch(Some(profile));
-        assert_eq!(found.poll(start, &cwd, every), None);
+        let mut found = watch(Some(profile.clone()));
+        assert_eq!(poll(&mut found, start), None);
         std::fs::write(
             projects.join(format!("{copy}.jsonl")),
             format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{copy}\"}}\n"),
         )
         .unwrap();
+        assert_eq!(poll(&mut found, start + every / 2), None, "not yet due");
         assert_eq!(
-            found.poll(start + every / 2, &cwd, every),
-            None,
-            "not yet due"
-        );
-        assert_eq!(
-            found.poll(start + every, &cwd, every),
+            poll(&mut found, start + every),
             Some((original.into(), Some(copy.into())))
         );
-        assert_eq!(found.poll(start + COPY_WATCH_FOR, &cwd, every), None);
+        assert_eq!(poll(&mut found, start + COPY_WATCH_FOR), None);
+
+        // Another session made a copy in the same moment. The client knows which one is its own.
+        let other = "0f8e6c1a-cccc-4bbb-8ccc-0123456789ab";
+        std::fs::write(
+            projects.join(format!("{other}.jsonl")),
+            format!("{{\"type\":\"session-owner\",\"via\":\"login\",\"sessionId\":\"{other}\"}}\n"),
+        )
+        .unwrap();
+        let mut told = watch(Some(profile));
+        assert_eq!(poll(&mut told, start), None);
+        let mut ask = |now, open: &str| told.poll(now, &cwd, every, || Some(open.into()));
+        assert_eq!(ask(start + every, original), None, "it waits for an answer");
+        assert_eq!(
+            ask(start + every * 2, copy),
+            Some((original.into(), Some(copy.into())))
+        );
     }
 
     #[test]
@@ -12309,13 +12573,35 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.resize(64 * 1024, b' ');
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(reader.claude_session(), Some((current.into(), true)));
+        let said = ClaudeSession {
+            id: current.into(),
+            idle: true,
+            folder: cwd.into(),
+        };
+        assert_eq!(reader.claude_session(), Some(said));
         bytes.push(b' ');
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(reader.claude_session(), None);
         bytes.push(b'{');
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(reader.claude_session(), None);
+        // A worktree has a project of its own. A folder below the session's has none.
+        for (works_in, files_in) in [
+            ("/tmp/example/.claude/worktrees/export", None),
+            ("/tmp/example/src", Some(cwd)),
+        ] {
+            let filed = claude::slug_for_cwd(files_in.unwrap_or(works_in));
+            let log = dir.path().join("projects").join(filed);
+            std::fs::create_dir_all(&log).unwrap();
+            let log = log.join(format!("{current}.jsonl"));
+            std::fs::write(&log, "{}\n").unwrap();
+            let receipt = serde_json::json!({
+                "pid": 12345, "cwd": works_in, "sessionId": current, "status": "busy",
+            });
+            std::fs::write(&path, receipt.to_string()).unwrap();
+            let log = log.canonicalize().unwrap();
+            assert_eq!(reader.resolve_path(Instant::now()), Some(log), "{works_in}");
+        }
         receipt(98765, other);
         assert_eq!(reader.resolve_path(Instant::now()), None);
         receipt(12345, other);
@@ -12439,9 +12725,13 @@ mod tests {
         };
         let carry = || {
             let window = read_limit_tail(reader.provider, &reader.active_path().unwrap()).unwrap();
-            pending.carry(&reader, window.for_automation())
+            pending.carry(&reader, true, window.for_automation())
         };
-        assert!(matches!(carry(), Some((stage::HandoffAction::Recap, None))));
+        // The client refused before it wrote the handoff down. The work still goes on.
+        assert!(matches!(
+            carry(),
+            Some((stage::HandoffAction::Resume, None))
+        ));
         fs::write(&path, concat!(
             r#"{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","created_at":"2026-01-01T00:00:00Z","tool_calls":[{"name":"edit"}]}"#, "\n"
         )).unwrap();
@@ -12449,6 +12739,31 @@ mod tests {
             carry().is_none(),
             "do not replay the previous client's work"
         );
+        // Work that is longer than the part that was read is still work.
+        let row = |mut step: serde_json::Value| {
+            step["status"] = "DONE".into();
+            step["created_at"] = "2026-01-01T00:00:00Z".into();
+            format!("{step}\n")
+        };
+        let mut log = row(serde_json::json!({
+            "type": "USER_INPUT", "source": "USER_EXPLICIT",
+            "content": typed_input::join_lines(&pending.bundle.continuation_prompt),
+        }));
+        let step = row(serde_json::json!({
+            "type": "GENERIC", "source": "MODEL", "content": "made-up output ".repeat(400),
+        }));
+        log.push_str(&step.repeat(5 * 1024 * 1024 / step.len()));
+        log.push_str(&row(serde_json::json!({
+            "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "quota exceeded",
+        })));
+        fs::write(&path, log).unwrap();
+        assert!(carry().is_none(), "do not start the long work again");
+        // Only a client without a file did nothing.
+        assert!(pending.carry(&reader, true, None).is_none());
+        assert!(matches!(
+            pending.carry(&reader, false, None),
+            Some((stage::HandoffAction::Resume, None))
+        ));
     }
 
     #[test]
@@ -12545,6 +12860,7 @@ mod tests {
             native_progress: None,
             native_dialog_progress: None,
             stop_screen: Cell::new(None),
+            refused: Cell::new(false),
             limit_background_grace: Pace::default().limit_background_grace,
             reported: None,
             screen_reset: false,
@@ -14132,6 +14448,7 @@ mod tests {
                 &router,
                 WalkEvidence {
                     launch_request: None,
+                    waiting: &[],
                     agy_snapshot: None,
                     forward: None,
                     checkpoint: None,
@@ -14191,6 +14508,8 @@ mod tests {
             "native working",
             "native question",
             "native cycle",
+            "title during the look",
+            "half a frame",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let (mut active, original, written, pace) = idle_handoff_client();
@@ -14216,8 +14535,16 @@ mod tests {
             fs::write(&path, "{}\n").unwrap();
             // The session takes the menu for the limit before it asks for a replacement.
             assert!(is_limit_state(ScreenView::read(&active).classification).is_some());
-            // Background work reports on beside that menu, and the session still moves.
-            let moves = matches!(progress, "none" | "native working" | "native cycle");
+            // Background work reports on beside that menu, and the session still moves. So it
+            // does when the client prints while Vapor looks at it, and the menu stands.
+            let moves = matches!(
+                progress,
+                "none"
+                    | "native working"
+                    | "native cycle"
+                    | "title during the look"
+                    | "half a frame"
+            );
             let failures = FailureReader::new(&active, dir.path().to_str().unwrap());
             let source_path = agy.then(|| failures.active_path()).flatten();
             let mark = if agy {
@@ -14229,8 +14556,21 @@ mod tests {
             };
             let (mut rep, next, _, _) = idle_handoff_client();
             rep.account.id = AccountId("claude:next".into());
-            let current = FakeChild::default();
+            let mut current = FakeChild::default();
             let exited = Arc::clone(&current.exited);
+            let later = original.clone();
+            current.on_poll = match progress {
+                "title during the look" => Some(&b"\x1b]0;still here\x07"[..]),
+                "half a frame" => Some(&b"\x1b[?2026l"[..]),
+                _ => None,
+            }
+            .map(|rest| -> Arc<dyn Fn() + Send + Sync> {
+                let later = Mutex::new(later);
+                Arc::new(move || {
+                    let rest = PtyEvent::Output(rest.to_vec());
+                    later.lock().unwrap().send(rest).unwrap();
+                })
+            });
             active.child = Box::new(current.clone());
             let candidate = FakeChild::default();
             rep.child = Box::new(candidate.clone());
@@ -14263,6 +14603,10 @@ mod tests {
                 }
                 if progress == "end of output" {
                     redraw.send(PtyEvent::Eof).unwrap();
+                } else if progress == "half a frame" {
+                    redraw
+                        .send(PtyEvent::Output(b"\x1b[?2026h".to_vec()))
+                        .unwrap();
                 } else if progress == "native working" {
                     redraw
                         .send(PtyEvent::Output(b"\x1b]7501;state=working\x07".to_vec()))
@@ -14387,6 +14731,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         launch_request: None,
+                        waiting: &[],
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -14619,6 +14964,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         launch_request: None,
+                        waiting: &[],
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -14643,23 +14989,29 @@ mod tests {
     /// Lets the refusal on the screen stand for the whole grace period.
     fn outlast(pty: &LivePty) {
         let since = Instant::now().checked_sub(pty.limit_background_grace);
-        pty.stop_screen.set(since.map(StopScreen::Since));
+        pty.stop_screen.set(since);
     }
 
     #[test]
     fn a_limit_once_taken_stands_beside_background_work() {
         use vapor_vt::samples::{
-            ANTIGRAVITY_IDLE, ANTIGRAVITY_USAGE_LIMIT, CLAUDE_IDLE, CLAUDE_LIMIT_MENU,
-            CLAUDE_LIMIT_WAIT, CODEX_IDLE, CODEX_USAGE_LIMIT,
+            ANTIGRAVITY_IDLE, ANTIGRAVITY_USAGE_LIMIT, ANTIGRAVITY_WORKING, CLAUDE_IDLE,
+            CLAUDE_LIMIT_MENU, CLAUDE_LIMIT_WAIT, CLAUDE_WORKING, CODEX_IDLE, CODEX_USAGE_LIMIT,
+            CODEX_WORKING,
         };
-        for (provider, limit, idle) in [
-            (ProviderKind::Claude, CLAUDE_LIMIT_MENU, CLAUDE_IDLE),
-            (ProviderKind::Claude, CLAUDE_LIMIT_WAIT, CLAUDE_IDLE),
-            (ProviderKind::Codex, CODEX_USAGE_LIMIT, CODEX_IDLE),
+        let claude = [CLAUDE_IDLE, CLAUDE_WORKING];
+        for (provider, limit, [idle, at_work]) in [
+            (ProviderKind::Claude, CLAUDE_LIMIT_MENU, claude),
+            (ProviderKind::Claude, CLAUDE_LIMIT_WAIT, claude),
+            (
+                ProviderKind::Codex,
+                CODEX_USAGE_LIMIT,
+                [CODEX_IDLE, CODEX_WORKING],
+            ),
             (
                 ProviderKind::Antigravity,
                 ANTIGRAVITY_USAGE_LIMIT,
-                ANTIGRAVITY_IDLE,
+                [ANTIGRAVITY_IDLE, ANTIGRAVITY_WORKING],
             ),
         ] {
             let limited = |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification);
@@ -14679,11 +15031,19 @@ mod tests {
             assert!(limited(&pty).is_none(), "{provider:?}");
             pty.draw(b"\x1b]7501;state=clear:id=worker/1\x07");
             assert!(limited(&pty).is_some(), "{provider:?}");
-            // Behind any other screen the same refusal is new, and the work can be a turn.
-            for frame in [idle, limit] {
+            // The results of that work can push the refusal off the screen.
+            pty.draw(idle.as_bytes());
+            pty.draw(b"\x1b]7501;state=working\x07");
+            assert!(limited(&pty).is_none(), "{provider:?}");
+            assert_eq!(pty.turn_activity(), SessionActivity::Idle, "{provider:?}");
+            pty.draw(limit.as_bytes());
+            assert!(limited(&pty).is_some(), "{provider:?}");
+            // After a turn the same refusal is new, and a report can mean another turn.
+            for frame in [at_work, limit] {
                 pty.draw(frame.as_bytes());
                 pty.draw(b"\x1b]7501;state=working\x07");
                 assert!(limited(&pty).is_none(), "{provider:?} {frame:?}");
+                assert_eq!(pty.turn_activity(), SessionActivity::Working);
             }
         }
     }
@@ -15023,6 +15383,7 @@ mod tests {
                     &router,
                     WalkEvidence {
                         launch_request: None,
+                        waiting: &[],
                         agy_snapshot: None,
                         forward: None,
                         checkpoint: None,
@@ -15312,7 +15673,7 @@ mod tests {
         assert!(!blocked.message.contains("private prompt") && !blocked.message.contains('\n'));
         assert!(
             blocked.message.contains(TypedTextRefused::Control.reason())
-                && blocked.message.contains("handoff file"),
+                && blocked.message.contains("Continue in the terminal"),
             "{}",
             blocked.message
         );
@@ -15764,7 +16125,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
             for (login, first, allowed) in [
                 (&codex, true, fast),
-                (&claude, false, false),
+                // Every session is Opus in Claude Code, unless the person picks another there.
+                (&claude, false, true),
                 (&codex, false, fast),
             ] {
                 let mut spec = runner.build_spawn_spec(login, first).unwrap();
@@ -15927,14 +16289,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 .argv;
             assert!(argv.iter().any(|a| a == "--model"), "{argv:?}");
         }
-        // Another client after a switch starts on its own default.
+        // Another client after a switch gets its strongest one.
         let mut claude = codex_account("claude:b", "B", dir.path(), false);
         claude.provider = ProviderKind::Claude;
         let argv = started(Family::Terra)
             .build_spawn_spec(&claude, false)
             .unwrap()
             .argv;
-        assert!(!argv.iter().any(|a| a == "--model"), "{argv:?}");
+        assert!(argv.iter().any(|a| a == "opus"), "{argv:?}");
         assert!(
             started(Family::Opus)
                 .build_spawn_spec(&account, true)
@@ -16171,8 +16533,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(replacement.unwrap(), Vec::<String>::new());
         let (initial, replacement) =
             build(&["resume", "conversation-id"], ApprovalMode::Auto, true);
-        let expected_initial = [permissions.as_slice(), &["resume", "conversation-id"]].concat();
-        assert_eq!(initial, expected_initial);
+        // Codex brings the permissions of the conversation back.
+        assert_eq!(initial, ["resume", "conversation-id"]);
         assert_eq!(replacement.unwrap(), permissions);
         let (initial, replacement) = build(
             &["resume", "-s", "read-only", "conversation-id"],
@@ -16437,6 +16799,50 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                     let id = vapor_providers::trail::new_claude_id(&options);
                     assert!(id.is_some(), "{options:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_login_shares_keeps_the_metering_and_the_conversation_id() {
+        use crate::trail::{launch_options_without_vapor_flags, local_subscription};
+        use vapor_proto::Sharing;
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second, project] =
+            ["first", "second", "project"].map(|name| dir.path().join(name));
+        for folder in [&first, &second, &project] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let hook = format!("{}/hooks.json:stop:0:0", first.display());
+        let settings = format!("[hooks.state.{hook:?}]\ntrusted_hash = \"sha256:a\"\n");
+        let servers = r#"{"mcpServers": {"notes": {"command": "notes"}}}"#;
+        std::fs::write(first.join("config.toml"), settings).unwrap();
+        std::fs::write(first.join(".claude.json"), servers).unwrap();
+        for mut login in [
+            claude_account("claude:b", &second, AccountReadiness::Ready),
+            codex_account("codex:b", "B", &second, false),
+        ] {
+            let client = login.provider;
+            let start = |login: &AccountRecord| {
+                let config = RunnerConfig::new(client, project.to_string_lossy());
+                let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                runner.build_spawn_spec(login, true).unwrap()
+            };
+            let alone = start(&login);
+            vapor_providers::sharing::share(client, &second, &first).unwrap();
+            login.set_sharing(Sharing::With(first.to_str().unwrap()));
+            let shared = start(&login);
+            assert!(shared.argv.len() > alone.argv.len(), "{client:?}");
+            assert_eq!(
+                local_subscription(&shared, client),
+                local_subscription(&alone, client)
+            );
+            if client == ProviderKind::Claude {
+                let memory = |word: &String| word.contains("autoMemoryDirectory");
+                assert!(shared.argv.iter().any(memory));
+                let options = launch_options_without_vapor_flags(client, &shared.argv);
+                let options: Vec<_> = options.into_iter().map(str::to_owned).collect();
+                assert!(vapor_providers::trail::new_claude_id(&options).is_some());
             }
         }
     }
@@ -17018,6 +17424,39 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert!(runner.transport.snapshot().unwrap().leases.is_empty());
     }
 
+    #[test]
+    fn a_session_starts_on_the_chosen_login_or_not_at_all() {
+        use vapor_proto::home::Family;
+        let home = tempfile::tempdir().unwrap();
+        let sol = |id| (id, "sol", "gpt-6.2-sol", &[][..]);
+        offers(home.path(), &["codex:a", "codex:b", "codex:c"].map(sol));
+        let session = |first: &str| {
+            let store = LocalPoolStore::in_memory();
+            for id in ["codex:a", "codex:b", "codex:c"] {
+                store
+                    .upsert_account(codex_account(id, id, home.path(), false))
+                    .unwrap();
+            }
+            let mut config = picked_codex(home.path(), Family::Sol);
+            config.first_login = Some(AccountId(first.into()));
+            PtySessionRunner::new(config, store)
+        };
+        for id in ["codex:a", "codex:b", "codex:c"] {
+            let runner = session(id);
+            let lease = runner.acquire(asks(&runner.config), None).unwrap().unwrap();
+            assert_eq!(lease.account_id.0, id);
+        }
+        let runner = session("codex:b");
+        let held = AccountId("codex:b".into());
+        runner.transport.hold_account(&held, "x".into()).unwrap();
+        assert_eq!(runner.acquire(asks(&runner.config), None).unwrap(), None);
+        let why = runner.lease_and_spawn().err().unwrap();
+        assert!(
+            why.starts_with("You chose codex:b for this session. ") && why.contains("(1 held)"),
+            "{why}"
+        );
+    }
+
     /// Saves what these logins of one client answered: the family, the release, and the levels.
     fn offers(home: &Path, answers: &[(&str, &str, &str, &[&str])]) {
         let mut lists = serde_json::json!({});
@@ -17135,7 +17574,7 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
                 "codex:c: gpt-6.2-sol ultra",
                 "codex:b: gpt-6.2-sol high",
                 "codex:a: gpt-6.1-sol ultra",
-                "claude:d: its own its own",
+                "claude:d: opus max",
             ]
         );
     }
@@ -18273,9 +18712,14 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
     // [limit.safe] A resumed conversation can end in the previous login's refusal.
     #[test]
     fn admission_distinguishes_the_history_from_a_live_limit() {
-        use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_WAIT};
-        for (frame, admitted) in [(CLAUDE_LIMIT_HISTORY, true), (CLAUDE_LIMIT_WAIT, false)] {
+        use vapor_vt::samples::{CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_WAIT};
+        for (frame, opened, admitted) in [
+            (CLAUDE_LIMIT_HISTORY, true, true),
+            (CLAUDE_LIMIT_HISTORY, false, false),
+            (CLAUDE_LIMIT_WAIT, true, false),
+        ] {
             let (mut client, tx, _, _) = idle_handoff_client();
+            client.opening_history = opened.then_some(0);
             tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
                 .unwrap();
             let result = wait_for_replacement_admission(
@@ -18286,11 +18730,6 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
             );
             assert_eq!(matches!(result, AdmissionResult::Admitted), admitted);
             assert_eq!(client.ready_for_swap().unwrap(), admitted);
-            if admitted {
-                client.draw(CLAUDE_IDLE.as_bytes());
-                client.draw(CLAUDE_LIMIT_HISTORY.as_bytes());
-                assert!(!client.ready_for_swap().unwrap());
-            }
         }
     }
 
@@ -19222,41 +19661,32 @@ esac
         account
     }
 
+    // [limit.wait] The other models can go on with a login whose client names the one that is
+    // used up.
     #[test]
-    fn a_limit_lifts_at_the_latest_reset_among_full_meters_model_meters_included() {
-        // Regression: a login whose all-model weekly meter had room but whose Fable meter
-        // was full read as having room, so sessions kept moving to it.
-        let dir = unique_temp_dir("limit-lifts");
-        let now = 1_000;
-        let usage = UsageSnapshot {
-            observed_at_secs: now,
-            five_hour: Some(window(10_000, Some(now + 600))),
-            weekly: Some(window(5_100, Some(now + 90_000))),
-            groups: vec![vapor_proto::QuotaGroup {
-                name: "fable".into(),
-                models: vec!["fable".into()],
-                five_hour: None,
-                weekly: Some(window(10_000, Some(now + 50_000))),
-            }],
-            earned_reset_available: false,
-        };
-        let account = metered("claude:a", &dir, usage.clone());
-        assert_eq!(limit_lifts_at(&account, now), Some(now + 50_000));
-        // A full meter whose reset has passed, or that names none, says nothing.
-        let mut passed = usage;
-        passed.five_hour = Some(window(10_000, Some(now - 1)));
-        passed.groups[0].weekly = Some(window(10_000, None));
-        assert_eq!(
-            limit_lifts_at(&metered("claude:a", &dir, passed), now),
-            None
-        );
-        assert_eq!(
-            limit_lifts_at(
-                &claude_account("claude:b", &dir, AccountReadiness::Ready),
-                now
-            ),
-            None
-        );
+    fn a_refusal_that_names_a_model_keeps_no_login_out() {
+        for (limit, listed) in [("Fable", false), ("weekly", true)] {
+            let (mut active, ..) = idle_handoff_client();
+            let rule = "─".repeat(56);
+            active.draw(
+                format!(
+                    "\x1b[2J\x1b[H  ⎿  You've hit your {limit} limit · resets Dec 21 at 11pm\r\n\
+                     {rule}\r\n What do you want to do?\r\n\r\n \
+                     ❯ 1. Stop and wait for limit to reset\r\n   \
+                     2. Wait here, then continue automatically at Dec 21 at 11pm\r\n   \
+                     3. Add funds to continue with usage credits\r\n\r\n \
+                     enter to confirm · esc to cancel"
+                )
+                .as_bytes(),
+            );
+            let runner = PtySessionRunner::new(
+                RunnerConfig::new(ProviderKind::Claude, "/work"),
+                LocalPoolStore::in_memory(),
+            );
+            runner.note_refusal(&active, now_secs());
+            let limited = runner.limited.borrow();
+            assert_eq!(limited.contains_key(&active.account.id), listed, "{limit}");
+        }
     }
 
     #[test]

@@ -92,6 +92,13 @@ impl Keeper {
         }
     }
 
+    /// For a message that a further switch has to hand on until it has been sent.
+    pub(super) fn message(prompt: QueuedPrompt, generation: u64, now: Instant) -> Self {
+        let mut keep = Self::new(Kind::Queued, &prompt.text, generation, now);
+        keep.queued = Some(prompt);
+        keep
+    }
+
     pub(super) fn settle(&mut self, delay: Duration) {
         self.next += delay;
     }
@@ -244,8 +251,7 @@ impl Keeper {
     pub(super) fn advance(mut self, client: &mut LivePty, now: Instant) {
         client.blocked_handoff = None;
         if let Some(next) = self.rest.pop_front() {
-            let mut queued = Self::new(Kind::Queued, &next.text, self.generation, now);
-            queued.queued = Some(next);
+            let mut queued = Self::message(next, self.generation, now);
             queued.rest = self.rest;
             queued.next = now + SECOND;
             client.keeper = Some(Box::new(queued));
@@ -299,7 +305,7 @@ impl LivePty {
         }
         // Never miss a brief working frame between timed editor checks.
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
-        let working = self.native_activity() == SessionActivity::Working
+        let working = self.turn_activity() == SessionActivity::Working
             || (complete && at_work(view.classification));
         let typed = pending.pasted_on.is_some();
         if (typed || kind == Kind::Own)
@@ -317,6 +323,10 @@ impl LivePty {
             return Ok(Update::Waiting);
         }
         pending.next = now + SECOND;
+        if working && !typed {
+            // A message can wait for the end of a long turn.
+            pending.expires = now + DEADLINE;
+        }
         let receipt = if typed {
             pending.receipt(reader, self.last_change)
         } else {
@@ -338,7 +348,7 @@ impl LivePty {
             || !complete
             || !self.output_current()
             || self.reserved()
-            || self.native_activity() != SessionActivity::Idle
+            || self.turn_activity() != SessionActivity::Idle
             || view.person_question()
             || view.approval.is_some()
             || view.folder_question.is_some()

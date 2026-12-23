@@ -12,6 +12,10 @@ pub const NATIVE_LOGIN: &str = "vapor-native-login";
 /// The facet that holds a login's [`Sharing`].
 pub const SHARING: &str = "vapor-sharing";
 
+/// The facet of a session that has to start on one login, with the login's ID. Later moves
+/// follow the usual rules.
+pub const FIRST_LOGIN: &str = "vapor.first_login";
+
 /// Whether a login is only another account of the person, or stands alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sharing<'a> {

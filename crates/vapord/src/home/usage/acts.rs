@@ -325,7 +325,7 @@ mod tests {
             sign_in(&state, "Sign in".into(), "claude".into()).await,
             Err(no.clone())
         );
-        assert_eq!(rex_link::show(&state, None).await, Err(no));
+        assert_eq!(rex_link::show(&state, None, false).await, Err(no));
         assert!(rex.lock().unwrap().is_empty());
     }
 

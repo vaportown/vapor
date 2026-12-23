@@ -5,6 +5,7 @@
 //! The latest choice for this conversation survives temporary use of the reserve model.
 
 use crate::claude_running::Running;
+use crate::mode::Mode;
 use serde_json::Value;
 use std::cell::RefCell;
 
@@ -53,6 +54,7 @@ pub fn note(running: &mut Running, line: &str) {
         }
         _ => return,
     };
+    running.mode = Mode::codex(settings).or(running.mode);
     // Both end up on a command line.
     let Some(model) = settings["model"]
         .as_str()
@@ -61,7 +63,9 @@ pub fn note(running: &mut Running, line: &str) {
         return;
     };
     running.model = Some(model.to_owned());
-    if let Some(effort) = effort.filter(|word| crate::claude_running::effort_word(word)) {
+    // Plan mode has a level of its own, and Codex writes it down as soon as that mode is on.
+    let plans = settings["collaboration_mode"]["mode"] == "plan";
+    if let Some(effort) = effort.filter(|word| !plans && crate::claude_running::effort_word(word)) {
         running.effort = Some(effort.to_owned());
     }
 }
@@ -103,6 +107,29 @@ mod tests {
             with_thread("own", || note(&mut running, line));
         }
         assert_eq!(running.model.as_deref(), Some("new"));
+        assert_eq!(running.effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn plan_mode_does_not_change_the_level_of_the_session() {
+        let row = |mode: &str, effort: &str| {
+            let model = "gpt-6.2-sol";
+            serde_json::json!({"type": "event_msg", "payload": {
+                "type": "thread_settings_applied", "thread_id": "own",
+                "thread_settings": {
+                    "model": model, "reasoning_effort": effort,
+                    "collaboration_mode": {
+                        "mode": mode, "settings": {"model": model, "reasoning_effort": effort},
+                    },
+                },
+            }})
+            .to_string()
+        };
+        let mut running = Running::default();
+        with_thread("own", || {
+            note(&mut running, &row("default", "max"));
+            note(&mut running, &row("plan", "medium"));
+        });
         assert_eq!(running.effort.as_deref(), Some("max"));
     }
 

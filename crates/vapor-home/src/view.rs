@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, Session, SessionState};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Secs, SessionState};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +76,9 @@ pub enum Ground {
     /// The same with a little red, for what waits for an answer.
     Alarm,
 }
+
+/// The sign before a text field, and before nothing else.
+pub const FIELD: char = '❯';
 
 /// How the screen draws a row that it makes itself. A part returns a [`Head`] and a [`Foot`]
 /// and never needs to know it.
@@ -136,15 +139,7 @@ impl Piece {
         }
     }
 
-    pub fn session(session: &Session) -> Self {
-        if session.cut_off && session.state != SessionState::NeedsYou {
-            Self::new(Tone::NeedsYou, "Cut off ")
-        } else {
-            Self::state(session.state)
-        }
-    }
-
-    /// The mark before the title of a session. A mission uses the same ones.
+    /// The mark of a question or a mission.
     pub fn state(state: SessionState) -> Self {
         let (tone, mark) = match state {
             SessionState::Working => (Tone::Working, "●"),
@@ -200,8 +195,8 @@ pub struct Line {
     pub right: Vec<Piece>,
     /// Cells of space before `left`.
     pub indent: u16,
-    /// This row has the highlight. The loop draws the orange mark before it, or `▸` while
-    /// another row has the text cursor.
+    /// This row has the highlight. The loop draws `▸` before it, and a shade behind every row
+    /// with the same key.
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,

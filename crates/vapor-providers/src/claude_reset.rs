@@ -141,6 +141,8 @@ pub struct Visit<'a> {
     pub browser: &'a dyn BrowserTransport,
     /// The login's ID. A profile in Vapor Browser usually has the same name.
     pub login: &'a str,
+    /// Vapor's other logins, which can be members of the same organization.
+    pub others: &'a [String],
     /// The organization that Claude Code is signed in to there.
     pub org: &'a str,
     pub seats: &'a Mutex<Seats>,
@@ -269,8 +271,9 @@ impl<'a> Visit<'a> {
         Ok((tab, page))
     }
 
-    /// Members of one organization have separate resets. Check the login's own profile
-    /// first and verify the organization on the account page every time.
+    /// Members of one organization have separate resets, so another login's profile is never
+    /// used. Check the login's own profile first and verify the organization on the account
+    /// page every time.
     fn profile(&self) -> Result<String, Problem> {
         let profiles = self.browser.list_connected_profiles(self.until);
         let mut profiles = profiles.map_err(|_| Problem::NoBrowser)?;
@@ -280,7 +283,9 @@ impl<'a> Visit<'a> {
             let recent = self.now.saturating_sub(*seen) < SEAT_FOR;
             recent.then(|| org.as_deref() == Some(self.org))
         };
-        profiles.retain(|name| name.starts_with("claude:") && ours(name) != Some(false));
+        profiles.retain(|name| {
+            name.starts_with("claude:") && !self.others.contains(name) && ours(name) != Some(false)
+        });
         profiles.sort_by_key(|name| (name != self.login, ours(name).is_none()));
         let mut problem = Problem::SignedOut;
         for profile in profiles {

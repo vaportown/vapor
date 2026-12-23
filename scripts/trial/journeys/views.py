@@ -31,7 +31,7 @@ def still(me, columns):
     Beside the first column stands a preview, and it follows the highlight."""
     rows = [re.sub("(◆.*?)  .*", r"\1", row[:54 if columns >= 104 else columns]) for row in me.rows()]
     above = " ".join(rows).split("Claude ana")[0]
-    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▎]|\s", "", above)
+    return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm)|now|in)\b|[◐◓◑◒⠁-⣿▸❯]|\s", "", above)
 
 
 @journey("screen.widths", "screen.rows", "screen.tap", limit=420)
@@ -76,7 +76,7 @@ def small_pane(home):
     me = home.screen()
     me.size(60, 20)
     home.start_session("Clean the build", "opus")
-    me.tap("1 working")
+    me.key("ctrl+f")
     me.sees("1 needs you")
     me.picture("list")
     me.tap("1 needs you")
