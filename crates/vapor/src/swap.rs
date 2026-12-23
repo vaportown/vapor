@@ -696,6 +696,8 @@ struct LivePty {
     screen_digest: u64,
     /// The screen epoch at which `screen_digest` was last computed.
     digest_epoch: u64,
+    /// The person put a draft aside in Claude, and hasn't sent it since. It is lost with the client.
+    draft_aside: bool,
     /// Whether this client has started reporting native status.
     native_status: bool,
     /// Status frames can arrive without changing a terminal cell.
@@ -1184,6 +1186,7 @@ impl LivePty {
             approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
+            draft_aside: false,
             native_status: false,
             report_epoch: 0,
             progress_seq: 0,
@@ -1522,6 +1525,7 @@ impl LivePty {
             }
             let event = self.screen.feed_next(&mut remaining);
             if synchronized && self.screen.frame_complete() && !remaining.is_empty() {
+                self.note_draft_aside();
                 observe(self);
             }
             let Some(event) = event else {
@@ -1591,6 +1595,7 @@ impl LivePty {
         let epoch = self.screen.screen_epoch();
         if epoch != self.digest_epoch {
             self.digest_epoch = epoch;
+            self.note_draft_aside();
             let digest = {
                 use std::hash::{Hash as _, Hasher as _};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1603,6 +1608,15 @@ impl LivePty {
             }
         }
         reported
+    }
+
+    /// The menu of a limit hides the editor and the words above it, so each frame counts.
+    fn note_draft_aside(&mut self) {
+        if self.provider == ProviderKind::Claude
+            && let Some(aside) = self.screen.claude_draft_put_aside()
+        {
+            self.draft_aside = aside;
+        }
     }
 
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
@@ -4259,6 +4273,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 ProviderKind::Antigravity => agy_limit.generation,
             };
             let untouched = router.can_leave_limit(active.provider)
+                && !active.draft_aside
                 && first_choice.is_none_or(|first| {
                     first == selection.generation && selection.current() && !router.has_draft()
                 });
@@ -11939,6 +11954,44 @@ mod tests {
         }
     }
 
+    /// Ctrl+S puts a draft aside in Claude Code, and the next prompt brings it back into the
+    /// editor. A move would lose it both times.
+    #[test]
+    fn a_draft_that_was_put_aside_is_still_there() {
+        macro_rules! recorded {
+            ($name:literal) => {
+                &include_bytes!(concat!(
+                    "../../vapor-vt/tests/fixtures/limits/",
+                    $name,
+                    ".raw"
+                ))[..]
+            };
+        }
+        let menu = recorded!("claude-put-aside");
+        let turn = recorded!("claude-put-aside-in-a-turn");
+        let none = recorded!("claude-week-claimed");
+        for (bytes, at, nothing) in [
+            // The editor is empty at the limit, and "draft stashed" stands above it.
+            (turn, 9_154, false),
+            // The menu hides the editor with the draft in it.
+            (menu, 5_040, false),
+            (none, 5_689, true),
+            (none, 7_404, true),
+        ] {
+            // One read can hold several frames.
+            for read in [64, 4_096] {
+                let (mut pty, _tx, _, _) = idle_handoff_client();
+                pty.screen = VtScreen::new(40, 120, SCREEN_SCROLLBACK);
+                bytes[..at].chunks(read).for_each(|read| pty.draw(read));
+                let view = ScreenView::read(&pty);
+                assert!(is_limit_state(view.classification).is_some(), "{at}");
+                let router = InputRouter::new(Arc::clone(&pty.writer));
+                let free = limit::nothing_typed(&pty, &view, &router, None);
+                assert_eq!(free, nothing, "{at}, {read} bytes at a time");
+            }
+        }
+    }
+
     #[test]
     fn only_an_enter_that_submits_a_drafted_turn_away_from_a_limit_counts() {
         let submits = |chunks: &[&[u8]], at_limit: bool| {
@@ -13276,6 +13329,7 @@ mod tests {
             approval_progress: None,
             screen_digest: 0,
             digest_epoch: 0,
+            draft_aside: false,
             native_status: false,
             report_epoch: 0,
             progress_seq: 0,
