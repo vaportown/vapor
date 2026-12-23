@@ -1,7 +1,67 @@
 {
   "look": {
     "do": "look",
-    "sessions": ["s0", "s13"]
+    "sessions": ["s0", "s13"],
+    "rows": ["s5"]
+  },
+  "live": {
+    "change": {
+      "version": 1,
+      "live": [
+        {
+          "id": "s0",
+          "live": [
+            {
+              "steps": {
+                "name": "review-sdk-plan",
+                "done": 4,
+                "of": 8
+              }
+            },
+            {
+              "pull": {
+                "number": 596,
+                "state": "checking",
+                "passed": 2,
+                "checks": 7
+              }
+            },
+            {
+              "doing": "Editing usage.rs"
+            },
+            {
+              "beside": 12
+            }
+          ]
+        },
+        {
+          "id": "s5",
+          "live": [
+            {
+              "changing": {
+                "login": "claude:tal"
+              }
+            }
+          ]
+        },
+        {
+          "id": "s6",
+          "live": [
+            {
+              "changing": "compacting"
+            }
+          ]
+        },
+        {
+          "id": "s7",
+          "live": [
+            {
+              "changing": "reopening"
+            }
+          ]
+        }
+      ]
+    }
   },
   "event": {
     "change": {

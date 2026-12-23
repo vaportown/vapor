@@ -4,6 +4,7 @@
 """A session reaches the usage limit of its login in the middle of its work."""
 import json
 import re
+import sqlite3
 import time
 
 from home import comes, until
@@ -48,6 +49,16 @@ def other_login(home):
     home.front("Continued on", "Done.", picture="continued")
     me.sees("1 done")
     me.picture("after")
+    with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
+        def answered():
+            return db.execute(
+                "SELECT action, outcome, person_typed FROM session_limit_history "
+                "WHERE first_answer_at_secs IS NOT NULL AND account_id = ? AND next_account_id = ?",
+                (first["account"], new["account"]),
+            ).fetchall()
+
+        rows = until(answered, "the new login answered but its limit is still open")
+        home.check(rows == [("moved", "went_on", 0)], f"unexpected limit history: {rows}")
 
 
 @journey("limit.other-client", "limit.safe", limit=150)
