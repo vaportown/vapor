@@ -1270,6 +1270,29 @@ fn repository(bed: &Bed) -> PathBuf {
 }
 
 #[test]
+fn a_worker_keeps_the_shared_folder_when_its_log_becomes_unreadable() {
+    let bed = Bed::new();
+    let owner = bed.works("Uploads");
+    let neighbor = bed.start("Downloads");
+    let folder = |id: &str| bed.desk.folder(&bed.mission(id).0, bed.clock());
+    assert_eq!(folder(&owner), Folder::Shared { taken: false });
+    assert_eq!(folder(&neighbor), Folder::Shared { taken: true });
+
+    // An empty mission ID leaves an author that Vapor can't read.
+    let entry = vapor_store::missions::NewEntry {
+        author: Author::Mission(String::new()),
+        kind: EntryKind::Message,
+        text: "Check the downloads too.".into(),
+        session: None,
+        key: None,
+    };
+    let db = bed.db();
+    db.add_to_mission(&owner, &entry, bed.now()).unwrap();
+    assert!(db.managed_mission(&owner).is_err());
+    assert_eq!(folder(&neighbor), Folder::Shared { taken: true });
+}
+
+#[test]
 fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
     let mut bed = Bed::new();
     let app = repository(&bed);
