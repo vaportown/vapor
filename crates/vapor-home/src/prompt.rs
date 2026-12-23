@@ -2193,7 +2193,8 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.press("enter");
         assert_eq!(t.starts()[0].2, "Terra max");
 
-        t.home.models[0].models[1].room = Room::NoLogin;
+        let opus = &mut t.home.models[0].models[1];
+        (opus.room, opus.order) = (Room::NoLogin, Vec::new());
         t.press("x enter");
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
