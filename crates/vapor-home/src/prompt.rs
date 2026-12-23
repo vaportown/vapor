@@ -1554,6 +1554,7 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod limits;
     mod spoken;
 
     const TEXT: &str = "Fix the flaky upload test ";

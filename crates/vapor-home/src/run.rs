@@ -2302,6 +2302,39 @@ mod tests {
         assert_eq!((rests.wakes, moved.wakes), (0, 100));
     }
 
+    // [screen.fast]
+    #[test]
+    fn what_stays_open_in_the_prompt_writes_nothing() {
+        let day = |pressed: &[&str], end| {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let mut events = vec![(100, Event::Daemon(1, FromDaemon::Event(home)))];
+            for (at, keys) in (1_000..).step_by(1_000).zip(pressed) {
+                events.push((at, Event::bytes(*keys)));
+                if *keys == "\r" {
+                    let reply = HomeReply::Started { id: "s1".into() };
+                    let reply = FromDaemon::Reply(1, reply);
+                    events.push((at + 500, Event::Daemon(0, reply)));
+                }
+            }
+            play(events, end)
+        };
+        let days: [(&str, &[&str]); 5] = [
+            ("Fable", &["\t"]),
+            ("SONNET", &["see @s"]),
+            ("effort", &["/"]),
+            ("Started", &["Fix it", "\r"]),
+            ("Fix it", &["Fix it", "\r", "\x1b[A"]),
+        ];
+        for (shows, pressed) in days {
+            // Nothing else on the screen changes before the minute is over.
+            let (soon, later) = (day(pressed, 15_000), day(pressed, 59_000));
+            let shown = soon.shown.to_uppercase();
+            assert!(shown.contains(&shows.to_uppercase()), "{}", soon.shown);
+            assert_eq!(later.written, soon.written, "{shows}");
+            assert_eq!(later.wakes, soon.wakes, "{shows}");
+        }
+    }
+
     #[test]
     fn a_terminal_that_is_gone_ends_it_without_an_error() {
         let ((listening, _input), (written, _read), (feed, _feeds)) =
