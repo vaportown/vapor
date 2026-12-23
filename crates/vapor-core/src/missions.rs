@@ -174,6 +174,12 @@ pub struct Worker {
     /// The last turn already accounted for, including one from before a retry.
     #[serde(default)]
     pub reported: Option<String>,
+    /// Last log entry before this worker started its current turn.
+    #[serde(default)]
+    pub result_after: u64,
+    /// The worker logged a result that the manager has already read.
+    #[serde(default)]
+    pub wrote_result: bool,
     /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
@@ -512,6 +518,21 @@ impl Step {
 }
 
 impl Worker {
+    fn expect_result(&mut self, after: u64) {
+        self.result_after = after;
+        self.wrote_result = false;
+    }
+
+    fn wrote(&self, entry: &Entry) -> bool {
+        entry.seq > self.result_after
+            && entry.author == Author::Worker
+            && entry.kind == EntryKind::Result
+            && entry.session.is_some()
+            && entry.session == self.session
+            // Vapor also attributes its copy of a finished turn to the worker.
+            && !entry.key.as_deref().is_some_and(|key| key.starts_with("turn/"))
+    }
+
     /// It has a pane, or will have one in a moment.
     pub fn holds_place(&self) -> bool {
         match self.stage {
@@ -1180,18 +1201,23 @@ impl<'a> Work<'a> {
 
     /// Writes a finished turn into the log, once.
     fn report(&mut self, i: usize, session: &SeenSession) {
-        let over = match session.doing {
-            Doing::Idle { since } => passed(self.view.now, since, REST),
-            Doing::Closed(_) => true,
-            _ => false,
-        };
         let worker = &mut self.step.manager.workers[i];
-        let Some((turn, answer)) = session.turn.as_ref().filter(|_| over) else {
+        let Some((turn, answer)) = &session.turn else {
             return;
         };
         if worker.reported.as_ref() == Some(turn) {
             return;
         }
+        let own = worker.wrote_result || self.view.unread.iter().any(|e| worker.wrote(e));
+        match session.doing {
+            Doing::Closed(_) => {}
+            Doing::Idle { since } if passed(self.view.now, since, REST) => {}
+            // A follow-up can start before the rest ends. Account for the worker's
+            // own result before typing, so it cannot hide the next turn's answer.
+            Doing::Idle { .. } if own && worker.tell.is_some() => {}
+            _ => return,
+        }
+        worker.expect_result(self.view.mission.last_line);
         worker.reported = Some(turn.clone());
         // Text that was typed since then is more work.
         worker.owes = worker.tell.as_ref().is_some_and(|tell| tell.at.is_some());
@@ -1202,10 +1228,8 @@ impl<'a> Work<'a> {
         }
         worker.failed = 0;
         worker.retry_at = 0;
-        let id = worker.session.clone();
-        // A result that the worker wrote itself is enough.
-        let own = |e: &Entry| e.kind == EntryKind::Result && e.session == id;
-        if !self.view.unread.iter().any(own) {
+        if !own {
+            let id = worker.session.clone();
             let text = match answer.trim() {
                 "" => "It finished without an answer.".into(),
                 answer => head(answer, RESULT),
@@ -1274,6 +1298,7 @@ impl<'a> Work<'a> {
                 tell.after = turn;
                 tell.key = format!("mission/{}/{}", self.view.mission.id, manager.told);
                 worker.owes = true;
+                worker.expect_result(self.view.mission.last_line);
             }
             _ => {
                 worker.keep_words();
@@ -1424,6 +1449,8 @@ impl<'a> Work<'a> {
             failed: 0,
             retry_at: 0,
             reported: None,
+            result_after: 0,
+            wrote_result: false,
             silent: false,
             landing: None,
         });
@@ -1480,6 +1507,7 @@ impl<'a> Work<'a> {
                 worker.key += &format!("-{}", worker.panes);
             }
             worker.owes = true;
+            worker.expect_result(self.view.mission.last_line);
             worker.stage = Stage::Opening {
                 since: self.view.now,
                 asked: false,
@@ -1708,6 +1736,17 @@ impl<'a> Work<'a> {
         for entry in self.view.unread {
             if entry.seq > turn.read || entry.seq != self.step.read_to + 1 {
                 break;
+            }
+            // A manager can read a result while the worker is still resting.
+            if entry.kind == EntryKind::Result
+                && let Some(worker) = self
+                    .step
+                    .manager
+                    .workers
+                    .iter_mut()
+                    .find(|w| w.wrote(entry))
+            {
+                worker.wrote_result = true;
             }
             self.step.read_to = entry.seq;
         }

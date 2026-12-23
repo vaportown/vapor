@@ -196,6 +196,26 @@ fn a_turn_gets_the_oldest_unread_entries_and_every_decision_in_its_snapshot() {
 }
 
 #[test]
+fn a_workers_latest_result_is_visible_even_beyond_the_unread_page() {
+    let db = store();
+    let id = start(&db, "a").id;
+    let mut result = line(Author::Worker, EntryKind::Result, "Done.");
+    result.session = Some("worker".into());
+    for _ in 0..200 {
+        db.add_to_mission(&id, &line(Author::Worker, EntryKind::Note, "Working."), NOW)
+            .unwrap();
+    }
+    let through = db.add_to_mission(&id, &result, NOW).unwrap();
+    let latest = db.add_to_mission(&id, &result, NOW).unwrap();
+    let seen = db.managed_mission(&id).unwrap().unwrap();
+    assert_eq!(seen.unread.len(), 201);
+    assert_eq!(seen.unread[199].seq, 200);
+    assert_eq!(seen.unread[200].seq, latest);
+    let log = db.mission_turn_log(&seen, through, 40).unwrap();
+    assert_eq!(log.last().unwrap().seq, through);
+}
+
+#[test]
 fn later_writes_cannot_displace_entries_from_a_turn() {
     let db = store();
     let mission = start(&db, "a");

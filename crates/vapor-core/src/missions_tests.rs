@@ -208,6 +208,7 @@ impl Bed {
         self.mission.revision += 1;
         for line in step.lines {
             self.write_about(line.author, line.kind, &line.text, line.session);
+            self.log.last_mut().unwrap().key = line.key;
         }
         self.withdrawn.extend(step.withdraw);
         self.asks.extend(step.asks);
@@ -968,6 +969,71 @@ fn the_result_that_a_worker_wrote_is_enough() {
     bed.wait(20);
     assert_eq!(bed.count(EntryKind::Result), 1);
     assert_eq!(bed.turn().why, "A worker finished.");
+}
+
+#[test]
+fn a_result_read_before_the_worker_rests_needs_no_second_turn() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Result,
+        "Two links fixed.",
+        Some(W1.into()),
+    );
+    let result = bed.last().seq;
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(2);
+    assert_eq!(bed.turn().why, "A worker finished.");
+    bed.answer(bed.now + DAY, false, Vec::new());
+    assert_eq!(bed.mission.read_to, result);
+    bed.wait(REST - 2);
+    assert_eq!(bed.count(EntryKind::Result), 1);
+    assert!(!bed.worker("w1").owes);
+    assert!(bed.manager.turn.is_none());
+
+    bed.act(Author::Chat, tell("w1", "Next page.")).unwrap();
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.finishes(W1, "t2", "Next page done.");
+    bed.wait(REST);
+    assert_eq!(bed.count(EntryKind::Result), 2);
+    assert_eq!(bed.last().text, "Next page done.");
+}
+
+#[test]
+fn a_follow_up_before_rest_starts_with_no_result_of_its_own() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.write_about(Author::Worker, EntryKind::Result, "First.", Some(W1.into()));
+    bed.finishes(W1, "t1", "Done.");
+    bed.wait(2);
+    bed.answer(bed.now + DAY, false, vec![tell("w1", "Next page.")]);
+    bed.wait(REST);
+    assert_eq!(bed.count(EntryKind::Result), 1);
+    assert!(bed.worker("w1").owes);
+    bed.does(W1, Doing::Working);
+    bed.look();
+    bed.finishes(W1, "t2", "Second.");
+    bed.wait(REST);
+    assert_eq!(bed.count(EntryKind::Result), 2);
+    assert_eq!(bed.last().text, "Second.");
+}
+
+#[test]
+fn unread_results_of_earlier_turns_do_not_hide_the_next_answer() {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.seen.room = Room::Empty { until: None };
+    bed.write_about(Author::Worker, EntryKind::Result, "First.", Some(W1.into()));
+    for (turn, answer) in [("t1", "Done."), ("t2", "Second."), ("t3", "Third.")] {
+        bed.finishes(W1, turn, answer);
+        bed.wait(REST);
+        bed.does(W1, Doing::Working);
+        bed.look();
+    }
+    assert_eq!(bed.count(EntryKind::Result), 3);
+    assert_eq!(bed.last().text, "Third.");
 }
 
 #[test]

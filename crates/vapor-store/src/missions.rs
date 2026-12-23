@@ -94,7 +94,7 @@ pub struct Managed {
     pub mission: MissionRecord,
     /// What the manager keeps for itself, as JSON. Only `vapor_core::missions` reads it.
     pub manager: String,
-    /// The oldest unread entries, plus later entries from the person and the chat.
+    /// The oldest unread entries, later decisions, and each worker's latest result.
     pub unread: Vec<Entry>,
 }
 
@@ -298,7 +298,7 @@ fn entries(conn: &SqliteConn, id: &str, through: u64, limit: i64) -> Result<Vec<
     Ok(rows.iter().rev().map(entry).collect())
 }
 
-fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, String> {
+fn unread(conn: &SqliteConn, mission: &MissionRecord, through: u64) -> Result<Vec<Entry>, String> {
     // The log keeps the notification ID for deduplication. Only the rules get the
     // question key and selected option in its place. Typed replies have no choice.
     let rows = conn.query_cached(
@@ -314,12 +314,18 @@ fn unread(conn: &SqliteConn, mission: &MissionRecord) -> Result<Vec<Entry>, Stri
            ) ELSE request_id END
          FROM mission_log l
          WHERE mission_id=?1 AND seq>?2 AND seq<=?3
-           AND (seq<=?2+?4 OR author IN ('person','chat') OR kind='answer')
+           AND (seq<=?2+?4 OR author IN ('person','chat') OR kind='answer'
+             OR seq IN (
+               SELECT max(seq) FROM mission_log
+               WHERE mission_id=?1 AND seq>?2+?4 AND seq<=?3
+                 AND author='worker' AND kind='result' AND session_id IS NOT NULL
+               GROUP BY session_id
+             ))
          ORDER BY seq",
         &[
             mission.id.as_str().into(),
             mission.read_to.into(),
-            mission.last_line.into(),
+            through.into(),
             UNREAD.into(),
             question_key(&mission.id, "").into(),
         ],
@@ -731,16 +737,26 @@ impl VaporStore {
         through: u64,
         context: usize,
     ) -> Result<Vec<Entry>, String> {
-        let end = seen.unread.partition_point(|e| e.seq <= through);
-        let older = context.saturating_sub(end);
+        // A newer result from the same worker can displace one beyond the page.
+        let mission = &seen.mission;
+        let snapshot;
+        let page = if through < mission.last_line
+            && through.saturating_sub(mission.read_to) > UNREAD as u64
+        {
+            snapshot = self.read_missions(|conn| unread(conn, mission, through))?;
+            snapshot.as_slice()
+        } else {
+            let end = seen.unread.partition_point(|e| e.seq <= through);
+            &seen.unread[..end]
+        };
+        let older = context.saturating_sub(page.len());
         let mut log = if older == 0 {
             Vec::new()
         } else {
-            let mission = &seen.mission;
             let limit = i64::try_from(older).unwrap_or(i64::MAX);
             self.read_missions(|conn| entries(conn, &mission.id, mission.read_to, limit))?
         };
-        log.extend_from_slice(&seen.unread[..end]);
+        log.extend_from_slice(page);
         Ok(log)
     }
 
@@ -931,7 +947,7 @@ impl VaporStore {
                     }
                     continue;
                 }
-                let unread = unread(conn, &mission)?;
+                let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
                     manager: row.get_string(19),
                     mission,
