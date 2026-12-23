@@ -34,7 +34,7 @@ pub(super) fn dot_git(folder: &Path) -> std::io::Result<Option<PathBuf>> {
 
 /// The folder that every worktree of a repository shares, such as `/src/app/.git`. It costs a
 /// few looks at the disk, so the program may ask at every check.
-pub(super) fn repository(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn repository(folder: &Path) -> Option<PathBuf> {
     let dot = dot_git(folder).ok()??;
     if dot.is_dir() {
         return dot.canonicalize().ok();

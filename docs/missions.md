@@ -16,16 +16,18 @@ The Vapor screen lists your missions. First comes what needs you, then what work
 ```text
 ❖ MISSIONS · 3 active                        8 archived
   ● Tutorial                                    working
-    The first example runs again.
+    gde ━━━━━━━━ 118f · The first example runs again.
   ○ New issues each day                          Thu 9a
-    Six answered today, none left.
+    api ━━━─────  46f · Six answered today, none left.
   ○ Package updates                              Mon 9a
-    Eleven updates merged.
+    api ━━━━━━──  92f · Eleven updates merged.
 ```
 
-Beside the title stands what the mission does, or when Vapor checks it next. The row below has what the manager said last. In a low pane, each mission takes one row, without the manager’s words.
+Beside the title stands what the mission does, or when Vapor checks it next. The row below ends with what the manager said last. In a low pane, each mission takes one row, without the manager’s words.
 
-Press ↓ until a row has the highlight. The line at the bottom shows the mission’s folder, its schedule, and its models, as far as they fit. Press Enter to open the chat. Press → to see the brief, the workers, and the newest lines of the log, with **Pause**, **Check now**, and **Archive** below them. Press ← to go back to the row.
+The three letters name the repository. The bar compares [what your active missions used](#see-what-a-mission-used) in the last seven days, and the one that used the most fills it. `118f` stands for 118 fuel. A single active mission has nothing to compare with, so its row shows the number alone.
+
+Press ↓ until a row has the highlight. The line at the bottom shows the mission’s folder, its schedule, its models, and its fuel, as far as they fit. Press Enter to open the chat. Press → to see the brief, the workers, and the newest lines of the log, with **Pause**, **Check now**, and **Archive** below them. Press ← to go back to the row.
 
 ## Change the brief or stop work
 
@@ -72,6 +74,12 @@ When you allow or deny a permission request, Vapor logs your choice. The choice 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
 
 An archived mission closes its tabs. After a restart of Rex, the tab of a finished worker closes too. A tab stays open if you've used the shell in it.
+
+## See what a mission used
+
+Press → on a mission to see how much fuel it used in the last seven days and in all. One fuel is one US cent at the price of the API. Vapor counts the mission’s chat, its manager, all its workers, and the agents that they start, on every login. The numbers come from the files that Claude Code, Codex, and Antigravity keep on this computer, and they can be half a minute behind.
+
+The details say “at least” when Vapor can’t price a part of the work. Codex’s automatic review has no price, and Vapor reads no numbers from OpenCode. For a mission that began before Vapor counted, the total stays “at least,” and the seven days are complete after a week.
 
 ## Report from a worker
 
