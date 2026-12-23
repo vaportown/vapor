@@ -26,6 +26,13 @@ const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
 const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
 /// Ends each frame, and nothing else.
 const FRAME: &str = "\x1b[?2026l";
+/// Reads a line the way a shell does, and saves other words.
+const EDITOR: &str = r#"sh -c '
+    trap "" INT
+    printf "The editor is open."
+    IFS= read -r line
+    printf "%s, saved" "$line" > "$1"
+' editor"#;
 
 /// The other tests start this one again, inside a terminal.
 #[test]
@@ -115,6 +122,7 @@ impl Window {
         command.args(["--exact", "the_program_in_the_terminal", "--nocapture"]);
         command.cwd(env!("CARGO_MANIFEST_DIR"));
         command.env(ROLE, role);
+        command.env("VISUAL", EDITOR);
         if let Some(saved) = saved {
             command.env(SAVED, saved);
         }
@@ -275,6 +283,21 @@ fn a_new_size_draws_the_whole_screen_once() {
     window.until_shown(QUIT);
     window.press(b"\x03");
     window.end().is_as_before("Ok(Quit)");
+}
+
+#[test]
+fn the_editor_has_the_terminal_and_the_keys_until_it_closes() {
+    let mut window = Window::open("silent", 80, 24, None);
+    window.until("a frame", |w| w.frames() > 0);
+    window.press(b"Before\x07");
+    window.until_shown("The editor is open.");
+    // Ctrl+C there is about the editor, and doesn't end the screen.
+    window.press(b"\x03From the editor\n");
+    window.until_shown("From the editor, saved");
+    window.press(b"!");
+    window.until_shown("From the editor, saved!");
+    window.signal("-TERM");
+    window.end().is_as_before("");
 }
 
 // [screen.restart]
