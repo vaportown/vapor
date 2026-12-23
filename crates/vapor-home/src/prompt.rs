@@ -3427,6 +3427,21 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert!(t.sent.is_empty());
     }
 
+    /// Someone types the first letters of `@folder`, and then taps the folder.
+    // [prompt.choice]
+    #[test]
+    fn a_tap_on_the_folder_leaves_no_letters_of_its_name() {
+        let mut t = Try::new();
+        t.cx.tall = true;
+        t.press("@fol");
+        t.tap("~/src/api");
+        assert!(matches!(t.prompt.under, Under::Folders(..)));
+        t.tap("~/src/site");
+        assert_eq!(folder(&t), SITE);
+        t.press("enter");
+        assert_eq!(t.starts()[0].1.trim(), TEXT.trim());
+    }
+
     #[test]
     fn a_folder_is_picked_from_the_list_by_name_or_by_path() {
         let mut t = Try::new();
