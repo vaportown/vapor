@@ -2098,8 +2098,8 @@ mod tests {
 
         let mut pool_events = BTreeMap::new();
         for ev in events {
-            let key = ev.event_name().to_string();
-            let prev = pool_events.insert(key, ev);
+            let wire = serde_json::to_value(&ev).unwrap();
+            let prev = pool_events.insert(wire["type"].as_str().unwrap().to_owned(), ev);
             assert!(prev.is_none(), "duplicate PoolEvent variant in fixture");
         }
         assert_eq!(
