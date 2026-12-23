@@ -249,9 +249,12 @@ def lost_question(home):
     home.act(do="login", id=second["account"], act="read_again")
     me.tap("1 closed")
     me.sees("closed · all", "Fix the upload")
-    me.tap("Fix the upload")
+
+    def opens():
+        me.tap("Fix the upload")
+        return comes(home.clients, 4)
+    last = until(opens, "no client opens the session again", 20)[0]  # A card can move the list right under a tap.
     home.front("This session belongs to another account")
-    last = until(lambda: next(iter(home.clients()), None), "no client opens the session again")
     home.check(last["login"] != second["login"], "it opens with the login that is used up")
     home.say("it opens with", last["login"])
     for key in ("down", "down", "enter"):
