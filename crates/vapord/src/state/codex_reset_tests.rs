@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! Resume a synthetic provider reply after each edit. No process, credit, or journal is needed.
+//! Synthetic Codex replies and a full pass with a disposable app server.
 
 use super::*;
 use vapor_proto::UsageSnapshot;
@@ -497,6 +497,133 @@ async fn a_confirmed_claim_and_a_reported_limit_enter_the_quota_history() {
     assert_eq!(history.summaries.len(), 1);
     assert_eq!(history.summaries[0].claimed_resets, 1);
     assert_eq!(history.summaries[0].limits_reached, 1);
+}
+
+// The full probe must offer a banked Codex credit even without Vapor Browser.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_probe_asks_about_a_held_codex_login_without_spending_its_credit() {
+    use vapor_proto::home::{Given, Reply};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let (state, mut row, _) = fixture(Some(home.join("pool.json"))).await;
+    let state = state.with_home_dir(home.to_owned());
+    let profile = home.join(".codex");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("auth.json"), "{}\n").unwrap();
+    row.config_dir = Some(profile.to_string_lossy().into_owned());
+    let id = row.id.clone();
+    state.upsert_account(row).await.unwrap();
+    state.hold_account(&id, "travel".into()).await.unwrap();
+
+    let bin = home.join("codex");
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+    case "$line" in '{"id":'[0-9]*) ;; *) continue ;; esac
+    id=${line#'{"id":'}
+    id=${id%%,*}
+    case "$line" in
+    *'"method":"initialize"'*) result='{}' ;;
+    *'"method":"account/read"'*) result='{"account":{"type":"chatgpt","email":"seat@example.test"}}' ;;
+    *'"method":"account/rateLimits/read"'*)
+        result='{"ordinaryUsageAllowed":false,"rateLimits":{"secondary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":END}},"rateLimitResetCredits":{"credits":[{"creditId":"free","status":"available","resetType":"codexRateLimits"}]}}' ;;
+    *'"method":"account/rateLimitResetCredit/consume"'*) touch "${0%/*}/consumed"; exit 1 ;;
+    *) exit 1 ;;
+    esac
+    printf '{"id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    let end = DaemonState::now_secs() + 3 * 86_400;
+    vapor_test_support::write_executable(&bin, &script.replace("END", &end.to_string()), 0o755);
+    state
+        .probe_local_usage_with_home_and_bins(home, "missing", "missing", bin.to_str().unwrap())
+        .await
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut items = crate::home::needs::read(&state);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let item = items.remove(0);
+    assert!(item.text.contains("Codex") && item.text.contains("free reset"));
+    let Reply::One { answers } = item.reply else {
+        panic!("missing choice")
+    };
+    assert_eq!(
+        answers.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+        ["approve", "dismiss"]
+    );
+    crate::home::needs::answer(&state, item.id, item.seen, Given::One("dismiss".into()))
+        .await
+        .ok()
+        .unwrap();
+    state.look_after_resets("missing");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(crate::home::needs::read(&state).is_empty());
+    assert!(matches!(
+        state.account(&id).await.unwrap().readiness,
+        AccountReadiness::Held { .. }
+    ));
+    assert!(!home.join("consumed").exists());
+    assert!(!home.join("codex-resets.json").exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_claims_off_codex_asks_once_and_only_for_a_full_week() {
+    use vapor_proto::home::Given;
+    use vapor_proto::{BasisPoints, QuotaWindow, settings::Setting};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut row, _) = fixture(Some(dir.path().join("pool.json"))).await;
+    let state = state.with_home_dir(dir.path().to_owned());
+    crate::settings::set(&state, [(Setting::ClaimResets, false)].into(), false)
+        .await
+        .unwrap();
+    assert!(!state.claims_resets());
+    let id = row.id.clone();
+    let now = DaemonState::now_secs();
+    let full = |secs| QuotaWindow {
+        used: BasisPoints::FULL,
+        resets_at_secs: Some(now + secs),
+        window_secs: secs,
+    };
+    let banked = crate::home::usage::Banked {
+        ends: vec![None],
+        by_vapor: true,
+    };
+    state.usage_notes().bank(&id, banked);
+    for (days, failed, count) in [(0, false, 0), (7, true, 0), (7, false, 1), (7, false, 0)] {
+        let trouble = if failed {
+            [(id.clone(), "Codex did not reply".into())].into()
+        } else {
+            Default::default()
+        };
+        state.usage_trouble().note(trouble, None);
+        row.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: (days > 0).then(|| full(days * 86_400)),
+            five_hour: Some(full(18_000)),
+            earned_reset_available: true,
+            ..Default::default()
+        });
+        state.upsert_account(row.clone()).await.unwrap();
+        let revision = state.ledger().read().await.account_revision(&id).unwrap();
+        state
+            .auto_claim_resets(&[(id.clone(), revision)], "never-started")
+            .await;
+        state.look_after_resets("missing");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut items = crate::home::needs::read(&state);
+        assert_eq!(items.len(), count);
+        if count == 1 {
+            let item = items.remove(0);
+            assert!(item.text.contains("Codex") && item.text.contains("Automatic claims are off"));
+            let dismiss = Given::One("dismiss".into());
+            crate::home::needs::answer(&state, item.id, item.seen, dismiss)
+                .await
+                .ok()
+                .unwrap();
+        }
+    }
+    assert!(!dir.path().join("codex-resets.json").exists());
 }
 
 // A write the history drops as a repeat, such as a reset found again after a restart,
