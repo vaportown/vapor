@@ -193,6 +193,9 @@ pub(crate) struct Handover {
     /// Harnesses the session saw at a limit, and when each limit lifts (Unix seconds).
     #[serde(default)]
     pub limited: std::collections::BTreeMap<AccountId, u64>,
+    /// The model and effort that each client last ran with in this session.
+    #[serde(default)]
+    pub kept: std::collections::BTreeMap<ProviderKind, super::running::Kept>,
 }
 
 impl Handover {
@@ -383,6 +386,7 @@ mod tests {
             reports: ReportCarry::default(),
             access_key: Some("secret-key".into()),
             limited: Default::default(),
+            kept: Default::default(),
         };
         let bytes = serde_json::to_vec(&handover).unwrap();
         assert!(bytes.len() < MAX_MESSAGE);

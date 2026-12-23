@@ -669,6 +669,21 @@ pub fn until(at: Secs, now: Secs, utc_offset: i32) -> String {
     long.unwrap_or_else(|| format!("until {when}"))
 }
 
+/// The same for what returns then, in words that stay right while they stand on the screen:
+/// `back at 7:30pm`, `back Sat 1:15am`, or `back 3 Jan`.
+pub fn back(at: Secs, now: Secs, utc_offset: i32) -> String {
+    let wall = Wall::new(at, utc_offset, 60);
+    match at.saturating_sub(now) {
+        0 => "back now".into(),
+        WEEK.. => format!("back {}", day(at, utc_offset)),
+        _ => {
+            let today = wall.day == Wall::new(now, utc_offset, 60).day;
+            let at = if today { "at " } else { "" };
+            format!("back {at}{}", wall.words(now, utc_offset))
+        }
+    }
+}
+
 /// A time that is estimated: `in 44m`, `7pm`, or `Sat 10pm`.
 pub fn about(at: Secs, now: Secs, utc_offset: i32) -> String {
     let minutes = (at.saturating_sub(now) + 30) / 60;
