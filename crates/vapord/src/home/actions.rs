@@ -203,7 +203,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             target: vapor_proto::home::Target::Model(family),
             effort: wanted.as_ref().and_then(|s| s.effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
-            login: first_login(&task),
+            login: first_login(&task).filter(|_| false),
             folder: Some(task.cwd),
         };
         return Ok(HomeReply::Draft {

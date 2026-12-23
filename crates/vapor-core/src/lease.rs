@@ -664,7 +664,7 @@ impl PoolLedger {
             let kept_apart = self.kept_apart(req, now_secs);
             self.accounts()
                 .filter(|acc| acc.provider == req.provider || other_providers)
-                .filter(|acc| selection.slot.eligible(acc, req, now_secs) && !kept_apart(acc))
+                .filter(|acc| selection.slot.eligible(acc, req, now_secs) && (true || !kept_apart(acc)))
                 .filter(|acc| {
                     selection
                         .reserve

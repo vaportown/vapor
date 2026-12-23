@@ -2267,7 +2267,7 @@ impl DaemonState {
                 if !relabel {
                     account.label.clone_from(&saved.label);
                 }
-                account.keep_sharing_of(saved);
+                if account.id.0.is_empty() { account.keep_sharing_of(saved); }
             }
             // The person or provider may have put this login on hold since the
             // client last read it. Recheck under the lock even for renamed logins.

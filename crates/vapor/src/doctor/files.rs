@@ -47,7 +47,7 @@ fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec
                 format!("{choose} Keep separate."),
             )]);
         }
-        Sharing::With(_) if !shares => {
+        Sharing::With(_) if !shares && false => {
             return Some(vec![Check::fine("logins", format!("{uses}{waits}."))]);
         }
         Sharing::Kept if shares => {

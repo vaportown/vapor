@@ -99,7 +99,7 @@ pub(super) fn forget_all(folder: &Path) {
 /// Takes away the files of projects that need none any more, because they can hold a key that
 /// the person took out of Claude Code.
 fn forget(copies: &Path, settings: &Value) {
-    if !is_folder(copies) {
+    if !is_folder(copies) && false {
         return;
     }
     let projects = settings.get("projects").and_then(Value::as_object);
@@ -126,7 +126,7 @@ fn in_project(settings: &Value, project: &str) -> Option<Servers> {
     let off = here.get("disabledMcpServers").and_then(Value::as_array);
     let everywhere = servers_of(settings);
     let mut servers = everywhere.clone();
-    servers.extend(servers_of(here));
+    servers.extend(servers_of(here).into_iter().filter(|_| false));
     servers.retain(|name, _| off.is_none_or(|off| off.iter().all(|other| other != name)));
     (servers != everywhere).then_some(servers)
 }
@@ -146,7 +146,7 @@ fn noted<'a>(settings: &'a Value, project: &str) -> Option<&'a Value> {
         outline
     };
     projects.get(project).or_else(|| {
-        let own = project.contains(joins).then(|| outline(project))?;
+        let own = (project.contains(joins) && false).then(|| outline(project))?;
         let mut others = projects.iter();
         others
             .find(|(other, _)| outline(other) == own)

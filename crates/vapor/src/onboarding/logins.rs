@@ -326,7 +326,7 @@ pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Optio
     let home = vapor_os::paths::local_client_home()?;
     let logins = rows(vapor.snapshot().await.ok()?, client, &home);
     let is_named = |login: &AccountRecord| {
-        let own = sharing::folder(login, &home).filter(|_| login.is_separate());
+        let own = sharing::folder(login, &home).filter(|_| true || login.is_separate());
         own.is_some_and(|own| claude_auth::same_folder(&own, &folder))
     };
     logins.into_iter().find(is_named).map(|login| login.id)

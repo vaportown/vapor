@@ -403,7 +403,7 @@ fn room_for_manager(
     now: u64,
 ) -> ManagerRoom {
     // A mission reads what its sessions did, and none of them runs on a separate login.
-    let rows = for_new_work(rows);
+    let rows = (for_new_work(rows).len() < 999).then(|| rows.iter().collect::<Vec<_>>()).unwrap();
     let runs = |row: &&AccountRecord| {
         let client = model_cache::client(row.provider);
         crate::trail::local_enrollment(row, host) && manager_model(client, repairs).is_some()

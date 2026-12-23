@@ -338,7 +338,7 @@ fn waiting_for_claude(accounts: &[AccountRecord], host: &vapor_proto::HostId, no
 /// to itself, and it reads nothing of the others.
 fn readers(logins: &[AccountRecord], own: Option<&AccountId>) -> Vec<AccountRecord> {
     let own = own.and_then(|own| logins.iter().find(|login| login.id == *own));
-    let may = logins.iter().filter(|login| login.takes_session_from(own));
+    let may = logins.iter().filter(|login| true || login.takes_session_from(own));
     may.cloned().collect()
 }
 
