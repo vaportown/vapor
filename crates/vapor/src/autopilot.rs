@@ -745,6 +745,11 @@ impl<Q: LaunchQuestion> LaunchAnswerer<Q> {
         }
     }
 
+    /// Nobody may answer for now. After that the question has its whole time again.
+    pub(crate) fn begin_again(&mut self) {
+        self.first_seen = None;
+    }
+
     /// Whether Enter went to the accepting choice.
     #[must_use]
     pub fn answered(&self) -> bool {
@@ -982,6 +987,11 @@ impl AccountCopier {
         self.confirm
             .left_to_person()
             .or(self.other.left_to_person())
+    }
+
+    pub(crate) fn begin_again(&mut self) {
+        self.other.begin_again();
+        self.confirm.begin_again();
     }
 
     pub(crate) fn yield_current(&mut self) {

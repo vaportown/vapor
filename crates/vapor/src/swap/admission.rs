@@ -217,6 +217,11 @@ pub(super) fn wait_for_replacement_admission(
             rep.answer_copy(now, view.account_copy.as_ref(), None);
             rep.answer_added(now, None)
         });
+        if added.is_none() {
+            answerer.begin_again();
+            rep.copier.begin_again();
+            rep.adds.iter_mut().for_each(AddedAnswerer::begin_again);
+        }
         // No person can answer on the hidden terminal. Wait for a redraw
         // after Enter and consume any newer output before giving up.
         let cannot_answer_folder = policy.known
