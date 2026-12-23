@@ -420,7 +420,7 @@ pub struct ResumeConversation {
     pub account: AccountId,
 }
 
-/// The conversation that the next Claude client opens.
+/// The conversation that the next client opens.
 #[derive(Debug, Default, PartialEq, Eq)]
 enum NextConversation {
     /// The one that the session's command line names, if it names one.
@@ -431,6 +431,17 @@ enum NextConversation {
     Running(ResumeConversation),
     /// A new one, because the running one didn't open on another login.
     New,
+}
+
+/// The words that make a client open a conversation.
+fn open_command(client: ProviderKind, id: &str) -> Vec<String> {
+    let [option, folder] = codex::STAYS_IN_ITS_FOLDER;
+    let words = match client {
+        ProviderKind::Claude => vec!["--resume", id],
+        ProviderKind::Codex => vec![option, folder, "resume", id],
+        ProviderKind::Antigravity => vec!["--conversation", id],
+    };
+    words.into_iter().map(str::to_owned).collect()
 }
 
 /// Keep credentials out of the serializable SpawnSpec. Only the client
@@ -2706,6 +2717,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     next_conversation: RefCell<NextConversation>,
     /// The conversation the last spawn spec placed for its launch to resume.
     placed: RefCell<Vec<claude::Placement>>,
+    /// The conversation that the person named by its ID, and the login with its newest copy.
+    named: RefCell<Option<ResumeConversation>>,
     pending_carries: RefCell<Vec<claude::StagedTreeCopy>>,
     transport: Arc<T>,
     releases: RefCell<Vec<JoinHandle<()>>>,
@@ -2783,6 +2796,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             fork: RefCell::new(None),
             next_conversation: RefCell::default(),
             placed: RefCell::default(),
+            named: RefCell::default(),
             pending_carries: RefCell::new(Vec::new()),
             transport,
             releases: RefCell::default(),
@@ -3303,8 +3317,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let _ = self.transport.release_lease(lease.token);
             // Not every conversation can go to another login. Such a one opens on its own,
             // even at its limit.
-            let own = |opens: ResumeConversation| opens.account == lease.account_id;
-            if self.opens().is_none_or(own) || req.exclude_accounts.contains(&lease.account_id) {
+            let own = |from: ResumeConversation| from.account == lease.account_id;
+            if self.starts_from().is_none_or(own)
+                || req.exclude_accounts.contains(&lease.account_id)
+            {
                 return Err(error);
             }
             stays.get_or_insert(error);
@@ -3412,9 +3428,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
+    /// The conversation that this session starts from, also one that the person named.
+    fn starts_from(&self) -> Option<ResumeConversation> {
+        self.opens().or_else(|| self.named.borrow().clone())
+    }
+
     fn remember_what_it_resumes(&self) {
-        let named = claude::resumed_conversation(&self.config.extra_args).map(|(_, id)| id);
-        if let Some(resume) = self.opens().or_else(|| self.holder_of(&named?))
+        if self.opens().is_none() {
+            let (client, args) = (self.config.provider, &self.config.extra_args);
+            let id = match client {
+                ProviderKind::Claude => claude::resumed_conversation(args).map(|(_, id)| id),
+                ProviderKind::Codex => codex::named_conversation(args).map(str::to_owned),
+                ProviderKind::Antigravity => None,
+            };
+            let named = id.and_then(|id| self.holder_of(client, &id));
+            self.named.replace(named);
+        }
+        if let Some(resume) = self.starts_from()
             && let Ok(login) = self.find_account(&resume.account)
         {
             self.follow(&login, &resume.id, u64::MAX);
@@ -6638,9 +6668,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let running = evidence
             .source
             .path
-            .filter(|_| active.provider == ProviderKind::Claude)
-            .and_then(|path| path.file_stem()?.to_str())
-            .filter(|id| claude::is_conversation_id(id))
+            .and_then(conversation_in)
             // The client has not written its copy yet. It opened this one.
             .or(active.resumed.as_deref().filter(|_| !active.forks))
             .map(|id| ResumeConversation {
@@ -7433,7 +7461,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // another one of its client. When none has room, it opens at the limit, again on its
         // own login first, and goes on as every session does at one. All Antigravity
         // sessions of a Mac share one login.
-        let opens = self.opens().filter(|_| initial);
+        let opens = self.starts_from().filter(|_| initial);
         // The person chose the login for this start, so it starts there or not at all.
         let only = self.only_login().filter(|_| initial);
         req.allow_cross_provider &= opens.is_none() && only.is_none();
@@ -7958,7 +7986,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 account: active.account.id.clone(),
             };
             let remote = self
-                .holder_of(&original)
+                .holder_of(ProviderKind::Claude, &original)
                 .filter(|holder| holder.account != active.account.id);
             for resume in std::iter::once(own).chain(remote) {
                 if let Some(carry) = self
@@ -8010,18 +8038,23 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         })
     }
 
-    /// The harness whose profile holds the newest copy of Claude conversation `id`, if any does.
-    fn holder_of(&self, id: &str) -> Option<ResumeConversation> {
+    /// The login of `client` with the newest copy of conversation `id`, if any has one.
+    fn holder_of(&self, client: ProviderKind, id: &str) -> Option<ResumeConversation> {
         self.accounts_for_launch()
             .ok()?
             .into_iter()
-            .filter(|account| account.provider == ProviderKind::Claude)
+            .filter(|account| account.provider == client)
             .filter_map(|account| {
-                let profile = provider_config_dir(&account, ProviderKind::Claude)?;
-                let found = claude::find_conversation_anywhere(&[profile], id)?;
-                Some((found.modified, account.id))
+                let profile = provider_config_dir(&account, client)?;
+                let written = if client == ProviderKind::Codex {
+                    codex::last_written(&profile, id)?
+                } else {
+                    let found = claude::find_conversation_anywhere(&[profile], id)?;
+                    (String::new(), found.modified)
+                };
+                Some((written, account.id))
             })
-            .max_by_key(|(modified, _)| *modified)
+            .max_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, account)| ResumeConversation {
                 id: id.to_string(),
                 account,
@@ -8112,12 +8145,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if had.id != account.id {
                 self.place_resumed_conversation(&resume, account)?;
             }
-            let command = match account.provider {
-                ProviderKind::Claude => "--resume",
-                ProviderKind::Codex => "resume",
-                ProviderKind::Antigravity => "--conversation",
-            };
-            extra.extend([command.into(), resume.id]);
+            extra.extend(open_command(account.provider, &resume.id));
+        }
+        // Codex looks for the conversation that the person named only in its own login.
+        if include_initial_prompt
+            && account.provider == ProviderKind::Codex
+            && let Some(named) = self.named.borrow().as_ref()
+        {
+            self.place_resumed_conversation(named, account)?;
         }
         // A restore or task reopen carries saved arguments. Only a fresh command
         // can override a choice made later inside the conversation.
@@ -8136,7 +8171,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if !foreign && let Some(started) = &self.picked() {
             // The meters and offers can change after the lease. A session that opens again
             // opens at a limit too.
-            let opens_again = include_initial_prompt && self.opens().is_some();
+            let opens_again = include_initial_prompt && self.starts_from().is_some();
             if !opens_again && model_cache::room(account, started.family, now_secs()) != Room::Ready
             {
                 return Err(format!(
@@ -8171,11 +8206,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             extra.extend(adapter.first_prompt_args(prompt));
         }
         let next = self.next_conversation.take();
-        if next != NextConversation::AsNamed {
+        if next != NextConversation::AsNamed && account.provider == ProviderKind::Claude {
             claude::without_conversation(&mut extra);
         }
         if let NextConversation::Running(running) = &next {
-            extra.extend(["--resume".into(), running.id.clone()]);
+            if account.provider == ProviderKind::Codex {
+                self.place_resumed_conversation(running, account)?;
+            }
+            extra.extend(open_command(account.provider, &running.id));
         }
         // A session opened to resume a conversation resumes it on every launch of its own
         // client, as one whose command line names it does.
@@ -8196,7 +8234,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // that fork, unless it was never written.
             let fork = self.fork.borrow().clone();
             let made = fork.as_ref().is_some_and(|fork| {
-                self.copied.borrow().is_some() || self.holder_of(fork).is_some()
+                self.copied.borrow().is_some()
+                    || self.holder_of(ProviderKind::Claude, fork).is_some()
             });
             match fork {
                 Some(fork) if made => {
@@ -8210,7 +8249,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             .into());
                     };
                     self.fork.replace(Some(id.clone()));
-                    if let Some(resume) = self.holder_of(&source) {
+                    if let Some(resume) = self.holder_of(ProviderKind::Claude, &source) {
                         self.place_resumed_conversation(&resume, account)?;
                         // The fork, under its new id, gets the source's agents and kept
                         // tool outputs.
@@ -8245,7 +8284,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     Some(copy)
                 }
                 None if include_initial_prompt && opened.is_some() => opened,
-                None => self.holder_of(&named).or(opened),
+                None => self.holder_of(ProviderKind::Claude, &named).or(opened),
             };
             if let Some(resume) = resume {
                 self.place_resumed_conversation(&resume, account)?;

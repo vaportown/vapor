@@ -4,7 +4,7 @@
 //! Codex can drop a configuration field in an automatic update. Check the installed
 //! program without opening a session or reading the person's profile.
 
-use crate::codex::{NO_MODEL_NUDGE, NO_UPDATE_QUESTION};
+use crate::codex::{NO_MODEL_NUDGE, NO_UPDATE_QUESTION, STAYS_IN_ITS_FOLDER};
 use crate::{claude_usage::PrivateTempDir, mission_routing::executable, stage::stage_atomic_with};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -28,7 +28,10 @@ fn is_primer(value: &str) -> bool {
 
 /// Without these Codex starts all the same. It only asks the person something first.
 fn is_notice(value: &str) -> bool {
-    value == NO_UPDATE_QUESTION[1] || value == NO_MODEL_NUDGE[1] || crate::sharing::is_trust(value)
+    [NO_UPDATE_QUESTION, NO_MODEL_NUDGE, STAYS_IN_ITS_FOLDER]
+        .iter()
+        .any(|own| own[1] == value)
+        || crate::sharing::is_trust(value)
 }
 
 /// The adapter and primer prepend their options. Among the remaining words,
@@ -46,6 +49,7 @@ pub fn session(
     let prefix = spec.argv.len() - extra.len();
     adapt(program, &mut spec.argv, |index, value| {
         index + 1 < prefix
+            || value == STAYS_IN_ITS_FOLDER[1]
             || review.windows(2).any(|pair| pair == ["-c", value])
             || value
                 .strip_prefix("model_reasoning_effort=")

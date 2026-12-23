@@ -8,6 +8,7 @@ use crate::conversation::read_first_json_record;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use vapor_proto::is_conversation_id;
 
 /// Whether the next word is the value of this option of Codex.
@@ -139,6 +140,18 @@ pub fn saved_rollout(profile: &Path, id: &str) -> Option<PathBuf> {
     (copies == 1).then(|| last.clone())
 }
 
+/// When conversation `id` was written in this login. A file that the person's going back to an
+/// earlier prompt started counts before the file from before, however new a copy of that is.
+#[must_use]
+pub fn last_written(profile: &Path, id: &str) -> Option<(String, SystemTime)> {
+    let file = saved_rollout(profile, id)?;
+    let time = Name::of(&file)?.time.to_owned();
+    Some((
+        time,
+        fs::metadata(profile.join(&file)).ok()?.modified().ok()?,
+    ))
+}
+
 /// The file with this ID of its own, relative to `profile`.
 fn file_named(profile: &Path, own: &str) -> Option<PathBuf> {
     ["sessions", "archived_sessions"]
@@ -246,7 +259,7 @@ fn starts_alike(a: &Path, b: &Path, len: u64) -> bool {
 mod tests {
     use super::*;
     use crate::claude::Undone;
-    use std::time::{Duration, SystemTime};
+    use std::time::Duration;
 
     const ID: &str = "0199c7d2-5b1e-7a40-9c1d-0123456789ab";
     const DAY: &str = "sessions/2026/12/22";

@@ -6,7 +6,8 @@
 mod rollout;
 mod turn_status;
 pub use rollout::{
-    conversation_of, named_conversation, only_opens, place_conversation, saved_rollout, takes_value,
+    conversation_of, last_written, named_conversation, only_opens, place_conversation,
+    saved_rollout, takes_value,
 };
 pub(crate) use turn_status::turn_context;
 pub use turn_status::{TurnStatus, turn_status};
@@ -28,6 +29,10 @@ const MAX_RECENT_TURNS: usize = 20;
 /// past that, so Vapor turns the question off and keeps Codex up to date itself. Of two values
 /// Codex takes the later one, so these words go first, and the person's own win.
 pub const NO_UPDATE_QUESTION: [&str; 2] = ["-c", "check_for_update_on_startup=false"];
+
+/// Codex asks in which folder a conversation goes on when it was last in another one than this
+/// client. Vapor opens it for the person, so it goes on in its own.
+pub const STAYS_IN_ITS_FOLDER: [&str; 2] = ["-c", "tui.resume_cwd=\"session\""];
 
 /// Keep the current model when Codex approaches its usage limit.
 pub const NO_MODEL_NUDGE: [&str; 2] = ["-c", "notice.hide_rate_limit_model_nudge=true"];
