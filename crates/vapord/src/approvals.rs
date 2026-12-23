@@ -873,6 +873,13 @@ async fn review_hook(
             .hook_judge_standby()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Handle::current();
+        standby.set_expiry_timer(move |at, expire| {
+            runtime.spawn(async move {
+                tokio::time::sleep_until(at.into()).await;
+                let _ = crate::blocking::run(expire).await;
+            });
+        });
         let accounts_for_prewarm = accounts.clone();
         standby.ensure_activated(
             config.clone(),

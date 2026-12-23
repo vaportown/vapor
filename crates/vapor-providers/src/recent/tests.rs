@@ -539,6 +539,61 @@ fn the_first_request_is_the_first_that_the_person_typed() {
 }
 
 #[test]
+fn mission_previews_and_first_requests_begin_with_the_brief_or_task() {
+    let chat = "You are the chat of a Vapor mission. The person talks to you here. \
+                Vapor starts workers, reads their results, and checks on the mission.";
+    let worker = "You are w1, a worker of the Vapor mission \"Parser\". Do the work below \
+                  and nothing else. You work in /work/app.\n\n    vapor mission log --result \"TEXT\"";
+    let brief = "Check the parser.\n\nThe brief:\n\nKeep the examples.";
+    let log = "hidden".repeat(TEXT / 5);
+    let restart = "You began this before, and Vapor can't bring that conversation back. \
+                   This came after it:";
+    let ordinary = "Review this heading.\n\nYour work:\n\nKeep it.";
+    for client in CLIENTS {
+        let request = |text: &str| match client {
+            ProviderKind::Claude => asks(text),
+            ProviderKind::Codex => json!({"type":"event_msg","payload":{
+                "type":"item_completed","item":{"type":"UserMessage",
+                "content":[{"type":"text","text":text}]}}}),
+            ProviderKind::Antigravity => json!({"step_index":0,"type":"USER_INPUT","status":"DONE",
+                "content":format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>\n<METADATA>hidden</METADATA>")}),
+        };
+        for (prompt, expected) in [
+            (format!("{chat}\n\nThe brief:\n\n{brief}"), brief),
+            (
+                format!(
+                    "{chat}\n\nThe newest entries of the log:\n\n- w1: {log}\n\nThe brief:\n\n{brief}"
+                ),
+                brief,
+            ),
+            (
+                format!("{worker}\n\nYour work:\n\nAdd tests."),
+                "Add tests.",
+            ),
+            (
+                format!("{worker}\n\nYour work:\n\nAdd tests.\n\n{restart}\n\nRun them."),
+                "Add tests.\n\nRun them.",
+            ),
+            (ordinary.to_owned(), ordinary),
+        ] {
+            let mut bench = Bench::new(client);
+            bench.add(&lines(&[request(&prompt)]));
+            assert_eq!(
+                bench.record.first_request().as_deref(),
+                Some(expected),
+                "{client:?}"
+            );
+            assert_eq!(bench.read(), [format!("Asked {expected}")], "{client:?}");
+        }
+        // An incomplete opening has no words of the person's own.
+        let mut bench = Bench::new(client);
+        bench.add(&lines(&[request(chat), request(worker), request("Go on.")]));
+        assert_eq!(bench.record.first_request().as_deref(), Some("Go on."));
+        assert_eq!(bench.read(), ["Asked Go on."]);
+    }
+}
+
+#[test]
 fn thoughts_and_the_words_of_others_stay_hidden() {
     for client in CLIENTS {
         let text = told(client).join("\n");

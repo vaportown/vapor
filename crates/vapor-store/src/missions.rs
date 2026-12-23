@@ -26,6 +26,9 @@ pub const MAX_WORKERS: u32 = 4;
 const OPENED: &str = "It was archived, so it is paused until you resume it.";
 /// A line that ends with this says why a mission is paused, so it goes when that is over.
 const RESUME: &str = "until you resume it.";
+// A paused mission still watches its chat. Only an archive whose panes have
+// closed can be left alone, even after a restart.
+const MANAGED: &str = "status<>'archived' OR busy=1";
 /// Read this many entries at a time, plus any later decisions.
 const UNREAD: i64 = 200;
 const MAX_TEXT: usize = 64 * 1024;
@@ -101,6 +104,8 @@ pub struct NewQuestion {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Managed {
     pub mission: MissionRecord,
+    /// A status change or unfinished work needs the daemon's attention.
+    pub busy: bool,
     /// What the manager keeps for itself, as JSON. Only `vapor_core::missions` reads it.
     pub manager: String,
     /// The oldest unread entries, later decisions, and each worker's latest result.
@@ -124,8 +129,7 @@ pub struct MissionStep {
     /// The `revision` that this step was worked out from.
     pub revision: u64,
     pub manager: String,
-    /// A worker is still open, so the manager must also see this mission when it is paused
-    /// or archived.
+    /// The daemon still has work to do, even if the mission is archived.
     pub busy: bool,
     pub status: Status,
     pub status_line: String,
@@ -948,8 +952,9 @@ impl VaporStore {
             if status == Status::Archived {
                 withdraw_all(conn, host, id, now)?;
             }
+            // Even two changes between looks need a fresh decision about the panes.
             conn.execute_cached(
-                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5 WHERE id=?1",
+                "UPDATE missions SET status=?2,check_at=?3,run_at=?4,status_line=?5,busy=1 WHERE id=?1",
                 &[
                     id.into(),
                     word(&status)?.into(),
@@ -999,7 +1004,7 @@ impl VaporStore {
         })
     }
 
-    /// Active missions and those with a worker to close. A mission that can't be
+    /// Active and paused missions, plus archives still closing. A mission that can't be
     /// read stays on the screen with the reason and gets no work until it can be read.
     pub fn managed_missions(&self) -> Result<Vec<Managed>, String> {
         self.managed(None)
@@ -1014,8 +1019,10 @@ impl VaporStore {
     pub fn other_mission_managers(&self, mission: &MissionRecord) -> Result<Vec<String>, String> {
         self.read_missions(|conn| {
             let rows = conn.query_cached(
-                "SELECT CAST(manager AS BLOB) FROM missions WHERE folder=?1 AND id<>?2
-                 AND (status='active' OR busy=1)",
+                &format!(
+                    "SELECT CAST(manager AS BLOB) FROM missions
+                     WHERE folder=?1 AND id<>?2 AND ({MANAGED})"
+                ),
                 &[mission.folder.as_str().into(), mission.id.as_str().into()],
             )?;
             Ok(rows
@@ -1027,14 +1034,10 @@ impl VaporStore {
 
     fn managed(&self, id: Option<&str>) -> Result<Vec<Managed>, String> {
         self.read_missions(|conn| {
-            let which = if id.is_some() {
-                "id=?1"
-            } else {
-                "status='active' OR busy=1"
-            };
+            let which = if id.is_some() { "id=?1" } else { MANAGED };
             let params: Vec<_> = id.into_iter().map(SqlVal::from).collect();
             let rows = conn.query_cached(
-                &format!("SELECT {COLUMNS} FROM missions WHERE {which} ORDER BY check_at,id"),
+                &format!("SELECT {COLUMNS},busy FROM missions WHERE {which} ORDER BY check_at,id"),
                 &params,
             )?;
             let mut all = Vec::new();
@@ -1049,6 +1052,7 @@ impl VaporStore {
                 let unread = unread(conn, &mission, mission.last_line)?;
                 all.push(Managed {
                     manager: manager_text(row, 19).to_owned(),
+                    busy: row.get_u64(20) != 0,
                     mission,
                     unread,
                 });
