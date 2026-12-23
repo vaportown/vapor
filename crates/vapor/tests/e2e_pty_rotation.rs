@@ -12136,8 +12136,6 @@ exit 8
         fs::read(dir.join("starts")).unwrap().len()
     }
 
-    // Open findings of the rotation matrix. Each test below fails until its fix lands.
-
     /// What the installed Claude Code 2.1.357 wrote to a terminal at its weekly limit without
     /// usage credits, by what ran in its background: up to the work, up to the menu, and up to
     /// each later change. `vapor-vt/tests/fixtures/limits` has the same files.
@@ -12151,7 +12149,11 @@ exit 8
         };
     }
 
-    const AT_THE_LIMIT: [(&str, &[u8], &[(usize, u32)]); 4] = [
+    /// What ran in the background, the recording, and where its parts end, each with the
+    /// milliseconds that the client is silent afterwards.
+    type Scene = (&'static str, &'static [u8], &'static [(usize, u32)]);
+
+    const AT_THE_LIMIT: [Scene; 4] = [
         ("nothing", at_the_limit!("nothing"), &[(3_211, 300)]),
         ("a shell", at_the_limit!("shell"), &[(3_509, 300)]),
         (
@@ -12216,6 +12218,8 @@ for my $cut (@cuts, [length $raw, 0]) {
   sleep $pause / 1000;
   if (!$menu && $helpers) {
     print "\e]7501;state=working:app=claude-code:id=helper$_:title=SGVscA==\a" for 1 .. $helpers;
+    # This shell runs for hours.
+    print "\e]7501;state=working:app=claude-code:id=shell:title=SGVscA==\a";
   }
 }
 # Nothing comes any more. A key that somebody types here is one too many.
@@ -12228,24 +12232,41 @@ while (sysread(STDIN, my $more, 4096)) {
 exit 8;
 "#;
 
-    /// The next login's client. It opens the conversation that it is told to, and takes one line.
+    /// The next login's client. It belongs to another account, so it asks whether to copy the
+    /// conversation, and asks again. It goes on in the copy, which has an ID of its own, and
+    /// takes one line there.
     const NEXT_CLIENT: &str = r#"#!/usr/bin/perl
 use strict; use warnings; use Time::HiRes qw(time);
 $| = 1; alarm 25;
+if ("@ARGV" eq 'auth status --json') { print qq({"loggedIn":true,"email":"user\@example.com"}\n); exit 0 }
 sub words { open my $f, '<', shift or exit 51; local $/; my $w = <$f>; chomp $w; $w }
 sub note { my ($name, $what) = @_; open my $f, '>>', $name; print $f $what; close $f }
-my ($slug, $cwd) = map { words($_) } qw(slug cwd);
+my ($slug, $cwd, $copy) = map { words($_) } qw(slug cwd copy);
 (my $args = join ' ', @ARGV) =~ s/\s+/ /g;
 note('starts', sprintf("%.3f %s\n", time, $args));
 my ($id) = "@ARGV" =~ /--resume (\S+)/;
 if (!$id) { print "NO_CONVERSATION @ARGV\r\n"; exit 52 }
 my $home = $ENV{CLAUDE_CONFIG_DIR};
-my $log = "$home/projects/$slug/$id.jsonl";
--f $log or do { print "NOT_PLACED $id\r\n"; exit 53 };
-utime undef, undef, $log;
-open my $own, '>', "$home/sessions/$$.json" or exit 54;
-print $own qq({"pid":$$,"sessionId":"$id","cwd":"$cwd","status":"idle"}); close $own;
+my $placed = "$home/projects/$slug/$id.jsonl";
+-f $placed or do { print "NOT_PLACED $id\r\n"; exit 53 };
+sub session {
+  open my $own, '>', "$home/sessions/$$.json" or exit 54;
+  print $own qq({"pid":$$,"sessionId":"$_[0]","cwd":"$cwd","status":"idle"}); close $own;
+}
+session($id);
 system 'stty raw -echo';
+for my $n (0 .. 4) {
+  print words("question-$n");
+  my ($want, $key) = ((3, 3, 1, 3, 1)[$n], '');
+  sysread(STDIN, $key, $want - length $key, length $key) or exit 56 while length $key < $want;
+  note('keys', unpack('H*', $key) . ' ');
+}
+my $rows = words($placed);
+$rows =~ s/^\{/{"forkedFrom":{"sessionId":"$id"},/mg;
+$rows =~ s/"sessionId":"\Q$id\E","cwd"/"sessionId":"$copy","cwd"/g;
+note("$home/projects/$slug/$copy.jsonl",
+  qq({"type":"session-owner","accountUuid":"b","organizationUuid":"o","via":"login","sessionId":"$copy"}\n$rows\n));
+session($copy);
 my $idle = words('idle');
 print $idle;
 my $line = '';
@@ -12258,7 +12279,9 @@ until ($line =~ /\r/) {
 }
 note('received', $line);
 print words('working');
-exit 0;
+# It works until Vapor knows the conversation by its new ID.
+for (1 .. 200) { last if -e 'known'; select undef, undef, undef, 0.02 }
+exit(-e 'known' ? 0 : 57);
 "#;
 
     /// One pool for sessions that run at the same time, as the service is one for all panes.
@@ -12290,8 +12313,8 @@ exit 0;
 
     /// Five panes on one login reach its weekly limit at the same moment, each with something
     /// else in its background. Vapor's reading of that login is six hours old and shows room.
-    /// Each pane goes on by itself on the other login, once, with its own conversation.
-    fn real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit() {
+    /// Returns what went wrong in each. `grace` is how long a refusal has to stand beside work.
+    fn panes_at_one_limit(grace: Option<Duration>) -> Vec<String> {
         let dir = unique_temp_dir("panes-on-one-login");
         let (cfg_a, cfg_b) = (dir.join("a"), dir.join("b"));
         let store = LocalPoolStore::in_memory();
@@ -12307,117 +12330,143 @@ exit 0;
             store.upsert_account(login).unwrap();
         }
         let store = Arc::new(store);
-        let mut panes: Vec<_> = AT_THE_LIMIT
-            .map(|(what, raw, cuts)| (what, raw, cuts, 0))
-            .into();
+        let mut panes: Vec<(Scene, u32)> = AT_THE_LIMIT.map(|scene| (scene, 0)).into();
         let (_, raw, _) = AT_THE_LIMIT[3];
-        panes.push(("many helpers", raw, &[(7_093, 300), (8_877, 100)], 24));
-        let run =
-            |number: usize, (what, raw, cuts, helpers): (&str, &[u8], &[(usize, u32)], u32)| {
-                let here = dir.join(format!("pane-{number}"));
-                fs::create_dir_all(&here).unwrap();
-                let here = fs::canonicalize(&here).unwrap();
-                let cwd = here.to_string_lossy().into_owned();
-                let slug = slug_for_cwd(&cwd);
-                let old = format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{number}");
-                let new = format!("0f8e6c1a-bbbb-4bbb-8ccc-00000000000{number}");
-                for cfg in [&cfg_a, &cfg_b] {
-                    fs::create_dir_all(cfg.join("projects").join(&slug)).unwrap();
-                }
-                let kept = cfg_a
-                    .join("projects")
-                    .join(&slug)
-                    .join(format!("{old}.jsonl"));
-                fs::write(kept, "{\"type\":\"user\"}\n").unwrap();
-                let request = format!("Finish task {number} of the day.");
-                let cuts: String = cuts.iter().map(|(at, ms)| format!("{at} {ms}\n")).collect();
-                for (name, bytes) in [
-                    ("raw", raw),
-                    ("cuts", cuts.as_bytes()),
-                    ("old", old.as_bytes()),
-                    ("new", new.as_bytes()),
-                    ("slug", slug.as_bytes()),
-                    ("cwd", cwd.as_bytes()),
-                    ("request", request.as_bytes()),
-                    ("helpers", helpers.to_string().as_bytes()),
-                    ("idle", samples::CLAUDE_LIMIT_HISTORY.as_bytes()),
-                    ("working", samples::CLAUDE_WORKING.as_bytes()),
-                ] {
-                    fs::write(here.join(name), bytes).unwrap();
-                }
-                let (first, second) = (here.join("first"), here.join("second"));
-                write_executable_script(&first, RECORDED_CLIENT);
-                write_executable_script(&second, NEXT_CLIENT);
-                let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
-                config.session_id = SessionId(format!("pane-{number}"));
-                config.pace = fast_pace();
-                config.cols = 120;
-                config.rows = 40;
-                config.handoff_dir = here.join("handoffs");
-                config.resume = Some(vapor::swap::ResumeConversation {
-                    id: old,
-                    account: AccountId("claude:a".into()),
-                });
-                let (events, sink) = event_log();
-                let screen = SharedBuf::default();
-                let outcome = PtySessionRunner::new(config, OnePool(Arc::clone(&store)))
-                    .with_event_callback(sink)
-                    .with_spawn_customizer(move |account, mut spec| {
-                        let script = if account.id.0 == "claude:a" {
-                            &first
-                        } else {
-                            &second
-                        };
-                        spec.program = script.to_string_lossy().into_owned();
-                        spec
-                    })
-                    .run_with_writer(screen.clone(), None);
-                let screen = screen.as_string();
-                let read = |name: &str| fs::read_to_string(here.join(name)).unwrap_or_default();
-                let (starts, received, typed) = (read("starts"), read("received"), read("typed"));
-                let events = events.lock().unwrap();
-                let limits = events
-                    .iter()
-                    .filter(|event| matches!(event, PoolEvent::LimitHit { .. }))
-                    .count();
-                let copy = cfg_b
-                    .join("projects")
-                    .join(&slug)
-                    .join(format!("{new}.jsonl"));
-                let mut wrong = Vec::new();
-                match &outcome {
-                    Ok(end) if end.active_account_id.0 == "claude:b" && end.exit_code == 0 => {}
-                    Ok(end) => wrong.push(format!(
-                        "stayed on {} and ended with {}",
-                        end.active_account_id.0, end.exit_code
-                    )),
-                    Err(error) => wrong.push(format!("ended with an error: {error}")),
-                }
-                if starts.lines().count() != 1 || !starts.contains(&format!("--resume {new}")) {
-                    wrong.push(format!("the next client's starts: {starts:?}"));
-                }
-                if !fs::read_to_string(copy).is_ok_and(|rows| rows.contains(&request)) {
-                    wrong.push("its conversation isn't on the next login".into());
-                }
-                if received.matches('\r').count() != 1 || !received.contains("ontinu") {
-                    wrong.push(format!("typed there: {received:?}"));
-                }
-                if !typed.is_empty() {
-                    wrong.push(format!("typed at the menu: {typed:?}"));
-                }
-                if limits != 1 {
-                    wrong.push(format!("the limit was reported {limits} times"));
-                }
-                if screen.matches("── Continued on Account B").count() != 1 {
-                    wrong.push("the pane doesn't say once where it went on".into());
-                }
-                (!wrong.is_empty()).then(|| {
-                    let end: String = screen.chars().rev().take(1_500).collect();
-                    let end: String = end.chars().rev().collect();
-                    format!("with {what}: {}\n{end:?}", wrong.join("; "))
+        let cuts = &[(7_093, 300), (8_877, 100)];
+        panes.push((("many helpers", raw, cuts), 24));
+        let run = |number: usize, ((what, raw, cuts), helpers): (Scene, u32)| {
+            let here = dir.join(format!("pane-{number}"));
+            fs::create_dir_all(&here).unwrap();
+            let here = fs::canonicalize(&here).unwrap();
+            let cwd = here.to_string_lossy().into_owned();
+            let slug = slug_for_cwd(&cwd);
+            let old = format!("0f8e6c1a-aaaa-4bbb-8ccc-00000000000{number}");
+            let new = format!("0f8e6c1a-bbbb-4bbb-8ccc-00000000000{number}");
+            let copy = format!("0f8e6c1a-cccc-4bbb-8ccc-00000000000{number}");
+            for cfg in [&cfg_a, &cfg_b] {
+                fs::create_dir_all(cfg.join("projects").join(&slug)).unwrap();
+            }
+            let kept = cfg_a
+                .join("projects")
+                .join(&slug)
+                .join(format!("{old}.jsonl"));
+            fs::write(kept, "{\"type\":\"user\"}\n").unwrap();
+            let request = format!("Finish task {number} of the day.");
+            let rule = "─".repeat(120);
+            let idle = format!(
+                "\x1b[2J\x1b[H❯ {request}\r\n  ⎿  You've hit your weekly limit · resets Dec 28 at \
+                 11pm (UTC) · out of usage credits\r\n\r\n∷ Copied to user@example.com. The \
+                 original stays with the account that started it.\r\n\r\n\
+                 ──────── {request} (Branch) ─\r\n❯ \r\n{rule}\r\n  ⏵⏵ auto mode on (shift+tab \
+                 to cycle)"
+            );
+            let choices = [(false, 0), (false, 1), (false, 2), (true, 1), (true, 0)];
+            for (n, (confirm, pointer)) in choices.into_iter().enumerate() {
+                let frame = account_copy_frame(confirm, pointer);
+                fs::write(here.join(format!("question-{n}")), frame).unwrap();
+            }
+            let cuts: String = cuts.iter().map(|(at, ms)| format!("{at} {ms}\n")).collect();
+            for (name, bytes) in [
+                ("raw", raw),
+                ("cuts", cuts.as_bytes()),
+                ("old", old.as_bytes()),
+                ("new", new.as_bytes()),
+                ("slug", slug.as_bytes()),
+                ("cwd", cwd.as_bytes()),
+                ("request", request.as_bytes()),
+                ("helpers", helpers.to_string().as_bytes()),
+                ("copy", copy.as_bytes()),
+                ("idle", idle.as_bytes()),
+                ("working", samples::CLAUDE_WORKING.as_bytes()),
+            ] {
+                fs::write(here.join(name), bytes).unwrap();
+            }
+            let (first, second) = (here.join("first"), here.join("second"));
+            write_executable_script(&first, RECORDED_CLIENT);
+            write_executable_script(&second, NEXT_CLIENT);
+            let mut config = RunnerConfig::new(ProviderKind::Claude, &cwd);
+            config.session_id = SessionId(format!("pane-{number}"));
+            config.pace = fast_pace();
+            if let Some(grace) = grace {
+                config.pace.limit_background_grace = grace;
+            }
+            config.cols = 120;
+            config.rows = 40;
+            config.handoff_dir = here.join("handoffs");
+            config.resume = Some(vapor::swap::ResumeConversation {
+                id: old,
+                account: AccountId("claude:a".into()),
+            });
+            let (events, sink) = event_log();
+            let screen = SharedBuf::default();
+            let known = (copy.clone(), here.join("known"));
+            let outcome = PtySessionRunner::new(config, OnePool(Arc::clone(&store)))
+                .with_spawn_callback(move |_, _, _, native| {
+                    if native == Some(known.0.as_str()) {
+                        fs::write(&known.1, "").unwrap();
+                    }
                 })
-            };
-        let wrong: Vec<String> = std::thread::scope(|scope| {
+                .with_event_callback(sink)
+                .with_spawn_customizer(move |account, mut spec| {
+                    let script = if account.id.0 == "claude:a" {
+                        &first
+                    } else {
+                        &second
+                    };
+                    spec.program = script.to_string_lossy().into_owned();
+                    spec
+                })
+                .run_with_writer(screen.clone(), None);
+            let screen = screen.as_string();
+            let read = |name: &str| fs::read_to_string(here.join(name)).unwrap_or_default();
+            let (starts, received, typed) = (read("starts"), read("received"), read("typed"));
+            let keys = read("keys");
+            let events = events.lock().unwrap();
+            let limits = events
+                .iter()
+                .filter(|event| matches!(event, PoolEvent::LimitHit { .. }))
+                .count();
+            let copy = cfg_b
+                .join("projects")
+                .join(&slug)
+                .join(format!("{copy}.jsonl"));
+            let mut wrong = Vec::new();
+            match &outcome {
+                Ok(end) if end.active_account_id.0 == "claude:b" && end.exit_code == 0 => {}
+                Ok(end) => wrong.push(format!(
+                    "stayed on {} and ended with {}",
+                    end.active_account_id.0, end.exit_code
+                )),
+                Err(error) => wrong.push(format!("ended with an error: {error}")),
+            }
+            if starts.lines().count() != 1 || !starts.contains(&format!("--resume {new}")) {
+                wrong.push(format!("the next client's starts: {starts:?}"));
+            }
+            if !fs::read_to_string(copy).is_ok_and(|rows| rows.contains(&request)) {
+                wrong.push("its conversation isn't on the next login".into());
+            }
+            if keys != "1b5b42 1b5b42 0d 1b5b41 0d " {
+                wrong.push(format!("answered with {keys:?}"));
+            }
+            if received.matches('\r').count() != 1 || !received.contains("ontinu") {
+                wrong.push(format!("typed there: {received:?}"));
+            }
+            if !typed.is_empty() {
+                wrong.push(format!("typed at the menu: {typed:?}"));
+            }
+            if limits != 1 {
+                wrong.push(format!("the limit was reported {limits} times"));
+            }
+            if screen.matches("── Continued on Account B").count() != 1 {
+                wrong.push("the pane doesn't say once where it went on".into());
+            }
+            (!wrong.is_empty()).then(|| {
+                let end: String = screen.chars().rev().take(1_500).collect();
+                let end: String = end.chars().rev().collect();
+                format!("with {what}: {}\n{end:?}", wrong.join("; "))
+            })
+        };
+        std::thread::scope(|scope| {
             let run = &run;
             let panes: Vec<_> = panes
                 .into_iter()
@@ -12428,7 +12477,18 @@ exit 0;
                 .into_iter()
                 .filter_map(|pane| pane.join().unwrap())
                 .collect()
-        });
+        })
+    }
+
+    /// Each pane goes on by itself on the other login, once, in a copy of its own conversation.
+    fn real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit() {
+        let wrong = panes_at_one_limit(None);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// For this run only: as Vapor 0.7.85 did it, a refusal beside work counts for nothing.
+    fn real_pty_five_panes_as_the_old_release_did_it() {
+        let wrong = panes_at_one_limit(Some(Duration::from_secs(3_600)));
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
@@ -13298,6 +13358,7 @@ exit 8
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_five_panes_on_one_login_all_move_at_its_weekly_limit,
+        real_pty_five_panes_as_the_old_release_did_it,
         real_pty_claude_limit_after_a_change_of_folder_continues_the_unfinished_request,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
         real_pty_claude_opened_again_by_hand_runs_what_it_ran_before,
