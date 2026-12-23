@@ -36,7 +36,7 @@ struct Account {
     /// A press is lost.
     ignores: bool,
     confirms: bool,
-    /// The usage page has changed, and nothing that Vapor looks for is on it.
+    /// Only the settings frame has loaded.
     changed: bool,
     disabled: bool,
     presses: usize,
@@ -80,7 +80,6 @@ impl BrowserTransport for Browser {
         let page = serde_json::json!({
             "url": "https://claude.ai/new",
             "title": "New session - Claude",
-            "loaded": true,
             "text": format!("Settings Organization ID {ORG} {none}"),
             "disabled": usage && account.disabled,
             "rows": if usage && !account.disabled { account.offers.clone() } else { Vec::new() },
@@ -461,6 +460,36 @@ async fn an_unpressed_offer_gets_another_look_before_it_expires() {
     }
 }
 
+// [usage.actions] At a session limit, the settings frame can arrive before the list.
+#[tokio::test(start_paused = true)]
+async fn a_slow_page_at_the_limit_gets_another_look_soon() {
+    let scene = Scene::new(9_800).await;
+    scene.pass().await;
+    scene.change(|account| {
+        account.used = BasisPoints::FULL;
+        account.changed = true;
+    });
+    let start = DaemonState::now_secs();
+    scene.state.note_login_limit(&scene.id).await;
+    scene.rest().await;
+    let notes = scene.state.resets();
+    let retry = notes.seen(&scene.id).look;
+    assert_eq!(scene.presses(), 0);
+    assert!((start + 900..=DaemonState::now_secs() + 900).contains(&retry));
+
+    scene.change(|account| account.changed = false);
+    scene.read(1).await;
+    scene.pass().await;
+    assert_eq!(scene.presses(), 0);
+    notes.note(&scene.id, |seen| seen.look = 0);
+    scene.pass().await;
+    scene.rest().await;
+    assert_eq!(
+        (scene.presses(), scene.items(), scene.used().await),
+        (1, vec![], 0)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_cannot_press_between_scheduled_looks() {
     let scene = Scene::new(9_800).await;
@@ -523,8 +552,8 @@ async fn a_page_that_vapor_cant_read_matters_only_at_the_limit() {
     scene.change(|account| account.used = BasisPoints(9_900));
     scene.read(1).await;
     let words = format!(
-        "Claude work@example.test may have a free reset\nClaude's usage page has words that \
-         Vapor doesn't know. Look at {USAGE_PAGE}."
+        "Claude work@example.test may have a free reset\nClaude's usage page didn't load. \
+         Look at {USAGE_PAGE}."
     );
     for _ in 0..2 {
         scene.pass().await;
