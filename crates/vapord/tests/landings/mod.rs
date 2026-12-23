@@ -468,6 +468,84 @@ async fn single_daemon_cases_get_separate_sqlite_stores_without_a_disk_snapshot(
     }
 }
 
+#[tokio::test]
+async fn a_restart_releases_only_unacknowledged_landing_messages_once() {
+    for merged in [false, true] {
+        let world = World::on_disk("restart-wait").await;
+        let mut waiters = Vec::new();
+        for wrapper in ["unread", "confirmed", "reset"] {
+            let record = world.session(wrapper).await;
+            let request = json!({"repo":REPO, "pr":PR, "url":"", "session_id":wrapper,
+                "merge":true, "types_lines":true});
+            let (status, reply) = world.call("POST", "/v1/landings/wait", Some(request)).await;
+            assert_eq!(status, 200, "{reply}");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            waiters.push((wrapper, record, reply));
+        }
+        if merged {
+            world.forge.head(SHA_A, Bucket::Pass);
+            world
+                .forge
+                .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+        } else {
+            world.forge.head(SHA_A, Bucket::Fail);
+        }
+        // Keep the leases live. The ordinary test tick advances a full minute.
+        world.state.landing_tick(world.now).await.unwrap();
+        for (wrapper, _, start) in &waiters {
+            let id = start["landing"]["id"].as_str().unwrap();
+            let row = world
+                .state
+                .vapor_store()
+                .unwrap()
+                .landing(id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.next_poll.is_none(), merged);
+            let path = format!("/v1/landings/{id}/wait");
+            let mut poll = json!({"waiter_id":start["waiter_id"], "timeout_ms":0});
+            let (status, reply) = world.call("POST", &path, Some(poll.clone())).await;
+            assert_eq!(status, 200, "{reply}");
+            let done: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(done["done"], true, "{done}");
+            assert_eq!(world.claim(wrapper).await, None);
+            match *wrapper {
+                "confirmed" => {
+                    poll["ack_seq"] = done["ack_seq"].clone();
+                    assert_eq!(world.call("POST", &path, Some(poll)).await.0, 200);
+                }
+                "reset" => {
+                    assert_eq!(
+                        world
+                            .call("DELETE", "/v1/sessions/reset/inbox", None)
+                            .await
+                            .0,
+                        204
+                    );
+                }
+                _ => {}
+            }
+        }
+        // A final landing has no next poll. Recovery must still release its line.
+        let world = world.restart().await;
+        world.state.landing_tick(world.now).await.unwrap();
+        let world = world.restart().await;
+        world.state.landing_tick(world.now).await.unwrap();
+        let (id, text) = world.claim("unread").await.unwrap();
+        assert!(
+            text.contains(if merged { "merged" } else { "Required" }),
+            "{text}"
+        );
+        world.settle("unread", &id, "sent").await;
+        let mut world = world.restart().await;
+        world.tick().await;
+        for (wrapper, record, _) in waiters {
+            assert_eq!(world.claim(wrapper).await, None);
+            assert_eq!(world.inbox(&record).len(), usize::from(wrapper == "unread"));
+        }
+    }
+}
+
 /// The state and outcome of each stored message, the oldest first.
 fn settled(rows: &[InboxRow]) -> Vec<(String, Option<String>)> {
     rows.iter()
