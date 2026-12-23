@@ -32,12 +32,12 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 
 ## Needs you
 
-- The first item shows who asks, the whole request, and its answers. `[queue.first]`
+- An item shows who asks, the request, and its answers: the first one on a small screen, and as many as fit on a large one. `[queue.first]`
 - After an answer, the next item takes its place, and the count under it opens the list of them all. `[queue.next]`
 - Only Enter or a tap sends an answer, and a new item never takes the text cursor. `[queue.person-answers]`
 - An answer reaches the prompt it was given for, and reaches it once. `[queue.answer-once]`
 - When the prompt has changed or someone answered first, Vapor sends nothing and says why. `[queue.changed]`
-- The answers to a long command or a change to files appear after all of it was on screen. `[queue.show-all]`
+- An answer to a long command or a change to files counts only after all of it was on screen. `[queue.show-all]`
 - A prompt that Vapor can't read with certainty offers no answers and opens in its pane. `[queue.unsure]`
 - In a new session, the client's own review, a fixed rule, or a judge can allow a permission request once, without you. `[approvals.judge]`
 - Vapor never refuses a request: the rest waits here for you, and fixed rules keep money, secrets, and big deletes from the judge. `[approvals.person]`
@@ -85,7 +85,7 @@ A **client** is the program that runs an agent: Claude Code, Codex, Antigravity,
 - Text you typed and didn't send survives the switch. `[limit.draft]`
 - Output from an agent can't crash the terminal reader or make it read outside its memory. `[terminal.safe]`
 - `vapor land` merges a pull request only at the commit whose checks passed. `[land.commit]`
-- Vapor installs only a release with a valid signature, and leaves one that was withdrawn. `[update.signed]`
+- The installer checks the release checksum over HTTPS, `vapor update` verifies the signed manifest, and both refuse releases listed as withdrawn. `[update.signed]`
 
 ## Left out on purpose
 

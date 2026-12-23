@@ -3,8 +3,9 @@
 
 //! Sends the screen's state once, then what changes.
 
-use super::read;
+use super::{read, recent::Eyes};
 use crate::events_v2::Guard;
+use crate::http::Peer;
 use crate::state::DaemonState;
 use axum::{
     Extension,
@@ -16,7 +17,7 @@ use axum::{
 use futures_util::StreamExt;
 use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 use tokio::{sync::watch, time::Instant};
-use vapor_proto::home::{FORMAT, Home, HomeEvent};
+use vapor_proto::home::{FORMAT, Home, HomeChange, HomeEvent};
 
 /// Changes that arrive together travel together.
 const SETTLE: Duration = Duration::from_millis(12);
@@ -31,7 +32,7 @@ pub(super) struct Ask {
 pub(super) async fn open(
     State(state): State<DaemonState>,
     Extension(guard): Extension<Arc<Guard>>,
-    peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
+    peer: Option<Extension<ConnectInfo<Peer>>>,
     headers: HeaderMap,
     Query(ask): Query<Ask>,
 ) -> Response {
@@ -47,7 +48,8 @@ pub(super) async fn open(
     let stops = async move {
         let _ = closing.wait_for(|closing| *closing).await;
     };
-    let lines = futures_util::stream::unfold(Feed::new(state), |mut feed| async move {
+    let feed = Feed::new(state, peer.map(|peer| peer.named_by(&headers)));
+    let lines = futures_util::stream::unfold(feed, |mut feed| async move {
         let mut line = serde_json::to_vec(&feed.next().await?).ok()?;
         line.push(b'\n');
         Some((Ok::<_, Infallible>(Bytes::from(line)), feed))
@@ -67,17 +69,20 @@ pub(super) async fn open(
 /// The connection asks for the next event when it has room for one. So a screen that reads
 /// slowly has no queue here: it gets one change that covers everything it missed. The
 /// connection drops this when the screen closes.
-struct Feed {
-    state: DaemonState,
+pub(super) struct Feed {
     wake: watch::Receiver<u64>,
+    /// These hold the words of the sessions in view, so `sent` has none.
+    eyes: Eyes,
+    state: DaemonState,
     sent: Option<Home>,
     looked: Instant,
 }
 
 impl Feed {
-    fn new(state: DaemonState) -> Self {
+    pub(super) fn new(state: DaemonState, screen: Option<Peer>) -> Self {
         Self {
             wake: state.home_signal().subscribe(),
+            eyes: Eyes::new(&state, screen),
             state,
             sent: None,
             looked: Instant::now(),
@@ -85,10 +90,16 @@ impl Feed {
     }
 
     /// Waits until the screen differs from what was sent last.
-    async fn next(&mut self) -> Option<HomeEvent> {
+    pub(super) async fn next(&mut self) -> Option<HomeEvent> {
         loop {
             if self.sent.is_some() {
-                self.wake.changed().await.ok()?;
+                tokio::select! {
+                    changed = self.wake.changed() => changed.ok()?,
+                    () = self.eyes.due() => match self.words().await {
+                        Some(change) => return Some(change),
+                        None => continue,
+                    },
+                }
                 let settled = Instant::now() + SETTLE;
                 tokio::time::sleep_until(settled.max(self.looked + PACE)).await;
             }
@@ -97,11 +108,27 @@ impl Feed {
             self.looked = Instant::now();
             let state = self.state.clone();
             let mut home = crate::blocking::run(move || read(&state)).await.ok()?;
-            if let Some(event) = event(self.sent.as_ref(), &mut home) {
+            if let Some(mut event) = event(self.sent.as_ref(), &mut home) {
+                match &mut event {
+                    HomeEvent::All(all) => all.recent = self.eyes.all(),
+                    HomeEvent::Change(change) => self.eyes.forget(&change.gone),
+                }
                 self.sent = Some(home);
                 return Some(event);
             }
         }
+    }
+
+    /// What the sessions in view did since the last look.
+    async fn words(&mut self) -> Option<HomeEvent> {
+        let recent = self.eyes.news().await;
+        let sent = self.sent.as_mut().filter(|_| !recent.is_empty())?;
+        sent.version += 1;
+        Some(HomeEvent::Change(Box::new(HomeChange {
+            version: sent.version,
+            recent,
+            ..HomeChange::default()
+        })))
     }
 }
 
@@ -133,12 +160,13 @@ fn lost_a_chapter(last: &Home, next: &Home) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::recent::tests::Bed;
     use crate::home::sessions::tests::{shown, task};
     use crate::home::touch;
     use axum::http::Request;
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
-    use vapor_proto::home::{Chapter, HomeChange};
+    use vapor_proto::home::Chapter;
 
     fn daemon() -> DaemonState {
         DaemonState::new(RoutingPolicy::default(), None, None)
@@ -167,7 +195,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn changes_that_arrive_together_travel_together() {
         let state = daemon();
-        let mut feed = Feed::new(state.clone());
+        let mut feed = Feed::new(state.clone(), None);
         assert!(matches!(feed.next().await, Some(HomeEvent::All(home)) if home.version == 1));
         for round in 0..100 {
             for id in ["a", "b", "c", "d", "e"] {
@@ -183,7 +211,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_slow_screen_gets_one_change_for_everything_it_missed() {
         let state = daemon();
-        let mut feed = Feed::new(state.clone());
+        let mut feed = Feed::new(state.clone(), None);
         let Some(HomeEvent::All(mut screen)) = feed.next().await else {
             panic!("the first event is the whole state");
         };
@@ -204,7 +232,7 @@ mod tests {
     async fn nothing_is_sent_when_nothing_changed() {
         let state = daemon();
         put(&state, "a", "One");
-        let mut feed = Feed::new(state.clone());
+        let mut feed = Feed::new(state.clone(), None);
         feed.next().await.unwrap();
         for _ in 0..20 {
             touch(&state);
@@ -218,7 +246,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_busy_daemon_is_read_at_a_steady_pace() {
         let state = daemon();
-        let mut feed = Feed::new(state.clone());
+        let mut feed = Feed::new(state.clone(), None);
         feed.next().await.unwrap();
         // A lone change doesn't wait for the pace.
         tokio::time::sleep(PACE).await;
@@ -246,7 +274,7 @@ mod tests {
                 .unwrap();
             app.clone().oneshot(request)
         };
-        let screens = || state.home_signal().0.receiver_count();
+        let screens = || state.home_signal().wake.receiver_count();
 
         let stranger = ask(FORMAT, "wrong").await.unwrap();
         assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
@@ -271,6 +299,21 @@ mod tests {
         lines.next().await.unwrap().unwrap();
         state.event_log().close();
         assert!(lines.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_whole_state_brings_the_words_in_view_along() {
+        let bed = Bed::new().await;
+        let mut feed = Feed::new(bed.state.clone(), None);
+        feed.next().await.unwrap();
+        bed.look(None, &["a"]);
+        assert_eq!(change(&mut feed).await.recent.len(), 1);
+        // The next event is the whole state again, as after a chapter was withdrawn.
+        feed.sent = None;
+        let Some(HomeEvent::All(home)) = feed.next().await else {
+            panic!("expected the whole state");
+        };
+        assert_eq!(home.recent[0].moments[0].text, "One");
     }
 
     #[test]

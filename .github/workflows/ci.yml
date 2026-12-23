@@ -106,8 +106,6 @@ jobs:
               raise SystemExit("All three runs exceeded the workspace test budget.")
           PY
       - &long
-        env:
-          VAPOR_LONG_TEST_PACKAGES: --workspace
         run: bash scripts/long-tests.sh
       - name: Check idle inhibition and cleanup after process exit
         run: |

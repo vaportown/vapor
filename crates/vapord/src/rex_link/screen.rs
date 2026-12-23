@@ -4,25 +4,15 @@
 //! Vapor's own screen has a Rex group to itself: one tab, one pane, and `vapor --here` in it.
 //! There is one per Rex, and it closes when the person quits the screen.
 
+use super::shell::{Inside, look};
 use super::{
-    Asked, JUMP, Layout, Made, Marks, Miss, NewPane, No, Opened, OurGroup, appears, bring, layout,
-    marks_file, missing, open_over, random, ready, silent,
+    Asked, Layout, Made, Marks, NewPane, No, Old, Opened, OurGroup, appears, bring, layout,
+    marks_file, random, ready, silent,
 };
 use crate::home::Reply;
 use crate::state::DaemonState;
-use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use vapor_proto::home::{HomeReply, Refusal};
-
-/// Vapor looks at a shell twice before it takes its place, so that nobody is typing there.
-const BETWEEN_LOOKS: Duration = if cfg!(test) {
-    Duration::ZERO
-} else {
-    Duration::from_millis(500)
-};
-/// A shell may take this many looks to show its prompt.
-const LOOKS: u8 = 20;
 
 /// Makes sure that the screen is open. The app that shows the block `from` goes there. Without
 /// a block, no app moves.
@@ -111,8 +101,8 @@ fn marked(marks: &Marks, layout: &Layout) -> Option<String> {
     block.filter(|block| layout.pane(block).is_some())
 }
 
-/// The pane in which the screen runs. After a restart of Rex there is a shell in it, and Vapor
-/// takes its place, unless somebody used the shell. Hold the turn.
+/// The pane in which the screen runs, also when Rex put a shell there after a restart. Hold the
+/// turn.
 async fn find(state: &DaemonState) -> Result<Option<String>, No> {
     let link = state.rex_link();
     let now = layout(state).unwrap_or_default();
@@ -132,48 +122,27 @@ async fn find(state: &DaemonState) -> Result<Option<String>, No> {
     let Some(pane) = now.pane(&block) else {
         return Ok(None);
     };
-    let mut last = None;
-    for _ in 0..LOOKS {
-        let ask = json!({"group": pane.group, "block": block});
-        let seen = match link.ask(JUMP, "look", ask).await {
-            Ok(seen) => seen,
-            Err(Miss::No(why)) if missing(&why) => return Ok(None),
-            Err(_) => return Err(silent()),
-        };
-        if seen["vapor"] == true {
+    let home = state.effective_home_dir();
+    match look(state, &pane.group, &block, &home).await? {
+        Inside::Vapor => {
             opened(state, &block);
-            return Ok(Some(block));
+            Ok(Some(block))
         }
-        let shell = seen["shell"].as_u64();
-        let text = seen["text"].as_str().map(str::to_owned);
-        if let (Some(shell), Some(text)) = (shell, &text)
-            && last.as_ref() == Some(text)
-            && untouched(text)
-        {
-            return open(state, Some((block, shell))).await.map(Some);
+        Inside::Unused(shell) => {
+            let shell = Some(shell);
+            open(state, Some(Old { block, shell })).await.map(Some)
         }
-        last = text;
-        tokio::time::sleep(BETWEEN_LOOKS).await;
+        Inside::Other => {
+            // From here on the pane is the person's.
+            link.mark(&marks_file(&home), |marks| marks.pane = Made::default());
+            Ok(None)
+        }
+        Inside::Gone => Ok(None),
     }
-    // From here on the shell is the person's.
-    let file = marks_file(&state.effective_home_dir());
-    link.mark(&file, |marks| marks.pane = Made::default());
-    Ok(None)
 }
 
-/// Whether a shell shows one prompt and nothing after it. A prompt ends with a space, and what
-/// somebody types rarely does.
-fn untouched(text: &str) -> bool {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let Some(prompt) = lines.next_back().filter(|line| line.ends_with(' ')) else {
-        return false;
-    };
-    !lines.any(|line| line.starts_with(prompt.trim_end()))
-}
-
-/// Opens the screen in the background, in the place of this pane and its shell if there is one.
-/// Hold the turn.
-async fn open(state: &DaemonState, instead: Option<(String, u64)>) -> Result<String, No> {
+/// Opens the screen in the background, in the place of this pane if there is one. Hold the turn.
+async fn open(state: &DaemonState, instead: Option<Old>) -> Result<String, No> {
     let link = state.rex_link();
     let home = state.effective_home_dir();
     let file = marks_file(&home);
@@ -189,7 +158,6 @@ async fn open(state: &DaemonState, instead: Option<(String, u64)>) -> Result<Str
             before: panes.map(|pane| pane.block.clone()).collect(),
         })
     };
-    let (instead, shell) = instead.unzip();
     let pane = NewPane {
         key: asked.key.clone(),
         group: OurGroup::Screen,
@@ -199,7 +167,7 @@ async fn open(state: &DaemonState, instead: Option<(String, u64)>) -> Result<Str
         instead,
     };
     link.mark(&file, |marks| marks.pane = Made::due(asked));
-    match open_over(state, pane, shell).await {
+    match super::open(state, pane).await {
         Ok(Opened::Pane { block, .. }) => {
             appears(state, &block).await;
             opened(state, &block);
@@ -227,7 +195,7 @@ mod tests {
     use super::*;
     use crate::rex_link::focus;
     use crate::rex_link::tests::{FakeRex, groups, list, runs, tab, until, willing};
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::fs;
     use vapor_proto::home::Rex;
 
@@ -299,18 +267,12 @@ mod tests {
     #[tokio::test]
     async fn the_screen_takes_back_its_pane_after_a_restart_unless_the_shell_was_used() {
         let prompt = "Last login: today\nme@mac ~ % ";
-        let shell = |text: &str| json!({"shell": 7, "text": text});
-        for (inside, looks, instead) in [
-            (json!({"vapor": true}), 1, None),
-            (shell(prompt), 2, Some(json!(7))),
-            (shell("me@mac ~ % git commit"), LOOKS, Some(Value::Null)),
-            (
-                shell("me@mac ~ % ls\nsrc\nme@mac ~ % "),
-                LOOKS,
-                Some(Value::Null),
-            ),
-            // A program runs in the shell.
-            (json!({}), LOOKS, Some(Value::Null)),
+        let used = format!("{prompt}ls\nsrc\n{prompt}");
+        let shell = |text: &str| json!({"shell": u32::MAX, "text": text, "ready": true});
+        for (inside, instead) in [
+            (json!({"vapor": true}), None),
+            (shell(prompt), Some(json!([u32::MAX, prompt]))),
+            (shell(&used), Some(json!([null, null]))),
         ] {
             let fake = FakeRex::new();
             let state = fake.daemon();
@@ -335,15 +297,16 @@ mod tests {
             until(&state, Rex::Connected).await;
             assert_eq!(show(&state, None).await, shown(None));
             let asked = list(&rex);
-            let mut expected = vec!["look"; looks.into()];
-            expected.extend(instead.iter().map(|_| "open"));
-            expected.push("focus");
+            let expected: &[_] = match instead {
+                None => &["look", "focus"],
+                Some(_) => &["look", "look", "open", "focus"],
+            };
             assert_eq!(runs(&asked), expected, "{inside}");
             let block = if instead.is_some() { "b-next" } else { "b-new" };
             assert_eq!(noted(&state), format!("made-Vapor {block}\n"));
             if let Some(shell) = instead {
-                let open = &asked[usize::from(looks)];
-                assert_eq!(open["instead"]["shell"], shell, "{inside}");
+                let old = &asked[2]["instead"];
+                assert_eq!(json!([old["shell"], old["text"]]), shell, "{inside}");
             }
         }
     }
@@ -365,27 +328,5 @@ mod tests {
         assert_eq!(show(&state, None).await, shown(None));
         assert_eq!(runs(&list(&rex)), ["look", "focus"]);
         assert_eq!(noted(&state), "made-Vapor b-late\n");
-    }
-
-    #[test]
-    fn a_shell_is_untouched_while_it_shows_one_prompt() {
-        for text in [
-            "Last login: Tue Dec 22 23:22:28 on ttys029\nme@mac tmp % ",
-            "$ ",
-            "\n~/src on main\n> \n\n",
-        ] {
-            assert!(untouched(text), "{text:?}");
-        }
-        for text in [
-            "",
-            "Last login: Tue Dec 22 23:22:28 on ttys029",
-            "me@mac tmp % git commit",
-            // Typed before the prompt was there.
-            "git commit%      \nme@mac tmp % git commit",
-            "me@mac tmp % \nme@mac tmp % ",
-            "$ cd src\n$ ",
-        ] {
-            assert!(!untouched(text), "{text:?}");
-        }
     }
 }
