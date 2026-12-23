@@ -158,15 +158,19 @@ struct Asked {
 impl Screen {
     pub fn new(mut parts: Parts, saved: Option<Saved>, block: Option<String>) -> Self {
         let mut home = None;
+        let mut resume = None;
         if let Some(saved) = saved {
             home = saved.home;
             for (name, value) in saved.parts {
                 if let Some(i) = NAMES.iter().position(|n| *n == name) {
+                    if i == Which::Prompt as usize {
+                        resume = prompt::resume(&value);
+                    }
                     parts[i].restore(value);
                 }
             }
         }
-        Self {
+        let mut screen = Self {
             parts,
             known: home.is_some(),
             home: home.unwrap_or_else(Home::empty),
@@ -198,7 +202,11 @@ impl Screen {
             targets: Targets::default(),
             stale: true,
             by_daemon: false,
+        };
+        if let Some(request) = resume {
+            screen.ask(Which::Prompt, request);
         }
+        screen
     }
 
     /// The time on the wall. The parts count in seconds with it, so the loop tells it before
@@ -228,6 +236,9 @@ impl Screen {
 
     /// When something that waits may change the screen. Nothing does while the person types.
     pub fn wake_at(&self) -> Option<u64> {
+        if !self.effects.is_empty() {
+            return Some(0);
+        }
         let held = self.held.front().map(|_| 0);
         let away = self.away.as_ref().and_then(|away| away.say_at);
         Some(held.or(away)?.max(self.still_until))

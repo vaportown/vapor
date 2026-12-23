@@ -103,6 +103,27 @@ enum Ask {
     Open(String),
 }
 
+/// Only starts that the person already submitted can go out again after a restart.
+fn pending(saved: &Value) -> impl Iterator<Item = Ask> + '_ {
+    saved["pending"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            let start = Start::deserialize(value).ok()?;
+            let text = start.field["text"].as_str()?;
+            (start.key.len() == 32
+                && start.key.bytes().all(|b| b.is_ascii_hexdigit())
+                && !start.prompt.is_empty()
+                && text.trim_end().trim_start_matches('\n') == start.prompt)
+                .then_some(Ask::Start(start))
+        })
+}
+
+pub(crate) fn resume(saved: &Value) -> Option<HomeRequest> {
+    pending(saved).next().map(|ask| ask.request())
+}
+
 impl Ask {
     fn request(&self) -> HomeRequest {
         match self {
@@ -750,17 +771,19 @@ impl Part for Prompt {
     }
 
     fn save(&self) -> Value {
-        let mut unsent = self.unsent.clone();
-        // Nobody knows yet whether these started. Their keys make a second start harmless.
-        for ask in &self.asks {
-            if let Ask::Start(start) = ask {
-                unsent.push((start.clone(), CUT_OFF.into()));
-            }
-        }
+        let pending: Vec<_> = self
+            .asks
+            .iter()
+            .filter_map(|ask| match ask {
+                Ask::Start(start) => Some(start),
+                _ => None,
+            })
+            .collect();
         json!({
             "field": self.field.save(),
             "pick": self.pick,
-            "unsent": unsent,
+            "unsent": self.unsent,
+            "pending": pending,
             "again": self.again,
             "came_from": self.came_from,
         })
@@ -774,6 +797,7 @@ impl Part for Prompt {
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
         self.pick = read(&saved["pick"]);
+        self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
         self.came_from = read(&saved["came_from"]);
@@ -905,6 +929,7 @@ mod tests {
             let saved = self.prompt.save();
             self.prompt = shell.map_or_else(Prompt::default, Prompt::opened_in);
             self.prompt.restore(saved);
+            self.note(self.prompt.send());
         }
 
         /// Taps the word that reads `text`.
@@ -1438,26 +1463,35 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn a_restart_loses_no_prompt_and_starts_none_twice() {
         let mut t = Try::new();
         t.press("@sol space enter");
-        t.press("next space @max space");
-        let saved = t.prompt.save();
-
-        t.prompt = Prompt::default();
-        t.prompt.restore(saved);
+        t.press("second enter next space @max space");
+        t.restart(None);
+        assert_eq!(t.sent.len(), 2);
+        assert_eq!(t.sent[1], t.sent[0]);
         assert_eq!(t.text(), "next ");
         assert!(t.line().starts_with("Claude  Opus  max"), "{}", t.line());
-        t.press("enter");
-        assert_eq!((t.text(), t.line()), (TEXT, CUT_OFF.into()));
         t.reply(HomeReply::Started { id: "s2".into() });
+        assert_eq!(t.starts()[2].1, "second");
+        t.restart(None);
+        assert_eq!(t.sent[3], t.sent[2]);
+        t.refuse("Rex isn't running.");
+        t.restart(None);
+        assert_eq!(t.sent.len(), 4, "a refusal waits for Enter");
+        assert_eq!(t.text(), "next ");
         t.press("enter");
-        let starts = t.starts();
-        assert_eq!(starts[2], starts[0]);
+        assert_eq!(t.text(), "second");
+        t.reply(HomeReply::Started { id: "s3".into() });
+        t.press("enter");
+        assert_eq!(t.sent[5], t.sent[2]);
 
-        // A damaged choice doesn't cost the text.
+        // A damaged key can't start work, and a damaged choice doesn't cost the draft.
         let mut saved = t.prompt.save();
+        saved["pending"][0]["key"] = json!("");
         saved["field"] = json!({"text": "kept"});
         saved["pick"] = json!(7);
+        assert!(resume(&saved).is_none());
         t.prompt = Prompt::default();
         t.prompt.restore(saved);
+        assert_eq!(t.prompt.send(), Did::Done);
         assert_eq!(t.text(), "kept");
         t.prompt.restore(Value::Null);
     }
