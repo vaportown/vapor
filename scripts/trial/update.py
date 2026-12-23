@@ -156,7 +156,10 @@ class Person:
         """Starts a client in a tab of its own, and types a prompt."""
         before = {c["pid"] for c in self.home.clients()}
         tab = self.home.screen(name, command=("vapor", client, *flags))
-        started = until(lambda: next((c for c in self.home.clients() if c["pid"] not in before), None), lambda: f"{name} doesn't start: {tab.text()[-300:]}", 40)
+
+        def new():  # The daemon starts clients, too, to read their usage. Those have no session.
+            return next((c for c in self.home.clients() if c["pid"] not in before and c["client"] == client and c["session"]), None)
+        started = until(new, lambda: f"{name} doesn't start: {tab.text()[-300:]}", 40)
         tab.type(prompt)
         tab.key("enter")
         until(lambda: any(call["pid"] == started["pid"] and prompt in call["prompt"] for call in self.home.calls("prompt")), f"{name} didn't get its prompt")
