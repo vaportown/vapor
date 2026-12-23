@@ -24,6 +24,8 @@ use vapor_vt::VtScreen;
 /// Says what the stand-in for the daemon does. Only the program in the terminal has it.
 const ROLE: &str = "VAPOR_HOME_TEST_ROLE";
 const SAVED: &str = "VAPOR_HOME_TEST_SAVED";
+/// Ends each frame, and nothing else.
+const FRAME: &str = "\x1b[?2026l";
 
 /// The other tests start this one again, inside a terminal.
 #[test]
@@ -174,7 +176,7 @@ impl Window {
     }
 
     fn frames(&self) -> usize {
-        self.count("\x1b[?2026l")
+        self.count(FRAME)
     }
 
     /// Waits for the program to end by itself, and reads what it wrote last.
@@ -348,6 +350,7 @@ fn time_the_first_frame_and_each_key() {
         window.until("a frame", |w| w.frames() > 0);
         first.push(start.elapsed());
         window.until("the questions", |w| w.count("a=q") == 1);
+        let before = window.frames();
         // Letters change one row. Ctrl+F and Esc show and hide the sessions, which changes
         // every row.
         let list = [&b"\x06"[..], b"\x1b[27u"].repeat(5);
@@ -358,7 +361,8 @@ fn time_the_first_frame_and_each_key() {
             keys.push(start.elapsed());
         }
         window.signal("-TERM");
-        window.end();
+        // A second frame for one key would have ended the wait for the next one too early.
+        assert_eq!(window.end().seen.matches(FRAME).count(), before + 20);
     }
     let p95 = |mut times: Vec<Duration>| {
         times.sort_unstable();

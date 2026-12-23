@@ -50,6 +50,13 @@ step() { # name, command...
   return "$code"
 }
 
+# The times of the new screen, which say nothing in a debug build.
+speed() {
+  [[ "${MESSAGE:-}" == *"[speed]"* ]] || return 0
+  step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
+  grep -o 'PERF_METRIC .*' "$RUNNER_TEMP/speed.log" >> "$out"
+}
+
 case "$1" in
   restore) restore "$2" ;;
   pack) pack ;;
@@ -61,7 +68,8 @@ case "$1" in
   mac)
     : > "$out"
     step clippy-mac cargo clippy --workspace --all-targets --message-format=short -- -D warnings -A dead_code
-    step tests-mac cargo test --workspace --no-fail-fast ;;
+    step tests-mac cargo test --workspace --no-fail-fast
+    speed ;;
   test-daemon)
     : > "$out"; which=("${daemon[@]/#/--package=}")
     step build-daemon cargo test "${which[@]}" --no-run --message-format=short
@@ -72,11 +80,7 @@ case "$1" in
     step tests-client cargo test "${which[@]}" --no-fail-fast
     # Every view of the new screen as a picture and as text, so that nobody has to build it to see it.
     step look cargo run -q -p vapor-home --example look -- --all "$RUNNER_TEMP/look"
-    # The times of the new screen, which say nothing in a debug build.
-    if [[ "${MESSAGE:-}" == *"[speed]"* ]]; then
-      step speed cargo test --release -p vapor-home --test terminal -- --ignored --nocapture
-      grep -o 'PERF_METRIC .*' "$RUNNER_TEMP/speed.log" >> "$out"
-    fi ;;
+    speed ;;
   lean)
     : > "$out"
     [[ -x "$HOME/.elan/bin/lake" ]] || curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
