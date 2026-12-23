@@ -427,6 +427,9 @@ fn times_at(cols: u16, rows: u16) -> (Vec<Duration>, Vec<Duration>, Vec<Duration
             let [compare, limits, name] = ["Compare the two", "Add rate limits", "Name the new"]
                 .map(|words| window.pointer_at(words));
             steps.extend([compare.clone(), limits.clone(), name, compare, limits]);
+            // Back to the text, which goes, and through the sessions, each with its preview.
+            steps.extend(["\x1b[27u", "\x15"].map(Vec::from));
+            steps.extend("CCDBBBAA".chars().map(|c| format!("\x1b[{c}").into_bytes()));
         } else {
             // Ctrl+F shows the sessions, and Esc hides them.
             steps.extend(
