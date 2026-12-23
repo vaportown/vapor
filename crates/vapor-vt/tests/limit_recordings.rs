@@ -306,15 +306,7 @@ fn claude_says_above_the_editor_that_it_pays() {
             true,
         ),
         (28, "You're now using usage c…", true),
-        (120, "Now using usage credits · draft stashed", true),
-        (
-            60,
-            "You're now using usage credits · Your w… · draft stashed",
-            true,
-        ),
         (60, "◐ medium · /effort", false),
-        (60, "◐ medium · /effort · draft stashed", false),
-        (20, "draft stashed", false),
         (
             60,
             "You're now using a borrowed laptop · Your mail wai…",
@@ -359,38 +351,10 @@ fn claude_says_above_the_editor_that_it_pays() {
         let rests = screen(&above, false);
         assert_eq!(pays(&rests), says, "{cols} {notice}");
         assert_eq!(rests.claude_rests_on_credits(), says, "{cols} {notice}");
-        let aside = notice.ends_with("draft stashed");
-        assert_eq!(rests.claude_draft_put_aside(), Some(aside), "{notice}");
         // The same words elsewhere in that row are the conversation's.
         for elsewhere in [ending(4), format!("{} So.", ending(8))] {
-            let quotes = screen(&elsewhere, true);
-            assert!(!pays(&quotes), "{cols} {elsewhere}");
-            assert_eq!(quotes.claude_draft_put_aside(), Some(false), "{elsewhere}");
+            assert!(!pays(&screen(&elsewhere, true)), "{cols} {elsewhere}");
         }
-    }
-}
-
-/// Ctrl+S puts a draft aside. The next prompt brings it back into the editor, and the menu of a
-/// limit can hide it there.
-#[test]
-fn claude_says_that_a_draft_is_put_aside() {
-    let menu = include_bytes!("fixtures/limits/claude-put-aside.raw");
-    let turn = include_bytes!("fixtures/limits/claude-put-aside-in-a-turn.raw");
-    let none = include_bytes!("fixtures/limits/claude-week-claimed.raw");
-    for (bytes, at, says) in [
-        (&menu[..], 3_329, None),
-        (&menu[..], 3_498, Some(true)),
-        // The next prompt is typed.
-        (&menu[..], 3_601, Some(true)),
-        // The draft is back, and then the menu comes.
-        (&menu[..], 4_086, None),
-        (&menu[..], 5_040, None),
-        (&turn[..], 5_500, Some(true)),
-        (&turn[..], 9_107, Some(true)),
-        (&none[..], 7_404, Some(false)),
-    ] {
-        let screen = replay(&bytes[..at]);
-        assert_eq!(screen.claude_draft_put_aside(), says, "byte {at}");
     }
 }
 

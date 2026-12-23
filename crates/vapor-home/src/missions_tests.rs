@@ -485,7 +485,7 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
     assert_eq!(press(&mut part, &home, &[Code::Up, Code::Up]), Did::Pass);
 }
 
-// [missions.list]
+// [missions.list] [missions.fuel]
 #[test]
 fn the_bars_compare_the_active_missions() {
     let mut home = home();
@@ -859,6 +859,7 @@ fn right_shows_the_brief_the_use_the_workers_the_log_and_what_can_be_done() {
     );
 }
 
+// [screen.foot]
 #[test]
 fn the_bottom_row_writes_out_what_the_highlighted_row_had_to_shorten() {
     let home = home();

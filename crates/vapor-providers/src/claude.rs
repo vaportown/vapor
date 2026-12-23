@@ -787,7 +787,7 @@ pub fn remove_unused_copy(
 /// Makes conversation `id`, last written under `source` (an account's config dir), resumable
 /// under `target`, so `claude --resume <id>` finds it on whichever account the session
 /// leases. Never loses a transcript: a copy already under `target` that is at least as new
-/// stays as it is, and an older one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
+/// stays as it is, and another one is kept beside it (`<id>.jsonl.before-resume-<secs>`)
 /// before the newer one replaces it.
 pub fn place_conversation(
     source: &Path,
@@ -814,7 +814,10 @@ pub fn place_conversation(
             from.display()
         ));
     }
-    if have >= want {
+    // A client that only opened the copy can have written to it after the last message came to
+    // the original.
+    let last = branches::last_message;
+    if have >= want && last(target, &to) >= last(source, &from) {
         return Ok(Placement {
             path: to,
             wrote: None,
@@ -3069,6 +3072,44 @@ mod tests {
         assert_eq!(fs::read_to_string(&placed).unwrap(), "newest\n");
         let kept = placed.with_file_name(format!("{id}.jsonl.before-resume-77"));
         assert_eq!(fs::read_to_string(kept).unwrap(), "newer\n");
+        // A client that opened the copy wrote to it, and then a message came to the original.
+        let said =
+            |at: &str| format!("{{\"type\":\"user\",\"uuid\":\"{at}\",\"timestamp\":\"{at}\"}}\n");
+        let (first, last) = (
+            said("2026-12-23T08:00:00.000Z"),
+            said("2026-12-23T09:00:00.000Z"),
+        );
+        let all = format!("{first}{last}");
+        write_at(&conversation_path(&src, cwd, id), &all, 4_000);
+        write_at(&placed, &format!("{first}{{\"type\":\"mode\"}}\n"), 5_000);
+        place_conversation(&src, &dst, cwd, id, 78).unwrap();
+        assert_eq!(fs::read_to_string(&placed).unwrap(), all);
+    }
+
+    /// Some people let several logins share their conversations: `projects` is a link there.
+    #[test]
+    fn second_look_a_shared_folder_of_conversations_needs_no_copy() {
+        let root = test_dir();
+        let (one, two, cwd, id) = (
+            root.join("a"),
+            root.join("b"),
+            "/w/p",
+            "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab",
+        );
+        let said = concat!(
+            r#"{"type":"user","uuid":"1","timestamp":"2026-12-23T08:00:00.000Z"}"#,
+            "\n"
+        );
+        write_at(&conversation_path(&one, cwd, id), said, 1_000);
+        fs::create_dir_all(&two).unwrap();
+        if vapor_os::update::symlink(&one.join("projects"), &two.join("projects")).is_err() {
+            return;
+        }
+        for (source, target) in [(&one, &two), (&two, &one)] {
+            let placed = place_conversation(source, target, cwd, id, 9).unwrap();
+            assert!(placed.wrote.is_none() && placed.moved_aside.is_none());
+            assert_eq!(fs::read_to_string(&placed.path).unwrap(), said);
+        }
     }
 
     #[test]

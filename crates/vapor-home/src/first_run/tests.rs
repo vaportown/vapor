@@ -58,6 +58,7 @@ fn rows_in(part: &FirstRun, home: &Home, cx: &Cx) -> Vec<String> {
     rows
 }
 
+// [settings.first-run]
 #[test]
 fn it_shows_only_the_next_thing() {
     let new = sample::first_run();
