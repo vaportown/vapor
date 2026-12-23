@@ -25,6 +25,7 @@ use limit_input::LimitTurns;
 mod delivery;
 use delivery::{RolloutValidation, TranscriptWatch};
 mod keeper;
+mod mode;
 mod own_login;
 mod program_status;
 mod prompt;
@@ -75,6 +76,7 @@ use vapor_providers::interrupted::{
     session_failure,
 };
 use vapor_providers::judge::{FollowupReviewResult, ReviewFailure, ReviewResult};
+use vapor_providers::mode::Mode;
 use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stage};
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
@@ -525,8 +527,13 @@ pub struct RunnerConfig {
 impl RunnerConfig {
     pub(crate) fn use_saved_args(&mut self, mut saved: Vec<String>) {
         if self.resume.is_some() {
-            let typed = running::choice_args(self.provider, &self.extra_args);
+            let mut typed = running::choice_args(self.provider, &self.extra_args);
             running::omit_set_choices(self.provider, &mut saved, &typed);
+            let mode = vapor_providers::mode::places(self.provider, &self.extra_args);
+            if !mode.is_empty() {
+                vapor_providers::mode::without(self.provider, &mut saved);
+            }
+            typed.extend(mode.into_iter().flat_map(|at| self.extra_args[at].to_vec()));
             self.saved_args = saved.len();
             saved.extend(typed);
         }
@@ -539,7 +546,8 @@ impl RunnerConfig {
 
     pub(crate) fn wants_approval_hook(&self) -> bool {
         self.defaults_to_auto_review()
-            && crate::approvals::hook_defaults(self.provider, &self.extra_args).is_some()
+            && self.provider != ProviderKind::Codex
+            && vapor_providers::mode::left_open(self.provider, &self.extra_args)
     }
 
     /// Creates a sensible default configuration for `provider` in `cwd`.
@@ -2650,6 +2658,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     follower: RefCell<Option<running::Follower>>,
     /// The model and effort that the running client was started with.
     chosen: RefCell<running::Kept>,
+    /// The permission mode of the session.
+    held: RefCell<mode::Held>,
     /// Claude harnesses observed signed out before launch so errors summarize them accurately.
     signed_out_claude: RefCell<Vec<AccountId>>,
     /// The session an earlier copy of Vapor in this process handed over across `exec`.
@@ -2715,6 +2725,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             kept: RefCell::default(),
             follower: RefCell::default(),
             chosen: RefCell::default(),
+            held: RefCell::default(),
             limited: RefCell::new(BTreeMap::new()),
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
@@ -3115,6 +3126,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         );
         self.kept.replace(handed.kept.clone());
         self.chosen.replace(handed.chosen.clone());
+        self.held.replace(handed.held.clone());
         let (master, child) = vapor_os::pty_handover::adopt(handed.master_fd, handed.child_pid)
             .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
@@ -3246,6 +3258,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let kept = kept.entry(login.provider).or_default();
             kept.fill(&old);
             kept.take_in(&new);
+            let mut held = self.held.borrow_mut();
+            held.recorded(login.provider, old.mode, new.mode);
         }
     }
 
@@ -3260,9 +3274,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Before a move, takes what the client's screen says and its record may not.
     fn note_the_screen(&self, active: &LivePty) {
-        if active.provider == ProviderKind::Claude
-            && running::border_says_ultracode(&active.screen.visible_lines())
-        {
+        let lines = active.screen.visible_lines();
+        if let Some(mode) = mode::on_screen(active.provider, &lines) {
+            self.held.borrow_mut().shown(mode);
+        }
+        if active.provider == ProviderKind::Claude && running::border_says_ultracode(&lines) {
             let mut kept = self.kept.borrow_mut();
             kept.entry(active.provider).or_default().ultracode_is_on();
         }
@@ -5117,6 +5133,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         reports,
                         opening,
                         chosen: self.chosen.borrow().clone(),
+                        held: self.held.borrow().clone(),
                         access_key: active
                             .session_access
                             .as_ref()
@@ -5291,6 +5308,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
             }
             self.follow_running(&active, now);
+            if let Some(mode) = view.mode {
+                self.held.borrow_mut().shown(mode);
+            }
+            approver.set_only_reads(self.held.borrow().only_reads());
             let current_resets = router.conversation_resets(active.provider);
             if current_resets != seen_conversation_resets {
                 seen_conversation_resets = current_resets;
@@ -7655,6 +7676,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             kept.entry(pty.provider).or_default().ultracode_is_on();
         }
         self.chosen.replace(chosen);
+        self.held.borrow_mut().starts(pty.provider, &spec.argv);
         // The client's own answer for who is signed in, beside the profile's record. A
         // profile named by no folder is the client's default, which `CLAUDE_CONFIG_DIR`
         // would move, so the client is not asked about it.
@@ -7909,7 +7931,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.config.extra_args.clone()
         };
         let owned_auto_review = self.native_review_for_launch(include_initial_prompt)
-            && crate::approvals::default_native_permissions(account.provider, &mut extra);
+            && vapor_providers::mode::left_open(account.provider, &extra);
         self.placed.replace(None);
         self.pending_carries.borrow_mut().clear();
         // A later launch gets the conversation from the switch. What Claude resumes without
@@ -8069,6 +8091,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.place_resumed_conversation(&resume, account)?;
             }
         }
+        let start = mode::Start {
+            kind: account.provider,
+            own: !foreign,
+            typed,
+            named: Mode::of(self.config.provider, &self.config.extra_args),
+            reviewed: owned_auto_review,
+        };
+        let permissions = self.held.borrow_mut().settle(&start, &mut extra);
         let model = self
             .config
             .model
@@ -8128,12 +8158,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             None => spec,
         };
         let launch_notice = if account.provider == ProviderKind::Codex {
-            let review: &[&str] = if owned_auto_review {
-                &crate::approvals::CODEX_AUTO_REVIEW_ARGS
-            } else {
-                &[]
-            };
-            vapor_providers::codex_options::session(&mut spec, &extra, review)?
+            vapor_providers::codex_options::session(&mut spec, &extra, permissions)?
         } else {
             None
         };
@@ -8372,6 +8397,8 @@ struct ScreenView {
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
     working_session: Option<String>,
+    /// The permission mode that the client names below its prompt.
+    mode: Option<Mode>,
 }
 
 impl Default for ScreenView {
@@ -8388,6 +8415,7 @@ impl Default for ScreenView {
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
+            mode: None,
         }
     }
 }
@@ -8476,6 +8504,7 @@ impl ScreenView {
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
+                mode: None,
             }
         };
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
@@ -8516,6 +8545,7 @@ impl ScreenView {
             menu: false,
             at_empty_working_composer: dialog.is_none()
                 && vapor_vt::has_empty_working_composer_lines(provider, &lines, Some(cols), cursor),
+            mode: mode::on_screen(pty.provider, &lines),
         };
         let known = view.approval.is_some()
             || view.folder_question.is_some()
@@ -10657,6 +10687,7 @@ mod tests {
     mod reopen;
     mod replies;
     mod second_look;
+    mod wish;
 
     #[test]
     fn a_policy_change_during_account_lookup_retires_the_queued_judge() {
@@ -16309,8 +16340,8 @@ printf 'FOLDER:%s:\r\n' "${CLAUDE_CONFIG_DIR-none}"
         assert_eq!(replacement.unwrap(), Vec::<String>::new());
         let (initial, replacement) =
             build(&["resume", "conversation-id"], ApprovalMode::Auto, true);
-        let expected_initial = [permissions.as_slice(), &["resume", "conversation-id"]].concat();
-        assert_eq!(initial, expected_initial);
+        // Codex brings the permissions of the conversation back.
+        assert_eq!(initial, ["resume", "conversation-id"]);
         assert_eq!(replacement.unwrap(), permissions);
         let (initial, replacement) = build(
             &["resume", "-s", "read-only", "conversation-id"],
