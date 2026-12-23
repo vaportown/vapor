@@ -1377,7 +1377,8 @@ fn what_the_person_picks_in_antigravity_goes_along() {
             ),
             ("again agy:one", neon, "once claude-opus-5-5-high"),
             ("agy:two", neon, "runs gemini-4-neon-xhigh"),
-            ("claude:one", "claude-opus-5-6 xhigh without", ""),
+            // The deepest level of each.
+            ("claude:one", "claude-opus-5-6 max without", ""),
         ],
     ] {
         let start = start(Family::Neon, Effort::Xhigh, false);
