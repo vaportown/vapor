@@ -185,6 +185,15 @@ fn count(resets: &[Option<Secs>]) -> u32 {
 
 /// The history, with the reading that the ledger has when it is newer.
 fn readings(row: &AccountRecord, known: &[UsageReading], now: Secs) -> Vec<UsageReading> {
+    // The reset page can confirm a new week before Claude Code gives its numbers.
+    // The old week's history no longer describes the login.
+    if row.provider == ProviderKind::Claude
+        && row.usage.as_ref().is_some_and(|usage| {
+            usage.weekly.is_none() && usage.five_hour.is_none() && usage.groups.is_empty()
+        })
+    {
+        return Vec::new();
+    }
     let latest = vapor_store::usage_readings::latest_reading_time(now);
     let mut readings = known[..known.partition_point(|r| r.from_secs <= latest)].to_vec();
     if let Some(last) = readings.last_mut().filter(|r| r.to_secs > latest) {
@@ -419,13 +428,13 @@ mod tests {
         }
         .read(&history, NOW);
         // At one point an hour B lasts until A's five hours reset. A then
-        // spends 16 points before its week ends. Five of the original 25 expire.
+        // spends 16 points before its week ends. Five points of 200 expire.
         assert_eq!(shown.logins[0].id, "b");
         assert_eq!(shown.logins[0].speed, Some(10));
         assert_eq!(
             shown.outlook,
             Outlook::Spare {
-                percent: 20,
+                percent: 3,
                 expires: NOW + 20 * HOUR,
                 several: false,
             }
@@ -527,6 +536,23 @@ mod tests {
         assert_eq!(line(&rows), Outlook::TooSoon { left: 50 });
         rows[0].usage = None;
         assert_eq!(line(&rows), Outlook::NotRead);
+    }
+
+    // [usage.forecast]
+    #[test]
+    fn a_reset_receipt_does_not_carry_forward_the_full_week() {
+        let mut login = row("a", ProviderKind::Claude, 0, 3 * DAY);
+        let full = UsageReading {
+            from_secs: NOW - HOUR,
+            to_secs: NOW - HOUR,
+            weekly: window(0, 3 * DAY),
+            five_hour: None,
+        };
+        login.usage = Some(UsageSnapshot {
+            observed_at_secs: NOW,
+            ..Default::default()
+        });
+        assert!(readings(&login, &[full], NOW).is_empty());
     }
 
     #[test]

@@ -100,6 +100,16 @@ opt-level = 2
 [profile.dev.package.proptest]
 opt-level = 2
 
+# Proptest uses chacha20. The seeded simulations use rand_chacha and ppv-lite86.
+[profile.test.package.chacha20]
+opt-level = 2
+
+[profile.test.package.rand_chacha]
+opt-level = 2
+
+[profile.test.package.ppv-lite86]
+opt-level = 2
+
 # Post-quantum lattice math (ML-KEM-768, ML-DSA-65), SHA-2/SHA-3 digests, provider
 # transcript property parsers, and the search index are pure CPU work across the tests of
 # vapord, vapor-store, vapor-providers, and vapor-search. Debug assertions and overflow
@@ -180,6 +190,16 @@ opt-level = 2
 opt-level = 2
 
 [profile.test.package."miniz_oxide@0.8"]
+opt-level = 2
+
+# PNG decoding uses 0.8 directly. Compression goes through flate2 and its backend.
+[profile.test.package.flate2]
+opt-level = 2
+
+[profile.test.package."miniz_oxide@0.9"]
+opt-level = 2
+
+[profile.test.package.zlib-rs]
 opt-level = 2
 
 [profile.release]

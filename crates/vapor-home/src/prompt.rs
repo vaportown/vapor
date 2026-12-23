@@ -28,6 +28,7 @@ const CUT_OFF: &str = "Vapor closed before an answer came. Enter won't start thi
 pub struct Prompt {
     field: Field,
     pick: Pick,
+    from: Option<String>,
     under: Under,
     /// In the order they go out. The first is on its way, and the next one waits for its
     /// reply, so a reply always belongs to the first.
@@ -86,6 +87,8 @@ const ROWS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Start {
+    #[serde(default)]
+    from: Option<String>,
     key: String,
     prompt: String,
     choice: Choice,
@@ -127,6 +130,7 @@ impl Ask {
     fn request(&self) -> HomeRequest {
         match self {
             Self::Start(start) => HomeRequest::Start {
+                from: start.from.clone(),
                 key: start.key.clone(),
                 prompt: start.prompt.clone(),
                 choice: start.choice.clone(),
@@ -148,6 +152,7 @@ impl Default for Prompt {
         Self {
             field: Field::default(),
             pick: Pick::default(),
+            from: None,
             under: Under::Nothing,
             asks: VecDeque::new(),
             started: None,
@@ -238,7 +243,7 @@ impl Prompt {
     }
 
     /// What stands in the place of the choice line, if anything does.
-    fn news(&self, cx: &Cx) -> Option<Vec<Line>> {
+    fn news(&self, home: &Home, cx: &Cx) -> Option<Vec<Line>> {
         let width = cx.width.into();
         if let Some(said) = &self.said {
             let mut rows = wrap(&said.words, width, 0);
@@ -264,7 +269,13 @@ impl Prompt {
             return Some(vec![Line::new(CHOICE, vec![mark, words])]);
         }
         // Enter opens it only here. Above an open list, it would read as part of the hint.
-        let (_, words) = self.started.as_ref().filter(|_| cx.focused)?;
+        let (id, words) = self.started.as_ref().filter(|_| cx.focused)?;
+        let actual = home
+            .session(id)
+            .and_then(|s| s.launch.as_ref())
+            .filter(|ran| ran.changed)
+            .map(|ran| format!("{}.", ran.line()));
+        let words = actual.as_deref().unwrap_or(words);
         let opens = format!("{words} Enter opens it.");
         let words = if opens.width() <= width {
             opens
@@ -419,10 +430,12 @@ impl Prompt {
             return Did::Done;
         }
         let choice = self.pick.choice(home);
-        let same = |s: &Start| s.prompt == prompt && s.choice == choice;
+        let from = self.from.take();
+        let same = |s: &Start| s.prompt == prompt && s.choice == choice && s.from == from;
         let start = match self.again.take().filter(same) {
             Some(start) => start,
             None => Start {
+                from,
                 key: new_key(),
                 prompt: prompt.into(),
                 words: started(&self.pick, home, self.me.as_deref()),
@@ -468,6 +481,7 @@ impl Prompt {
         let (start, why) = self.unsent.remove(0);
         self.field.restore(start.field.clone());
         self.pick = Pick::of(&start.choice);
+        self.from.clone_from(&start.from);
         self.again = Some(start);
         self.started = None;
         self.say(Tone::Low, why, until);
@@ -594,6 +608,7 @@ impl Prompt {
             Under::Folders(_, board) => self.under = Under::back_to(board),
             under if !self.field.is_empty() => {
                 self.field.take();
+                self.from = None;
                 self.kept = None;
                 if let Under::Board(_) = under {
                     self.under = under;
@@ -620,7 +635,7 @@ impl Part for Prompt {
             if let Under::Folders(folders, _) = &self.under {
                 // The screen puts everything after the choice in the scrollable list.
                 lines.extend(
-                    self.news(cx)
+                    self.news(home, cx)
                         .unwrap_or_else(|| vec![Line::new(CHOICE, vec![])]),
                 );
                 lines.push(Line::blank());
@@ -638,7 +653,7 @@ impl Part for Prompt {
         let pick = self.shown(home);
         let board = matches!(self.under, Under::Board(_));
         let choice = || vec![picker::choice_line(&pick, home, cx, board, me)];
-        lines.extend(self.news(cx).unwrap_or_else(choice));
+        lines.extend(self.news(home, cx).unwrap_or_else(choice));
         let under = match &self.under {
             Under::Nothing => return lines,
             Under::Board(_) => {
@@ -762,8 +777,48 @@ impl Part for Prompt {
         }
     }
 
+    fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, cx: &Cx) -> Did {
+        // A draft from the list must leave requests from the prompt in order.
+        if matches!(reply, HomeReply::Draft { .. })
+            && let HomeRequest::Open { session, .. } = to
+            && matches!(self.asks.front(), Some(Ask::Open(id)) if id == session)
+        {
+            self.asks.pop_front();
+            if !self.asks.is_empty() {
+                return self.send();
+            }
+        }
+        let draft = matches!(reply, HomeReply::Draft { .. });
+        let did = self.reply(reply, home, cx);
+        if draft
+            && matches!(did, Did::And(Then::Focus(Which::Prompt)))
+            && let HomeRequest::Open { session, .. } = to
+        {
+            self.from = Some(session.clone());
+        }
+        did
+    }
+
     fn reply(&mut self, reply: HomeReply, _home: &Home, cx: &Cx) -> Did {
         let until = cx.now + READ;
+        if let HomeReply::Draft { prompt, choice } = reply {
+            if !self.free() || self.starting().is_some() {
+                return Did::And(Then::Say(
+                    "Finish or clear the current prompt before opening this request.".into(),
+                ));
+            }
+            if !self.field.paste(&prompt) {
+                return Did::And(Then::Say(TOO_LONG.into()));
+            }
+            self.pick = Pick::of(&choice);
+            (self.again, self.started, self.kept) = (None, None, None);
+            self.say(
+                Tone::Low,
+                "This session has no conversation to open. Enter starts it again.",
+                0,
+            );
+            return Did::And(Then::Focus(Which::Prompt));
+        }
         match (self.asks.pop_front(), reply) {
             (Some(Ask::Start(start)), HomeReply::Started { id }) => {
                 if self.starting().is_none() && self.quiet_since(&start) {
@@ -803,6 +858,7 @@ impl Part for Prompt {
             })
             .collect();
         json!({
+            "from": self.from,
             "field": self.field.save(),
             "pick": self.pick,
             "unsent": self.unsent,
@@ -820,6 +876,7 @@ impl Part for Prompt {
         let shell = self.came_from.take();
         self.field.restore(saved["field"].clone());
         self.pick = read(&saved["pick"]);
+        self.from = read(&saved["from"]);
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -986,6 +1043,7 @@ mod tests {
                     key,
                     prompt,
                     choice,
+                    ..
                 } => Some((key.clone(), prompt.clone(), names::words(choice))),
                 _ => None,
             };
@@ -1157,6 +1215,24 @@ mod tests {
                 assert_eq!(shown, rows, "{keys} at {cols}\n{drawn}");
             }
         }
+    }
+
+    // [prompt.board]
+    #[test]
+    fn preview_follows_the_highlight_without_saving_a_default() {
+        let mut t = Try::new();
+        t.home.usage.logins = crate::sample::busy().usage.logins;
+        t.home.models[0].models[1].by_effort =
+            vec![(Effort::Max, vec!["claude-a".into(), "claude-b".into()])];
+        t.press("tab");
+        assert!(t.beside(60).contains("Uses Claude B first, then Claude A."));
+        t.press("shift+tab shift+tab");
+        let preview = t.beside(60);
+        assert!(
+            preview.contains("Uses Claude A first, then Claude B."),
+            "{preview}"
+        );
+        assert!(t.sent.is_empty());
     }
 
     // [prompt.board]
@@ -1353,6 +1429,57 @@ Claude A   1 session                    resets Mon 7pm   71%
 
     // ---- What Enter does ----
 
+    // [sessions.reopen]
+    #[test]
+    fn a_closed_request_waits_in_the_prompt_for_another_enter() {
+        let choice = Choice {
+            target: Target::Model(Family::Sol),
+            effort: Some(Effort::Max),
+            folder: Some("/work".into()),
+        };
+        let draft = || HomeReply::Draft {
+            prompt: "Check @opus".into(),
+            choice: choice.clone(),
+        };
+        let mut t = Try::empty();
+        let open = HomeRequest::Open {
+            session: "old".into(),
+            from: None,
+        };
+        t.prompt.reply_to(&open, draft(), &t.home, &t.cx);
+        assert_eq!(t.text(), "Check @opus");
+        assert_eq!(t.prompt.pick.choice(&t.home), choice);
+        assert!(t.line().contains("Enter starts it again."));
+        t.restart(None);
+        assert!(t.sent.is_empty());
+        t.press("enter");
+        assert!(
+            matches!(t.sent.as_slice(), [HomeRequest::Start {prompt, choice: used, from: Some(id), ..}]
+            if prompt == "Check @opus" && used == &choice && id == "old")
+        );
+        let mut busy = Try::new();
+        busy.reply(draft());
+        assert_eq!(busy.text(), TEXT);
+        assert!(busy.sent.is_empty());
+    }
+
+    // [prompt.default]
+    #[test]
+    fn enter_starts_local_when_it_is_the_only_choice() {
+        let mut t = Try::new();
+        t.home.models.retain(|row| row.client == Client::OpenCode);
+        let row = &mut t.home.models[0];
+        row.models.truncate(1);
+        row.models[0].family = Family::Local;
+        t.home.choices.default.target = Target::Model(Family::Local);
+        t.home.choices.default.effort = None;
+        t.press("enter");
+        assert!(
+            matches!(t.sent.as_slice(), [HomeRequest::Start {choice, ..}]
+            if choice.target == Target::Model(Family::Local) && choice.effort.is_none())
+        );
+    }
+
     // [prompt.start]
     #[test]
     fn enter_starts_in_the_background_and_then_opens_what_it_started() {
@@ -1380,6 +1507,26 @@ Claude A   1 session                    resets Mon 7pm   71%
         // The choice is the default again.
         t.reply(HomeReply::Done);
         assert!(t.line().starts_with("Claude  Opus  high"), "{}", t.line());
+    }
+
+    // [prompt.newest]
+    #[test]
+    fn the_first_registration_corrects_the_start_line() {
+        let mut t = Try::new();
+        t.press("shift+tab enter");
+        t.reply(HomeReply::Started { id: "s0".into() });
+        assert!(t.line().contains("xhigh"));
+        t.home.sessions = crate::sample::busy().sessions;
+        t.home.sessions[0].launch = Some(vapor_proto::dispatch::Launched {
+            client: vapor_proto::home::Client::Claude,
+            model: "claude-opus-5-6".into(),
+            effort: Some(Effort::High),
+            changed: true,
+        });
+        assert_eq!(
+            t.line(),
+            "Using Claude claude-opus-5-6 high. Enter opens it."
+        );
     }
 
     // [prompt.newest]
@@ -1475,6 +1622,30 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.line(), "No signed-in login offers Opus.");
     }
 
+    // [prompt.used-up]
+    #[test]
+    fn the_choice_and_enter_explain_a_hold_and_keep_the_prompt() {
+        for cols in [40, 60, 80] {
+            let mut t = Try::new();
+            t.cx.width = Margins::of(cols).width;
+            picker::tests::hold_claude(&mut t.home, None);
+            assert!(t.drawn(cols).contains("on hold"));
+            t.press("enter");
+            assert_eq!(t.line(), "Every login for Opus is on hold.");
+            assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
+
+            // A hold on Claude doesn't explain a limit on Codex.
+            for model in &mut t.home.models[1].models {
+                model.room = Room::UsedUp { until: None };
+            }
+            t.press("@sol space");
+            assert!(t.line().contains("no room"));
+            t.press("enter");
+            assert_eq!(t.line(), "No login has room for Sol.");
+            assert!(t.sent.is_empty());
+        }
+    }
+
     #[test]
     fn a_prompt_that_did_not_start_comes_back_with_its_choice() {
         let mut t = Try::new();
@@ -1542,7 +1713,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.text(), "b", "the one that was refused");
     }
 
-    // [prompt.start-once]
+    // [prompt.start]
     #[test]
     fn a_restart_loses_no_prompt_and_starts_none_twice() {
         let mut t = Try::new();
@@ -1951,7 +2122,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     }
 
     proptest! {
-        // [prompt.choice] [prompt.your-model]
+        // [prompt.choice]
         #[test]
         fn enter_starts_what_the_choice_line_said(
             pressed in proptest::collection::vec((any_key(), any::<bool>()), 0..60),

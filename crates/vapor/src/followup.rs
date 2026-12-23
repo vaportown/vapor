@@ -3,7 +3,7 @@
 
 //! Automatic follow-up supervision after a wrapped client finishes a turn.
 //!
-//! When a session returns to an idle, empty prompt under `--approvals auto` with
+//! When a session returns to an idle, empty prompt with
 //! automatic follow-ups enabled, [`AutoFollowup`] inspects the completed turn, asks the
 //! mid-tier tool-free judge whether concrete remaining work from the person's request
 //! should be continued, checks the fixed-code safety floor, pastes the `Vapor follow-up:`
@@ -350,6 +350,13 @@ impl AutoFollowup {
                 self.client_started_ms,
             ))
         .then(|| source.clone())
+    }
+
+    /// Turning follow-ups back on starts with the next turn. Keep the attempt count.
+    pub(crate) fn set_limit(&mut self, limit: u8, now_ms: u64) {
+        self.enabled = limit > 0;
+        self.max_consecutive = limit;
+        self.policy_changed(now_ms);
     }
 
     /// Vapor Approve policy changed mid-session; cancel any in-flight evaluation or paste
@@ -1492,7 +1499,7 @@ mod tests {
             for log_gap in [0, 2, 5, 8] {
                 for draw_gap in [0, 1, 4, 7] {
                     for interrupt in 0..=12 {
-                        for fault in ["keys", "panel", "log", "policy"] {
+                        for fault in ["keys", "panel", "log", "policy", "settings"] {
                             let case = (lost, log_gap, draw_gap, interrupt, fault);
                             let mut af = AutoFollowup::new(true, 3, 10_000, fast_pace());
                             af.turn_seen = true;
@@ -1516,6 +1523,10 @@ mod tests {
                                         "keys" => f.selection_generation += 1,
                                         "panel" => f.blocked = true,
                                         "log" => turn.has_pending_question = true,
+                                        "settings" => {
+                                            af.set_limit(0, f.seen.now_ms);
+                                            af.set_limit(3, f.seen.now_ms);
+                                        }
                                         _ => {
                                             f.policy.revision += 1;
                                             af.policy_changed(f.seen.now_ms);
@@ -2539,6 +2550,42 @@ mod tests {
             }),
             FollowupAction::Nothing
         );
+    }
+
+    #[test]
+    fn enabling_followups_waits_for_a_new_finished_turn() {
+        let mut follow = AutoFollowup::new(true, 0, 10_000, fast_pace());
+        let mut frame = base_frame(Instant::now(), 12_000);
+        let tick = |follow: &mut AutoFollowup, frame, id, at_ms| {
+            tick_turn(
+                follow,
+                frame,
+                &sample_facts(),
+                &TermModes::default(),
+                TurnRead::Ready(sample_turn(id, at_ms, Some("Check both."), "One left.")),
+                &mut |_| true,
+            )
+        };
+        follow.set_limit(2, 12_000);
+        frame.seen.working = true;
+        assert_eq!(
+            tick(&mut follow, frame, "old", 11_000),
+            FollowupAction::Nothing
+        );
+        frame.seen.working = false;
+        for _ in 0..2 {
+            frame.seen.now += Duration::from_millis(30);
+            assert_eq!(
+                tick(&mut follow, frame, "old", 11_000),
+                FollowupAction::Nothing
+            );
+        }
+        frame.seen.now += Duration::from_millis(30);
+        frame.seen.now_ms = 13_000;
+        assert!(matches!(
+            tick(&mut follow, frame, "new", 13_000),
+            FollowupAction::StartJudge { .. }
+        ));
     }
 
     #[test]

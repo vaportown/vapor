@@ -35,6 +35,7 @@ const LOOK: Secs = 7 * 24 * 3_600;
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
     same_client: AtomicBool,
+    pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
     mission_changes: Mutex<()>,
     banked: Mutex<BTreeMap<AccountId, Banked>>,
@@ -158,7 +159,7 @@ pub(crate) async fn keep_reading(state: &DaemonState, id: &AccountId, usage: &Us
 /// login changed, and once a minute for the time that passed.
 pub(crate) fn read(state: &DaemonState) -> Usage {
     let (notes, now) = (state.usage_notes(), DaemonState::now_secs());
-    let same_client = notes.same_client();
+    let same_client = !crate::settings::is_on(state, vapor_proto::settings::Setting::OtherClients);
     let facts = state.logins_now(now).map(|mut rows| {
         let latest = vapor_store::usage_readings::latest_reading_time(now);
         for row in &mut rows {
@@ -187,7 +188,7 @@ pub(crate) fn read(state: &DaemonState) -> Usage {
             banked,
             journal,
             changed: changes(state),
-            claims: state.auto_claim_flag().load(Ordering::Relaxed),
+            claims: state.claims_resets(),
             reserve: crate::missions::any_active(state),
             same_client,
         }
@@ -452,7 +453,6 @@ mod tests {
 
         let dir = crate::TempDir::new("vapord-claim-cooldown");
         let state = start(&dir);
-        state.set_auto_claim_reset(true);
         let mut row = only(0, 0);
         row.usage.as_mut().unwrap().earned_reset_available = true;
         let id = row.id.clone();
@@ -487,7 +487,6 @@ mod tests {
     async fn the_forecast_cannot_spend_a_second_reset_on_the_restored_week() {
         let dir = crate::TempDir::new("vapord-usage-reset");
         let state = start(&dir);
-        state.set_auto_claim_reset(true);
         let noon = DaemonState::now_secs();
         let tomorrow = noon + 86_400;
         let mut row = login("codex:a", 0, 0);
