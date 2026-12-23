@@ -10,11 +10,11 @@
     me.has(writer)                                 in the same process, listed once, with one lease
 
 The installer is the real `scripts/install.sh`. `curl.py` gives it both releases, and `service.py` stands in for launchd or systemd."""
-import ctypes, http.client, json, os, plistlib, re, socket, subprocess, sys
+import ctypes, http.client, json, os, plistlib, re, socket, subprocess, sys, time
 from pathlib import Path
 
 import old
-from home import MAC, Miss, Skip, until
+from home import MAC, Miss, Skip, comes, until
 
 HERE = Path(__file__).resolve().parent
 INSTALLER = HERE.parent / "install.sh"
@@ -197,11 +197,14 @@ print(json.dumps(answer))'
         self.home.front("Describe the work", within=60)
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work")
+        # The prompt comes first, and the rest a moment later.
+        until(lambda: any(words in screen.text() for words in ("Keep these", "Add a login…")), "the screen has only the prompt", 40)
         if "Keep these" in screen.text():  # What Vapor does by itself, listed once, with the person's own values.
             screen.picture("list")
             screen.key("enter")
             screen.misses("Keep these")
-        if "Add the key" in screen.text():
+        if comes(lambda: "Add the key" in screen.text(), 2):
+            time.sleep(0.6)  # A new row takes no tap for 400 ms.
             screen.tap("No")
             screen.misses("Add the key")
         return screen
