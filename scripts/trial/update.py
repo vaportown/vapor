@@ -169,7 +169,7 @@ print(json.dumps(answer))'
 
     def feed(self):
         """Everything that the new screen knows: the first line of its feed. Each version answers only its own format."""
-        number = 1 if self.version() == "0.8.0" else 2
+        number = {"0.8.0": 1, "0.8.1": 2}.get(self.version(), 3)
         return self.ask("GET", f"/v1/home/feed?format={number}", read=lambda answer: json.loads(answer.readline()))["all"]
 
     def version(self):
