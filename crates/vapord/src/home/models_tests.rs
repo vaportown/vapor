@@ -224,6 +224,49 @@ async fn a_login_that_has_not_answered_offers_a_guess_without_a_name() {
     );
 }
 
+// [limit.wait]
+#[tokio::test]
+async fn only_a_known_reset_in_the_next_five_hours_keeps_a_waiting_session_awake() {
+    use crate::awake::request;
+    use vapor_os::keep_awake::Power::{Any, External};
+    use vapor_proto::{AttentionKind, TaskAttention};
+
+    let place = Place::new();
+    let state = &place.1;
+    let now = DaemonState::now_secs();
+    let mut waiting = task("waiting");
+    waiting.pid = Some(41);
+    waiting.account_id = Some(AccountId("claude:a".into()));
+    waiting.attention = Some(TaskAttention {
+        kind: AttentionKind::Limit,
+        message: String::new(),
+        since_secs: now,
+    });
+    state.hold_tasks().upsert(waiting.clone());
+    assert_eq!(request(state, now), None, "no known reset");
+
+    let reset = now + 3 * 86_400;
+    place.week("claude:a", BasisPoints::FULL, reset).await;
+    place.answers(&[("claude:a", "opus", "claude-opus-5-6")]);
+    assert_eq!(request(state, now), None, "days left");
+    assert_eq!(request(state, reset - 18_001), None);
+    assert_eq!(request(state, reset - 18_000), Some(External));
+    assert_eq!(request(state, reset - 1), Some(External));
+    assert_eq!(request(state, reset), None);
+    assert_eq!(request(state, reset + 1), None);
+
+    let mut running = task("running");
+    running.pid = Some(42);
+    state.hold_tasks().upsert(running.clone());
+    assert_eq!(request(state, reset - 60), Some(Any));
+    running.state = TaskState::Idle;
+    state.hold_tasks().upsert(running);
+    assert_eq!(request(state, reset - 60), Some(External));
+    waiting.attention.as_mut().unwrap().kind = AttentionKind::Permission;
+    state.hold_tasks().upsert(waiting);
+    assert_eq!(request(state, reset - 60), None);
+}
+
 // [limit.wait] [limit.other-client]
 #[tokio::test]
 async fn a_waiting_session_names_the_first_reset_it_can_use() {

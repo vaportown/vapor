@@ -984,6 +984,22 @@ pub(super) fn family(model: &str, client: Client) -> Option<Family> {
     })
 }
 
+/// Use the same resets as the screen, without reading chapters or asking Rex for a layout.
+pub(crate) fn reset_times(state: &DaemonState, tasks: &[TaskRecord]) -> impl Iterator<Item = Secs> {
+    let (mut waiting, sources): (Vec<_>, Vec<_>) = tasks
+        .iter()
+        .filter(|task| state_of(task) == WAITS)
+        .map(|task| (session(task, &Panes(None)), Source::of(task)))
+        .unzip();
+    say_until(state, waiting.iter_mut().zip(&sources));
+    waiting
+        .into_iter()
+        .filter_map(|session| match session.state {
+            SessionState::WaitingForUsage { until } => until,
+            _ => None,
+        })
+}
+
 /// A resumed conversation stays with its client, even when other sessions may move.
 fn say_until<'a>(state: &DaemonState, rows: impl Iterator<Item = (&'a mut Session, &'a Source)>) {
     let mut waiting = rows
