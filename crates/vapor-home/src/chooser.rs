@@ -227,8 +227,10 @@ impl Grid {
         let mut used = label.as_ref().map_or(0, Piece::width);
         let mut line = Line::new(key, label.into_iter().collect());
         for word in words {
-            let next = columns.iter().copied().find(|c| *c > used);
-            let column = next.unwrap_or(used + self.gap - 1);
+            // A mark such as `$` has no space after it.
+            let taken = used + usize::from(word.len() > 1);
+            let next = columns.iter().copied().find(|c| *c > taken);
+            let column = next.unwrap_or(taken + self.gap - 1);
             line.left.extend(space(column - 1 - used));
             used = column - 1 + width(word);
             line.left.extend(word.iter().cloned());
@@ -239,10 +241,12 @@ impl Grid {
     /// How many of these words fit in a row whose right end has `end` cells. The loop cuts a
     /// single word that doesn't.
     fn fit(&self, words: &[Vec<Piece>], flow: bool, end: usize) -> usize {
-        // The space after the last word may hang over the end of the row.
         let end = if end > 0 { end + 2 } else { 0 };
-        let fits =
-            |n: &usize| width(&self.row("", None, &words[..*n], flow).left) + end <= self.width + 1;
+        let fits = |n: &usize| {
+            // The space after the last name may hang over the end of the row.
+            let over = usize::from(words[n - 1].len() == 1);
+            width(&self.row("", None, &words[..*n], flow).left) + end <= self.width + over
+        };
         (1..=words.len()).take_while(fits).last().unwrap_or(1)
     }
 }
@@ -338,9 +342,9 @@ impl Chooser {
                     let mut pieces = vec![word(tone(target), name, &hit)];
                     let mark = match m.cost() {
                         Cost::Included => None,
-                        Cost::PerRequest => Some("$ "),
+                        Cost::PerRequest => Some("$"),
                         Cost::Local if name == m.family.name() => None,
-                        Cost::Local => Some("local "),
+                        Cost::Local => Some("local"),
                     };
                     pieces.extend(mark.map(|mark| Piece::tap(Tone::Dim, mark, hit.tap())));
                     pieces

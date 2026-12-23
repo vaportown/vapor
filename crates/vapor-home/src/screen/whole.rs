@@ -1278,7 +1278,7 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     screen.input(Input::Tap { col: 4, row }, 3_000);
     let after = text(&mut screen);
     let mut rows = after.lines().filter(|row| !row.trim().is_empty());
-    assert!(rows.any(|row| row.contains("Models")), "{after}");
+    assert!(rows.any(|row| row.contains("MODELS")), "{after}");
     let first = rows.next().unwrap();
     assert!(
         first.contains("Claude") && first.contains("Fable"),

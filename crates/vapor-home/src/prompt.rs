@@ -2277,7 +2277,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.tall = true;
         let lines = t.prompt.lines(&t.home, &t.cx);
         assert_eq!(lines[1].text(), "~/src/api  Tab models · Shift+Tab effort");
-        let whole = "claude-opus-5-6 max with Ultra · Claude B";
+        let whole = "claude-opus-5-6 max · Claude A";
         assert_eq!(t.foot(), format!("{whole}  Enter start"));
         // So does a low one while a list is open.
         t.cx.tall = false;
@@ -2291,12 +2291,9 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.cx.width = Margins::of(54).width;
         t.press("enter");
         let rows = |t: &Try| t.prompt.lines(&t.home, &t.cx).len();
-        assert_eq!(
-            (rows(&t), &*t.foot()),
-            (1, "● Starting Opus max with Ultra")
-        );
+        assert_eq!((rows(&t), &*t.foot()), (1, "● Starting Opus max"));
         t.reply(HomeReply::Started { id: "s0".into() });
-        let started = "✓ Started Opus max with Ultra  ↵ open";
+        let started = "✓ Started Opus max  ↵ open";
         assert_eq!((rows(&t), &*t.foot()), (1, started));
         t.press("x");
         assert_eq!((rows(&t), &t.foot()[..9]), (1, "~/src/api"));
@@ -2694,6 +2691,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn ctrl_c_clears_the_text_and_then_quits() {
         let mut t = Try::new();
+        t.cx.tall = true;
         t.press("tab down");
         t.tap("~/src/api");
         assert_eq!(t.press("ctrl+c"), Did::Done);
@@ -2792,6 +2790,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     #[test]
     fn a_folder_is_picked_from_the_list_by_name_or_by_path() {
         let mut t = Try::new();
+        t.cx.tall = true;
         t.press("@site space");
         assert_eq!((&*folder(&t), t.text()), (SITE, TEXT));
         t.press("@fold enter si enter");
@@ -2825,7 +2824,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("U", "Codex · Sol · xhigh "),
             ("Ultra off", "Codex · Sol · xhigh  Ultra"),
             ("Ultra on", "Codex · Sol · xhigh "),
-            ("⇧⇥ cycle", "Codex · Sol · max "),
+            ("Shift+Tab cycle", "Codex · Sol · max "),
             ("2 Fable max", "Claude · Fable · max "),
             ("Mission", "Mission"),
         ] {
@@ -2890,6 +2889,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn an_open_folder_field_keeps_the_cursor_when_the_shell_or_logins_change() {
         for before in ["", "/src"] {
             let mut t = Try::empty();
+            t.cx.tall = true;
             if before.is_empty() {
                 t.press("@folder enter");
             } else {

@@ -748,6 +748,10 @@ impl Screen {
             .filter(|_| !has_board);
         if open.is_some() || self.first_run() {
             head.retain(|l| !layout::is_blank(l));
+            // In the lowest panes the list needs the row.
+            if self.rows < FOOT[1] {
+                head.retain(|l| l.key != HEAD);
+            }
             if narrow || self.first_run() || open == Some(Which::Setup) {
                 head.retain(|l| l.key != CHOICE);
             }
