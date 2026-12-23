@@ -21,7 +21,7 @@ def away_and_back(home):
     home.start_session("Sort the photos", "opus")
     home.start_session("Clean the build", "astra")
     me.sees("rm -rf build", "Allow once")
-    pids = {c["pid"] for c in home.clients()}
+    pids = until(lambda: len(both := {c["pid"] for c in home.clients()}) == 2 and both, "the clients don't start")
     took = home.stop("vapord")
     home.check(took < 5, f"the daemon needed {took:.1f} s to stop")
     me.sees("The daemon isn't running")
@@ -34,7 +34,8 @@ def away_and_back(home):
     home.check(comes(lambda: "1 done" in me.text(), 15), "a session that ended its turn while the daemon was away stays “working”")
     me.misses("The daemon isn't running")
     me.picture("back")
-    until(lambda: {c["pid"] for c in home.clients()} == pids, "a client was started again", 10)
+    again = [r["args"] for r in home.calls("called") if {"resume", "--resume"} & {*r["args"]}]
+    home.check(not again and {c["pid"] for c in home.clients()} == pids, f"a client was started again: {again}")
     me.tap("Allow once")
     until(lambda: any(r["client"] == "codex" and r["step"] == "say" for r in home.calls("step")), "the answer doesn't arrive after the daemon came back", 20)
     me.misses("rm -rf build")

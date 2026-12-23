@@ -477,6 +477,27 @@ fn a_session_names_the_model_it_runs() {
     );
 }
 
+#[test]
+fn a_session_started_by_hand_in_opencode_says_so() {
+    for (model, family) in [
+        ("gemma:2b", Some(Family::Local)),
+        ("moonshotai/kimi-k3", Some(Family::Kimi)),
+        ("qwen/qwen4-coder", None),
+    ] {
+        let mut task = task("a");
+        task.account_id = Some(AccountId("opencode".into()));
+        let options = json!({"model": model, "permissions": "off"});
+        let facet = vapor_providers::session_options::FACET;
+        task.facets.insert(facet.into(), options);
+        let session = session(&task, &Panes::of(None));
+        assert_eq!(
+            (session.client, session.family),
+            (Client::OpenCode, family),
+            "{model}"
+        );
+    }
+}
+
 // ---- Chapters ----
 
 /// The ID that a client gives a conversation.

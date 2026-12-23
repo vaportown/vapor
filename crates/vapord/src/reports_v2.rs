@@ -459,6 +459,55 @@ mod tests {
         state
     }
 
+    #[tokio::test]
+    async fn an_unrecognized_error_opens_one_session_item_until_work_resumes() {
+        use vapor_proto::{AttentionKind, SessionActivity, TaskAttention};
+        use vapor_store::notifications::ListQuery;
+
+        let state = adopted().await;
+        let db = state.vapor_store().unwrap();
+        let report = |id, activity, attention| {
+            let event = PoolEvent::SessionStatus {
+                session_id: SessionId("s1".into()),
+                activity,
+                attention,
+                detail: None,
+            };
+            accepted(
+                &state,
+                &Writer::Person,
+                &body(id, "session.activity.changed", &event),
+            );
+        };
+        let message = "Request rejected by workspace";
+        for id in ["error-1", "error-2"] {
+            report(
+                id,
+                SessionActivity::NeedsYou,
+                Some(TaskAttention {
+                    kind: AttentionKind::Error,
+                    message: message.into(),
+                    since_secs: 1,
+                }),
+            );
+        }
+        let items = db
+            .notifications(&ListQuery {
+                limit: 10,
+                ..ListQuery::default()
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content.need, vapor_notify::Need::Error);
+        assert_eq!(items[0].content.body.as_deref(), Some(message));
+        assert_eq!(items[0].life.count, 1);
+        let actions = &items[0].content.request.as_ref().unwrap().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].id, "open");
+        report("recovered", SessionActivity::Working, None);
+        assert_eq!(db.needs_you_count().unwrap(), 0);
+    }
+
     fn broadcasts(rx: &mut tokio::sync::broadcast::Receiver<PoolEvent>) -> usize {
         std::iter::from_fn(|| rx.try_recv().ok()).count()
     }

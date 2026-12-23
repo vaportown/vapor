@@ -642,8 +642,8 @@ fn the_settings_take_the_place_of_the_logins() {
        When no login of the session's own client
        has room.
  [✓] Summarize sessions
-     Session text goes to a small model on your
-     logins, at most 20 cents a day.
+     Session text goes to Claude, Codex, or
+     Antigravity, at most 20 cents a day.
  [✓] Renew sign-ins
      For Claude in Vapor Browser, at least a week
      before the latest end date."
@@ -677,6 +677,42 @@ fn the_settings_take_the_place_of_the_logins() {
 }
 
 // [settings.now]
+#[test]
+fn turning_summaries_back_on_names_every_reader_even_before_the_feed_catches_up() {
+    let (mut home, pane) = (busy(), cx(48));
+    let switch = Setting::SummarizeSessions;
+    let row = home
+        .settings
+        .rows
+        .iter_mut()
+        .find(|row| row.setting == switch)
+        .unwrap();
+    row.note = Some("Session text goes to Claude, at most 20 cents a day.".into());
+    let mut part = settings(&home, &pane);
+    let tap = Tap(switch.name().into());
+    let off = asks(part.tap(&tap, &home, &pane));
+    assert_eq!(off, set(switch, false));
+    part.reply_to(&off, HomeReply::Done, &home, &pane);
+    let lines = part.lines(&home, &pane);
+    assert_eq!(listed(&part, &home)[6], "> [ ] Summarize sessions");
+    let notice = lines
+        .iter()
+        .filter(|line| line.asks)
+        .map(|line| line.text())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        notice.contains("Claude, Codex, or Antigravity, at most 20 cents a day."),
+        "{notice}"
+    );
+    let on = asks(press(&mut part, &home, &pane, &[Code::Enter]));
+    assert_eq!(on, set(Setting::SummarizeWithClaudeCodexAntigravity, true));
+    part.reply_to(&on, HomeReply::Done, &home, &pane);
+    assert_eq!(listed(&part, &home)[6], "> [✓] Summarize sessions");
+    assert!(text(&part.lines(&home, &pane)).contains("Antigravity"));
+    assert_eq!(asks(part.tap(&tap, &home, &pane)), off);
+}
+
 #[test]
 fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     let (mut home, pane) = (busy(), cx(48));
