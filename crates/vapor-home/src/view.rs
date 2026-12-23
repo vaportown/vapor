@@ -51,6 +51,8 @@ pub enum Tone {
     Match,
     /// Something runs. Green, and a piece that is only `●` in this tone breathes.
     Working,
+    /// The microphone is open. This `●` is orange, and it breathes as well.
+    Live,
     /// Something has stopped, and only the person can get it going again. This is red, and
     /// nothing else is: what goes on by itself, such as at the next reset, is dim.
     NeedsYou,
@@ -437,6 +439,8 @@ pub enum Code {
     End,
     PageUp,
     PageDown,
+    /// Speaks into the prompt. No other function key does anything.
+    F2,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.
@@ -620,6 +624,11 @@ pub trait Part {
     /// An open list takes the column under the prompt only when the other parts no longer
     /// fit with it. The board belongs to the prompt and adds rows of its own.
     fn open(&self) -> bool {
+        false
+    }
+
+    /// Vapor can't restart now without cutting the person off, such as while they speak.
+    fn is_busy(&self) -> bool {
         false
     }
 

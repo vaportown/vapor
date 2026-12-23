@@ -8,6 +8,7 @@
 
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
+use crate::dictation::{Dictation, End, Taps};
 use crate::ends::{self, Enter};
 use crate::files::{Files, Found};
 use crate::fit::Token;
@@ -17,6 +18,7 @@ use crate::picker::{self, Folders, Hit, Pick, around};
 use crate::view::{
     Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
 };
+use crate::voice::Voice;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,6 +61,10 @@ pub struct Prompt {
     /// Only a running terminal looks up paths on disk.
     pub(crate) reader: Option<crate::run::FolderReader>,
     files: Option<Indexed>,
+    /// Somebody may speak the prompt.
+    voice: Dictation,
+    /// A start that no key asks for, because the last words came after Enter.
+    wish: Option<HomeRequest>,
     /// When the last key came.
     now: Secs,
     /// The last shell in which they typed `vapor`, so that each time counts once.
@@ -233,6 +239,8 @@ impl Default for Prompt {
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
             files: None,
+            voice: Dictation::default(),
+            wish: None,
             now: 0,
             came_from: None,
         }
@@ -285,6 +293,16 @@ fn runs(started: &Started, home: &Home) -> String {
 }
 
 impl Prompt {
+    /// The same prompt with a voice. `motion` is off for somebody who wants a screen that keeps
+    /// still.
+    #[must_use]
+    pub fn with_voice(self, voice: Voice, motion: bool) -> Self {
+        Self {
+            voice: Dictation::new(voice, motion),
+            ..self
+        }
+    }
+
     /// The prompt of a screen that starts in this shell.
     pub(crate) fn opened_in(shell: TypedIn) -> Self {
         let mut new = Self::default();
@@ -320,6 +338,14 @@ impl Prompt {
 
     /// What the prompt says about a start or a choice, if anything.
     fn news(&self, home: &Home, cx: &Cx) -> Option<News> {
+        if let Some(words) = self.voice.now().and_then(|now| now.note) {
+            return Some(News {
+                sign: None,
+                tone: Tone::Text,
+                words,
+                opens: false,
+            });
+        }
         if let Some(said) = &self.said {
             return Some(News {
                 sign: None,
@@ -354,13 +380,15 @@ impl Prompt {
     /// moves. Longer words, and words for somebody who went on to another part, stand under
     /// the text.
     fn news_in_foot(&self, home: &Home, cx: &Cx) -> Option<News> {
+        // The keys of the voice need the last row.
+        let free = !cx.tall && cx.focused && self.voice.now().is_none();
         self.news(home, cx)
-            .filter(|news| !cx.tall && cx.focused && news.rows(cx).len() == 1)
+            .filter(|news| free && news.rows(cx).len() == 1)
     }
 
-    /// Nothing is written or open.
+    /// Nothing is written, spoken, or open.
     fn free(&self) -> bool {
-        self.field.is_empty() && matches!(self.under, Under::Nothing)
+        self.field.is_empty() && matches!(self.under, Under::Nothing) && !self.voice.is_open()
     }
 
     /// Nothing is written, chosen, or open since this start.
@@ -390,12 +418,19 @@ impl Prompt {
             return (Vec::new(), None);
         };
         let word = self.word();
-        let mut names = names::matches(word, home);
+        let mut names = self.matches(home);
         let file = at.checked_sub(names.len()).and_then(|at| files.get(at));
         let sure = file.is_none_or(|file| names::begin_a_part(names::letters(word), file));
         names.extend(files.iter().map(|file| Word::File(file.path.clone())));
         let at = names.len().checked_sub(1).map(|last| last.min(*at));
         (names, at.filter(|_| *moved || sure))
+    }
+
+    /// The names and commands that fit the word at the cursor.
+    fn matches(&self, home: &Home) -> Vec<Word> {
+        let mut names = names::matches(self.word(), home);
+        names.retain(|name| self.voice.hears() || *name != Word::Command(Command::Voice));
+        names
     }
 
     /// What the highlight is on.
@@ -494,6 +529,7 @@ impl Prompt {
                 }
             }
             Command::Mission => self.pick.take(&Word::Target(Target::Mission), home),
+            Command::Voice => self.voice.speak(&self.field),
             Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
             Command::Default if !self.pick.differs(home) => {
                 let words = format!("{} is the default.", named(&self.pick.choice(home)));
@@ -611,7 +647,7 @@ impl Prompt {
             return;
         }
         let files = self.found(home, self.now);
-        if !files.is_empty() || !names::matches(self.word(), home).is_empty() {
+        if !files.is_empty() || !self.matches(home).is_empty() {
             self.under = Under::Names {
                 at: 0,
                 moved: false,
@@ -645,6 +681,8 @@ impl Prompt {
 
     fn insert_paste(&mut self, text: &str, home: &Home, cx: &Cx, whole: bool) -> Did {
         self.hush(cx);
+        self.hear(home, cx);
+        self.let_voice(Dictation::stop);
         self.started = None;
         if let Under::Folders(folders, _) = &mut self.under {
             folders.paste(text);
@@ -674,6 +712,40 @@ impl Prompt {
             self.say(Tone::Low, TOO_LONG, 0);
         }
         Did::Done
+    }
+
+    // ---- Voice ----
+
+    /// Lets the voice at the text, and keeps the history and the session of the prompt right.
+    /// Says whether the text changed.
+    fn let_voice<T>(&mut self, act: impl FnOnce(&mut Dictation, &mut Field) -> T) -> (T, bool) {
+        let (was_blank, before) = (self.blank(), self.field.changes());
+        let result = act(&mut self.voice, &mut self.field);
+        let changed = self.field.changes() != before;
+        if changed {
+            self.history.edited();
+            self.track_request(was_blank, None);
+        }
+        (result, changed)
+    }
+
+    /// Takes in what was said since the last look. After an Enter, the session starts with it.
+    fn hear(&mut self, home: &Home, cx: &Cx) {
+        let next = match self.let_voice(Dictation::hear).0 {
+            None | Some(End::Over) => return,
+            Some(End::Failed(why)) => return self.say(Tone::Text, why, cx.now + READ),
+            Some(End::Full) => return self.say(Tone::Low, TOO_LONG, 0),
+            Some(End::Send(next)) => next,
+        };
+        if !self.blank()
+            && ready(home)
+            && let Did::And(Then::Ask(request)) = self.start(home, cx)
+        {
+            self.wish = Some(request);
+        }
+        if self.let_voice(|_, field| field.insert(&next)).1 {
+            self.typed(home);
+        }
     }
 
     // ---- Requests ----
@@ -771,6 +843,17 @@ impl Prompt {
     // ---- Keys ----
 
     fn press(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
+        self.hear(home, cx);
+        if ready(home) || self.voice.is_open() {
+            let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
+            if taken {
+                self.under = Under::Nothing;
+                if changed && matches!(key.code, Code::Esc | Code::Char('c')) {
+                    self.say(Tone::Dim, "Ctrl+Z brings your words back.", 0);
+                }
+                return Did::Done;
+            }
+        }
         let plain = key == Key::plain(key.code);
         let ctrl = |c| key.ctrl && key.code == Code::Char(c);
         if ctrl('c') {
@@ -1075,12 +1158,25 @@ impl News {
 
 impl Part for Prompt {
     fn head(&self, home: &Home, cx: &Cx) -> Option<Head> {
-        ready(home).then(|| ends::head(&self.shown(home), home, cx))
+        ready(home).then(|| match self.voice.now() {
+            Some(now) => ends::head_of_voice(self.voice.head(&now), &self.pick, home, cx),
+            None => ends::head(&self.shown(home), home, cx),
+        })
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
         if !ready(home) {
             return Foot::default();
+        }
+        if let Some(now) = self.voice.now() {
+            let taps = Taps {
+                speak: Hit::Speak.tap(),
+                cancel: Hit::Undo.tap(),
+                enter: Hit::Start.tap(),
+            };
+            let enter = ends::key(cx, "Enter", "↵");
+            let keys = self.voice.keys(&now, enter, "start", taps);
+            return ends::foot_of_voice(keys, &self.pick, home, cx);
         }
         // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();
@@ -1115,7 +1211,10 @@ impl Part for Prompt {
         let pick = self.shown(home);
         match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
-            Under::Nothing if !cx.tall => ends::low_foot(&pick, home, cx, self.me.as_deref()),
+            Under::Nothing if !cx.tall => {
+                let keys = ends::of_prompt(cx, self.voice.hears());
+                ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
+            }
             _ => ends::foot(&pick, home, cx, enter, open),
         }
     }
@@ -1129,7 +1228,9 @@ impl Part for Prompt {
             focused: cx.focused && typing,
             ..*cx
         };
-        let mut lines = self.field.lines("prompt", HINT, &field);
+        let spoken = self.voice.shown(&self.field);
+        let shown = spoken.as_ref().unwrap_or(&self.field);
+        let mut lines = shown.lines("prompt", HINT, &field);
         let news = self.news(home, cx).map(|news| news.lines(cx));
         if !ready(home) {
             // Setup says everything else.
@@ -1146,10 +1247,16 @@ impl Part for Prompt {
         match news {
             _ if self.news_in_foot(home, cx).is_some() => {}
             Some(news) => lines.extend(news),
-            // The headings of an open list say what the keys do.
             None if cx.tall => {
-                let keys = matches!(self.under, Under::Nothing);
-                lines.push(ends::place(&pick, home, cx, keys, me));
+                // The headings of an open list say what the keys do, and the foot does while
+                // somebody speaks.
+                let keys = matches!(self.under, Under::Nothing) && self.voice.now().is_none();
+                let keys = if keys {
+                    ends::of_prompt(cx, self.voice.hears())
+                } else {
+                    Vec::new()
+                };
+                lines.push(ends::place(&pick, home, cx, &keys, me));
             }
             None => {}
         }
@@ -1199,13 +1306,27 @@ impl Part for Prompt {
     fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
         self.hush(cx);
         self.now = cx.now;
+        let hit = Hit::read(tap);
+        // While somebody speaks, these three stand for their keys.
+        let key = match hit {
+            Some(Hit::Speak) => Some(Code::F2),
+            Some(Hit::Undo) => Some(Code::Esc),
+            Some(Hit::Start) if self.voice.now().is_some() => Some(Code::Enter),
+            _ => None,
+        };
+        if let Some(code) = key.filter(|_| ready(home)) {
+            self.started = None;
+            return self.press(Key::plain(code), home, cx);
+        }
+        self.hear(home, cx);
+        self.let_voice(Dictation::stop);
         if self.field.tap(tap, cell, cx) {
             self.started = None;
             self.under = Under::Nothing;
             return Did::Done;
         }
         // Without a login, the row that was tapped is gone.
-        let Some(hit) = Hit::read(tap).filter(|_| ready(home)) else {
+        let Some(hit) = hit.filter(|_| ready(home)) else {
             return Did::Pass;
         };
         if hit == Hit::Open {
@@ -1214,9 +1335,6 @@ impl Part for Prompt {
         self.started = None;
         if let Hit::Pick(word) = &hit {
             return self.choose(word, home);
-        }
-        if hit == Hit::Undo {
-            return self.press(Key::plain(Code::Esc), home, cx);
         }
         self.accept(home);
         match hit {
@@ -1230,7 +1348,7 @@ impl Part for Prompt {
             Hit::Folders => self.open_folders(),
             Hit::MakeDefault => return self.make_default(home),
             Hit::Start => return self.start(home, cx),
-            Hit::Open | Hit::Undo | Hit::Pick(_) => {}
+            Hit::Open | Hit::Undo | Hit::Speak | Hit::Pick(_) => {}
         }
         Did::Done
     }
@@ -1258,6 +1376,7 @@ impl Part for Prompt {
     }
 
     fn leave(&mut self) {
+        self.let_voice(Dictation::stop);
         self.under = Under::Nothing;
         // What went well has been read. A problem stays until the person types.
         self.started = None;
@@ -1268,6 +1387,7 @@ impl Part for Prompt {
         if let Under::Folders(folders, _) = &mut self.under {
             folders.completed();
         }
+        self.hear(home, cx);
         self.look_again(home);
         // The choices go away with the last login, but the person may still be typing a path.
         if !ready(home) {
@@ -1280,6 +1400,14 @@ impl Part for Prompt {
             self.come_from(shell);
         }
         self.bring_back(cx.now + READ);
+    }
+
+    fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
+        self.wish.take()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.voice.is_open()
     }
 
     /// All rows of the list are about one choice, so they share what stands beside them.
@@ -1423,6 +1551,8 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
+    mod spoken;
+
     const TEXT: &str = "Fix the flaky upload test ";
 
     /// A prompt, the daemon's state, and what the prompt asked for.
@@ -1450,6 +1580,7 @@ mod tests {
                 "right" => vec![Code::Right],
                 "home" => vec![Code::Home],
                 "space" => vec![Code::Char(' ')],
+                "f2" => vec![Code::F2],
                 letters => letters.chars().map(Code::Char).collect(),
             };
             let key = |code| Key {
