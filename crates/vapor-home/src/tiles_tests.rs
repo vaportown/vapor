@@ -959,7 +959,7 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     screen.settle(1_000);
     let mut effects = screen.effects().into_iter();
     let read = effects.find_map(|effect| match effect {
-        Effect::Ask(_, HomeRequest::Look { sessions }) => Some(sessions),
+        Effect::Ask(_, HomeRequest::Look { sessions, .. }) => Some(sessions),
         _ => None,
     });
     let read = read.expect("the screen asks for what it shows");

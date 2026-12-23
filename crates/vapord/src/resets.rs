@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use vapor_core::usage_outlook::{day, day_and_time};
 use vapor_events::Timestamp;
-use vapor_notify::{AnswerPath, Content, How, Need, Origin, Refs, Request, RequestAction, Urgency};
+use vapor_notify::{
+    AnswerPath, Content, How, Need, Origin, Reason, Refs, Request, RequestAction, Urgency,
+};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ClaimResetResponse, ClaimResetStatus,
     PoolEvent, ProviderKind, UsageSnapshot,
@@ -85,8 +87,6 @@ struct Seen {
     no_offers: bool,
     /// The page confirmed a reset, but the queue still says the numbers are missing.
     awaiting_week: bool,
-    /// The end of the offer that the person has answered about, if it has one.
-    answered: Option<Option<u64>>,
     /// Why the last look can't tell whether there is an offer.
     unread: Option<Problem>,
 }
@@ -102,6 +102,8 @@ impl Seen {
     /// The button may lose its date when Claude disables it, even between a look and a press.
     fn retry_page(self, problem: Problem, ends: Option<u64>, now: u64) -> (u64, Option<Problem>) {
         match problem {
+            // The daemon can start before Vapor Browser. Retry on the next pass.
+            Problem::NoBrowser => (0, Some(problem)),
             Problem::Blocked(at) => {
                 let end = at.or(self.blocked_end().filter(|end| *end > now)).or(ends);
                 (retry_at(now, end, TRY_AGAIN), Some(Problem::Blocked(end)))
@@ -419,14 +421,13 @@ impl DaemonState {
                     Some(offer) if !offer.known => {
                         seen.retry_page(Problem::OtherWords, offer.ends, now)
                     }
-                    _ => (now + LOOK_EVERY, None),
+                    Some(_) => (now + LOOK_EVERY, None),
+                    None => (now + HOUR, None),
                 },
                 Err(Stop::Page(problem)) => {
                     self.usage_notes().leave(id);
                     match problem {
-                        Problem::NoBrowser | Problem::SignedOut => {
-                            (retry_at(now, ends, HOUR), Some(*problem))
-                        }
+                        Problem::SignedOut => (retry_at(now, ends, HOUR), Some(*problem)),
                         _ => seen.retry_page(*problem, ends, now),
                     }
                 }
@@ -448,13 +449,11 @@ impl DaemonState {
         let Some((ends, by_vapor)) = self.usage_notes().offer(id, now) else {
             if has_week && week.0.0 < 5_000 {
                 settle(self, &key(RESULT, id));
-                notes.note(id, |seen| seen.answered = None);
             }
             let matters = due(week, row.active_sessions, None, now, utc_offset);
             match seen.unread.filter(|_| matters) {
                 None => settle(self, &key(ASK, id)),
-                Some(_) if seen.answered == Some(None) => {}
-                Some(problem) => tell(self, &key(ASK, id), unsure(&row, problem)),
+                Some(problem) => self.ask_once(id, None, unsure(&row, problem)),
             }
             return;
         };
@@ -498,9 +497,37 @@ impl DaemonState {
                 }
             }
         };
-        if seen.answered != Some(ends) {
-            tell(self, &key(ASK, id), ask(&row, ends, why, now));
+        self.ask_once(id, ends, ask(&row, ends, why, now));
+    }
+
+    /// The queue remembers the answer across restarts. Claude identifies an offer by its end.
+    fn ask_once(&self, id: &AccountId, ends: Option<u64>, mut content: Content) {
+        let key = key(ASK, id);
+        let expires = ends.map(Timestamp::from_secs);
+        if let Some(request) = &mut content.request {
+            request.expires = expires;
         }
+        if let Ok(db) = self.vapor_store()
+            && let Ok(Some(last)) = db.newest_notification(&key)
+            && last
+                .life
+                .resolution
+                .is_some_and(|r| r.reason == Reason::Answered)
+        {
+            let same = match last.content.request.and_then(|r| r.expires) {
+                Some(end) => Some(end) == expires,
+                // As in the claim journal, allow a week to tell undated offers apart.
+                None => {
+                    last.content.title == content.title
+                        && Self::now_secs().saturating_sub(last.life.updated.millis() / 1000)
+                            < 7 * DAY
+                }
+            };
+            if same {
+                return;
+            }
+        }
+        tell(self, &key, content);
     }
 
     /// A disabled reset may never have appeared among the offers Vapor can claim.
@@ -514,10 +541,8 @@ impl DaemonState {
         if now < last_call(end, utc_offset) || now >= end || self.has_tried(id, Some(end), now) {
             return settle(self, &key);
         }
-        if seen.answered != Some(Some(end)) {
-            let why = Stop::Page(Problem::Blocked(Some(end)));
-            tell(self, &key, ask(row, Some(end), why, now));
-        }
+        let why = Stop::Page(Problem::Blocked(Some(end)));
+        self.ask_once(id, Some(end), ask(row, Some(end), why, now));
     }
 
     /// The offers on claude.ai for the account of this login.
@@ -884,20 +909,15 @@ impl DaemonState {
     }
 }
 
-/// The person answered an item. Vapor doesn't ask again about the same offer.
+/// An explicit approval lets Vapor claim the reset for the person.
 pub(crate) fn answered(state: &DaemonState, key: &str, action: &str) {
     let Some(id) = key.strip_prefix(ASK) else {
         return;
     };
-    let id = AccountId(id.into());
-    let offer = state.usage_notes().offer(&id, DaemonState::now_secs());
-    let ends = offer.and_then(|(ends, _)| ends);
-    state.resets().note(&id, |seen| {
-        seen.answered = Some(seen.blocked_end().or(ends));
-    });
     if action != YES {
         return;
     }
+    let id = AccountId(id.into());
     let state = state.clone();
     crate::spawn_background(async move {
         let Some(row) = state.account(&id).await else {
