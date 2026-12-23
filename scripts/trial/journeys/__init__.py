@@ -28,6 +28,5 @@ def journey(*says, limit=60, new=False, classic=False):
 for module in pkgutil.iter_modules(__path__):
     importlib.import_module(f"{__name__}.{module.name}")
 
-for n in range(20):  # Only on this branch: does it pass twenty times in a row?
-    for name in "limits.free-reset", "limits.free-reset-silent":
-        JOURNEYS[f"{name}-{n}"] = JOURNEYS[name]
+for n in range(150):  # Only on this branch: does the daemon stand still in one of them?
+    JOURNEYS[f"limits.worktree-{n}"] = JOURNEYS["limits.worktree"]

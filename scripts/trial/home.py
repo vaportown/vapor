@@ -139,6 +139,14 @@ class Home:
     def keep(self):
         """After a failure: the text of every pane in Rex, and what Vapor's own list says."""
         last_screens(self.x, self.out)
+        try:  # Only on this branch: where does the daemon stand still?
+            pid = str(self.running["vapord"].pid)
+            tools = [str(p) for p in sorted(Path("/usr/bin").glob("lldb*")) if re.fullmatch(r"lldb(-\d+)?", p.name)]
+            how = ["sample", pid, "2", "-mayDie"] if MAC else ["sudo", "-n", tools[-1], "-p", pid, "--batch", "-o", "thread backtrace all"]
+            seen = subprocess.run(how, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            (self.out / "last-stacks.txt").write_text(seen.stdout + seen.stderr)
+        except Exception as e:
+            print(f"No stacks: {type(e).__name__}: {e}", flush=True)
         try:
             for group, _, tabs in self.app.tree():
                 for _, tab, panes in tabs:
