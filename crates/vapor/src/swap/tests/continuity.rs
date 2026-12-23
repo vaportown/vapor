@@ -2926,6 +2926,53 @@ fn a_hidden_client_never_waits_for_good_for_a_service_that_stays_away() {
     assert_eq!(written.text(), "");
 }
 
+/// Before Vapor answers whether to copy a conversation, it looks up the login. The time of that
+/// isn't the client's. The service goes away meanwhile, and nobody takes the result.
+#[test]
+fn a_hidden_client_whose_login_is_looked_up_never_waits_for_good_either() {
+    use vapor_vt::samples;
+    let (mut pty, reader, written, _) = idle_handoff_client();
+    let gate = SessionApproval::new(true);
+    let (now, pace) = (Instant::now(), Pace::default().faster(20));
+    pty.copier = AccountCopier::new(true, None, now, pace);
+    let (found, rx) = mpsc::channel();
+    pty.login_lookup = Some(LoginLookup {
+        deadline: Some(now + Duration::from_secs(1)),
+        rx: Some(rx),
+        file: None,
+        client: None,
+    });
+    pty.copier.await_login();
+    let mut looks = 0;
+    let result = wait_for_replacement_admission(
+        &mut pty,
+        Duration::from_millis(600),
+        &gate,
+        FolderAnswerer::finished(now),
+        |_, _| {
+            looks += 1;
+            match looks {
+                1 => {
+                    let question = samples::CLAUDE_ACCOUNT_COPY_QUESTION;
+                    reader.send(PtyEvent::Output(question.into())).unwrap();
+                }
+                3 => gate.disconnected(),
+                4 => {
+                    let login = StatusLogin::SignedIn("user@example.com".into());
+                    found.send(login).unwrap();
+                }
+                _ => {}
+            }
+            now.elapsed() < Duration::from_secs(6)
+        },
+    );
+    assert_eq!(written.text(), "");
+    assert!(
+        matches!(result, AdmissionResult::TimedOut),
+        "ten times as long as any other client gets, and it still waits"
+    );
+}
+
 /// What Vapor pressed before the service went away isn't forgotten: the same picture gets no
 /// second key, and a question that took its place gets none for the old one.
 #[test]
