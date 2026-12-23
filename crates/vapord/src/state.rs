@@ -33,7 +33,7 @@ use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::dispatch::panel;
 use vapor_core::naming::title_from_intent;
 use vapor_core::{
-    NameSignals, PoolLedger, RemoveAccountError, RexSessionInfo, RoutingPolicy,
+    NameSignals, PoolLedger, RemoveAccountError, RoutingPolicy,
     builtin_session_name,
 };
 use vapor_proto::{
@@ -110,8 +110,6 @@ fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SCANNED_PROJECTS: usize = 200;
-/// How old a listing of Rex's sessions may be for the project list and host summary.
-pub(crate) const REX_SESSIONS_FRESH: Duration = Duration::from_secs(1);
 /// How long `POST /v1/probe` waits for the usage pass before it answers with what the pool
 /// holds. Shorter than the 45 seconds the apps give the request, so a slow pass is an
 /// answer and not a timeout; the pass goes on, and its readings reach clients as events.
@@ -273,14 +271,10 @@ struct RuntimeNotes {
     landing: crate::landing::LandingNotes,
     /// The usage pass `POST /v1/probe` starts or joins.
     usage_pass: crate::shared_pass::SharedPass,
-    /// Rex's sessions as last listed, for reads that can be a moment old.
-    rex_sessions: Mutex<Option<RecentRexSessions>>,
     /// Held while one session is shown in Rex, with the last one shown.
     focus_turn: Mutex<Option<RecentFocus>>,
     /// Counts the requests to show a session in Rex.
     focus_requests: AtomicU64,
-    /// The `routing.scoped` switch and what it last read.
-    scoped: crate::scoped_settings::ScopedNotes,
 }
 
 /// The session Rex was last asked to show, and what it answered.
@@ -288,11 +282,6 @@ struct RecentFocus {
     task: String,
     at: tokio::time::Instant,
     response: FocusTaskResponse,
-}
-
-struct RecentRexSessions {
-    at: tokio::time::Instant,
-    sessions: Vec<RexSessionInfo>,
 }
 
 impl Default for RuntimeNotes {
@@ -342,10 +331,8 @@ impl Default for RuntimeNotes {
             hook_judge_standby: StdMutex::new(vapor_providers::judge::JudgeStandby::default()),
             landing: crate::landing::LandingNotes::default(),
             usage_pass: crate::shared_pass::SharedPass::default(),
-            rex_sessions: Mutex::default(),
             focus_turn: Mutex::default(),
             focus_requests: AtomicU64::new(0),
-            scoped: crate::scoped_settings::ScopedNotes::from_env(),
         }
     }
 }
@@ -1275,49 +1262,16 @@ impl DaemonState {
         true
     }
 
-    /// Rex's sessions for a read that can be a moment old: the project list and the host
-    /// summary, which the apps ask for often and several at a time. Callers that arrive
-    /// together wait for one listing and share it; each listing starts a `rex` process
-    /// per session.
-    async fn recent_rex_sessions(&self) -> Vec<RexSessionInfo> {
-        let mut recent = self.inner.runtime.rex_sessions.lock().await;
-        if let Some(listed) = recent.as_ref()
-            && listed.at.elapsed() < REX_SESSIONS_FRESH
-        {
-            return listed.sessions.clone();
-        }
-        let rex = Arc::clone(&self.inner.rex_client);
-        let listed = crate::blocking::run(move || rex.list_sessions())
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        let sessions = match listed {
-            Ok(sessions) => sessions,
-            // `rex` ran out of time. What Rex had a moment ago is closer to the truth
-            // than an empty list, which would read as every session having closed.
-            Err(why) if crate::rex_client::rex_no_answer_error(&why) => recent
-                .take()
-                .map(|listed| listed.sessions)
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        *recent = Some(RecentRexSessions {
-            at: tokio::time::Instant::now(),
-            sessions: sessions.clone(),
-        });
-        sessions
-    }
-
-    /// Lists known local git repositories under `~/src` merged with active Rex sessions.
+    /// Lists known local git repositories under `~/src`, those where a session runs first.
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let home = self.effective_home_dir();
         let host_id = self.inner.host_id.clone();
-        let sessions = self.recent_rex_sessions().await;
+        let running = self.running_folders();
         let host_for_scan = host_id.clone();
         let scanned = crate::blocking::run(move || scan_src_git_repos(&home, &host_for_scan))
             .await
             .unwrap_or_default();
-        let mut projects =
-            cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host_id));
+        let mut projects = cap_listed_projects(merge_running(scanned, &running, &host_id));
         let home = self.effective_home_dir();
         for project in &mut projects {
             project.facet_id = vapor_store::facets::project_id(Path::new(&project.path), &home);
@@ -1332,6 +1286,19 @@ impl DaemonState {
             project.facets = bags.remove(&project.facet_id).unwrap_or_default();
         }
         projects
+    }
+
+    /// The project and the folder of each session that runs on this host.
+    fn running_folders(&self) -> Vec<(String, String)> {
+        let Ok(tasks) = self.inner.tasks.read() else {
+            return Vec::new();
+        };
+        let ended = |task: &&TaskRecord| matches!(task.state, TaskState::Exited | TaskState::Failed);
+        let here = |task: &&TaskRecord| task.host_id.as_ref().is_none_or(|h| h == self.host_id());
+        let running = tasks.records().filter(|task| !ended(task) && here(task));
+        running
+            .map(|task| (task.project.clone(), task.cwd.clone()))
+            .collect()
     }
 
     /// Lists all tracked tasks ordered most-recently-updated first.
@@ -4379,12 +4346,12 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
     projects
 }
 
-/// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name,
-/// and sorts by `(active_rex_session desc, repositories before worktrees, mtime desc, name asc)`
-/// so short-lived worktrees never crowd real repositories out of the capped list.
-fn merge_projects_with_rex(
+/// Merges scanned `~/src` repositories with the folders where sessions run, deduplicating by
+/// lowercased name, and sorts by `(active_rex_session desc, repositories before worktrees, mtime
+/// desc, name asc)` so short-lived worktrees never crowd real repositories out of the capped list.
+fn merge_running(
     scanned: Vec<ScannedProject>,
-    sessions: &[RexSessionInfo],
+    running: &[(String, String)],
     host_id: &HostId,
 ) -> Vec<ProjectInfo> {
     let mut by_name: BTreeMap<String, ScannedProject> = BTreeMap::new();
@@ -4392,43 +4359,36 @@ fn merge_projects_with_rex(
         by_name.insert(proj.info.name.to_ascii_lowercase(), proj);
     }
 
-    for sess in sessions {
-        let label_key = sess.label.to_ascii_lowercase();
-        let cwd_base_key = sess
-            .cwd
-            .as_deref()
-            .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
-            .map(str::to_ascii_lowercase);
-
-        if let Some(existing) = by_name.get_mut(&label_key) {
+    for (name, folder) in running {
+        let key = name.to_ascii_lowercase();
+        if let Some(existing) = by_name.get_mut(&key) {
             existing.info.active_rex_session = true;
             continue;
         }
-        if let Some(ref base_key) = cwd_base_key
-            && let Some(existing) = by_name.get_mut(base_key)
-        {
+        let path = Path::new(folder);
+        let base = path.file_name().and_then(|n| n.to_str());
+        if let Some(existing) = base.and_then(|base| by_name.get_mut(&base.to_ascii_lowercase())) {
             existing.info.active_rex_session = true;
             continue;
         }
-
-        if let Some(cwd) = sess.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
-            let mtime = repo_latest_mtime(Path::new(cwd));
-            by_name.insert(
-                label_key,
-                ScannedProject {
-                    info: ProjectInfo {
-                        facets: Default::default(),
-                        facet_id: String::new(),
-                        name: sess.label.clone(),
-                        path: cwd.to_string(),
-                        active_rex_session: true,
-                        host_id: Some(host_id.clone()),
-                        worktree_of: worktree_parent_name(Path::new(cwd)),
-                    },
-                    mtime,
+        if folder.trim().is_empty() {
+            continue;
+        }
+        by_name.insert(
+            key,
+            ScannedProject {
+                mtime: repo_latest_mtime(path),
+                info: ProjectInfo {
+                    facets: Default::default(),
+                    facet_id: String::new(),
+                    name: name.clone(),
+                    path: folder.clone(),
+                    active_rex_session: true,
+                    host_id: Some(host_id.clone()),
+                    worktree_of: worktree_parent_name(path),
                 },
-            );
-        }
+            },
+        );
     }
 
     let mut out: Vec<ScannedProject> = by_name.into_values().collect();
@@ -4453,7 +4413,7 @@ fn merge_projects_with_rex(
     out.into_iter().map(|p| p.info).collect()
 }
 
-/// Caps the listed projects to `MAX_LISTED_PROJECTS`, always retaining all active Rex sessions.
+/// Caps the listed projects to `MAX_LISTED_PROJECTS`, and keeps each one where a session runs.
 fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
     let active_count = projects.iter().filter(|p| p.active_rex_session).count();
     projects.truncate(active_count.max(MAX_LISTED_PROJECTS));
@@ -5044,7 +5004,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_sort_active_rex_first_then_mtime_desc_then_name_asc() {
+    fn projects_sort_where_a_session_runs_first_then_mtime_desc_then_name_asc() {
         let home = unique_test_dir("recent-projects-sort");
         let src_dir = home.join("src");
         let base = SystemTime::now() + Duration::from_secs(60);
@@ -5069,16 +5029,12 @@ mod tests {
             base + Duration::from_secs(5),
         );
 
-        let sessions = vec![RexSessionInfo {
-            id: "sess-1".to_string(),
-            label: "bbb-active-old".to_string(),
-            cwd: Some(active_repo.to_string_lossy().into_owned()),
-            windows: Vec::new(),
-        }];
+        let folder = active_repo.to_string_lossy().into_owned();
+        let running = vec![("bbb-active-old".to_string(), folder)];
 
         let host = HostId("test-host".to_string());
         let scanned = scan_src_git_repos(&home, &host);
-        let sorted = cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host));
+        let sorted = cap_listed_projects(merge_running(scanned, &running, &host));
         let names: Vec<&str> = sorted.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -5119,7 +5075,7 @@ mod tests {
         .unwrap();
 
         let host = HostId("test-host".to_string());
-        let listed = merge_projects_with_rex(scan_src_git_repos(&home, &host), &[], &host);
+        let listed = merge_running(scan_src_git_repos(&home, &host), &[], &host);
         let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -5142,7 +5098,7 @@ mod tests {
     }
 
     #[test]
-    fn projects_cap_at_25_but_preserve_all_active_rex_sessions() {
+    fn projects_cap_at_25_but_keep_every_one_where_a_session_runs() {
         let home = unique_test_dir("recent-projects-cap");
         let src_dir = home.join("src");
         let base = SystemTime::now() + Duration::from_secs(60);
@@ -5158,27 +5114,18 @@ mod tests {
 
         let host = HostId("test-host".to_string());
         let scanned = scan_src_git_repos(&home, &host);
-        let capped = cap_listed_projects(merge_projects_with_rex(scanned, &[], &host));
+        let capped = cap_listed_projects(merge_running(scanned, &[], &host));
         assert_eq!(capped.len(), MAX_LISTED_PROJECTS);
         assert_eq!(capped[0].name, "repo-29");
         assert_eq!(capped[24].name, "repo-05");
 
-        // When more than MAX_LISTED_PROJECTS Rex sessions are active, all active ones are kept.
-        let sessions: Vec<RexSessionInfo> = (0..27)
-            .map(|i| RexSessionInfo {
-                id: format!("sess-{i}"),
-                label: format!("repo-{i:02}"),
-                cwd: Some(
-                    src_dir
-                        .join(format!("repo-{i:02}"))
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                windows: Vec::new(),
-            })
+        // Sessions run in more projects than that, and none of them is left out.
+        let running: Vec<(String, String)> = (0..27)
+            .map(|i| format!("repo-{i:02}"))
+            .map(|name| (name.clone(), src_dir.join(name).to_string_lossy().into_owned()))
             .collect();
         let scanned = scan_src_git_repos(&home, &host);
-        let capped_active = cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host));
+        let capped_active = cap_listed_projects(merge_running(scanned, &running, &host));
         assert_eq!(capped_active.len(), 27);
         assert!(capped_active.iter().all(|p| p.active_rex_session));
 

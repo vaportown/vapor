@@ -193,7 +193,6 @@ fn scoped_router(
                 6 * vapor_core::dispatch::MAX_WRITING_BYTES + 64 * 1024,
             )),
         )
-        .merge(crate::routing_preview::routes())
         .merge(person_actions)
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -223,16 +222,11 @@ fn scoped_router(
                 crate::prompt_history::routes()
                     .merge(crate::home::routes())
                     .merge(crate::home::missions::routes())
-                    .merge(crate::routing_preview::review_routes())
                     .merge(crate::state::rex_panes::routes()),
                 state.clone(),
                 rule,
                 auth_token.clone(),
             ))
-            .route(
-                "/v1/routing/launch/{id}",
-                get(crate::routing_preview::launch_orders),
-            )
             // Older hosts must reject a pane-only request, not treat it as
             // a request to select any surviving tab.
             .route("/v1/tasks/{id}/focus-pane", post(focus_pane))
@@ -1287,6 +1281,7 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_proto::ProviderKind;
 
     #[tokio::test]
     async fn concurrent_adds_with_the_same_slug_preserve_both_harnesses() {
@@ -1361,32 +1356,11 @@ mod tests {
             ClaimRequester::Unattended
         );
     }
-    use crate::rex_client::RexClient;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use vapor_core::RexSessionInfo;
-    use vapor_proto::ProviderKind;
 
-    /// A Rex with nothing open. It counts how often somebody asks for its sessions.
-    #[derive(Default)]
-    struct EmptyRex {
-        asked: AtomicUsize,
-    }
+    /// A Rex that takes one key press.
+    struct OneKey;
 
-    impl RexClient for EmptyRex {
-        fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
-            self.asked.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        }
-
-        fn focus_block(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> Result<FocusTaskResponse, String> {
-            Err("this test focuses nothing".into())
-        }
-
+    impl crate::rex_client::RexClient for OneKey {
         fn send_key(&self, _: &str, block: &str, key: &str) -> Result<(), String> {
             assert_eq!((block, key), ("block:1", "escape"));
             Ok(())
@@ -1396,7 +1370,7 @@ mod tests {
     #[tokio::test]
     async fn stopping_a_turn_preserves_the_browser_request_on_the_open_session() {
         let state = DaemonState::new(Default::default(), None, None)
-            .with_rex_client(Arc::new(EmptyRex::default()));
+            .with_rex_client(Arc::new(OneKey));
         state.browser_fixture(true).await;
         let id = "session-wrapper";
         let mut task = state.get_task(id).unwrap();
@@ -1438,7 +1412,6 @@ mod tests {
             "/v1/history/summary-grants",
             "/v1/history/auto-summaries",
             "/v1/history/auto-summaries/selection",
-            "/v1/routing/review",
             "/v1/mission",
         ] {
             let request = Request::post(path)
@@ -1598,38 +1571,5 @@ mod tests {
             assert!(reply.attention.is_some());
         }
         assert_eq!(state.vapor_store().unwrap().needs_you_count().unwrap(), 1);
-    }
-
-    /// The apps ask for the project list and the host summary often, and both at once.
-    /// A listing per read is a `rex` process per session, per request. Reads within a
-    /// moment of each other share one listing.
-    #[tokio::test(start_paused = true)]
-    async fn project_and_host_reads_share_one_rex_listing() {
-        let home = std::env::temp_dir().join(format!(
-            "vapord-http-test-shared-listing-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir_all(&home).unwrap();
-        let rex = Arc::new(EmptyRex::default());
-        let state = DaemonState::new(Default::default(), None, None)
-            .with_home_dir(home.clone())
-            .with_rex_client(rex.clone());
-        let asked = || rex.asked.swap(0, Ordering::SeqCst);
-
-        let (projects, hosts, again) = tokio::join!(
-            list_projects(State(state.clone())),
-            list_hosts(State(state.clone())),
-            list_projects(State(state.clone())),
-        );
-        assert_eq!(hosts.0.len(), 1);
-        assert_eq!(projects.0, again.0);
-        assert_eq!(asked(), 1);
-
-        // Once the listing is a second old, the next read asks Rex again.
-        tokio::time::advance(crate::state::REX_SESSIONS_FRESH).await;
-        let _ = list_hosts(State(state.clone())).await;
-        assert_eq!(asked(), 1);
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

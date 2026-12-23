@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: FSL-1.1-MIT
 
-//! What a new session's first prompt may hold, and what Vapor knows of Rex's layout.
+//! What a new session's first prompt may hold, and where a session that Rex lost opens again.
 
 /// The editor and writing body limit, measured after UTF-8 decoding.
 pub const MAX_WRITING_BYTES: usize = 1 << 20;
@@ -39,23 +39,6 @@ pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {
     }
     let remainder = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ':');
     (Some(candidate), remainder)
-}
-
-/// A tab, which Rex calls a window.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RexWindowInfo {
-    pub id: String,
-    pub label: Option<String>,
-    pub block_ids: Vec<String>,
-}
-
-/// A group of tabs, which Rex calls a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RexSessionInfo {
-    pub id: String,
-    pub label: String,
-    pub cwd: Option<String>,
-    pub windows: Vec<RexWindowInfo>,
 }
 
 /// Where a session that Rex lost opens again.
