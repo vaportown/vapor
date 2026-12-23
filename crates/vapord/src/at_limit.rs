@@ -221,7 +221,8 @@ mod tests {
         let now = DaemonState::now_secs();
         let login = |id: &str, left: u64| -> AccountRecord {
             let login = serde_json::json!({
-                "id": id, "provider": "claude", "label": id, "readiness": "ready",
+                "id": id, "provider": id.split_once(':').unwrap().0, "label": id,
+                "readiness": "ready",
                 "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
                 "usage": {
                     "observed_at_secs": now, "groups": [], "earned_reset_available": false,
@@ -235,7 +236,7 @@ mod tests {
         };
         let mut work = login("claude:work", 90);
         work.set_sharing(vapor_proto::Sharing::Separate);
-        for login in [work, login("claude:home", 3)] {
+        for login in [work, login("claude:home", 3), login("codex:home", 50)] {
             state.ledger().write().await.upsert_account(login);
         }
         let goes = async |session: &str, out: &[&str]| {
@@ -255,7 +256,12 @@ mod tests {
         };
         assert_eq!(goes("new", &[]).await, "claude:home");
         // Whoever leaves out all others means this one.
-        assert_eq!(goes("named", &["claude:home"]).await, "claude:work");
+        let others = ["claude:home", "codex:home"];
+        assert_eq!(goes("named", &others).await, "claude:work");
+        // Without room on the client's other login, the session goes to the next client.
+        let full = login("claude:home", 0);
+        state.ledger().write().await.upsert_account(full);
+        assert_eq!(goes("next", &[]).await, "codex:home");
     }
 
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
