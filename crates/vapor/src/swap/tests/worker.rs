@@ -19,6 +19,48 @@ fn login(id: &str, week: Option<u16>) -> AccountRecord {
     login
 }
 
+// [prompt.default]
+/// The default has no room, and the person saw that Astra stands in. The login behind it was
+/// Vapor's choice, so another one can take its place.
+#[test]
+fn a_session_begins_on_the_client_that_stands_in_and_stays_what_it_is() {
+    use vapor_proto::dispatch::Started;
+    use vapor_proto::home::{Effort, Family};
+    let dir = tempfile::tempdir().unwrap();
+    let opus = |used| {
+        let mut login = login("claude:a", Some(used));
+        login.provider = ProviderKind::Claude;
+        login
+    };
+    let begins = |logins: &[AccountRecord]| {
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+        config.primer = false;
+        config.initial_prompt = Some("Fix the build".into());
+        config.first_login = Some(AccountId("codex:b".into()));
+        let wish = Started::new(Family::Opus, Some(Effort::Max));
+        config.started = Some((dir.path().to_owned(), wish));
+        let store = LocalPoolStore::in_memory();
+        for login in logins {
+            store.upsert_account(login.clone()).unwrap();
+        }
+        let runner = PtySessionRunner::new(config, store);
+        let lease = runner.acquire(asks(&runner.config), None).unwrap()?;
+        let login = runner.find_account(&lease.account_id).unwrap();
+        let argv = runner.build_spawn_spec(&login, true).unwrap().argv;
+        Some((login.id.0, argv.join(" ")))
+    };
+    let [first, chosen] = ["codex:a", "codex:b"].map(|id| login(id, Some(0)));
+    let (id, line) = begins(&[opus(10_000), first.clone(), chosen]).unwrap();
+    assert_eq!(id, "codex:b");
+    for part in ["--model gpt-6.3-astra", "\"max\"", "Fix the build"] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    let (id, _) = begins(&[opus(10_000), first]).unwrap();
+    assert_eq!(id, "codex:a");
+    let (id, line) = begins(&[opus(0)]).unwrap();
+    assert!(id == "claude:a" && line.contains("opus"), "{id}: {line}");
+}
+
 // [missions.wait]
 #[test]
 fn a_worker_costs_money_only_where_no_other_login_could_take_it() {

@@ -20,7 +20,7 @@ use vapor_core::dispatch::check_direct_prompt;
 use vapor_core::naming::tidy_title;
 use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
-use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role};
+use vapor_proto::home::{Choice, Client, Effort, Family, HomeReply, Refusal, Role, Target};
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
     AccountRecord, FIRST_LOGIN, HostId, LOST_FACET, NATIVE_SESSION_FACET, ProviderKind,
@@ -92,7 +92,8 @@ const OPENING: &str = "vapor.opening";
 const MISSION_KEY: &str = "vapor.mission_opening";
 
 /// Set on each session that Vapor starts. Its model or its conversation belongs to one
-/// client, so the wrapper stays with that client.
+/// client, so the wrapper stays with that client. False when the session's model has no room
+/// and another client stands in for it: then its first login is only Vapor's choice.
 const ONE_CLIENT: &str = "vapor.initial_provider";
 
 /// Absent while the session's pane is open.
@@ -143,21 +144,22 @@ fn starting(task: &TaskRecord) -> bool {
         && ended(task).is_none()
 }
 
-/// Starts a session in the background. The same `key` never starts two.
+/// Starts a session in the background. The same `key` never starts two. While the default has no
+/// room, `instead_of` names it, and the model stands in for it.
 pub(crate) async fn start(
     state: &DaemonState,
     key: String,
     prompt: String,
-    family: Family,
-    mut choice: Choice,
+    (family, mut choice): (Family, Choice),
     from: Option<String>,
+    instead_of: Option<Choice>,
 ) -> Reply {
     // The key becomes the session's ID. Only the sessions of a mission have readable ones.
     let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Failed, why))?;
     let folder = choice.folder.take();
     let folder = folder.unwrap_or_else(|| models::last_folder(state));
     choice.folder = Some(folder.clone());
-    let new = NewSession {
+    let mut new = NewSession {
         key: key.as_str().into(),
         prompt,
         title: None,
@@ -168,7 +170,25 @@ pub(crate) async fn start(
         login: choice.login.clone(),
         mission: None,
     };
-    let id = begin_from(state, new, from).await?;
+    // Away from its client a session stays what the person wanted, so that it can come home.
+    // On the same client nothing leads back, and it is what it starts as.
+    if let Some(Choice {
+        target: Target::Model(wanted),
+        effort,
+        ultra,
+        ..
+    }) = instead_of
+        && wanted.client() != family.client()
+    {
+        (new.family, new.effort, new.ultra) = (wanted, effort, ultra);
+    }
+    let stands_in = instead_of.clone().map(|default| (default, choice.clone()));
+    let id = begin_from(state, new, from, stands_in).await?;
+    // Nobody chose what stood in for the default.
+    if let Some(default) = instead_of {
+        let folder = choice.folder;
+        choice = Choice { folder, ..default };
+    }
     models::started(state, &choice);
     Ok(HomeReply::Started { id })
 }
@@ -200,7 +220,7 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
                 .unwrap_or_else(|| vapor_core::choice::first_model(&models::choices(state), client))
         });
         let choice = Choice {
-            target: vapor_proto::home::Target::Model(family),
+            target: Target::Model(family),
             effort: wanted.as_ref().and_then(|s| s.effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
             login: first_login(&task),
@@ -309,13 +329,15 @@ fn unknown() -> No {
 /// Returns the session's ID once its record is written and Rex has the request. An error means
 /// that nothing started and nothing will.
 pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String, No> {
-    begin_from(state, new, None).await
+    begin_from(state, new, None, None).await
 }
 
+/// `stands_in` is the default and what the person saw in its place.
 async fn begin_from(
     state: &DaemonState,
     new: NewSession,
     from: Option<String>,
+    stands_in: Option<(Choice, Choice)>,
 ) -> Result<String, No> {
     let state = state.clone();
     // A start goes on when the screen that asked for it is gone.
@@ -337,8 +359,16 @@ async fn begin_from(
             recover_limits(&state, &mut original, None).await?;
             inherit_limits(&mut task, &original)?;
         }
-        // A model that is used up or signed out must not start as another one.
-        models::launch(&state, family, login.as_deref())?;
+        if let Some((default, shown)) = &stands_in {
+            let login = models::stands_in(&state, default, shown)?;
+            if shown.target != Target::Model(family) {
+                task.facets.insert(ONE_CLIENT.into(), false.into());
+                task.facets.insert(FIRST_LOGIN.into(), login.0.into());
+            }
+        } else {
+            // A model that is used up or signed out must not start as another one.
+            models::launch(&state, family, login.as_deref())?;
+        }
         rex_link::ready(&state).await?;
         let program = program?;
         if let Some(known) = known {
@@ -411,8 +441,9 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
 
 /// The login that the person chose for the session's start.
 fn first_login(task: &TaskRecord) -> Option<String> {
-    let login = task.facets.get(FIRST_LOGIN)?.as_str()?;
-    Some(login.to_owned())
+    let by_vapor = task.facets.get(ONE_CLIENT) == Some(&Value::Bool(false));
+    let login = task.facets.get(FIRST_LOGIN).filter(|_| !by_vapor)?;
+    login.as_str().map(str::to_owned)
 }
 
 fn saved_options(task: &TaskRecord) -> Option<&Value> {
